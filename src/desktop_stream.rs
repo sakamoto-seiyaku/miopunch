@@ -14,11 +14,11 @@
 //!    + framed Opus packets / silence heartbeats; reset on send backlog (`150 ms`)
 //!    independently from video `media_epoch`.
 //! 4. Resettable video media stream (`MemberService::DesktopStreamMedia`, QUIC
-//!    priority 0): host-opened per `media_epoch` stream carrying 26-byte header
+//!    priority 0): host-opened per `media_epoch` stream carrying 25-byte header
 //!    + optional replacement reason + framed access units; reset on send backlog (`~200 ms`) or keyframe
 //!    request while keeping the control and audio streams alive.
 pub use miocube_types::desktop_stream::{
-    CtrlAltDelFeedback, IssueTime, ViewerEvent, ViewerPhase, ViewerStatus,
+    CtrlAltDelFeedback, EncoderLabel, IssueTime, ViewerEvent, ViewerPhase, ViewerStatus,
 };
 
 use std::{
@@ -66,9 +66,9 @@ pub use crate::desktop_stream_wire::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AUDIO_RESET_BACKLOG,
     AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioFrame,
     AudioHostState, AudioResetReason, AudioStreamHeader, Codec, CtrlAltDelOutcome,
-    DisplayDescriptor, DisplayTopology, EncodeResolutionCap, EncoderBackend, Frame,
-    HostDisplayMode, KeyframeReason, MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason,
-    MouseButton, PROTOCOL_VERSION, PointerDatagram, StreamIssue, StreamSettings, TargetFps,
+    DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame, HostDisplayMode,
+    KeyframeReason, MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton,
+    PROTOCOL_VERSION, PointerDatagram, StreamIssue, StreamSettings, TargetFps,
     encode_dimensions_for_cap,
 };
 
@@ -158,7 +158,6 @@ const DEFAULT_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
 const CONTROL_IDLE: Duration = Duration::from_secs(6);
 const VIDEO_IDLE: Duration = Duration::from_secs(6);
 const CONTROL_HEARTBEAT: Duration = Duration::from_millis(1000);
-const DEFAULT_DESKTOP_SIZE: (u32, u32) = (1920, 1080);
 
 const STOP_DENIED: u32 = 2;
 const STOP_BUSY: u32 = 3;
@@ -259,7 +258,9 @@ pub struct DesktopStreamStatus {
     pub allowed: BTreeSet<VerifyingKey>,
     pub viewer: Option<VerifyingKey>,
     pub encoder: Option<Codec>,
-    pub encoder_backend: Option<EncoderBackend>,
+    /// Configured capture cadence, if reported by the local adapter.
+    pub capture_fps: Option<TargetFps>,
+    pub encoder_backend: Option<EncoderLabel>,
     pub route: Option<MemberPathKind>,
     /// Active host audio capture state while a viewer session is running.
     pub audio_state: Option<AudioHostState>,
@@ -270,8 +271,8 @@ pub struct DesktopStreamStatus {
 }
 
 impl DesktopStreamStatus {
-    pub fn encoder_name(&self) -> Option<&'static str> {
-        Some(self.encoder_backend?.implementation_name(self.encoder?))
+    pub fn encoder_name(&self) -> Option<&str> {
+        self.encoder_backend.as_ref().map(EncoderLabel::as_str)
     }
 }
 
@@ -384,7 +385,7 @@ pub enum ViewerMediaEvent {
         media_epoch: u64,
         reason: Option<MediaResetReason>,
         codec: Codec,
-        backend: EncoderBackend,
+        encoder_name: Option<String>,
         width: u32,
         height: u32,
     },
@@ -570,14 +571,21 @@ impl SelectedDesktopPath {
     ) -> Option<Self> {
         let paths = connection.paths();
         let path = paths.iter().find(|path| path.is_selected())?;
-        let stats = path.stats();
+        let sample = path.transport_sample();
         Some(Self {
             id: path.id().as_u32(),
             kind: classify(path.remote_addr()),
-            rtt_ms: u64::try_from(stats.rtt.as_millis()).ok(),
-            lost_packets: stats.lost_packets,
-            congestion_events: stats.congestion_events,
+            rtt_ms: u64::try_from(sample.rtt.as_millis()).ok(),
+            lost_packets: sample.lost_packets,
+            congestion_events: sample.raw_congestion_events,
         })
+    }
+
+    fn stream_counters(&self) -> crate::path_selection::StreamCounters {
+        crate::path_selection::StreamCounters {
+            lost_packets: self.lost_packets,
+            raw_congestion_events: self.congestion_events,
+        }
     }
 }
 
@@ -622,13 +630,9 @@ impl ConnectionTelemetry {
             return TransportSample::default();
         };
         let packet_loss_delta = match &self.previous {
-            Some(last) if last.id == selected.id => {
-                let lost = selected.lost_packets.saturating_sub(last.lost_packets);
-                let congestion = selected
-                    .congestion_events
-                    .saturating_sub(last.congestion_events);
-                lost.saturating_add(congestion)
-            }
+            Some(last) if last.id == selected.id => selected
+                .stream_counters()
+                .delta_since(last.stream_counters()),
             _ => 0,
         };
         let sample = TransportSample {
@@ -642,19 +646,75 @@ impl ConnectionTelemetry {
     }
 }
 
+/// Output of a hardware-qualified capture adapter, never deserialized from
+/// the member connection. The encoder label is diagnostic only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedCapture {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    fps: Option<TargetFps>,
+    encoder_name: Option<String>,
+}
+
+impl VerifiedCapture {
+    fn new(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: Option<TargetFps>,
+        encoder_name: Option<String>,
+    ) -> io::Result<Self> {
+        wire::validate_stream_size(width, height)?;
+        Ok(Self {
+            codec,
+            width,
+            height,
+            fps,
+            encoder_name,
+        })
+    }
+
+    /// The local Desktop Agent qualifies the hardware before reporting
+    /// readiness. Its pipe reports dimensions but not the effective cadence.
+    pub(crate) fn from_agent(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        name: String,
+    ) -> io::Result<Self> {
+        Self::new(
+            codec,
+            width,
+            height,
+            None,
+            (!name.is_empty()).then_some(name),
+        )
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn into_agent_parts(self) -> (Codec, u32, u32, String) {
+        (
+            self.codec,
+            self.width,
+            self.height,
+            self.encoder_name.unwrap_or_default(),
+        )
+    }
+
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
+    pub fn fixture(codec: Codec, width: u32, height: u32, name: Option<&str>) -> Self {
+        Self::new(codec, width, height, None, name.map(str::to_owned)).unwrap()
+    }
+}
+
 /// Item produced by a desktop host encoder stream for `HostSession`.
 pub enum HostStreamItem {
     Frame(Frame),
-    /// In-session encoder reconfiguration (codec, encode resolution cap, FPS,
-    /// or AMD AMF bitrate reopen). `HostSession` validates the hardware
-    /// implementation and first keyframe, resets only the media stream
-    /// (`media_epoch += 1`), and publishes updated stream metadata without
-    /// tearing down the control session.
+    /// The adapter has qualified a replacement encoder. Validate its first
+    /// keyframe before advancing only the video epoch.
     Reconfigured {
-        codec: Codec,
-        encoder_implementation: String,
-        width: u32,
-        height: u32,
+        capture: VerifiedCapture,
         first_frame: Frame,
         /// Display topology to publish (`HostControl::DisplaysUpdated`) right
         /// after the `MediaReset`; set when the captured display changed.
@@ -687,17 +747,10 @@ async fn recv_control(
     }
 }
 
-enum FrameSource {
-    Frames(mpsc::Receiver<io::Result<Frame>>),
-    Stream(mpsc::Receiver<io::Result<HostStreamItem>>),
-}
-
-impl FrameSource {
-    async fn recv(&mut self) -> Option<io::Result<HostStreamItem>> {
-        match self {
-            Self::Frames(rx) => rx.recv().await.map(|item| item.map(HostStreamItem::Frame)),
-            Self::Stream(rx) => rx.recv().await,
-        }
+#[cfg(any(test, feature = "miocube-test-hooks"))]
+impl From<Frame> for HostStreamItem {
+    fn from(frame: Frame) -> Self {
+        Self::Frame(frame)
     }
 }
 
@@ -715,7 +768,7 @@ pub struct HostSession {
     cancel: CancellationToken,
     session_done: CancellationToken,
     ready_tx: watch::Sender<bool>,
-    encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+    encoder: Arc<Mutex<Option<VerifiedCapture>>>,
     motion_fence: Arc<MotionFence>,
     motion_rx: mpsc::Receiver<(u16, u16)>,
     keyframe_requested: Arc<AtomicBool>,
@@ -819,113 +872,33 @@ impl HostSession {
         self.backlog_budget = budget;
     }
 
-    /// Serve validated hardware frames over the resettable media stream while
-    /// concurrently handling reliable controls and `b"DS"` pointer datagrams.
-    pub async fn serve_hardware_frames(
-        self,
-        encoder_implementation: &str,
-        width: u32,
-        height: u32,
-        frames: mpsc::Receiver<io::Result<Frame>>,
-        input: impl FnMut(ViewerEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let ready =
-            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Frames(frames), None, None, input)
-            .await
-    }
-
-    /// Serve a hardware stream supporting live in-session encoder reconfigurations
-    /// (`HostStreamItem::Reconfigured`) in addition to regular video frames.
-    pub async fn serve_hardware_stream(
-        self,
-        encoder_implementation: &str,
-        width: u32,
-        height: u32,
-        items: mpsc::Receiver<io::Result<HostStreamItem>>,
-        input: impl FnMut(ViewerEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let ready =
-            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(ready, FrameSource::Stream(items), None, None, input)
-            .await
-    }
-
-    /// [`Self::serve_hardware_stream`] with a separate bounded control channel
-    /// for cursor and display updates that must not share video queue slots.
-    pub async fn serve_hardware_stream_with_controls(
-        self,
-        encoder_implementation: &str,
-        width: u32,
-        height: u32,
-        items: mpsc::Receiver<io::Result<HostStreamItem>>,
-        controls: mpsc::Receiver<HostControlItem>,
-        input: impl FnMut(ViewerEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let ready =
-            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(
-            ready,
-            FrameSource::Stream(items),
-            Some(controls),
-            None,
-            input,
-        )
-        .await
-    }
-
-    /// [`Self::serve_hardware_stream_with_controls`] with an explicit
-    /// [`SasDispatcher`] override for remote `Ctrl+Alt+Del` requests.
-    pub async fn serve_hardware_stream_with_controls_and_sas(
-        self,
-        encoder_implementation: &str,
-        width: u32,
-        height: u32,
-        items: mpsc::Receiver<io::Result<HostStreamItem>>,
-        controls: mpsc::Receiver<HostControlItem>,
-        sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
-        input: impl FnMut(ViewerEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let ready =
-            wire::validate_hardware_encoder(self.codec, encoder_implementation, width, height)?;
-        self.serve_validated(
-            ready,
-            FrameSource::Stream(items),
-            Some(controls),
-            sas_dispatcher,
-            input,
-        )
-        .await
-    }
-
-    /// Convenience helper for tests using default AMF backend at 1920x1080.
+    /// Fixed-size frame feed for transport fixtures.
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub async fn serve_frames(
         self,
         frames: mpsc::Receiver<io::Result<Frame>>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        let implementation = self.codec.hardware_encoder_name();
-        self.serve_hardware_frames(
-            implementation,
-            DEFAULT_DESKTOP_SIZE.0,
-            DEFAULT_DESKTOP_SIZE.1,
-            frames,
-            input,
-        )
-        .await
+        let capture = VerifiedCapture::fixture(self.codec, 1920, 1080, None);
+        self.serve_capture(capture, frames, None, input).await
     }
 
-    async fn serve_validated(
+    /// Serve an adapter-qualified capture. Cursor and display controls use
+    /// their own bounded queue; SAS dispatch belongs to the installed host.
+    pub async fn serve_capture(
         mut self,
-        initial_ready: wire::ReadySession,
-        mut frames: FrameSource,
+        initial: VerifiedCapture,
+        mut frames: mpsc::Receiver<io::Result<impl Into<HostStreamItem>>>,
         mut controls: Option<mpsc::Receiver<HostControlItem>>,
-        sas_override: Option<Arc<dyn SasDispatcher>>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
         let _session_done_guard = self.session_done.clone().drop_guard();
-        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((self.codec, Some(initial_ready.backend)));
+        if initial.codec != self.codec {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capture codec differs from the requested codec",
+            ));
+        }
         let mut topology = std::mem::take(&mut self.topology);
         let mut pending_cursor: Option<CursorUpdate> = None;
         let first_frame_deadline = Instant::now() + OPEN_TIMEOUT;
@@ -940,7 +913,7 @@ impl HostSession {
                     ));
                 }
                 received = frames.recv() => match received {
-                    Some(Ok(item)) => item,
+                    Some(Ok(item)) => item.into(),
                     Some(Err(error)) => return Err(error),
                     None => {
                         return Err(io::Error::new(
@@ -963,33 +936,28 @@ impl HostSession {
             };
             break item;
         };
-        let (active_codec, active_ready, first_frame, mut on_initial_epoch_switch) =
-            match first_item {
-                HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame, None),
-                HostStreamItem::Reconfigured {
-                    codec,
-                    encoder_implementation,
-                    width,
-                    height,
-                    first_frame,
-                    topology: reconfigured_topology,
-                    on_epoch_switch,
-                } => {
-                    if let Some(next) = reconfigured_topology {
-                        topology = next;
-                    }
-                    let ready = wire::validate_hardware_encoder(
-                        codec,
-                        &encoder_implementation,
-                        width,
-                        height,
-                    )?;
-                    *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((codec, Some(ready.backend)));
-                    (codec, ready, first_frame, on_epoch_switch)
+        let (capture, first_frame, mut on_initial_epoch_switch) = match first_item {
+            HostStreamItem::Frame(frame) => (initial, frame, None),
+            HostStreamItem::Reconfigured {
+                capture,
+                first_frame,
+                topology: reconfigured_topology,
+                on_epoch_switch,
+            } => {
+                if let Some(next) = reconfigured_topology {
+                    topology = next;
                 }
-            };
-        wire::validate_first(active_codec, &first_frame)?;
+                (capture, first_frame, on_epoch_switch)
+            }
+        };
+        wire::validate_first(capture.codec, &first_frame)?;
+        if capture.codec != self.codec {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "capture changed codec before the handshake",
+            ));
+        }
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.clone());
 
         let (ready_audio_state, ready_audio_epoch, ready_host_muted) =
             if self.initial_audio_state == AudioHostState::Unavailable {
@@ -1004,10 +972,10 @@ impl HostSession {
             version: PROTOCOL_VERSION,
             session_id: self.session_id,
             media_epoch: 1,
-            codec: active_codec,
-            backend: active_ready.backend,
-            width: active_ready.width,
-            height: active_ready.height,
+            codec: capture.codec,
+            encoder_name: capture.encoder_name,
+            width: capture.width,
+            height: capture.height,
             displays: topology.displays,
             active_display_id: topology.active_display_id,
             mode_notice: topology.mode_notice,
@@ -1052,10 +1020,9 @@ impl HostSession {
         let initial_header = MediaHeader {
             session_id: self.session_id,
             media_epoch: 1,
-            codec: active_codec,
-            backend: active_ready.backend,
-            width: active_ready.width,
-            height: active_ready.height,
+            codec: capture.codec,
+            width: capture.width,
+            height: capture.height,
         };
         let Some(mut initial_writer) = open_media_stream_cancellable(
             &self.connection,
@@ -1112,7 +1079,7 @@ impl HostSession {
         let sas_result_slot = Arc::new(SasResultSlot::default());
         let control_sas_slot = sas_result_slot.clone();
         let sas_gate = Arc::new(SasDispatchGate::new(SAS_COOLDOWN));
-        let sas_dispatcher = sas_override.or(self.sas_dispatcher);
+        let sas_dispatcher = self.sas_dispatcher;
         let settings_tx = self.settings_tx;
         let mut current_settings = self.initial_settings;
         let mut control_rx = self.control_rx;
@@ -1457,25 +1424,19 @@ impl HostSession {
                         }
                         next = frames.recv() => {
                             let item = match next {
-                                Some(Ok(item)) => item,
+                                Some(Ok(item)) => item.into(),
                                 Some(Err(error)) => break Err(error),
                                 None => break Ok(()),
                             };
                             match item {
                                 HostStreamItem::Reconfigured {
-                                    codec,
-                                    encoder_implementation,
-                                    width,
-                                    height,
+                                    capture,
                                     first_frame,
                                     topology: reconfigured_topology,
                                     on_epoch_switch,
                                 } => {
                                     if !video.advance(VideoTransition::UseFirstFrame {
-                                        codec,
-                                        encoder_implementation: &encoder_implementation,
-                                        width,
-                                        height,
+                                        capture,
                                         first_frame: &first_frame,
                                         on_epoch_switch,
                                     }).await? {
@@ -1611,10 +1572,7 @@ enum VideoTransition<'a> {
     Backlog,
     KeyframeRequest(MediaResetReason),
     UseFirstFrame {
-        codec: Codec,
-        encoder_implementation: &'a str,
-        width: u32,
-        height: u32,
+        capture: VerifiedCapture,
         first_frame: &'a Frame,
         on_epoch_switch: Option<Box<dyn FnOnce() + Send + Sync>>,
     },
@@ -1629,7 +1587,7 @@ struct VideoGeneration<'a> {
     fence: &'a MotionFence,
     release: &'a Notify,
     keyframe_requested: &'a AtomicBool,
-    encoder_status: &'a Mutex<Option<(Codec, Option<EncoderBackend>)>>,
+    encoder_status: &'a Mutex<Option<VerifiedCapture>>,
     backlog: &'a BacklogSignal,
     control: &'a audio_session::HostControlSender,
     cancel: &'a CancellationToken,
@@ -1644,24 +1602,18 @@ impl VideoGeneration<'_> {
             VideoTransition::Backlog => (MediaResetReason::SendBacklog, None),
             VideoTransition::KeyframeRequest(reason) => (reason, None),
             VideoTransition::UseFirstFrame {
-                codec,
-                encoder_implementation,
-                width,
-                height,
+                capture,
                 first_frame,
                 on_epoch_switch,
             } => {
-                let ready =
-                    wire::validate_hardware_encoder(codec, encoder_implementation, width, height)?;
-                wire::validate_first(codec, first_frame)?;
-                self.header.codec = codec;
-                self.header.backend = ready.backend;
-                self.header.width = ready.width;
-                self.header.height = ready.height;
+                wire::validate_first(capture.codec, first_frame)?;
+                self.header.codec = capture.codec;
+                self.header.width = capture.width;
+                self.header.height = capture.height;
                 *self
                     .encoder_status
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((codec, Some(ready.backend)));
+                    .unwrap_or_else(|e| e.into_inner()) = Some(capture);
                 let _ = self.backlog.take();
                 (MediaResetReason::SettingsChanged, on_epoch_switch)
             }
@@ -1681,10 +1633,15 @@ impl VideoGeneration<'_> {
         let reset = HostControl::MediaReset {
             media_epoch: self.header.media_epoch,
             reason,
-            codec: Some(self.header.codec),
-            backend: Some(self.header.backend),
-            width: Some(self.header.width),
-            height: Some(self.header.height),
+            codec: self.header.codec,
+            width: self.header.width,
+            height: self.header.height,
+            encoder_name: self
+                .encoder_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|capture| capture.encoder_name.clone()),
         };
         let queued = self.control.send(self.cancel, self.done, reset).await?;
         if queued && let Some(callback) = on_epoch_switch {
@@ -1972,14 +1929,11 @@ pub struct Viewer {
     audio_epoch: u64,
     audio_state: AudioHostState,
     host_muted: bool,
-    codec: Codec,
     video: ViewerVideo,
     input: ViewerInput,
     audio: Option<AudioStreamReceiver>,
     transport: ServiceTransport,
     pub(crate) path_monitor: Option<DesktopPathMonitor>,
-    encoder_backend: EncoderBackend,
-    frame_size: (u32, u32),
     displays: DisplayTopology,
 }
 
@@ -2015,15 +1969,15 @@ impl Viewer {
     }
 
     pub fn codec(&self) -> Codec {
-        self.codec
+        self.video.codec()
     }
 
-    pub fn encoder_backend(&self) -> Option<EncoderBackend> {
-        Some(self.encoder_backend)
+    pub fn encoder_name(&self) -> Option<&str> {
+        self.video.encoder_name()
     }
 
     pub fn frame_size(&self) -> (u32, u32) {
-        self.frame_size
+        self.video.frame_size()
     }
 
     pub fn route(&self) -> Option<(MemberPathKind, Option<u64>)> {
@@ -2289,7 +2243,7 @@ pub struct ViewerVideo {
     current_media: Option<MediaStreamReader>,
     active_epoch: Arc<AtomicU64>,
     codec: Codec,
-    backend: EncoderBackend,
+    encoder_name: Option<String>,
     width: u32,
     height: u32,
     frame_chain: VideoFrameChain,
@@ -2317,8 +2271,18 @@ impl ViewerVideo {
         (self.width, self.height)
     }
 
-    pub fn encoder_backend(&self) -> Option<EncoderBackend> {
-        Some(self.backend)
+    pub fn encoder_name(&self) -> Option<&str> {
+        self.encoder_name.as_deref()
+    }
+
+    fn check_format(&self, codec: Codec, width: u32, height: u32) -> io::Result<()> {
+        if (codec, width, height) != (self.codec, self.width, self.height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting metadata for desktop video epoch",
+            ));
+        }
+        Ok(())
     }
 
     fn epoch_reset(&self, reason: Option<MediaResetReason>) -> ViewerMediaEvent {
@@ -2326,7 +2290,7 @@ impl ViewerVideo {
             media_epoch: self.current_media_epoch(),
             reason,
             codec: self.codec,
-            backend: self.backend,
+            encoder_name: self.encoder_name.clone(),
             width: self.width,
             height: self.height,
         }
@@ -2362,28 +2326,27 @@ impl ViewerVideo {
                             media_epoch,
                             reason,
                             codec,
-                            backend,
+                            encoder_name,
                             width,
                             height,
                         }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
-                            if media_epoch > self.current_media_epoch() {
+                            let current = self.current_media_epoch();
+                            if media_epoch == current {
+                                // Video can win the race with its reset. Only the diagnostic
+                                // may arrive late; never restart the decoder a second time.
+                                self.check_format(codec, width, height)?;
+                                self.encoder_name = encoder_name;
+                            } else if media_epoch > current {
+                                wire::validate_stream_size(width, height)?;
                                 if let Some(mut old) = self.current_media.take() {
                                     old.stop(MEDIA_RESET_STOPPED);
                                 }
                                 self.active_epoch.store(media_epoch, Ordering::Relaxed);
-                                if let Some(codec) = codec {
-                                    self.codec = codec;
-                                }
-                                if let Some(backend) = backend {
-                                    self.backend = backend;
-                                }
-                                if let (Some(width), Some(height)) = (width, height)
-                                    && wire::validate_stream_size(width, height).is_ok()
-                                {
-                                    self.width = width;
-                                    self.height = height;
-                                }
+                                self.codec = codec;
+                                self.encoder_name = encoder_name;
+                                self.width = width;
+                                self.height = height;
                                 self.frame_chain = VideoFrameChain::new(Instant::now());
                                 return Ok(self.epoch_reset(Some(reason)));
                             }
@@ -2449,7 +2412,7 @@ impl ViewerVideo {
                         }
                         self.active_epoch.store(header.media_epoch, Ordering::Relaxed);
                         self.codec = header.codec;
-                        self.backend = header.backend;
+                        self.encoder_name = None;
                         self.width = header.width;
                         self.height = header.height;
                         self.frame_chain = VideoFrameChain::new(Instant::now());
@@ -2457,14 +2420,9 @@ impl ViewerVideo {
                     }
                     // Ready or MediaReset already announced this epoch. Attaching
                     // its reader must not reset the decoder or consume the IDR.
-                    if (header.codec, header.backend, header.width, header.height)
-                        != (self.codec, self.backend, self.width, self.height)
-                    {
+                    if let Err(error) = self.check_format(header.codec, header.width, header.height) {
                         incoming.stream.stop(MEDIA_RESET_STOPPED);
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "conflicting metadata for desktop video epoch",
-                        ));
+                        return Err(error);
                     }
                     self.current_media = Some(incoming.stream);
                 }
@@ -2741,7 +2699,7 @@ struct Active {
     peer: VerifyingKey,
     transport: ServiceTransport,
     cancel: CancellationToken,
-    encoder: Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+    encoder: Arc<Mutex<Option<VerifiedCapture>>>,
     audio: Arc<Mutex<Option<(AudioHostState, bool)>>>,
     motion_fence: Option<Arc<MotionFence>>,
 }
@@ -2819,10 +2777,13 @@ impl Provider {
         classify: impl Fn(&iroh::TransportAddr) -> Option<MemberPathKind>,
     ) -> DesktopStreamStatus {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active_encoder = state
-            .active
-            .as_ref()
-            .and_then(|active| *active.encoder.lock().unwrap_or_else(|e| e.into_inner()));
+        let active_encoder = state.active.as_ref().and_then(|active| {
+            active
+                .encoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let active_audio = state
             .active
             .as_ref()
@@ -2838,8 +2799,12 @@ impl Provider {
             host_ready: !state.suspended && state.host.is_some(),
             allowed,
             viewer: state.active.as_ref().map(|active| active.peer),
-            encoder: active_encoder.map(|(codec, _)| codec),
-            encoder_backend: active_encoder.and_then(|(_, backend)| backend),
+            encoder: active_encoder.as_ref().map(|capture| capture.codec),
+            capture_fps: active_encoder.as_ref().and_then(|capture| capture.fps),
+            encoder_backend: active_encoder
+                .as_ref()
+                .and_then(|capture| capture.encoder_name.as_deref())
+                .map(EncoderLabel::new),
             route: state
                 .active
                 .as_ref()
@@ -3080,7 +3045,7 @@ impl Provider {
         (
             InstalledHost,
             CancellationToken,
-            Arc<Mutex<Option<(Codec, Option<EncoderBackend>)>>>,
+            Arc<Mutex<Option<VerifiedCapture>>>,
             Arc<Mutex<Option<(AudioHostState, bool)>>>,
             Arc<SessionLease>,
         ),
@@ -3638,7 +3603,7 @@ impl NativeClient {
             current_media: None,
             active_epoch: active_epoch.clone(),
             codec: ready.codec,
-            backend: ready.backend,
+            encoder_name: ready.encoder_name,
             width: ready.width,
             height: ready.height,
             frame_chain: VideoFrameChain::new(Instant::now()),
@@ -3663,7 +3628,6 @@ impl NativeClient {
             audio_epoch: ready.audio_epoch,
             audio_state: ready.audio_state,
             host_muted: ready.host_muted,
-            codec: ready.codec,
             video,
             input,
             audio: Some(audio),
@@ -3674,8 +3638,6 @@ impl NativeClient {
                     classify: Arc::new(runtime.resources.member_path_classifier()),
                 }),
             transport,
-            encoder_backend: ready.backend,
-            frame_size: (ready.width, ready.height),
             displays,
         })
     }

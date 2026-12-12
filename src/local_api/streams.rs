@@ -20,8 +20,6 @@ use super::*;
 
 const FILE_CHUNK: usize = 64 * 1024;
 const HOST_FILE_PREFIX: &str = ".localapi-file-";
-#[cfg(windows)]
-const MACHINE_FILE_STAGING: &str = "cli-staging";
 static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 async fn disk_permit() -> tokio::sync::SemaphorePermit<'static> {
@@ -262,7 +260,7 @@ impl Drop for HostFile {
 }
 
 #[cfg(any(windows, test))]
-fn sweep_file_staging(root: &Path) -> io::Result<()> {
+pub(crate) fn sweep_file_staging(root: &Path) -> io::Result<()> {
     use std::{fs, time::Duration};
 
     // At service startup there are no live writers. Ignore clock skew and
@@ -504,13 +502,12 @@ impl Resource {
             ));
         }
         let source = upload.source.take().expect("upload spool");
-        let target = NodeAddress::new(commands::endpoint(upload.target)?);
         let (id, host_file) = if let Some(hooks) = server.managed_file_hooks() {
             let staged = source
                 .into_host_path(&server.file_staging_directory()?)
                 .await?;
             let id = hooks
-                .send_cli_staged_file(target, &upload.name, &staged.path)
+                .send_cli_staged_file(upload.target, &upload.name, &staged.path)
                 .ok_or_else(|| {
                     error(
                         Code::Unsupported,
@@ -521,7 +518,12 @@ impl Resource {
             (id, Some(staged))
         } else {
             let id = client
-                .start_file(target.id, upload.name.clone(), upload.size, source)
+                .start_file(
+                    commands::endpoint(upload.target)?,
+                    upload.name.clone(),
+                    upload.size,
+                    source,
+                )
                 .await
                 .map_err(failed("could not start the peer file transfer"))?;
             (id, None)
@@ -538,7 +540,7 @@ impl Resource {
 
 struct WorkspaceGuard {
     client: Arc<NativeClient>,
-    address: NodeAddress,
+    address: iroh::EndpointAddr,
     workspace: Option<String>,
     cleanup: Option<TaskTrackerToken>,
 }
@@ -574,7 +576,7 @@ impl Drop for WorkspaceGuard {
     }
 }
 
-async fn end_workspace(client: &NativeClient, address: NodeAddress, workspace: String) {
+async fn end_workspace(client: &NativeClient, address: iroh::EndpointAddr, workspace: String) {
     if !matches!(
         tokio::time::timeout(
             WRITE_TIMEOUT,
@@ -848,42 +850,10 @@ async fn send_terminal_input(
 }
 
 impl LocalApiServer {
-    #[cfg(windows)]
-    pub(crate) fn prepare_machine_file_staging(data_dir: &Path) -> io::Result<()> {
-        use crate::windows_service::config::{
-            create_protected_directory, is_protected_machine_path,
-        };
-
-        let staging = data_dir.join(MACHINE_FILE_STAGING);
-        if !is_protected_machine_path(&staging)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "CLI staging requires verified machine state",
-            ));
-        }
-        match create_protected_directory(&staging) {
-            Ok(pin) => drop(pin),
-            // Existing staging was inspected by the SCM state-tree check.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        sweep_file_staging(&staging)?;
-        // Earlier service builds allocated these same private names directly
-        // in data_dir. Reclaim those after the SCM verified the whole tree.
-        sweep_file_staging(data_dir)
-    }
-
     fn file_staging_directory(&self) -> ApiResult<PathBuf> {
-        #[cfg(windows)]
-        if self.host_mode == LocalApiHostMode::WindowsService {
-            let staging = self.data_dir.join(MACHINE_FILE_STAGING);
-            let machine = crate::windows_service::config::is_protected_machine_path(&staging)
-                .map_err(|_| error(Code::Internal, "could not resolve CLI file staging"))?;
-            if machine {
-                return Ok(staging);
-            }
-        }
-        Ok(self.data_dir.clone())
+        self.store
+            .file_staging_directory(&self.data_dir)
+            .map_err(|_| error(Code::Internal, "could not resolve CLI file staging"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -891,7 +861,7 @@ impl LocalApiServer {
         &self,
         stream: &mut S,
         reader: &mut FrameReader,
-        authenticate: &mut impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError>,
+        authenticate: &mut impl FnMut(&S, Option<&str>) -> Result<LocalApiConnectionContext, IpcError>,
         opener: LocalApiConnectionContext,
         tier: LocalApiAccessTier,
         shutdown: &CancellationToken,
@@ -1033,8 +1003,9 @@ impl LocalApiServer {
                                 }
                             }
                         };
-                        let current = authenticate(stream)?;
-                        if current.caller_id != opener.caller_id || self.effective_tier(&current).await == ReadOnly {
+                        let current = authenticate(stream, self.state.read().await.operator.as_deref())?;
+                        let current_tier = self.effective_tier(&current).await;
+                        if current.caller_id != opener.caller_id || current_tier == ReadOnly {
                             return Ok(StreamEnd::error(Code::PermissionDenied));
                         }
                         match kind {
@@ -1056,7 +1027,11 @@ impl LocalApiServer {
                             FrameKind::ControlJson => {
                                 let LocalApiEnvelope { request_id, request } = decode_envelope(&payload)?;
                                 drop(payload);
-                                let result = match (&request, &mut resource) {
+                                let grant = match self.control().authorize(current_tier, request) {
+                                    Ok(grant) => grant,
+                                    Err(_) => return Ok(StreamEnd::error(Code::PermissionDenied)),
+                                };
+                                let result = match (&grant.request, &mut resource) {
                                     (Request::StreamResize { stream_id: target, cols, rows }, Resource::Terminal(session)) if *target == stream_id => {
                                         match terminal::validate_size(*cols, *rows) {
                                             Ok(()) => terminal_input(&session.owner, TerminalInput::Resize { columns: *cols, rows: *rows }).await,
@@ -1085,7 +1060,7 @@ impl LocalApiServer {
                                     }
                                     _ => Err(invalid("only resize or close for this stream is allowed")),
                                 };
-                                let close = matches!(request, Request::StreamClose { stream_id: target } if target == stream_id);
+                                let close = matches!(grant.request, Request::StreamClose { stream_id: target } if target == stream_id);
                                 let failure = result.as_ref().err().map(|Failure(code, _)| *code);
                                 respond(stream, request_id, result.map(|()| Response::Ok).unwrap_or_else(Response::from)).await?;
                                 if close && let Some(code) = failure {
@@ -1178,7 +1153,7 @@ impl LocalApiServer {
                     ));
                 }
                 let peer = commands::resolve(client, peer).await?;
-                let address = NodeAddress::new(commands::endpoint(peer)?);
+                let address = iroh::EndpointAddr::new(commands::endpoint(peer)?);
                 let (workspace, guard) = match workspace {
                     Some(workspace) => {
                         terminal::validate_workspace(workspace)

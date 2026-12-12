@@ -78,9 +78,9 @@ use windows_sys::{
 };
 
 use super::{
-    AppliedConfig, BoxFuture, HostInterface, HostInterfaces, HostRoute, PhysicalSubnetInfo,
-    TunAddressConfig, TunApplied, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute,
-    WINTUN_DLL_SHA256, bump_roaming, closed, overlay_description, overlay_name,
+    AppliedConfig, BoxFuture, HostInterface, HostInterfaces, HostRoute, TunAddressConfig,
+    TunApplied, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, WINTUN_DLL_SHA256,
+    bump_roaming, closed, overlay_description, overlay_name,
 };
 
 const SESSION_CAPACITY: u32 = 0x400000;
@@ -1601,10 +1601,6 @@ impl TunDriver for WindowsWintun {
 
     fn host_network_inventory(&self) -> Result<super::HostNetworkInventory, super::TunError> {
         Ok(super::inventory_from_links(self.host_interfaces()?))
-    }
-
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>> {
-        Ok(super::physical_subnets(&self.host_interfaces()?))
     }
 
     fn guarantees_physical_precedence(&self) -> bool {

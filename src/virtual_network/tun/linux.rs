@@ -16,9 +16,9 @@ use tokio::{
 };
 
 use super::{
-    AppliedConfig, BoxFuture, HostInterface, HostInterfaces, PhysicalSubnetInfo, TunAddressConfig,
-    TunApplied, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, bump_roaming, closed,
-    overlay_name, register_fd,
+    AppliedConfig, BoxFuture, HostInterface, HostInterfaces, TunAddressConfig, TunApplied,
+    TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, bump_roaming, closed, overlay_name,
+    register_fd,
 };
 
 const TUN_DEVICE: &CStr = c"/dev/net/tun";
@@ -387,10 +387,6 @@ impl TunDriver for LinuxTun {
 
     fn host_network_inventory(&self) -> Result<super::HostNetworkInventory, super::TunError> {
         Ok(super::inventory_from_links(self.host_interfaces()?))
-    }
-
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>> {
-        Ok(super::physical_subnets(&self.host_interfaces()?))
     }
 
     fn guarantees_physical_precedence(&self) -> bool {

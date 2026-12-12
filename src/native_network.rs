@@ -14,9 +14,8 @@ use std::sync::{Arc, OnceLock};
 
 use iroh::endpoint::{Builder, RestrictedEndpoint, presets};
 use iroh::{Endpoint, SecretKey};
-use p2panda_auth::group::{GroupAction, GroupMember};
-use p2panda_auth::{Access, GroupsExtensionArgs};
-use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
+use p2panda_auth::Access;
+use p2panda_core::{Hash, SigningKey, VerifyingKey};
 use thiserror::Error;
 
 use crate::admission_gate::AdmissionGate;
@@ -24,7 +23,7 @@ use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::device_name::{DeviceAlias, DeviceNames, DeviceNaming};
 pub use crate::endpoint_crypto::{prefer_product_cipher, tls256_provider};
 use crate::genesis_recovery::GenesisCredential;
-use crate::management_auth::{ManagementExtension, NetworkAnchor};
+use crate::management_auth::NetworkAnchor;
 use crate::management_recovery::RecoveryBinding;
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::manual_admission::{JoinBinding, ManualInvitation};
@@ -445,35 +444,8 @@ impl NativeNetwork {
         let node_key = SigningKey::generate();
         let root = SigningKey::generate();
         let admission_secret = AdmissionSecret::generate();
-        let header = Header::<ManagementExtension>::builder()
-            .build(
-                &root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: rand::random(),
-                    group: GroupsExtensionArgs {
-                        group_id: root.verifying_key(),
-                        action: GroupAction::Create {
-                            initial_members: vec![
-                                (
-                                    GroupMember::Individual(root.verifying_key()),
-                                    Access::manage(),
-                                ),
-                                (
-                                    GroupMember::Individual(node_key.verifying_key()),
-                                    Access::manage(),
-                                ),
-                            ],
-                        },
-                        dependencies: vec![],
-                    },
-                },
-            )
-            .encode();
-        let anchor = NetworkAnchor {
-            root: root.verifying_key(),
-            genesis: Hash::digest(&header),
-        };
+        let (anchor, create) =
+            ManagementRecord::create(&root, node_key.verifying_key()).map_err(StoreError::from)?;
         CredentialFile::NodeKey.write(path, node_key.as_bytes(), false)?;
         CredentialFile::GenesisCredential.write(
             path,
@@ -484,7 +456,6 @@ impl NativeNetwork {
         CredentialFile::AdmissionSecret.write(path, admission_secret.saved_bytes(), false)?;
         let mut store = open_new_staging_store(path, anchor).await?;
         let result = async {
-            let create = ManagementRecord::new(header, None);
             store.ingest(&create).await?;
             if store.apply_ready().await? != 1
                 || store.nodes() != vec![(node_key.verifying_key(), Access::manage())]
@@ -1327,10 +1298,15 @@ impl NativeNetwork {
         header: &[u8],
         body: Option<&[u8]>,
     ) -> Result<Hash, NodeError> {
-        let id = self
-            .store
-            .ingest(&ManagementRecord::new(header.to_vec(), body))
-            .await?;
+        self.commit_management_record(ManagementRecord::new(header.to_vec(), body))
+            .await
+    }
+
+    pub(crate) async fn commit_management_record(
+        &mut self,
+        record: ManagementRecord,
+    ) -> Result<Hash, NodeError> {
+        let id = self.store.ingest(&record).await?;
         self.store.apply_ready().await?;
         if self.store.get_record(id).await?.is_none() {
             return Err(NodeError::NotApplied);

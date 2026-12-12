@@ -194,8 +194,6 @@ pub trait TunDriver: Send + Sync {
     fn is_active(&self) -> bool {
         true
     }
-    /// Query the current physical IPv4 exits before publishing a local subnet.
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>>;
     /// Read all host network fields from one inventory for this reconciliation.
     fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError>;
     /// Whether non-default physical routes take precedence over MioCube routes.
@@ -211,7 +209,6 @@ pub trait TunDriver: Send + Sync {
 
 #[derive(Debug)]
 pub struct HostNetworkInventory {
-    pub physical_subnets: Vec<PhysicalSubnetInfo>,
     /// Physical connected and routed prefixes of either family, for overlap checks.
     pub physical_prefixes: Vec<TunRoute>,
     /// Connected and routed prefixes of non-MioCube overlays (name, network, prefix length).
@@ -244,16 +241,20 @@ impl From<io::Error> for TunError {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn platform_links() -> io::Result<HostInterfaces> {
+    #[cfg(target_os = "linux")]
+    return linux::inventory();
+    #[cfg(windows)]
+    return windows::inventory();
+}
+
 /// Read the host tables independently of the TUN lifecycle.
 pub fn probe_host_network_inventory() -> Result<HostNetworkInventory, TunError> {
-    #[cfg(target_os = "linux")]
-    let links = linux::inventory()?;
     #[cfg(target_os = "android")]
     return Ok(android::inventory()?);
-    #[cfg(windows)]
-    let links = windows::inventory()?;
     #[cfg(any(target_os = "linux", windows))]
-    return Ok(inventory_from_links(links));
+    return Ok(inventory_from_links(platform_links()?));
     #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
     Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_PLATFORM).into())
 }
@@ -261,11 +262,18 @@ pub fn probe_host_network_inventory() -> Result<HostNetworkInventory, TunError> 
 #[cfg(any(target_os = "linux", windows))]
 fn inventory_from_links(links: HostInterfaces) -> HostNetworkInventory {
     HostNetworkInventory {
-        physical_subnets: physical_subnets(&links),
         physical_prefixes: physical_prefixes(&links),
         overlay_prefixes: overlay_interface_prefixes(&links),
-        local_ips: local_interface_ips(links),
+        local_ips: local_interface_ips(links).into_iter().collect(),
     }
+}
+
+/// Read candidate interfaces and self addresses from the same OS snapshot.
+/// This does not open a TUN or grant permission to use a candidate.
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn exit_interfaces() -> io::Result<(Vec<PhysicalSubnetInfo>, BTreeSet<IpAddr>)> {
+    let links = platform_links()?;
+    Ok((physical_subnets(&links), local_interface_ips(links)))
 }
 
 #[cfg(target_os = "linux")]
@@ -450,12 +458,10 @@ fn physical_prefixes(interfaces: &HostInterfaces) -> Vec<TunRoute> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn local_interface_ips(interfaces: HostInterfaces) -> Vec<IpAddr> {
+fn local_interface_ips(interfaces: HostInterfaces) -> BTreeSet<IpAddr> {
     interfaces
         .into_values()
         .flat_map(|link| link.addresses.into_iter().map(|(ip, _)| ip))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect()
 }
 
@@ -558,6 +564,20 @@ pub struct InMemoryTun {
     pub(super) fail_next_close: AtomicBool,
 }
 
+/// Test assembly only. Wrappers can supply the simulated host separately
+/// from their packet I/O and route configuration behavior.
+#[cfg(any(test, feature = "miocube-test-hooks"))]
+pub trait TestTun: TunDriver {
+    fn simulated_host(&self) -> &InMemoryTun;
+}
+
+#[cfg(any(test, feature = "miocube-test-hooks"))]
+impl TestTun for InMemoryTun {
+    fn simulated_host(&self) -> &InMemoryTun {
+        self
+    }
+}
+
 pub struct InMemoryTunController {
     shared: Arc<MemoryTun>,
 }
@@ -567,12 +587,12 @@ struct MemoryTun {
     outbound_ready: Notify,
     inbound_ready: Notify,
     physical_precedence: AtomicBool,
+    interfaces: Arc<Mutex<Vec<PhysicalSubnetInfo>>>,
 }
 
 struct MemoryState {
     roaming: watch::Sender<u64>,
     applied: AppliedConfig,
-    physical: Vec<PhysicalSubnetInfo>,
     outbound: VecDeque<Vec<u8>>,
     inbound: VecDeque<Vec<u8>>,
 }
@@ -635,13 +655,13 @@ impl InMemoryTun {
             state: Mutex::new(Some(MemoryState {
                 roaming: watch::channel(0).0,
                 applied: AppliedConfig::default(),
-                physical: Vec::new(),
                 outbound: VecDeque::new(),
                 inbound: VecDeque::new(),
             })),
             outbound_ready: Notify::new(),
             inbound_ready: Notify::new(),
             physical_precedence: AtomicBool::new(true),
+            interfaces: Arc::default(),
         });
         (
             Self {
@@ -658,6 +678,11 @@ impl InMemoryTun {
             },
             InMemoryTunController { shared },
         )
+    }
+
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
+    pub(super) fn interfaces(&self) -> Arc<Mutex<Vec<PhysicalSubnetInfo>>> {
+        self.shared.interfaces.clone()
     }
 
     pub fn set_guarantees_physical_precedence(&self, guarantees: bool) {
@@ -712,7 +737,7 @@ impl InMemoryTunController {
         let roaming = {
             let mut state = self.shared.state.lock().unwrap();
             let state = state.as_mut().ok_or_else(closed)?;
-            state.physical = subnets;
+            *self.shared.interfaces.lock().unwrap() = subnets;
             state.roaming.clone()
         };
         bump_roaming(&roaming);
@@ -772,16 +797,11 @@ impl TunDriver for InMemoryTun {
         })
     }
 
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>> {
-        let state = self.shared.state.lock().unwrap();
-        Ok(state.as_ref().ok_or_else(closed)?.physical.clone())
-    }
-
     fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError> {
         let state = self.shared.state.lock().unwrap();
-        let physical = &state.as_ref().ok_or_else(closed)?.physical;
+        state.as_ref().ok_or_else(closed)?;
+        let physical = self.shared.interfaces.lock().unwrap();
         Ok(HostNetworkInventory {
-            physical_subnets: physical.clone(),
             physical_prefixes: physical.iter().map(|s| TunRoute::V4(s.cidr)).collect(),
             overlay_prefixes: Vec::new(),
             local_ips: physical.iter().map(|s| IpAddr::V4(s.local_ip)).collect(),
@@ -860,6 +880,40 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[test]
+    fn platform_exit_requires_a_real_interface_and_source_without_opening_a_tun() {
+        use crate::virtual_network::lan_forward::{LanInterfaceBinding, probe_binding};
+
+        // Use the OS loopback device only to exercise the platform socket
+        // binding code. Loopback must never appear in the publication list.
+        let links = platform_links().unwrap();
+        let link = links
+            .values()
+            .find(|link| {
+                link.loopback
+                    && link
+                        .addresses
+                        .iter()
+                        .any(|(ip, _)| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            })
+            .unwrap();
+        assert!(
+            physical_subnets(&links)
+                .iter()
+                .all(|p| p.interface_index != link.index)
+        );
+        let mut pin = LanInterfaceBinding {
+            interface_name: link.name.clone(),
+            interface_index: link.index,
+            local_ip: Ipv4Addr::LOCALHOST,
+            subnet: "127.0.0.0/8".parse().unwrap(),
+        };
+        probe_binding(&pin).unwrap();
+        pin.interface_index = 0;
+        assert!(probe_binding(&pin).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
     fn physical_prefixes_include_gateway_routes_and_keep_overlays_separate() {
         let lan_ip = Ipv4Addr::new(192, 168, 63, 2);
         let gateway_route = Ipv4Addr::new(172, 20, 0, 0);
@@ -900,21 +954,17 @@ mod tests {
         };
         let interfaces = HostInterfaces::from([(1, lan), (2, tailscale)]);
         let v4 = Ipv4Cidr::new(gateway_route, 16).unwrap();
+        let exits = physical_subnets(&interfaces);
         let inventory = inventory_from_links(interfaces);
         let prefixes = inventory.physical_prefixes;
         assert_eq!(prefixes.len(), 3);
         assert!(prefixes.contains(&TunRoute::V4(Ipv4Cidr::new(lan_ip, 24).unwrap())));
         assert!(prefixes.contains(&TunRoute::V4(v4)));
         assert!(prefixes.contains(&TunRoute::V6("2001:db8:20::/64".parse().unwrap())));
-        assert!(
-            inventory
-                .physical_subnets
-                .iter()
-                .any(|entry| entry.cidr == v4
-                    && entry.local_ip == lan_ip
-                    && !entry.on_link
-                    && entry.metric == 10)
-        );
+        assert!(exits.iter().any(|entry| entry.cidr == v4
+            && entry.local_ip == lan_ip
+            && !entry.on_link
+            && entry.metric == 10));
         assert_eq!(
             inventory.local_ips,
             [IpAddr::V4(Ipv4Addr::new(100, 99, 0, 2)), IpAddr::V4(lan_ip)]
@@ -1080,8 +1130,7 @@ mod tests {
         roaming.changed().await.unwrap();
         assert_eq!(*roaming.borrow_and_update(), 1);
         let snapshot = tun.host_network_inventory().unwrap();
-        assert_eq!(tun.physical_subnets().unwrap(), snapshot.physical_subnets);
-        assert_eq!(snapshot.physical_subnets, [physical]);
+        assert_eq!(*tun.interfaces().lock().unwrap(), [physical]);
         assert_eq!(snapshot.physical_prefixes, [TunRoute::V4(cidr)]);
         assert_eq!(snapshot.local_ips, [IpAddr::V4(ip)]);
         assert!(snapshot.overlay_prefixes.is_empty());
@@ -1122,10 +1171,6 @@ mod tests {
             tun.host_network_inventory(),
             Err(TunError::InventoryFatal(error)) if error.kind() == io::ErrorKind::BrokenPipe
         ));
-        assert_eq!(
-            tun.physical_subnets().unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
         assert!(host.installed_routes().is_empty());
         assert_eq!(host.configured_addresses(), TunAddressConfig::default());
         assert_eq!(

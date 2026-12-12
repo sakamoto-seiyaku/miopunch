@@ -1,9 +1,11 @@
 //! Pair each carrier attempt and admit replacements to the original business channel.
-use std::io;
-
-use iroh::endpoint::{Connection, MemberConnection, MemberStream, RecvStream, SendStream};
+use iroh::endpoint::{
+    Connection, MemberConnection, MemberStream, MemberStreamLease, RecvStream, SendStream,
+    StreamControl, StreamId, VarInt,
+};
 use std::{
     collections::BTreeMap,
+    io,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +14,7 @@ use crate::{
     data_stream::DataStream,
     forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
     member_service::MemberService,
+    transport_flow::{self, FlowEnd},
 };
 
 pub(crate) const END_CHANNEL: u32 = 1;
@@ -20,15 +23,19 @@ pub(crate) const RECOVERY_EXPIRED: u32 = 3;
 
 /// Fence both halves before dropping QUIC streams: a dropped SendStream
 /// would otherwise send FIN, even when the carrier never finished opening.
-pub struct CarrierFence {
-    pub(crate) data: iroh::endpoint::StreamControl,
-    pub(crate) control: iroh::endpoint::StreamControl,
+pub(crate) struct CarrierFence {
+    pub(crate) data: StreamControl,
+    pub(crate) control: StreamControl,
     drop_code: Option<u32>,
 }
 
 impl CarrierFence {
-    pub fn new(data: iroh::endpoint::StreamControl, control: iroh::endpoint::StreamControl, code: u32) -> Self {
-        Self { data, control, drop_code: Some(code) }
+    fn new(data: StreamControl, control: StreamControl, code: u32) -> Self {
+        Self {
+            data,
+            control,
+            drop_code: Some(code),
+        }
     }
 
     pub(crate) fn abort(&mut self, code: u32) {
@@ -37,7 +44,7 @@ impl CarrierFence {
         self.disarm();
     }
 
-    pub fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.drop_code = None;
     }
 }
@@ -51,12 +58,12 @@ impl Drop for CarrierFence {
 }
 
 struct OpeningStreamFence {
-    stream: iroh::endpoint::StreamControl,
+    stream: StreamControl,
     drop_code: Option<u32>,
 }
 
 impl OpeningStreamFence {
-    fn new(stream: iroh::endpoint::StreamControl, code: u32) -> Self {
+    fn new(stream: StreamControl, code: u32) -> Self {
         Self {
             stream,
             drop_code: Some(code),
@@ -76,30 +83,114 @@ impl Drop for OpeningStreamFence {
     }
 }
 
-pub struct ChannelStream {
-    // Drop the fence before the streams, including during Open/Ready.
-    pub(crate) fence: CarrierFence,
-    pub data: (SendStream, RecvStream),
-    pub control: DataStream,
-    pub attempt: Attempt,
+/// The host can observe or stop this pair, but cannot take its streams,
+/// prolong the activity lease, or close the shared member session.
+#[derive(Debug)]
+pub struct ChannelHandle {
+    member: MemberConnection,
+    data: StreamControl,
+    control: StreamControl,
+    data_id: StreamId,
+    control_id: u64,
 }
 
-impl ChannelStream {
-    pub fn new(
-        data: (SendStream, RecvStream),
-        control: DataStream,
-        attempt: Attempt,
-    ) -> Self {
-        let fence = CarrierFence::new(data.0.control(), control.quic_control(), END_CHANNEL);
-        Self { fence, data, control, attempt }
+impl ChannelHandle {
+    pub fn data_id(&self) -> StreamId {
+        self.data_id
     }
 
-    pub async fn finish_open(
-        mut self,
-        ready: crate::forwarding::ChannelReady,
-    ) -> io::Result<()> {
-        use crate::forwarding::ChannelReady;
+    pub fn control_id(&self) -> u64 {
+        self.control_id
+    }
 
+    pub fn abort(&self, code: VarInt) {
+        // Zero means an unclassified transport loss on the paired wire.
+        let code = if code == 0u32.into() {
+            END_CHANNEL.into()
+        } else {
+            code
+        };
+        self.control.abort(code);
+        self.data.abort(code);
+    }
+
+    pub fn peer_stop(&self) -> Option<u64> {
+        transport_flow::peer_stop(&self.data, Some(&self.control))
+    }
+
+    pub async fn end(&self) -> FlowEnd {
+        transport_flow::observe_end(&self.member, &self.data, Some(&self.control)).await
+    }
+
+    pub async fn wait_for_drain(&self) {
+        let _ = self.data.stopped().await;
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
+    pub fn interrupt_control(&self) {
+        self.control.abort(REPLACE_CARRIER.into());
+    }
+}
+
+/// Only the Open envelope is available outside the core. The byte pump
+/// consumes both streams together after Ready.
+pub struct OpenControl(DataStream);
+
+impl OpenControl {
+    pub async fn read_control<T: serde::de::DeserializeOwned>(&mut self) -> io::Result<T> {
+        self.0.read_control().await
+    }
+
+    pub(crate) async fn write_control(&mut self, value: &impl serde::Serialize) -> io::Result<()> {
+        self.0.write_control(value).await
+    }
+
+    pub(crate) fn into_quic_parts(self) -> (SendStream, RecvStream) {
+        self.0.into_quic_parts()
+    }
+}
+
+/// One carrier attempt. The physical origin is authenticated anew even on
+/// resume; the retained slot, not the new carrier, owns the logical origin.
+pub struct BoundChannel {
+    // Drop the fence before the streams, including during Open/Ready.
+    pub(crate) fence: CarrierFence,
+    pub(crate) data: (SendStream, RecvStream),
+    pub control: OpenControl,
+    pub attempt: Attempt,
+    actual: ChannelOrigin,
+    // Scoped terminal streams have no member activity.
+    _activity: Option<(MemberStreamLease, MemberStreamLease)>,
+}
+
+pub use BoundChannel as ChannelStream;
+
+impl BoundChannel {
+    pub async fn open_member(
+        connection: &MemberConnection,
+        service: MemberService,
+        previous: Option<&ChannelRequest>,
+    ) -> io::Result<(ChannelHandle, Self, ChannelRequest)> {
+        let (pair, request) = MemberPair::open(connection, service, previous).await?;
+        let (handle, channel) = pair.bind(connection);
+        Ok((handle, channel, request))
+    }
+
+    pub fn carrier_origin(&self) -> ChannelOrigin {
+        self.actual.clone()
+    }
+
+    pub fn open_slot<T>(
+        &self,
+        request: &ChannelRequest,
+    ) -> Result<(ReplacementSlot<T>, mpsc::Receiver<T>), ChannelReady> {
+        self.attempt
+            .matches(request)
+            .map_err(|_| ChannelReady::OpenOutcomeUnknown)?;
+        ReplacementSlot::open(self.carrier_origin(), request)
+    }
+
+    pub async fn finish_open(mut self, ready: ChannelReady) -> io::Result<()> {
         let code = if matches!(ready, ChannelReady::Connected { attached: false }) {
             REPLACE_CARRIER
         } else {
@@ -114,7 +205,8 @@ impl ChannelStream {
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;
             Ok(())
-        }.await;
+        }
+        .await;
         if drained.is_err() {
             self.fence.abort(code);
         } else {
@@ -132,11 +224,16 @@ impl ChannelStream {
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
         self.open(
-            &crate::forwarding::MemberTcpOpen { target, channel: request.clone(), mode },
+            &crate::forwarding::MemberTcpOpen {
+                target,
+                channel: request.clone(),
+                mode,
+            },
             deadline,
             "original business channel ended",
             "forward opening rejected",
-        ).await
+        )
+        .await
     }
 
     pub async fn open_terminal(
@@ -144,7 +241,13 @@ impl ChannelStream {
         request: &crate::terminal::TerminalRequest,
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
-        self.open(request, deadline, "original terminal attachment ended", "terminal attachment rejected").await
+        self.open(
+            request,
+            deadline,
+            "original terminal attachment ended",
+            "terminal attachment rejected",
+        )
+        .await
     }
 
     pub(crate) async fn open_file(
@@ -152,7 +255,13 @@ impl ChannelStream {
         request: &crate::file_transfer::channel::Open,
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
-        self.open(request, deadline, "original file channel ended", "file channel rejected").await
+        self.open(
+            request,
+            deadline,
+            "original file channel ended",
+            "file channel rejected",
+        )
+        .await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -192,12 +301,21 @@ impl ChannelStream {
         ended: &'static str,
         rejected: &'static str,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
-        use crate::business_channel::{OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, RecoveryExpired, opening_io};
-        use crate::forwarding::ChannelReady;
+        use crate::business_channel::{
+            OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, RecoveryExpired, opening_io,
+        };
 
         let handshake = async {
-            self.control.write_control(request).await.map_err(opening_io)?;
-            match self.control.read_control::<ChannelReady>().await.map_err(opening_io)? {
+            self.control
+                .write_control(request)
+                .await
+                .map_err(opening_io)?;
+            match self
+                .control
+                .read_control::<ChannelReady>()
+                .await
+                .map_err(opening_io)?
+            {
                 ChannelReady::Connected { attached: true } => Ok(()),
                 ChannelReady::Connected { attached: false } => {
                     Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into())
@@ -205,17 +323,18 @@ impl ChannelStream {
                 ChannelReady::Ended => Err(ended.into()),
                 ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
                 ChannelReady::Busy => Err(OpenBusy.into()),
-                ChannelReady::Rejected => Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    rejected,
-                ).into()),
+                ChannelReady::Rejected => {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, rejected).into())
+                }
             }
         };
         let result: Result<(), crate::business_channel::ChannelFailure> = match deadline {
             Some(deadline) => n0_future::time::timeout(
                 deadline.saturating_duration_since(n0_future::time::Instant::now()),
                 handshake,
-            ).await.unwrap_or_else(|_| Err(RecoveryExpired.into())),
+            )
+            .await
+            .unwrap_or_else(|_| Err(RecoveryExpired.into())),
             None => handshake.await,
         };
         match result {
@@ -235,6 +354,7 @@ impl ChannelStream {
 /// Retained by one authorized business object across paired carrier attempts.
 /// The caller looks up that object and checks its business identity before reserving.
 pub struct ReplacementSlot<T> {
+    id: String,
     origin: ChannelOrigin,
     generation: u64,
     sender: mpsc::Sender<T>,
@@ -261,12 +381,13 @@ impl<T> ReplacementSlot<T> {
         actual: ChannelOrigin,
         request: &ChannelRequest,
     ) -> Result<(Self, mpsc::Receiver<T>), ChannelReady> {
-        if request.resume || actual != request.origin {
+        if request.resume || request.generation != 0 || actual != request.origin {
             return Err(ChannelReady::OpenOutcomeUnknown);
         }
         let (sender, receiver) = mpsc::channel(1);
         Ok((
             Self {
+                id: request.id.clone(),
                 origin: actual,
                 generation: request.generation,
                 sender,
@@ -282,7 +403,7 @@ impl<T> ReplacementSlot<T> {
         request: &ChannelRequest,
         refusal: Option<ChannelReady>,
     ) -> Result<mpsc::OwnedPermit<T>, ReplacementDenied> {
-        if self.origin != request.origin {
+        if self.id != request.id || self.origin != request.origin {
             return Err(ReplacementDenied::Reply(ChannelReady::Rejected));
         }
         if let Some(ready) = refusal {
@@ -376,18 +497,10 @@ pub async fn open_scoped_terminal(
     let (mut send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
     let fence = CarrierFence::new(send.control(), control.quic_control(), END_CHANNEL);
     control_fence.disarm();
+    let actual = carrier_origin(connection, MemberService::TerminalChannel, send.id())?;
     let request = match previous {
         Some(previous) => previous.next_attempt()?,
-        None => {
-            let mut connection_id = [0; 32];
-            connection
-                .export_keying_material(&mut connection_id, b"miocube-terminal-open", &[])
-                .map_err(|_| io::Error::other("terminal origin unavailable"))?;
-            ChannelRequest::new(ChannelOrigin {
-                connection: connection_id,
-                stream: send.id().into(),
-            })
-        }
+        None => ChannelRequest::new(actual.clone()),
     };
     let attempt = Attempt::from_request(&request)?;
     attempt.write(&mut send).await?;
@@ -395,8 +508,10 @@ pub async fn open_scoped_terminal(
         ChannelStream {
             fence,
             data: (send, recv),
-            control,
+            control: OpenControl(control),
             attempt,
+            actual,
+            _activity: None,
         },
         request,
     ))
@@ -414,57 +529,83 @@ pub async fn accept_scoped_terminal(
     control_fence.disarm();
     let attempt = Attempt::read(&mut recv).await?;
     attempt.matches(request)?;
+    let actual = carrier_origin(connection, MemberService::TerminalChannel, send.id())?;
     Ok(ChannelStream {
         fence,
         data: (send, recv),
-        control,
+        control: OpenControl(control),
         attempt,
+        actual,
+        _activity: None,
     })
 }
 
-pub struct MemberPair {
-    pub data: MemberStream,
-    pub control: MemberStream,
-    pub attempt: Attempt,
+fn carrier_origin(
+    connection: &Connection,
+    service: MemberService,
+    stream: StreamId,
+) -> io::Result<ChannelOrigin> {
+    let label: &[u8] = match service {
+        MemberService::TerminalChannel => b"miocube-terminal-open",
+        MemberService::TcpChannel => b"miocube-forward-open",
+        MemberService::FileChannel => b"miocube-file-open",
+        MemberService::LinkThroughputChannel => b"miocube-link-throughput-open",
+        MemberService::ClipboardFileChannel => b"miocube-clipboard-file-open",
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let mut origin = [0; 32];
+    connection
+        .export_keying_material(&mut origin, label, &[])
+        .map_err(|_| io::Error::other("business channel origin unavailable"))?;
+    Ok(ChannelOrigin {
+        connection: origin,
+        stream: stream.into(),
+    })
+}
+
+pub(crate) struct MemberPair {
+    pub(crate) data: MemberStream,
+    pub(crate) control: MemberStream,
+    attempt: Attempt,
+    actual: ChannelOrigin,
 }
 
 impl MemberPair {
-    pub fn origin(
-        connection: &MemberConnection,
-        service: MemberService,
-        stream: u64,
-    ) -> io::Result<ChannelOrigin> {
-        let label: &[u8] = match service {
-            MemberService::TerminalChannel => b"miocube-terminal-open",
-            MemberService::TcpChannel => b"miocube-forward-open",
-            MemberService::FileChannel => b"miocube-file-open",
-            MemberService::LinkThroughputChannel => b"miocube-link-throughput-open",
-            MemberService::ClipboardFileChannel => b"miocube-clipboard-file-open",
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
+    fn bind(self, member: &MemberConnection) -> (ChannelHandle, BoundChannel) {
+        // Arm before either into_parts disarms its opening fence. There is
+        // no await or fallible work while transferring the streams and leases.
+        let fence = CarrierFence::new(self.data.control(), self.control.control(), END_CHANNEL);
+        let (send, recv, data_lease) = self.data.into_parts();
+        let (writer, reader, control_lease) = self.control.into_parts();
+        let handle = ChannelHandle {
+            member: member.clone(),
+            data: fence.data.clone(),
+            control: fence.control.clone(),
+            data_id: send.id(),
+            control_id: writer.id().into(),
         };
-        let mut origin = [0; 32];
-        connection
-            .export_keying_material(&mut origin, label, &[])
-            .map_err(|_| io::Error::other("business channel origin unavailable"))?;
-        Ok(ChannelOrigin {
-            connection: origin,
-            stream,
-        })
+        let channel = BoundChannel {
+            fence,
+            data: (send, recv),
+            control: OpenControl(DataStream::from_parts(writer, reader)),
+            attempt: self.attempt,
+            actual: self.actual,
+            _activity: Some((data_lease, control_lease)),
+        };
+        (handle, channel)
     }
 
-    pub async fn open(
+    pub(crate) async fn open(
         connection: &MemberConnection,
         service: MemberService,
         previous: Option<&ChannelRequest>,
     ) -> io::Result<(Self, ChannelRequest)> {
-        let mut data = connection
-            .open_paired_data(service.send_priority())
-            .await?;
+        let mut data = connection.open_paired_data(service.send_priority()).await?;
         data.fence_opening(REPLACE_CARRIER.into());
-        let (send, _) = data.streams();
+        let actual = carrier_origin(connection.connection(), service, data.streams().0.id())?;
         let request = match previous {
             Some(request) => request.next_attempt()?,
-            None => ChannelRequest::new(Self::origin(connection, service, send.id().into())?),
+            None => ChannelRequest::new(actual.clone()),
         };
         let attempt = Attempt::from_request(&request)?;
         data.claim_paired_business(service as u8, attempt.id)?;
@@ -492,6 +633,7 @@ impl MemberPair {
                 data,
                 control,
                 attempt,
+                actual,
             },
             request,
         ))
@@ -506,8 +648,10 @@ pub use pairing_fault::PairingFault;
 
 /// First halves are tied to the incoming handler's deadline. A registry is
 /// scoped to one authenticated member connection, not to the node or peer.
-#[derive(Default)]
-pub struct Pairings(Mutex<BTreeMap<(u8, Attempt), Waiting>>);
+pub struct Pairings {
+    connection: MemberConnection,
+    waiting: Mutex<BTreeMap<(u8, Attempt), Waiting>>,
+}
 struct Waiting {
     control: bool,
     token: Arc<()>,
@@ -515,12 +659,20 @@ struct Waiting {
 }
 
 impl Pairings {
+    pub fn new(connection: &MemberConnection) -> Self {
+        Self {
+            connection: connection.clone(),
+            waiting: Mutex::default(),
+        }
+    }
+
     pub async fn match_stream(
         &self,
         service: MemberService,
         mut stream: MemberStream,
-        #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))] fault: &PairingFault,
-    ) -> io::Result<Option<MemberPair>> {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
+        fault: &PairingFault,
+    ) -> io::Result<Option<(ChannelHandle, BoundChannel)>> {
         let attempt = Attempt::read(stream.streams().1).await?;
         let key = (service as u8, attempt);
         let control = stream.is_business_control();
@@ -530,7 +682,7 @@ impl Pairings {
         }
         let token = Arc::new(());
         let partner = {
-            let mut waiting = self.0.lock().unwrap();
+            let mut waiting = self.waiting.lock().unwrap();
             if let Some(first) = waiting.get(&key) {
                 if first.control == control {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -583,12 +735,17 @@ impl Pairings {
         } else {
             (stream, other)
         };
+        let actual = carrier_origin(self.connection.connection(), service, data.streams().0.id())?;
         data.claim_paired_business(service as u8, attempt.id)?;
-        Ok(Some(MemberPair {
-            data,
-            control,
-            attempt,
-        }))
+        Ok(Some(
+            MemberPair {
+                data,
+                control,
+                attempt,
+                actual,
+            }
+            .bind(&self.connection),
+        ))
     }
 }
 
@@ -599,13 +756,213 @@ struct Pending<'a> {
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        let mut waiting = self.owner.0.lock().unwrap();
+        let mut waiting = self.owner.waiting.lock().unwrap();
         if waiting
             .get(&self.key)
             .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
         {
             waiting.remove(&self.key);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod bound_tests {
+    use super::*;
+    use crate::member_service::{serve_ping, tests::pair_with_receive_window};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    const IO: Duration = Duration::from_secs(3);
+
+    async fn accept(member: &MemberConnection, expected: MemberService) -> MemberStream {
+        let incoming = member.incoming_bi().await.unwrap();
+        let (service, stream) = MemberService::accept(incoming, IO).await.unwrap();
+        assert_eq!(service, expected);
+        stream
+    }
+
+    async fn bind(
+        pairs: &Pairings,
+        service: MemberService,
+        stream: MemberStream,
+    ) -> Option<(ChannelHandle, BoundChannel)> {
+        pairs
+            .match_stream(
+                service,
+                stream,
+                #[cfg(feature = "nat-lab-test-hooks")]
+                &PairingFault::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn receive(
+        pairs: &Pairings,
+        remote: &MemberConnection,
+        service: MemberService,
+    ) -> (ChannelHandle, BoundChannel) {
+        let first = accept(remote, service).await;
+        let second = accept(remote, service).await;
+        let (a, b) = tokio::join!(bind(pairs, service, first), bind(pairs, service, second));
+        a.xor(b).expect("one delivery per attempt")
+    }
+
+    async fn ping(local: &MemberConnection, remote: &MemberConnection) {
+        tokio::join!(
+            async {
+                let mut ping = MemberService::Ping.open(local).await.unwrap();
+                let (send, recv) = ping.streams();
+                send.write_all(b"PING").await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(64).await.unwrap(), b"PONG");
+            },
+            async {
+                let ping = accept(remote, MemberService::Ping).await;
+                serve_ping(ping, IO).await.unwrap();
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn both_ends_bind_one_business_across_attempts_and_release_it_before_handles() {
+        let (client, server, local, remote) = pair_with_receive_window(None).await;
+        timeout(IO, async {
+            let pairs = Pairings::new(&remote);
+            for service in [
+                MemberService::FileChannel,
+                MemberService::ClipboardFileChannel,
+                MemberService::TcpChannel,
+                MemberService::TerminalChannel,
+            ] {
+                let (out, first, request) = BoundChannel::open_member(&local, service, None)
+                    .await
+                    .unwrap();
+                let (peer, accepted) = receive(&pairs, &remote, service).await;
+                assert_eq!(out.data_id(), peer.data_id());
+                assert_eq!(out.control_id(), peer.control_id());
+                assert_eq!(first.carrier_origin(), request.origin);
+                assert_eq!(accepted.carrier_origin(), request.origin);
+                let mut forged = request.clone();
+                forged.origin.connection[0] ^= 1;
+                assert!(matches!(
+                    accepted.open_slot::<()>(&forged),
+                    Err(ChannelReady::OpenOutcomeUnknown)
+                ));
+                forged.origin = request.origin.clone();
+                forged.origin.stream ^= 4;
+                assert!(matches!(
+                    accepted.open_slot::<()>(&forged),
+                    Err(ChannelReady::OpenOutcomeUnknown)
+                ));
+                let (mut slot, mut incoming) = accepted.open_slot(&request).unwrap();
+
+                let (next_handle, next, retry) =
+                    BoundChannel::open_member(&local, service, Some(&request))
+                        .await
+                        .unwrap();
+                let (next_peer, replacement) = receive(&pairs, &remote, service).await;
+                assert_eq!(local.test_business_holders(), (1, 2));
+                assert_eq!(remote.test_business_holders(), (1, 2));
+                assert_eq!(retry.origin, request.origin);
+                assert_eq!(next.carrier_origin(), replacement.carrier_origin());
+                assert_ne!(replacement.carrier_origin(), retry.origin);
+                assert!(replacement.attempt.matches(&request).is_err());
+                assert!(replacement.attempt.matches(&retry).is_ok());
+                assert!(matches!(
+                    replacement.open_slot::<()>(&retry),
+                    Err(ChannelReady::OpenOutcomeUnknown)
+                ));
+                let mut wrong = retry.clone();
+                wrong.id = hex::encode([0x42; 16]);
+                assert!(matches!(
+                    slot.reserve(&wrong, None),
+                    Err(ReplacementDenied::Reply(ChannelReady::Rejected))
+                ));
+                wrong.id = retry.id.clone();
+                wrong.origin = replacement.carrier_origin();
+                assert!(matches!(
+                    slot.reserve(&wrong, None),
+                    Err(ReplacementDenied::Reply(ChannelReady::Rejected))
+                ));
+                slot.reserve(&retry, None).unwrap().send(replacement);
+                assert!(matches!(
+                    slot.reserve(&retry, None),
+                    Err(ReplacementDenied::Duplicate)
+                ));
+                let replacement = incoming.try_recv().unwrap();
+                assert!(incoming.try_recv().is_err());
+
+                out.abort(REPLACE_CARRIER.into());
+                assert_eq!(peer.end().await, FlowEnd::PeerStop(REPLACE_CARRIER.into()));
+                drop((first, accepted));
+                assert_eq!(local.test_business_holders(), (1, 1));
+                assert_eq!(remote.test_business_holders(), (1, 1));
+                next_peer.abort(0u32.into());
+                assert_eq!(
+                    next_handle.end().await,
+                    FlowEnd::PeerStop(END_CHANNEL.into())
+                );
+                drop((next, replacement));
+                assert_eq!(local.test_business_holders(), (0, 0));
+                assert_eq!(remote.test_business_holders(), (0, 0));
+                drop((out, peer, next_handle, next_peer));
+            }
+            ping(&local, &remote).await;
+        })
+        .await
+        .unwrap();
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_unmatched_stream_resets_only_that_attempt() {
+        let (client, server, local, remote) = pair_with_receive_window(None).await;
+        timeout(IO, async {
+            let service = MemberService::FileChannel;
+            let pairs = Pairings::new(&remote);
+            let (handle, channel, request) = BoundChannel::open_member(&local, service, None)
+                .await
+                .unwrap();
+            let first = accept(&remote, service).await;
+            let delayed = accept(&remote, service).await;
+            assert!(
+                timeout(Duration::from_millis(50), bind(&pairs, service, first))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                handle.end().await,
+                FlowEnd::PeerStop(REPLACE_CARRIER.into())
+            );
+            drop((delayed, channel));
+
+            // The cancelled first Open never published an object. Even on
+            // this same session its retry cannot create one from scratch.
+            let (retry_handle, retry, request) =
+                BoundChannel::open_member(&local, service, Some(&request))
+                    .await
+                    .unwrap();
+            let (_peer, accepted) = receive(&pairs, &remote, service).await;
+            assert!(matches!(
+                accepted.open_slot::<()>(&request),
+                Err(ChannelReady::OpenOutcomeUnknown)
+            ));
+            // Drop before Ready with no explicit abort by either adapter.
+            drop(accepted);
+            assert_eq!(
+                retry_handle.end().await,
+                FlowEnd::PeerStop(END_CHANNEL.into())
+            );
+            drop(retry);
+            assert_eq!(local.test_business_holders(), (0, 0));
+            assert_eq!(remote.test_business_holders(), (0, 0));
+            ping(&local, &remote).await;
+        })
+        .await
+        .unwrap();
+        tokio::join!(client.close(), server.close());
     }
 }
 
@@ -618,23 +975,6 @@ mod replacement_tests {
             connection: [7; 32],
             stream: 3,
         })
-    }
-
-    #[test]
-    fn only_a_first_open_on_its_original_stream_can_create_the_slot() {
-        let first = original();
-        let other_stream = ChannelOrigin {
-            stream: 4,
-            ..first.origin.clone()
-        };
-        assert!(matches!(
-            ReplacementSlot::<()>::open(other_stream, &first),
-            Err(ChannelReady::OpenOutcomeUnknown)
-        ));
-        assert!(matches!(
-            ReplacementSlot::<()>::open(first.origin.clone(), &first.next_attempt().unwrap()),
-            Err(ChannelReady::OpenOutcomeUnknown)
-        ));
     }
 
     #[test]
@@ -720,13 +1060,10 @@ mod scoped_terminal_fence_tests {
             .await
             .expect("client bind");
         let addr = server.addr();
-        let (client_conn, server_conn) = tokio::join!(
-            client.connect(addr, TEST_ALPN),
-            async {
-                let incoming = server.accept().await.expect("incoming");
-                incoming.await
-            }
-        );
+        let (client_conn, server_conn) = tokio::join!(client.connect(addr, TEST_ALPN), async {
+            let incoming = server.accept().await.expect("incoming");
+            incoming.await
+        });
         (
             client,
             server,
@@ -752,10 +1089,11 @@ mod scoped_terminal_fence_tests {
         assert!(result.is_err());
 
         for _ in 0..2 {
-            let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(2), server_conn.accept_bi())
-                .await
-                .expect("peer should receive reset stream")
-                .expect("accept_bi");
+            let (_send, mut recv) =
+                tokio::time::timeout(Duration::from_secs(2), server_conn.accept_bi())
+                    .await
+                    .expect("peer should receive reset stream")
+                    .expect("accept_bi");
             let reset = tokio::time::timeout(Duration::from_secs(2), recv.received_reset())
                 .await
                 .expect("reset frame should arrive")
@@ -778,9 +1116,13 @@ mod scoped_terminal_fence_tests {
         // Case 1: Attempt mismatch during accept_scoped_terminal resets both streams.
         let (mut ctrl_send, mut ctrl_recv) = client_conn.open_bi().await.expect("open control");
         ctrl_send.write_all(&[1]).await.expect("prime control");
-        let (srv_ctrl_send, mut srv_ctrl_recv) = server_conn.accept_bi().await.expect("accept control");
+        let (srv_ctrl_send, mut srv_ctrl_recv) =
+            server_conn.accept_bi().await.expect("accept control");
         let mut prime = [0u8; 1];
-        srv_ctrl_recv.read_exact(&mut prime).await.expect("read control prime");
+        srv_ctrl_recv
+            .read_exact(&mut prime)
+            .await
+            .expect("read control prime");
         let srv_control = DataStream::from_parts(srv_ctrl_send, srv_ctrl_recv);
 
         let (mut data_send, mut data_recv) = client_conn.open_bi().await.expect("open data");
@@ -789,7 +1131,10 @@ mod scoped_terminal_fence_tests {
             generation: 0,
             resume: false,
         };
-        wrong_attempt.write(&mut data_send).await.expect("write mismatched attempt");
+        wrong_attempt
+            .write(&mut data_send)
+            .await
+            .expect("write mismatched attempt");
 
         let err = accept_scoped_terminal(&server_conn, srv_control, &expected)
             .await
@@ -814,19 +1159,29 @@ mod scoped_terminal_fence_tests {
         // Case 2: Cancellation while waiting to read Attempt resets both streams.
         let (mut ctrl_send2, mut ctrl_recv2) = client_conn.open_bi().await.expect("open control 2");
         ctrl_send2.write_all(&[2]).await.expect("prime control 2");
-        let (srv_ctrl_send2, mut srv_ctrl_recv2) = server_conn.accept_bi().await.expect("accept control 2");
-        srv_ctrl_recv2.read_exact(&mut prime).await.expect("read control prime 2");
+        let (srv_ctrl_send2, mut srv_ctrl_recv2) =
+            server_conn.accept_bi().await.expect("accept control 2");
+        srv_ctrl_recv2
+            .read_exact(&mut prime)
+            .await
+            .expect("read control prime 2");
         let srv_control2 = DataStream::from_parts(srv_ctrl_send2, srv_ctrl_recv2);
 
         let (mut data_send2, mut data_recv2) = client_conn.open_bi().await.expect("open data 2");
-        data_send2.write_all(&[0xAA]).await.expect("partial attempt byte");
+        data_send2
+            .write_all(&[0xAA])
+            .await
+            .expect("partial attempt byte");
 
         let timed_out = tokio::time::timeout(
             Duration::from_millis(50),
             accept_scoped_terminal(&server_conn, srv_control2, &expected),
         )
         .await;
-        assert!(timed_out.is_err(), "partial attempt should time out and cancel");
+        assert!(
+            timed_out.is_err(),
+            "partial attempt should time out and cancel"
+        );
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), data_recv2.received_reset())
                 .await

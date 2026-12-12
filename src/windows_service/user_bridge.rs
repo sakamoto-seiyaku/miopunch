@@ -60,15 +60,14 @@ use super::{
     },
     user_protocol::{
         DesktopInputStatusDto, FileReceiveFolderDto, FileShareStatusDto, FileTaskStatusDto,
-        MAX_PENDING_USER_RPCS, MemberLinksDto, MemberPingDto, MemberRoleDto,
-        ServiceClipboardSnapshot, ServiceDeviceDto, ServiceDiagnosticsSnapshot,
-        ServiceFilesSnapshot, ServiceJoinRequestDto, ServiceNodeStage, ServiceRuntimeSnapshot,
-        ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto, USER_CONTROL_EVENT_CAPACITY,
-        USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY, USER_VIEWER_VIDEO_CAPACITY,
-        UserControlEnvelope, UserControlEvent, UserControlRequest, UserControlResponse,
-        UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
-        UserViewerServerMessage, format_admission_request_id, map_admission_stage,
-        required_control_tier,
+        MAX_PENDING_USER_RPCS, MemberLinksDto, MemberPingDto, ServiceClipboardSnapshot,
+        ServiceDeviceDto, ServiceDiagnosticsSnapshot, ServiceFilesSnapshot, ServiceNodeStage,
+        ServiceRuntimeSnapshot, ServiceUiSnapshot, ThroughputResultDto, ThroughputSampleDto,
+        USER_CONTROL_EVENT_CAPACITY, USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY,
+        USER_VIEWER_VIDEO_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
+        UserControlResponse, UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
+        UserViewerServerMessage, format_admission_request_id, join_request_dto, member_role,
+        membership_stage, required_control_tier,
     },
 };
 #[cfg(windows)]
@@ -91,7 +90,7 @@ use crate::{
     manual_admission::AdmissionStage,
     native_client::{
         ClientError, ClientInvitation, DeviceAlias, NativeClient, NativeClientRuntime,
-        NativeHostCapabilities,
+        NativeHostCapabilities, ViewScope,
     },
     native_clipboard::ClipboardCapabilityProbe,
     native_pairing::NativePairing,
@@ -445,7 +444,7 @@ impl ProxiedViewerSession {
             audio_state: viewer.audio_state(),
             host_muted: viewer.host_muted(),
             codec: viewer.codec(),
-            encoder_backend: viewer.encoder_backend(),
+            encoder_name: viewer.encoder_name().map(str::to_owned),
             frame_size: viewer.frame_size(),
             displays: viewer.displays().clone(),
             initial_route: viewer.route(),
@@ -469,8 +468,6 @@ struct ServiceNodeState {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
     pairing_session: Option<iroh::EndpointId>,
-    #[cfg(windows)]
-    pairing_watched: bool,
     onboarding_busy: bool,
     onboarding_cancel: Option<CancellationToken>,
     shutting_down: bool,
@@ -495,10 +492,12 @@ struct ServiceNodeWork {
 impl ServiceNodeWork {
     fn start(
         client: &Arc<NativeClient>,
-        shutdown: &CancellationToken,
+        host: &ServiceNodeHost,
         invitation: Option<ClientInvitation>,
     ) -> (Self, Option<InitialAdmission>) {
-        let cancel = shutdown.child_token();
+        let cancel = host.shutdown.child_token();
+        let host = host.self_ref.clone();
+        let mut changes = client.state_changes();
         let active = LocalApiLiveClient {
             client: Arc::clone(client),
             cancel: cancel.clone(),
@@ -519,7 +518,20 @@ impl ServiceNodeWork {
                 };
                 let _ = send.send(result.map(|_| ()).map_err(|error| error.to_string()));
             }
-            local_api::start_node_work(active).await;
+            // Admission, replacement and migration may make desktop services
+            // eligible after installation, even with no companion polling.
+            let desktop = async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = active.cancel.cancelled() => break,
+                        result = changes.changed() => if result.is_err() { break },
+                    }
+                    let Some(host) = host.upgrade() else { break };
+                    host.ensure_desktop_hosts(&active.client).await;
+                }
+            };
+            tokio::join!(local_api::start_node_work(active.clone()), desktop);
         });
         (
             Self {
@@ -914,8 +926,6 @@ impl ServiceNodeHost {
                 client: None,
                 pairing: None,
                 pairing_session: None,
-                #[cfg(windows)]
-                pairing_watched: false,
                 onboarding_busy: false,
                 onboarding_cancel: None,
                 shutting_down: false,
@@ -961,7 +971,7 @@ impl ServiceNodeHost {
                     self.clipboard_capability_probe(),
                 );
                 self.file_data.set_node_client(client);
-                state.node_work = Some(ServiceNodeWork::start(client, &self.shutdown, None).0);
+                state.node_work = Some(ServiceNodeWork::start(client, self, None).0);
                 state.last_error = None;
                 state.opening_existing = false;
                 #[cfg(windows)]
@@ -1324,8 +1334,7 @@ impl ServiceNodeHost {
                     Some(Arc::clone(&client));
                 state.client = Some(Arc::clone(&client));
                 state.invitation = invitation.clone();
-                let (work, initial_result) =
-                    ServiceNodeWork::start(&client, &self.shutdown, invitation);
+                let (work, initial_result) = ServiceNodeWork::start(&client, self, invitation);
                 state.node_work = Some(work);
                 state.last_error = None;
                 state.opening_existing = false;
@@ -1476,12 +1485,10 @@ impl ServiceNodeHost {
                         if state.shutting_down || op_cancel.is_cancelled() {
                             true
                         } else {
-                            state.pairing_session = Some(pairing.information().session_id());
+                            let session = pairing.information().session_id();
+                            state.pairing_session = Some(session);
                             state.pairing = Some(pairing);
-                            #[cfg(windows)]
-                            {
-                                state.pairing_watched = false;
-                            }
+                            self.watch_pairing(session);
                             return Ok(code);
                         }
                     };
@@ -1519,30 +1526,41 @@ impl ServiceNodeHost {
         UserControlResponse::Ok
     }
 
-    async fn advance_pairing_if_received(&self, conn_cancel: &CancellationToken) {
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pairing
-            .is_none()
-        {
-            return;
-        }
-        if let Err(error) = self
-            .run_onboarding_worker(conn_cancel, |host, caller| async move {
-                host.finish_pairing_if_received(&caller).await;
-            })
-            .await
-        {
-            warn!(%error, "pairing worker stopped");
-        }
+    // One watcher per installed session, whether started by LocalAPI or Conn #1.
+    fn watch_pairing(&self, session: iroh::EndpointId) {
+        let host = self.self_ref.clone();
+        let cancel = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+                let Some(host) = host.upgrade() else { break };
+                let current = {
+                    let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
+                    !state.shutting_down && state.pairing_session == Some(session)
+                };
+                if !current {
+                    break;
+                }
+                host.finish_pairing_if_received(session, &cancel).await;
+            }
+        });
     }
 
-    async fn finish_pairing_if_received(&self, conn_cancel: &CancellationToken) {
+    async fn finish_pairing_if_received(
+        &self,
+        session: iroh::EndpointId,
+        conn_cancel: &CancellationToken,
+    ) {
         let (pairing, op_cancel, lease) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutting_down || conn_cancel.is_cancelled() || state.onboarding_busy {
+            if state.shutting_down
+                || conn_cancel.is_cancelled()
+                || state.onboarding_busy
+                || state.pairing_session != Some(session)
+            {
                 return;
             }
             let Some(pairing) = state.pairing.take() else {
@@ -1633,9 +1651,7 @@ impl ServiceNodeHost {
     async fn build_ui_snapshot(
         &self,
         mut runtime: ServiceRuntimeSnapshot,
-        conn_cancel: &CancellationToken,
     ) -> Result<ServiceUiSnapshot, ClientError> {
-        self.advance_pairing_if_received(conn_cancel).await;
         let (client, pairing_active, pairing_code, last_error, opening_existing, suspended) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let client = self.active_client();
@@ -1677,10 +1693,10 @@ impl ServiceNodeHost {
             });
         };
 
-        if !client.desktop_input_status().capable {
-            self.ensure_desktop_hosts(&client).await;
-        }
-        let status = client.status().await;
+        let snapshot = client.membership_view(ViewScope::Host).await?;
+        let view = snapshot.view;
+        let node_dir = snapshot.directory;
+        let holds_genesis = snapshot.holds_genesis;
         let links_raw = client.member_links().await;
         let online_peers: std::collections::BTreeSet<String> = links_raw
             .peers
@@ -1689,60 +1705,18 @@ impl ServiceNodeHost {
             .map(|peer| peer.peer.to_string())
             .collect();
 
-        let self_id = status.node.node_id;
-        let administrator = status
-            .node
-            .members
-            .iter()
-            .find(|(id, _)| *id == self_id)
-            .is_some_and(|(_, access)| access.is_manage());
-        let node_dir = client.runtime().node.lock().await.directory.clone();
-        let holds_genesis = node_dir.join("genesis.credential").is_file();
-        let stage = match client.local_guest_status().await? {
-            Some(guest) => ServiceNodeStage::Guest(guest.phase),
-            None => map_admission_stage(&status, holds_genesis),
-        };
+        let self_id = snapshot.node_id;
+        let administrator = view.administrator;
+        let stage = membership_stage(view.stage);
         let ready = matches!(
             stage,
             ServiceNodeStage::Ready | ServiceNodeStage::Guest(GuestPhase::Active)
         );
 
-        let devices = status
-            .node
-            .members
-            .iter()
-            .map(|(id, access)| {
-                let id_str = id.to_string();
-                let current = *id == self_id;
-                let name = if current {
-                    status.display_name.clone()
-                } else {
-                    status.member_display_names.get(id).cloned()
-                };
-                ServiceDeviceDto {
-                    online: current || online_peers.contains(&id_str),
-                    id: id_str,
-                    name,
-                    current,
-                    role: if access.is_manage() {
-                        MemberRoleDto::Administrator
-                    } else {
-                        MemberRoleDto::Member
-                    },
-                }
-            })
-            .collect();
-
-        let requests = client
-            .requests()
-            .await
-            .unwrap_or_default()
+        let requests = view
+            .pending_admissions
             .into_iter()
-            .map(|req| ServiceJoinRequestDto {
-                name: status.member_display_names.get(&req.applicant).cloned(),
-                applicant: req.applicant.to_string(),
-                id: format_admission_request_id(&req),
-            })
+            .map(join_request_dto)
             .collect();
 
         let service_status = client.service_status().await;
@@ -1760,12 +1734,10 @@ impl ServiceNodeHost {
                 .ok()
                 .and_then(|status| local_service_policy(status, Service::Files).ok())
                 .map(|policy| {
-                    status
-                        .node
-                        .members
+                    view.members
                         .iter()
-                        .filter(|(peer, _)| *peer != self_id && policy.rule.allows_member(*peer))
-                        .map(|(peer, _)| peer.to_string())
+                        .filter(|peer| !peer.current && policy.rule.allows_member(peer.id))
+                        .map(|peer| peer.id.to_string())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1798,6 +1770,21 @@ impl ServiceNodeHost {
         } else {
             None
         };
+
+        let devices = view
+            .members
+            .into_iter()
+            .map(|member| {
+                let id = member.id.to_string();
+                ServiceDeviceDto {
+                    online: member.current || online_peers.contains(&id),
+                    role: member_role(&member),
+                    id,
+                    name: member.display_name,
+                    current: member.current,
+                }
+            })
+            .collect();
 
         let desktop_input = Some(DesktopInputStatusDto::from(&client.desktop_input_status()));
         let desktop_stream = Some(super::user_protocol::desktop_stream_host_status(
@@ -1842,9 +1829,9 @@ impl ServiceNodeHost {
             runtime,
             stage,
             node_id: Some(self_id.to_string()),
-            network_anchor: Some(status.node.anchor.into()),
-            display_name: status.display_name,
-            has_device_alias: status.has_device_alias,
+            network_anchor: Some(snapshot.anchor.into()),
+            display_name: snapshot.display_name,
+            has_device_alias: snapshot.has_device_alias,
             administrator,
             holds_genesis,
             pairing_code: None,
@@ -2400,7 +2387,6 @@ impl ServiceNodeHost {
                     .map_err(|failure| {
                         failure.into_api_failure(local_api::failed("could not start pairing"))
                     })?;
-                self.watch_local_api_pairing(&code);
                 Ok(ApiResponse::PairingStarted {
                     pairing_text: code.into(),
                 })
@@ -2419,39 +2405,6 @@ impl ServiceNodeHost {
             }
             _ => unreachable!("only host lifecycle requests reach this hook"),
         }
-    }
-
-    fn watch_local_api_pairing(self: &Arc<Self>, code: &str) {
-        let Ok(info) = crate::invitation_pairing::PairingInfo::decode(code.as_bytes()) else {
-            return;
-        };
-        let session = info.session_id();
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.pairing_watched || state.pairing_session != Some(session) {
-                return;
-            }
-            state.pairing_watched = true;
-        }
-        let host = Arc::downgrade(self);
-        let cancel = self.shutdown.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
-                }
-                let Some(host) = host.upgrade() else { break };
-                let current = {
-                    let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.pairing_session == Some(session)
-                };
-                if !current {
-                    break;
-                }
-                host.advance_pairing_if_received(&cancel).await;
-            }
-        });
     }
 
     async fn suspend_node(&self) -> ApiResult {
@@ -2577,7 +2530,7 @@ impl LocalApiHostHooks for ServiceNodeHost {
 
     fn send_cli_staged_file<'a>(
         &'a self,
-        target: local_api::NodeAddress,
+        target: miocube_types::NodeId,
         relative_name: &'a str,
         staged_path: &'a Path,
     ) -> Option<Pin<Box<dyn Future<Output = Result<String, local_api::LocalApiError>> + Send + 'a>>>
@@ -2586,8 +2539,10 @@ impl LocalApiHostHooks for ServiceNodeHost {
             let client = self
                 .active_client()
                 .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
+            let peer = crate::protocol_types::endpoint_id(target)
+                .map_err(|_| local_api::error(ApiCode::InvalidArgument, "invalid peer endpoint"))?;
             client
-                .send_staged_local_file(target, relative_name, staged_path)
+                .send_staged_local_file(iroh::EndpointAddr::new(peer), relative_name, staged_path)
                 .await
                 .map_err(local_api::failed("could not start the peer file transfer"))
         }))
@@ -2865,11 +2820,11 @@ impl UserControlBackend for ServiceNodeHost {
                         .unwrap_or_else(Into::into)
                 }
                 UserControlRequest::GetUiSnapshot => {
-                    rpc_response(self.build_ui_snapshot(runtime, &conn_cancel).await.map(
-                        |snapshot| UserControlResponse::UiSnapshot {
+                    rpc_response(self.build_ui_snapshot(runtime).await.map(|snapshot| {
+                        UserControlResponse::UiSnapshot {
                             snapshot: Box::new(snapshot),
-                        },
-                    ))
+                        }
+                    }))
                 }
                 UserControlRequest::GetDiagnosticsSnapshot => {
                     let recovery = self.agent_hub.last_recovery_report();
@@ -4862,14 +4817,14 @@ impl UserBridgeHub {
                             media_epoch,
                             reason,
                             codec,
-                            backend,
+                            encoder_name,
                             width,
                             height,
                         } => video_egress.push_control(UserViewerServerMessage::EpochReset {
                             media_epoch,
                             reason,
                             codec,
-                            backend,
+                            encoder_name,
                             width,
                             height,
                         }),
@@ -6629,7 +6584,7 @@ impl UserViewerClient {
                                 media_epoch,
                                 reason,
                                 codec,
-                                backend,
+                                encoder_name,
                                 width,
                                 height,
                             } => {
@@ -6638,7 +6593,7 @@ impl UserViewerClient {
                                         media_epoch,
                                         reason,
                                         codec,
-                                        backend,
+                                        encoder_name,
                                         width,
                                         height,
                                     });
@@ -7052,7 +7007,7 @@ mod viewer_lifetime_and_audio_tests {
                 audio_state: AudioHostState::Unavailable,
                 host_muted: false,
                 codec: Codec::H264,
-                encoder_backend: None,
+                encoder_name: None,
                 frame_size: (1, 1),
                 displays: DisplayTopology {
                     displays: Vec::new(),
@@ -7170,7 +7125,7 @@ mod viewer_lifetime_and_audio_tests {
                 media_epoch,
                 reason: None,
                 codec: Codec::H264,
-                backend: crate::desktop_stream_wire::EncoderBackend::Nvenc,
+                encoder_name: None,
                 width: 1920,
                 height: 1080,
             }));
@@ -7682,7 +7637,7 @@ mod viewer_lifetime_and_audio_tests {
         // Snapshot read MUST NOT block while onboarding is in flight, and surfaces startup error.
         let snap = tokio::time::timeout(
             Duration::from_millis(200),
-            host.build_ui_snapshot(ServiceRuntimeSnapshot::default(), &CancellationToken::new()),
+            host.build_ui_snapshot(ServiceRuntimeSnapshot::default()),
         )
         .await
         .expect("build_ui_snapshot must not block on in-flight onboarding")

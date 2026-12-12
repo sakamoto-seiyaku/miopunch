@@ -40,8 +40,8 @@ use tracing::warn;
 use crate::{
     desktop_input::{Input, Point, Rect},
     desktop_stream::{
-        AudioFrame, AudioHostState, AudioResetReason, Codec, CursorUpdate, DisplayTopology,
-        Frame as VideoFrame, StreamSettings, TransportSample, ViewerEvent,
+        AudioFrame, AudioHostState, AudioResetReason, CursorUpdate, DisplayTopology,
+        Frame as VideoFrame, StreamSettings, TransportSample, VerifiedCapture, ViewerEvent,
     },
     native_desktop_input::{DesktopInputEndReason, HeldInput},
 };
@@ -186,12 +186,10 @@ impl AgentDesktopEvents {
     pub fn send_stream_ready(
         &self,
         stream_id: u64,
-        codec: Codec,
-        encoder_implementation: String,
-        width: u32,
-        height: u32,
+        capture: VerifiedCapture,
         topology: DisplayTopology,
     ) -> bool {
+        let (codec, width, height, encoder_implementation) = capture.into_agent_parts();
         self.egress.send_p0_control(ControlMessage::StreamReady {
             stream_id,
             codec,
@@ -211,12 +209,10 @@ impl AgentDesktopEvents {
         &self,
         stream_id: u64,
         reconfigure_epoch: u64,
-        codec: Codec,
-        encoder_implementation: String,
-        width: u32,
-        height: u32,
+        capture: VerifiedCapture,
         topology: Option<DisplayTopology>,
     ) -> bool {
+        let (codec, width, height, encoder_implementation) = capture.into_agent_parts();
         self.egress
             .send_p0_control(ControlMessage::StreamReconfigured {
                 stream_id,
@@ -2138,7 +2134,7 @@ mod windows_backend {
                     },
                 )?;
 
-                let (topology, width, height, implementation) = tokio::select! {
+                let (topology, capture) = tokio::select! {
                     _ = stream_cancel.cancelled() => {
                         stream_cancel.cancel();
                         let _ = tokio::time::timeout(
@@ -2267,14 +2263,7 @@ mod windows_backend {
                     }
                 };
 
-                events.send_stream_ready(
-                    req.stream_id,
-                    initial_settings.codec,
-                    implementation,
-                    width,
-                    height,
-                    topology,
-                );
+                events.send_stream_ready(req.stream_id, capture, topology);
 
                 let forward_cancel = stream_cancel.clone();
                 let forward_events = events.clone();
@@ -2315,10 +2304,7 @@ mod windows_backend {
                                         );
                                     }
                                     Ok(HostStreamItem::Reconfigured {
-                                        codec,
-                                        encoder_implementation,
-                                        width,
-                                        height,
+                                        capture,
                                         first_frame,
                                         topology,
                                         on_epoch_switch,
@@ -2330,10 +2316,7 @@ mod windows_backend {
                                         if !forward_events.send_stream_reconfigured(
                                             stream_id,
                                             reconfigure_epoch,
-                                            codec,
-                                            encoder_implementation,
-                                            width,
-                                            height,
+                                            capture,
                                             topology,
                                         ) {
                                             break;
@@ -2658,10 +2641,7 @@ mod capture_exit_tests {
                 let handle = self.0.lock().unwrap().take().expect("single capture");
                 AgentDesktopEvents::new(req.egress).send_stream_ready(
                     req.stream_id,
-                    req.settings.codec,
-                    "test-encoder".to_owned(),
-                    1280,
-                    720,
+                    VerifiedCapture::fixture(req.settings.codec, 1280, 720, Some("test-encoder")),
                     DisplayTopology::default(),
                 );
                 Ok(Box::new(handle) as Box<dyn AgentStreamHandle>)

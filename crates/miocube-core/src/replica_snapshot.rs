@@ -7,7 +7,7 @@ use crate::management_record::{
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
 use iroh_base::EndpointId;
-use p2panda_core::{AnyOperation, Body, Hash, Header, Operation, SeqNum, VerifyingKey};
+use p2panda_core::{AnyOperation, Hash, Operation, SeqNum, VerifyingKey};
 use p2panda_store::logs::{LogEntry, LogStore, LogStream};
 use p2panda_sync::protocols::LogSyncMessage;
 use serde::{Deserialize, Serialize};
@@ -71,17 +71,7 @@ pub struct RetainedIds {
     pub pending: BTreeSet<Hash>,
 }
 
-/// Keep the verified header paired with the original until the host commits it.
-pub struct VerifiedOriginal {
-    record: ManagementRecord,
-    header: Header<ManagementExtension>,
-}
-
-impl VerifiedOriginal {
-    pub fn into_parts(self) -> (ManagementRecord, Header<ManagementExtension>) {
-        (self.record, self.header)
-    }
-}
+pub use crate::management_auth::VerifiedOriginal;
 
 /// Futures are local on the browser. Native implementations can still be Send.
 pub trait ReplicaStore {
@@ -446,14 +436,10 @@ async fn receive_page<S: ReplicaStore>(
     let mut incoming = manifest.receive(snapshot, budget, &mut sink, &mut stream);
     while let Some(record) = incoming.next().await? {
         scope.check()?;
-        let header = record
-            .verify_complete(scope.anchor)
-            .map_err(ReplicaFault::Invalid)?;
-        let id = header.hash();
-        store
-            .commit(VerifiedOriginal { record, header })
-            .await
-            .map_err(ReplicaFault::Store)?;
+        let original =
+            VerifiedOriginal::verify(record, scope.anchor).map_err(ReplicaFault::Invalid)?;
+        let id = original.id();
+        store.commit(original).await.map_err(ReplicaFault::Store)?;
         covered.insert(id);
         progress.received += 1;
     }
@@ -634,28 +620,20 @@ impl Snapshot {
             if ids.len() >= MAX_RECORDS || bytes > MAX_BYTES {
                 return Err(SnapshotError);
             }
-            let header = match record.verified_header() {
-                Some(header) => header.as_ref().clone(),
-                None => Header::<ManagementExtension>::decode(record.header())
-                    .map_err(|_| SnapshotError)?,
-            };
-            let author = header.verifying_key;
-            let log = header.extensions.log_id;
+            let operation = record.replica_operation().map_err(|_| SnapshotError)?;
+            let author = operation.header.verifying_key;
+            let log = operation.header.extensions.log_id;
             let author_logs = logs.entry(author).or_default();
             if !author_logs.contains(&log) {
                 author_logs.push(log);
             }
-            if !ids.contains(&header.hash()) {
-                ids.push(header.hash());
+            if !ids.contains(&operation.hash) {
+                ids.push(operation.hash);
             }
-            entries.entry((author, log)).or_default().push((
-                Operation {
-                    hash: header.hash(),
-                    header,
-                    body: record.body().map(Body::from_bytes),
-                },
-                record.header().to_vec(),
-            ));
+            entries
+                .entry((author, log))
+                .or_default()
+                .push((operation, record.header().to_vec()));
         }
         for log in entries.values_mut() {
             log.sort_by_key(|(op, _)| op.header.seq_num);
@@ -844,6 +822,7 @@ fn codec_stream<M: serde::de::DeserializeOwned + Send>(
 mod direction_tests {
     use super::*;
     use futures_util::{sink, stream};
+    use p2panda_core::{Body, Header};
 
     fn signed_log(
         sizes: impl IntoIterator<Item = usize>,
@@ -1006,38 +985,16 @@ mod direction_tests {
 
     #[tokio::test]
     async fn receive_delivers_original_records_before_completing() {
-        use p2panda_auth::{
-            Access, GroupsExtensionArgs,
-            group::{GroupAction, GroupMember},
-        };
         use p2panda_core::SigningKey;
 
         let key = SigningKey::from_bytes(&[5; 32]);
         let author = key.verifying_key();
         let log = [6; 16];
         let body = b"complete body".to_vec();
-        let header = Header::builder().body(&body).build(
-            &key,
-            ManagementExtension {
-                version: 1,
-                log_id: log,
-                group: GroupsExtensionArgs {
-                    group_id: author,
-                    action: GroupAction::Add {
-                        member: GroupMember::Individual(author),
-                        access: Access::read(),
-                    },
-                    dependencies: vec![],
-                },
-            },
-        );
-        let id = header.hash();
-        let raw = header.encode();
-        let anchor = NetworkAnchor {
-            root: author,
-            genesis: id,
-        };
-        let record = ManagementRecord::from_parts(raw.clone(), Some(body.clone()));
+        let admin = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let (anchor, record) =
+            crate::management_auth::fixtures::create(&key, admin, log, Some(&body));
+        let raw = record.header().to_vec();
         for interrupted in [false, true] {
             let (_, manifest) =
                 Snapshot::from_records(anchor, std::slice::from_ref(&record)).unwrap();

@@ -3,9 +3,9 @@ use crate::{
     business_channel::{
         BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, RecoveryExpired,
     },
-    channel_stream::{ChannelStream, ReplacementSlot, accept_scoped_terminal},
+    channel_stream::{BoundChannel, ReplacementSlot, accept_scoped_terminal},
     data_stream::DataStream,
-    forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
+    forwarding::{ChannelReady, ChannelRequest},
     native_client::{ClientError, NativeClient, NativeClientRuntime, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
     service_policy::{Service, ServiceAccess},
@@ -54,7 +54,7 @@ struct RetainedTerminal {
     peer: VerifyingKey,
     workspace: String,
     member: bool,
-    slot: ReplacementSlot<(ServiceTransport, ChannelStream)>,
+    slot: ReplacementSlot<(ServiceTransport, BoundChannel)>,
 }
 #[derive(Default)]
 struct State {
@@ -564,7 +564,7 @@ impl NativeTerminal {
         &self,
         owner: &Operation,
         mut transport: ServiceTransport,
-        mut stream: ChannelStream,
+        mut stream: BoundChannel,
         workspace: String,
         columns: u16,
         rows: u16,
@@ -598,8 +598,7 @@ impl NativeTerminal {
                     }
                 }
             } else {
-                let origin = terminal_origin(&transport, stream.data.0.id().into())?;
-                ReplacementSlot::open(origin, &request).and_then(|(slot, incoming)| {
+                stream.open_slot(&request).and_then(|(slot, incoming)| {
                     if state.active.values().filter(|f| !f.header).count() >= MAX_OPERATIONS {
                         return Err(ChannelReady::Busy);
                     }
@@ -1144,23 +1143,6 @@ async fn receive_detach_receipt(
         // receipt. Its framing stays intact; no input is executed after close.
         terminal::input_record(&bytes)?;
     }
-}
-
-fn terminal_origin(
-    transport: &ServiceTransport,
-    stream: u64,
-) -> Result<ChannelOrigin, ClientError> {
-    let mut connection = [0; 32];
-    if let Some(member) = transport.member_connection() {
-        member
-            .export_keying_material(&mut connection, b"miocube-terminal-open", &[])
-            .map_err(|_| "terminal origin unavailable")?;
-    } else if let ServiceTransport::Legacy(member) = transport {
-        member
-            .export_keying_material(&mut connection, b"miocube-terminal-open", &[])
-            .map_err(|_| "terminal origin unavailable")?;
-    }
-    Ok(ChannelOrigin { connection, stream })
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::{
 
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const POINTER_DATAGRAM_BYTES: usize = 18;
-pub const MEDIA_HEADER_BYTES: usize = 26;
+pub const MEDIA_HEADER_BYTES: usize = 25;
 pub const MEDIA_RESET_BACKLOG: u32 = 0x10;
 pub const MEDIA_RESET_KEYFRAME: u32 = 0x11;
 pub const MEDIA_RESET_STOPPED: u32 = 0x12;
@@ -35,17 +35,10 @@ pub(crate) const HOST_CONTROL_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub use miocube_types::desktop_stream::{
     AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology,
-    EncodeResolutionCap, EncoderBackend, HostDisplayMode, KeyframeReason, MaxBitrate,
-    MediaResetReason, MouseButton, StreamIssue, StreamSettings, TargetFps,
+    EncodeResolutionCap, HostDisplayMode, KeyframeReason, MaxBitrate, MediaResetReason,
+    MouseButton, StreamIssue, StreamSettings, TargetFps,
 };
 use miocube_types::desktop_stream::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReadySession {
-    pub backend: EncoderBackend,
-    pub width: u32,
-    pub height: u32,
-}
 
 /// Choose even hardware-encoder dimensions matching the host display up to `cap`
 /// (and never exceeding 4K). Scales down proportionally on the host GPU without
@@ -151,7 +144,9 @@ pub struct HostReady {
     pub session_id: u64,
     pub media_epoch: u64,
     pub codec: Codec,
-    pub backend: EncoderBackend,
+    /// Optional diagnostic, not part of the media format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder_name: Option<String>,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -246,14 +241,11 @@ pub enum HostControl {
     MediaReset {
         media_epoch: u64,
         reason: MediaResetReason,
-        #[serde(default)]
-        codec: Option<Codec>,
-        #[serde(default)]
-        backend: Option<EncoderBackend>,
-        #[serde(default)]
-        width: Option<u32>,
-        #[serde(default)]
-        height: Option<u32>,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encoder_name: Option<String>,
     },
     KeepAlive,
     /// Host pointer visibility and, when it changed, the hardware pointer
@@ -333,13 +325,12 @@ impl PointerDatagram {
     }
 }
 
-/// 26-byte header prefixed to every `MemberService::DesktopStreamMedia` stream.
+/// 25-byte header prefixed to every `MemberService::DesktopStreamMedia` stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaHeader {
     pub session_id: u64,
     pub media_epoch: u64,
     pub codec: Codec,
-    pub backend: EncoderBackend,
     pub width: u32,
     pub height: u32,
 }
@@ -347,16 +338,17 @@ pub struct MediaHeader {
 impl MediaHeader {
     pub fn encode(self) -> io::Result<[u8; MEDIA_HEADER_BYTES]> {
         if self.session_id == 0 || self.media_epoch == 0 {
-            return Err(invalid("desktop media header requires non-zero session and epoch"));
+            return Err(invalid(
+                "desktop media header requires non-zero session and epoch",
+            ));
         }
         let (width, height) = validate_stream_size(self.width, self.height)?;
         let mut bytes = [0u8; MEDIA_HEADER_BYTES];
         bytes[..8].copy_from_slice(&self.session_id.to_be_bytes());
         bytes[8..16].copy_from_slice(&self.media_epoch.to_be_bytes());
         bytes[16] = self.codec as u8;
-        bytes[17] = self.backend as u8;
-        bytes[18..22].copy_from_slice(&width.to_be_bytes());
-        bytes[22..26].copy_from_slice(&height.to_be_bytes());
+        bytes[17..21].copy_from_slice(&width.to_be_bytes());
+        bytes[21..25].copy_from_slice(&height.to_be_bytes());
         Ok(bytes)
     }
 
@@ -364,20 +356,19 @@ impl MediaHeader {
         let session_id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
         let media_epoch = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
         if session_id == 0 || media_epoch == 0 {
-            return Err(invalid("desktop media header requires non-zero session and epoch"));
+            return Err(invalid(
+                "desktop media header requires non-zero session and epoch",
+            ));
         }
         let codec = Codec::from_wire(bytes[16])
             .ok_or_else(|| invalid("unknown desktop stream codec in media header"))?;
-        let backend = EncoderBackend::from_wire(bytes[17])
-            .ok_or_else(|| invalid("unknown desktop encoder backend in media header"))?;
-        let width = u32::from_be_bytes(bytes[18..22].try_into().unwrap());
-        let height = u32::from_be_bytes(bytes[22..26].try_into().unwrap());
+        let width = u32::from_be_bytes(bytes[17..21].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[21..25].try_into().unwrap());
         let (width, height) = validate_stream_size(width, height)?;
         Ok(Self {
             session_id,
             media_epoch,
             codec,
-            backend,
             width,
             height,
         })
@@ -461,7 +452,9 @@ impl AudioFrame {
         }
         if self.is_silence_heartbeat() {
             if !self.payload.is_empty() {
-                return Err(invalid("desktop audio silence heartbeat must have empty payload"));
+                return Err(invalid(
+                    "desktop audio silence heartbeat must have empty payload",
+                ));
             }
             return Ok(());
         }
@@ -481,7 +474,9 @@ impl AudioFrame {
         Ok(header)
     }
 
-    pub fn decode_header(bytes: &[u8; AUDIO_FRAME_HEADER_BYTES]) -> io::Result<(u32, u64, u8, usize)> {
+    pub fn decode_header(
+        bytes: &[u8; AUDIO_FRAME_HEADER_BYTES],
+    ) -> io::Result<(u32, u64, u8, usize)> {
         let length = u16::from_be_bytes(bytes[..2].try_into().unwrap()) as usize;
         let seq = u32::from_be_bytes(bytes[2..6].try_into().unwrap());
         let timestamp_us = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
@@ -492,7 +487,9 @@ impl AudioFrame {
         let is_silence = (flags & AUDIO_FLAG_SILENCE_HEARTBEAT) != 0;
         if is_silence {
             if length != 0 {
-                return Err(invalid("desktop audio silence heartbeat must have empty payload"));
+                return Err(invalid(
+                    "desktop audio silence heartbeat must have empty payload",
+                ));
             }
             return Ok((seq, timestamp_us, flags, 0));
         }
@@ -503,30 +500,11 @@ impl AudioFrame {
     }
 }
 
-// Only registered hardware implementations (AMF, NVENC, QSV) may advertise
-// readiness. Software encoders are rejected.
-pub(crate) fn validate_hardware_encoder(
-    codec: Codec,
-    implementation: &str,
-    width: u32,
-    height: u32,
-) -> io::Result<ReadySession> {
-    let backend = codec.hardware_encoder_backend(implementation).ok_or_else(|| {
-        invalid("desktop encoder is not a supported hardware implementation")
-    })?;
-    let (width, height) = validate_stream_size(width, height)?;
-    Ok(ReadySession {
-        backend,
-        width,
-        height,
-    })
-}
-
 pub(crate) fn validate_host_ready(
     expected_session_id: u64,
     expected_codec: Codec,
     ready: &HostReady,
-) -> io::Result<ReadySession> {
+) -> io::Result<()> {
     if ready.version != PROTOCOL_VERSION {
         return Err(invalid("unsupported desktop stream protocol version"));
     }
@@ -536,29 +514,7 @@ pub(crate) fn validate_host_ready(
     if ready.codec != expected_codec {
         return Err(invalid("desktop stream announced a different codec"));
     }
-    let (width, height) = validate_stream_size(ready.width, ready.height)?;
-    Ok(ReadySession {
-        backend: ready.backend,
-        width,
-        height,
-    })
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn validate_decoder(
-    codec: Codec,
-    actual: Codec,
-    name: &str,
-    surface: &str,
-) -> io::Result<()> {
-    if actual != codec
-        || name != codec.hardware_decoder_name()
-        || !(surface == "d3d11" || surface.starts_with("d3d11/"))
-    {
-        return Err(invalid(
-            "desktop decoder is not the requested hardware implementation",
-        ));
-    }
+    validate_stream_size(ready.width, ready.height)?;
     Ok(())
 }
 
@@ -790,45 +746,54 @@ mod tests {
     use crate::data_stream::DataStream;
 
     #[test]
-    fn desktop_stream_validates_hardware_codec_and_first_random_access_unit() {
-        for (codec, name, expected_backend) in [
-            (Codec::H264, "h264_amf", EncoderBackend::Amf),
-            (Codec::Hevc, "hevc_amf", EncoderBackend::Amf),
-            (Codec::Av1, "av1_amf", EncoderBackend::Amf),
-            (Codec::H264, "h264_nvenc", EncoderBackend::Nvenc),
-            (Codec::Hevc, "hevc_nvenc", EncoderBackend::Nvenc),
-            (Codec::Av1, "av1_nvenc", EncoderBackend::Nvenc),
-            (Codec::H264, "h264_qsv", EncoderBackend::Qsv),
-            (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
-            (Codec::Av1, "av1_qsv", EncoderBackend::Qsv),
-        ] {
-            let ready = validate_hardware_encoder(codec, name, 2560, 1440).unwrap();
-            assert_eq!(
-                ready,
-                ReadySession {
-                    backend: expected_backend,
+    fn readiness_accepts_media_with_or_without_encoder_diagnostics() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for name in [Some("custom-hardware"), None] {
+                let ready = HostReady {
+                    version: PROTOCOL_VERSION,
+                    session_id: 42,
+                    media_epoch: 1,
+                    codec,
+                    encoder_name: name.map(str::to_owned),
                     width: 2560,
                     height: 1440,
-                }
-            );
-            let wire = HostReady {
-                version: PROTOCOL_VERSION,
-                session_id: 42,
-                media_epoch: 1,
-                codec,
-                backend: ready.backend,
-                width: ready.width,
-                height: ready.height,
-                displays: Vec::new(),
-                active_display_id: None,
-                mode_notice: None,
-                audio_state: AudioHostState::ProcessLoopback,
-                audio_epoch: 1,
-                host_muted: true,
-            };
-            assert_eq!(validate_host_ready(42, codec, &wire).unwrap(), ready);
-            assert_eq!(ready.backend.implementation_name(codec), name);
+                    displays: Vec::new(),
+                    active_display_id: None,
+                    mode_notice: None,
+                    audio_state: AudioHostState::ProcessLoopback,
+                    audio_epoch: 1,
+                    host_muted: true,
+                };
+                let json = serde_json::to_value(&ready).unwrap();
+                assert!(json.get("backend").is_none());
+                assert_eq!(json.get("encoder_name").is_some(), name.is_some());
+                let decoded: HostReady = serde_json::from_value(json).unwrap();
+                validate_host_ready(42, codec, &decoded).unwrap();
+                assert_eq!(decoded, ready);
+
+                let reset = HostControl::MediaReset {
+                    media_epoch: 2,
+                    reason: MediaResetReason::SettingsChanged,
+                    codec,
+                    width: 1920,
+                    height: 1080,
+                    encoder_name: ready.encoder_name,
+                };
+                let mut json = serde_json::to_value(&reset).unwrap();
+                assert!(json.get("backend").is_none());
+                assert_eq!(json.get("encoder_name").is_some(), name.is_some());
+                assert_eq!(
+                    serde_json::from_value::<HostControl>(json.clone()).unwrap(),
+                    reset
+                );
+                json.as_object_mut().unwrap().remove("codec");
+                assert!(serde_json::from_value::<HostControl>(json).is_err());
+            }
         }
+    }
+
+    #[test]
+    fn desktop_stream_validates_format_and_first_random_access_unit() {
         assert_eq!(encode_dimensions(1920, 1080).unwrap(), (1920, 1080));
         assert_eq!(encode_dimensions(2560, 1440).unwrap(), (2560, 1440));
         assert_eq!(encode_dimensions(3072, 1920).unwrap(), (3072, 1920));
@@ -891,7 +856,7 @@ mod tests {
             session_id: 7,
             media_epoch: 1,
             codec: Codec::Av1,
-            backend: EncoderBackend::Amf,
+            encoder_name: None,
             width: 3072,
             height: 1920,
             displays: Vec::new(),
@@ -904,29 +869,26 @@ mod tests {
         assert_eq!(PROTOCOL_VERSION, 2);
         assert!(validate_host_ready(7, Codec::Hevc, &ready).is_err());
         assert!(validate_host_ready(8, Codec::Av1, &ready).is_err());
-        let v1_version = HostReady { version: 1, ..ready.clone() };
+        let v1_version = HostReady {
+            version: 1,
+            ..ready.clone()
+        };
         assert!(validate_host_ready(7, Codec::Av1, &v1_version).is_err());
-        let bad_version = HostReady { version: 99, ..ready.clone() };
+        let bad_version = HostReady {
+            version: 99,
+            ..ready.clone()
+        };
         assert!(validate_host_ready(7, Codec::Av1, &bad_version).is_err());
-        let bad_epoch = HostReady { media_epoch: 0, ..ready.clone() };
+        let bad_epoch = HostReady {
+            media_epoch: 0,
+            ..ready.clone()
+        };
         assert!(validate_host_ready(7, Codec::Av1, &bad_epoch).is_err());
-        let odd_width = HostReady { width: 1921, ..ready };
+        let odd_width = HostReady {
+            width: 1921,
+            ..ready
+        };
         assert!(validate_host_ready(7, Codec::Av1, &odd_width).is_err());
-
-        for rejected in [
-            "libx264",
-            "libx265",
-            "libaom-av1",
-            "libsvtav1",
-            "libopenh264",
-            "hevc_nvenc",
-        ] {
-            assert!(validate_hardware_encoder(Codec::H264, rejected, 1920, 1080).is_err());
-        }
-        assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "d3d11/nv12").is_ok());
-        assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "yuv420p").is_err());
-        assert!(validate_decoder(Codec::Av1, Codec::Av1, "libdav1d", "d3d11").is_err());
-        assert!(validate_decoder(Codec::Av1, Codec::H264, "av1/d3d11va", "d3d11").is_err());
 
         let data = [
             (
@@ -995,9 +957,17 @@ mod tests {
         let mut wrong_tag = encoded;
         wrong_tag[1] = b'I';
         assert_eq!(PointerDatagram::decode(&wrong_tag), None);
-        let zero_seq = PointerDatagram { motion_seq: 0, ..packet }.encode();
+        let zero_seq = PointerDatagram {
+            motion_seq: 0,
+            ..packet
+        }
+        .encode();
         assert_eq!(PointerDatagram::decode(&zero_seq), None);
-        let zero_session = PointerDatagram { session_id: 0, ..packet }.encode();
+        let zero_session = PointerDatagram {
+            session_id: 0,
+            ..packet
+        }
+        .encode();
         assert_eq!(PointerDatagram::decode(&zero_session), None);
     }
 
@@ -1010,10 +980,17 @@ mod tests {
                 session_id: 99,
                 media_epoch: 3,
                 codec,
-                backend: EncoderBackend::Nvenc,
                 width: 1920,
                 height: 1080,
             };
+            let mut bytes = header.encode().unwrap();
+            assert_eq!(bytes.len(), 25);
+            assert_eq!(&bytes[16..], &[codec as u8, 0, 0, 7, 128, 0, 0, 4, 56]);
+            bytes[16] = 0;
+            assert!(MediaHeader::decode(&bytes).is_err());
+            bytes[16] = codec as u8;
+            bytes[20] |= 1;
+            assert!(MediaHeader::decode(&bytes).is_err());
             let frame = Frame {
                 sequence: 35,
                 capture_us: 82913,
@@ -1125,7 +1102,10 @@ mod tests {
         tokio::io::AsyncWriteExt::shutdown(&mut server_write)
             .await
             .unwrap();
-        let back: HostControl = reader.read_control_limited(HOST_CONTROL_BYTES).await.unwrap();
+        let back: HostControl = reader
+            .read_control_limited(HOST_CONTROL_BYTES)
+            .await
+            .unwrap();
         assert_eq!(back, message);
     }
 

@@ -9,17 +9,16 @@ use std::{
 };
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
+use miocube_types::host_ipc::{
+    LinkThroughputFailureDto, LinkThroughputStopReasonDto, ThroughputResultDto, ThroughputSampleDto,
+};
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
 use miocube_types::links::MemberPathKind;
-#[cfg(not(feature = "host-runtime"))]
 use miocube_types::{
-    NetworkId as NetworkAnchor, NodeId as EndpointId,
+    NetworkId, NodeId,
     host_ipc::{
-        LinkThroughputFailureDto as LinkThroughputFailure,
-        LinkThroughputStopReasonDto as LinkThroughputStopReason, MemberLinkDto as MemberLink,
-        MemberLinkPathDto as MemberLinkPath, MemberLinksDto as MemberLinks,
-        MemberPingDto as MemberPing, MemberPingStageDto as MemberPingStage,
-        ThroughputResultDto as LinkThroughputResult, ThroughputSampleDto as LinkThroughputSample,
+        MemberLinkDto, MemberLinkPathDto, MemberLinksDto, MemberPingDto, MemberPingStageDto,
     },
 };
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
@@ -30,17 +29,12 @@ use std::{
 };
 
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
-use miocube_native::native_client::{
-    LinkLog, LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample,
-    LinkThroughputStopReason,
-};
+use miocube_native::native_client::{LinkLog, LinkThroughputResult, LinkThroughputSample};
 #[cfg(feature = "host-runtime")]
 use miocube_native::{
     management_auth::NetworkAnchor,
-    native_client::{
-        EndpointId, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks, MemberPing,
-        MemberPingStage,
-    },
+    native_client::{EndpointId, MemberAcquisition, MemberLinks, MemberPing},
+    protocol_types::node_id,
 };
 use nsh_core::{
     element::{AnyElement, dynamic, each, when},
@@ -63,11 +57,11 @@ use crate::{
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Snapshot {
-    current: Option<MemberLinks>,
+    current: Option<MemberLinksDto>,
     current_seq: u64,
-    pings: BTreeMap<EndpointId, Ping>,
+    pings: BTreeMap<NodeId, Ping>,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    throughput: BTreeMap<EndpointId, Throughput>,
+    throughput: BTreeMap<NodeId, Throughput>,
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     log: Option<LogAccess>,
     log_error: Option<DiagnosticError>,
@@ -83,7 +77,8 @@ pub(crate) enum LogAccess {
 #[derive(Clone, PartialEq)]
 struct Ping {
     active_run: Option<u64>,
-    last: Option<MemberPing>,
+    last: Option<MemberPingDto>,
+    connection: &'static str,
     error_seq: Option<u64>,
 }
 
@@ -94,21 +89,21 @@ enum Throughput {
     Running {
         run_id: u64,
         mode: LinkThroughputMode,
-        latest: Option<LinkThroughputSample>,
+        latest: Option<ThroughputSampleDto>,
     },
-    Finished(LinkThroughputResult),
+    Finished(ThroughputResultDto),
     Stopped {
         mode: LinkThroughputMode,
-        latest: Option<LinkThroughputSample>,
+        latest: Option<ThroughputSampleDto>,
         interrupted: bool,
     },
 }
 
 impl Snapshot {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn from_test_parts(current: Option<MemberLinks>, log_path: Option<PathBuf>) -> Self {
         Self {
-            current,
+            current: current.as_ref().map(MemberLinksDto::from),
             log: log_path.map(LogAccess::Local),
             ..Default::default()
         }
@@ -117,10 +112,11 @@ impl Snapshot {
     #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn set_test_ping_running(&mut self, peer: EndpointId, run_id: u64) {
         self.pings.insert(
-            peer,
+            node_id(peer),
             Ping {
                 active_run: Some(run_id),
                 last: None,
+                connection: "",
                 error_seq: None,
             },
         );
@@ -128,7 +124,7 @@ impl Snapshot {
 
     #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn stop_test_ping(&mut self, peer: EndpointId) {
-        if let Some(ping) = self.pings.get_mut(&peer) {
+        if let Some(ping) = self.pings.get_mut(&node_id(peer)) {
             ping.active_run = None;
         }
     }
@@ -141,11 +137,11 @@ impl Snapshot {
         run_id: u64,
         mode: LinkThroughputMode,
     ) -> bool {
-        if !self.contains(network, peer) || self.throughput_running(peer) {
+        if !self.contains(network, peer) || self.throughput_running(node_id(peer)) {
             return false;
         }
         self.throughput.insert(
-            peer,
+            node_id(peer),
             Throughput::Running {
                 run_id,
                 mode,
@@ -170,10 +166,10 @@ impl Snapshot {
             run_id: active_run,
             latest,
             ..
-        }) = self.throughput.get_mut(&peer)
+        }) = self.throughput.get_mut(&node_id(peer))
             && *active_run == run_id
         {
-            *latest = Some(sample);
+            *latest = Some(ThroughputSampleDto::from(&sample));
             return true;
         }
         false
@@ -187,20 +183,24 @@ impl Snapshot {
         run_id: u64,
         result: LinkThroughputResult,
     ) {
-        if self.contains(network, peer) && self.throughput_run_id(peer) == Some(run_id) {
-            self.throughput.insert(peer, Throughput::Finished(result));
+        if self.contains(network, peer) && self.throughput_run_id(node_id(peer)) == Some(run_id) {
+            self.throughput.insert(
+                node_id(peer),
+                Throughput::Finished(ThroughputResultDto::from(&result)),
+            );
         }
     }
 
     #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn cancel_throughput(&mut self, network: NetworkAnchor, peer: EndpointId) -> bool {
         if self.contains(network, peer)
-            && let Some(Throughput::Running { mode, latest, .. }) = self.throughput.get(&peer)
+            && let Some(Throughput::Running { mode, latest, .. }) =
+                self.throughput.get(&node_id(peer))
         {
             let mode = *mode;
             let latest = latest.clone();
             self.throughput.insert(
-                peer,
+                node_id(peer),
                 Throughput::Stopped {
                     mode,
                     latest,
@@ -213,7 +213,7 @@ impl Snapshot {
     }
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    fn throughput_run_id(&self, peer: EndpointId) -> Option<u64> {
+    fn throughput_run_id(&self, peer: NodeId) -> Option<u64> {
         match self.throughput.get(&peer) {
             Some(Throughput::Running { run_id, .. }) => Some(*run_id),
             _ => None,
@@ -221,7 +221,7 @@ impl Snapshot {
     }
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    fn throughput_running(&self, peer: EndpointId) -> bool {
+    fn throughput_running(&self, peer: NodeId) -> bool {
         self.throughput_run_id(peer).is_some()
     }
 
@@ -232,12 +232,10 @@ impl Snapshot {
 
     #[cfg(feature = "host-runtime")]
     fn contains(&self, network: NetworkAnchor, peer: EndpointId) -> bool {
-        self.current.as_ref().is_some_and(|links| {
-            links.network == network && links.peers.iter().any(|row| row.peer == peer)
-        })
+        self.peer_link(network.into(), node_id(peer)).is_some()
     }
 
-    fn peer_link(&self, network: NetworkAnchor, peer: EndpointId) -> Option<&MemberLink> {
+    fn peer_link(&self, network: NetworkId, peer: NodeId) -> Option<&MemberLinkDto> {
         let links = self
             .current
             .as_ref()
@@ -248,7 +246,7 @@ impl Snapshot {
     #[cfg(feature = "host-runtime")]
     fn retain_current_probes(&mut self) {
         let current = &self.current;
-        let present = |peer: &EndpointId| {
+        let present = |peer: &NodeId| {
             current
                 .as_ref()
                 .is_some_and(|links| links.peers.iter().any(|row| row.peer == *peer))
@@ -259,14 +257,14 @@ impl Snapshot {
     }
 
     #[cfg(all(test, feature = "host-runtime"))]
-    pub(crate) fn current_links(&self) -> Option<&MemberLinks> {
+    pub(crate) fn current_links(&self) -> Option<&MemberLinksDto> {
         self.current.as_ref()
     }
 
     #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn last_ping_request_id(&self, peer: &EndpointId) -> Option<usize> {
         self.pings
-            .get(peer)
+            .get(&node_id(*peer))
             .and_then(|ping| ping.last.as_ref())
             .map(|ping| ping.request_id)
     }
@@ -287,6 +285,7 @@ impl Snapshot {
     ) {
         if seq >= self.current_seq {
             self.current_seq = seq;
+            let current = current.as_ref().map(MemberLinksDto::from);
             if self.current.as_ref().map(|links| links.network)
                 != current.as_ref().map(|links| links.network)
             {
@@ -316,7 +315,7 @@ impl Snapshot {
     ) -> bool {
         let still_running = self
             .pings
-            .get(&peer)
+            .get(&node_id(peer))
             .is_some_and(|ping| ping.active_run == Some(run_id));
         if !still_running {
             return false;
@@ -326,17 +325,17 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|links| links.network != network)
         {
-            self.pings.remove(&peer);
+            self.pings.remove(&node_id(peer));
             return false;
         }
         if let Some(current) = current.filter(|_| seq >= self.current_seq) {
             self.current_seq = seq;
-            self.current = Some(current);
+            self.current = Some(MemberLinksDto::from(&current));
             self.retain_current_probes();
         }
         let Some(ping) = self
             .pings
-            .get_mut(&peer)
+            .get_mut(&node_id(peer))
             .filter(|ping| ping.active_run == Some(run_id))
         else {
             return false;
@@ -346,7 +345,8 @@ impl Snapshot {
         } else {
             None
         };
-        ping.last = Some(result);
+        ping.connection = acquisition_label(&result);
+        ping.last = Some(MemberPingDto::from(&result));
         true
     }
 
@@ -387,6 +387,7 @@ impl Snapshot {
                 Some(Ping {
                     last: Some(result),
                     error_seq,
+                    connection,
                     ..
                 }) => {
                     if let Some(failure) = &result.failure {
@@ -410,7 +411,7 @@ impl Snapshot {
                         let (total, response) = ping_times(result);
                         own_ping_rtt = Some(response.unwrap_or(total));
                     }
-                    format!(" · {}", ping_message(result))
+                    format!(" · {}", ping_message(result, connection))
                 }
                 Some(Ping {
                     active_run: Some(_),
@@ -426,12 +427,11 @@ impl Snapshot {
                     || "未选中路径".to_owned(),
                     |path| path_label(path, devices, true),
                 );
-                let rtt = match selected.and_then(|path| path_quality(path).0) {
+                let rtt = match selected.and_then(|path| path.rtt_us) {
                     Some(us) => format_rtt_us(us),
                     None => own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
                 };
-                let lost_packets =
-                    format_lost_packets(selected.and_then(|path| path_quality(path).1));
+                let lost_packets = format_lost_packets(selected.and_then(|path| path.lost_packets));
                 peers.push(PeerDiagnostic {
                     label,
                     connected: true,
@@ -489,7 +489,7 @@ impl Snapshot {
     }
 
     pub(crate) fn peer_route_label(&self, peer_id: &str, devices: &[node::Device]) -> String {
-        let Ok(peer) = peer_id.parse::<EndpointId>() else {
+        let Ok(peer) = peer_id.parse::<NodeId>() else {
             return "当前无连接".to_owned();
         };
         let Some(link) = self
@@ -507,7 +507,7 @@ impl Snapshot {
             || "未选中路径".to_owned(),
             |path| path_label(path, devices, false),
         );
-        match selected.and_then(|path| path_quality(path).0) {
+        match selected.and_then(|path| path.rtt_us) {
             Some(us) => format!("{route} {}", format_rtt_us(us)),
             None => route,
         }
@@ -612,7 +612,7 @@ impl Controller {
         for (peer, task) in std::mem::take(&mut self.throughput_tasks) {
             task.cancel(true);
             let run_id = task.run_id;
-            if let Some(probe) = view.throughput.get_mut(&peer)
+            if let Some(probe) = view.throughput.get_mut(&node_id(peer))
                 && let Throughput::Running {
                     run_id: active,
                     mode,
@@ -629,7 +629,7 @@ impl Controller {
         }
         for (peer, (run_id, handle)) in std::mem::take(&mut self.running) {
             handle.abort();
-            if let Some(ping) = view.pings.get_mut(&peer)
+            if let Some(ping) = view.pings.get_mut(&node_id(peer))
                 && ping.active_run == Some(run_id)
             {
                 ping.active_run = None;
@@ -650,7 +650,7 @@ impl Controller {
         self.running.retain(|peer, (run_id, handle)| {
             let active = view
                 .pings
-                .get(peer)
+                .get(&node_id(*peer))
                 .is_some_and(|ping| ping.active_run == Some(*run_id));
             if !active {
                 handle.abort();
@@ -659,7 +659,7 @@ impl Controller {
         });
         #[cfg(any(windows, test))]
         self.throughput_tasks.retain(|peer, task| {
-            let active = view.throughput_run_id(*peer) == Some(task.run_id);
+            let active = view.throughput_run_id(node_id(*peer)) == Some(task.run_id);
             if !active && !task.handle.is_finished() {
                 task.cancel(true);
             }
@@ -684,7 +684,7 @@ impl Controller {
             || state
                 .links
                 .pings
-                .get(&peer)
+                .get(&node_id(peer))
                 .is_some_and(|ping| ping.active_run.is_some())
         {
             return;
@@ -699,7 +699,7 @@ impl Controller {
                     .expect("onboarding view state")
                     .links
                     .pings
-                    .get(&peer)
+                    .get(&node_id(peer))
                     .and_then(|ping| ping.active_run)
                     != Some(run_id)
                 {
@@ -720,10 +720,11 @@ impl Controller {
             }
         });
         state.links.pings.insert(
-            peer,
+            node_id(peer),
             Ping {
                 active_run: Some(run_id),
                 last: None,
+                connection: "",
                 error_seq: None,
             },
         );
@@ -740,7 +741,7 @@ impl Controller {
     ) {
         let mut state = view.lock().expect("onboarding view state");
         if state.links.contains(network, peer)
-            && let Some(ping) = state.links.pings.get_mut(&peer)
+            && let Some(ping) = state.links.pings.get_mut(&node_id(peer))
             && ping.active_run.take().is_some()
             && let Some((_, handle)) = self.running.remove(&peer)
         {
@@ -851,9 +852,37 @@ fn open_log(base: &Path) -> io::Result<(PathBuf, LinkLog)> {
     Ok((path, log))
 }
 
+// Only the native command channel needs cryptographic keys. Rendering,
+// including relay labels, never parses a runtime endpoint or address scope.
+#[cfg(feature = "host-runtime")]
+fn send_probe(
+    ui: Ui,
+    network: NetworkId,
+    peer: NodeId,
+    action: impl FnOnce(NetworkAnchor, EndpointId) -> node::Action,
+) {
+    match (
+        network.try_into(),
+        miocube_native::protocol_types::endpoint_id(peer),
+    ) {
+        (Ok(network), Ok(peer)) => ui.send(action(network, peer)),
+        _ => ui.message.set("无法识别链路的网络或设备标识。".into()),
+    }
+}
+
+#[cfg(not(feature = "host-runtime"))]
+fn send_probe(
+    ui: Ui,
+    network: NetworkId,
+    peer: NodeId,
+    action: impl FnOnce(NetworkId, NodeId) -> node::Action,
+) {
+    ui.send(action(network, peer));
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Panel {
-    expanded: Signal<Option<(NetworkAnchor, EndpointId)>>,
+    expanded: Signal<Option<(NetworkId, NodeId)>>,
 }
 
 impl Panel {
@@ -982,7 +1011,7 @@ impl Panel {
             .into_element()
     }
 
-    fn row(self, ui: Ui, (network, peer): (NetworkAnchor, EndpointId)) -> AnyElement {
+    fn row(self, ui: Ui, (network, peer): (NetworkId, NodeId)) -> AnyElement {
         let palette = ui_kit::palette(false);
         let peer_id = peer.to_string();
         let has_session = computed(move || {
@@ -1048,9 +1077,9 @@ impl Panel {
                     ButtonVariant::Secondary,
                     move || {
                         if running.get_untracked() {
-                            ui.send(node::Action::StopPing(network, peer));
+                            send_probe(ui, network, peer, node::Action::StopPing);
                         } else {
-                            ui.send(node::Action::StartPing(network, peer));
+                            send_probe(ui, network, peer, node::Action::StartPing);
                         }
                     },
                     palette,
@@ -1075,7 +1104,11 @@ impl Panel {
                     throughput_label(mode),
                     ButtonVariant::Secondary,
                     palette,
-                    move || ui.send(node::Action::StartThroughput(network, peer, mode)),
+                    move || {
+                        send_probe(ui, network, peer, |network, peer| {
+                            node::Action::StartThroughput(network, peer, mode)
+                        })
+                    },
                 )
                 .disabled(move || probing.get()),
             )
@@ -1087,7 +1120,7 @@ impl Panel {
                     "停止测速",
                     ButtonVariant::Danger,
                     palette,
-                    move || ui.send(node::Action::StopThroughput(network, peer)),
+                    move || send_probe(ui, network, peer, node::Action::StopThroughput),
                 )
             },
         ));
@@ -1261,8 +1294,8 @@ pub fn peer_links_view(ui: Ui, peer_id: String) -> AnyElement {
 
 fn peer_session_summary(
     state: &node::Snapshot,
-    network: NetworkAnchor,
-    peer: EndpointId,
+    network: NetworkId,
+    peer: NodeId,
     debug: bool,
 ) -> String {
     let Some(session) = state
@@ -1280,7 +1313,7 @@ fn peer_session_summary(
         || "当前未选中数据路径".to_owned(),
         |path| {
             let label = path_label(path, &state.devices, debug);
-            if let Some(rtt_us) = path_quality(path).0 {
+            if let Some(rtt_us) = path.rtt_us {
                 format!("当前选中{label} · RTT {}", format_rtt_us(rtt_us))
             } else {
                 format!("当前选中{label}")
@@ -1296,8 +1329,8 @@ fn peer_session_summary(
 
 fn peer_path_line(
     state: &node::Snapshot,
-    network: NetworkAnchor,
-    peer: EndpointId,
+    network: NetworkId,
+    peer: NodeId,
     path_id: &str,
     debug: bool,
 ) -> String {
@@ -1311,24 +1344,24 @@ fn peer_path_line(
     };
     let selected = if path.selected { " · 已选中" } else { "" };
     let kind = path_label(path, &state.devices, debug);
-    let rtt = path_quality(path)
-        .0
-        .map_or_else(|| "—".into(), format_rtt_us);
+    let rtt = path.rtt_us.map_or_else(|| "—".into(), format_rtt_us);
     if !debug {
         return format!("{kind}{selected} · RTT {rtt}");
     }
-    let lost = format_lost_packets(path_quality(path).1);
+    let lost = format_lost_packets(path.lost_packets);
     format!(
         "路径 {} · {kind}{selected} · RTT {rtt} · 累计丢包 {lost}",
         path.id
     )
 }
 
-fn peer_ping_line(state: &node::Snapshot, peer: EndpointId) -> String {
+fn peer_ping_line(state: &node::Snapshot, peer: NodeId) -> String {
     match state.links.pings.get(&peer) {
         Some(Ping {
-            last: Some(result), ..
-        }) => ping_message(result),
+            last: Some(result),
+            connection,
+            ..
+        }) => ping_message(result, connection),
         Some(Ping {
             active_run: Some(_),
             last: None,
@@ -1358,13 +1391,10 @@ fn throughput_path_tag(kind: Option<MemberPathKind>) -> &'static str {
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-fn format_sample_detail(sample: &LinkThroughputSample) -> String {
+fn format_sample_detail(sample: &ThroughputSampleDto) -> String {
     let path = throughput_path_tag(sample.path_kind);
-    #[cfg(feature = "host-runtime")]
-    let rtt_us = sample.rtt.map(|rtt| rtt.as_micros() as u64);
-    #[cfg(not(feature = "host-runtime"))]
-    let rtt_us = sample.rtt_us;
-    let rtt = rtt_us
+    let rtt = sample
+        .rtt_us
         .map(|us| format!(" · RTT {}", format_rtt_us(us)))
         .unwrap_or_default();
     let switches = if sample.path_switches > 0 {
@@ -1382,8 +1412,8 @@ fn format_sample_detail(sample: &LinkThroughputSample) -> String {
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
-    use LinkThroughputFailure as Failure;
+fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
+    use LinkThroughputFailureDto as Failure;
     match state.throughput.get(&peer) {
         Some(Throughput::Running {
             mode, latest: None, ..
@@ -1436,11 +1466,8 @@ fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
                 format!("测速({label})失败：{reason}")
             } else {
                 let path = throughput_path_tag(result.path_kind);
-                #[cfg(feature = "host-runtime")]
-                let rtt_us = result.rtt.map(|rtt| rtt.as_micros() as u64);
-                #[cfg(not(feature = "host-runtime"))]
-                let rtt_us = result.rtt_us;
-                let rtt = rtt_us
+                let rtt = result
+                    .rtt_us
                     .map(|us| format!(" · RTT {}", format_rtt_us(us)))
                     .unwrap_or_default();
                 let switches = if result.path_switches > 0 {
@@ -1449,9 +1476,10 @@ fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
                     String::new()
                 };
                 let stop_suffix = match result.stop_reason {
-                    LinkThroughputStopReason::SafetyCapReached => " · 达 5 分钟上限",
-                    LinkThroughputStopReason::ManualStop => " · 已手动停止",
-                    LinkThroughputStopReason::Completed | LinkThroughputStopReason::Failed => "",
+                    LinkThroughputStopReasonDto::SafetyCapReached => " · 达 5 分钟上限",
+                    LinkThroughputStopReasonDto::ManualStop => " · 已手动停止",
+                    LinkThroughputStopReasonDto::Completed
+                    | LinkThroughputStopReasonDto::Failed => "",
                 };
                 format!(
                     "测速({label})：{:.1} MB/s ({:.1} Mb/s) · 路径 {path}{rtt} · 丢包 +{} · {:.1}s · {:.0} MB{switches}{stop_suffix}",
@@ -1467,15 +1495,6 @@ fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
     }
 }
 
-#[cfg(feature = "host-runtime")]
-fn path_quality(path: &MemberLinkPath) -> (Option<u64>, Option<u64>) {
-    (path.quality.rtt_us, path.quality.lost_packets)
-}
-#[cfg(not(feature = "host-runtime"))]
-fn path_quality(path: &MemberLinkPath) -> (Option<u64>, Option<u64>) {
-    (path.rtt_us, path.lost_packets)
-}
-
 fn address_scope_label(scope: &str, debug: bool) -> &'static str {
     match (scope, debug) {
         ("private-lan", true) => "内网（private-lan）",
@@ -1488,13 +1507,10 @@ fn address_scope_label(scope: &str, debug: bool) -> &'static str {
     }
 }
 
-fn path_label(path: &MemberLinkPath, devices: &[node::Device], debug: bool) -> String {
+fn path_label(path: &MemberLinkPathDto, devices: &[node::Device], debug: bool) -> String {
     if let Some(via) = path.relay_via {
         return format!("经 {} 中继", peer_label(devices, &via.to_string()));
     }
-    #[cfg(feature = "host-runtime")]
-    let scope = path.address_scope.map(|scope| scope.as_str());
-    #[cfg(not(feature = "host-runtime"))]
     let scope = path.address_scope.as_deref();
     match path.kind {
         MemberPathKind::Direct => match scope {
@@ -1513,34 +1529,26 @@ fn format_lost_packets(lost: Option<u64>) -> String {
     lost.map_or_else(|| "—".into(), |packets| format!("{packets} 包"))
 }
 
-fn ping_stage_label(stage: MemberPingStage) -> &'static str {
+fn ping_stage_label(stage: MemberPingStageDto) -> &'static str {
     match stage {
-        MemberPingStage::Ready => "检查节点",
-        MemberPingStage::Connect => "取得会话",
-        MemberPingStage::OpenStream => "打开业务流",
-        MemberPingStage::Send => "发送请求",
-        MemberPingStage::Response => "等待响应",
+        MemberPingStageDto::Ready => "检查节点",
+        MemberPingStageDto::Connect => "取得会话",
+        MemberPingStageDto::OpenStream => "打开业务流",
+        MemberPingStageDto::Send => "发送请求",
+        MemberPingStageDto::Response => "等待响应",
     }
 }
 
-#[cfg(feature = "host-runtime")]
-fn ping_times(result: &MemberPing) -> (Duration, Option<Duration>) {
-    (result.total_time, result.response_time)
-}
-#[cfg(not(feature = "host-runtime"))]
-fn ping_times(result: &MemberPing) -> (Duration, Option<Duration>) {
+fn ping_times(result: &MemberPingDto) -> (Duration, Option<Duration>) {
     (
         Duration::from_micros(result.total_time_us),
         result.response_time_us.map(Duration::from_micros),
     )
 }
 
-fn ping_message(result: &MemberPing) -> String {
-    let (total, response) = ping_times(result);
-    let total = milliseconds(total);
-    let request = result.request_id;
-    #[cfg(feature = "host-runtime")]
-    let connection = match result.acquisition {
+#[cfg(feature = "host-runtime")]
+fn acquisition_label(result: &MemberPing) -> &'static str {
+    match result.acquisition {
         Some(MemberAcquisition::Reused) => " · 复用会话",
         Some(MemberAcquisition::Joined { .. } | MemberAcquisition::Started { .. }) => {
             if result.session_id.is_some() {
@@ -1550,9 +1558,13 @@ fn ping_message(result: &MemberPing) -> String {
             }
         }
         None => "",
-    };
-    #[cfg(not(feature = "host-runtime"))]
-    let connection = ""; // The IPC snapshot carries timings, not acquisition history.
+    }
+}
+
+fn ping_message(result: &MemberPingDto, connection: &str) -> String {
+    let (total, response) = ping_times(result);
+    let total = milliseconds(total);
+    let request = result.request_id;
     if let Some(failure) = &result.failure {
         let stage = ping_stage_label(failure.stage);
         let reason = sanitize_diagnostic_text(&failure.reason);
@@ -1571,7 +1583,8 @@ fn milliseconds(duration: Duration) -> String {
 pub(crate) mod tests {
     use super::*;
     use miocube_native::native_client::{
-        MemberLinkSession, MemberPathQuality, MemberPingFailure,
+        MemberLink, MemberLinkPath, MemberLinkSession, MemberPathQuality, MemberPingFailure,
+        MemberPingStage,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1666,10 +1679,11 @@ pub(crate) mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.refresh(1, Some(make_links(network, peer, None)), None);
         snapshot.pings.insert(
-            peer,
+            node_id(peer),
             Ping {
                 active_run: Some(7),
                 last: None,
+                connection: "",
                 error_seq: None,
             },
         );
@@ -1688,10 +1702,13 @@ pub(crate) mod tests {
             2,
             Some(relay_links.clone())
         ));
-        assert_eq!(snapshot.current, Some(relay_links));
+        assert_eq!(snapshot.current, Some(MemberLinksDto::from(&relay_links)));
         assert_eq!(
-            snapshot.pings.get(&peer).and_then(|p| p.last.clone()),
-            Some(ping1)
+            snapshot
+                .pings
+                .get(&node_id(peer))
+                .and_then(|p| p.last.clone()),
+            Some(MemberPingDto::from(&ping1))
         );
 
         // Second round switches to direct path and updates RTT/loss immediately.
@@ -1709,10 +1726,13 @@ pub(crate) mod tests {
             3,
             Some(direct_links.clone())
         ));
-        assert_eq!(snapshot.current, Some(direct_links));
+        assert_eq!(snapshot.current, Some(MemberLinksDto::from(&direct_links)));
         assert_eq!(
-            snapshot.pings.get(&peer).and_then(|p| p.last.clone()),
-            Some(ping2)
+            snapshot
+                .pings
+                .get(&node_id(peer))
+                .and_then(|p| p.last.clone()),
+            Some(MemberPingDto::from(&ping2))
         );
     }
 
@@ -1728,10 +1748,11 @@ pub(crate) mod tests {
         );
         snapshot.refresh(1, Some(initial_links), None);
         snapshot.pings.insert(
-            peer,
+            node_id(peer),
             Ping {
                 active_run: Some(9),
                 last: None,
+                connection: "",
                 error_seq: None,
             },
         );
@@ -1746,14 +1767,20 @@ pub(crate) mod tests {
             2,
             Some(degraded_links.clone())
         ));
-        assert_eq!(snapshot.current, Some(degraded_links));
         assert_eq!(
-            snapshot.pings.get(&peer).and_then(|p| p.last.clone()),
-            Some(err_ping.clone())
+            snapshot.current,
+            Some(MemberLinksDto::from(&degraded_links))
+        );
+        assert_eq!(
+            snapshot
+                .pings
+                .get(&node_id(peer))
+                .and_then(|p| p.last.clone()),
+            Some(MemberPingDto::from(&err_ping))
         );
 
         // Simulate user clicking Stop: active_run cleared, late probe must not overwrite last or current.
-        snapshot.pings.get_mut(&peer).unwrap().active_run = None;
+        snapshot.pings.get_mut(&node_id(peer)).unwrap().active_run = None;
         let stale_links = make_links(
             network,
             peer,
@@ -1762,8 +1789,11 @@ pub(crate) mod tests {
         let late_ping = make_ping_ok(network, 2, 99);
         assert!(!snapshot.apply_ping_round(network, peer, 9, late_ping, 3, Some(stale_links)));
         assert_eq!(
-            snapshot.pings.get(&peer).and_then(|p| p.last.clone()),
-            Some(err_ping)
+            snapshot
+                .pings
+                .get(&node_id(peer))
+                .and_then(|p| p.last.clone()),
+            Some(MemberPingDto::from(&err_ping))
         );
         assert!(
             snapshot.current.as_ref().unwrap().peers[0]
@@ -1790,10 +1820,13 @@ pub(crate) mod tests {
 
         let failed = make_ping_err(network, 1, "control request timed out");
         assert!(view.apply_ping_round(network, peer, 3, failed.clone(), 2, None));
-        assert_eq!(view.current, Some(current));
+        assert_eq!(view.current, Some(MemberLinksDto::from(&current)));
         assert_eq!(view.current_seq, 1);
-        assert_eq!(view.throughput_run_id(other), Some(4));
-        assert_eq!(view.pings[&peer].last.as_ref(), Some(&failed));
+        assert_eq!(view.throughput_run_id(node_id(other)), Some(4));
+        assert_eq!(
+            view.pings[&node_id(peer)].last.as_ref(),
+            Some(&MemberPingDto::from(&failed))
+        );
     }
 
     #[tokio::test]
@@ -1816,9 +1849,9 @@ pub(crate) mod tests {
 
         controller.disconnect_probes(&mut view);
         assert!(controller.throughput_tasks.is_empty());
-        assert_eq!(view.throughput_run_id(peer), None);
+        assert_eq!(view.throughput_run_id(node_id(peer)), None);
         assert!(matches!(
-            view.throughput.get(&peer),
+            view.throughput.get(&node_id(peer)),
             Some(Throughput::Stopped {
                 mode: LinkThroughputMode::Channel1,
                 interrupted: true,
@@ -1876,7 +1909,7 @@ pub(crate) mod tests {
                     .unwrap()
                     .links
                     .pings
-                    .get(&peer)
+                    .get(&node_id(peer))
                     .and_then(|p| p.last.as_ref())
                     .is_some()
                 {
@@ -1892,18 +1925,18 @@ pub(crate) mod tests {
             let guard = view.lock().unwrap();
             let session = guard
                 .links
-                .peer_link(network, peer)
+                .peer_link(network.into(), node_id(peer))
                 .and_then(|l| l.session.as_ref());
             assert!(
                 session.is_some(),
                 "current links must be updated immediately after ping round"
             );
-            assert_eq!(session.unwrap().paths[0].quality.rtt_us, Some(4_200));
+            assert_eq!(session.unwrap().paths[0].rtt_us, Some(4_200));
             assert_eq!(
                 guard
                     .links
                     .pings
-                    .get(&peer)
+                    .get(&node_id(peer))
                     .and_then(|p| p.last.as_ref())
                     .map(|p| p.request_id),
                 Some(1)
@@ -1919,13 +1952,17 @@ pub(crate) mod tests {
             "stop_ping must abort pending interval wait immediately"
         );
         let guard = view.lock().unwrap();
-        let ping = guard.links.pings.get(&peer).expect("ping entry retained");
+        let ping = guard
+            .links
+            .pings
+            .get(&node_id(peer))
+            .expect("ping entry retained");
         assert!(ping.active_run.is_none());
         assert_eq!(ping.last.as_ref().map(|p| p.request_id), Some(1));
         assert!(
             guard
                 .links
-                .peer_link(network, peer)
+                .peer_link(network.into(), node_id(peer))
                 .and_then(|l| l.session.as_ref())
                 .is_some()
         );
@@ -1939,7 +1976,7 @@ pub(crate) mod tests {
             7,
             "dial failed token: spaced_secret Authorization: Bearer shorttok miocube://invite/LEAK",
         );
-        let rendered = ping_message(&ping);
+        let rendered = ping_message(&MemberPingDto::from(&ping), acquisition_label(&ping));
         for forbidden in ["spaced_secret", "shorttok", "LEAK", "miocube://invite/"] {
             assert!(
                 !rendered.contains(forbidden),
@@ -2022,14 +2059,13 @@ pub(crate) mod tests {
             None,
         );
         snapshot.set_test_ping_running(peer_b, 1);
-        let current = snapshot.current.clone().unwrap();
         assert!(snapshot.apply_ping_round(
             network,
             peer_b,
             1,
             make_ping_ok(network, 1, 9),
             2,
-            Some(current)
+            None
         ));
 
         let diag = snapshot.diagnostic(&devices);
@@ -2106,39 +2142,29 @@ pub(crate) mod tests {
         let summary3 = diagnostics::Summary::from_snapshot(&node_state);
         assert_eq!(summary3.last_error, None);
     }
+}
 
-    #[test]
-    fn path_label_displays_three_tier_address_scope() {
-        use miocube_native::AddressScope;
-
-        let make = |address_scope| MemberLinkPath {
-            id: "p".into(),
-            kind: MemberPathKind::Direct,
-            selected: true,
-            address_scope,
-            relay_via: None,
-            quality: MemberPathQuality::default(),
-        };
-
-        assert_eq!(
-            path_label(&make(Some(AddressScope::PrivateLan)), &[], true),
-            "直连 · 内网（private-lan）"
-        );
-        assert_eq!(
-            path_label(&make(Some(AddressScope::Public)), &[], true),
-            "直连 · 公网（public）"
-        );
-        assert_eq!(
-            path_label(&make(Some(AddressScope::Overlay)), &[], true),
-            "直连 · 虚拟隧道（overlay）"
-        );
-        assert_eq!(path_label(&make(None), &[], false), "直连");
-        for (scope, label) in [
-            (AddressScope::PrivateLan, "直连 · 内网"),
-            (AddressScope::Public, "直连 · 公网"),
-            (AddressScope::Overlay, "直连 · 虚拟隧道"),
-        ] {
-            assert_eq!(path_label(&make(Some(scope)), &[], false), label);
-        }
+#[cfg(test)]
+#[test]
+fn path_label_preserves_unknown_wire_scopes_without_exposing_raw_text() {
+    let mut path = MemberLinkPathDto {
+        id: "p".into(),
+        kind: MemberPathKind::Direct,
+        selected: true,
+        address_scope: None,
+        relay_via: None,
+        rtt_us: None,
+        lost_packets: None,
+    };
+    assert_eq!(path_label(&path, &[], false), "直连");
+    for (scope, label, debug) in [
+        ("private-lan", "直连 · 内网", "直连 · 内网（private-lan）"),
+        ("public", "直连 · 公网", "直连 · 公网（public）"),
+        ("overlay", "直连 · 虚拟隧道", "直连 · 虚拟隧道（overlay）"),
+        ("future-scope", "直连 · 未知", "直连 · 未知"),
+    ] {
+        path.address_scope = Some(scope.into());
+        assert_eq!(path_label(&path, &[], false), label);
+        assert_eq!(path_label(&path, &[], true), debug);
     }
 }

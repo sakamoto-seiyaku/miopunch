@@ -1,4 +1,8 @@
 use crate::diagnostics::DiagnosticError;
+#[cfg(all(feature = "host-runtime", any(not(target_os = "android"), test)))]
+use miocube_native::windows_service::user_bridge::UserControlClient;
+#[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
+use miocube_native::{management_auth::NetworkAnchor, native_client::EndpointId};
 use miocube_types::host_ipc::LocalApiAccessTier;
 pub use miocube_types::host_ipc::{
     AclService, AclServiceSummary, ForwardProtocol, ForwardRuleSummary, GuestSummary,
@@ -17,19 +21,19 @@ use miocube_types::{
 };
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{NetworkId as NetworkAnchor, NodeId as EndpointId};
-#[cfg(all(feature = "host-runtime", any(not(target_os = "android"), test)))]
-use miocube_native::windows_service::user_bridge::UserControlClient;
-#[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
-use miocube_native::{management_auth::NetworkAnchor, native_client::EndpointId};
+use std::{future::poll_fn, pin::Pin, task::Poll};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 #[cfg(not(feature = "host-runtime"))]
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 #[cfg(feature = "host-runtime")]
 pub(crate) mod backend;
+mod command_loop;
+use command_loop::{Class, Command, CommandLoop, Dispatch, NodeEpoch, Ticket};
 #[cfg(feature = "host-runtime")]
 mod runtime;
 #[cfg(all(test, feature = "host-runtime"))]
@@ -508,7 +512,7 @@ pub enum RecoveryFileOrigin {
     },
 }
 
-#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // The offline worker only acknowledges shutdown.
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
     PauseNetwork,
     ResumeNetwork,
@@ -698,26 +702,363 @@ pub struct Worker {
     pub(crate) active_client: ActiveClient,
 }
 
-#[cfg(not(feature = "host-runtime"))]
-pub fn worker() -> &'static Worker {
-    static WORKER: OnceLock<Worker> = OnceLock::new();
-    WORKER.get_or_init(|| {
-        let (sender, mut actions) = unbounded_channel();
-        std::thread::spawn(move || {
-            while let Some(action) = actions.blocking_recv() {
-                if let Action::Quit(done) = action {
-                    let _ = done.send(Ok(()));
-                    break;
+#[derive(PartialEq, Eq)]
+pub(super) enum ObjectKey {
+    Remote(NodeId, AclService),
+    Local(AclService),
+    VirtualAcl(Option<VerifyingKeyId>),
+    VirtualNetwork,
+    Serve(String),
+    NewServe,
+    Forward(String),
+    Bind(String),
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    MemberRelay,
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    FileTask(String),
+}
+
+impl Command for Action {
+    type Key = ObjectKey;
+
+    fn class(&self) -> Class<ObjectKey> {
+        use ObjectKey::*;
+        Class::Object(match self {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::Quit(_) => return Class::Shutdown,
+            Self::SetRemoteProviderPolicy {
+                provider, service, ..
+            } => Remote(*provider, *service),
+            Self::QueryRemoteProviderPolicies | Self::RefreshVirtualNetwork => {
+                return Class::Refresh;
+            }
+            Self::RunNetcheck | Self::ClearOneShotSecret => return Class::Immediate,
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::MemberDataRelayEnabled(_) => MemberRelay,
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            Self::Files(
+                crate::shares::Action::Cancel(task)
+                | crate::shares::Action::Abandon(task)
+                | crate::shares::Action::ClearPartial(task)
+                | crate::shares::Action::CheckResult(task)
+                | crate::shares::Action::Continue { task, .. }
+                | crate::shares::Action::Decide { task, .. },
+            ) => FileTask(task.clone()),
+            Self::SetLocalServiceEnabled { service, .. }
+            | Self::SetLocalServicePeerRule { service, .. } => Local(*service),
+            Self::ClipboardEnabled(_) | Self::ClipboardAccess(..) => Local(AclService::Clipboard),
+            #[cfg(all(
+                any(windows, test, not(feature = "host-runtime")),
+                not(target_os = "android")
+            ))]
+            Self::Files(
+                crate::shares::Action::Receive(_)
+                | crate::shares::Action::Access(..)
+                | crate::shares::Action::SetReceiveFolder(_),
+            ) => Local(AclService::Files),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::DesktopInput(
+                crate::desktop_input::Action::Enable(_)
+                | crate::desktop_input::Action::Permit { .. },
+            ) => Local(AclService::DesktopInput),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::DesktopStream(
+                crate::desktop_stream::Action::HostEnabled(_)
+                | crate::desktop_stream::Action::Access(..),
+            ) => Local(AclService::DesktopStream),
+            Self::AddServeRule { .. } => NewServe,
+            Self::SetServeRuleEnabled { id, .. } | Self::RemoveServeRule { id } => {
+                Serve(id.clone())
+            }
+            Self::StartForward { bind_addr, .. } => Bind(bind_addr.clone()),
+            Self::StopForward { id } => Forward(id.clone()),
+            Self::RefreshVirtualNetworkAcl { provider }
+            | Self::SetVirtualIpRule { provider, .. }
+            | Self::SetSubnetRule { provider, .. } => VirtualAcl(*provider),
+            Self::SetVirtualNetworkEnabled(_)
+            | Self::SetVirtualNetworkPool { .. }
+            | Self::ClaimVirtualIpConflict { .. }
+            | Self::AdvertiseSubnetRoute { .. }
+            | Self::WithdrawSubnetRoute { .. }
+            | Self::ApproveSubnetRoute { .. }
+            | Self::RevokeSubnetRoute { .. }
+            | Self::AcceptSubnetRoute { .. }
+            | Self::UnacceptSubnetRoute { .. } => VirtualNetwork,
+            // Lifecycle, host-owned drafts and receipts stay with the owner.
+            _ => return Class::Exclusive,
+        })
+    }
+}
+
+type LocalJob<T> = Pin<Box<dyn Future<Output = T>>>;
+
+enum Event<T> {
+    Dispatch(Dispatch<Action>),
+    Completed(T),
+    Closed,
+}
+
+/// Poll on the owning executor. Dropping the set releases all borrowed host
+/// resources synchronously, including native client Arcs needed by close().
+struct Driver<T> {
+    receiver: UnboundedReceiver<Action>,
+    epoch: NodeEpoch,
+    jobs: Vec<(Ticket, LocalJob<T>)>,
+}
+
+impl<T> Driver<T> {
+    fn new(receiver: UnboundedReceiver<Action>) -> Self {
+        Self {
+            receiver,
+            epoch: NodeEpoch::default(),
+            jobs: Vec::new(),
+        }
+    }
+
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    fn finish_shutdown(
+        &mut self,
+        commands: &mut CommandLoop<Action>,
+        done: oneshot::Sender<Result<(), String>>,
+        result: Result<(), String>,
+    ) -> bool {
+        if result.is_ok() {
+            self.receiver.close();
+            let _ = done.send(result);
+            return true;
+        }
+        // Nothing submitted during the shutdown decision should be replayed.
+        // Reopen before sending the rejection so a user retry cannot be lost.
+        for _ in 0..self.receiver.len() {
+            if self.receiver.try_recv().is_err() {
+                break;
+            }
+        }
+        commands.resume_after_failed_shutdown();
+        let _ = done.send(result);
+        false
+    }
+
+    async fn next(&mut self, commands: &mut CommandLoop<Action>) -> Event<T> {
+        poll_fn(|cx| {
+            if self.epoch != commands.epoch() {
+                self.jobs.clear();
+                self.epoch = commands.epoch();
+            }
+            // Admit a burst before dispatch, so quit supersedes queued work.
+            // Include the complete backlog, but don't let a concurrent
+            // producer keep us here indefinitely. One extra poll registers
+            // the waker when the channel has just drained.
+            let mut registered = false;
+            for _ in 0..=self.receiver.len() {
+                match self.receiver.poll_recv(cx) {
+                    Poll::Ready(Some(action)) => {
+                        commands.submit(self.epoch, action);
+                        if self.epoch != commands.epoch() {
+                            self.jobs.clear();
+                            self.epoch = commands.epoch();
+                            break;
+                        }
+                    }
+                    Poll::Ready(None) => {
+                        commands.request_shutdown();
+                        self.jobs.clear();
+                        return Poll::Ready(Event::Closed);
+                    }
+                    Poll::Pending => {
+                        registered = true;
+                        break;
+                    }
                 }
             }
-        });
-        Worker {
-            sender,
-            state: Arc::new(Mutex::new(Snapshot {
+            if let Some(dispatch) = commands.dispatch() {
+                return Poll::Ready(Event::Dispatch(dispatch));
+            }
+            for index in 0..self.jobs.len() {
+                if let Poll::Ready(result) = self.jobs[index].1.as_mut().poll(cx) {
+                    let (ticket, _) = self.jobs.swap_remove(index);
+                    if let Some(result) = commands.complete(ticket, result) {
+                        return Poll::Ready(Event::Completed(result));
+                    }
+                    unreachable!("only current tickets are polled");
+                }
+            }
+            if !registered {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+#[cfg(not(feature = "host-runtime"))]
+pub use local::worker;
+
+#[cfg(not(feature = "host-runtime"))]
+pub(crate) mod local {
+    use super::*;
+    use nsh_core::prelude::spawn;
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    /// An adapter owns exactly one lease. Observe returns the next complete
+    /// MembershipView projection and reports lease/network replacement, not
+    /// ordinary cursor changes. Jobs must not write the UI snapshot directly.
+    pub(crate) trait LocalHost: 'static {
+        fn observe(&self) -> LocalJob<(Snapshot, bool)>;
+        fn execute(&self, action: Action) -> LocalJob<Result<(), String>>;
+        fn close(&self) -> LocalJob<Result<(), String>>;
+    }
+
+    struct Unavailable;
+
+    impl LocalHost for Unavailable {
+        fn observe(&self) -> LocalJob<(Snapshot, bool)> {
+            Box::pin(std::future::pending())
+        }
+
+        fn execute(&self, _: Action) -> LocalJob<Result<(), String>> {
+            Box::pin(async { Err("当前构建未启用后台节点。".into()) })
+        }
+
+        fn close(&self) -> LocalJob<Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    pub fn worker() -> &'static Worker {
+        install(
+            Unavailable,
+            Snapshot {
                 stage: Stage::Unavailable,
                 message: "当前构建未启用后台节点。".into(),
                 ..Snapshot::default()
-            })),
+            },
+        )
+    }
+
+    pub(crate) fn install(host: impl LocalHost, initial: Snapshot) -> &'static Worker {
+        WORKER.get_or_init(|| {
+            let (sender, receiver) = unbounded_channel();
+            let state = Arc::new(Mutex::new(initial));
+            spawn(run(host, Driver::new(receiver), state.clone()));
+            Worker { sender, state }
+        })
+    }
+
+    async fn run(
+        host: impl LocalHost,
+        mut driver: Driver<Result<(), String>>,
+        state: Arc<Mutex<Snapshot>>,
+    ) {
+        let mut commands = CommandLoop::new();
+        let mut observation = host.observe();
+        loop {
+            let event = {
+                let next = driver.next(&mut commands);
+                let mut next = std::pin::pin!(next);
+                poll_fn(|cx| {
+                    // A replacement already observed by the adapter retires
+                    // the old tickets before any ready reply can publish.
+                    if let Poll::Ready(snapshot) = observation.as_mut().poll(cx) {
+                        return Poll::Ready(Err(snapshot));
+                    }
+                    next.as_mut().poll(cx).map(Ok)
+                })
+                .await
+            };
+            let result = match event {
+                Err((snapshot, replaced)) => {
+                    if replaced {
+                        commands.advance_epoch();
+                    }
+                    *state.lock().unwrap() = snapshot;
+                    observation = host.observe();
+                    continue;
+                }
+                Ok(Event::Dispatch(Dispatch::Start(ticket, action))) => {
+                    driver.jobs.push((ticket, host.execute(action)));
+                    continue;
+                }
+                Ok(Event::Dispatch(Dispatch::Owner(action))) => host.execute(action).await,
+                Ok(Event::Dispatch(Dispatch::Shutdown(Action::Quit(done)))) => {
+                    drop(observation);
+                    if driver.finish_shutdown(&mut commands, done, host.close().await) {
+                        break;
+                    }
+                    observation = host.observe();
+                    continue;
+                }
+                Ok(Event::Dispatch(Dispatch::Shutdown(_))) => unreachable!(),
+                Ok(Event::Completed(result)) => result,
+                Ok(Event::Closed) => {
+                    drop(observation);
+                    let _ = host.close().await;
+                    break;
+                }
+            };
+            if let Err(message) = result {
+                state.lock().unwrap().message = message;
+            }
         }
-    })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn local_adapter_observes_replacement_and_closes_without_a_runtime() {
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            task::{Context, Waker},
+        };
+
+        struct Host(Rc<Cell<bool>>);
+
+        impl LocalHost for Host {
+            fn observe(&self) -> LocalJob<(Snapshot, bool)> {
+                if self.0.replace(false) {
+                    Box::pin(async {
+                        (
+                            Snapshot {
+                                stage: Stage::Ready,
+                                ..Snapshot::default()
+                            },
+                            true,
+                        )
+                    })
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            }
+
+            fn execute(&self, _: Action) -> LocalJob<Result<(), String>> {
+                let local = self.0.clone();
+                Box::pin(async move {
+                    assert!(!local.get());
+                    std::future::pending().await
+                })
+            }
+
+            fn close(&self) -> LocalJob<Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (sender, receiver) = unbounded_channel();
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let mut task = std::pin::pin!(run(
+            Host(Rc::new(Cell::new(true))),
+            Driver::new(receiver),
+            state.clone(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        sender.send(Action::ClipboardEnabled(true)).unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(state.lock().unwrap().stage, Stage::Ready);
+        let (done, mut reply) = oneshot::channel();
+        sender.send(Action::Quit(done)).unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(reply.try_recv().unwrap(), Ok(()));
+    }
 }

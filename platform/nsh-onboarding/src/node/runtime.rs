@@ -2,16 +2,16 @@
 
 #[cfg(windows)]
 use super::ActiveClient;
-use super::backend::Controller;
 #[cfg(any(windows, test))]
 use super::backend::SelectionDone;
-use super::{Snapshot, Stage, Worker, WorkerOptions, configured_worker_options};
+use super::backend::{Controller, JobResult};
+use super::{
+    Dispatch, Driver, Event, Snapshot, Stage, Worker, WorkerOptions, configured_worker_options,
+};
 #[cfg(any(windows, test))]
 use miocube_native::native_client::{ClientError, OwnedFileSelection};
 #[cfg(test)]
-use miocube_native::windows_service::{
-    config::ServiceConfig, user_bridge::UserControlClient,
-};
+use miocube_native::windows_service::{config::ServiceConfig, user_bridge::UserControlClient};
 #[cfg(not(windows))]
 use std::future::pending;
 use std::{
@@ -56,13 +56,9 @@ pub(super) fn supervise_companion_siblings(
 async fn reconnect_sibling<F>(
     label: &str,
     cancel: miocube_native::windows_service::user_bridge::UserBridgeCancellationToken,
-    mut run: impl FnMut(
-        miocube_native::windows_service::user_bridge::UserBridgeCancellationToken,
-    ) -> F,
+    mut run: impl FnMut(miocube_native::windows_service::user_bridge::UserBridgeCancellationToken) -> F,
 ) where
-    F: std::future::Future<
-            Output = Result<(), miocube_native::windows_service::ipc::IpcError>,
-        >,
+    F: std::future::Future<Output = Result<(), miocube_native::windows_service::ipc::IpcError>>,
 {
     const INITIAL: Duration = Duration::from_millis(100);
     const MAXIMUM: Duration = Duration::from_secs(3);
@@ -92,7 +88,6 @@ async fn reconnect_sibling<F>(
 
 #[cfg(windows)]
 mod standalone_cli {
-    use miocube_types::host_ipc::LocalApiHostMode;
     use miocube_native::{
         local_api::{LocalApiHostHooks, LocalApiServer},
         windows_service::{
@@ -100,6 +95,7 @@ mod standalone_cli {
             user_bridge::UserBridgeCancellationToken as CancellationToken,
         },
     };
+    use miocube_types::host_ipc::LocalApiHostMode;
     use std::{io, path::PathBuf, sync::Arc};
     use tokio::{
         net::windows::named_pipe::NamedPipeServer,
@@ -269,7 +265,7 @@ fn start_worker(
     options: WorkerOptions,
     #[cfg(test)] test_control: Option<UserControlClient>,
 ) -> Worker {
-    let (sender, mut receiver) = unbounded_channel();
+    let (sender, receiver) = unbounded_channel();
     let state = Arc::new(Mutex::new(Snapshot::default()));
     let view = state.clone();
     #[cfg(windows)]
@@ -346,6 +342,7 @@ fn start_worker(
                         }
                     };
 
+                    let mut driver = Driver::<JobResult>::new(receiver);
                     let mut clock = tokio::time::interval(period);
                     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     #[cfg(windows)]
@@ -391,7 +388,7 @@ fn start_worker(
                                     return calls.recv().await;
                                 }
                                 std::future::pending().await
-                            } => {
+                            }, if node.commands.idle() => {
                                 #[cfg(windows)]
                                 if let Some(call) = call {
                                     node.serve_standalone_call(call).await;
@@ -401,28 +398,59 @@ fn start_worker(
                                 #[cfg(not(windows))]
                                 let (): () = call;
                             }
-                            action = receiver.recv() => {
-                                let Some(action) = action else {
-                                    #[cfg(any(windows, test))]
-                                    node.shares.shutdown().await;
-                                    break;
-                                };
-                                #[cfg(windows)]
-                                if matches!(action, super::Action::Quit(_)) {
-                                    // Release queued requests and drain connections before
-                                    // the controller closes its last native client.
-                                    standalone_calls = None;
-                                    if let Some(cli) = standalone_cli.take() {
-                                        cli.stop().await;
+                            event = driver.next(&mut node.commands) => {
+                                #[cfg(target_os = "android")]
+                                {
+                                    let epoch = node.commands.epoch();
+                                    node.refresh_android_attachment().await;
+                                    if node.commands.epoch() != epoch
+                                        && matches!(event, Event::Completed(_) | Event::Dispatch(Dispatch::Start(..)))
+                                    {
+                                        continue;
                                     }
                                 }
-                                match node.perform(action).await {
+                                let result = match event {
+                                    Event::Closed => {
+                                        #[cfg(any(windows, test))]
+                                        node.shares.shutdown().await;
+                                        break;
+                                    }
+                                    Event::Dispatch(Dispatch::Start(ticket, action)) => {
+                                        match node.start_job(action).await {
+                                            Ok(job) => {
+                                                driver.jobs.push((ticket, job));
+                                                continue;
+                                            }
+                                            Err(error) => {
+                                                let Some(error) = node.commands.complete(ticket, error) else {
+                                                    continue;
+                                                };
+                                                Err(error)
+                                            }
+                                        }
+                                    }
+                                    Event::Completed(result) => node.finish_job(result),
+                                    Event::Dispatch(Dispatch::Owner(action)) => node.perform(action).await,
+                                    #[cfg(any(windows, test))]
+                                    Event::Dispatch(Dispatch::Shutdown(super::Action::Quit(done))) => {
+                                        #[cfg(windows)]
+                                        {
+                                            standalone_calls = None;
+                                            if let Some(cli) = standalone_cli.take() {
+                                                cli.stop().await;
+                                            }
+                                        }
+                                        let result = node.quit().await.map_err(|error| error.to_string());
+                                        if driver.finish_shutdown(&mut node.commands, done, result) {
+                                            break;
+                                        }
+                                        Ok(())
+                                    }
+                                    Event::Dispatch(Dispatch::Shutdown(_)) => unreachable!(),
+                                };
+                                match result {
                                     Ok(()) => node.change(|state| state.last_error = None),
                                     Err(error) => node.change(|state| apply_error(state, error.to_string())),
-                                }
-                                #[cfg(any(windows, test))]
-                                if node.closed {
-                                    break;
                                 }
                                 node.refresh().await;
                                 #[cfg(windows)]
@@ -452,4 +480,214 @@ fn apply_error(state: &mut Snapshot, error: String) {
         .map(|error| error.text.clone())
         .unwrap_or_default();
     state.last_error = recorded;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{AclService, Action};
+    use miocube_native::{
+        desktop_stream::SasDispatcher,
+        windows_service::{
+            AgentBridgeHub,
+            leases::LeaseRegistry,
+            user_bridge::{
+                ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken,
+                UserBridgeHub, UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
+                VerifyingKey,
+            },
+        },
+    };
+    use miocube_types::{
+        NodeId,
+        desktop_stream::{CtrlAltDelOutcome, StreamSettings},
+        host_ipc::{
+            ServiceNodeStage, ServiceRuntimeSnapshot, ServiceUiSnapshot, UserControlRequest,
+            UserControlResponse, UserControlServerMessage,
+        },
+    };
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicU8, Ordering},
+    };
+    use tokio::sync::{mpsc, oneshot};
+
+    struct Control {
+        generation: AtomicU8,
+        writes: mpsc::UnboundedSender<(String, bool, oneshot::Sender<()>)>,
+    }
+
+    impl UserControlBackend for Control {
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            runtime: ServiceRuntimeSnapshot,
+            _: mpsc::Sender<UserControlServerMessage>,
+            _: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::GetUiSnapshot => {
+                        let generation = self.generation.load(Ordering::Acquire);
+                        UserControlResponse::UiSnapshot {
+                            snapshot: Box::new(ServiceUiSnapshot {
+                                runtime,
+                                stage: ServiceNodeStage::Ready,
+                                node_id: Some("local".into()),
+                                network_anchor: Some(miocube_types::NetworkId {
+                                    root: miocube_types::VerifyingKeyId::from_bytes([1; 32]),
+                                    genesis: miocube_types::DigestId::from_bytes(
+                                        [generation / 2; 32],
+                                    ),
+                                }),
+                                display_name: Some(generation.to_string()),
+                                ..Default::default()
+                            }),
+                        }
+                    }
+                    UserControlRequest::QueryRemoteProviderPolicies => {
+                        self.generation.store(1, Ordering::Release);
+                        UserControlResponse::RemoteAcl {
+                            snapshot: miocube_types::host_ipc::RemoteAclSnapshot {
+                                subject: NodeId::from_bytes([3; 32]),
+                                services: vec![],
+                            },
+                        }
+                    }
+                    UserControlRequest::SetRemoteProviderPolicy {
+                        provider, allowed, ..
+                    } => {
+                        let (release, response) = oneshot::channel();
+                        let stale = !allowed && provider == NodeId::from_bytes([1; 32]).to_string();
+                        self.writes.send((provider, allowed, release)).unwrap();
+                        let _ = response.await;
+                        if stale {
+                            self.generation.store(3, Ordering::Release);
+                            return UserControlResponse::Error {
+                                message: "old network".into(),
+                            };
+                        }
+                        UserControlResponse::Ok
+                    }
+                    UserControlRequest::SuspendDesktopAppsForTrayExit => UserControlResponse::Ok,
+                    _ => UserControlResponse::Error {
+                        message: "unexpected RPC".into(),
+                    },
+                }
+            })
+        }
+
+        fn force_release_desktop_input(&self) {}
+    }
+
+    impl SasDispatcher for Control {
+        fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+            (CtrlAltDelOutcome::Unavailable, None)
+        }
+    }
+
+    impl UserViewerSessionOpener for Control {
+        fn open<'a>(
+            &'a self,
+            _: VerifyingKey,
+            _: StreamSettings,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+    }
+
+    async fn wait_for_snapshot(worker: &Worker, name: &str) {
+        while worker.state.lock().unwrap().display_name.as_deref() != Some(name) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_progresses_during_remote_acl_and_retires_old_network_waiters() {
+        let (writes, mut started) = unbounded_channel();
+        let host = Arc::new(Control {
+            generation: AtomicU8::new(0),
+            writes,
+        });
+        let name = "MioCubeCommandTest".to_owned();
+        let hub = UserBridgeHub::new(
+            ServiceConfig::new(Some(name.clone()), None).unwrap(),
+            AgentBridgeHub::new(host.clone()),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            host.clone(),
+            host.clone(),
+        );
+        let stop = CancellationToken::new();
+        let (control, server) = hub
+            .connect_control_duplex(5207, 1, stop.clone())
+            .await
+            .unwrap();
+        let base = std::env::temp_dir().join(format!("miocube-command-{}", std::process::id()));
+        let worker = Worker::start_with_service_control_for_test(base, name, control);
+        let write = |provider, allowed| {
+            worker
+                .sender
+                .send(Action::SetRemoteProviderPolicy {
+                    provider,
+                    service: AclService::Clipboard,
+                    allowed,
+                })
+                .unwrap();
+        };
+        let a = NodeId::from_bytes([1; 32]);
+        let b = NodeId::from_bytes([2; 32]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            wait_for_snapshot(&worker, "0").await;
+            write(a, true);
+            let (provider, allowed, first) = started.recv().await.unwrap();
+            assert_eq!((provider, allowed), (a.to_string(), true));
+            write(a, false);
+            write(b, true);
+            let (provider, allowed, independent) = started.recv().await.unwrap();
+            assert_eq!((provider, allowed), (b.to_string(), true));
+            worker
+                .sender
+                .send(Action::QueryRemoteProviderPolicies)
+                .unwrap();
+            wait_for_snapshot(&worker, "1").await;
+            independent.send(()).unwrap();
+            assert!(started.try_recv().is_err());
+            first.send(()).unwrap();
+            let (provider, allowed, old) = started.recv().await.unwrap();
+            assert_eq!((provider, allowed), (a.to_string(), false));
+
+            // A new network must not inherit either the queue or its busy key.
+            write(a, false);
+            write(b, false);
+            let (provider, allowed, barrier) = started.recv().await.unwrap();
+            assert_eq!((provider, allowed), (b.to_string(), false));
+            barrier.send(()).unwrap();
+            host.generation.store(2, Ordering::Release);
+            wait_for_snapshot(&worker, "2").await;
+            write(a, true);
+            let (provider, allowed, held) = started.recv().await.unwrap();
+            assert_eq!((provider, allowed), (a.to_string(), true));
+            old.send(()).unwrap();
+            wait_for_snapshot(&worker, "3").await;
+            assert!(worker.state.lock().unwrap().last_error.is_none());
+            write(a, false);
+            let (done, closed) = oneshot::channel();
+            worker.sender.send(Action::Quit(done)).unwrap();
+            closed.await.unwrap().unwrap();
+            assert!(started.try_recv().is_err());
+            drop(held);
+        })
+        .await
+        .expect("quit and refresh must not wait for the control RPC timeout");
+        stop.cancel();
+        let _ = server.await.unwrap();
+    }
 }

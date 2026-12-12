@@ -5030,11 +5030,11 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         code: "miocube://invite/SECRET_MUST_NOT_LEAK_STANDALONE".into(),
         ..Default::default()
     };
-    standalone.links = links::Snapshot::from_test_parts(
-        None,
-        Some(PathBuf::from(
+    standalone.links.set_log_status(
+        Some(links::LogAccess::Local(PathBuf::from(
             "/var/local/miocube/link-2026-12-08-standalone.log",
-        )),
+        ))),
+        None,
     );
     *TEST_SNAPSHOT.lock().unwrap() = Some(standalone.clone());
 

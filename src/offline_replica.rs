@@ -10,13 +10,12 @@ use thiserror::Error;
 
 use crate::admission_gate::{AdmissionGate, ProtocolScope};
 use crate::control_protocol::AuthenticatedControl;
-use crate::management_auth::NetworkAnchor;
+use crate::management_auth::{NetworkAnchor, VerifiedOriginal};
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::native_network::NativeNetwork;
 pub use crate::replica_snapshot::ReplicaOutcome;
 use crate::replica_snapshot::{
-    ExchangeScope, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds, VerifiedOriginal,
-    receive_snapshot,
+    ExchangeScope, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds, receive_snapshot,
 };
 
 pub const REPLICA_ALPN: &[u8] = crate::connection_coordinator::REPLICA_ALPN;
@@ -314,13 +313,38 @@ impl ReplicaProvider {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use crate::management_auth::ManagementExtension;
-    use p2panda_auth::{
-        Access, GroupsExtensionArgs,
-        group::{GroupAction, GroupMember},
-    };
-    use p2panda_core::{Header, SigningKey};
+    use crate::management_action::ManagementAction;
+    use crate::management_auth::fixtures;
+    use p2panda_core::SigningKey;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn fixed_originals_settle_through_sqlite_and_reopen_byte_for_byte() {
+        let (anchor, records) = fixtures::fixed_history();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("replica.sqlite");
+        let mut store = ManagementStore::open(&path, anchor).await.unwrap();
+        {
+            let mut replica = NativeReplicaStore(&mut store);
+            for index in [0, 4, 4, 3, 2, 1] {
+                let original = VerifiedOriginal::verify(records[index].clone(), anchor).unwrap();
+                replica.commit(original).await.unwrap();
+            }
+            let retained = replica.settle().await.unwrap();
+            assert!(retained.pending.is_empty());
+            assert_eq!(retained.applied.len(), records.len());
+        }
+        store.close().await;
+        let mut reopened = ManagementStore::open(&path, anchor).await.unwrap();
+        assert_eq!(reopened.anchor(), anchor);
+        assert_eq!(reopened.tips(), vec![Hash::digest(records[4].header())]);
+        let replica = NativeReplicaStore(&mut reopened);
+        for record in records {
+            let id = Hash::digest(record.header());
+            assert_eq!(replica.applied_record(id).await.unwrap(), Some(record));
+        }
+        reopened.close().await;
+    }
 
     #[tokio::test]
     async fn frozen_originals_reload_only_after_an_applied_commit() {
@@ -342,22 +366,14 @@ mod projection_tests {
         );
 
         let body = vec![11; 1024 * 1024];
-        let header = Header::<ManagementExtension>::builder().body(&body).build(
+        let record = fixtures::author(
+            &node.store.authorization(),
             &node.node_key,
-            ManagementExtension {
-                version: 1,
-                log_id: rand::random(),
-                group: GroupsExtensionArgs {
-                    group_id: node.anchor.root,
-                    dependencies: node.store.tips(),
-                    action: GroupAction::Add {
-                        member: GroupMember::Individual(SigningKey::generate().verifying_key()),
-                        access: Access::read(),
-                    },
-                },
-            },
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+            None,
+            [2; 16],
+            Some(&body),
         );
-        let record = ManagementRecord::new(header.encode(), Some(&body));
         node.store.ingest(&record).await.unwrap();
         assert!(
             !provider.refresh(&node).await.unwrap(),
@@ -369,7 +385,7 @@ mod projection_tests {
         assert_eq!(provider.records.last(), Some(&record));
         assert_eq!(original.records.len() + 1, provider.records.len());
         let retained = node.store.retained_ids().await.unwrap();
-        assert!(retained.applied.contains(&header.hash()));
+        assert!(retained.applied.contains(&Hash::digest(record.header())));
         assert_eq!(
             node.store.original_read_queries.load(Ordering::Relaxed),
             queries + 1

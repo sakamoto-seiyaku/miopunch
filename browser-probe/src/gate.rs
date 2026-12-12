@@ -1,5 +1,9 @@
 //! Installed browser authorization, session qualification and commit publication.
 use super::*;
+use crate::service_policy::GuestPhase;
+use miocube_core::membership_view::{
+    ManualJoinPhase, MembershipFacts, MembershipStage, MembershipView, StageFacts, ViewScope,
+};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -129,18 +133,97 @@ impl BrowserGate {
         };
         let auth = saved.management_view()?;
         let mut status = saved.public_status(pairing, running);
-        let mut members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
-        members.sort_by_key(|(id, _)| *id.as_bytes());
+        let members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
+        let local = saved.identity();
+        // Keep the browser's pairing/replacement envelope and the guest clock
+        // sampled by public_status; neither is an ordinary admission attempt.
+        let host_stage = status["stage"].as_str().unwrap_or_default();
+        let host_transition = matches!(
+            host_stage,
+            "Pairing"
+                | "ReplacementPaused"
+                | "RestoringAuthorization"
+                | "AwaitingManagementRecovery"
+        );
+        let guest = match host_stage {
+            "GuestPending" => Some(GuestPhase::Pending),
+            "GuestActive" => Some(GuestPhase::Active),
+            "GuestEnded" => Some(GuestPhase::Ended),
+            "GuestExpired" => Some(GuestPhase::Expired),
+            _ => None,
+        };
+        let admission = if saved.authorization.is_none() {
+            ManualJoinPhase::awaiting_delivery(saved.admission_attempt())
+        } else if saved.secret.is_none() {
+            ManualJoinPhase::Joining
+        } else {
+            ManualJoinPhase::Complete
+        };
+        let pending_admissions = saved
+            .approvals
+            .iter()
+            .filter(|a| a.authorization.is_none() && !a.rejected)
+            .map(|a| (a.applicant, a.request));
+        let view = MembershipView::project(
+            MembershipFacts {
+                cursor,
+                local,
+                members: &members,
+                pending_admissions,
+                admission_display_names: &saved.device_naming.names,
+                stage: StageFacts {
+                    admission,
+                    guest,
+                    membership_ended: saved.authorization.is_some_and(|id| {
+                        auth.as_ref()
+                            .is_some_and(|auth| !auth.membership_authorization_valid(id, local))
+                    }),
+                    holds_genesis: saved.creator_seed.is_some(),
+                    recovery_saved: saved.recovery_saved,
+                    manual_rejected: saved.authorization.is_none() && saved.manual_retry_stopped(),
+                },
+            },
+            if host_transition {
+                ViewScope::Members
+            } else {
+                ViewScope::Host
+            },
+        );
+        if !host_transition {
+            // The browser wire distinguishes delivery via admission_attempt.
+            let stage = match view.stage {
+                MembershipStage::Guest(_) => host_stage,
+                MembershipStage::Removed => "Removed",
+                MembershipStage::RecoveryRequired => "AwaitingRecoverySave",
+                MembershipStage::Rejected => "Rejected",
+                MembershipStage::Contacting | MembershipStage::AwaitingApproval => {
+                    "AwaitingApproval"
+                }
+                MembershipStage::Joining => "PendingMaterials",
+                MembershipStage::Ready => "Complete",
+            };
+            let automatic_retry =
+                !saved.manual_retry_stopped() && view.stage != MembershipStage::Removed;
+            status["stage"] = serde_json::json!(stage);
+            status["automatic_retry"] = serde_json::json!(automatic_retry);
+        }
         status["records"] = serde_json::json!(saved.records.len());
-        status["members"] = serde_json::json!(members.iter().map(|(id, access)| with_display_name(
-            serde_json::json!({"node":id.to_string(),"role":if *access == Access::manage() {"admin"} else {"member"}}),
-            saved.device_naming.names.name(*id),
+        status["members"] = serde_json::json!(view.members.iter().map(|member| with_display_name(
+            serde_json::json!({"node":member.id.to_string(),"role":if member.administrator {"admin"} else {"member"}}),
+            member.display_name.as_deref(),
         )).collect::<Vec<_>>());
-        Ok(serde_json::json!({"cursor":cursor.to_string(),"status":status,
-            "pending_admissions":saved.pending_admissions(),"admission_history":saved.admission_history(),
+        let requests = view.pending_admissions.iter().map(|request| with_display_name(
+            serde_json::json!({"applicant":request.applicant.to_string(),"request_id":request.id()}),
+            request.display_name.as_deref(),
+        )).collect::<Vec<_>>();
+        Ok(
+            serde_json::json!({"cursor":view.cursor.to_string(),"status":status,
+            "pending_admissions":requests,"admission_history":saved.admission_history(),
             "admission_rotation":saved.rotation_progress()?.map(|progress| progress.public_json()),
             "network_migration":saved.migration_progress()?,
-            "device_operations":auth.as_ref().map(|auth| saved.operation_state(auth))}).to_string())
+            "device_operations":auth.as_ref().map(|auth| saved.operation_state(auth))})
+            .to_string(),
+        )
     }
 
     pub(super) fn maintenance(&self) -> crate::session_maintenance::SessionMaintenance {

@@ -322,15 +322,39 @@ fn private_file_parent(path: &Path) -> &Path {
 /// Publish a local preference for normal close and reopen. Replacement is the
 /// last fallible step so callers can switch the live value after publication.
 pub(crate) fn replace_private_contents(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = private_file_parent(path).join(format!(".mio-{:032x}", rand::random::<u128>()));
-    let file = create_private_file(&temporary)?;
-    let result = (|| {
+    PrivateReplacement::stage(path, bytes)?.replace()
+}
+
+/// A flushed candidate owns its temporary name, including during cancellation.
+/// Replacement and directory sync are deliberately separate decisions.
+pub(crate) struct PrivateReplacement {
+    temporary: PathBuf,
+    target: PathBuf,
+}
+
+impl PrivateReplacement {
+    pub(crate) fn stage(path: &Path, bytes: &[u8]) -> io::Result<Self> {
+        let temporary =
+            private_file_parent(path).join(format!(".mio-{:032x}", rand::random::<u128>()));
+        let file = create_private_file(&temporary)?;
+        let staged = Self {
+            temporary,
+            target: path.to_owned(),
+        };
         // Drop the file before MoveFileExW on Windows.
         write_private_contents(file, bytes)?;
-        replace_file(&temporary, path)
-    })();
-    let _ = std::fs::remove_file(temporary);
-    result
+        Ok(staged)
+    }
+
+    pub(crate) fn replace(self) -> io::Result<()> {
+        replace_file(&self.temporary, &self.target)
+    }
+}
+
+impl Drop for PrivateReplacement {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temporary);
+    }
 }
 
 #[cfg(not(windows))]

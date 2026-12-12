@@ -72,10 +72,10 @@ enum RouteMonitor {
 }
 
 impl ActiveViewer {
-    fn encoder_backend(&self) -> Option<crate::desktop_stream_wire::EncoderBackend> {
+    fn encoder_name(&self) -> Option<&str> {
         match self {
-            Self::Direct(v) => v.encoder_backend(),
-            Self::Proxy(p) => p.info().encoder_backend,
+            Self::Direct(v) => v.encoder_name(),
+            Self::Proxy(p) => p.info().encoder_name.as_deref(),
         }
     }
 
@@ -687,7 +687,7 @@ async fn play<P: WindowsVideoPresenter>(
         };
 
         if product {
-            status.ready(codec, viewer.encoder_backend());
+            status.ready(codec, viewer.encoder_name().map(str::to_owned));
         }
         status.displays(viewer.displays().clone());
         let evidence = evidence_directory
@@ -1204,6 +1204,27 @@ fn resize_idle_presenter<P: WindowsVideoPresenter>(
     }
 }
 
+fn decoder_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "h264/d3d11va",
+        Codec::Hevc => "hevc/d3d11va",
+        Codec::Av1 => "av1/d3d11va",
+    }
+}
+
+fn validate_decoder(codec: Codec, actual: Codec, name: &str, surface: &str) -> io::Result<()> {
+    if actual != codec
+        || name != decoder_name(codec)
+        || !(surface == "d3d11" || surface.starts_with("d3d11/"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "desktop decoder is not the requested hardware implementation",
+        ));
+    }
+    Ok(())
+}
+
 fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     presenter: &P,
     codec: Codec,
@@ -1227,13 +1248,13 @@ fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     };
     if product {
         let info = decoder.hardware_session();
-        super::wire::validate_decoder(
+        validate_decoder(
             codec,
             stream_codec(info.codec),
             &info.implementation,
             &info.hardware_frame_format,
         )?;
-        status.decoder(codec, stop);
+        status.decoder(codec, &info.implementation, stop);
     }
     Ok(decoder)
 }
@@ -1657,7 +1678,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                     if product {
                         let info = decoder.as_ref().expect("decoder active").hardware_session();
-                        super::wire::validate_decoder(
+                        validate_decoder(
                             state.active_codec,
                             stream_codec(info.codec),
                             &info.implementation,
@@ -1858,7 +1879,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     media_epoch,
                     reason,
                     codec: next_codec,
-                    backend: next_backend,
+                    encoder_name,
                     width,
                     height,
                 } => {
@@ -1875,7 +1896,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                     receive_epoch = media_epoch;
                     if product {
-                        status.epoch_ready(next_codec, Some(next_backend));
+                        status.epoch_ready(next_codec, encoder_name);
                     }
                     if !receive_mailbox.push_reset(
                         next_gen,
@@ -2269,6 +2290,14 @@ fn should_drop_expired_input(event: &ViewerEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_requires_the_requested_codec_and_a_d3d11_surface() {
+        assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "d3d11/nv12").is_ok());
+        assert!(validate_decoder(Codec::Av1, Codec::Av1, "av1/d3d11va", "yuv420p").is_err());
+        assert!(validate_decoder(Codec::Av1, Codec::Av1, "libdav1d", "d3d11").is_err());
+        assert!(validate_decoder(Codec::Av1, Codec::H264, "av1/d3d11va", "d3d11").is_err());
+    }
 
     fn test_frame(sequence: u64, random_access: bool) -> Frame {
         Frame {
@@ -2725,7 +2754,7 @@ mod tests {
                     Codec::Hevc => miocube_windows_media::Codec::Hevc,
                     Codec::Av1 => miocube_windows_media::Codec::Av1,
                 },
-                implementation: codec.hardware_decoder_name().to_string(),
+                implementation: decoder_name(codec).to_string(),
                 adapter: miocube_windows_media::AdapterInfo {
                     name: "Mock D3D11 Adapter".to_string(),
                     luid: 1,

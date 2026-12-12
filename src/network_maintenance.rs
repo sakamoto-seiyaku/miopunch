@@ -945,11 +945,12 @@ impl NativeNetwork {
         let rtc_installed = rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
         let rtc_installed = false;
+        let selector = path_policy.selector_with_native_rtc(rtc_installed)?;
         let builder = configure(
             Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
                 .map_err(|_| NodeError::InvalidData)?
-                .connection_path_selector(path_policy.selector_with_native_rtc(rtc_installed)?),
+                .connection_path_selector(selector),
         );
         let resources = self
             .bind_configured_endpoint_with_options(

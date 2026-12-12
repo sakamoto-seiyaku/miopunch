@@ -4,23 +4,23 @@ mod delayed_relay;
 use delayed_relay::delay_relay;
 
 use iroh::{
-    endpoint::{Connection, ControlExchange},
     EndpointAddr, TransportAddr,
+    endpoint::{Connection, ControlExchange},
 };
 use miocube_core::connection_recovery_core::{
-    batches::{Offer, FORMAT},
     RepairConfirmation, RepairRequest,
+    batches::{FORMAT, Offer},
 };
 use miocube_native::{
-    admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
+    admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     resources::ResourceEndpoint,
 };
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 #[path = "../rtc_it/path_maintenance_fixture.rs"]
 mod maintenance_fixture;
 use maintenance_fixture::{
-    connect, connect_control, default_repair_wire, reserve_loopback_udp, silent_udp_addrs,
-    tcp_target, Pair, BUSINESS, REPAIR_MESSAGE,
+    BUSINESS, Pair, REPAIR_MESSAGE, connect, connect_control, default_repair_wire,
+    reserve_loopback_udp, silent_udp_addrs, tcp_target,
 };
 
 #[tokio::test]
@@ -396,10 +396,11 @@ async fn candidate_specific_refusal_does_not_block_another_permitted_original_pa
     send.write_all(b"before").await.unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
     recv.read_exact(&mut [0; 6]).await.unwrap();
-    assert!(pair
-        .joining
-        .admission_gate()
-        .allows(&client, ProtocolScope::Member));
+    assert!(
+        pair.joining
+            .admission_gate()
+            .allows(&client, ProtocolScope::Member)
+    );
     let refused = tcp_target(&pair.server).addrs.into_iter().next().unwrap();
     assert!(
         !pair
@@ -434,10 +435,11 @@ async fn candidate_specific_refusal_does_not_block_another_permitted_original_pa
             .unwrap()
             .await
             .unwrap();
-        assert!(pair
-            .admin
-            .admission_gate()
-            .allows_member_path_upgrade(&control));
+        assert!(
+            pair.admin
+                .admission_gate()
+                .allows_member_path_upgrade(&control)
+        );
         let exchange = control.accept_control_exchange().await.unwrap();
         let _: serde_json::Value =
             serde_json::from_slice(&exchange.recv_message(REPAIR_MESSAGE).await.unwrap()).unwrap();
@@ -554,10 +556,12 @@ async fn old_literal_repair_request_is_accepted_on_protected_original_member() {
             offer.addrs.len() <= 8,
             "an old requester retains its historical bounded single offer"
         );
-        assert!(offer
-            .addrs
-            .iter()
-            .any(|address| matches!(address,TransportAddr::Ip(ip) if addresses.contains(ip))));
+        assert!(
+            offer
+                .addrs
+                .iter()
+                .any(|address| matches!(address,TransportAddr::Ip(ip) if addresses.contains(ip)))
+        );
         control.close(0u32.into(), b"legacy request completed");
     };
     let (_, served) = tokio::join!(
@@ -596,10 +600,12 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
     recv.read_exact(&mut [0; 6]).await.unwrap();
     let requester_receive = pair.client.addr();
     let responder_receive = pair.server.addr();
-    assert!(requester_receive
-        .addrs
-        .iter()
-        .all(|address| !responder_receive.addrs.contains(address)));
+    assert!(
+        requester_receive
+            .addrs
+            .iter()
+            .all(|address| !responder_receive.addrs.contains(address))
+    );
     let serve = async {
         let control = pair
             .server
@@ -647,7 +653,7 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
 #[tokio::test]
 async fn repair_caller_deadline_does_not_wait_for_the_default_or_close_original_stream() {
     use miocube_native::connection_recovery::{
-        ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN,
+        CONNECTION_RECOVERY_ALPN, ConnectionPathRecoveryError,
     };
     let mut pair = Pair::new(false).await;
     let (client, server) = pair.business().await;
@@ -694,7 +700,7 @@ impl Pair {
         &mut self,
         configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
     ) -> crate::member_signaling_fixture::ForwardingMember {
-        use crate::member_signaling_fixture::{admit_forwarder, bind_outer, ForwardingMember};
+        use crate::member_signaling_fixture::{ForwardingMember, admit_forwarder, bind_outer};
 
         let member = admit_forwarder(
             &mut self.admin,
@@ -728,8 +734,12 @@ impl Pair {
             .set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec(), BUSINESS.to_vec()]);
         let server_outer = bind_outer(&self.admin, &self._dir.path().join("admin")).await;
         let client_outer = bind_outer(&self.joining, &self._dir.path().join("joining")).await;
-        forwarding.attach_endpoint(server_outer, &server_transport).await;
-        forwarding.attach_endpoint(client_outer, &client_transport).await;
+        forwarding
+            .attach_endpoint(server_outer, &server_transport)
+            .await;
+        forwarding
+            .attach_endpoint(client_outer, &client_transport)
+            .await;
         std::mem::replace(&mut self.server, server).close().await;
         std::mem::replace(&mut self.client, client).close().await;
         forwarding
@@ -821,6 +831,49 @@ async fn chunk(
     assert_eq!(actual, bytes);
 }
 
+#[test]
+fn native_and_browser_selectors_resolve_only_their_observed_carrier() {
+    use iroh::endpoint::transports::PathSelectionContext;
+    use miocube_core::{
+        path_selection::{PathPreference, PathSelectionPolicy},
+        rtc_transport::TRANSPORT_ID as RTC,
+        transport_ids::{MEMBER_DATA_TRANSPORT_ID, tcp_address},
+    };
+
+    let policy = PathSelectionPolicy {
+        preference: PathPreference::PreferDirect,
+        ..Default::default()
+    };
+    let native = policy.selector_with_native_rtc(false).unwrap();
+    let browser = policy
+        .browser_selector([RTC], [MEMBER_DATA_TRANSPORT_ID])
+        .unwrap();
+    let custom = |id| TransportAddr::Custom(iroh_base::CustomAddr::from_parts(id, &[1]));
+    let observations = [
+        (TransportAddr::Ip("192.168.1.5:9".parse().unwrap()), None),
+        (
+            custom(MEMBER_DATA_TRANSPORT_ID),
+            Some(Duration::from_millis(1)),
+        ),
+        (
+            TransportAddr::Custom(tcp_address("8.8.8.8:9".parse().unwrap())),
+            Some(Duration::from_millis(40)),
+        ),
+        (custom(RTC), Some(Duration::from_millis(20))),
+    ];
+    for (selector, expected) in [(native, 2), (browser, 3)] {
+        let select = |current| {
+            PathSelectionContext::test_observed_selection(
+                selector.as_ref(),
+                Some(current),
+                &observations,
+            )
+        };
+        assert_eq!(select(1), Some(expected));
+        assert_eq!(select(expected), None);
+    }
+}
+
 #[tokio::test]
 async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
     let mut pair = Pair::new(true).await;
@@ -839,10 +892,12 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
         .await
         .unwrap();
     wait_paths(&client, |c| c.paths().iter().any(|p| p.is_ip())).await;
-    assert!(client
-        .paths()
-        .iter()
-        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_))));
+    assert!(
+        client
+            .paths()
+            .iter()
+            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)))
+    );
     for path in client
         .paths()
         .iter()
@@ -1058,8 +1113,7 @@ async fn living_paths_are_reevaluated_when_real_latency_changes() {
     let TransportAddr::Custom(address) = target.addrs.iter().next().unwrap() else {
         unreachable!()
     };
-    let upstream =
-        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+    let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let first = TcpProxy::new(upstream, 2).await;
     let second = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
@@ -1183,8 +1237,7 @@ async fn restricted_control_paths_do_not_displace_business_quality_selection() {
     let TransportAddr::Custom(address) = target.addrs.iter().next().unwrap() else {
         unreachable!()
     };
-    let upstream =
-        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+    let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let first = TcpProxy::new(upstream, 2).await;
     let second = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
@@ -1232,16 +1285,18 @@ async fn restricted_control_paths_do_not_displace_business_quality_selection() {
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     assert!(control.close_reason().is_none());
     assert!(control_server.close_reason().is_none());
-    assert!(client
-        .paths()
-        .iter()
-        .all(|p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)));
-    assert!(pair
-        .client
-        .endpoint()
-        .open_data_transport_path(&client, TransportAddr::Custom(route))
-        .await
-        .is_err());
+    assert!(
+        client.paths().iter().all(
+            |p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)
+        )
+    );
+    assert!(
+        pair.client
+            .endpoint()
+            .open_data_transport_path(&client, TransportAddr::Custom(route))
+            .await
+            .is_err()
+    );
     chunk(
         &mut send,
         &mut receive,
@@ -1268,9 +1323,7 @@ async fn native_relay() -> iroh_relay::server::Server {
 fn relay_resource(url: &iroh::RelayUrl) -> miocube_native::resources::Resource {
     miocube_native::resources::Resource {
         url: url.to_string(),
-        uses: std::collections::BTreeSet::from([
-            miocube_native::resources::ResourceUse::DataRelay,
-        ]),
+        uses: std::collections::BTreeSet::from([miocube_native::resources::ResourceUse::DataRelay]),
         limitation: "owned native relay; real endpoint TLS, no public availability claim".into(),
     }
 }
@@ -1406,18 +1459,18 @@ async fn direct_blackhole_with_relay(
         else {
             unreachable!();
         };
-        let upstream =
-            miocube_native::tcp_transport::TcpTransport::socket_addr(&address).unwrap();
+        let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(&address).unwrap();
         let tcp = TcpProxy::new(upstream, 1).await;
         (TransportAddr::Custom(tcp.custom()), Some(tcp))
     };
     let target = EndpointAddr::new(pair.server.endpoint().id()).with_addrs([direct]);
     let (client, server) = connect(&mut pair.client, &pair.server, target, BUSINESS).await;
     let ids = (client.stable_id(), server.stable_id());
-    assert!(pair
-        .joining
-        .admission_gate()
-        .allows(&client, ProtocolScope::Member));
+    assert!(
+        pair.joining
+            .admission_gate()
+            .allows(&client, ProtocolScope::Member)
+    );
     let (mut send, mut answers) = client.open_bi().await.unwrap();
     send.write_all(&0u64.to_be_bytes()).await.unwrap();
     let (mut echo, mut requests) = server.accept_bi().await.unwrap();
@@ -1877,8 +1930,7 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
     let TransportAddr::Custom(address) = target.addrs.iter().next().unwrap() else {
         unreachable!()
     };
-    let upstream =
-        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+    let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let proxy = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
         .with_addrs([TransportAddr::Custom(proxy.custom())]);
@@ -1909,10 +1961,12 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
         .map(|p| (p.remote_addr().clone(), p.rtt(), p.is_selected()))
         .collect::<Vec<_>>();
     eprintln!("MIO47_RELAY_QUALITY before_cut={paths:?}");
-    assert!(client
-        .paths()
-        .iter()
-        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_))));
+    assert!(
+        client
+            .paths()
+            .iter()
+            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)))
+    );
     chunk(
         &mut send,
         &mut receive,
@@ -1967,8 +2021,7 @@ async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_
     let TransportAddr::Custom(address) = target.addrs.iter().next().unwrap() else {
         unreachable!()
     };
-    let upstream =
-        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+    let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let proxy = TcpProxy::new(upstream, 0).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
         .with_addrs([TransportAddr::Custom(proxy.custom())]);
@@ -2021,10 +2074,11 @@ async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_
     )
     .await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
-    assert!(client
-        .paths()
-        .iter()
-        .all(|p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)));
+    assert!(
+        client.paths().iter().all(
+            |p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)
+        )
+    );
     eprintln!(
         "MIO47_CONTROL_RECOVERY stable_ids={ids:?} same_stream=true new_carrier={:?} elapsed_ms={}",
         recovered.path,
@@ -2217,10 +2271,12 @@ async fn explicit_direct_preference_wins_even_when_permitted_relay_is_faster() {
         relay < tcp,
         "actual relay must be better in this fixture: {relay:?} vs {tcp:?}"
     );
-    assert!(client
-        .paths()
-        .iter()
-        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)) && p.is_selected()));
+    assert!(
+        client
+            .paths()
+            .iter()
+            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)) && p.is_selected())
+    );
     let (mut send, _) = client.open_bi().await.unwrap();
     send.write_all(b"explicit preference").await.unwrap();
     let (_, mut receive) = server.accept_bi().await.unwrap();
@@ -2534,7 +2590,7 @@ fn short_session_lifetime(builder: iroh::endpoint::Builder) -> iroh::endpoint::B
 #[tokio::test]
 async fn control_paths_do_not_report_stale_same_address_as_recovered() {
     use miocube_native::{
-        connection_recovery::{ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN},
+        connection_recovery::{CONNECTION_RECOVERY_ALPN, ConnectionPathRecoveryError},
         member_transport::TRANSPORT_ID,
         tcp_transport::TcpTransport,
     };
@@ -2602,10 +2658,12 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
     .await
     .expect("real listener stopped");
     assert!(client.close_reason().is_none());
-    assert!(client
-        .paths()
-        .iter()
-        .any(|p| p.remote_addr() == &original_address));
+    assert!(
+        client
+            .paths()
+            .iter()
+            .any(|p| p.remote_addr() == &original_address)
+    );
     assert!(
         pair.server.addr().addrs.contains(&original_address),
         "unchanged peer offer"

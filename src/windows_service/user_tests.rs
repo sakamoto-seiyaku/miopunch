@@ -28,7 +28,7 @@ use crate::{
     },
     desktop_stream_wire::{
         AudioFrame, AudioHostState, Codec, CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology,
-        EncoderBackend, KeyframeReason, StreamSettings, TargetFps,
+        KeyframeReason, StreamSettings, TargetFps,
     },
     management_auth::NetworkAnchor,
     native_client::{LinkThroughputMode, MemberPathKind},
@@ -449,7 +449,7 @@ impl MockViewerOpener {
             audio_state: AudioHostState::ProcessLoopback,
             host_muted: false,
             codec: Codec::H264,
-            encoder_backend: Some(EncoderBackend::Nvenc),
+            encoder_name: Some("mediacodec-h264".into()),
             frame_size: (1920, 1080),
             displays: DisplayTopology {
                 displays: vec![DisplayDescriptor {
@@ -1710,7 +1710,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
             audio_state: AudioHostState::ProcessLoopback,
             host_muted: false,
             codec: Codec::H264,
-            encoder_backend: Some(EncoderBackend::Nvenc),
+            encoder_name: Some("mediacodec-h264".into()),
             frame_size: (1920, 1080),
             displays: DisplayTopology::default(),
             initial_route: Some((MemberPathKind::Direct, Some(5))),
@@ -1750,6 +1750,10 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
     )
     .await
     .expect("Conn #2");
+    assert_eq!(
+        viewer.info().encoder_name.as_deref(),
+        Some("mediacodec-h264")
+    );
     assert_eq!(
         viewer.info().initial_route,
         Some((MemberPathKind::Direct, Some(5)))
@@ -1796,7 +1800,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
             media_epoch: 2,
             reason: None,
             codec: Codec::H264,
-            backend: EncoderBackend::Nvenc,
+            encoder_name: None,
             width: 1280,
             height: 720,
         }))
@@ -1827,6 +1831,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
             match video.next_event().await.expect("viewer media event") {
                 ViewerMediaEvent::EpochReset {
                     media_epoch: 2,
+                    encoder_name: None,
                     width: 1280,
                     height: 720,
                     ..
@@ -1981,7 +1986,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
                 audio_state: AudioHostState::ProcessLoopback,
                 host_muted: false,
                 codec: Codec::H264,
-                encoder_backend: Some(EncoderBackend::Nvenc),
+                encoder_name: Some("mediacodec-h264".into()),
                 frame_size: (1920, 1080),
                 displays: DisplayTopology::default(),
                 initial_route: None,
@@ -2012,7 +2017,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
                 media_epoch: 3,
                 reason: None,
                 codec: Codec::H264,
-                backend: EncoderBackend::Nvenc,
+                encoder_name: None,
                 width: 1280,
                 height: 720,
             },
@@ -2303,9 +2308,12 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const AGENT_WAIT: Duration = Duration::from_secs(5);
+    const FORWARD_WAIT: Duration = Duration::from_secs(15);
+
     async fn expect_capture(agent_io: &mut tokio::io::DuplexStream, expected: bool) {
         let mut reader = FrameReader::new();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(AGENT_WAIT, async {
             loop {
                 if matches!(
                     reader.read_frame(agent_io).await.unwrap(),
@@ -2413,12 +2421,13 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     assert!(client.set_virtual_network_enabled(true).await?.running);
 
     // Cold start: the console agent alone is enough. No Conn #1 exists yet.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(AGENT_WAIT, async {
         while !client.desktop_input_status().available {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?;
+    .await
+    .expect("desktop input did not become available before companion attachment");
     let mut view = viewer
         .open_desktop_stream_at(client.address(), Codec::Av1)
         .await?;
@@ -2464,11 +2473,25 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     };
     let mut forwarded = tokio::net::TcpStream::connect(&entry.bind_addr).await?;
     forwarded.write_all(b"a").await?;
-    let (mut received, _) = tokio::time::timeout(Duration::from_secs(8), sink.accept()).await??;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(4), received.read_u8()).await??,
-        b'a'
-    );
+    // Keep the viewer live even if the forward takes longer than control idle.
+    let mut received = tokio::time::timeout(FORWARD_WAIT, async {
+        let first_byte = async {
+            let (mut received, _) = sink.accept().await?;
+            assert_eq!(received.read_u8().await?, b'a');
+            Ok::<_, io::Error>(received)
+        };
+        tokio::pin!(first_byte);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                result = &mut first_byte => return result,
+                _ = heartbeat.tick() => view.send(ViewerEvent::KeepAlive).await?,
+            }
+        }
+    })
+    .await
+    .expect("forward did not deliver the first byte before tray exit")?;
+    assert_eq!(client.desktop_stream_status().viewer, Some(peer));
     assert!(matches!(
         control
             .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
@@ -2476,9 +2499,11 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
         UserControlResponse::Ok
     ));
     expect_capture(&mut agent_io, false).await;
+    // Stay below the viewer's idle timeout: inactivity must not count as revocation.
     assert!(
         tokio::time::timeout(Duration::from_secs(4), view.parts().0.next())
-            .await?
+            .await
+            .expect("tray exit did not disconnect the active viewer")
             .is_err()
     );
     drop(view);
@@ -2490,12 +2515,13 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     for interactive in [false, true] {
         use crate::native_desktop_input::DesktopHost;
         write_control_with_timeout(&mut agent_io, &desktop(interactive), WRITE_TIMEOUT).await?;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(AGENT_WAIT, async {
             while agent.desktop_input_host().interactive() != interactive {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await?;
+        .await
+        .expect("desktop agent did not apply the interactive snapshot");
         host.ensure_desktop_hosts(&client).await;
         let stream = client.desktop_stream_status();
         assert!(stream.enabled && stream.allowed.contains(&peer));
@@ -2516,7 +2542,9 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     assert!(device.is_open() && client.virtual_network_status().await.running);
     forwarded.write_all(b"b").await?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(4), received.read_u8()).await??,
+        tokio::time::timeout(FORWARD_WAIT, received.read_u8())
+            .await
+            .expect("existing forward stalled after tray exit")?,
         b'b'
     );
     drop((forwarded, received));

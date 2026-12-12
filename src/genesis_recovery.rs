@@ -15,16 +15,15 @@ use iroh::endpoint::{
     Connection, ControlExchange, ControlHandle, ControlMessageFormat, WeakControlConnection,
 };
 use iroh_base::EndpointId;
-use p2panda_auth::group::{GroupAction, GroupMember};
-use p2panda_auth::{Access, GroupsExtensionArgs};
-use p2panda_core::{Hash, Header, Signature, SigningKey, VerifyingKey};
+use p2panda_auth::Access;
+use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::admission_history_wire::HistoryCheckpoint;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::control_protocol::AuthenticatedControl;
-use crate::management_auth::{AuthError, ManagementExtension, NetworkAnchor};
+use crate::management_auth::{AuthError, NetworkAnchor};
 use crate::management_recovery_wire::{history_binding, receive_history, send_history};
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::recovery_card::RecoveryCard;
@@ -308,7 +307,7 @@ async fn recover_client_at(
             .as_ref()
             .filter(|(owner, checkpoint)| *owner == local_id && checkpoint.binding == binding)
             .map(|(_, checkpoint)| checkpoint.clone());
-        let (material, raw, mut auth) = receive_history::<RecoveryAdmissionMaterial, _>(
+        let (material, raw, auth) = receive_history::<RecoveryAdmissionMaterial, _>(
             &exchange,
             binding,
             previous,
@@ -331,35 +330,13 @@ async fn recover_client_at(
             return Err(RecoveryError::Rejected);
         }
 
-        // A restored root uses a fresh author log. The graph's heads express
-        // causality; an unavailable former root device need not provide its tail.
-        let log_id = loop {
-            let candidate: [u8; 16] = rand::random();
-            if !auth.has_author_log_id(anchor.root, candidate) {
-                break candidate;
-            }
-        };
-        let grant = ManagementRecord::new(
-            Header::<ManagementExtension>::builder()
-                .build(
-                    &credential.root,
-                    ManagementExtension {
-                        version: 1,
-                        log_id,
-                        group: GroupsExtensionArgs {
-                            group_id: anchor.root,
-                            action: GroupAction::Add {
-                                member: GroupMember::Individual(endpoint_key(local_id)?),
-                                access: Access::manage(),
-                            },
-                            dependencies: auth.tips(),
-                        },
-                    },
-                )
-                .encode(),
-            None,
-        );
-        let grant_id = auth.accept_record(grant.header(), grant.body())?;
+        let grant = ManagementRecord::recovery_grant(
+            &auth,
+            &credential.root,
+            endpoint_key(local_id)?,
+            auth.recovery_offer(),
+        )?;
+        let grant_id = Hash::digest(grant.header());
         write_control_frame(&exchange, grant.header()).await?;
         let mut acknowledgment = [0; 32];
         read_control_fixed(&exchange, &mut acknowledgment).await?;
@@ -475,7 +452,7 @@ async fn serve_recovery_at(
             .applied_records()
             .await?
             .into_iter()
-            .map(|record| (record.header, record.body))
+            .map(ManagementRecord::into_parts)
             .collect();
         store.ensure_admissions_open().await?;
         check_pinned_admission(store, scope, secret).await?;
@@ -489,21 +466,12 @@ async fn serve_recovery_at(
         .map_err(history_error)?;
         let grant =
             ManagementRecord::new(read_control_frame(&exchange, MAX_GRANT_BYTES).await?, None);
-        let header = Header::<ManagementExtension>::decode(grant.header())
-            .map_err(|_| RecoveryError::Rejected)?;
         let recovering_node = endpoint_key(connection.remote_id())?;
-        if header.verifying_key != anchor.root
-            || header.seq_num != 0
-            || header.backlink.is_some()
-            || store.has_author_log_id(anchor.root, header.extensions.log_id)
-            || header.extensions.group.dependencies != store.tips()
-            || !matches!(
-                &header.extensions.group.action,
-                GroupAction::Add { member: GroupMember::Individual(node), access }
-                    if *node == recovering_node && *access == Access::manage()
-            )
         {
-            return Err(RecoveryError::Rejected);
+            let auth = store.authorization();
+            grant
+                .verify_recovery_grant(&auth, recovering_node, &[auth.tips()], None)
+                .map_err(|_| RecoveryError::Rejected)?;
         }
         let grant_id = store.ingest(&grant).await?;
         store.apply_ready().await?;

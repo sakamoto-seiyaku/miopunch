@@ -1,0 +1,760 @@
+//! LocalAPI control messages use MCIP JSON frames on all native transports.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    FileTaskStatusDto, MemberLinksDto, MemberPingDto, MemberRoleDto, RecoveryPassphrase,
+    ServiceJoinRequestDto, ThroughputResultDto, ThroughputSampleDto, optional_ula, wipe_rpc_secret,
+};
+use crate::{
+    DigestId, NetworkId, NodeId, VerifyingKeyId,
+    files::FileReceipt,
+    virtual_network::{
+        SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+    },
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiAccessTier {
+    Admin,
+    Operator,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalApiEnvelope {
+    pub request_id: u64,
+    pub request: LocalApiRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiServerMessage {
+    Response {
+        request_id: u64,
+        result: LocalApiResponse,
+    },
+    Event {
+        event: LocalApiEvent,
+    },
+}
+
+/// Requests own any credential strings and wipe them on drop. Match by
+/// reference when accessing fields; move secrets into a wiping owner if needed.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LocalApiRequest {
+    Ping {
+        seq: u64,
+    },
+    Status,
+    Up,
+    Down,
+    Init {
+        alias: Option<String>,
+    },
+    /// Admin only. Send after durably saving the recovery card from
+    /// initialization. Returns [`LocalApiResponse::Ok`] once recorded.
+    AcknowledgeRecoverySaved,
+    Join {
+        credential: LocalApiSecret,
+        alias: Option<String>,
+        precode: bool,
+    },
+    PairStart {
+        alias: Option<String>,
+    },
+    PairCancel,
+    SetConfig {
+        alias: Option<String>,
+        operator: Option<String>,
+        clear_operator: bool,
+    },
+    Peers,
+    PeerPing {
+        peer: String,
+        count: u32,
+    },
+    Netcheck,
+    Links {
+        peer: Option<String>,
+        throughput: bool,
+    },
+    InviteOneTime,
+    InvitePrecode {
+        max_uses: u32,
+        ttl_secs: u64,
+    },
+    InviteGuest {
+        alias: Option<String>,
+        services: Vec<String>,
+        ttl_secs: u64,
+    },
+    ListRequests,
+    ApproveRequest {
+        request_id: String,
+    },
+    RejectRequest {
+        request_id: String,
+    },
+    AclGet,
+    AclSetService {
+        service: String,
+        enabled: bool,
+    },
+    AclSetPeerRule {
+        peer: String,
+        service: String,
+        allowed: bool,
+    },
+    ServeList,
+    ServeAdd {
+        target: String,
+        label: Option<String>,
+        allowed_peers: Vec<String>,
+    },
+    ServeRemove {
+        target: String,
+    },
+    ForwardList,
+    ForwardAddBg {
+        peer: String,
+        bind_addr: String,
+        target: String,
+        protocol: String,
+    },
+    ForwardRemove {
+        id: String,
+    },
+    FilesList,
+    FileApprove {
+        task_id: String,
+    },
+    FileReject {
+        task_id: String,
+    },
+    FileCancel {
+        task_id: String,
+    },
+    FileResume {
+        task_id: String,
+    },
+    BackupExport {
+        passphrase: RecoveryPassphrase,
+    },
+    BackupImport {
+        bytes_b64: String,
+        passphrase: RecoveryPassphrase,
+    },
+    RecoveryCardExport {
+        passphrase: RecoveryPassphrase,
+    },
+    RecoveryCardExportPaper {
+        confirm_plaintext_paper: bool,
+    },
+    RecoveryCardVerify {
+        card_text: String,
+        passphrase: Option<RecoveryPassphrase>,
+    },
+    LeaveNetwork {
+        confirm: bool,
+    },
+    ReapplyAfterRemoval,
+    AdminAction {
+        action: LocalApiAdminAction,
+    },
+    ExportRedactedLog {
+        max_bytes: Option<usize>,
+    },
+    /// Dedicated connection: after StreamOpened the only permitted control
+    /// requests are StreamResize and StreamClose for that connection's stream.
+    OpenStream {
+        stream: LocalApiStreamSpec,
+    },
+    StreamResize {
+        stream_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    StreamClose {
+        stream_id: u64,
+    },
+    // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
+    /// ReadOnly. Query the local virtual-network status.
+    VirtualNetworkStatus,
+    /// ReadOnly. None selects the local provider.
+    VirtualNetworkAcl {
+        provider: Option<VerifyingKeyId>,
+    },
+    /// Operator. Switch the local host's virtual network on or off.
+    SetVirtualNetworkEnabled {
+        enabled: bool,
+    },
+    /// Operator. Sign a claim for the selected local address families.
+    /// Returns the updated virtual-network status.
+    ClaimVirtualIp {
+        ipv4_salt: Option<u32>,
+        ipv6_salt: Option<u32>,
+    },
+    /// Operator. Accept or stop accepting a route on the local host.
+    AcceptSubnetRoute {
+        route_id: String,
+        enabled: bool,
+        via6: bool,
+    },
+    /// Admin with genesis custody. Change the network-wide address pools.
+    SetVirtualNetworkPool {
+        ipv4_cidr: String,
+        /// None preserves the current ULA inside the policy write lock.
+        #[serde(
+            default,
+            rename = "ipv6_ula_cidr",
+            alias = "ula_prefix",
+            deserialize_with = "optional_ula"
+        )]
+        ula_prefix: Option<String>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetVirtualIpRule {
+        provider: Option<VerifyingKeyId>,
+        peer: VerifyingKeyId,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetSubnetRule {
+        provider: Option<VerifyingKeyId>,
+        route_id: String,
+        peer: VerifyingKeyId,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Advertise a local subnet, optionally as a backup for an existing route.
+    AdvertiseSubnetRoute {
+        prefix: String,
+        /// Optional logical ID for a new site; never a request to join an existing site.
+        #[serde(default)]
+        route_id: Option<String>,
+        #[serde(default, rename = "backup_for", alias = "backup_for_route_id")]
+        backup_for_route_id: Option<String>,
+        label: Option<String>,
+    },
+    /// Withdraw a subnet offer.
+    WithdrawSubnetRoute {
+        offer_id: DigestId,
+    },
+    /// Approve an offer, optionally attaching it to an existing route.
+    ApproveSubnetRoute {
+        offer_id: DigestId,
+        /// Only the approver can confirm attachment to this existing route.
+        #[serde(default, rename = "route_id", alias = "approve_as_backup_for")]
+        approve_as_backup_for: Option<String>,
+        priority: Option<u16>,
+    },
+    /// Revoke approval of a subnet offer.
+    RevokeSubnetRoute {
+        offer_id: DigestId,
+    },
+}
+
+impl std::fmt::Debug for LocalApiRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Log the operation, never request arguments.
+        f.write_str(match self {
+            Self::Ping { .. } => "Ping",
+            Self::Status => "Status",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Init { .. } => "Init",
+            Self::AcknowledgeRecoverySaved => "AcknowledgeRecoverySaved",
+            Self::Join { .. } => "Join",
+            Self::PairStart { .. } => "PairStart",
+            Self::PairCancel => "PairCancel",
+            Self::SetConfig { .. } => "SetConfig",
+            Self::Peers => "Peers",
+            Self::PeerPing { .. } => "PeerPing",
+            Self::Netcheck => "Netcheck",
+            Self::Links { .. } => "Links",
+            Self::InviteOneTime => "InviteOneTime",
+            Self::InvitePrecode { .. } => "InvitePrecode",
+            Self::InviteGuest { .. } => "InviteGuest",
+            Self::ListRequests => "ListRequests",
+            Self::ApproveRequest { .. } => "ApproveRequest",
+            Self::RejectRequest { .. } => "RejectRequest",
+            Self::AclGet => "AclGet",
+            Self::AclSetService { .. } => "AclSetService",
+            Self::AclSetPeerRule { .. } => "AclSetPeerRule",
+            Self::ServeList => "ServeList",
+            Self::ServeAdd { .. } => "ServeAdd",
+            Self::ServeRemove { .. } => "ServeRemove",
+            Self::ForwardList => "ForwardList",
+            Self::ForwardAddBg { .. } => "ForwardAddBg",
+            Self::ForwardRemove { .. } => "ForwardRemove",
+            Self::FilesList => "FilesList",
+            Self::FileApprove { .. } => "FileApprove",
+            Self::FileReject { .. } => "FileReject",
+            Self::FileCancel { .. } => "FileCancel",
+            Self::FileResume { .. } => "FileResume",
+            Self::BackupExport { .. } => "BackupExport",
+            Self::BackupImport { .. } => "BackupImport",
+            Self::RecoveryCardExport { .. } => "RecoveryCardExport",
+            Self::RecoveryCardExportPaper { .. } => "RecoveryCardExportPaper",
+            Self::RecoveryCardVerify { .. } => "RecoveryCardVerify",
+            Self::LeaveNetwork { .. } => "LeaveNetwork",
+            Self::ReapplyAfterRemoval => "ReapplyAfterRemoval",
+            Self::AdminAction { .. } => "AdminAction",
+            Self::ExportRedactedLog { .. } => "ExportRedactedLog",
+            Self::OpenStream { .. } => "OpenStream",
+            Self::StreamResize { .. } => "StreamResize",
+            Self::StreamClose { .. } => "StreamClose",
+            Self::VirtualNetworkStatus => "VirtualNetworkStatus",
+            Self::VirtualNetworkAcl { .. } => "VirtualNetworkAcl",
+            Self::SetVirtualNetworkEnabled { .. } => "SetVirtualNetworkEnabled",
+            Self::ClaimVirtualIp { .. } => "ClaimVirtualIp",
+            Self::AcceptSubnetRoute { .. } => "AcceptSubnetRoute",
+            Self::SetVirtualNetworkPool { .. } => "SetVirtualNetworkPool",
+            Self::SetVirtualIpRule { .. } => "SetVirtualIpRule",
+            Self::SetSubnetRule { .. } => "SetSubnetRule",
+            Self::AdvertiseSubnetRoute { .. } => "AdvertiseSubnetRoute",
+            Self::WithdrawSubnetRoute { .. } => "WithdrawSubnetRoute",
+            Self::ApproveSubnetRoute { .. } => "ApproveSubnetRoute",
+            Self::RevokeSubnetRoute { .. } => "RevokeSubnetRoute",
+        })
+    }
+}
+
+impl Drop for LocalApiRequest {
+    fn drop(&mut self) {
+        match self {
+            Self::BackupImport { bytes_b64, .. } => wipe_rpc_secret(bytes_b64),
+            Self::RecoveryCardVerify { card_text, .. } => wipe_rpc_secret(card_text),
+            _ => {}
+        }
+    }
+}
+
+/// A secret string carried verbatim on the wire, redacted in Debug and wiped on drop.
+pub type LocalApiSecret = RecoveryPassphrase;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiAdminAction {
+    RoleSet {
+        peer: String,
+        role: MemberRoleDto,
+    },
+    StrongRemove {
+        peer: String,
+        confirm: bool,
+    },
+    CustodyStatus,
+    RotationStatus,
+    RotationTrigger,
+    MigrationStatus,
+    ReplacementExport {
+        passphrase: RecoveryPassphrase,
+    },
+    ReplacementImport {
+        bytes_b64: LocalApiSecret,
+        passphrase: RecoveryPassphrase,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiStreamSpec {
+    Terminal {
+        peer: String,
+        workspace: Option<String>,
+        /// None opens an interactive terminal; Some runs the command once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    ForwardForeground {
+        peer: String,
+        bind_addr: String,
+        target: String,
+        protocol: String,
+    },
+    FileSend {
+        peer: String,
+        relative_name: String,
+        total_bytes: u64,
+        sha256_hex: String,
+    },
+    /// Read a completed receive task from a private snapshot verified against
+    /// the receipt returned in [`LocalApiResponse::StreamOpened`].
+    FileRecv { task_id: String },
+}
+
+impl std::fmt::Debug for LocalApiStreamSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminal {
+                peer,
+                workspace,
+                command,
+                cols,
+                rows,
+            } => f
+                .debug_struct("Terminal")
+                .field("peer", peer)
+                .field("workspace", workspace)
+                .field("command", &command.as_ref().map(|_| "[REDACTED]"))
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::ForwardForeground {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => f
+                .debug_struct("ForwardForeground")
+                .field("peer", peer)
+                .field("bind_addr", bind_addr)
+                .field("target", target)
+                .field("protocol", protocol)
+                .finish(),
+            Self::FileSend {
+                peer,
+                relative_name,
+                total_bytes,
+                sha256_hex,
+            } => f
+                .debug_struct("FileSend")
+                .field("peer", peer)
+                .field("relative_name", relative_name)
+                .field("total_bytes", total_bytes)
+                .field("sha256_hex", sha256_hex)
+                .finish(),
+            Self::FileRecv { task_id } => f
+                .debug_struct("FileRecv")
+                .field("task_id", task_id)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for LocalApiStreamSpec {
+    fn drop(&mut self) {
+        if let Self::Terminal {
+            command: Some(command),
+            ..
+        } = self
+        {
+            wipe_rpc_secret(command);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocalApiResponse {
+    Ok,
+    Pong {
+        seq: u64,
+    },
+    Status {
+        snapshot: LocalApiStatusDto,
+    },
+    PairingStarted {
+        pairing_text: LocalApiSecret,
+    },
+    Peers {
+        peers: Vec<LocalApiPeerDto>,
+    },
+    PeerPing {
+        peer: NodeId,
+        replies: Vec<MemberPingDto>,
+    },
+    Netcheck {
+        report: LocalApiNetcheckDto,
+    },
+    Links {
+        links: MemberLinksDto,
+    },
+    Invitation {
+        invitation_text: LocalApiSecret,
+    },
+    GuestInvitation {
+        invitation_text: LocalApiSecret,
+        guest_id: String,
+        expires_at_unix_ms: u64,
+    },
+    Requests {
+        requests: Vec<ServiceJoinRequestDto>,
+    },
+    Acl {
+        services: Vec<LocalApiServiceAclDto>,
+    },
+    Serve {
+        entries: Vec<LocalApiServeEntryDto>,
+    },
+    Forwards {
+        entries: Vec<LocalApiForwardEntryDto>,
+    },
+    ForwardAdded {
+        entry: LocalApiForwardEntryDto,
+    },
+    Files {
+        tasks: Vec<FileTaskStatusDto>,
+    },
+    Backup {
+        bytes_b64: LocalApiSecret,
+    },
+    RecoveryCard {
+        card_text: LocalApiSecret,
+    },
+    RecoveryCardVerified {
+        network_id: NetworkId,
+    },
+    AdminAction {
+        result: LocalApiAdminResult,
+    },
+    RedactedLog {
+        text: String,
+    },
+    StreamOpened {
+        stream_id: u64,
+        /// Required for `FileRecv` and omitted for other streams. The daemon
+        /// must verify the snapshot against this receipt before opening the
+        /// stream. The client must require the requested task ID in `id`,
+        /// a clean close, exactly `size` bytes and a matching lowercase hex
+        /// SHA-256 digest in `sha256` before publishing the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<FileReceipt>,
+    },
+    Error {
+        code: LocalApiErrorCode,
+        message: String,
+    },
+    VirtualNetworkStatus {
+        /// The wire field avoids colliding with the response enum's `status` tag.
+        #[serde(rename = "network_status")]
+        status: VirtualNetworkStatusDto,
+    },
+    VirtualNetworkAcl {
+        snapshot: VirtualNetworkAclSnapshotDto,
+    },
+    SubnetRouteAcceptance {
+        route: SubnetRouteViewDto,
+    },
+    SubnetOfferCreated {
+        offer_id: DigestId,
+    },
+    SubnetRouteApproved {
+        route_id: String,
+        site_id: u32,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LocalApiEvent {
+    ThroughputSample {
+        request_id: u64,
+        peer: NodeId,
+        sample: ThroughputSampleDto,
+    },
+    ThroughputFinished {
+        request_id: u64,
+        peer: NodeId,
+        result: ThroughputResultDto,
+    },
+    PingReply {
+        request_id: u64,
+        peer: NodeId,
+        reply: MemberPingDto,
+    },
+    /// Lifecycle notification. The open response carries any file receipt.
+    StreamOpened { request_id: u64, stream_id: u64 },
+    StreamClosed {
+        stream_id: u64,
+        error: Option<LocalApiErrorCode>,
+        /// Remote process status for completed one-shot terminal commands,
+        /// including nonzero exits. Omit for interactive terminals, non-command
+        /// streams and failures reported in `error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    Progress {
+        request_id: u64,
+        completed: u64,
+        total: Option<u64>,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiErrorCode {
+    PermissionDenied,
+    Unconfigured,
+    NotRunning,
+    Removed,
+    AmbiguousPeer,
+    PeerNotFound,
+    NotFound,
+    InvalidArgument,
+    ConfirmationRequired,
+    NoInteractiveCompanion,
+    UpgradeRequired,
+    Busy,
+    Conflict,
+    Cancelled,
+    TimedOut,
+    Unsupported,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiStage {
+    Unconfigured,
+    Starting,
+    Pairing,
+    WaitingApproval,
+    Joining,
+    Rejected,
+    Running,
+    Down,
+    Removed,
+    RecoveryRequired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiHostMode {
+    WindowsService,
+    Standalone,
+    UnixDaemon,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiPendingAction {
+    AdmissionApproval,
+    RecoveryCardExport,
+    ReapplyAfterRemoval,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiStatusDto {
+    pub stage: LocalApiStage,
+    pub node_id: Option<NodeId>,
+    pub network_id: Option<NetworkId>,
+    pub host_mode: LocalApiHostMode,
+    pub access_tier: LocalApiAccessTier,
+    pub operator: Option<String>,
+    pub alias: Option<String>,
+    pub active_services: Vec<String>,
+    pub pending_actions: Vec<LocalApiPendingAction>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiPeerDto {
+    pub node_id: NodeId,
+    pub alias: Option<String>,
+    pub role: MemberRoleDto,
+    pub online: bool,
+    pub active_services: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiNetcheckDto {
+    pub captured_at_unix_ms: u64,
+    pub udp_available: bool,
+    pub local_ipv4: Option<bool>,
+    pub local_ipv6: Option<bool>,
+    pub ipv4: Option<LocalApiObservedEndpointDto>,
+    pub ipv6: Option<LocalApiObservedEndpointDto>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub hairpinning: Option<bool>,
+    pub upnp: Option<bool>,
+    pub nat_pmp: Option<bool>,
+    pub pcp: Option<bool>,
+    pub preferred_relay: Option<String>,
+    pub relays: Vec<LocalApiRelayLatencyDto>,
+    pub captive_portal_suspected: Option<bool>,
+    pub summary_zh: String,
+    pub summary_code: LocalApiNetcheckSummary,
+    pub diagnostics_redacted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiObservedEndpointDto {
+    pub address: std::net::SocketAddr,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiRelayLatencyDto {
+    pub name: String,
+    pub url: String,
+    pub rtt_ms: Option<u64>,
+    pub reachable: bool,
+    pub preferred: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiNetcheckSummary {
+    DirectReady,
+    SymmetricNatRelayFallback,
+    RelayOnly,
+    UdpRestricted,
+    Offline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiServiceAclDto {
+    pub service: String,
+    pub enabled: bool,
+    pub peer_rules: BTreeMap<NodeId, bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiServeEntryDto {
+    pub target: String,
+    pub label: Option<String>,
+    pub allowed_peers: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiForwardEntryDto {
+    pub id: String,
+    pub peer: NodeId,
+    pub bind_addr: String,
+    pub target: String,
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiAdminResult {
+    CustodyStatus {
+        holder: Option<VerifyingKeyId>,
+        holds_genesis: bool,
+    },
+    RotationStatus {
+        stage: Option<String>,
+        pending_peers: Vec<VerifyingKeyId>,
+    },
+    MigrationStatus {
+        stage: Option<String>,
+        destination: Option<NetworkId>,
+    },
+    ReplacementExport {
+        bytes_b64: LocalApiSecret,
+    },
+}

@@ -16,7 +16,7 @@ use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{
         Connection, MemberConnection, MemberStream, MemberStreamLease, RecvStream, SendStream,
-        StreamControl,
+        StreamControl, StreamId,
     },
 };
 use miocube_core::transport_flow::{self, FlowEnd, classify_connection_error};
@@ -25,7 +25,7 @@ use tokio::{sync::broadcast, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    channel_stream::{Attempt, ChannelStream, MemberPair, Pairings},
+    channel_stream::{BoundChannel, ChannelHandle, Pairings},
     data_stream::DataStream,
     forwarding::ChannelRequest,
     native_client::ClientError,
@@ -186,7 +186,7 @@ impl ResourceEndpoint {
         service: MemberService,
         deadline: Instant,
         request: &ChannelRequest,
-    ) -> Result<(ServiceTransport, ChannelStream, ChannelRequest), ClientError> {
+    ) -> Result<(ServiceTransport, BoundChannel, ChannelRequest), ClientError> {
         tokio::time::timeout_at(deadline, async {
             let mut previous = request.clone();
             loop {
@@ -277,19 +277,20 @@ pub(crate) enum ServiceContact {
 }
 
 impl ServiceContact {
+    pub(crate) fn is_member(&self) -> bool {
+        matches!(self, Self::Member(_))
+    }
+
     pub(crate) async fn channel(
         &self,
         service: MemberService,
         previous: Option<&ChannelRequest>,
-    ) -> Result<(ServiceTransport, ChannelStream, ChannelRequest), ClientError> {
+    ) -> Result<(ServiceTransport, BoundChannel, ChannelRequest), ClientError> {
         match self {
             Self::Member(connection) => {
-                let (pair, request) = MemberPair::open(connection, service, previous).await?;
-                let transport =
-                    ServiceTransport::paired(connection, pair, DatagramLease::default());
-                let stream = transport
-                    .take_channel()?
-                    .expect("constructed paired channel");
+                let (handle, stream, request) =
+                    BoundChannel::open_member(connection, service, previous).await?;
+                let transport = ServiceTransport::paired(connection, handle, None);
                 Ok((transport, stream, request))
             }
             Self::Legacy(connection) if service == MemberService::TerminalChannel => {
@@ -349,23 +350,22 @@ pub(crate) enum PeerStreamEnd {
 }
 
 pub(crate) struct ServiceStream {
-    // Release the unopened fence before either raw QUIC half.
-    paired: Option<PairedControl>,
     connection: MemberConnection,
-    datagrams: DatagramLease,
-    stream: String,
-    halves: Mutex<Option<(SendStream, RecvStream)>>,
-    control: StreamControl,
-    id: (usize, Option<u64>),
-    _lease: MemberStreamLease,
+    id: StreamId,
+    kind: ServiceKind,
 }
 
-struct PairedControl {
-    opening: Mutex<Option<crate::channel_stream::CarrierFence>>,
-    halves: Mutex<Option<(SendStream, RecvStream)>>,
-    control: StreamControl,
-    attempt: Attempt,
-    id: u64,
+enum ServiceKind {
+    Single {
+        datagrams: DatagramLease,
+        halves: Mutex<Option<(SendStream, RecvStream)>>,
+        control: StreamControl,
+        _lease: MemberStreamLease,
+    },
+    Paired {
+        handle: ChannelHandle,
+        incoming: Mutex<Option<Box<BoundChannel>>>,
+    },
 }
 
 impl From<Connection> for ServiceTransport {
@@ -380,77 +380,48 @@ impl ServiceTransport {
         stream: MemberStream,
         datagrams: DatagramLease,
     ) -> Self {
-        Self::member_stream(connection, stream, None, datagrams)
-    }
-
-    fn paired(connection: &MemberConnection, pair: MemberPair, datagrams: DatagramLease) -> Self {
-        let control = pair.control.control();
-        let opening = crate::channel_stream::CarrierFence::new(
-            pair.data.control(),
-            control.clone(),
-            crate::channel_stream::REPLACE_CARRIER,
-        );
-        let (send, recv, _) = pair.control.into_parts();
-        let id = send.id().into();
-        let paired = PairedControl {
-            opening: Mutex::new(Some(opening)),
-            halves: Mutex::new(Some((send, recv))),
-            control,
-            attempt: pair.attempt,
-            id,
-        };
-        Self::member_stream(connection, pair.data, Some(paired), datagrams)
-    }
-
-    fn member_stream(
-        connection: &MemberConnection,
-        stream: MemberStream,
-        paired: Option<PairedControl>,
-        datagrams: DatagramLease,
-    ) -> Self {
         let control = stream.control();
         let (send, recv, lease) = stream.into_parts();
-        let id = (connection.stable_id(), Some(send.id().into()));
         Self::Member(Arc::new(ServiceStream {
             connection: connection.clone(),
-            datagrams,
-            stream: send.id().to_string(),
-            halves: Mutex::new(Some((send, recv))),
-            control,
-            id,
-            _lease: lease,
-            paired,
+            id: send.id(),
+            kind: ServiceKind::Single {
+                datagrams,
+                halves: Mutex::new(Some((send, recv))),
+                control,
+                _lease: lease,
+            },
         }))
     }
 
-    pub(crate) fn take_channel(&self) -> io::Result<Option<ChannelStream>> {
+    fn paired(
+        connection: &MemberConnection,
+        handle: ChannelHandle,
+        incoming: Option<BoundChannel>,
+    ) -> Self {
+        Self::Member(Arc::new(ServiceStream {
+            connection: connection.clone(),
+            id: handle.data_id(),
+            kind: ServiceKind::Paired {
+                handle,
+                incoming: Mutex::new(incoming.map(Box::new)),
+            },
+        }))
+    }
+
+    pub(crate) fn take_channel(&self) -> io::Result<Option<BoundChannel>> {
         let Self::Member(stream) = self else {
             return Ok(None);
         };
-        let Some(paired) = &stream.paired else {
+        let ServiceKind::Paired { incoming, .. } = &stream.kind else {
             return Ok(None);
         };
-        let data = stream
-            .halves
+        let channel = incoming
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| io::Error::other("service channel already opened"))?;
-        let (send, recv) = paired
-            .halves
-            .lock()
-            .unwrap()
-            .take()
-            .expect("paired control");
-        let carrier = ChannelStream::new(data, DataStream::from_parts(send, recv), paired.attempt);
-        paired
-            .opening
-            .lock()
-            .unwrap()
-            .take()
-            .expect("paired opening")
-            .disarm();
-        Ok(Some(carrier))
+        Ok(Some(*channel))
     }
 
     pub(crate) fn is_member(&self) -> bool {
@@ -470,10 +441,17 @@ impl ServiceTransport {
         }
     }
 
+    pub(crate) fn member_ended(&self) -> bool {
+        matches!(self, Self::Member(flow) if flow.connection.close_reason().is_some())
+    }
+
+    // Only the independent desktop streams need the member's media path.
     pub(crate) fn member_connection(&self) -> Option<MemberConnection> {
         match self {
-            Self::Legacy(_) => None,
-            Self::Member(stream) => Some(stream.connection.clone()),
+            Self::Member(stream) if matches!(stream.kind, ServiceKind::Single { .. }) => {
+                Some(stream.connection.clone())
+            }
+            _ => None,
         }
     }
 
@@ -481,7 +459,10 @@ impl ServiceTransport {
         let Self::Member(stream) = self else {
             return None;
         };
-        stream.datagrams.sender(min_size)
+        let ServiceKind::Single { datagrams, .. } = &stream.kind else {
+            return None;
+        };
+        datagrams.sender(min_size)
     }
 
     pub(crate) fn remote_id(&self) -> EndpointId {
@@ -496,9 +477,9 @@ impl ServiceTransport {
             Self::Legacy(connection) => crate::native_client::path_status(connection),
             Self::Member(stream) => {
                 let mut status = path_status(&stream.connection);
-                status["stream"] = json!(stream.stream);
-                if let Some(paired) = &stream.paired {
-                    status["control_stream"] = json!(paired.id.to_string());
+                status["stream"] = json!(stream.id.to_string());
+                if let ServiceKind::Paired { handle, .. } = &stream.kind {
+                    status["control_stream"] = json!(handle.control_id().to_string());
                 }
                 status
             }
@@ -510,19 +491,17 @@ impl ServiceTransport {
         let Self::Member(flow) = self else {
             return false;
         };
-        let Some(paired) = &flow.paired else {
+        let ServiceKind::Paired { handle, .. } = &flow.kind else {
             return false;
         };
-        paired
-            .control
-            .abort(crate::channel_stream::REPLACE_CARRIER.into());
+        handle.interrupt_control();
         true
     }
 
     pub(crate) fn flow_id(&self) -> (usize, Option<u64>) {
         match self {
             Self::Legacy(connection) => (connection.stable_id(), None),
-            Self::Member(stream) => stream.id,
+            Self::Member(stream) => (stream.connection.stable_id(), Some(stream.id.into())),
         }
     }
 
@@ -546,12 +525,16 @@ impl ServiceTransport {
                 connection.open_bi().await.map_err(io::Error::other)
             }
             Self::Legacy(connection) => connection.accept_bi().await.map_err(io::Error::other),
-            Self::Member(stream) => stream
-                .halves
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or_else(|| io::Error::other("service stream already opened")),
+            Self::Member(stream) => {
+                let ServiceKind::Single { halves, .. } = &stream.kind else {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                };
+                halves
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("service stream already opened"))
+            }
         }
     }
 
@@ -568,18 +551,10 @@ impl ServiceTransport {
                     crate::file_transfer::legacy_stop(u64::from(code), legacy_reason);
                 connection.close(code, reason);
             }
-            Self::Member(stream) => {
-                if let Some(paired) = &stream.paired {
-                    // Scoped shutdown uses the old code 0 for ordinary streams.
-                    // Paired carriers reserve it for unclassified stop/drop,
-                    // while code 1 explicitly ends the retained business.
-                    let code = if code == 0 { 1 } else { code };
-                    paired.control.abort(code.into());
-                    stream.control.abort(code.into());
-                } else {
-                    stream.control.abort(code.into());
-                }
-            }
+            Self::Member(stream) => match &stream.kind {
+                ServiceKind::Single { control, .. } => control.abort(code.into()),
+                ServiceKind::Paired { handle, .. } => handle.abort(code.into()),
+            },
         }
     }
 
@@ -590,14 +565,12 @@ impl ServiceTransport {
     async fn flow_end(&self) -> FlowEnd {
         match self {
             Self::Legacy(connection) => classify_connection_error(&connection.closed().await),
-            Self::Member(stream) => {
-                transport_flow::observe_end(
-                    &stream.connection,
-                    &stream.control,
-                    stream.paired.as_ref().map(|pair| &pair.control),
-                )
-                .await
-            }
+            Self::Member(stream) => match &stream.kind {
+                ServiceKind::Single { control, .. } => {
+                    transport_flow::observe_end(&stream.connection, control, None).await
+                }
+                ServiceKind::Paired { handle, .. } => handle.end().await,
+            },
         }
     }
 
@@ -632,9 +605,12 @@ impl ServiceTransport {
             Self::Legacy(connection) => {
                 connection.closed().await;
             }
-            Self::Member(stream) => {
-                let _ = stream.control.stopped().await;
-            }
+            Self::Member(stream) => match &stream.kind {
+                ServiceKind::Single { control, .. } => {
+                    let _ = control.stopped().await;
+                }
+                ServiceKind::Paired { handle, .. } => handle.wait_for_drain().await,
+            },
         }
     }
 
@@ -649,8 +625,7 @@ impl ServiceTransport {
     pub(crate) fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         match self {
             Self::Legacy(connection) => crate::file_transfer::peer_error(connection),
-            Self::Member(stream) => transport_flow::peer_stop(&stream.control, None)
-                .and_then(crate::file_transfer::stop_error),
+            Self::Member(_) => self.peer_stop().and_then(crate::file_transfer::stop_error),
         }
     }
 
@@ -658,10 +633,10 @@ impl ServiceTransport {
         let Self::Member(flow) = self else {
             return None;
         };
-        transport_flow::peer_stop(
-            &flow.control,
-            flow.paired.as_ref().map(|pair| &pair.control),
-        )
+        match &flow.kind {
+            ServiceKind::Single { control, .. } => transport_flow::peer_stop(control, None),
+            ServiceKind::Paired { handle, .. } => handle.peer_stop(),
+        }
     }
 }
 
@@ -791,7 +766,7 @@ pub(crate) async fn receive(
     };
     let business = async {
         let mut handlers = JoinSet::new();
-        let pairs = Arc::new(Pairings::default());
+        let pairs = Arc::new(Pairings::new(&connection));
         loop {
             tokio::select! {
                 _ = connection.closed() => break,
@@ -847,14 +822,14 @@ pub(crate) async fn receive(
                             return;
                         }
                         let stream = if service.paired() {
-                            let Ok(Ok(Some(pair))) = tokio::time::timeout(
+                            let Ok(Ok(Some((handle, channel)))) = tokio::time::timeout(
                                 budget.saturating_sub(opening.elapsed()),
                                 pairs.match_stream(service, stream,
                                     #[cfg(feature = "nat-lab-test-hooks")]
                                     &services.terminal.pairing_fault,
                                 )
                             ).await else { return };
-                            ServiceTransport::paired(&connection, pair, lease)
+                            ServiceTransport::paired(&connection, handle, Some(channel))
                         } else {
                             ServiceTransport::member(&connection, stream, lease)
                         };

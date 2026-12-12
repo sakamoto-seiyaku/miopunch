@@ -16,8 +16,8 @@ use std::{
 use miocube_windows_media::{
     BackendPacket, CapturedFrame, DesktopCapture, DisplayInfo, DisplayModeController,
     DisplayRestoreStore, EncoderConfig, EncoderParameters, GdiDisplayModeBackend,
-    HardwareSessionInfo, HwBackend, InitialFrameWaiter, NO_DISPLAY_MESSAGE, PointerShape,
-    PointerShapeKind, PointerUpdate,
+    HardwareSessionInfo, HardwareVendor, HwBackend, InitialFrameWaiter, NO_DISPLAY_MESSAGE,
+    PointerShape, PointerShapeKind, PointerUpdate,
     desktop_switch::{DesktopSwitchPolicy, DisplayWakeGuard, InputDesktopBinder},
     is_desktop_switch_error, is_device_lost, map_encoded_video, pulse_display_wake,
 };
@@ -39,17 +39,17 @@ use crate::{
 use super::{
     BacklogSignal, Codec, ConnectionTelemetry, CtrlAltDelOutcome, DesktopStreamHost,
     DisplayDescriptor, DisplayTopology, Frame, HostControlItem, HostDisplayMode, HostSession,
-    HostStreamItem, SasDispatcher, SessionLease, StreamSettings,
+    HostStreamItem, SasDispatcher, SessionLease, StreamSettings, TargetFps, VerifiedCapture,
     WindowsInputSession,
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{DesktopRect, descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, TransportSample, tight_vbv_buffer_bits},
     windows_audio_host,
-    windows_media::media_codec,
     windows_control::{ActiveMonitor, STREAM_INPUT_MARKER},
     windows_evidence::{
         CapturePoint, QueuePoint, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
+    windows_media::media_codec,
     wire,
 };
 use crate::path_selection::MemberPathKind;
@@ -189,11 +189,47 @@ pub trait WindowsVideoEncoder {
     }
 }
 
-struct PendingReconfigure {
+fn qualify_capture(
     codec: Codec,
-    implementation: String,
     width: u32,
     height: u32,
+    fps: TargetFps,
+    info: &HardwareSessionInfo,
+) -> io::Result<(VerifiedCapture, bool)> {
+    let vendor = miocube_windows_media::qualify_encoder_session(
+        media_codec(codec),
+        info.adapter.vendor_id,
+        info.adapter.luid,
+        &info.implementation,
+    )
+    .filter(|vendor| {
+        let surface = match vendor {
+            HardwareVendor::Intel => "qsv/nv12",
+            HardwareVendor::Amd | HardwareVendor::Nvidia => "d3d11/nv12",
+        };
+        info.codec == media_codec(codec)
+            && (info.visible_width, info.visible_height) == (width, height)
+            && info.hardware_frame_format == surface
+    })
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "desktop encoder did not qualify for hardware NV12 capture",
+        )
+    })?;
+    let capture = VerifiedCapture::new(
+        codec,
+        width,
+        height,
+        Some(fps),
+        Some(info.implementation.clone()),
+    )?;
+    let in_place = matches!(vendor, HardwareVendor::Nvidia | HardwareVendor::Intel);
+    Ok((capture, in_place))
+}
+
+struct PendingReconfigure {
+    capture: VerifiedCapture,
     /// Host displays to advertise together with the reconfigure (display switch).
     topology: Option<DisplayTopology>,
     /// Deferred `ActiveMonitor` bounds to apply strictly after `HostSession`
@@ -387,7 +423,10 @@ impl DisplayHost {
         let allow_secure = binder.policy().allow_secure_desktops;
         loop {
             if cancel.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "stream cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stream cancelled",
+                ));
             }
             let infos = match DesktopCapture::enumerate_displays_with_binder(binder) {
                 Ok(infos) => infos,
@@ -752,7 +791,7 @@ pub(crate) struct CapturePipelineInputs {
 /// Running Windows capture/encode pipeline handles returned by
 /// [`spawn_capture_pipeline`].
 pub(crate) struct SpawnedCapturePipeline {
-    pub ready: oneshot::Receiver<(DisplayTopology, u32, u32, String)>,
+    pub ready: oneshot::Receiver<(DisplayTopology, VerifiedCapture)>,
     pub frames: mpsc::Receiver<io::Result<HostStreamItem>>,
     pub controls: mpsc::Receiver<HostControlItem>,
     pub active_monitor: ActiveMonitor,
@@ -859,14 +898,14 @@ where
                      target_codec: Codec,
                      width: u32,
                      height: u32,
-                     fps: u32,
+                     fps: TargetFps,
                      bitrate_kbps: u32|
-                     -> io::Result<(E, EncoderParameters, String, bool)> {
+                     -> io::Result<(E, EncoderParameters, VerifiedCapture, bool)> {
                         let params = EncoderConfig::desktop_stream(
                             media_codec(target_codec),
                             width,
                             height,
-                            fps,
+                            fps.as_u32(),
                             bitrate_kbps,
                         )
                         .parameters()?;
@@ -880,37 +919,23 @@ where
                                 )
                             }
                         })?;
-                        let info = encoder.hardware_session();
-                        if !matches!(
-                            info.hardware_frame_format.as_str(),
-                            "d3d11/nv12" | "qsv/nv12"
-                        ) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                "desktop encoder has no hardware NV12 input",
-                            ));
-                        }
-                        let implementation = info.implementation.clone();
-                        let ready = wire::validate_hardware_encoder(
+                        let (capture, in_place) = qualify_capture(
                             target_codec,
-                            &implementation,
                             width,
                             height,
+                            fps,
+                            encoder.hardware_session(),
                         )?;
-                        let in_place = matches!(
-                            ready.backend,
-                            wire::EncoderBackend::Nvenc | wire::EncoderBackend::Qsv
-                        );
-                        Ok((encoder, params, implementation, in_place))
+                        Ok((encoder, params, capture, in_place))
                     };
                 let initial_fps = rate_ctrl.effective_fps();
-                let (initial_encoder, initial_params, initial_impl, mut supports_in_place_bitrate) =
+                let (initial_encoder, initial_params, initial_capture, mut supports_in_place_bitrate) =
                     open_validated(
                         open_capture(&desktop)?,
                         active_codec,
                         active_width,
                         active_height,
-                        initial_fps.as_u32(),
+                        initial_fps,
                         rate_ctrl.target_bitrate_kbps(),
                     )?;
                 let mut encoder = Some(initial_encoder);
@@ -943,15 +968,7 @@ where
                         }),
                     )?;
                 }
-                if opened
-                    .send((
-                        first_topology,
-                        active_width,
-                        active_height,
-                        initial_impl,
-                    ))
-                    .is_err()
-                {
+                if opened.send((first_topology, initial_capture)).is_err() {
                     return Ok(());
                 }
                 let mut initial_frame = InitialFrameWaiter::new(clock);
@@ -1073,12 +1090,12 @@ where
                             );
                             let next_fps = rate_ctrl.effective_fps();
                             let next_kbps = rate_ctrl.target_bitrate_kbps();
-                            let (reopened, new_params, new_impl, in_place) = match open_validated(
+                            let (reopened, new_params, new_capture, in_place) = match open_validated(
                                 open_capture(&desktop)?,
                                 applied_settings.codec,
                                 next_w,
                                 next_h,
-                                next_fps.as_u32(),
+                                next_fps,
                                 next_kbps,
                             ) {
                                 Ok(opened) => opened,
@@ -1112,10 +1129,7 @@ where
                             }
                             pending_displays = None;
                             pending_reconfigure = Some(PendingReconfigure {
-                                codec: active_codec,
-                                implementation: new_impl,
-                                width: active_width,
-                                height: active_height,
+                                capture: new_capture,
                                 topology: Some(topology),
                                 monitor_bounds: Some((
                                     display.origin,
@@ -1148,13 +1162,13 @@ where
                             let fps_changed = next_fps != active_fps;
                             if structural_change || fps_changed {
                                 encoder.take();
-                                let (reopened, new_params, new_impl, in_place) =
+                                let (reopened, new_params, new_capture, in_place) =
                                     match open_validated(
                                         open_capture(&desktop)?,
                                         updated.codec,
                                         next_w,
                                         next_h,
-                                        next_fps.as_u32(),
+                                        next_fps,
                                         next_kbps,
                                     ) {
                                         Ok(opened) => opened,
@@ -1188,10 +1202,7 @@ where
                                 rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
                                 let prev = pending_reconfigure.take();
                                 pending_reconfigure = Some(PendingReconfigure {
-                                    codec: active_codec,
-                                    implementation: new_impl,
-                                    width: active_width,
-                                    height: active_height,
+                                    capture: new_capture,
                                     topology: prev.as_ref().and_then(|p| p.topology.clone()),
                                     monitor_bounds: prev.and_then(|p| p.monitor_bounds),
                                 });
@@ -1232,12 +1243,12 @@ where
                                 } else {
                                     supports_in_place_bitrate = false;
                                     encoder.take();
-                                    let (reopened, new_params, new_impl, _) = match open_validated(
+                                    let (reopened, new_params, new_capture, _) = match open_validated(
                                         open_capture(&desktop)?,
                                         active_codec,
                                         active_width,
                                         active_height,
-                                        active_fps.as_u32(),
+                                        active_fps,
                                         next_kbps,
                                     ) {
                                         Ok(opened) => opened,
@@ -1263,10 +1274,7 @@ where
                                     rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
                                     let prev = pending_reconfigure.take();
                                     pending_reconfigure = Some(PendingReconfigure {
-                                        codec: active_codec,
-                                        implementation: new_impl,
-                                        width: active_width,
-                                        height: active_height,
+                                        capture: new_capture,
                                         topology: prev.as_ref().and_then(|p| p.topology.clone()),
                                         monitor_bounds: prev.and_then(|p| p.monitor_bounds),
                                     });
@@ -1338,13 +1346,13 @@ where
                                     bitrate_kbps, fps, ..
                                 } => {
                                     encoder.take();
-                                    let (reopened, new_params, new_impl, in_place) =
+                                    let (reopened, new_params, new_capture, in_place) =
                                         match open_validated(
                                             open_capture(&desktop)?,
                                             active_codec,
                                             active_width,
                                             active_height,
-                                            fps.as_u32(),
+                                            fps,
                                             bitrate_kbps,
                                         ) {
                                             Ok(opened) => opened,
@@ -1375,10 +1383,7 @@ where
                                     rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
                                     let prev = pending_reconfigure.take();
                                     pending_reconfigure = Some(PendingReconfigure {
-                                        codec: active_codec,
-                                        implementation: new_impl,
-                                        width: active_width,
-                                        height: active_height,
+                                        capture: new_capture,
                                         topology: prev.as_ref().and_then(|p| p.topology.clone()),
                                         monitor_bounds: prev.and_then(|p| p.monitor_bounds),
                                     });
@@ -1726,10 +1731,7 @@ where
                                         },
                                     );
                                     let mut pending_item = Ok(HostStreamItem::Reconfigured {
-                                        codec: reconf.codec,
-                                        encoder_implementation: reconf.implementation,
-                                        width: reconf.width,
-                                        height: reconf.height,
+                                        capture: reconf.capture,
                                         topology: reconf.topology,
                                         first_frame: frame,
                                         on_epoch_switch,
@@ -1884,7 +1886,7 @@ where
                     lease: Some(session.lease.clone()),
                 },
             )?;
-            let Ok((topology, encode_width, encode_height, implementation)) = ready.await else {
+            let Ok((topology, capture)) = ready.await else {
                 return worker_done_rx
                     .await
                     .map_err(|_| io::Error::other("desktop capture thread panicked"))?;
@@ -1912,10 +1914,6 @@ where
             });
             let mut input =
                 WindowsInputSession::with_monitor_and_policy(active_monitor, desktop_policy);
-            let sas_dispatcher: Arc<dyn SasDispatcher> = self
-                .sas_dispatcher
-                .clone()
-                .unwrap_or_else(|| Arc::new(StandaloneSasDispatcher));
             let session_cancel = session.cancellation();
             let mut worker_exit = None;
             let result = tokio::select! {
@@ -1931,13 +1929,10 @@ where
                         ))
                     }
                 }
-                result = session.serve_hardware_stream_with_controls_and_sas(
-                    &implementation,
-                    encode_width,
-                    encode_height,
+                result = session.serve_capture(
+                    capture,
                     source,
-                    controls_rx,
-                    Some(sas_dispatcher),
+                    Some(controls_rx),
                     |event| input.apply(event),
                 ) => result,
             };
@@ -1965,7 +1960,78 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miocube_windows_media::DeviceLostError;
+    use miocube_windows_media::{
+        AdapterInfo, DeviceLostError, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA,
+    };
+
+    #[test]
+    fn only_matching_physical_hardware_sessions_can_publish_capture() {
+        for (vendor_id, names) in [
+            (VENDOR_AMD, ["h264_amf", "hevc_amf", "av1_amf"]),
+            (VENDOR_NVIDIA, ["h264_nvenc", "hevc_nvenc", "av1_nvenc"]),
+            (VENDOR_INTEL, ["h264_qsv", "hevc_qsv", "av1_qsv"]),
+        ] {
+            for (codec, name) in [Codec::H264, Codec::Hevc, Codec::Av1]
+                .into_iter()
+                .zip(names)
+            {
+                let mut info = HardwareSessionInfo {
+                    codec: media_codec(codec),
+                    implementation: name.into(),
+                    adapter: AdapterInfo {
+                        name: "GPU".into(),
+                        luid: 1,
+                        vendor_id,
+                        device_id: 1,
+                    },
+                    ffmpeg_version: String::new(),
+                    hardware_frame_format: if vendor_id == VENDOR_INTEL {
+                        "qsv/nv12".into()
+                    } else {
+                        "d3d11/nv12".into()
+                    },
+                    visible_width: 1920,
+                    visible_height: 1080,
+                    coded_width: 1920,
+                    coded_height: 1088,
+                    alignment: String::new(),
+                };
+                let verify = |info: &HardwareSessionInfo| {
+                    qualify_capture(codec, 1920, 1080, TargetFps::Fps60, info)
+                };
+                let (capture, in_place) = verify(&info).unwrap();
+                assert_eq!(capture.encoder_name.as_deref(), Some(name));
+                assert_eq!(capture.fps, Some(TargetFps::Fps60));
+                assert_eq!(in_place, vendor_id != VENDOR_AMD);
+                info.adapter.luid = 0;
+                assert!(verify(&info).is_err());
+                info.adapter.luid = 1;
+                info.visible_height = 720;
+                assert!(verify(&info).is_err());
+                info.visible_height = 1080;
+                let surface = info.hardware_frame_format.clone();
+                for wrong in ["yuv420p", "d3d11/nv12", "qsv/nv12"] {
+                    if wrong != surface {
+                        info.hardware_frame_format = wrong.into();
+                        assert!(verify(&info).is_err());
+                    }
+                }
+                info.hardware_frame_format = surface;
+                for rejected in [
+                    "libx264",
+                    "libx265",
+                    "libaom-av1",
+                    "libsvtav1",
+                    "libopenh264",
+                ] {
+                    info.implementation = rejected.into();
+                    assert!(verify(&info).is_err());
+                }
+                info.implementation = names[if codec == Codec::H264 { 1 } else { 0 }].into();
+                assert!(verify(&info).is_err());
+            }
+        }
+    }
 
     #[test]
     fn validate_monitor_bounds_rejects_zero_and_overflow_geometry() {

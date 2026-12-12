@@ -22,9 +22,9 @@ use tokio::{
 };
 
 use super::{
-    BoxFuture, HostNetworkInventory, MIOCUBE_TUN_MTU, PhysicalSubnetInfo, TunAddressConfig,
-    TunApplied, TunConfig, TunDesired, TunDriver, TunError, TunIdentity, TunRoute, TunRouteIntent,
-    bump_roaming, closed, register_fd,
+    BoxFuture, HostNetworkInventory, MIOCUBE_TUN_MTU, TunAddressConfig, TunApplied, TunConfig,
+    TunDesired, TunDriver, TunError, TunIdentity, TunRoute, TunRouteIntent, bump_roaming, closed,
+    register_fd,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,7 +200,6 @@ pub(in crate::virtual_network) fn cached_inventory() -> io::Result<Vec<(String, 
 pub(super) fn inventory() -> io::Result<HostNetworkInventory> {
     let snapshot = network_inventory()?;
     Ok(HostNetworkInventory {
-        physical_subnets: Vec::new(),
         physical_prefixes: snapshot.physical_prefixes,
         overlay_prefixes: snapshot.overlay_prefixes,
         local_ips: snapshot.local_ips,
@@ -586,10 +585,6 @@ impl TunDriver for AndroidTun {
         false
     }
 
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>> {
-        Ok(Vec::new())
-    }
-
     fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError> {
         Ok(inventory()?)
     }
@@ -782,7 +777,10 @@ mod tests {
             register_android_vpn_host(host.clone());
             let tun = Arc::new(AndroidTun::open(TunConfig::default()).unwrap());
             assert!(!tun.guarantees_physical_precedence());
-            assert!(tun.physical_subnets().unwrap().is_empty());
+            let error = crate::virtual_network::subnet_exit::SubnetExitProvider::platform()
+                .probe_advertisable_exits()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
             assert_eq!(host.builds.load(Ordering::Relaxed), 0);
             let mut roaming = tun.subscribe_roaming().unwrap();
             let snapshot = AndroidNetworkInventory {
@@ -793,7 +791,6 @@ mod tests {
             notify_android_network_changed(Some(snapshot.clone()));
             roaming.changed().await.unwrap();
             let inventory = tun.host_network_inventory().unwrap();
-            assert!(inventory.physical_subnets.is_empty());
             assert_eq!(inventory.physical_prefixes, snapshot.physical_prefixes);
             assert_eq!(inventory.overlay_prefixes, snapshot.overlay_prefixes);
             assert_eq!(inventory.local_ips, snapshot.local_ips);

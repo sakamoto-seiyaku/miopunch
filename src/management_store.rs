@@ -19,12 +19,12 @@ use crate::admission_progress::{
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::management_auth::{
     AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, PreparedManagementRecord,
-    RecordDecision, decode_complete,
+    RecordDecision, VerifiedOriginal, decode_complete,
 };
 use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
 
-pub use crate::management_record::ManagementRecord;
+pub use crate::management_auth::ManagementRecord;
 
 /// Keep terminal history within its share of the portable export budget.
 pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = 1024;
@@ -1220,7 +1220,7 @@ impl ManagementStore {
     /// against this header. Share the same transaction and crash checkpoints.
     pub(crate) async fn ingest_replica(
         &self,
-        original: crate::replica_snapshot::VerifiedOriginal,
+        original: VerifiedOriginal,
     ) -> Result<(), StoreError> {
         let (record, header) = original.into_parts();
         self.ingest_verified(&record, &header).await?;
@@ -1600,15 +1600,7 @@ impl ManagementStore {
         &self,
         record: &ManagementRecord,
     ) -> Result<Hash, StoreError> {
-        match self
-            .authorization()
-            .evaluate_ready(record.header(), record.body())
-            .map_err(AuthError::from)?
-        {
-            RecordDecision::Prepared(_) => Ok(Hash::digest(record.header())),
-            RecordDecision::Pending => Err(StoreError::Auth(AuthError::MissingHistory)),
-            RecordDecision::Rejected(error) => Err(StoreError::Auth(error)),
-        }
+        Ok(record.preflight(&self.authorization())?)
     }
 
     pub fn has_author_log_id(&self, author: VerifyingKey, log_id: [u8; 16]) -> bool {
@@ -1889,39 +1881,25 @@ mod tests {
                     .unwrap();
                 let member = SigningKey::generate();
                 let peer = iroh_base::SecretKey::from_bytes(member.as_bytes()).public();
+                use crate::management_action::ManagementAction;
                 let record = |node: &NativeNetwork, action| {
-                    let header = Header::<ManagementExtension>::builder()
-                        .build(
-                            &node.node_key,
-                            ManagementExtension {
-                                version: 1,
-                                log_id: rand::random(),
-                                group: GroupsExtensionArgs {
-                                    group_id: node.anchor.root,
-                                    action,
-                                    dependencies: node.store.tips(),
-                                },
-                            },
-                        )
-                        .encode();
-                    ManagementRecord::new(header, None)
+                    ManagementRecord::author(
+                        &node.store.authorization(),
+                        &node.node_key,
+                        action,
+                        None,
+                    )
+                    .unwrap()
                 };
-                let add = || GroupAction::Add {
-                    member: GroupMember::Individual(member.verifying_key()),
-                    access: Access::read(),
-                };
-                if remove {
-                    let first = record(&node, add());
+                let add = ManagementAction::AddMember(member.verifying_key());
+                let action = if remove {
+                    let first = record(&node, add);
                     node.ingest_management_record(first.header(), first.body())
                         .await
                         .unwrap();
-                }
-                let action = if remove {
-                    GroupAction::Remove {
-                        member: GroupMember::Individual(member.verifying_key()),
-                    }
+                    ManagementAction::RemoveMember(member.verifying_key())
                 } else {
-                    add()
+                    add
                 };
                 let next = record(&node, action);
                 let before = node.status().applied_count;
@@ -1996,11 +1974,9 @@ mod tests {
                 let following = record(
                     &node,
                     if remove {
-                        add()
+                        add
                     } else {
-                        GroupAction::Remove {
-                            member: GroupMember::Individual(member.verifying_key()),
-                        }
+                        ManagementAction::RemoveMember(member.verifying_key())
                     },
                 );
                 node.ingest_management_record(following.header(), following.body())
@@ -2017,36 +1993,7 @@ mod tests {
         root: &SigningKey,
         admin: &SigningKey,
     ) -> (NetworkAnchor, ManagementRecord) {
-        let header = Header::<ManagementExtension>::builder()
-            .build(
-                root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: [1; 16],
-                    group: GroupsExtensionArgs {
-                        group_id: root.verifying_key(),
-                        action: GroupAction::Create {
-                            initial_members: vec![
-                                (
-                                    GroupMember::Individual(root.verifying_key()),
-                                    Access::manage(),
-                                ),
-                                (
-                                    GroupMember::Individual(admin.verifying_key()),
-                                    Access::manage(),
-                                ),
-                            ],
-                        },
-                        dependencies: vec![],
-                    },
-                },
-            )
-            .encode();
-        let anchor = NetworkAnchor {
-            root: root.verifying_key(),
-            genesis: Hash::digest(&header),
-        };
-        (anchor, ManagementRecord::new(header, None))
+        crate::management_auth::fixtures::create(root, admin.verifying_key(), [1; 16], None)
     }
 
     #[tokio::test]

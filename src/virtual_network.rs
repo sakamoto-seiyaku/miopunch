@@ -1,14 +1,13 @@
 mod arbiter;
 pub mod lan_forward;
+mod subnet_exit;
 pub mod tun;
 
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     future::poll_fn,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
     pin::pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
@@ -61,15 +60,15 @@ use crate::{
     native_client::ClientError,
     native_member_services::datagram_scheduler::DatagramScheduler,
     native_network::NativeNetwork,
-    native_services::{LocalPolicyEdit, PolicyCommits},
+    native_services::{LocalPolicyEdit, NativeServices, PolicyCommits},
     resources::ResourceEndpoint,
     service_policy::{ServiceAccess, ServiceAction, valid_route_id, validate_subnet_offer_fields},
 };
 use arbiter::VnSendTag;
-use lan_forward::{LanForwarder, LanInterfaceBinding, LanReplyPacket, SnatFlowMeta};
+use lan_forward::{LanInterfaceBinding, LanReplyPacket, SnatFlowMeta};
+use subnet_exit::{ApprovedExit, RevocationScope as ExitRevocation, SubnetExit};
 use tun::{
-    PhysicalSubnetInfo, TunAddressConfig, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute,
-    TunRouteIntent,
+    TunAddressConfig, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, TunRouteIntent,
 };
 
 #[cfg(target_os = "android")]
@@ -80,7 +79,7 @@ impl crate::native_client::NativeClient {
         let runtime = self.runtime();
         let vpn = &runtime.virtual_network;
         let mut state = vpn.state.lock().unwrap();
-        if vpn.wants_tun(&state) && !state.ready {
+        if vpn.network_enabled(&state) && !state.ready {
             state.last_error = None;
             state.config_revision += 1;
             vpn.reconcile_wake.notify_one();
@@ -110,18 +109,17 @@ impl crate::native_client::NativeClient {
     pub fn advance_test_l3_time(&self, by: Duration) {
         let runtime = self.runtime();
         let state = runtime.virtual_network.state.lock().unwrap();
-        let tun = state.running.as_ref().expect("L3 test requires a TUN");
-        assert!(tun.injected);
-        tun.lan.clock.advance(by);
+        assert!(state.running.as_ref().is_some_and(|tun| tun.injected));
+        state.exits.clock().advance(by);
     }
 }
 
 const INBOUND_CAPACITY: usize = 256;
 const DIAL_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
-struct LocalSettings {
+pub(crate) struct LocalSettings {
     enabled: bool,
     accepted_routes: BTreeMap<String, LocalRouteAcceptance>,
     offer_interfaces: BTreeMap<String, LanInterfaceBinding>,
@@ -275,7 +273,7 @@ struct Policy {
 
 type SubnetAclKey = (VerifyingKey, VerifyingKey, String);
 type LanTarget = (Ipv4Addr, VnProto, Option<u16>);
-type HostOffers = BTreeMap<Hash, (String, u32, Ipv4Cidr)>;
+type HostOffers = BTreeMap<Hash, ApprovedExit>;
 type InstalledBindings = BTreeMap<Hash, (VerifyingKey, String, u32, Ipv4Cidr, RouteMode)>;
 
 /// Scoped to one authenticated member connection. Even Member covers only
@@ -445,33 +443,11 @@ impl RevocationScope {
             }
             true
         });
-        let mut snat_changed = false;
-        state.snat_sessions.retain(|(offer, consumer), generation| {
-            if *consumer == peer {
-                match self.change(VnBinding::Offer(*offer)) {
-                    Some(BindingChange::Withdrawn) => {
-                        snat_changed = true;
-                        return false;
-                    }
-                    Some(
-                        BindingChange::SendHandle
-                        | BindingChange::SubnetAcl(_)
-                        | BindingChange::LocalAddresses(_),
-                    ) => {
-                        // Replies already handed off by the socket still carry
-                        // the old generation; subsequent replies recheck the grant.
-                        snat_changed = true;
-                        state.next_snat_generation += 1;
-                        *generation = state.next_snat_generation;
-                    }
-                    _ => {}
-                }
-            }
-            true
+        state.exits.revoke(ExitRevocation::Peer {
+            peer,
+            changes: self,
+            acl: &state.policy.acl,
         });
-        if snat_changed {
-            state.reconcile_lan_sessions();
-        }
     }
 }
 
@@ -496,23 +472,29 @@ fn retired_offers<V: PartialEq>(
         .collect()
 }
 
-fn installed_bindings(table: &SubnetRoutingTable) -> InstalledBindings {
-    table
+fn consumer_bindings(state: &State) -> InstalledBindings {
+    let local = state.policy.access.local;
+    state
+        .table
         .routes()
         .filter(|route| route.is_install_candidate())
         .flat_map(|route| {
-            route.providers.iter().map(|provider| {
-                (
-                    provider.offer_id,
+            route
+                .providers
+                .iter()
+                .filter(move |p| p.provider != local)
+                .map(|provider| {
                     (
-                        provider.provider,
-                        route.route_id.clone(),
-                        route.site_id,
-                        route.prefix,
-                        route.mode,
-                    ),
-                )
-            })
+                        provider.offer_id,
+                        (
+                            provider.provider,
+                            route.route_id.clone(),
+                            route.site_id,
+                            route.prefix,
+                            route.mode,
+                        ),
+                    )
+                })
         })
         .collect()
 }
@@ -573,7 +555,11 @@ impl Policy {
                     || {
                         (
                             offer.offer_id,
-                            (approval.route_id.clone(), approval.site_id, offer.prefix),
+                            ApprovedExit {
+                                route_id: approval.route_id.clone(),
+                                site_id: approval.site_id,
+                                prefix: offer.prefix,
+                            },
                         )
                     },
                 )
@@ -617,14 +603,12 @@ struct RunningTun {
     routes: Vec<TunRouteIntent>,
     exclusion: VirtualNetworkExclusionGuard,
     installing: Option<VirtualNetworkExclusionGuard>,
-    lan: LanForwarder,
     injected: bool,
 }
 
 impl RunningTun {
     async fn close(&mut self) -> io::Result<()> {
         self.cancel.cancel();
-        self.lan.shutdown();
         let result = self.driver.close().await;
         if let Some(reader) = self.reader.take() {
             let _ = reader.await;
@@ -644,16 +628,12 @@ struct State {
     service_mode: bool,
     policy: Policy,
     table: SubnetRoutingTable,
-    physical: Vec<PhysicalSubnetInfo>,
+    exits: SubnetExit,
     physical_prefixes: PhysicalPrefixes,
-    bind_failures: BTreeMap<u32, String>,
     inventory_retry: bool,
-    local_interface_ips: BTreeSet<IpAddr>,
-    lan_inventory_current: bool,
+    exit_retry: bool,
     overlay_prefixes: Vec<(String, IpAddr, u8)>,
     guarantees_physical_precedence: bool,
-    snat_sessions: BTreeMap<(Hash, VerifyingKey), u64>,
-    next_snat_generation: u64,
     running: Option<RunningTun>,
     ready: bool,
     last_error: Option<String>,
@@ -665,8 +645,6 @@ struct State {
     dials: BTreeMap<EndpointId, (Instant, bool)>,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     test_tun: Option<Arc<dyn TunDriver>>,
-    #[cfg(any(test, feature = "miocube-test-hooks"))]
-    allow_loopback_lan: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -678,9 +656,7 @@ enum L1Send {
 
 impl State {
     fn l3_now(&self) -> Instant {
-        self.running
-            .as_ref()
-            .map_or_else(Instant::now, |tun| tun.lan.clock.now().into_std())
+        self.exits.clock().now().into_std()
     }
 
     fn local_addresses(&self) -> TunAddressConfig {
@@ -739,17 +715,6 @@ impl State {
         );
     }
 
-    fn snat_generation(&mut self, offer_id: Hash, peer: VerifyingKey) -> u64 {
-        let next = &mut self.next_snat_generation;
-        *self
-            .snat_sessions
-            .entry((offer_id, peer))
-            .or_insert_with(|| {
-                *next += 1;
-                *next
-            })
-    }
-
     // Route removal takes effect in the policy table immediately. Keeping
     // already-installed routes usable does not depend on the OS removing it.
     fn keep_installed_paths_ready(&mut self) {
@@ -764,52 +729,19 @@ impl State {
     fn clear_flows(&mut self) {
         self.l1.clear();
         self.flow_bindings.clear();
-        self.snat_sessions.clear();
+        self.exits.revoke(ExitRevocation::All);
         self.reassembly = ReassemblyTable::default();
     }
 
     fn stop_data_plane(&mut self) {
         self.ready = false;
         self.clear_flows();
-        self.physical.clear();
         self.physical_prefixes = PhysicalPrefixes::default();
-        self.bind_failures.clear();
-        self.local_interface_ips.clear();
-        self.lan_inventory_current = false;
         self.overlay_prefixes.clear();
         self.guarantees_physical_precedence = cfg!(target_os = "linux");
         self.dials.clear();
         if let Some(tun) = &self.running {
             tun.cancel.cancel();
-            tun.lan.shutdown();
-        }
-    }
-
-    fn snat_session_live(&self, meta: &SnatFlowMeta) -> bool {
-        self.snat_sessions.get(&(meta.offer_id, meta.peer)) == Some(&meta.session_generation)
-    }
-
-    fn reconcile_lan_sessions(&self) {
-        if let Some(tun) = &self.running {
-            tun.lan.reconcile_sessions(|meta| {
-                let generation = self
-                    .snat_sessions
-                    .get(&(meta.offer_id, meta.peer))
-                    .copied()?;
-                let target = (meta.dst_ipv4, meta.proto, meta.dst_port);
-                (self.matches_host_offer(meta)
-                    && self.lan_binding(meta.offer_id).is_some()
-                    && !self
-                        .local_interface_ips
-                        .contains(&IpAddr::V4(meta.dst_ipv4))
-                    && self.policy.acl.allows_subnet(
-                        self.policy.access.local,
-                        meta.peer,
-                        &meta.route_id,
-                        target,
-                    ))
-                .then_some(generation)
-            });
         }
     }
 
@@ -823,69 +755,11 @@ impl State {
             .provider_offer(meta.offer_id, target)
             .is_some_and(|(offer, _)| offer.offer_id == meta.offer_id)
     }
-
-    fn lan_binding(&self, offer_id: Hash) -> Option<&LanInterfaceBinding> {
-        let pin = self.settings.offer_interfaces.get(&offer_id.to_hex())?;
-        if !self.lan_inventory_current || self.bind_failures.contains_key(&pin.interface_index) {
-            return None;
-        }
-        self.physical
-            .iter()
-            .any(|entry| pin.matches(entry))
-            .then_some(pin)
-    }
-}
-
-impl LanInterfaceBinding {
-    fn for_advertised_subnet(
-        prefix: Ipv4Cidr,
-        mut physical: Vec<PhysicalSubnetInfo>,
-    ) -> Result<Self, ClientError> {
-        physical.retain(|entry| entry.interface_index != 0 && prefix.is_subnet_of(&entry.cidr));
-        physical.sort_by_key(|entry| {
-            (
-                Reverse(entry.on_link),
-                Reverse(entry.cidr.prefix_len()),
-                entry.metric,
-                entry.local_ip,
-            )
-        });
-        let mut physical = physical.into_iter();
-        let entry = physical.next().ok_or(VirtualNetworkError::NotPhysicalLan)?;
-
-        if physical
-            .take_while(|other| {
-                other.cidr == entry.cidr
-                    && other.on_link == entry.on_link
-                    && other.metric == entry.metric
-            })
-            .any(|other| other.interface_index != entry.interface_index)
-        {
-            return Err(VirtualNetworkError::Conflict(
-                "multiple physical interfaces cover the advertised subnet",
-            )
-            .into());
-        }
-        Ok(Self {
-            local_ip: entry.local_ip,
-            interface_name: entry.interface_name,
-            interface_index: entry.interface_index,
-            subnet: entry.cidr,
-        })
-    }
-
-    fn matches(&self, entry: &PhysicalSubnetInfo) -> bool {
-        self.local_ip == entry.local_ip
-            && self.interface_name == entry.interface_name
-            && self.interface_index == entry.interface_index
-            && self.subnet == entry.cidr
-    }
 }
 
 /// Native virtual IP and subnet routing on the ordinary member connection.
 pub struct NativeVirtualNetwork {
     anchor: NetworkAnchor,
-    settings_path: PathBuf,
     gate: AdmissionGate,
     control: OnceLock<Control>,
     state: Mutex<State>,
@@ -919,6 +793,8 @@ pub struct CommittedPolicyApplyError {
     #[source]
     source: ClientError,
 }
+
+pub use crate::native_services::ApplyPending;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VirtualNetworkError {
@@ -962,12 +838,7 @@ impl NativeVirtualNetwork {
         guest: bool,
         service_mode: bool,
     ) -> Result<Arc<Self>, ClientError> {
-        let settings_path = node.directory.join("virtual-network.json");
-        let settings = match std::fs::read(&settings_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => LocalSettings::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let settings = NativeServices::virtual_network_settings(&node.directory)?;
         let policy = Policy::new(node, access, guest);
         let table = SubnetRoutingTable::from_ledger(
             &access.ledger,
@@ -977,21 +848,19 @@ impl NativeVirtualNetwork {
             &policy.pool,
             cfg!(target_os = "linux"),
         );
+        let (reply_tx, reply_rx) = mpsc::channel(INBOUND_CAPACITY);
+        let exits = SubnetExit::new(policy.pool, reply_tx);
         let mut state = State {
             settings,
             service_mode,
             policy,
             table,
-            physical: Vec::new(),
+            exits,
             physical_prefixes: PhysicalPrefixes::default(),
-            bind_failures: BTreeMap::new(),
             inventory_retry: false,
-            local_interface_ips: BTreeSet::new(),
-            lan_inventory_current: false,
+            exit_retry: false,
             overlay_prefixes: Vec::new(),
             guarantees_physical_precedence: cfg!(target_os = "linux"),
-            snat_sessions: BTreeMap::new(),
-            next_snat_generation: 0,
             running: None,
             ready: false,
             last_error: None,
@@ -1003,14 +872,11 @@ impl NativeVirtualNetwork {
             dials: BTreeMap::new(),
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             test_tun: None,
-            #[cfg(any(test, feature = "miocube-test-hooks"))]
-            allow_loopback_lan: false,
         };
         state.rebuild_routes(&BTreeSet::new());
         let (inbound_tx, mut inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
         let vn = Arc::new(Self {
             anchor: node.anchor,
-            settings_path,
             gate: node.admission_gate().clone(),
             control: OnceLock::new(),
             state: Mutex::new(state),
@@ -1027,6 +893,7 @@ impl NativeVirtualNetwork {
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
         });
+        vn.spawn_exit_replies(reply_rx);
         // The lifecycle task owns teardown after VirtualNetworkOwner drops,
         // keeping the exclusion alive until the driver has actually closed.
         let lifecycle = vn.clone();
@@ -1098,7 +965,7 @@ impl NativeVirtualNetwork {
         self.state.lock().unwrap().policy.names = names.clone();
     }
 
-    fn wants_tun(&self, state: &State) -> bool {
+    fn network_enabled(&self, state: &State) -> bool {
         !self.stop.is_cancelled()
             && state.settings.enabled
             && state.policy.active
@@ -1157,21 +1024,22 @@ impl NativeVirtualNetwork {
         let old_hosts = state.policy.host_offers();
         let host_offers = next.host_offers();
         let retired_hosts = retired_offers(&old_hosts, &host_offers);
-        let installed = installed_bindings(&state.table);
+        let installed = consumer_bindings(&state);
         let old_routes = tun_routes(&state);
         state.policy = next;
-        reset_all |= state
-            .running
-            .as_ref()
-            .is_some_and(|tun| !tun.cancel.is_cancelled())
-            && !self.wants_tun(&state);
+        reset_all |= !self.network_enabled(&state)
+            && (state.exits.has_leases()
+                || state
+                    .running
+                    .as_ref()
+                    .is_some_and(|tun| !tun.cancel.is_cancelled()));
         let online = self.ready_offers(&state);
         state.rebuild_routes(&online);
-        let current = installed_bindings(&state.table);
+        let current = consumer_bindings(&state);
         let retired_routes = retired_offers(&installed, &current);
         let kernel_changed = old_routes != tun_routes(&state);
         let needs_start =
-            self.wants_tun(&state) && state.running.is_none() && state.last_error.is_none();
+            self.network_enabled(&state) && state.running.is_none() && state.last_error.is_none();
 
         // Clipboard/file records can change without altering a single VN rule.
         if !(reset_all || kernel_changed)
@@ -1200,10 +1068,10 @@ impl NativeVirtualNetwork {
 
         if reset_all {
             self.advance_epoch(&mut state);
-            if let Some(tun) = &state.running {
-                tun.lan.update_pool(state.policy.pool);
-            }
         } else {
+            for &id in &retired_hosts {
+                state.exits.retire_offer(id);
+            }
             let retired = retired_hosts.union(&retired_routes).copied();
             self.revoke_sessions(&mut state, |peer| {
                 if changed_vips.contains(&peer) {
@@ -1222,8 +1090,8 @@ impl NativeVirtualNetwork {
                         },
                     );
                 }
-                for (id, (route, ..)) in &host_offers {
-                    let key = (local, peer, route.clone());
+                for (id, offer) in &host_offers {
+                    let key = (local, peer, offer.route_id.clone());
                     if subnet_acl.contains(&key) {
                         scope.include(VnBinding::Offer(*id), BindingChange::SubnetAcl(key));
                     }
@@ -1238,7 +1106,7 @@ impl NativeVirtualNetwork {
             });
         }
         self.purge_dead_bindings(&mut state);
-        if !self.wants_tun(&state) {
+        if !self.network_enabled(&state) {
             state.stop_data_plane();
         }
         if reset_all || kernel_changed {
@@ -1247,7 +1115,7 @@ impl NativeVirtualNetwork {
             state.last_error = None;
             state.config_revision += 1;
         }
-        if reset_all || kernel_changed || needs_start {
+        if reset_all || kernel_changed || needs_start || old_hosts != host_offers {
             self.reconcile_wake.notify_one();
         }
     }
@@ -1286,7 +1154,7 @@ impl NativeVirtualNetwork {
         session.expire_control(&mut state);
         let mut wanted = BTreeMap::new();
         let mut ready_offers = BTreeSet::new();
-        if self.wants_tun(&state)
+        if self.network_enabled(&state)
             && !state.policy.guest
             && self.gate.member_contact_allowed(peer)
             && state
@@ -1300,13 +1168,13 @@ impl NativeVirtualNetwork {
                 session.local_l1 = Some(ReceiveGrant::new(session.next_handle));
             }
             let local = state.local_addresses();
-            for (id, (_, site, _)) in state.policy.host_offers() {
-                if local.ipv4.is_some() && state.lan_binding(id).is_some() {
+            for (id, offer) in state.policy.host_offers() {
+                if local.ipv4.is_some() && state.exits.ready(id) {
                     ready_offers.insert(id);
-                    wanted.insert(id, site);
+                    wanted.insert(id, offer.site_id);
                 }
             }
-            for (id, (provider, _, site, _, mode)) in installed_bindings(&state.table) {
+            for (id, (provider, _, site, _, mode)) in consumer_bindings(&state) {
                 if provider == session.peer_verifying_key
                     && local.ipv4.is_some()
                     && (mode != RouteMode::Via6 || local.ipv6.is_some())
@@ -1326,16 +1194,9 @@ impl NativeVirtualNetwork {
                 .map(|binding| binding.offer_id),
         );
         removed.apply(session, &mut state);
-        // A route update temporarily pauses the TUN. Advertise the surviving
-        // handles unchanged; only issue new grants after the OS is ready.
+        // A pending consumer configuration must not pause provider grants.
         if !state.ready {
-            wanted.clear();
-            ready_offers.retain(|id| {
-                session
-                    .local_handles
-                    .values()
-                    .any(|g| g.value.offer_id == *id)
-            });
+            wanted.retain(|id, _| ready_offers.contains(id));
         }
         for grant in session.local_handles.values() {
             wanted.remove(&grant.value.offer_id);
@@ -1580,7 +1441,7 @@ impl NativeVirtualNetwork {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if !state.ready || !self.wants_tun(&state) || !self.gate.member_contact_allowed(peer) {
+        if !self.network_enabled(&state) || !self.gate.member_contact_allowed(peer) {
             return;
         }
         let Ok(peers) = self.peers.try_read() else {
@@ -1601,9 +1462,12 @@ impl NativeVirtualNetwork {
         let Ok(handle) = binding_handle(&bytes) else {
             return;
         };
-        let Some((_, lifetime)) = session.receive_binding(handle) else {
+        let Some((binding, lifetime)) = session.receive_binding(handle) else {
             return;
         };
+        if !state.ready && !binding.is_some_and(|wire| state.exits.ready(wire.offer_id)) {
+            return;
+        }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.inbound_tx.try_send(InboundFrame {
             peer,
             stable_id,
@@ -1641,11 +1505,76 @@ impl NativeVirtualNetwork {
             .await?
     }
 
+    fn reconcile_exits(self: &Arc<Self>, state: &mut State) {
+        if !self.network_enabled(state) {
+            state.exits.revoke(ExitRevocation::All);
+            return;
+        }
+        let offers = state.policy.host_offers();
+        let delta =
+            state
+                .exits
+                .reconcile(&offers, &state.settings.offer_interfaces, state.policy.pool);
+        if delta.granted {
+            self.control_changed.send_replace(());
+        }
+        if delta.requires_revocation() {
+            self.revoke_sessions(state, |_| delta.session_changes(&offers));
+        }
+        // The normal host roaming subscription is unavailable after a driver
+        // failure. Keep checking approved pins even without a consumer device.
+        if delta.retry || (state.last_error.is_some() && !offers.is_empty()) {
+            self.schedule_exit_probe(state);
+        }
+    }
+
+    fn schedule_exit_probe(self: &Arc<Self>, state: &mut State) {
+        if state.exit_retry {
+            return;
+        }
+        state.exit_retry = true;
+        let weak = Arc::downgrade(self);
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            if let Some(vn) = weak.upgrade() {
+                let mut state = vn.state.lock().unwrap();
+                state.exit_retry = false;
+                vn.reconcile_exits(&mut state);
+            }
+        });
+    }
+
+    fn retire_consumer(&self, state: &mut State) {
+        state.ready = false;
+        // Wake blocked TUN writes without invalidating the provider epoch.
+        state.epoch_cancel.cancel();
+        state.epoch_cancel = CancellationToken::new();
+        if let Some(tun) = &state.running {
+            tun.cancel.cancel();
+        }
+        let installed = consumer_bindings(state);
+        self.revoke_sessions(state, |_| {
+            let mut scope = RevocationScope::withdrawn(installed.keys().copied());
+            scope.include(VnBinding::L1, BindingChange::Withdrawn);
+            scope
+        });
+        state.l1.clear();
+        state.flow_bindings.clear();
+        state.dials.clear();
+    }
+
     async fn reconcile_state(self: &Arc<Self>) -> Result<TunUpdate, ClientError> {
+        // An in-flight consumer submission must not delay exit approval
+        // or revocation. Exit reconciliation only needs the policy lock.
+        self.reconcile_exits(&mut self.state.lock().unwrap());
         let _setup = self.reconcile_lock.lock().await;
         let revision = {
             let state = self.state.lock().unwrap();
-            if self.wants_tun(&state)
+            if self.network_enabled(&state)
                 && state.running.is_none()
                 && let Some(error) = &state.last_error
             {
@@ -1661,11 +1590,13 @@ impl NativeVirtualNetwork {
         };
         let (running, superseded) = {
             let mut state = self.state.lock().unwrap();
-            self.advance_epoch(&mut state);
-            state.stop_data_plane();
+            self.retire_consumer(&mut state);
             let superseded = revision != state.config_revision;
             if !superseded {
                 state.last_error = Some(error.to_string());
+                if !state.policy.host_offers().is_empty() {
+                    self.schedule_exit_probe(&mut state);
+                }
             }
             let online = self.ready_offers(&state);
             state.rebuild_routes(&online);
@@ -1701,7 +1632,7 @@ impl NativeVirtualNetwork {
         let rejected_test_tun;
         let old = {
             let mut state = self.state.lock().unwrap();
-            let wanted = self.wants_tun(&state);
+            let wanted = self.network_enabled(&state);
             if !wanted {
                 state.stop_data_plane();
                 let online = self.ready_offers(&state);
@@ -1742,7 +1673,7 @@ impl NativeVirtualNetwork {
 
         let (driver, cancel, revision, desired) = {
             let mut state = self.state.lock().unwrap();
-            if !self.wants_tun(&state) {
+            if !self.network_enabled(&state) {
                 return Ok(TunUpdate::Applied);
             }
             if let Some(error) = &state.last_error {
@@ -1752,15 +1683,12 @@ impl NativeVirtualNetwork {
                 let (driver, injected) = self.open_driver(&mut state)?;
                 let identity = driver.identity();
                 let cancel = self.stop.child_token();
-                let (reply_tx, reply_rx) = mpsc::channel(INBOUND_CAPACITY);
                 let exclusion = register_virtual_network_exclusion(tun_exclusion(
                     &identity,
                     state.policy.pool,
                     &[],
                 ));
-                self.spawn_tun_workers(&driver, &cancel, reply_rx);
-                #[cfg(any(test, feature = "miocube-test-hooks"))]
-                let allow_loopback_lan = injected && state.allow_loopback_lan;
+                self.watch_roaming(&driver, &cancel);
                 state.running = Some(RunningTun {
                     driver,
                     identity,
@@ -1771,12 +1699,6 @@ impl NativeVirtualNetwork {
                     routes: Vec::new(),
                     exclusion,
                     installing: None,
-                    lan: LanForwarder::new(
-                        reply_tx,
-                        state.policy.pool,
-                        #[cfg(any(test, feature = "miocube-test-hooks"))]
-                        allow_loopback_lan,
-                    ),
                     injected,
                 });
             }
@@ -1784,7 +1706,6 @@ impl NativeVirtualNetwork {
             let running = state.running.as_ref().unwrap();
             let driver = running.driver.clone();
             let cancel = running.cancel.clone();
-            let injected = running.injected;
             #[cfg(target_os = "android")]
             let (mut state, inventory) = {
                 drop(state);
@@ -1793,7 +1714,7 @@ impl NativeVirtualNetwork {
             };
             #[cfg(not(target_os = "android"))]
             let inventory = driver.host_network_inventory();
-            if !self.wants_tun(&state) || cancel.is_cancelled() {
+            if !self.network_enabled(&state) || cancel.is_cancelled() {
                 self.reconcile_wake.notify_one();
                 return Ok(TunUpdate::Superseded);
             }
@@ -1818,7 +1739,6 @@ impl NativeVirtualNetwork {
                     return Err(io::Error::other(error));
                 }
             };
-            let physical = inventory.physical_subnets;
             let mut prefixes = PhysicalPrefixes::default();
             for prefix in inventory.physical_prefixes {
                 match prefix {
@@ -1827,61 +1747,21 @@ impl NativeVirtualNetwork {
                 }
             }
             let guarantees = driver.guarantees_physical_precedence();
-            let mut local_ips: BTreeSet<_> = inventory.local_ips.into_iter().collect();
-            let lan_inventory_current = injected
-                || physical
-                    .iter()
-                    .all(|e| local_ips.contains(&IpAddr::V4(e.local_ip)));
-            local_ips.extend(physical.iter().map(|entry| IpAddr::V4(entry.local_ip)));
-            let failures = bind_failures(&physical, injected);
             state.overlay_prefixes = inventory.overlay_prefixes;
-            if state.physical != physical
-                || state.physical_prefixes.ipv4 != prefixes.ipv4
+            if state.physical_prefixes.ipv4 != prefixes.ipv4
                 || state.physical_prefixes.ipv6 != prefixes.ipv6
-                || state.bind_failures != failures
                 || state.guarantees_physical_precedence != guarantees
-                || state.local_interface_ips != local_ips
-                || state.lan_inventory_current != lan_inventory_current
             {
-                let old_bindings = installed_bindings(&state.table);
+                let old_bindings = consumer_bindings(&state);
                 let old_routes = tun_routes(&state);
                 let old_vips = state.local_addresses();
-                let old_local_ips = std::mem::replace(&mut state.local_interface_ips, local_ips);
-                let new_self_ips: BTreeSet<_> = state
-                    .local_interface_ips
-                    .difference(&old_local_ips)
-                    .copied()
-                    .collect();
-                state.physical = physical;
                 state.physical_prefixes = prefixes;
-                state.bind_failures = failures;
                 state.guarantees_physical_precedence = guarantees;
-                state.lan_inventory_current = lan_inventory_current;
                 let online = self.ready_offers(&state);
                 state.rebuild_routes(&online);
-                let retired_routes =
-                    retired_offers(&old_bindings, &installed_bindings(&state.table));
-                let host_offers = state.policy.host_offers();
-                let lost_pins: BTreeSet<_> = host_offers
-                    .keys()
-                    .copied()
-                    .filter(|offer| state.lan_binding(*offer).is_none())
-                    .collect();
-                let retired = retired_routes.union(&lost_pins).copied();
+                let retired_routes = retired_offers(&old_bindings, &consumer_bindings(&state));
                 self.revoke_sessions(&mut state, |_| {
-                    let mut scope = RevocationScope::withdrawn(retired.clone());
-                    for (id, (_, _, prefix)) in &host_offers {
-                        if new_self_ips
-                            .iter()
-                            .any(|ip| matches!(ip, IpAddr::V4(dst) if prefix.contains_ip(*dst)))
-                        {
-                            scope.include(
-                                VnBinding::Offer(*id),
-                                BindingChange::LocalAddresses(new_self_ips.clone()),
-                            );
-                        }
-                    }
-                    scope
+                    RevocationScope::withdrawn(retired_routes.iter().copied())
                 });
                 if old_vips != state.local_addresses() || old_routes != tun_routes(&state) {
                     state.keep_installed_paths_ready();
@@ -1921,7 +1801,7 @@ impl NativeVirtualNetwork {
 
         let applied = driver.apply_config(desired.clone()).await?;
         let mut state = self.state.lock().unwrap();
-        let current = self.wants_tun(&state) && revision == state.config_revision;
+        let current = self.network_enabled(&state) && revision == state.config_revision;
         let running = state.running.as_mut().unwrap();
         // Even a superseded submission describes the OS state the next one replaces.
         let installed = running.installing.take().expect("installation guard");
@@ -1942,7 +1822,6 @@ impl NativeVirtualNetwork {
             self.reconcile_wake.notify_one();
             return Ok(TunUpdate::Superseded);
         }
-        running.lan.update_pool(desired.pool);
         if running.reader.is_none() {
             running.reader = Some(self.spawn_tun_reader(driver.clone(), cancel));
         }
@@ -1982,8 +1861,7 @@ impl NativeVirtualNetwork {
                             Err(error) => {
                                 let mut state = vn.state.lock().unwrap();
                                 if !cancel.is_cancelled() {
-                                    vn.advance_epoch(&mut state);
-                                    state.stop_data_plane();
+                                    vn.retire_consumer(&mut state);
                                     state.last_error = Some(error.to_string());
                                     vn.reconcile_wake.notify_one();
                                 }
@@ -1996,12 +1874,7 @@ impl NativeVirtualNetwork {
         })
     }
 
-    fn spawn_tun_workers(
-        self: &Arc<Self>,
-        driver: &Arc<dyn TunDriver>,
-        cancel: &CancellationToken,
-        mut reply_rx: mpsc::Receiver<LanReplyPacket>,
-    ) {
+    fn watch_roaming(self: &Arc<Self>, driver: &Arc<dyn TunDriver>, cancel: &CancellationToken) {
         if let Some(mut roaming) = driver.subscribe_roaming() {
             let cancel = cancel.clone();
             let wake = self.reconcile_wake.clone();
@@ -2018,7 +1891,10 @@ impl NativeVirtualNetwork {
                 }
             });
         }
-        let cancel = cancel.clone();
+    }
+
+    fn spawn_exit_replies(self: &Arc<Self>, mut reply_rx: mpsc::Receiver<LanReplyPacket>) {
+        let cancel = self.stop.clone();
         let weak = Arc::downgrade(self);
         self.tasks.spawn(async move {
             loop {
@@ -2061,7 +1937,7 @@ impl NativeVirtualNetwork {
             } => {}
             _ = poll_fn(|cx| {
                 let state = self.state.lock().unwrap();
-                if !state.ready || !self.wants_tun(&state)
+                if !state.ready || !self.network_enabled(&state)
                     || epoch != self.policy_epoch.load(Ordering::Acquire)
                     || sender.is_some_and(|frame| {
                         frame.generation.is_cancelled()
@@ -2193,26 +2069,6 @@ fn vip_matches(vip: &PeerVirtualIpAssignment, ip: IpAddr) -> bool {
         IpAddr::V4(ip) => vip.ipv4 == Some(ip),
         IpAddr::V6(ip) => vip.ipv6 == Some(ip),
     }
-}
-
-fn bind_failures(physical: &[PhysicalSubnetInfo], injected: bool) -> BTreeMap<u32, String> {
-    #[cfg(target_os = "linux")]
-    if !injected {
-        return physical
-            .iter()
-            .map(|p| p.interface_index)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|index| {
-                tun::probe_bind_to_ifindex(index).err().map(|error| {
-                    tracing::warn!(index, %error, "LAN offers on this interface are not ready");
-                    (index, error.to_string())
-                })
-            })
-            .collect();
-    }
-    let _ = (physical, injected);
-    BTreeMap::new()
 }
 
 fn tun_exclusion(
@@ -2455,7 +2311,7 @@ impl NativeVirtualNetwork {
 
     fn valid_outbound_source(&self, state: &State, src: IpAddr) -> bool {
         state.ready
-            && self.wants_tun(state)
+            && self.network_enabled(state)
             && !state.physical_prefixes.overlaps_vip(src)
             && state
                 .policy
@@ -2481,8 +2337,7 @@ impl NativeVirtualNetwork {
 
     fn classify_inbound(&self, frame: &InboundFrame) -> Option<(Arc<dyn TunDriver>, Vec<u8>)> {
         let mut state = self.state.lock().unwrap();
-        if !state.ready
-            || !self.wants_tun(&state)
+        if !self.network_enabled(&state)
             || frame.epoch != self.policy_epoch.load(Ordering::Acquire)
             || frame.generation.is_cancelled()
             || !self.gate.member_contact_allowed(frame.peer)
@@ -2516,7 +2371,7 @@ impl NativeVirtualNetwork {
         let source_is_vip = vip_matches(sender_vip, parsed.src)
             && !state.physical_prefixes.overlaps_vip(parsed.src);
         if vip_matches(local, parsed.dst) {
-            if state.physical_prefixes.overlaps_vip(parsed.dst) {
+            if !state.ready || state.physical_prefixes.overlaps_vip(parsed.dst) {
                 return None;
             }
             if oversized {
@@ -2574,9 +2429,7 @@ impl NativeVirtualNetwork {
             return None;
         }
         let offer_id = offer.offer_id;
-        let binding = state.lan_binding(offer_id)?.clone();
-        if dst_ipv4 == binding.local_ip || state.local_interface_ips.contains(&IpAddr::V4(dst_ipv4))
-        {
+        if state.local_addresses().ipv4.is_none() || !state.exits.permits_target(offer_id, target) {
             return None;
         }
         let via6_peer_src = match parsed.src {
@@ -2617,23 +2470,9 @@ impl NativeVirtualNetwork {
             return None;
         }
         decrement_ttl_or_hop_limit(&mut packet).ok()?;
-        let meta = SnatFlowMeta {
-            peer: sender,
-            route_id: approval.route_id.clone(),
-            site_id: approval.site_id,
-            via6_peer_src,
-            dst_ipv4,
-            proto: parsed.proto,
-            dst_port: parsed.dst_port,
-            offer_id,
-            session_generation: state.snat_generation(offer_id, sender),
-        };
-        let _ = state.running.as_ref()?.lan.handle_outbound_from_member(
-            meta,
-            &packet,
-            &binding,
-            &state.local_interface_ips,
-        );
+        let _ = state
+            .exits
+            .forward(offer_id, sender, target, via6_peer_src, &packet);
         None
     }
 
@@ -2686,14 +2525,10 @@ impl NativeVirtualNetwork {
     fn handle_lan_reply(&self, reply: LanReplyPacket) {
         let state = self.state.lock().unwrap();
         let meta = &reply.meta;
-        if !state.ready
-            || !self.wants_tun(&state)
-            || !state.snat_session_live(meta)
+        if !self.network_enabled(&state)
+            || state.local_addresses().ipv4.is_none()
+            || !state.exits.accepts_reply(meta)
             || !state.matches_host_offer(meta)
-            || state
-                .local_interface_ips
-                .contains(&IpAddr::V4(meta.dst_ipv4))
-            || state.lan_binding(meta.offer_id).is_none()
             || !state
                 .policy
                 .access
@@ -2859,9 +2694,8 @@ impl NativeVirtualNetwork {
                 if !edit(&state, &mut settings)? {
                     return Ok(None);
                 }
-                Ok(Some(LocalPolicyEdit::new(
-                    &self.settings_path,
-                    serde_json::to_vec(&settings)?,
+                Ok(Some(LocalPolicyEdit::virtual_network(
+                    settings.clone(),
                     move || self.apply_settings(&mut state, settings),
                 )))
             })
@@ -2870,18 +2704,18 @@ impl NativeVirtualNetwork {
 
     fn apply_settings(&self, state: &mut State, settings: LocalSettings) {
         let old_routes = tun_routes(state);
-        let installed = installed_bindings(&state.table);
+        let installed = consumer_bindings(state);
         let enabling_changed = settings.enabled != state.settings.enabled;
         state.settings = settings;
         if enabling_changed {
             self.advance_epoch(state);
         }
-        if !self.wants_tun(state) {
+        if !self.network_enabled(state) {
             state.stop_data_plane();
         }
         let online = self.ready_offers(state);
         state.rebuild_routes(&online);
-        let retired = retired_offers(&installed, &installed_bindings(&state.table));
+        let retired = retired_offers(&installed, &consumer_bindings(state));
         if !enabling_changed {
             self.revoke_sessions(state, |_| {
                 RevocationScope::withdrawn(retired.iter().copied())
@@ -2899,7 +2733,7 @@ impl NativeVirtualNetwork {
 
     fn data_plane_running(&self, state: &State) -> bool {
         state.ready
-            && self.wants_tun(state)
+            && self.network_enabled(state)
             && state
                 .running
                 .as_ref()
@@ -3026,18 +2860,15 @@ impl NativeVirtualNetwork {
             peers,
             routes: self.route_views(&state, &online, support.supported),
             local_physical_subnets: state
-                .physical
+                .exits
+                .interfaces()
                 .iter()
                 .map(|subnet| subnet.cidr.to_string())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
             active_conntrack_flows: l1_flows + bound_flows,
-            active_snat_flows: state
-                .running
-                .as_ref()
-                .filter(|_| running)
-                .map_or(0, |tun| tun.lan.active_flow_count()),
+            active_snat_flows: state.exits.active_flow_count(),
             can_edit_pool: can_manage_local && state.policy.can_edit_pool,
             can_manage_routes: can_manage_local,
             guarantees_physical_precedence: state.guarantees_physical_precedence,
@@ -3137,7 +2968,7 @@ impl NativeVirtualNetwork {
                 state.config_revision += 1;
             }
         }
-        let result = self.reconcile_after_update().await;
+        let result = self.finish_policy_edit(None).await;
         #[cfg(target_os = "android")]
         if !enabled {
             // Clear after retirement too, so a revoke racing explicit disable
@@ -3157,8 +2988,7 @@ impl NativeVirtualNetwork {
         state.config_revision += 1;
         state.last_error = None;
         if cfg!(windows) && state.running.as_ref().is_some_and(|tun| !tun.injected) {
-            self.advance_epoch(&mut state);
-            state.stop_data_plane();
+            self.retire_consumer(&mut state);
         }
         self.reconcile_wake.notify_one();
     }
@@ -3177,7 +3007,7 @@ impl NativeVirtualNetwork {
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub async fn install_test_tun(
         self: &Arc<Self>,
-        tun: Arc<dyn TunDriver>,
+        tun: Arc<dyn tun::TestTun>,
         allow_loopback_lan: bool,
     ) {
         {
@@ -3185,12 +3015,13 @@ impl NativeVirtualNetwork {
             if self.stop.is_cancelled() {
                 return;
             }
-            self.advance_epoch(&mut state);
-            state.stop_data_plane();
+            self.retire_consumer(&mut state);
+            state
+                .exits
+                .use_memory(tun.simulated_host().interfaces(), allow_loopback_lan);
             state.test_tun = Some(tun);
             state.config_revision += 1;
             state.last_error = None;
-            state.allow_loopback_lan = allow_loopback_lan;
         }
         if let Err(error) = self.reconcile_after_update().await {
             tracing::warn!(%error, "could not configure test TUN");
@@ -3244,7 +3075,12 @@ impl NativeVirtualNetwork {
             (Err(source), Some(revision)) => {
                 Err(CommittedPolicyApplyError { revision, source }.into())
             }
-            (result, _) => result,
+            (Err(source), None) => Err(ApplyPending {
+                context: "virtual network settings saved; local TUN setup failed",
+                source,
+            }
+            .into()),
+            (Ok(()), _) => Ok(()),
         }
     }
 
@@ -3397,13 +3233,7 @@ impl NativeVirtualNetwork {
         route_id: Option<String>,
         backup_for_route_id: Option<String>,
     ) -> Result<DigestId, ClientError> {
-        if cfg!(target_os = "android") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Android clients cannot advertise subnet routes",
-            )
-            .into());
-        }
+        self.state.lock().unwrap().exits.ensure_supported()?;
         let prefix: Ipv4Cidr = cidr
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -3466,29 +3296,19 @@ impl NativeVirtualNetwork {
         prefix: Ipv4Cidr,
     ) -> Result<Option<LocalPolicyEdit<'_>>, ClientError> {
         let mut state = self.state.lock().unwrap();
-        let driver = &state
-            .running
-            .as_ref()
-            .filter(|tun| !tun.cancel.is_cancelled())
-            .ok_or("enable virtual networking before advertising a local subnet")?
-            .driver;
-        let physical = driver.physical_subnets()?;
-        let key = offer_id.to_hex();
-        if let Some(pin) = state.settings.offer_interfaces.get(&key) {
-            if physical.iter().any(|entry| pin.matches(entry)) {
-                return Ok(None);
-            }
-            return Err(VirtualNetworkError::Conflict(
-                "the advertised subnet's original interface or source IP is no longer available",
-            )
-            .into());
+        if !self.network_enabled(&state) {
+            return Err("enable virtual networking before advertising a local subnet".into());
         }
-        let binding = LanInterfaceBinding::for_advertised_subnet(prefix, physical)?;
+        let key = offer_id.to_hex();
+        let existing = state.settings.offer_interfaces.get(&key);
+        let binding = state.exits.publication_pin(prefix, existing)?;
+        if existing.is_some() {
+            return Ok(None);
+        }
         let mut settings = state.settings.clone();
         settings.offer_interfaces.insert(key, binding);
-        Ok(Some(LocalPolicyEdit::new(
-            &self.settings_path,
-            serde_json::to_vec(&settings)?,
+        Ok(Some(LocalPolicyEdit::virtual_network(
+            settings.clone(),
             move || state.settings = settings,
         )))
     }
@@ -3699,7 +3519,7 @@ impl NativeVirtualNetwork {
             Ok(settings.accepted_routes.insert(route_id.clone(), choice) != Some(choice))
         })
         .await?;
-        self.reconcile_after_update().await?;
+        self.finish_policy_edit(None).await?;
         self.route_view(&route_id)
     }
 
@@ -3709,7 +3529,7 @@ impl NativeVirtualNetwork {
     ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
         self.set_settings(|_, settings| Ok(settings.accepted_routes.remove(&route_id).is_some()))
             .await?;
-        self.reconcile_after_update().await?;
+        self.finish_policy_edit(None).await?;
         self.list_routes()
     }
 
@@ -4391,6 +4211,7 @@ mod tests {
         let driver = Arc::new(driver);
         {
             let mut state = vn.state.lock().unwrap();
+            state.exits.use_memory(driver.interfaces(), false);
             state.test_tun = Some(driver.clone());
             state.settings.enabled = true;
         }
@@ -4553,61 +4374,6 @@ mod tests {
         assert!(warnings[1].ends_with("miocube set --vnet-pool <IPV4_CIDR> --vnet-ula <IPV6_ULA>"));
     }
 
-    #[test]
-    fn subnet_offer_prefers_directly_attached_interface_over_gateway_route() {
-        let cidr = "192.168.63.0/24".parse().unwrap();
-        let gateway = PhysicalSubnetInfo {
-            cidr,
-            on_link: false,
-            metric: 0,
-            interface_name: "Ethernet".into(),
-            interface_index: 2,
-            local_ip: Ipv4Addr::new(10, 0, 0, 2),
-        };
-        let wifi = PhysicalSubnetInfo {
-            cidr,
-            on_link: true,
-            metric: 0,
-            interface_name: "Wi-Fi".into(),
-            interface_index: 3,
-            local_ip: Ipv4Addr::new(192, 168, 63, 23),
-        };
-
-        let binding =
-            LanInterfaceBinding::for_advertised_subnet(cidr, vec![gateway, wifi.clone()]).unwrap();
-        assert!(binding.matches(&wifi));
-    }
-
-    #[test]
-    fn subnet_offer_rejects_two_directly_attached_interfaces() {
-        let cidr = "192.168.63.0/24".parse().unwrap();
-        let ethernet = PhysicalSubnetInfo {
-            cidr,
-            on_link: true,
-            metric: 0,
-            interface_name: "Ethernet".into(),
-            interface_index: 2,
-            local_ip: Ipv4Addr::new(192, 168, 63, 2),
-        };
-        let wifi = PhysicalSubnetInfo {
-            cidr,
-            on_link: true,
-            metric: 0,
-            interface_name: "Wi-Fi".into(),
-            interface_index: 3,
-            local_ip: Ipv4Addr::new(192, 168, 63, 23),
-        };
-
-        let error =
-            LanInterfaceBinding::for_advertised_subnet(cidr, vec![ethernet, wifi]).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<VirtualNetworkError>(),
-            Some(VirtualNetworkError::Conflict(
-                "multiple physical interfaces cover the advertised subnet"
-            ))
-        ));
-    }
-
     struct NarrowDatagrams(mpsc::Sender<Bytes>);
 
     impl DatagramSink for NarrowDatagrams {
@@ -4712,6 +4478,7 @@ mod tests {
         driver.close().await.unwrap();
         {
             let mut state = vn.state.lock().unwrap();
+            state.exits.use_memory(driver.interfaces(), false);
             state.test_tun = Some(Arc::new(driver));
             state.settings.enabled = true;
         }

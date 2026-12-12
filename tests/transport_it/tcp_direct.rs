@@ -16,6 +16,7 @@ use miocube_native::{
     manual_admission::{AdmissionStage, ManualExchange},
     native_network::NativeNetwork,
     offline_replica::REPLICA_ALPN,
+    path_selection::{PathPreference, PathSelectionPolicy},
     resources::ResourceEndpoint,
     tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic},
 };
@@ -1211,9 +1212,15 @@ async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_f
                 + t.cancelled_circuits.load(Ordering::Relaxed)
                 + t.failed_circuits.load(Ordering::Relaxed)
         };
+        // Raw loopback RTT can favor TCP under load, making it ineligible for standby recycling.
+        let policy = PathSelectionPolicy {
+            preference: PathPreference::Quality,
+            reevaluation_interval_ms: 250,
+        };
 
-        let (client, client_members) = Endpoint::builder(presets::Minimal)
+        let (_client, client_members) = Endpoint::builder(presets::Minimal)
             .secret_key(left)
+            .connection_path_selector(policy.native_selector().unwrap())
             .portmapper_config(PortmapperConfig::Disabled)
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
@@ -1229,6 +1236,7 @@ async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_f
             .unwrap();
         let (server, server_members) = Endpoint::builder(presets::Minimal)
             .secret_key(right)
+            .connection_path_selector(policy.native_selector().unwrap())
             .portmapper_config(PortmapperConfig::Disabled)
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
@@ -1372,52 +1380,55 @@ async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_f
 
         // After the standby grace elapses, the idle secondary direct TCP path must be gracefully
         // closed AND its underlying TCP sockets/tasks must close on both sides (zero leak).
-        let recycle_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        while tokio::time::Instant::now() < recycle_deadline {
-            if !has_tcp_path(&outbound)
-                && total_exits(&client_traffic) == 1
-                && total_exits(&server_traffic) == 1
-            {
-                break;
+        let assert_recycled = async |expected_exits: u64| {
+            let recycle_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            while tokio::time::Instant::now() < recycle_deadline {
+                if !has_tcp_path(&outbound)
+                    && total_exits(&client_traffic) == expected_exits
+                    && total_exits(&server_traffic) == expected_exits
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        assert!(
-            has_selected_udp(&outbound),
-            "primary UDP path must stay healthy and selected during standby recycling"
-        );
-        assert!(
-            !has_tcp_path(&outbound),
-            "idle secondary direct TCP path must be recycled after standby grace"
-        );
-        assert_eq!(
-            total_exits(&client_traffic),
-            1,
-            "client underlying TCP socket must close when secondary path is abandoned"
-        );
-        assert_eq!(
-            total_exits(&server_traffic),
-            1,
-            "server underlying TCP socket must close cleanly (zero leak)"
-        );
-        assert_eq!(
-            server_traffic.failed_circuits.load(Ordering::Relaxed),
-            0,
-            "server underlying TCP socket must close gracefully without error"
-        );
-        #[cfg(feature = "nat-lab-test-hooks")]
-        {
+            assert!(
+                has_selected_udp(&outbound),
+                "primary UDP path must stay healthy and selected during standby recycling"
+            );
+            assert!(
+                !has_tcp_path(&outbound),
+                "idle secondary direct TCP path must be recycled after standby grace"
+            );
             assert_eq!(
-                client_tcp.active_circuits(),
-                0,
+                total_exits(&client_traffic),
+                expected_exits,
                 "client underlying TCP socket must close when secondary path is abandoned"
             );
             assert_eq!(
-                server_tcp.active_circuits(),
-                0,
+                total_exits(&server_traffic),
+                expected_exits,
                 "server underlying TCP socket must close cleanly (zero leak)"
             );
-        }
+            assert_eq!(
+                server_traffic.failed_circuits.load(Ordering::Relaxed),
+                0,
+                "server underlying TCP socket must close gracefully without error"
+            );
+            #[cfg(feature = "nat-lab-test-hooks")]
+            {
+                assert_eq!(
+                    client_tcp.active_circuits(),
+                    0,
+                    "client underlying TCP socket must close when secondary path is abandoned"
+                );
+                assert_eq!(
+                    server_tcp.active_circuits(),
+                    0,
+                    "server underlying TCP socket must close cleanly (zero leak)"
+                );
+            }
+        };
+        assert_recycled(1).await;
 
         // Reopen ordinary business on the same member session without changing network generation:
         // the retained verified TCP address hint must allow automatic redial & path restoration.
@@ -1490,6 +1501,7 @@ async fn member_standby_recycles_idle_secondary_tcp_closes_sockets_and_redials_f
             }
         );
         drop((biz2_out, biz2_in));
+        assert_recycled(2).await;
 
         tokio::join!(client_members.close(), server_members.close());
     })
@@ -1502,7 +1514,6 @@ async fn shared_member_session_coordinates_primary_path_and_bidirectional_backup
     use iroh::endpoint::transports::{
         ConnectionPathSelector, PathSelection, PathSelectionContext, PathStatus,
     };
-    use miocube_native::path_selection::{PathPreference, PathSelectionPolicy};
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     #[derive(Debug)]

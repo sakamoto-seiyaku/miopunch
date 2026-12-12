@@ -1,10 +1,8 @@
-//! Foreground, device-local management session. Elevation does not persist its
-//! supplied root; explicit creator custody is separate from this legacy API.
+//! Device-local sessions can sign only daily actions. Privileged decisions
+//! require the separate, action-specific DeviceOperation journal.
 use super::*;
 use crate::management_action::ManagementAction;
-use crate::management_auth::ManagementExtension;
-use p2panda_auth::GroupsExtensionArgs;
-use p2panda_core::{Header, SigningKey};
+use crate::management_auth::ManagementRecord;
 
 pub(super) struct Session {
     id: String,
@@ -60,23 +58,17 @@ impl BrowserNetwork {
         };
         self.session(&session)?;
         self.require_device_ready()?;
-        let record = self.gate.update_saved(|saved| {
-            let auth = saved.verify()?.ok_or_else(rejected)?;
-            let current = auth
-                .nodes()
-                .into_iter()
-                .find(|(id, _)| *id == target)
-                .map(|(_, access)| access);
-            if action.requires_genesis(current) {
-                return Err(error("this action requires its own genesis confirmation"));
-            }
-            let header =
-                saved.author_action(&auth, &SigningKey::from_bytes(&saved.key), action)?;
-            let id = Hash::digest(&header);
-            *saved = saved.merge_records(vec![(header, None)])?;
-            Ok(id)
-        })
-        .await?;
+        let record = self
+            .gate
+            .update_saved(|saved| {
+                let auth = saved.verify()?.ok_or_else(rejected)?;
+                let header =
+                    saved.author_action(&auth, &SigningKey::from_bytes(&saved.key), action)?;
+                let id = Hash::digest(&header);
+                *saved = saved.merge_records(vec![(header, None)])?;
+                Ok(id)
+            })
+            .await?;
         Ok(record.to_string())
     }
     pub async fn leave(&mut self, session: String) -> Result<String, JsValue> {
@@ -107,32 +99,49 @@ impl SavedNode {
         if matches!(action, ManagementAction::AddMember(_)) {
             self.admissions_open()?;
         }
-        let target = action.target();
-        let current = auth
-            .nodes()
-            .into_iter()
-            .find(|(id, _)| *id == target)
-            .map(|(_, access)| access);
-        let log_id = loop {
-            let id = rand::random();
-            if !auth.has_author_log_id(author.verifying_key(), id) {
-                break id;
-            }
-        };
-        let extension = ManagementExtension {
-            version: 1,
-            log_id,
-            group: GroupsExtensionArgs {
-                group_id: self.invitation()?.anchor.root,
-                action: action.group_action(current),
-                dependencies: auth.tips(),
-            },
-        };
-        let header = Header::<ManagementExtension>::builder()
-            .build(author, extension)
-            .encode();
-        let mut check = auth.clone();
-        check.accept(&header).map_err(error)?;
-        Ok(header)
+        if action.requires_genesis(auth.target_access(action.target())) {
+            return Err(error("this action requires its own genesis confirmation"));
+        }
+        if author.verifying_key() != self.identity() || auth.anchor() != self.invitation()?.anchor {
+            return Err(rejected());
+        }
+        Ok(ManagementRecord::author(auth, author, action, None)
+            .map_err(error)?
+            .header)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_auth::fixtures;
+
+    #[test]
+    fn browser_creation_and_daily_signature_match_the_shared_inputs() {
+        let admin = SigningKey::from_bytes(&[12; 32]);
+        let mut saved = SavedNode::fresh(*admin.as_bytes());
+        saved.create().unwrap();
+        let root = SigningKey::from_bytes(&saved.creator_seed.unwrap());
+        let anchor = saved.invitation().unwrap().anchor;
+        let auth = saved.verify().unwrap().unwrap();
+        let genesis = auth.header_by_hash(anchor.genesis).unwrap();
+        let (expected, create) =
+            fixtures::create(&root, saved.identity(), genesis.extensions.log_id, None);
+        assert_eq!(anchor, expected);
+        assert_eq!(saved.records[0], create.into_parts());
+
+        let member = SigningKey::from_bytes(&[13; 32]).verifying_key();
+        let action = ManagementAction::AddMember(member);
+        let raw = saved.author_action(&auth, &admin, action).unwrap();
+        let next = saved.merge_records(vec![(raw.clone(), None)]).unwrap();
+        let applied = next.verify().unwrap().unwrap();
+        let id = Hash::digest(&raw);
+        let log = applied.header_by_hash(id).unwrap().extensions.log_id;
+        let expected = fixtures::author(&auth, &admin, action, None, log, None);
+        assert_eq!(raw, expected.header());
+        assert_eq!(applied.tips(), vec![id]);
+        assert_eq!(auth.tips(), vec![anchor.genesis]);
+        let privileged = ManagementAction::AppointAdministrator(member);
+        assert!(next.author_action(&applied, &root, privileged).is_err());
     }
 }

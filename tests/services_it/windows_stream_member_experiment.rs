@@ -1,4 +1,4 @@
-//! Member transport, three-channel QUIC, and persistent host authorization integration test.
+//! Member transport, four-channel QUIC, and persistent host authorization integration test.
 use std::{
     future::Future,
     io,
@@ -13,9 +13,9 @@ use std::{
 
 use miocube_native::{
     desktop_stream::{
-        BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, EncoderBackend, Frame,
-        HostSession, HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings,
-        TargetFps, ViewerEvent, ViewerMediaEvent, encode_dimensions_for_cap,
+        BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, Frame, HostSession,
+        HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings, TargetFps,
+        VerifiedCapture, ViewerEvent, ViewerMediaEvent, encode_dimensions_for_cap,
     },
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -603,16 +603,13 @@ impl DesktopStreamHost for LiveSettingsHost {
                     else {
                         break;
                     };
-                    let (implementation, data) = match updated.codec {
-                        Codec::Av1 => ("av1_nvenc", valid_av1_keyframe()),
-                        Codec::Hevc => ("hevc_nvenc", valid_hevc_keyframe()),
-                        Codec::H264 => ("h264_amf", valid_h264_keyframe()),
+                    let (name, data) = match updated.codec {
+                        Codec::Av1 => (Some("custom-av1"), valid_av1_keyframe()),
+                        Codec::Hevc => (None, valid_hevc_keyframe()),
+                        Codec::H264 => (Some("mediacodec-h264"), valid_h264_keyframe()),
                     };
                     let item = HostStreamItem::Reconfigured {
-                        codec: updated.codec,
-                        encoder_implementation: implementation.to_owned(),
-                        width: w,
-                        height: h,
+                        capture: VerifiedCapture::fixture(updated.codec, w, h, name),
                         first_frame: Frame {
                             sequence: seq,
                             capture_us: seq * 10_000,
@@ -630,11 +627,16 @@ impl DesktopStreamHost for LiveSettingsHost {
             });
 
             let result = session
-                .serve_hardware_stream("av1_nvenc", init_w, init_h, item_rx, |event| {
-                    self.events
-                        .send(Observed::Input(event))
-                        .map_err(io::Error::other)
-                })
+                .serve_capture(
+                    VerifiedCapture::fixture(codec, init_w, init_h, Some("custom-av1")),
+                    item_rx,
+                    None,
+                    |event| {
+                        self.events
+                            .send(Observed::Input(event))
+                            .map_err(io::Error::other)
+                    },
+                )
                 .await;
             watcher.abort();
             result
@@ -711,7 +713,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         .unwrap();
     assert_eq!(handles.initial_settings, initial_settings);
     assert_eq!(view.frame_size(), (1920, 1080));
-    assert_eq!(view.encoder_backend(), Some(EncoderBackend::Nvenc));
+    assert_eq!(view.encoder_name(), Some("custom-av1"));
     assert_eq!(view.media_epoch(), 1);
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
@@ -777,7 +779,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         ViewerMediaEvent::EpochReset {
             media_epoch: 2,
             codec: Codec::Hevc,
-            backend: EncoderBackend::Nvenc,
+            encoder_name: None,
             width: 1280,
             height: 720,
             reason: Some(MediaResetReason::SettingsChanged),
@@ -799,7 +801,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
     ));
     assert_eq!(video.codec(), Codec::Hevc);
     assert_eq!(video.frame_size(), (1280, 720));
-    assert_eq!(video.encoder_backend(), Some(EncoderBackend::Nvenc));
+    assert_eq!(video.encoder_name(), None);
     assert_eq!(host.desktop_stream_status().encoder, Some(Codec::Hevc));
 
     // Control stream stayed live across the switch (ReleaseInput fires on epoch reset,
@@ -835,7 +837,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         ViewerMediaEvent::EpochReset {
             media_epoch: 3,
             codec: Codec::Hevc,
-            backend: EncoderBackend::Nvenc,
+            encoder_name: None,
             width: 1280,
             height: 720,
             reason: Some(MediaResetReason::SendBacklog),
@@ -871,7 +873,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         }
     ));
 
-    // 3. Second live in-session switch: HEVC NVENC 720p -> H.264 AMF Original (2560x1440) 30fps Auto.
+    // 3. Second live in-session switch: HEVC 720p -> H.264 Original (2560x1440) 30fps Auto.
     let h264_settings = StreamSettings {
         codec: Codec::H264,
         resolution_cap: EncodeResolutionCap::Original,
@@ -898,7 +900,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         ViewerMediaEvent::EpochReset {
             media_epoch: 4,
             codec: Codec::H264,
-            backend: EncoderBackend::Amf,
+            encoder_name: _,
             width: 2560,
             height: 1440,
             reason: Some(MediaResetReason::SettingsChanged),
@@ -920,7 +922,10 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
     ));
     assert_eq!(video.codec(), Codec::H264);
     assert_eq!(video.frame_size(), (2560, 1440));
-    assert_eq!(video.encoder_backend(), Some(EncoderBackend::Amf));
+    assert_eq!(
+        host.desktop_stream_status().encoder_name(),
+        Some("mediacodec-h264")
+    );
     assert_eq!(host.desktop_stream_status().encoder, Some(Codec::H264));
 
     assert_eq!(
@@ -959,7 +964,12 @@ impl DesktopStreamHost for ReconfigCallbackHost {
                 .take()
                 .expect("single session item_rx");
             let result = session
-                .serve_hardware_stream("av1_nvenc", 1920, 1080, item_rx, |_| Ok(()))
+                .serve_capture(
+                    VerifiedCapture::fixture(Codec::Av1, 1920, 1080, None),
+                    item_rx,
+                    None,
+                    |_| Ok(()),
+                )
                 .await;
             let report = match &result {
                 Ok(()) => Ok(()),
@@ -1052,10 +1062,7 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
     let cb_ok = switched_ok.clone();
     item_tx
         .send(Ok(HostStreamItem::Reconfigured {
-            codec: Codec::Hevc,
-            encoder_implementation: "hevc_nvenc".to_owned(),
-            width: 1280,
-            height: 720,
+            capture: VerifiedCapture::fixture(Codec::Hevc, 1280, 720, None),
             first_frame: Frame {
                 sequence: 10,
                 capture_us: 100_000,
@@ -1078,7 +1085,7 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
         ViewerMediaEvent::EpochReset {
             media_epoch: 2,
             codec: Codec::Hevc,
-            backend: EncoderBackend::Nvenc,
+            encoder_name: None,
             width: 1280,
             height: 720,
             reason: Some(MediaResetReason::SettingsChanged),
@@ -1102,10 +1109,7 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
     let cb_bad = switched_bad.clone();
     item_tx
         .send(Ok(HostStreamItem::Reconfigured {
-            codec: Codec::H264,
-            encoder_implementation: "h264_nvenc".to_owned(),
-            width: 1280,
-            height: 720,
+            capture: VerifiedCapture::fixture(Codec::H264, 1280, 720, None),
             first_frame: Frame {
                 sequence: 20,
                 capture_us: 200_000,
@@ -1144,10 +1148,7 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
     let cb_init = switched_init.clone();
     item_tx2
         .send(Ok(HostStreamItem::Reconfigured {
-            codec: Codec::Hevc,
-            encoder_implementation: "hevc_nvenc".to_owned(),
-            width: 1280,
-            height: 720,
+            capture: VerifiedCapture::fixture(Codec::Hevc, 1280, 720, None),
             first_frame: Frame {
                 sequence: 1,
                 capture_us: 10_000,

@@ -9,7 +9,7 @@ use miocube_types::desktop_stream::StreamIssue;
 use miocube_types::{
     desktop_stream::{
         AUDIO_VOLUME_STEPS, AudioHostState, Codec, CtrlAltDelOutcome, EncodeResolutionCap,
-        EncoderBackend, HostDisplayMode, MaxBitrate, TargetFps, ViewerPhase, ViewerPrefs,
+        EncoderLabel, HostDisplayMode, MaxBitrate, TargetFps, ViewerPhase, ViewerPrefs,
         ViewerPrefsPatch, ViewerStatus,
     },
     links::MemberPathKind,
@@ -157,7 +157,7 @@ pub struct ViewState {
     allowed: BTreeSet<String>,
     viewer: Option<String>,
     encoder: Option<Codec>,
-    encoder_backend: Option<EncoderBackend>,
+    encoder_label: Option<EncoderLabel>,
     host_route: Option<MemberPathKind>,
     host_audio_state: Option<AudioHostState>,
     host_muted: bool,
@@ -203,15 +203,15 @@ impl ViewState {
         self.allowed = dto.allowed.into_iter().collect();
         self.viewer = dto.viewer;
         self.encoder = dto.encoder;
-        self.encoder_backend = dto.encoder_backend;
+        self.encoder_label = dto.encoder_backend;
         self.host_route = dto.route;
         self.host_audio_state = dto.audio_state;
         self.host_muted = dto.host_muted;
         self.prefs.host_mute_enabled = dto.host_mute_enabled;
     }
 
-    fn host_encoder_name(&self) -> Option<&'static str> {
-        Some(self.encoder_backend?.implementation_name(self.encoder?))
+    fn host_encoder_name(&self) -> Option<&str> {
+        self.encoder_label.as_ref().map(EncoderLabel::as_str)
     }
 
     fn host_audio_line(&self) -> Option<&'static str> {
@@ -274,13 +274,15 @@ impl ViewState {
         if let Some(codec) = self.playback.codec {
             line.push_str(&format!(" · {}", codec.label()));
         }
-        if let Some(encoder) = self.playback.encoder_name() {
+        if let Some(encoder) = self.playback.encoder_name.as_deref() {
             line.push_str(&format!(" · 编码 {encoder}"));
         } else if let Some(codec) = self.playback.encoder {
             line.push_str(&format!(" · 编码 {}", codec.label()));
         }
-        if let Some(codec) = self.playback.decoder {
-            line.push_str(&format!(" · 解码 {}", codec.hardware_decoder_name()));
+        if let Some(name) = &self.playback.decoder_name {
+            line.push_str(&format!(" · 解码 {name}"));
+        } else if let Some(codec) = self.playback.decoder {
+            line.push_str(&format!(" · 解码 {}", codec.label()));
         }
         if self.playback.phase == ViewerPhase::Live {
             line.push_str(&format!(
@@ -1132,7 +1134,6 @@ mod windows {
         sync::Arc,
     };
 
-    use miocube_types::desktop_stream::IssueTime;
     use miocube_native::{
         desktop_stream::{
             PlaybackStatus, ViewerCommand, ViewerPrefsStore, WindowsMedia, recover_display_modes,
@@ -1140,6 +1141,7 @@ mod windows {
         },
         native_client::{ClientError, NativeClient},
     };
+    use miocube_types::desktop_stream::IssueTime;
     use tokio::{
         sync::{mpsc, watch},
         task::JoinHandle,
@@ -1504,7 +1506,7 @@ mod tests {
                     stream.viewing = Some(state.devices[0].id.clone());
                     stream.viewer = Some(state.devices[0].id.clone());
                     stream.encoder = Some(Codec::Av1);
-                    stream.encoder_backend = Some(EncoderBackend::Nvenc);
+                    stream.encoder_label = Some(EncoderLabel::new("av1_nvenc"));
                     // Simulate viewer overlay updating shared prefs & bumping revision
                     // to values distinct from the prior NSH clicks so every control diffs.
                     stream.prefs = ViewerPrefs {
@@ -1525,7 +1527,8 @@ mod tests {
                         phase: ViewerPhase::Live,
                         codec: Some(Codec::Hevc),
                         encoder: Some(Codec::Hevc),
-                        encoder_backend: Some(EncoderBackend::Qsv),
+                        encoder_name: Some("custom-hevc".into()),
+                        decoder_name: Some("hevc/d3d11va".into()),
                         decoder: Some(Codec::Hevc),
                         fps: 57,
                         kbps: 1200,
@@ -1692,7 +1695,7 @@ mod tests {
                     let text = format!("{command:?}");
                     text.contains("解码 hevc/d3d11va")
                         && text.contains("编码 av1_nvenc")
-                        && text.contains("编码 hevc_qsv")
+                        && text.contains("编码 custom-hevc")
                 }))
         );
         let mut actions = ACTIONS.lock().unwrap();

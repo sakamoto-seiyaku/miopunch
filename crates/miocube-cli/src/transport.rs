@@ -1,13 +1,13 @@
 use std::io;
 
+use miocube_native::local_frame::{
+    FrameReader, write_binary_frame_with_timeout, write_json_frame_with_timeout,
+};
 use miocube_types::files::FileReceipt;
 use miocube_types::host_ipc::{
     LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
     LocalApiStreamSpec,
-};
-use miocube_native::local_frame::{
-    BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, FrameReader, WRITE_TIMEOUT,
-    write_binary_frame_with_timeout, write_json_frame_with_timeout,
+    frame::{BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, WRITE_TIMEOUT},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use zeroize::Zeroizing;
@@ -50,7 +50,7 @@ fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
 #[cfg(unix)]
 impl Endpoint {
     pub async fn connect(&self) -> Result<Connection> {
-        use miocube_native::unix_local_api::{connect_unix_socket, default_socket_path};
+        use miocube_types::host_ipc::default_socket_path;
 
         if self.pipe.is_some() || self.service_name.is_some() {
             return Err(CliError::usage(
@@ -58,13 +58,13 @@ impl Endpoint {
             ));
         }
         if let Some(path) = &self.socket {
-            return connect_unix_socket(path)
+            return Connection::connect(path)
                 .await
                 .map_err(|error| connect_error(path.display(), error));
         }
         if let Some(dir) = &self.data_dir {
             let path = default_socket_path(dir);
-            return connect_unix_socket(&path)
+            return Connection::connect(&path)
                 .await
                 .map_err(|error| connect_error(path.display(), error));
         }
@@ -74,7 +74,7 @@ impl Endpoint {
             .chain(user_data_dir().map(|dir| default_socket_path(&dir)));
         let mut attempted = Vec::new();
         for path in paths {
-            match connect_unix_socket(&path).await {
+            match Connection::connect(&path).await {
                 Ok(connection) => return Ok(connection),
                 Err(error)
                     if matches!(
@@ -104,11 +104,11 @@ mod windows {
         time::Duration,
     };
 
-    use miocube_types::host_ipc::{DEFAULT_SERVICE_NAME, sanitize_pipe_component};
     use miocube_native::{
         connect_authenticated_service_pipe_with_retry,
         windows_service::scm::try_query_service_process_status,
     };
+    use miocube_types::host_ipc::{CliPipeTarget, sanitize_pipe_component};
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
         Security::{
@@ -127,11 +127,7 @@ mod windows {
 
     use super::*;
 
-    const PIPE_PREFIX: &str = r"\\.\pipe\";
-
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-    const MANAGED_PREFIX: &str = "MioCube.Cli.";
-    const STANDALONE_PREFIX: &str = "MioCube.Cli.User.";
 
     impl Endpoint {
         pub async fn connect(&self) -> Result<Connection> {
@@ -140,27 +136,9 @@ mod windows {
                     "--socket is a Unix option; use --pipe on Windows",
                 ));
             }
-            if let Some(name) = &self.pipe {
-                let name = name
-                    .get(..PIPE_PREFIX.len())
-                    .filter(|prefix| prefix.eq_ignore_ascii_case(PIPE_PREFIX))
-                    .map_or(name.as_str(), |_| &name[PIPE_PREFIX.len()..]);
-                if name.is_empty() || name.contains(['\\', '/', '\0']) {
-                    return Err(CliError::usage("--pipe must be a local named pipe"));
-                }
-                let pipe = format!("{PIPE_PREFIX}{name}");
-                if let Some(service) = &self.service_name {
-                    return connect_service(&pipe, service).await;
-                }
-                let normalized = name.to_ascii_lowercase();
-                if let Some(service) = normalized.strip_prefix("miocube.cli.")
-                    && !normalized.starts_with("miocube.cli.user.s-1-")
-                {
-                    return connect_service(&pipe, service).await;
-                }
-                return connect_standalone(&pipe).await;
-            }
-            if let Some(dir) = &self.data_dir {
+            if self.pipe.is_none()
+                && let Some(dir) = &self.data_dir
+            {
                 if self.service_name.is_some() {
                     return Err(CliError::usage(
                         "select a standalone --data-dir or a managed --service-name, not both",
@@ -169,16 +147,15 @@ mod windows {
                 let profile = profile_name(dir)?;
                 let sid = current_user_sid()
                     .map_err(|error| CliError::io(error, "read Windows user SID"))?;
-                let name = format!("{PIPE_PREFIX}{STANDALONE_PREFIX}{sid}.{profile}");
-                return connect_standalone(&name).await;
+                let path = CliPipeTarget::profile_path(&sid, &profile).map_err(CliError::usage)?;
+                return connect_standalone(&path).await;
             }
-            let service = self.service_name.as_deref().unwrap_or(DEFAULT_SERVICE_NAME);
-            let component = sanitize_pipe_component(service);
-            connect_service(
-                &format!("{PIPE_PREFIX}{MANAGED_PREFIX}{component}"),
-                service,
-            )
-            .await
+            match CliPipeTarget::resolve(self.pipe.as_deref(), self.service_name.as_deref())
+                .map_err(CliError::usage)?
+            {
+                CliPipeTarget::Managed { path, service } => connect_service(&path, &service).await,
+                CliPipeTarget::Standalone { path } => connect_standalone(&path).await,
+            }
         }
     }
 

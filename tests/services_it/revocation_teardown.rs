@@ -5,7 +5,7 @@ use miocube_native::{
     clipboard::{ClipboardError, Format},
     desktop_stream::{
         Codec, CtrlAltDelOutcome, DesktopStreamHost, Frame, HostSession, HostStreamItem,
-        SasDispatcher, Viewer,
+        SasDispatcher, VerifiedCapture, Viewer,
     },
     device_operation::{DeviceAction, DeviceOperation},
     file_transfer::{FileError, FileFuture, FileSource, FileState, FileTaskStatus},
@@ -1194,7 +1194,7 @@ impl DesktopStreamHost for VideoFeed {
     fn serve(
         &self,
         _codec: Codec,
-        mut session: HostSession,
+        session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
             let (send, receive) = mpsc::channel(4);
@@ -1203,7 +1203,12 @@ impl DesktopStreamHost for VideoFeed {
                 .send(send)
                 .map_err(|_| io::Error::other("test viewer dropped"))?;
             session
-                .serve_hardware_stream("av1_nvenc", 1920, 1080, receive, |_| Ok(()))
+                .serve_capture(
+                    VerifiedCapture::fixture(Codec::Av1, 1920, 1080, None),
+                    receive,
+                    None,
+                    |_| Ok(()),
+                )
                 .await
         })
     }

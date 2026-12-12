@@ -144,8 +144,8 @@ fn report_share_error(error: &str) {
 
 #[cfg(windows)]
 fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::process::ExitCode {
+    use miocube_native::windows_service::{config::install_plan::InstallOutcome, scm};
     use miocube_onboarding::launch::LaunchMode;
-    use miocube_native::windows_service::scm;
 
     // SCM owns durable machine logging after verifying the service directory.
     let service_config = match launch.to_service_config() {
@@ -155,22 +155,29 @@ fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::pr
             return std::process::ExitCode::FAILURE;
         }
     };
-    let mode_label = match launch.mode {
-        LaunchMode::InstallService => "install-service",
-        LaunchMode::UninstallService => "uninstall-service",
-        LaunchMode::Service => "service",
-        LaunchMode::DesktopAgent => "desktop-agent",
-        LaunchMode::Default | LaunchMode::Standalone | LaunchMode::Tray => "ui",
-    };
+    if let Some((operation, scope)) = launch.mode.installation() {
+        let outcome = scm::run_installation(operation, scope, &service_config);
+        let report = format!(
+            "scope={scope:?} operation={operation:?} {}",
+            miocube_onboarding::sanitize_diagnostic_text(&outcome.to_string())
+        );
+        nsh_platform_windows::debug_output(&report);
+        return match outcome {
+            InstallOutcome::Completed { .. } => {
+                println!("{report}");
+                std::process::ExitCode::SUCCESS
+            }
+            InstallOutcome::Partial { .. } => {
+                eprintln!("{report}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
 
-    let result = match launch.mode {
-        LaunchMode::InstallService => std::env::current_exe()
-            .map_err(|err| format!("failed to resolve current executable path: {err}"))
-            .and_then(|exe| scm::install_service(&exe, &service_config)),
-        LaunchMode::UninstallService => scm::uninstall_service(&service_config),
-        LaunchMode::Service => scm::run_host_service(service_config),
-        LaunchMode::DesktopAgent => scm::run_desktop_agent(service_config),
-        LaunchMode::Default | LaunchMode::Standalone | LaunchMode::Tray => Ok(()),
+    let (mode_label, result) = match launch.mode {
+        LaunchMode::Service => ("service", scm::run_host_service(service_config)),
+        LaunchMode::DesktopAgent => ("desktop-agent", scm::run_desktop_agent(service_config)),
+        _ => unreachable!("UI and setup modes have their own entry points"),
     };
 
     match result {

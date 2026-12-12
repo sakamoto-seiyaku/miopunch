@@ -6,7 +6,7 @@ use crate::{
         BusinessChannel, ChannelContext, ChannelError, ChannelFailure, ChannelReader,
         ChannelTransport, ChannelWriter, OpenBusy, OpenReceiptLost, RecoveryExpired,
     },
-    channel_stream::{ChannelStream, MemberPair, ReplacementDenied, ReplacementSlot},
+    channel_stream::{BoundChannel, ReplacementDenied, ReplacementSlot},
     clipboard::{
         self, ClipboardCapability, ClipboardError, ClipboardFileOpen, ClipboardStatus, ENTRY_TTL,
         EntryRef, EntryVersion, FileReceipt, Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT,
@@ -207,7 +207,7 @@ impl Drop for ActivePasteStream<'_> {
 type ClipboardChannelKey = (EndpointId, String);
 
 struct ActiveFileChannel {
-    slot: ReplacementSlot<(ServiceTransport, ChannelStream)>,
+    slot: ReplacementSlot<(ServiceTransport, BoundChannel)>,
     entry: EntryVersion,
     paste_id: Option<String>,
     index: u32,
@@ -220,7 +220,7 @@ impl ActiveFileChannel {
     fn reserve(
         &mut self,
         open: &ClipboardFileOpen,
-    ) -> Result<mpsc::OwnedPermit<(ServiceTransport, ChannelStream)>, ChannelReady> {
+    ) -> Result<mpsc::OwnedPermit<(ServiceTransport, BoundChannel)>, ChannelReady> {
         if self.entry != open.entry
             || self.paste_id != open.paste_id
             || self.index != open.index
@@ -1663,17 +1663,7 @@ impl NativeClipboard {
         shutdown: CancellationToken,
     ) {
         let remote = connection.remote_id();
-        let Some(member) = connection.member_connection() else {
-            return;
-        };
         let Ok(Some(mut pair)) = connection.take_channel() else {
-            return;
-        };
-        let Some(data_id) = connection.flow_id().1 else {
-            return;
-        };
-        let Ok(origin) = MemberPair::origin(&member, MemberService::ClipboardFileChannel, data_id)
-        else {
             return;
         };
         let open = tokio::select! {
@@ -1761,7 +1751,7 @@ impl NativeClipboard {
             return;
         }
 
-        let (slot, mut rep_rx) = match ReplacementSlot::open(origin, &open.channel) {
+        let (slot, mut rep_rx) = match pair.open_slot(&open.channel) {
             Ok(channel) => channel,
             Err(ready) => {
                 let _ = pair.finish_open(ready).await;

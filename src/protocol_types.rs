@@ -1,12 +1,48 @@
 //! Convert between transport/authentication values and host-facing value types.
 
 use iroh::{EndpointId, KeyParsingError};
+use miocube_core::membership_view::{MemberView, PendingAdmissionView, request_id};
 use miocube_types::{
     AddressHint, DigestId, EndpointAddress, MemberAccess, MemberAccessLevel, NodeId,
     VerifyingKeyId,
+    host_ipc::{
+        LinkThroughputFailureDto, LinkThroughputStopReasonDto, MemberLinkDto, MemberLinkPathDto,
+        MemberLinkSessionDto, MemberLinksDto, MemberPingDto, MemberPingFailureDto,
+        MemberPingStageDto, MemberRoleDto, ServiceJoinRequestDto, ThroughputResultDto,
+        ThroughputSampleDto,
+    },
 };
 use p2panda_auth::{Access, AccessLevel};
 use p2panda_core::{Hash, IdentityError, VerifyingKey};
+
+use crate::{
+    manual_admission::AdmissionRequest,
+    native_link_throughput::{
+        LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample, LinkThroughputStopReason,
+    },
+    native_member_links::{MemberLinks, MemberPing, MemberPingStage},
+};
+
+/// Helper formatting `AdmissionRequest::request_id` consistently with NSH onboarding.
+pub fn format_admission_request_id(request: &AdmissionRequest) -> String {
+    request_id(request.request_id)
+}
+
+pub(crate) fn join_request_dto(request: PendingAdmissionView) -> ServiceJoinRequestDto {
+    ServiceJoinRequestDto {
+        id: request.id(),
+        applicant: request.applicant.to_string(),
+        name: request.display_name,
+    }
+}
+
+pub(crate) fn member_role(member: &MemberView) -> MemberRoleDto {
+    if member.administrator {
+        MemberRoleDto::Administrator
+    } else {
+        MemberRoleDto::Member
+    }
+}
 
 pub fn member_access<C>(access: Access<C>) -> MemberAccess<C> {
     let level = match access.level {
@@ -69,6 +105,135 @@ pub(crate) fn endpoint_address(
 
 pub(crate) fn digest(id: DigestId) -> Hash {
     Hash::from_bytes(*id.as_bytes())
+}
+
+// LocalAPI and companion diagnostics share one projection of the native observations.
+impl From<&MemberLinks> for MemberLinksDto {
+    fn from(links: &MemberLinks) -> Self {
+        Self {
+            network: links.network.into(),
+            peers: links
+                .peers
+                .iter()
+                .map(|peer| MemberLinkDto {
+                    peer: node_id(peer.peer),
+                    display_name: peer.display_name.clone(),
+                    session: peer.session.as_ref().map(|session| MemberLinkSessionDto {
+                        id: session.id.clone(),
+                        paths: session
+                            .paths
+                            .iter()
+                            .map(|path| MemberLinkPathDto {
+                                id: path.id.clone(),
+                                kind: path.kind,
+                                selected: path.selected,
+                                address_scope: path
+                                    .address_scope
+                                    .map(|scope| scope.as_str().to_owned()),
+                                relay_via: path.relay_via.map(node_id),
+                                rtt_us: path.quality.rtt_us,
+                                lost_packets: path.quality.lost_packets,
+                            })
+                            .collect(),
+                    }),
+                })
+                .collect(),
+            member_data_relay_enabled: links.member_data_relay_enabled,
+            member_data_relay_available: links.member_data_relay_available,
+        }
+    }
+}
+
+impl From<MemberPingStage> for MemberPingStageDto {
+    fn from(stage: MemberPingStage) -> Self {
+        match stage {
+            MemberPingStage::Ready => Self::Ready,
+            MemberPingStage::Connect => Self::Connect,
+            MemberPingStage::OpenStream => Self::OpenStream,
+            MemberPingStage::Send => Self::Send,
+            MemberPingStage::Response => Self::Response,
+        }
+    }
+}
+
+impl From<&MemberPing> for MemberPingDto {
+    fn from(ping: &MemberPing) -> Self {
+        Self {
+            request_id: ping.request_id,
+            network: ping.network.into(),
+            session_id: ping.session_id.clone(),
+            total_time_us: ping.total_time.as_micros() as u64,
+            response_time_us: ping.response_time.map(|d| d.as_micros() as u64),
+            failure: ping.failure.as_ref().map(|f| MemberPingFailureDto {
+                stage: f.stage.into(),
+                reason: f.reason.clone(),
+            }),
+        }
+    }
+}
+
+impl From<LinkThroughputFailure> for LinkThroughputFailureDto {
+    fn from(f: LinkThroughputFailure) -> Self {
+        match f {
+            LinkThroughputFailure::Busy => Self::Busy,
+            LinkThroughputFailure::NotConnected => Self::NotConnected,
+            LinkThroughputFailure::TcpUnreachable => Self::TcpUnreachable,
+            LinkThroughputFailure::PeerUnavailable => Self::PeerUnavailable,
+            LinkThroughputFailure::TimedOut => Self::TimedOut,
+        }
+    }
+}
+
+impl From<LinkThroughputStopReason> for LinkThroughputStopReasonDto {
+    fn from(r: LinkThroughputStopReason) -> Self {
+        match r {
+            LinkThroughputStopReason::ManualStop => Self::ManualStop,
+            LinkThroughputStopReason::SafetyCapReached => Self::SafetyCapReached,
+            LinkThroughputStopReason::Completed => Self::Completed,
+            LinkThroughputStopReason::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<&LinkThroughputSample> for ThroughputSampleDto {
+    fn from(s: &LinkThroughputSample) -> Self {
+        Self {
+            mode: s.mode,
+            streams: s.streams,
+            elapsed_ms: s.elapsed_ms,
+            interval_ms: s.interval_ms,
+            interval_bytes: s.interval_bytes,
+            total_bytes: s.total_bytes,
+            mb_per_sec: s.mb_per_sec,
+            mbps: s.mbps,
+            avg_mb_per_sec: s.avg_mb_per_sec,
+            avg_mbps: s.avg_mbps,
+            path_kind: s.path_kind,
+            rtt_us: s.rtt.map(|d| d.as_micros() as u64),
+            lost_packets_delta: s.lost_packets_delta,
+            path_switches: s.path_switches,
+        }
+    }
+}
+
+impl From<&LinkThroughputResult> for ThroughputResultDto {
+    fn from(r: &LinkThroughputResult) -> Self {
+        Self {
+            mode: r.mode,
+            streams: r.streams,
+            bytes: r.bytes,
+            elapsed_ms: r.elapsed_ms,
+            mb_per_sec: r.mb_per_sec,
+            mbps: r.mbps,
+            path_kind: r.path_kind,
+            rtt_us: r.rtt.map(|d| d.as_micros() as u64),
+            lost_packets_delta: r.lost_packets_delta,
+            path_switches: r.path_switches,
+            stop_reason: r.stop_reason.into(),
+            failure: r.failure.map(Into::into),
+            detail: r.detail.clone(),
+        }
+    }
 }
 
 #[cfg(test)]

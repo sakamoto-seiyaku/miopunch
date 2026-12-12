@@ -1481,8 +1481,18 @@ async fn replica_sync_cadence_follows_only_exploration_interval() {
             .unwrap();
         client.offer_contact(address.clone()).await.unwrap();
         wait_neighbors(&client, 1).await;
-        assert!(syncs.load(SeqCst) > before);
-        let first = syncs.load(SeqCst);
+        // The server counts a sync only after its send is acknowledged.
+        let first = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = syncs.load(SeqCst);
+                if count > before {
+                    break count;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("server must finish the initial replica sync");
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let repeats = syncs.load(SeqCst) - first;
         if interval == 1000 {
@@ -1517,6 +1527,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
 async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate_dials() {
     use miocube_native::{
         admission_gate::ProtocolScope, network_maintenance::MaintenanceState,
+        resources::ResourceContactError,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
@@ -1527,8 +1538,11 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     let c = join(&mut admin, &dir.path().join("c")).await;
     admin.close().await;
     let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
+    let mut config = local_custom_resource_config(vec![], true);
+    config.maintenance.exploration_interval_ms = 1_000;
+    config.maintenance.contact_timeout_ms = 2_000;
     for node in [&a, &c] {
-        configure(node, None);
+        node.save_resource_configuration(&config).unwrap();
         node.admission_gate()
             .register_protocol(BUSINESS, ProtocolScope::Member);
     }
@@ -1546,11 +1560,18 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
         a.connect(target.clone(), BUSINESS),
         a.connect(target, BUSINESS)
     );
+    let (connection, lease) = first.expect("the first foreground business dial must succeed");
+    let Err(error) = duplicate else {
+        panic!("the identity guard must reject a concurrent dial to the same peer");
+    };
     assert!(
-        first.is_ok() && duplicate.is_err(),
-        "foreground business dials share one in-flight guard for each identity"
+        matches!(
+            &error,
+            ResourceContactError::TemporarilyUnreachable { cause: Some(cause), .. }
+                if cause.contains("already in flight")
+        ),
+        "expected the in-flight identity guard to reject the duplicate dial, got {error:?}"
     );
-    let (connection, lease) = first.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while a.maintenance_status().state != MaintenanceState::BusinessPriority {
             tokio::task::yield_now().await;

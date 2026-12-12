@@ -22,7 +22,7 @@ use crate::{
         AudioFrame, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
         DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame, HostControlItem,
         HostDisplayMode, HostStreamItem, MaxBitrate, MouseButton, StreamSettings, TargetFps,
-        TransportSample, ViewerEvent,
+        TransportSample, VerifiedCapture, ViewerEvent,
         cursor_sync::{CursorShape, CursorShapeKind, CursorUpdate},
     },
     desktop_stream_wire::KeyframeReason,
@@ -239,10 +239,7 @@ impl AgentBackend for MockAgentBackend {
 
             events.send_stream_ready(
                 req.stream_id,
-                req.settings.codec,
-                "mock-nvenc".to_owned(),
-                1920,
-                1080,
+                VerifiedCapture::fixture(req.settings.codec, 1920, 1080, Some("mediacodec-h264")),
                 sample_topology(),
             );
 
@@ -870,9 +867,10 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
         .open_test_stream(Codec::H264, initial_settings)
         .await
         .expect("open_test_stream");
-    assert_eq!(stream.encoder_implementation, "mock-nvenc");
-    assert_eq!(stream.width, 1920);
-    assert_eq!(stream.height, 1080);
+    assert_eq!(
+        stream.capture,
+        VerifiedCapture::fixture(Codec::H264, 1920, 1080, Some("mediacodec-h264"))
+    );
     assert_eq!(stream.topology.active_display_id, Some(1));
 
     let agent_stream = backend.take_stream().expect("agent started stream");
@@ -918,10 +916,7 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
     assert!(agent_stream.events.send_stream_reconfigured(
         stream.stream_id,
         1,
-        Codec::Hevc,
-        "mock-hevc".to_owned(),
-        2560,
-        1440,
+        VerifiedCapture::fixture(Codec::Hevc, 2560, 1440, None),
         Some(reconfig_topology.clone()),
     ));
     let f2 = Frame {
@@ -942,17 +937,15 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
         .unwrap();
     match item2 {
         HostStreamItem::Reconfigured {
-            codec,
-            encoder_implementation,
-            width,
-            height,
+            capture,
             first_frame,
             topology,
             on_epoch_switch,
         } => {
-            assert_eq!(codec, Codec::Hevc);
-            assert_eq!(encoder_implementation, "mock-hevc");
-            assert_eq!((width, height), (2560, 1440));
+            assert_eq!(
+                capture,
+                VerifiedCapture::fixture(Codec::Hevc, 2560, 1440, None)
+            );
             assert_eq!(first_frame, f2);
             assert_eq!(topology, Some(reconfig_topology.clone()));
             assert!(on_epoch_switch.is_none());
@@ -2946,10 +2939,7 @@ async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_
                 let events = AgentDesktopEvents::new(req.egress);
                 events.send_stream_ready(
                     req.stream_id,
-                    req.settings.codec,
-                    "mock-wb".to_owned(),
-                    1920,
-                    1080,
+                    VerifiedCapture::fixture(req.settings.codec, 1920, 1080, None),
                     sample_topology(),
                 );
                 Ok(Box::new(WouldBlockStreamHandle { attempts }) as Box<dyn AgentStreamHandle>)

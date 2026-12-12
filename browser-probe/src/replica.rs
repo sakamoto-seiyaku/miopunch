@@ -1,10 +1,10 @@
 //! Browser adapter of the shared native LogSync wire protocol.
 use super::*;
 use crate::applied_history::OriginalIndex;
-use crate::management_record::ManagementRecord;
+use crate::management_auth::{ManagementRecord, VerifiedOriginal};
 use crate::replica_snapshot::{
     ExchangeScope, MAX_BYTES, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds,
-    VerifiedOriginal, receive_snapshot,
+    receive_snapshot,
 };
 use iroh::endpoint::ControlExchange;
 
@@ -14,6 +14,17 @@ struct BrowserReplicaStore<'a> {
     auth: Arc<ManagementAuth>,
 }
 
+fn applied_original(
+    auth: &ManagementAuth,
+    id: Hash,
+    record: &(Vec<u8>, Option<Vec<u8>>),
+) -> Result<ManagementRecord, JsValue> {
+    let verified = auth.header_by_hash(id).ok_or_else(rejected)?;
+    ManagementRecord::new(record.0.clone(), record.1.as_deref())
+        .with_verified_header(verified)
+        .ok_or_else(rejected)
+}
+
 impl ReplicaStore for BrowserReplicaStore<'_> {
     type Error = JsValue;
 
@@ -21,17 +32,11 @@ impl ReplicaStore for BrowserReplicaStore<'_> {
         let Some(record) = self.known.records.get(&id) else {
             return Ok(None);
         };
-        let verified = self.auth.header_by_hash(id).ok_or_else(rejected)?;
-        let (header, body) = record.as_ref();
-        ManagementRecord::new(header.clone(), body.as_deref())
-            .with_verified_header(verified)
-            .map(Some)
-            .ok_or_else(rejected)
+        applied_original(&self.auth, id, record).map(Some)
     }
 
     async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), JsValue> {
-        let (record, _) = original.into_parts();
-        let (header, body) = record.into_parts();
+        let (header, body) = original.into_record().into_parts();
         self.node.ingest_record(header, body).await?;
         Ok(())
     }
@@ -171,14 +176,7 @@ impl BrowserNetwork {
                 let records: Vec<_> = saved
                     .records
                     .iter()
-                    .map(|(header, body)| {
-                        let verified = auth
-                            .header_by_hash(Hash::digest(header))
-                            .ok_or_else(rejected)?;
-                        ManagementRecord::new(header.clone(), body.as_deref())
-                            .with_verified_header(verified)
-                            .ok_or_else(rejected)
-                    })
+                    .map(|record| applied_original(&auth, Hash::digest(&record.0), record))
                     .collect::<Result<_, _>>()?;
                 let result = self
                     .provide_replica(&connection, saved.invitation()?.anchor, &records)
@@ -369,5 +367,51 @@ impl SavedNode {
             next.records.remember_verified(anchor, settled.auth);
         }
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_auth::fixtures;
+
+    #[test]
+    fn fixed_originals_survive_browser_deltas_and_pending_reopen() {
+        #[derive(Deserialize)]
+        struct Delta(#[serde(with = "crate::management_record::stored_records")] Records);
+
+        let (anchor, records) = fixtures::fixed_history();
+        let mut saved = SavedNode::fresh([12; 32]);
+        let mut invitation = anchor.root.as_bytes().to_vec();
+        invitation.extend_from_slice(anchor.genesis.as_bytes());
+        invitation.extend_from_slice(saved.identity().as_bytes());
+        saved.invitation = Some(invitation);
+        for index in [0, 4, 4, 3, 2, 1] {
+            let original = VerifiedOriginal::verify(records[index].clone(), anchor).unwrap();
+            let next = saved
+                .merge_records(vec![original.into_record().into_parts()])
+                .unwrap();
+            next.service_access().unwrap();
+            // The incremental store persists the applied delta and pending
+            // originals separately. Hydrate them without the in-memory cache.
+            let added = next.records.delta_json(saved.records.len()).unwrap();
+            let Delta(added) = serde_json::from_str(&added).unwrap();
+            saved.records.extend(added);
+            saved.pending =
+                serde_json::from_str(&serde_json::to_string(&next.pending).unwrap()).unwrap();
+        }
+        let raw = serde_json::to_string(&saved).unwrap();
+        let reopened: SavedNode = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reopened.invitation().unwrap().anchor, anchor);
+        assert!(reopened.pending.is_empty());
+        let auth = reopened.verify().unwrap().unwrap();
+        assert_eq!(auth.tips(), vec![Hash::digest(records[4].header())]);
+        let index = reopened.records.original_index();
+        assert_eq!(index.records.len(), records.len());
+        for record in records {
+            let id = Hash::digest(record.header());
+            let read = applied_original(&auth, id, &index.records[&id]).unwrap();
+            assert_eq!(read, record);
+        }
     }
 }

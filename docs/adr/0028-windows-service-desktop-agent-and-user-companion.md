@@ -27,6 +27,15 @@ Windows 服务模式采用单可执行文件（`MioCube-Onboarding.exe` 与同�
    - 关窗入托盘保留全部桌面能力。托盘或设置页的「退出应用（仅保持底层连接）」在关闭伴随进程前，经 Conn #1 请求 `SuspendDesktopAppsForTrayExit`（Operator 或 Admin，无需 UAC），收到成功回执后才断开。服务立即终止活动串流、释放按键、还原显示模式与静音，停止跨屏键鼠捕获、路由和接收；剪贴板、跨屏拖放和定向收文件随伴随进程关闭而不可用，不由 `SYSTEM` 代写用户磁盘。
    - 挂起意图仅保存在服务内存，不修改总开关、ACL 或网络连接。刷新、锁屏、注销和桌面切换不能恢复桌面宿主；新伴随进程附着 Conn #1 时按原配置恢复。服务或机器重启清除挂起意图。没有明确退出时，未登录或锁屏不会阻止桌面代理按既有授权提供无人值守串流及 Winlogon 解锁。
 
+## 安装、修复与卸载
+
+每次调用先读取当前作用域的状态，再由 `InstallPlan` 计算差异。两个作用域独立执行、独立报告：
+
+- **Machine**：提升权限运行 `--install-service`、`--repair-service` 或 `--uninstall-service`。安装与修复先验证并固定数据目录，再按需创建或更新服务、补齐查询权限和两项故障恢复设置、配置 SAS 策略。默认服务还管理 HKLM 的 `Run\MioCube`，使伴随进程在用户登录时启动；自定义服务不改此项。卸载等待服务停止后才删除服务，再清理自启项，保留节点数据和共享策略。
+- **User**：普通用户在交互会话运行 `--install-user`、`--repair-user` 或 `--uninstall-user`，只管理 HKCU 的 Explorer 经典菜单和 COM 注册。注册前检查同目录的 `miocube_share_shell.dll`。系统 ShareTarget 和现代菜单所需的签名包身份由发行流程提供；两个作用域都不调用开发者注册脚本。
+
+`Completed` 返回 0；`Partial` 返回 1，列出已完成的步骤（`applied`）、已确认撤销的步骤（`compensated`）、恢复点（`resume_at`）和原因（`cause`）。若本次新建了服务，失败时只用本次创建的句柄删除服务，并在 SAS 策略仍是本次写入值时恢复原值。已有服务就地修复，不因后续失败删除。安装或修复失败后用原服务名、数据目录和同一可执行文件重跑对应修复命令；卸载失败重跑卸载命令。恢复点用于诊断，重入时重新读取现场，不直接跳过目录验证。
+
 ## 状态目录与 IPC 隔离
 
 机器级状态目录默认 `%ProgramData%\MioCube`，以仅 `SYSTEM` 与 `Administrators` 的非继承 DACL 和用途绑定 Machine DPAPI 保护；拒绝就地修补不可信的旧目录。临时协作缓冲用受配额限制、私密 DACL 的 [`SpoolFile`](../specs/services/files.md#用户文件数据面与临时缓冲)，不把用户路径交给高权限服务执行。

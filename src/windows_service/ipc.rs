@@ -3,7 +3,11 @@
 
 #[cfg(any(windows, test))]
 use std::io;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
 use serde::{Deserialize, Serialize};
@@ -25,7 +29,7 @@ use crate::{
     desktop_stream_wire::{
         AudioHostState, AudioResetReason, Codec, DisplayTopology, KeyframeReason, StreamSettings,
     },
-    local_api::LocalApiServer,
+    local_api::{LocalApiServer, NodeDirectory, NodeStore, OperatorIdentity},
     local_frame::{self, LeaseError, StreamLeases, encode_json, write_binary_frame},
     native_client::NativeClient,
     native_desktop_input::DesktopInputEndReason,
@@ -513,8 +517,66 @@ impl StreamLeases for LeaseRegistry {
     }
 }
 
+#[cfg(windows)]
+const MACHINE_FILE_STAGING: &str = "cli-staging";
+
+struct ServiceAdapter;
+
+impl OperatorIdentity for ServiceAdapter {
+    fn live_operator(&self, data_dir: &Path) -> Option<String> {
+        super::config::resolve_effective_operator_sid(data_dir)
+            .ok()
+            .and_then(|op| op.sid().map(str::to_owned))
+    }
+
+    fn is_current_operator(&self, data_dir: &Path, caller_id: &str) -> bool {
+        self.live_operator(data_dir)
+            .is_some_and(|sid| sid.eq_ignore_ascii_case(caller_id))
+    }
+}
+
+impl NodeStore for ServiceAdapter {
+    fn inspect(&self, data_dir: &Path) -> std::io::Result<NodeDirectory> {
+        super::config::resolve_node_directory(data_dir)
+    }
+
+    #[cfg(windows)]
+    fn file_staging_directory(&self, data_dir: &Path) -> io::Result<PathBuf> {
+        let staging = data_dir.join(MACHINE_FILE_STAGING);
+        if super::config::is_protected_machine_path(&staging)? {
+            Ok(staging)
+        } else {
+            Ok(data_dir.to_owned())
+        }
+    }
+}
+
 // Preserve the constructors used by hosts that already own a service registry.
 impl LocalApiServer {
+    #[cfg(windows)]
+    pub(crate) fn prepare_machine_file_staging(data_dir: &Path) -> io::Result<()> {
+        use super::config::{create_protected_directory, is_protected_machine_path};
+        use crate::local_api::sweep_file_staging;
+
+        let staging = data_dir.join(MACHINE_FILE_STAGING);
+        if !is_protected_machine_path(&staging)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "CLI staging requires verified machine state",
+            ));
+        }
+        match create_protected_directory(&staging) {
+            Ok(pin) => drop(pin),
+            // Existing staging was inspected by the SCM state-tree check.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        sweep_file_staging(&staging)?;
+        // Earlier service builds allocated these same private names directly
+        // in data_dir. Reclaim those after the SCM verified the whole tree.
+        sweep_file_staging(data_dir)
+    }
+
     pub fn new_unconfigured(
         data_dir: PathBuf,
         host_mode: LocalApiHostMode,
@@ -527,6 +589,7 @@ impl LocalApiServer {
             operator,
             local_frame::LeaseRegistry(Arc::new(leases)),
         )
+        .with_service_adapter(ServiceAdapter)
     }
 
     pub fn new_with_client(
@@ -543,6 +606,7 @@ impl LocalApiServer {
             operator,
             local_frame::LeaseRegistry(Arc::new(leases)),
         )
+        .with_service_adapter(ServiceAdapter)
     }
 }
 

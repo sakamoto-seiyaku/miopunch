@@ -169,6 +169,9 @@ pub enum DesktopDragStatus {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Settings {
+    // Layout updates never write the policy switch. A host may seed it before
+    // the first policy commit; a committed value always takes precedence.
+    #[serde(default, skip_serializing)]
     enabled: bool,
     layout: Option<SavedLayout>,
 }
@@ -916,11 +919,17 @@ impl Drop for DesktopInputOwner {
 
 impl NativeDesktopInput {
     pub(crate) fn open(path: PathBuf) -> Result<Arc<Self>, ClientError> {
-        let settings = match std::fs::read(&path) {
+        let mut settings: Settings = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
             Err(error) => return Err(error.into()),
         };
+        if let Some(directory) = path.parent()
+            && let Some(enabled) =
+                crate::native_services::NativeServices::desktop_input_switch(directory)?
+        {
+            settings.enabled = enabled;
+        }
         Ok(Arc::new(Self {
             path,
             state: Mutex::new(State {
@@ -964,6 +973,13 @@ impl NativeDesktopInput {
         let state = self.state.lock().unwrap();
         let capable = state.host.is_some() || state.parked_host.is_some();
         (capable, capable && state.settings.enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_host(&self, host: Arc<dyn DesktopHost>) {
+        let mut state = self.state.lock().unwrap();
+        host.capture(state.settings.enabled);
+        state.host = Some(host);
     }
 
     /// Host support, saved master switch, and live input availability.
@@ -1254,15 +1270,10 @@ impl NativeDesktopInput {
             .or(state.parked_host.as_ref())
             .cloned()
             .ok_or("desktop input is unavailable on this host")?;
-        let settings = Settings {
+        Ok(crate::native_services::LocalPolicyEdit::desktop_input(
             enabled,
-            layout: state.settings.layout.clone(),
-        };
-        Ok(crate::native_services::LocalPolicyEdit::new(
-            &self.path,
-            serde_json::to_vec(&settings)?,
             move || {
-                state.settings = settings;
+                state.settings.enabled = enabled;
                 state.handoff_issue = None;
                 if !enabled {
                     Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
@@ -1283,7 +1294,7 @@ impl NativeDesktopInput {
         {
             state.layout_acks.clear();
         }
-        state.settings = settings;
+        state.settings.layout = settings.layout;
         state.handoff_issue = None;
         Ok(())
     }

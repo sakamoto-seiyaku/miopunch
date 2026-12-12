@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use crate::data_stream::DataStream;
 use crate::{
     business_channel::ChannelContext,
-    channel_stream::MemberPair,
     data_stream::CHUNK_BYTES,
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileScope,
@@ -391,8 +390,7 @@ impl NativeSink {
         if !native_basename(&offer.name) {
             return Err(FileError::SaveFailed);
         }
-        let temporary =
-            directory.join(format!(".miocube-{:032x}.partial", rand::random::<u128>()));
+        let temporary = directory.join(format!(".miocube-{:032x}.partial", rand::random::<u128>()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -3444,13 +3442,8 @@ impl NativeFiles {
 
     async fn receive_inner(self: &Arc<Self>, connection: ServiceTransport) {
         let remote = connection.remote_id();
-        if let Some(member) = connection.member_connection() {
+        if connection.is_member() {
             let Ok(Some(pair)) = connection.take_channel() else {
-                return;
-            };
-            let data_id = connection.flow_id().1.expect("paired data stream");
-            let Ok(origin) = MemberPair::origin(&member, MemberService::FileChannel, data_id)
-            else {
                 return;
             };
             // A carrier replacement after process restart can only find the
@@ -3460,7 +3453,7 @@ impl NativeFiles {
             self.channels
                 .serve(
                     remote,
-                    origin,
+                    pair.carrier_origin(),
                     connection,
                     pair,
                     self.channel_budget.clone(),

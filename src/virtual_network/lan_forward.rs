@@ -20,7 +20,9 @@ use miocube_core::virtual_network::{
 };
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(any(target_os = "linux", windows, test, feature = "miocube-test-hooks"))]
+use socket2::Domain;
+use socket2::{Protocol, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream, UdpSocket},
@@ -181,7 +183,7 @@ pub struct LanForwarder {
     reply_tx: mpsc::Sender<LanReplyPacket>,
     slots: Arc<Semaphore>,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
-    allow_loopback_lan: bool,
+    pub(super) allow_loopback_lan: bool,
     #[cfg(test)]
     echo_responder: Option<EchoResponder>,
 }
@@ -437,8 +439,10 @@ impl LanForwarder {
 
     /// Revalidate active sockets and tag subsequent replies with the current
     /// session. Replies already in the handoff queue keep their old generation.
-    pub fn reconcile_sessions(&self, generation: impl Fn(&SnatFlowMeta) -> Option<u64>) {
-        self.state.lock().unwrap().flows.retain(|_, flow| {
+    pub fn reconcile_sessions(&self, generation: impl Fn(&SnatFlowMeta) -> Option<u64>) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let before = state.flows.len();
+        state.flows.retain(|_, flow| {
             if let Some(generation) = generation(&flow.meta) {
                 flow.meta.session_generation = generation;
                 true
@@ -447,6 +451,7 @@ impl LanForwarder {
                 false
             }
         });
+        before - state.flows.len()
     }
 
     pub fn update_pool(&self, pool: VirtualNetworkPool) {
@@ -755,12 +760,26 @@ impl FlowContext {
     }
 }
 
+#[cfg(any(target_os = "linux", windows, test, feature = "miocube-test-hooks"))]
 fn nonblocking_ipv4_socket(kind: Type, proto: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV4, kind, Some(proto))?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
 
+/// Validate the same device and source binding used by per-flow sockets,
+/// without sending a packet or leaving a listening port behind.
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn probe_binding(binding: &LanInterfaceBinding) -> io::Result<()> {
+    scoped_socket(binding, Type::DGRAM, Protocol::UDP).map(drop)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn scoped_socket(_: &LanInterfaceBinding, _: Type, _: Protocol) -> io::Result<Socket> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn scoped_socket(binding: &LanInterfaceBinding, kind: Type, proto: Protocol) -> io::Result<Socket> {
     let socket = nonblocking_ipv4_socket(kind, proto)?;
     #[cfg(target_os = "linux")]
@@ -955,7 +974,12 @@ fn wire_checksum(proto: VnProto, sum: u16) -> u16 {
     }
 }
 
-fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: VnProto, mut segment: Vec<u8>) -> Vec<u8> {
+pub(super) fn ipv4_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: VnProto,
+    mut segment: Vec<u8>,
+) -> Vec<u8> {
     let offset = checksum_offset(proto);
     put_u16(&mut segment, offset, 0);
     let sum = if proto == VnProto::Icmp {
@@ -983,7 +1007,7 @@ fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: VnProto, mut segment: Vec<u8
     packet
 }
 
-fn udp_segment(ports: (u16, u16), payload: &[u8]) -> Vec<u8> {
+pub(super) fn udp_segment(ports: (u16, u16), payload: &[u8]) -> Vec<u8> {
     let mut segment = vec![0; UDP_HEADER];
     put_u16(&mut segment, 0, ports.0);
     put_u16(&mut segment, 2, ports.1);

@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "host-runtime")]
+use miocube_native::windows_service::config::install_plan::{InstallOperation, InstallScope};
 use miocube_types::profile_key::profile_key_for_path;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,10 +37,31 @@ pub enum LaunchMode {
     Service,
     DesktopAgent,
     InstallService,
+    RepairService,
     UninstallService,
+    InstallUser,
+    RepairUser,
+    UninstallUser,
 }
 
 impl LaunchMode {
+    #[cfg(feature = "host-runtime")]
+    pub fn installation(self) -> Option<(InstallOperation, InstallScope)> {
+        use InstallOperation::*;
+        use InstallScope::*;
+        match self {
+            Self::InstallService => Some((Install, Machine)),
+            Self::RepairService => Some((Repair, Machine)),
+            Self::UninstallService => Some((Uninstall, Machine)),
+            Self::InstallUser => Some((Install, User)),
+            Self::RepairUser => Some((Repair, User)),
+            Self::UninstallUser => Some((Uninstall, User)),
+            Self::Default | Self::Standalone | Self::Tray | Self::Service | Self::DesktopAgent => {
+                None
+            }
+        }
+    }
+
     pub const fn is_ui_mode(self) -> bool {
         matches!(self, Self::Default | Self::Standalone | Self::Tray)
     }
@@ -103,19 +126,18 @@ impl LaunchConfig {
                 index += 1;
                 continue;
             }
-            if arg == "--install-service" {
+            let setup = match arg.to_str() {
+                Some("--install-service") => Some(LaunchMode::InstallService),
+                Some("--repair-service") => Some(LaunchMode::RepairService),
+                Some("--uninstall-service") => Some(LaunchMode::UninstallService),
+                Some("--install-user") => Some(LaunchMode::InstallUser),
+                Some("--repair-user") => Some(LaunchMode::RepairUser),
+                Some("--uninstall-user") => Some(LaunchMode::UninstallUser),
+                _ => None,
+            };
+            if let Some(mode) = setup {
                 collecting_share = false;
-                set_mode(&mut config, &mut explicit_mode, LaunchMode::InstallService)?;
-                index += 1;
-                continue;
-            }
-            if arg == "--uninstall-service" {
-                collecting_share = false;
-                set_mode(
-                    &mut config,
-                    &mut explicit_mode,
-                    LaunchMode::UninstallService,
-                )?;
+                set_mode(&mut config, &mut explicit_mode, mode)?;
                 index += 1;
                 continue;
             }
@@ -164,6 +186,13 @@ impl LaunchConfig {
                 config.share_paths.push(PathBuf::from(arg));
             }
             index += 1;
+        }
+        if matches!(
+            config.mode,
+            LaunchMode::InstallUser | LaunchMode::RepairUser | LaunchMode::UninstallUser
+        ) && (config.service_name.is_some() || raw_data_dir.is_some())
+        {
+            return Err("用户外壳注册不接受 --service-name 或 --data-dir".into());
         }
         if let Some(path) = raw_data_dir {
             let profile = if config.mode.is_ui_mode() {
@@ -430,6 +459,30 @@ mod tests {
         assert!(LaunchConfig::parse(["--standalone", "--data-dir", spaced_dir]).is_err());
         // Service modes still reject relative paths.
         assert!(LaunchConfig::parse(["--service", "--data-dir", "relative dir"]).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "host-runtime")]
+    fn setup_modes_select_only_the_requested_scope() {
+        use InstallOperation::*;
+        use InstallScope::*;
+        for (flag, operation, scope) in [
+            ("--install-service", Install, Machine),
+            ("--repair-service", Repair, Machine),
+            ("--uninstall-service", Uninstall, Machine),
+            ("--install-user", Install, User),
+            ("--repair-user", Repair, User),
+            ("--uninstall-user", Uninstall, User),
+        ] {
+            let launch = LaunchConfig::parse([flag]).unwrap();
+            assert!(!launch.mode.is_ui_mode());
+            assert_eq!(launch.mode.installation(), Some((operation, scope)));
+            assert!(LaunchConfig::parse([flag, "--share-host"]).is_err());
+            assert!(LaunchConfig::parse([flag, "--repair-service"]).is_err());
+        }
+        assert!(LaunchConfig::parse(["--install-user", "--service-name", "Custom"]).is_err());
+        let repair = LaunchConfig::parse(["--repair-service", "--service-name", "Custom"]).unwrap();
+        assert_eq!(repair.to_service_config().unwrap().service_name, "Custom");
     }
 
     #[test]

@@ -567,7 +567,7 @@ pub(super) async fn serve_result(
 mod tests {
     use super::*;
     use crate::management_action::ManagementAction;
-    use crate::management_auth::ServiceFrontierCutoff;
+    use crate::management_auth::{ServiceFrontierCutoff, fixtures};
     use crate::service_policy::{Service, ServiceAccess, ServiceAction, ServiceLedger};
 
     #[test]
@@ -604,11 +604,17 @@ mod tests {
                 operation.description.service_frontier_cutoff.as_ref(),
                 Some(&expected)
             );
-            operation
-                .approve(anchor, &auth, &root)
-                .unwrap()
-                .verify(operation, anchor)
-                .unwrap();
+            let approval = operation.approve(anchor, &auth, &root).unwrap();
+            approval.verify(operation, anchor).unwrap();
+            let original = fixtures::author(
+                &auth,
+                &root,
+                ManagementAction::DemoteAdministrator(target),
+                Some(expected.clone()),
+                operation.description.nonce,
+                None,
+            );
+            assert_eq!(approval.record, original.header());
         }
     }
 

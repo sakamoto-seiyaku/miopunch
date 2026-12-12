@@ -11,6 +11,7 @@ use iroh::{EndpointAddr, endpoint::Connection};
 use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, CONTROL_ALPN, ProtocolScope};
 use miocube_native::daily_management::{ManagementAction, ManagementError};
 use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::management_auth::{ServiceFrontierCutoff, fixtures};
 use miocube_native::manual_admission::ManualExchange;
 use miocube_native::native_network::NativeNetwork;
 use miocube_native::offline_replica::REPLICA_ALPN;
@@ -328,6 +329,7 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
         Duration::from_secs(60),
     )
     .unwrap();
+    let predecessor = fixtures::replay(c.status().anchor, &c.management_history().await.unwrap());
     let demoted = c
         .manage(
             &mut root_session,
@@ -335,6 +337,22 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
         )
         .await
         .unwrap();
+    let original = c.management_record(demoted.record).await.unwrap().unwrap();
+    let signed = original.verify_complete(c.status().anchor).unwrap();
+    assert_eq!(signed.extensions.group.dependencies, predecessor.tips());
+    // This network has no service history: an explicit empty cutoff still
+    // differs on the wire from a legacy demotion with no cutoff.
+    let saved = std::fs::read(cp.join("genesis.credential")).unwrap();
+    let root = p2panda_core::SigningKey::from_bytes(&saved[..32].try_into().unwrap());
+    let expected = fixtures::author(
+        &predecessor,
+        &root,
+        ManagementAction::DemoteAdministrator(b_id),
+        ServiceFrontierCutoff::from_heads([]),
+        signed.extensions.log_id,
+        None,
+    );
+    assert_eq!(original, expected);
     replicate(&b, &mut a).await;
     assert!(!a.status().members.iter().any(|(id, _)| *id == target));
     tokio::time::timeout(Duration::from_secs(3), old_client.closed())
@@ -372,6 +390,14 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
     d.close().await;
     let a = NativeNetwork::open(&ap).await.unwrap();
     let d = NativeNetwork::open(&dp).await.unwrap();
+    for replica in [&a, &d] {
+        let stored = replica
+            .management_record(demoted.record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, original);
+    }
     assert_eq!(a.status().members, d.status().members);
     assert!(a.status().members.contains(&(target, Access::read())));
     assert!(a.status().members.contains(&(b_id, Access::read())));

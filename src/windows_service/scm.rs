@@ -30,9 +30,9 @@ use windows::{
         Foundation::{
             CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND,
             ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
-            ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
-            ERROR_SERVICE_SPECIFIC_ERROR, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FreeLibrary,
-            HANDLE, HLOCAL, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR,
+            ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FreeLibrary, HANDLE, HLOCAL, LocalFree,
+            NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
@@ -46,8 +46,8 @@ use windows::{
             InitializeSecurityDescriptor, IsWellKnownSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
             PSID, RevertToSelf, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
             SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation,
-            TOKEN_ACCESS_MASK, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
-            WinAuthenticatedUserSid,
+            TOKEN_ACCESS_MASK, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+            TokenPrimary, TokenSessionId, TokenUser, WinAuthenticatedUserSid,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -67,26 +67,28 @@ use windows::{
                 PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
             Registry::{
-                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-                REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-                RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+                REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+                RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegOpenKeyExW,
+                RegQueryValueExW, RegSetValueExW,
             },
             RemoteDesktop::{
                 ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSESSION_NOTIFICATION,
             },
             Services::{
                 ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-                CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-                QueryServiceObjectSecurity, QueryServiceStatus, QueryServiceStatusEx,
-                RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-                SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
-                SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
-                SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-                SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-                SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT,
-                SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-                SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-                SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+                CreateServiceW, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+                QueryServiceConfig2W, QueryServiceConfigW, QueryServiceObjectSecurity,
+                QueryServiceStatus, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION,
+                SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+                SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE,
+                SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+                SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
+                SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SESSIONCHANGE,
+                SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+                SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
+                SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
                 SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
                 SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
                 SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity, SetServiceStatus,
@@ -106,7 +108,7 @@ use windows::{
             },
         },
         UI::{
-            Shell::ShellExecuteW,
+            Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW},
             WindowsAndMessaging::{
                 SW_HIDE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK,
                 WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
@@ -122,8 +124,14 @@ use super::{
     },
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{
-        ServiceConfig, prepare_machine_data, strip_verbatim_prefix,
-        validate_production_install_path, validate_service_name, win32_wide_path,
+        MachineDataGuard, ServiceConfig,
+        install_plan::{
+            DataDirectory, InstallExecutor, InstallInventory, InstallOperation, InstallOutcome,
+            InstallScope, InstallStep, InstallationSpec, MachineInventory, ServiceInventory,
+            ServiceState, ShellField, UserInventory,
+        },
+        prepare_machine_data, strip_verbatim_prefix, validate_production_install_path,
+        validate_service_name, win32_wide_path,
     },
     ipc::{
         ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, IpcError, PipeRole,
@@ -557,99 +565,371 @@ fn create_kill_on_close_job() -> Result<Arc<HandleGuard>, String> {
     Ok(Arc::new(job))
 }
 
-/// Installs or updates the MioCube Windows Host service in SCM, sets automatic
-/// crash recovery actions, enables `SoftwareSASGeneration` if disabled, and
-/// registers the machine-wide tray autostart entry for default installations.
+/// Compatibility entry point for callers that only consume success/failure.
 pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), String> {
-    let canonical_raw = fs::canonicalize(exe_path).map_err(|err| {
-        format!(
-            "failed to canonicalize service executable '{}': {err}",
-            exe_path.display()
-        )
-    })?;
-    let clean_exe = strip_verbatim_prefix(&canonical_raw);
-    if !config.is_custom_service_name() {
-        let allowed = allowed_production_install_roots();
-        validate_production_install_path(&clean_exe, &allowed)?;
-    }
+    run_machine_plan(InstallOperation::Install, Some(exe_path), config).into_result()
+}
 
-    // SAFETY: Null machine/database selects the local active SCM database.
-    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-        .map(ScHandleGuard)
-        .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
-    let _secured_state = prepare_machine_data(config)?;
+pub fn uninstall_service(config: &ServiceConfig) -> Result<(), String> {
+    run_machine_plan(InstallOperation::Uninstall, None, config).into_result()
+}
 
-    let wide_name = encode_wide(&config.service_name);
-    let wide_display = encode_wide(&config.display_name());
-    let wide_bin = encode_wide(&config.service_command_line(&clean_exe));
-    let wide_account = encode_wide("LocalSystem");
-
-    // SAFETY: All PCWSTR pointers refer to NUL-terminated UTF-16 buffers alive across the call.
-    let (service, created) = match unsafe {
-        CreateServiceW(
-            scm.0,
-            PCWSTR(wide_name.as_ptr()),
-            PCWSTR(wide_display.as_ptr()),
-            SERVICE_ALL_ACCESS,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            PCWSTR(wide_bin.as_ptr()),
-            PCWSTR::null(),
-            None,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            PCWSTR::null(),
-        )
-    } {
-        Ok(handle) => (ScHandleGuard(handle), true),
-        Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
-            // SAFETY: The service name is NUL-terminated and lives through the call.
-            let existing =
-                unsafe { OpenServiceW(scm.0, PCWSTR(wide_name.as_ptr()), SERVICE_ALL_ACCESS) }
-                    .map(ScHandleGuard)
-                    .map_err(|open_err| format!("OpenServiceW failed: {open_err}"))?;
-            (existing, false)
+/// The CLI resolves the executable only for installation and repair. An
+/// uninstall must work even when the original executable or data is gone.
+pub fn run_installation(
+    operation: InstallOperation,
+    scope: InstallScope,
+    config: &ServiceConfig,
+) -> InstallOutcome {
+    match scope {
+        InstallScope::Machine => run_machine_plan(operation, None, config),
+        InstallScope::User => {
+            run_user_plan(operation, config).unwrap_or_else(InstallOutcome::inventory_error)
         }
-        Err(err) => return Err(format!("CreateServiceW failed: {err}")),
+    }
+}
+
+fn run_machine_plan(
+    operation: InstallOperation,
+    exe_path: Option<&Path>,
+    config: &ServiceConfig,
+) -> InstallOutcome {
+    let inventory = MachineInstaller::inspect(operation, exe_path, config);
+    match inventory {
+        Ok((mut installer, desired, actual)) => operation
+            .plan(&desired, &InstallInventory::Machine(actual))
+            .execute(&mut installer),
+        Err(error) => InstallOutcome::inventory_error(error),
+    }
+}
+
+fn installation_executable(path: Option<&Path>) -> Result<PathBuf, String> {
+    let path = match path {
+        Some(path) => path.to_owned(),
+        None => std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?,
     };
+    let canonical = fs::canonicalize(&path)
+        .map_err(|err| format!("cannot resolve executable '{}': {err}", path.display()))?;
+    Ok(strip_verbatim_prefix(&canonical))
+}
 
-    if let Err(err) = ensure_service_query_status_dacl(service.0) {
-        let error = format!("could not grant Authenticated Users SERVICE_QUERY_STATUS: {err}");
-        if created {
-            // SAFETY: This install created the service and still owns the full-access handle.
-            unsafe { DeleteService(service.0) }
-                .map_err(|cleanup| format!("{error}; DeleteService rollback failed: {cleanup}"))?;
+struct MachineInstaller {
+    scm: ScHandleGuard,
+    service: Option<ScHandleGuard>,
+    _secured_state: Option<MachineDataGuard>,
+    stop_deadline: Option<Instant>,
+}
+
+impl MachineInstaller {
+    fn inspect(
+        operation: InstallOperation,
+        exe_path: Option<&Path>,
+        config: &ServiceConfig,
+    ) -> Result<(Self, InstallationSpec, MachineInventory), String> {
+        validate_service_name(&config.service_name)?;
+        check_install_scope(InstallScope::Machine)?;
+        let uninstall = operation == InstallOperation::Uninstall;
+        let mut actual = MachineInventory::default();
+        let executable = if uninstall {
+            PathBuf::new()
+        } else {
+            let path = installation_executable(exe_path)?;
+            if !config.is_custom_service_name() {
+                validate_production_install_path(&path, &allowed_production_install_roots())?;
+            }
+            path
+        };
+        let desired = InstallationSpec::new(config.clone(), executable);
+        let (manager_access, access) = if uninstall {
+            (
+                SC_MANAGER_CONNECT,
+                SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_RIGHT,
+            )
+        } else {
+            (SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS)
+        };
+        // SAFETY: Null machine/database selects the local active SCM database.
+        let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), manager_access) }
+            .map(ScHandleGuard)
+            .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
+        let name = encode_wide(&config.service_name);
+        // SAFETY: Keep this exact handle through inspection and all mutations.
+        let service = match unsafe { OpenServiceW(scm.0, PCWSTR(name.as_ptr()), access) } {
+            Ok(service) => Some(ScHandleGuard(service)),
+            Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+            Err(err) => return Err(format!("OpenServiceW failed: {err}")),
+        };
+        if let Some(service) = &service {
+            actual.service = Some(inspect_service(service.0, uninstall)?);
         }
-        return Err(error);
+        if !uninstall {
+            actual.sas_policy = query_software_sas_policy()?;
+            actual.data = match fs::symlink_metadata(&config.data_dir) {
+                Ok(_) => DataDirectory::Existing,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => DataDirectory::Missing,
+                Err(err) => return Err(format!("cannot inspect service data directory: {err}")),
+            };
+        }
+        if !config.is_custom_service_name() {
+            actual.tray_command = read_string(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE_NAME)?;
+        }
+        let installer = Self {
+            scm,
+            service,
+            _secured_state: None,
+            stop_deadline: None,
+        };
+        Ok((installer, desired, actual))
     }
 
-    if !created {
-        // SAFETY: All PCWSTR buffers remain valid through ChangeServiceConfigW.
-        unsafe {
-            ChangeServiceConfigW(
-                service.0,
+    fn handle(&self) -> Result<SC_HANDLE, String> {
+        self.service
+            .as_ref()
+            .map(|h| h.0)
+            .ok_or_else(|| "missing SCM service handle".into())
+    }
+
+    fn create(&mut self, desired: &InstallationSpec) -> Result<(), String> {
+        let name = encode_wide(&desired.config.service_name);
+        let display = encode_wide(&desired.display_name);
+        let command = encode_wide(&desired.command());
+        // SAFETY: All buffers are NUL-terminated and live through CreateServiceW.
+        // On ERROR_SERVICE_EXISTS fail and re-inventory; never adopt that handle.
+        let handle = unsafe {
+            CreateServiceW(
+                self.scm.0,
+                PCWSTR(name.as_ptr()),
+                PCWSTR(display.as_ptr()),
+                SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
-                PCWSTR(wide_bin.as_ptr()),
+                PCWSTR(command.as_ptr()),
                 PCWSTR::null(),
                 None,
                 PCWSTR::null(),
-                PCWSTR(wide_account.as_ptr()),
                 PCWSTR::null(),
-                PCWSTR(wide_display.as_ptr()),
+                PCWSTR::null(),
             )
         }
-        .map_err(|cfg_err| format!("ChangeServiceConfigW failed: {cfg_err}"))?;
+        .map_err(|err| format!("CreateServiceW failed: {err}"))?;
+        self.service = Some(ScHandleGuard(handle));
+        Ok(())
     }
 
-    configure_failure_actions(service.0)?;
-    ensure_software_sas_policy()?;
-    if !config.is_custom_service_name() {
-        register_tray_autostart(&clean_exe)?;
+    fn update(&self, desired: &InstallationSpec) -> Result<(), String> {
+        let display = encode_wide(&desired.display_name);
+        let command = encode_wide(&desired.command());
+        // SAFETY: All buffers are NUL-terminated and live through ChangeServiceConfigW.
+        unsafe {
+            ChangeServiceConfigW(
+                self.handle()?,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(command.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                w!("LocalSystem"),
+                PCWSTR::null(),
+                PCWSTR(display.as_ptr()),
+            )
+        }
+        .map_err(|err| format!("ChangeServiceConfigW failed: {err}"))
     }
-    Ok(())
+
+    fn stop(&mut self, name: &str, wait: bool) -> Result<(), String> {
+        let service = self.handle()?;
+        let deadline = *self
+            .stop_deadline
+            .get_or_insert_with(|| Instant::now() + UNINSTALL_STOP_TIMEOUT);
+        loop {
+            let mut status = query_status(service)?;
+            if status.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for service '{name}' to stop (last state={})",
+                    status.dwCurrentState.0
+                ));
+            }
+            if !wait {
+                if status.dwCurrentState == SERVICE_STOP_PENDING {
+                    return Ok(());
+                }
+                if status.dwCurrentState != SERVICE_START_PENDING {
+                    // SAFETY: The service handle has SERVICE_STOP; status is writable.
+                    match unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) } {
+                        Ok(()) => return Ok(()),
+                        Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
+                            return Ok(());
+                        }
+                        Err(err) if err.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {
+                        }
+                        Err(err) => return Err(format!("ControlService(STOP) failed: {err}")),
+                    }
+                }
+            }
+            std::thread::sleep(UNINSTALL_STOP_POLL);
+        }
+    }
+}
+
+impl InstallExecutor for MachineInstaller {
+    fn scope(&self) -> InstallScope {
+        InstallScope::Machine
+    }
+
+    fn apply(&mut self, step: InstallStep, desired: &InstallationSpec) -> Result<(), String> {
+        use InstallStep::*;
+        match step {
+            PrepareData => {
+                self._secured_state = Some(prepare_machine_data(&desired.config)?);
+                Ok(())
+            }
+            CreateService => self.create(desired),
+            UpdateService => self.update(desired),
+            GrantQueryStatus => ensure_service_query_status_dacl(self.handle()?)
+                .map_err(|err| format!("cannot grant SERVICE_QUERY_STATUS: {err}")),
+            SetFailureActions => configure_failure_actions(self.handle()?),
+            SetFailureFlag => configure_failure_flag(self.handle()?),
+            SetSas { from, to } => {
+                if query_software_sas_policy()? != from {
+                    return Err("SoftwareSASGeneration changed since inventory".into());
+                }
+                match to {
+                    Some(value) => write_registry(
+                        HKEY_LOCAL_MACHINE,
+                        POLICY_SYSTEM_KEY,
+                        SOFTWARE_SAS_VALUE,
+                        REG_DWORD,
+                        &value.to_le_bytes(),
+                    ),
+                    None => remove_machine_value(POLICY_SYSTEM_KEY, SOFTWARE_SAS_VALUE),
+                }
+            }
+            RegisterTray => write_string(
+                HKEY_LOCAL_MACHINE,
+                RUN_KEY,
+                RUN_VALUE_NAME,
+                &desired.tray_command(),
+            ),
+            RemoveTray => remove_machine_value(RUN_KEY, RUN_VALUE_NAME),
+            StopService | WaitForStop => {
+                self.stop(&desired.config.service_name, step == WaitForStop)
+            }
+            DeleteService => {
+                let service = self.handle()?;
+                if query_status(service)?.dwCurrentState != SERVICE_STOPPED {
+                    return Err("service is not stopped".into());
+                }
+                // SAFETY: This is the inventoried or newly created service, not a name lookup.
+                unsafe { windows::Win32::System::Services::DeleteService(service) }
+                    .map_err(|err| format!("DeleteService failed: {err}"))?;
+                self.service = None;
+                Ok(())
+            }
+            _ => Err(format!("invalid machine step: {step:?}")),
+        }
+    }
+}
+
+fn query_status(service: SC_HANDLE) -> Result<SERVICE_STATUS, String> {
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: The live service handle has SERVICE_QUERY_STATUS.
+    unsafe { QueryServiceStatus(service, &mut status) }
+        .map_err(|err| format!("QueryServiceStatus failed: {err}"))?;
+    Ok(status)
+}
+
+const RESET_PERIOD: u32 = 300;
+const RESTART_DELAYS: [u32; 3] = [2_000, 5_000, 10_000];
+
+fn inspect_service(service: SC_HANDLE, uninstall: bool) -> Result<ServiceInventory, String> {
+    let state = match query_status(service)?.dwCurrentState {
+        SERVICE_STOPPED => ServiceState::Stopped,
+        SERVICE_STOP_PENDING => ServiceState::StopPending,
+        _ => ServiceState::Active,
+    };
+    let mut actual = ServiceInventory {
+        state,
+        ..Default::default()
+    };
+    // Do not require READ_CONTROL or SERVICE_QUERY_CONFIG to uninstall.
+    if uninstall {
+        return Ok(actual);
+    }
+
+    // Both SCM config APIs have an 8 KiB maximum. Keep each result and
+    // all its inline pointers alive until its last use.
+    #[repr(align(8))]
+    struct Buffer([u8; 8192]);
+    let mut storage = Buffer([0; 8192]);
+    let mut needed = 0;
+    // SAFETY: The aligned buffer fits each queried structure. Read only
+    // after success and copy the returned strings before reusing storage.
+    unsafe {
+        let config = storage.0.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        QueryServiceConfigW(service, Some(config), storage.0.len() as u32, &mut needed)
+            .map_err(|err| format!("QueryServiceConfigW failed: {err}"))?;
+        let config = config.read();
+        if config.lpBinaryPathName.is_null() || config.lpDisplayName.is_null() {
+            return Err("SCM returned an incomplete service configuration".into());
+        }
+        actual.command = config
+            .lpBinaryPathName
+            .to_string()
+            .map_err(|err| err.to_string())?;
+        actual.display_name = config
+            .lpDisplayName
+            .to_string()
+            .map_err(|err| err.to_string())?;
+        actual.auto_start_own_process_as_system = config.dwServiceType == SERVICE_WIN32_OWN_PROCESS
+            && config.dwStartType == SERVICE_AUTO_START
+            && config.dwErrorControl == SERVICE_ERROR_NORMAL
+            && !config.lpServiceStartName.is_null()
+            && config
+                .lpServiceStartName
+                .to_string()
+                .map_err(|err| err.to_string())?
+                .eq_ignore_ascii_case("LocalSystem");
+
+        QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&mut storage.0),
+            &mut needed,
+        )
+        .map_err(|err| format!("query FAILURE_ACTIONS failed: {err}"))?;
+        let actions = storage.0.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>().read();
+        actual.restart_actions_match = actions.dwResetPeriod == RESET_PERIOD
+            && actions.cActions as usize == RESTART_DELAYS.len()
+            && !actions.lpsaActions.is_null()
+            && std::slice::from_raw_parts(actions.lpsaActions, RESTART_DELAYS.len())
+                .iter()
+                .zip(RESTART_DELAYS)
+                .all(|(action, delay)| action.Type == SC_ACTION_RESTART && action.Delay == delay);
+
+        QueryServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some(&mut storage.0),
+            &mut needed,
+        )
+        .map_err(|err| format!("query FAILURE_ACTIONS_FLAG failed: {err}"))?;
+        let flag = storage
+            .0
+            .as_ptr()
+            .cast::<SERVICE_FAILURE_ACTIONS_FLAG>()
+            .read();
+        actual.recover_non_crash = flag.fFailureActionsOnNonCrashFailures.as_bool();
+    }
+    actual.query_status_granted = query_status_grant(service)
+        .map_err(|err| format!("query service DACL failed: {err}"))?
+        .is_none();
+    Ok(actual)
 }
 
 fn win32_io_error(err: windows::core::Error) -> io::Error {
@@ -678,7 +958,7 @@ fn ensure_installed_service_query_status_dacl(service_name: &str) -> io::Result<
 
 /// Let local CLI clients verify the pipe server's SCM PID even without an
 /// interactive logon. Leave the LocalAPI access-tier checks in the pipe server.
-fn ensure_service_query_status_dacl(service: SC_HANDLE) -> io::Result<()> {
+fn query_status_grant(service: SC_HANDLE) -> io::Result<Option<LocalFreeGuard>> {
     let mut bytes = 0u32;
     // SAFETY: The first call measures the descriptor. The second writes into
     // aligned storage that stays alive while its DACL is read and merged.
@@ -712,10 +992,16 @@ fn ensure_service_query_status_dacl(service: SC_HANDLE) -> io::Result<()> {
                 "service DACL is absent or null",
             ));
         }
-        let Some(merged) = grant_service_query_status(dacl)? else {
-            return Ok(());
-        };
+        grant_service_query_status(dacl)
+    }
+}
 
+fn ensure_service_query_status_dacl(service: SC_HANDLE) -> io::Result<()> {
+    let Some(merged) = query_status_grant(service)? else {
+        return Ok(());
+    };
+    // SAFETY: The merged ACL remains live while SCM copies the descriptor.
+    unsafe {
         let mut absolute = SECURITY_DESCRIPTOR::default();
         let descriptor = PSECURITY_DESCRIPTOR((&raw mut absolute).cast());
         InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION)
@@ -780,22 +1066,12 @@ unsafe fn grant_service_query_status(dacl: *const ACL) -> io::Result<Option<Loca
 }
 
 fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
-    let mut actions = [
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 2_000,
-        },
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 5_000,
-        },
-        SC_ACTION {
-            Type: SC_ACTION_RESTART,
-            Delay: 10_000,
-        },
-    ];
+    let mut actions = RESTART_DELAYS.map(|delay| SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: delay,
+    });
     let failure_actions = SERVICE_FAILURE_ACTIONSW {
-        dwResetPeriod: 300,
+        dwResetPeriod: RESET_PERIOD,
         lpRebootMsg: PWSTR::null(),
         lpCommand: PWSTR::null(),
         cActions: actions.len() as u32,
@@ -809,8 +1085,10 @@ fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
             Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast::<c_void>()),
         )
     }
-    .map_err(|err| format!("ChangeServiceConfig2W(FAILURE_ACTIONS) failed: {err}"))?;
+    .map_err(|err| format!("ChangeServiceConfig2W(FAILURE_ACTIONS) failed: {err}"))
+}
 
+fn configure_failure_flag(service: SC_HANDLE) -> Result<(), String> {
     let flag = SERVICE_FAILURE_ACTIONS_FLAG {
         fFailureActionsOnNonCrashFailures: BOOL(1),
     };
@@ -828,30 +1106,10 @@ fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
 }
 
 fn query_software_sas_policy() -> Result<Option<u32>, String> {
-    let subkey = encode_wide(POLICY_SYSTEM_KEY);
-    let value_name = encode_wide(SOFTWARE_SAS_VALUE);
-    let mut hkey = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is wrapped in RegKeyGuard.
-    let open_err = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey.as_ptr()),
-            None,
-            KEY_QUERY_VALUE,
-            &mut hkey,
-        )
-    };
-    if open_err == ERROR_FILE_NOT_FOUND {
+    let Some(key) = open_query_key(HKEY_LOCAL_MACHINE, POLICY_SYSTEM_KEY)? else {
         return Ok(None);
-    }
-    if open_err != NO_ERROR {
-        return Err(format!(
-            "RegOpenKeyExW({POLICY_SYSTEM_KEY}) failed: error {}",
-            open_err.0
-        ));
-    }
-    let key = RegKeyGuard(hkey);
-
+    };
+    let value_name = encode_wide(SOFTWARE_SAS_VALUE);
     let mut reg_type = REG_VALUE_TYPE::default();
     let mut buf = [0u8; 4];
     let mut buf_len = buf.len() as u32;
@@ -885,211 +1143,258 @@ fn query_software_sas_policy() -> Result<Option<u32>, String> {
     }
 }
 
-fn ensure_software_sas_policy() -> Result<(), String> {
-    match query_software_sas_policy()? {
-        Some(1 | 3) => return Ok(()),
-        Some(_) | None => {}
-    }
-
-    let subkey = encode_wide(POLICY_SYSTEM_KEY);
-    let value_name = encode_wide(SOFTWARE_SAS_VALUE);
-    let mut hkey = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
-    let err = unsafe {
-        RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-    };
-    if err != NO_ERROR {
-        return Err(format!(
-            "RegCreateKeyExW({POLICY_SYSTEM_KEY}) failed: error {}",
-            err.0
-        ));
-    }
-    let key = RegKeyGuard(hkey);
-    let value = 1u32.to_le_bytes();
-    // SAFETY: `value` holds a 4-byte little-endian REG_DWORD.
-    let set_err = unsafe {
-        RegSetValueExW(
-            key.0,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_DWORD,
-            Some(&value),
-        )
-    };
-    if set_err != NO_ERROR {
-        return Err(format!(
-            "RegSetValueExW({SOFTWARE_SAS_VALUE}) failed: error {}",
-            set_err.0
-        ));
-    }
-    Ok(())
-}
-
-fn register_tray_autostart(exe_path: &Path) -> Result<(), String> {
-    let subkey = encode_wide(RUN_KEY);
-    let value_name = encode_wide(RUN_VALUE_NAME);
-    let wide_cmd = encode_wide(&ServiceConfig::tray_autostart_command_line(exe_path));
-    let mut hkey = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
-    let err = unsafe {
-        RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(subkey.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            None,
-            &mut hkey,
-            None,
-        )
-    };
-    if err != NO_ERROR {
-        return Err(format!(
-            "RegCreateKeyExW({RUN_KEY}) failed: error {}",
-            err.0
-        ));
-    }
-    let key = RegKeyGuard(hkey);
-    let bytes: Vec<u8> = wide_cmd.iter().flat_map(|u| u.to_le_bytes()).collect();
-    // SAFETY: `bytes` contains NUL-terminated UTF-16LE bytes for REG_SZ.
-    let set_err = unsafe {
-        RegSetValueExW(
-            key.0,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_SZ,
-            Some(&bytes),
-        )
-    };
-    if set_err != NO_ERROR {
-        return Err(format!(
-            "RegSetValueExW({RUN_VALUE_NAME}) failed: error {}",
-            set_err.0
-        ));
-    }
-    Ok(())
-}
-
-fn remove_tray_autostart() -> Result<(), String> {
-    let subkey = encode_wide(RUN_KEY);
-    let value_name = encode_wide(RUN_VALUE_NAME);
-    let mut hkey = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated UTF-16; returned key is closed by RegKeyGuard.
-    let open_err = unsafe {
+fn open_query_key(root: HKEY, path: &str) -> Result<Option<RegKeyGuard>, String> {
+    let subkey = encode_wide(path);
+    let mut key = HKEY::default();
+    // SAFETY: The UTF-16 subkey is terminated and the output is writable.
+    let result = unsafe {
         RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
+            root,
             PCWSTR(subkey.as_ptr()),
             None,
-            KEY_SET_VALUE,
-            &mut hkey,
+            KEY_QUERY_VALUE,
+            &mut key,
         )
     };
-    if open_err == ERROR_FILE_NOT_FOUND {
-        return Ok(());
+    match result {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        NO_ERROR => Ok(Some(RegKeyGuard(key))),
+        err => Err(format!("RegOpenKeyExW({path}): error {}", err.0)),
     }
-    if open_err != NO_ERROR {
+}
+
+fn read_string(root: HKEY, path: &str, name: &str) -> Result<Option<String>, String> {
+    let Some(key) = open_query_key(root, path)? else {
+        return Ok(None);
+    };
+    let value = encode_wide(name);
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut len = 0;
+    let query = |data: Option<*mut u8>, kind: &mut REG_VALUE_TYPE, len: &mut u32| {
+        // SAFETY: First measure, then supply the measured byte capacity.
+        unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(value.as_ptr()),
+                None,
+                Some(kind),
+                data,
+                Some(len),
+            )
+        }
+    };
+    let result = query(None, &mut kind, &mut len);
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result != NO_ERROR || kind != REG_SZ || len > 131_072 {
         return Err(format!(
-            "RegOpenKeyExW({RUN_KEY}) failed: error {}",
-            open_err.0
+            "invalid registry string {path}\\{name}: error {}",
+            result.0
         ));
     }
-    let key = RegKeyGuard(hkey);
-    // SAFETY: `value_name` is NUL-terminated UTF-16.
-    let del_err = unsafe { RegDeleteValueW(key.0, PCWSTR(value_name.as_ptr())) };
-    if del_err != NO_ERROR && del_err != ERROR_FILE_NOT_FOUND {
+    let mut data = vec![0u16; (len as usize).div_ceil(2)];
+    let result = query(Some(data.as_mut_ptr().cast()), &mut kind, &mut len);
+    if result != NO_ERROR || kind != REG_SZ || len % 2 != 0 {
+        return Err(format!("cannot read {path}\\{name}: error {}", result.0));
+    }
+    data.truncate(len as usize / 2);
+    if data.last() == Some(&0) {
+        data.pop();
+    }
+    String::from_utf16(&data)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+fn write_string(root: HKEY, path: &str, name: &str, value: &str) -> Result<(), String> {
+    let bytes: Vec<u8> = encode_wide(value)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    write_registry(root, path, name, REG_SZ, &bytes)
+}
+
+fn write_registry(
+    root: HKEY,
+    path: &str,
+    name: &str,
+    kind: REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let subkey = encode_wide(path);
+    let value = encode_wide(name);
+    let mut key = HKEY::default();
+    // SAFETY: The subkey and value name are terminated; bytes live through the write.
+    unsafe {
+        let result = RegCreateKeyExW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
+        if result != NO_ERROR {
+            return Err(format!("RegCreateKeyExW({path}): error {}", result.0));
+        }
+        let key = RegKeyGuard(key);
+        let result = RegSetValueExW(key.0, PCWSTR(value.as_ptr()), None, kind, Some(bytes));
+        if result != NO_ERROR {
+            return Err(format!(
+                "RegSetValueExW({path}\\{name}): error {}",
+                result.0
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_machine_value(path: &str, name: &str) -> Result<(), String> {
+    let subkey = encode_wide(path);
+    let value = encode_wide(name);
+    // SAFETY: Both strings are terminated and live through the call.
+    let result = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+        )
+    };
+    if result != NO_ERROR && result != ERROR_FILE_NOT_FOUND {
         return Err(format!(
-            "RegDeleteValueW({RUN_VALUE_NAME}) failed: error {}",
-            del_err.0
+            "RegDeleteKeyValueW({path}\\{name}): error {}",
+            result.0
         ));
     }
     Ok(())
 }
 
-/// Stops (waiting up to 15 seconds, gracefully handling already `STOP_PENDING`
-/// or `START_PENDING` states) and deletes the Windows Host service, and removes
-/// the machine-wide `Run\MioCube` entry for default installations.
-pub fn uninstall_service(config: &ServiceConfig) -> Result<(), String> {
-    // SAFETY: Opens local SCM database for service control and deletion.
-    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-        .map(ScHandleGuard)
-        .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
+// Classic Explorer integration uses the same in-process command as the
+// packaged verb. Package identity remains the signed distributor's job.
+const SHELL_CLASS: &str = r"Software\Classes\CLSID\{D2C58F67-6B8F-4A36-B346-8D05B9152D70}";
+const SHELL_SERVER: &str =
+    r"Software\Classes\CLSID\{D2C58F67-6B8F-4A36-B346-8D05B9152D70}\InprocServer32";
+const SHELL_VERB: &str = r"Software\Classes\AllFilesystemObjects\shell\MioCube.SendFiles";
 
-    let wide_name = encode_wide(&config.service_name);
-    // SAFETY: `wide_name` is NUL-terminated UTF-16.
-    let service = match unsafe {
-        OpenServiceW(
-            scm.0,
-            PCWSTR(wide_name.as_ptr()),
-            SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE_RIGHT,
+fn shell_location(field: ShellField) -> (&'static str, &'static str) {
+    match field {
+        ShellField::Server => (SHELL_SERVER, ""),
+        ShellField::ThreadingModel => (SHELL_SERVER, "ThreadingModel"),
+        ShellField::Title => (SHELL_VERB, "MUIVerb"),
+        ShellField::MultiSelect => (SHELL_VERB, "MultiSelectModel"),
+        ShellField::Handler => (SHELL_VERB, "ExplorerCommandHandler"),
+    }
+}
+
+fn check_install_scope(scope: InstallScope) -> Result<(), String> {
+    let mut token = HANDLE::default();
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut bytes = 0;
+    let mut session = 0;
+    // SAFETY: Query only this process's token and session. The token guard
+    // outlives the fixed-size TokenElevation output.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|err| format!("OpenProcessToken: {err}"))?;
+        let token = HandleGuard(token);
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut bytes,
         )
-    } {
-        Ok(handle) => Some(ScHandleGuard(handle)),
-        Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
-        Err(err) => return Err(format!("OpenServiceW failed: {err}")),
-    };
-
-    if let Some(service) = service {
-        let mut status = SERVICE_STATUS::default();
-        // SAFETY: `service.0` is an open service handle with SERVICE_QUERY_STATUS.
-        unsafe { QueryServiceStatus(service.0, &mut status) }
-            .map_err(|err| format!("QueryServiceStatus failed: {err}"))?;
-
-        let deadline = Instant::now() + UNINSTALL_STOP_TIMEOUT;
-        let mut stop_sent = false;
-        while status.dwCurrentState != SERVICE_STOPPED {
-            if Instant::now() >= deadline {
-                return Err(format!(
-                    "timed out waiting for service '{}' to stop (last state={})",
-                    config.service_name, status.dwCurrentState.0
-                ));
-            }
-            if status.dwCurrentState != SERVICE_STOP_PENDING
-                && status.dwCurrentState != SERVICE_START_PENDING
-                && !stop_sent
-            {
-                // SAFETY: Sends SERVICE_CONTROL_STOP once when service is in a stoppable state.
-                match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
-                    Ok(()) => {
-                        stop_sent = true;
-                    }
-                    Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
-                        break;
-                    }
-                    Err(err) if err.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {
-                        // Service transitioned to pending state concurrently; keep polling within deadline.
-                    }
-                    Err(err) => return Err(format!("ControlService(STOP) failed: {err}")),
-                }
-            }
-            if status.dwCurrentState == SERVICE_STOPPED {
-                break;
-            }
-            std::thread::sleep(UNINSTALL_STOP_POLL);
-            // SAFETY: Polling service status until SERVICE_STOPPED.
-            unsafe { QueryServiceStatus(service.0, &mut status) }
-                .map_err(|err| format!("QueryServiceStatus failed: {err}"))?;
+        .map_err(|err| format!("TokenElevation: {err}"))?;
+        if scope == InstallScope::User {
+            ProcessIdToSessionId(std::process::id(), &mut session)
+                .map_err(|err| format!("ProcessIdToSessionId: {err}"))?;
         }
+    }
+    match scope {
+        InstallScope::Machine if elevation.TokenIsElevated == 0 => {
+            Err("run service setup as administrator".into())
+        }
+        InstallScope::User
+            if elevation.TokenIsElevated != 0 || session == 0 || !has_interactive_desktop() =>
+        {
+            Err("run Explorer setup as the non-elevated interactive user".into())
+        }
+        _ => Ok(()),
+    }
+}
 
-        // SAFETY: Service has stopped; mark for deletion in SCM.
-        unsafe { DeleteService(service.0) }
-            .map_err(|err| format!("DeleteService failed: {err}"))?;
+fn run_user_plan(
+    operation: InstallOperation,
+    config: &ServiceConfig,
+) -> Result<InstallOutcome, String> {
+    check_install_scope(InstallScope::User)?;
+    if config.is_custom_service_name() {
+        return Err("Explorer integration requires the default service name".into());
+    }
+    let executable = installation_executable(None)?;
+    if operation != InstallOperation::Uninstall {
+        let dll = executable.with_file_name("miocube_share_shell.dll");
+        let host = executable.file_name().unwrap_or_default().to_string_lossy();
+        if !dll.is_file() || !host.eq_ignore_ascii_case("MioCube-Onboarding.exe") {
+            return Err(
+                "Explorer requires MioCube-Onboarding.exe and miocube_share_shell.dll in the same folder".into(),
+            );
+        }
+    }
+    let desired = InstallationSpec::new(config.clone(), executable);
+    let mut user = UserInventory {
+        verb: open_query_key(HKEY_CURRENT_USER, SHELL_VERB)?.is_some(),
+        server: open_query_key(HKEY_CURRENT_USER, SHELL_SERVER)?.is_some(),
+        class: open_query_key(HKEY_CURRENT_USER, SHELL_CLASS)?.is_some(),
+        ..Default::default()
+    };
+    if operation != InstallOperation::Uninstall {
+        for field in ShellField::ORDER {
+            let (path, name) = shell_location(field);
+            if let Some(value) = read_string(HKEY_CURRENT_USER, path, name)? {
+                user.fields.insert(field, value);
+            }
+        }
+    }
+    let plan = operation.plan(&desired, &InstallInventory::User(user));
+    let outcome = plan.execute(&mut UserInstaller);
+    if !plan.steps().is_empty() {
+        // SAFETY: Association changes have no item payload.
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    }
+    Ok(outcome)
+}
+
+struct UserInstaller;
+
+impl InstallExecutor for UserInstaller {
+    fn scope(&self) -> InstallScope {
+        InstallScope::User
     }
 
-    if !config.is_custom_service_name() {
-        remove_tray_autostart()?;
+    fn apply(&mut self, step: InstallStep, desired: &InstallationSpec) -> Result<(), String> {
+        let path = match step {
+            InstallStep::RegisterShell(field) => {
+                let (path, name) = shell_location(field);
+                return write_string(HKEY_CURRENT_USER, path, name, &field.value(desired));
+            }
+            InstallStep::RemoveVerb => SHELL_VERB,
+            InstallStep::RemoveServer => SHELL_SERVER,
+            InstallStep::RemoveClass => SHELL_CLASS,
+            _ => return Err(format!("invalid user step: {step:?}")),
+        };
+        let subkey = encode_wide(path);
+        // SAFETY: Non-recursive removal of a product-specific HKCU key.
+        let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr())) };
+        if result != NO_ERROR && result != ERROR_FILE_NOT_FOUND {
+            return Err(format!("RegDeleteKeyW({path}): error {}", result.0));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Connects this process to the Windows Service Control Manager and runs

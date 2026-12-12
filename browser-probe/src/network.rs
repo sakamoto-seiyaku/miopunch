@@ -989,10 +989,7 @@ impl BrowserNetwork {
         let installed_relay = vec![crate::member_data::DATA_TRANSPORT_ID];
         let path_selector = configuration
             .path_selection
-            .selector_with_carriers(crate::path_selection::CarrierClasses::new(
-                installed_direct,
-                installed_relay,
-            ))
+            .browser_selector(installed_direct, installed_relay)
             .map_err(error)?;
         let congestion_control = configuration.congestion_control;
         let standby_policy = configuration.maintenance.clone();
@@ -1263,6 +1260,9 @@ impl BrowserNetwork {
     /// The promise owns its subscription, leaving the node available for other
     /// operations while the host waits for its next applied snapshot.
     pub fn observe_state(&self, after: String) -> Result<js_sys::Promise, JsValue> {
+        if self.lease.is_none() {
+            return Err(error("browser node disconnected"));
+        }
         let after = after.parse::<u64>().map_err(error)?;
         let mut updates = self.gate.subscribe();
         let gate = self.gate.clone();

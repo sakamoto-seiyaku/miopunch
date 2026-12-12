@@ -603,12 +603,7 @@ async fn a_mismatched_saved_generation_does_not_fetch_current_member_history() {
 
 #[tokio::test]
 async fn a_known_revoked_candidate_is_rejected_before_any_history_request() {
-    use miocube_native::management_auth::ManagementExtension;
-    use p2panda_auth::{
-        GroupsExtensionArgs,
-        group::{GroupAction, GroupMember},
-    };
-    use p2panda_core::{Hash, Header, SigningKey};
+    use miocube_native::daily_management::ManagementAction;
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
     let mut a = join(&mut b, &dir.path().join("a")).await;
@@ -619,29 +614,18 @@ async fn a_known_revoked_candidate_is_rejected_before_any_history_request() {
             .await
             .unwrap();
     }
-    let key = SigningKey::from_bytes(
-        &std::fs::read(dir.path().join("b/node.key"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
-    let removal = Header::<ManagementExtension>::builder()
-        .build(
-            &key,
-            ManagementExtension {
-                version: 1,
-                log_id: rand::random(),
-                group: GroupsExtensionArgs {
-                    group_id: b.status().anchor.root,
-                    action: GroupAction::Remove {
-                        member: GroupMember::Individual(c.status().node_id),
-                    },
-                    dependencies: vec![Hash::digest(history.last().unwrap().header())],
-                },
-            },
+    let mut session = b.begin_management_session();
+    let result = b
+        .manage(
+            &mut session,
+            ManagementAction::RemoveMember(c.status().node_id),
         )
-        .encode();
-    a.ingest_management_record(&removal, None).await.unwrap();
+        .await
+        .unwrap();
+    let removal = b.management_record(result.record).await.unwrap().unwrap();
+    a.ingest_management_record(removal.header(), removal.body())
+        .await
+        .unwrap();
     b.close().await;
     let (relay, url, config) = spawn_local_relay_config(true).await;
     configure(&[&a, &c], &config);

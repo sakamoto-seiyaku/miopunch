@@ -6,39 +6,33 @@ use iroh::endpoint::{
 };
 use iroh::{Endpoint, EndpointAddr};
 use miocube_native::admission_proof::{AdmissionScope, AdmissionSecret};
+use miocube_native::daily_management::ManagementAction;
 use miocube_native::genesis_recovery::{
     GenesisCredential, RECOVERY_ALPN, recover_control_client, serve_control_recovery,
 };
-use miocube_native::management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor};
+use miocube_native::management_auth::{ManagementAuth, NetworkAnchor, fixtures};
 use miocube_native::management_store::{ManagementRecord, ManagementStore};
-use p2panda_auth::group::{GroupAction, GroupMember};
-use p2panda_auth::{Access, GroupsExtensionArgs};
-use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
+use p2panda_auth::Access;
+use p2panda_core::{Hash, SigningKey};
 
-fn signed(
-    author: &SigningKey,
-    root: VerifyingKey,
-    action: GroupAction<VerifyingKey>,
-    dependencies: Vec<Hash>,
-    log_id: u8,
-) -> ManagementRecord {
-    ManagementRecord::new(
-        Header::<ManagementExtension>::builder()
-            .build(
-                author,
-                ManagementExtension {
-                    version: 1,
-                    log_id: [log_id; 16],
-                    group: GroupsExtensionArgs {
-                        group_id: root,
-                        action,
-                        dependencies,
-                    },
-                },
-            )
-            .encode(),
+fn initial_records(
+    root: &SigningKey,
+    admin: &SigningKey,
+    member: &SigningKey,
+    log: u8,
+) -> (NetworkAnchor, ManagementRecord, ManagementRecord) {
+    let (anchor, create) = fixtures::create(root, admin.verifying_key(), [log; 16], None);
+    let mut auth = ManagementAuth::new(anchor);
+    auth.accept(create.header()).unwrap();
+    let add = fixtures::author(
+        &auth,
+        admin,
+        ManagementAction::AddMember(member.verifying_key()),
         None,
-    )
+        [log + 1; 16],
+        None,
+    );
+    (anchor, create, add)
 }
 
 async fn pair(
@@ -96,38 +90,7 @@ async fn prepared_member() -> (
     let root = SigningKey::generate();
     let old_admin = SigningKey::generate();
     let ordinary = SigningKey::generate();
-    let create = signed(
-        &root,
-        root.verifying_key(),
-        GroupAction::Create {
-            initial_members: vec![
-                (
-                    GroupMember::Individual(root.verifying_key()),
-                    Access::manage(),
-                ),
-                (
-                    GroupMember::Individual(old_admin.verifying_key()),
-                    Access::manage(),
-                ),
-            ],
-        },
-        vec![],
-        1,
-    );
-    let anchor = NetworkAnchor {
-        root: root.verifying_key(),
-        genesis: Hash::digest(create.header()),
-    };
-    let add_ordinary = signed(
-        &old_admin,
-        anchor.root,
-        GroupAction::Add {
-            member: GroupMember::Individual(ordinary.verifying_key()),
-            access: Access::read(),
-        },
-        vec![anchor.genesis],
-        2,
-    );
+    let (anchor, create, add_ordinary) = initial_records(&root, &old_admin, &ordinary, 1);
     let path = tempfile::tempdir().unwrap();
     let mut store = ManagementStore::open(path.path().join("member.db"), anchor)
         .await
@@ -140,31 +103,21 @@ async fn prepared_member() -> (
 
 #[tokio::test]
 async fn recovery_delivers_originals_larger_than_one_history_frame() {
-    let (_dir, root, _, ordinary, anchor, mut store) = prepared_member().await;
+    let (_dir, root, admin, ordinary, anchor, mut store) = prepared_member().await;
+    let mut auth = fixtures::replay(anchor, &store.applied_records().await.unwrap());
     for value in 0..3 {
         let body = vec![value; 6 * 1024 * 1024];
-        let header = Header::builder()
-            .body(&body)
-            .build(
-                &root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: rand::random(),
-                    group: GroupsExtensionArgs {
-                        group_id: anchor.root,
-                        dependencies: store.tips(),
-                        action: GroupAction::Add {
-                            member: GroupMember::Individual(SigningKey::generate().verifying_key()),
-                            access: Access::read(),
-                        },
-                    },
-                },
-            )
-            .encode();
-        store
-            .ingest(&ManagementRecord::new(header, Some(&body)))
-            .await
+        let original = fixtures::author(
+            &auth,
+            &admin,
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+            None,
+            [value + 3; 16],
+            Some(&body),
+        );
+        auth.accept_record(original.header(), original.body())
             .unwrap();
+        store.ingest(&original).await.unwrap();
         store.apply_ready().await.unwrap();
     }
     let originals = store.applied_records().await.unwrap();
@@ -261,6 +214,7 @@ async fn pinned_root_credential_recovers_from_ordinary_member_without_secret_or_
             .nodes()
             .contains(&(old_admin.verifying_key(), Access::manage()))
     );
+    assert_eq!(reopened.applied_records().await.unwrap(), recovered.records);
     client_endpoint.close().await;
     server_endpoint.close().await;
 }
@@ -411,39 +365,9 @@ async fn same_root_alternate_create_cannot_replace_saved_network_history() {
     let (_old_path, root, _old_admin, ordinary, original_anchor, _original_store) =
         prepared_member().await;
     let alternate_admin = SigningKey::generate();
-    let alternate_create = signed(
-        &root,
-        original_anchor.root,
-        GroupAction::Create {
-            initial_members: vec![
-                (
-                    GroupMember::Individual(original_anchor.root),
-                    Access::manage(),
-                ),
-                (
-                    GroupMember::Individual(alternate_admin.verifying_key()),
-                    Access::manage(),
-                ),
-            ],
-        },
-        vec![],
-        7,
-    );
-    let alternate_anchor = NetworkAnchor {
-        root: original_anchor.root,
-        genesis: Hash::digest(alternate_create.header()),
-    };
+    let (alternate_anchor, alternate_create, add_ordinary) =
+        initial_records(&root, &alternate_admin, &ordinary, 7);
     assert_ne!(alternate_anchor.genesis, original_anchor.genesis);
-    let add_ordinary = signed(
-        &alternate_admin,
-        alternate_anchor.root,
-        GroupAction::Add {
-            member: GroupMember::Individual(ordinary.verifying_key()),
-            access: Access::read(),
-        },
-        vec![alternate_anchor.genesis],
-        8,
-    );
     let path = tempfile::tempdir().unwrap();
     let mut alternate_store =
         ManagementStore::open(path.path().join("alternate.db"), alternate_anchor)
@@ -494,14 +418,14 @@ async fn revoked_old_grant_cannot_be_replayed_as_a_completed_recovery() {
     client_endpoint.close().await;
     server_endpoint.close().await;
 
-    let removal = signed(
+    let auth = fixtures::replay(anchor, &recovered.records);
+    let removal = fixtures::author(
+        &auth,
         &root,
-        anchor.root,
-        GroupAction::Remove {
-            member: GroupMember::Individual(recovering.verifying_key()),
-        },
-        vec![recovered.grant_id],
-        9,
+        ManagementAction::RemoveMember(recovering.verifying_key()),
+        None,
+        [9; 16],
+        None,
     );
     store.ingest(&removal).await.unwrap();
     assert_eq!(store.apply_ready().await.unwrap(), 1);

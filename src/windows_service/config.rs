@@ -2,7 +2,6 @@
 
 use std::{
     ffi::OsStr,
-    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -10,17 +9,19 @@ use serde::{Deserialize, Serialize};
 
 use super::ipc::PipeRole;
 
-/// Default Windows SCM service name for production MioCube installations.
-pub const DEFAULT_SERVICE_NAME: &str = "MioCubeHostService";
+#[path = "install_plan.rs"]
+pub mod install_plan;
+
+use miocube_types::host_ipc::ServicePipe;
+pub use miocube_types::host_ipc::{
+    DEFAULT_SERVICE_NAME, MAX_SERVICE_NAME_LEN, sanitize_pipe_component, validate_service_name,
+};
 
 /// Fallback root used when `%PROGRAMDATA%` is unset or empty.
 pub const DEFAULT_PROGRAM_DATA_FALLBACK: &str = r"C:\ProgramData";
 
 /// Subdirectory created under `%PROGRAMDATA%` for machine-level service state.
 pub const DEFAULT_DATA_SUBDIR: &str = "MioCube";
-
-/// Maximum accepted ASCII length for a Windows SCM service name override.
-pub const MAX_SERVICE_NAME_LEN: usize = 64;
 
 /// Runtime mode for the single-binary Windows MioCube executable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,34 +65,8 @@ impl EffectiveOperator {
 // Persisted records may be edited outside the CLI. Accept the SID syntax
 // understood by the Windows operator setter; never grant a malformed value.
 fn checked_sid(sid: String) -> Result<String, String> {
-    let invalid = || "invalid Windows operator SID".to_owned();
-    let mut fields = sid.split('-');
-    if !fields.next().is_some_and(|p| p.eq_ignore_ascii_case("S")) || fields.next() != Some("1") {
-        return Err(invalid());
-    }
-    let authority = fields.next().ok_or_else(invalid)?;
-    let value = match authority
-        .strip_prefix("0x")
-        .or_else(|| authority.strip_prefix("0X"))
-    {
-        Some(hex) => u64::from_str_radix(hex, 16),
-        None => authority.parse(),
-    }
-    .map_err(|_| invalid())?;
-    if value >= 1u64 << 48 {
-        return Err(invalid());
-    }
-    let mut count = 0;
-    for field in fields {
-        if !field.bytes().all(|c| c.is_ascii_digit()) || field.parse::<u32>().is_err() {
-            return Err(invalid());
-        }
-        count += 1;
-    }
-    if !(1..=15).contains(&count) {
-        return Err(invalid());
-    }
-    Ok(sid)
+    miocube_types::host_ipc::operator_sid(&sid)
+        .map_err(|_| "invalid Windows operator SID".to_owned())
 }
 
 /// Read for each Windows request; on error pass no Operator SID to token classification.
@@ -116,90 +91,7 @@ pub fn resolve_effective_operator_sid(data_dir: &Path) -> Result<EffectiveOperat
     }
 }
 
-/// Existing includes partial state: only an open or recovery may use that directory.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum NodeDirectory {
-    Fresh { node_dir: PathBuf },
-    Existing { node_dir: PathBuf },
-}
-
-/// Select the nested identity first, but never let an empty nested directory
-/// hide a flat identity. Probing neither creates directories nor follows links.
-pub(crate) fn resolve_node_directory(data_dir: &Path) -> io::Result<NodeDirectory> {
-    let nested = data_dir.join("node");
-    let flat_state = has_node_markers(data_dir)?;
-    if has_node_markers(&nested)? {
-        Ok(NodeDirectory::Existing { node_dir: nested })
-    } else if flat_state {
-        Ok(NodeDirectory::Existing {
-            node_dir: data_dir.to_owned(),
-        })
-    } else {
-        Ok(NodeDirectory::Fresh { node_dir: nested })
-    }
-}
-
-fn has_node_markers(dir: &Path) -> io::Result<bool> {
-    let inspect_error = |err: io::Error| {
-        io::Error::new(
-            err.kind(),
-            format!("cannot inspect '{}': {err}", dir.display()),
-        )
-    };
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!("node state path '{}' is not a directory", dir.display()),
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(inspect_error(err)),
-    }
-
-    // Inspect names, not file contents: even a damaged marker is evidence
-    // of an identity. Service logs, config and the sibling HostLease are not.
-    const MARKERS: &[&str] = &[
-        "node.key",
-        "identity.key",
-        "network.anchor",
-        "anchor",
-        "management.db",
-        "management.sqlite",
-        "management.sqlite-wal",
-        "management.sqlite-shm",
-        "management.sqlite-journal",
-        "genesis.credential",
-        "admission.secret",
-        "admission.material",
-        "client.invitation",
-        "join.invitation",
-        "recovery.binding",
-        "client.recovery-save",
-        "device.operations",
-        "credential.custody",
-        "credential.custody-check",
-        "services.records",
-        "services.guest-invitation",
-        "resources.json",
-        "maintenance.contacts.json",
-        "device-names.json",
-        "migration-target",
-    ];
-    for entry in fs::read_dir(dir).map_err(inspect_error)? {
-        let name = entry.map_err(inspect_error)?.file_name();
-        let name = name.to_string_lossy().to_ascii_lowercase();
-        if MARKERS.contains(&name.as_str())
-            || name.starts_with("migration.")
-            || name.starts_with("replacement.")
-            || name.starts_with("rotation.material.")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+pub(crate) use crate::local_api::{NodeDirectory, resolve_node_directory};
 
 impl Default for ServiceConfig {
     fn default() -> Self {
@@ -255,26 +147,17 @@ impl ServiceConfig {
 
     /// Deterministic local Named Pipe path for the `SYSTEM`-only Desktop agent.
     pub fn agent_pipe_name(&self) -> String {
-        format!(
-            r"\\.\pipe\MioCube.Agent.{}",
-            sanitize_pipe_component(&self.service_name)
-        )
+        ServicePipe::Agent.path(&self.service_name)
     }
 
     /// Deterministic local Named Pipe path for the Session N User companion.
     pub fn user_pipe_name(&self) -> String {
-        format!(
-            r"\\.\pipe\MioCube.User.{}",
-            sanitize_pipe_component(&self.service_name)
-        )
+        ServicePipe::User.path(&self.service_name)
     }
 
     /// Deterministic local Named Pipe path for the separate console CLI.
     pub fn cli_pipe_name(&self) -> String {
-        format!(
-            r"\\.\pipe\MioCube.Cli.{}",
-            sanitize_pipe_component(&self.service_name)
-        )
+        ServicePipe::Cli.path(&self.service_name)
     }
 
     /// Returns the deterministic pipe name for the given [`PipeRole`].
@@ -355,53 +238,6 @@ pub fn default_data_dir_from(program_data: Option<&OsStr>) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_PROGRAM_DATA_FALLBACK));
     base.join(DEFAULT_DATA_SUBDIR)
-}
-
-/// Validates an SCM service name override.
-///
-/// Permits ASCII letters, digits, `-`, `_`, and `.`, starting with an
-/// alphanumeric byte, up to [`MAX_SERVICE_NAME_LEN`] characters.
-pub fn validate_service_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("service name must not be empty".to_owned());
-    }
-    if name.len() > MAX_SERVICE_NAME_LEN {
-        return Err(format!(
-            "service name exceeds {MAX_SERVICE_NAME_LEN} characters"
-        ));
-    }
-    let bytes = name.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() {
-        return Err("service name must start with an ASCII letter or digit".to_owned());
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(
-            "service name may only contain ASCII letters, digits, '-', '_', or '.'".to_owned(),
-        );
-    }
-    Ok(())
-}
-
-/// Sanitizes an arbitrary service name into a deterministic Named Pipe suffix.
-pub fn sanitize_pipe_component(service_name: &str) -> String {
-    let sanitized: String = service_name
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
-                byte as char
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        DEFAULT_SERVICE_NAME.to_owned()
-    } else {
-        sanitized
-    }
 }
 
 /// Quotes a single Windows command-line argument following Win32 `CommandLineToArgvW` rules.
@@ -499,7 +335,7 @@ pub use machine_data::reject_machine_state_output;
 
 #[cfg(windows)]
 pub(crate) use machine_data::{
-    create_protected_directory, create_protected_file, harden_protected_tree,
+    MachineDataGuard, create_protected_directory, create_protected_file, harden_protected_tree,
     is_protected_machine_path, prepare_machine_data, verify_replacement_source,
 };
 
@@ -1771,22 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_sanitizes_service_names() {
-        assert!(validate_service_name("MioCubeHostService").is_ok());
-        assert!(validate_service_name("MioCube-Test_1.2").is_ok());
-        assert!(validate_service_name("").is_err());
-        assert!(validate_service_name("-leading-dash").is_err());
-        assert!(validate_service_name("bad name").is_err());
-        assert!(validate_service_name(r"bad\slash").is_err());
-        assert!(validate_service_name("bad/slash").is_err());
-        assert!(validate_service_name(&"a".repeat(MAX_SERVICE_NAME_LEN + 1)).is_err());
-
-        assert_eq!(sanitize_pipe_component("MioCube Test/1"), "MioCube_Test_1");
-        assert_eq!(sanitize_pipe_component(""), DEFAULT_SERVICE_NAME);
-    }
-
-    #[test]
-    fn formats_windows_command_lines_with_spaces_quoted() {
+    fn formats_desktop_agent_command_with_spaces_quoted() {
         let cfg = ServiceConfig::new(
             Some("MioCubeTest".to_owned()),
             Some(PathBuf::from(r"C:\Program Files\MioCube Data")),
@@ -1794,16 +1615,8 @@ mod tests {
         .unwrap();
         let exe = Path::new(r"C:\Program Files\MioCube\MioCube-Onboarding.exe");
         assert_eq!(
-            cfg.service_command_line(exe),
-            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --service --service-name MioCubeTest --data-dir "C:\Program Files\MioCube Data""#
-        );
-        assert_eq!(
             cfg.desktop_agent_command_line(exe),
             r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --desktop-agent --service-name MioCubeTest --data-dir "C:\Program Files\MioCube Data""#
-        );
-        assert_eq!(
-            ServiceConfig::tray_autostart_command_line(exe),
-            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#
         );
     }
 

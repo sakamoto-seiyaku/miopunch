@@ -769,13 +769,7 @@ private class StreamDecoder(
                     }
                     // Reuse the one direct buffer. Do not retain deltas or grow a second mailbox.
                     EVENT_VIDEO -> if (current != null && isCurrent(current)) video(current)
-                    EVENT_EPOCH_RESET -> {
-                        val reset = meta[0]
-                        if (reset != 0L && (epoch == 0L || java.lang.Long.compareUnsigned(reset, epoch) > 0)) {
-                            epoch = reset
-                            resetDecoder()
-                        }
-                    }
+                    EVENT_EPOCH_RESET -> beginEpoch()
                     EVENT_AUDIO, EVENT_AUDIO_RESET -> Unit // Phase 1A is a video-only viewer.
                     else -> { end("远程桌面发出了无法识别的事件。"); return }
                 }
@@ -793,32 +787,35 @@ private class StreamDecoder(
         }
     }
 
-    private fun video(current: Target) {
-        val frameEpoch = meta[0]
-        if (frameEpoch == 0L || (epoch != 0L && java.lang.Long.compareUnsigned(frameEpoch, epoch) < 0)) return
+    // The Rust mailbox publishes the initial format and every replacement before its frames.
+    private fun beginEpoch() {
+        val next = meta[0]
+        if (next == 0L || java.lang.Long.compareUnsigned(next, epoch) <= 0) return
         val codecId = meta[4].toInt()
-        val frameWidth = meta[5]
-        val frameHeight = meta[6]
+        if (codecId !in CODEC_H264..CODEC_HEVC || meta[5] !in 2L..1920L || meta[6] !in 2L..1080L) {
+            throw UnsupportedVideo()
+        }
+        val newWidth = meta[5].toInt()
+        val newHeight = meta[6].toInt()
+        val changed = codecId != formatCodec || newWidth != width || newHeight != height
+        epoch = next
+        formatCodec = codecId
+        width = newWidth
+        height = newHeight
+        resetDecoder()
+        if (changed) main.post { if (!closing) onFormat(codecId, newWidth, newHeight) }
+    }
+
+    private fun video(current: Target) {
+        if (epoch == 0L || meta[0] != epoch) return
+        if (meta[4].toInt() != formatCodec || meta[5].toInt() != width || meta[6].toInt() != height) {
+            throw UnsupportedVideo()
+        }
         val length = meta[7]
-        if (frameWidth !in 2L..3840L || frameHeight !in 2L..2160L || length !in 1L..MAX_FRAME_BYTES.toLong()) {
+        if (length !in 1L..MAX_FRAME_BYTES.toLong()) {
             recover(current)
             return
         }
-        if (codecId !in CODEC_H264..CODEC_HEVC) throw UnsupportedVideo()
-        if (frameEpoch != epoch || codecId != formatCodec || frameWidth.toInt() != width || frameHeight.toInt() != height) {
-            val changed = codecId != formatCodec || frameWidth.toInt() != width || frameHeight.toInt() != height
-            epoch = frameEpoch
-            formatCodec = codecId
-            width = frameWidth.toInt()
-            height = frameHeight.toInt()
-            resetDecoder()
-            if (changed) {
-                val newWidth = width
-                val newHeight = height
-                main.post { if (!closing) onFormat(codecId, newWidth, newHeight) }
-            }
-        }
-
         val randomAccess = meta[3] and 1L != 0L
         payload.limit(length.toInt())
         payload.position(0)

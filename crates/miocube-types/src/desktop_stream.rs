@@ -19,13 +19,41 @@ pub enum Codec {
     Av1 = 3,
 }
 
+/// Inline diagnostic for the by-value host status snapshot. Never used to
+/// select a codec or qualify hardware. The capture adapter reports up to 64 bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum EncoderBackend {
-    Amf = 1,
-    Nvenc = 2,
-    Qsv = 3,
+#[serde(from = "String", into = "String")]
+pub struct EncoderLabel {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl EncoderLabel {
+    pub fn new(name: &str) -> Self {
+        let mut bytes = [0; 64];
+        let name = &name[..name.floor_char_boundary(bytes.len())];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Self {
+            bytes,
+            len: name.len() as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("stored UTF-8 label")
+    }
+}
+
+impl From<String> for EncoderLabel {
+    fn from(name: String) -> Self {
+        Self::new(&name)
+    }
+}
+
+impl From<EncoderLabel> for String {
+    fn from(label: EncoderLabel) -> Self {
+        label.as_str().to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -326,31 +354,6 @@ pub enum CtrlAltDelOutcome {
     Unavailable,
 }
 
-impl EncoderBackend {
-    pub fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Amf),
-            2 => Some(Self::Nvenc),
-            3 => Some(Self::Qsv),
-            _ => None,
-        }
-    }
-
-    pub fn implementation_name(self, codec: Codec) -> &'static str {
-        match (self, codec) {
-            (Self::Amf, Codec::H264) => "h264_amf",
-            (Self::Amf, Codec::Hevc) => "hevc_amf",
-            (Self::Amf, Codec::Av1) => "av1_amf",
-            (Self::Nvenc, Codec::H264) => "h264_nvenc",
-            (Self::Nvenc, Codec::Hevc) => "hevc_nvenc",
-            (Self::Nvenc, Codec::Av1) => "av1_nvenc",
-            (Self::Qsv, Codec::H264) => "h264_qsv",
-            (Self::Qsv, Codec::Hevc) => "hevc_qsv",
-            (Self::Qsv, Codec::Av1) => "av1_qsv",
-        }
-    }
-}
-
 impl Codec {
     pub fn from_wire(value: u8) -> Option<Self> {
         match value {
@@ -366,28 +369,6 @@ impl Codec {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
-        }
-    }
-
-    pub fn hardware_encoder_name(self) -> &'static str {
-        EncoderBackend::Amf.implementation_name(self)
-    }
-
-    pub fn hardware_encoder_backend(self, implementation: &str) -> Option<EncoderBackend> {
-        [
-            EncoderBackend::Amf,
-            EncoderBackend::Nvenc,
-            EncoderBackend::Qsv,
-        ]
-        .into_iter()
-        .find(|backend| backend.implementation_name(self) == implementation)
-    }
-
-    pub fn hardware_decoder_name(self) -> &'static str {
-        match self {
-            Self::H264 => "h264/d3d11va",
-            Self::Hevc => "hevc/d3d11va",
-            Self::Av1 => "av1/d3d11va",
         }
     }
 }
@@ -618,8 +599,9 @@ pub struct ViewerStatus {
     pub phase: ViewerPhase,
     pub codec: Option<Codec>,
     pub encoder: Option<Codec>,
-    pub encoder_backend: Option<EncoderBackend>,
+    pub encoder_name: Option<String>,
     pub decoder: Option<Codec>,
+    pub decoder_name: Option<String>,
     pub fps: usize,
     pub kbps: usize,
     pub decode_present_ms: Option<u64>,
@@ -665,8 +647,9 @@ impl Default for ViewerStatus {
             phase: ViewerPhase::default(),
             codec: None,
             encoder: None,
-            encoder_backend: None,
+            encoder_name: None,
             decoder: None,
+            decoder_name: None,
             fps: 0,
             kbps: 0,
             decode_present_ms: None,
@@ -689,12 +672,6 @@ impl Default for ViewerStatus {
             audio_volume_percent: 100,
             ctrl_alt_del_feedback: None,
         }
-    }
-}
-
-impl ViewerStatus {
-    pub fn encoder_name(&self) -> Option<&'static str> {
-        Some(self.encoder_backend?.implementation_name(self.encoder?))
     }
 }
 
@@ -817,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_status_starts_closed_and_names_only_a_known_encoder() {
+    fn viewer_status_keeps_codec_independent_of_encoder_diagnostics() {
         let mut status = ViewerStatus::default();
         assert_eq!(status.phase, ViewerPhase::Closed);
         assert_eq!(status.displays, DisplayTopology::default());
@@ -826,14 +803,23 @@ mod tests {
         assert_eq!(status.audio_volume_percent, 100);
         assert_eq!(status.last_issue_at, None);
         assert_eq!(status.ctrl_alt_del_feedback, None);
-        assert_eq!(status.encoder_name(), None);
-
-        status.encoder_backend = Some(EncoderBackend::Nvenc);
-        assert_eq!(status.encoder_name(), None);
-        status.encoder_backend = None;
+        assert_eq!(status.encoder_name, None);
         status.encoder = Some(Codec::Hevc);
-        assert_eq!(status.encoder_name(), None);
-        status.encoder_backend = Some(EncoderBackend::Nvenc);
-        assert_eq!(status.encoder_name(), Some("hevc_nvenc"));
+        assert_eq!(status.encoder_name, None);
+        status.encoder_name = Some("custom-encoder".into());
+        assert_eq!(status.encoder, Some(Codec::Hevc));
+    }
+
+    #[test]
+    fn host_encoder_label_is_utf8_text_in_status_snapshots() {
+        let name = format!("{}设备", "a".repeat(60));
+        let label = EncoderLabel::new(&name);
+        assert_eq!(label.as_str(), &name[..63]);
+        let text = serde_json::to_string(&label).unwrap();
+        assert_eq!(
+            serde_json::from_str::<String>(&text).unwrap(),
+            label.as_str()
+        );
+        assert_eq!(serde_json::from_str::<EncoderLabel>(&text).unwrap(), label);
     }
 }

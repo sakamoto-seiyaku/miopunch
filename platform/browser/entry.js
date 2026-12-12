@@ -12,8 +12,14 @@ let lastFileSnapshot;
 let lastState = { active: false };
 let lastStatusText;
 
-function serialize(operation) {
-  const result = lifecycle.then(operation);
+// Only lifecycle and enable_files take a mutable WASM borrow. Shared file
+// calls can run together, but must release their borrows before close/free.
+const fileCalls = new Set();
+function exclusive(operation) {
+  const result = lifecycle.then(async () => {
+    await Promise.allSettled(fileCalls);
+    return operation();
+  });
   lifecycle = result.catch(() => {});
   return result;
 }
@@ -38,6 +44,18 @@ function refreshSnapshot() {
     status.textContent = text;
   }
   return snapshot();
+}
+
+async function observe(owner) {
+  let cursor = JSON.parse(owner.state_snapshot()).cursor;
+  while (owner === node) {
+    // The Rust promise owns the subscription, not a borrow of BrowserNetwork.
+    const update = JSON.parse(await owner.observe_state(cursor));
+    await lifecycle;
+    if (owner !== node) return;
+    cursor = update.cursor;
+    refreshSnapshot();
+  }
 }
 
 function display() {
@@ -75,7 +93,7 @@ function displayFiles() {
   const snapshot = node.file_status();
   const {enabled, tasks} = JSON.parse(snapshot);
   const needsFastRefresh = tasks.some(task => ['preparing', 'transferring', 'saving', 'checking_result', 'cancelling'].includes(task.state));
-  fileRefresh = setTimeout(() => serialize(display), needsFastRefresh ? 400 : 1500);
+  fileRefresh = setTimeout(() => lifecycle.then(display), needsFastRefresh ? 400 : 1500);
   if (snapshot === lastFileSnapshot) return;
   lastFileSnapshot = snapshot;
   fileList.replaceChildren();
@@ -131,14 +149,20 @@ function appendFileAction(row, label, action) {
   row.append(' ', button);
 }
 
-function fileAction(action) {
+function fileAction(action, mutable = false) {
   const owner = node;
   fileMessage.textContent = '';
-  return serialize(async () => {
-    if (owner !== node || !node) return;
-    try { await action(node); }
+  const run = async () => {
+    if (owner !== node || !owner) return;
+    try { await action(owner); }
     catch (error) { fileMessage.textContent = taskErrors[String(error)] || String(error); }
     display();
+  };
+  if (mutable) return exclusive(run);
+  return lifecycle.then(() => {
+    const call = run();
+    fileCalls.add(call);
+    return call.finally(() => fileCalls.delete(call));
   });
 }
 
@@ -155,7 +179,7 @@ const ready = (async () => {
 })();
 
 function start(mode, configuration = {}, invitation) {
-  return serialize(async () => {
+  return exclusive(async () => {
     await ready;
     if (node) throw new Error('This page already owns a node.');
     const config = JSON.stringify(configuration);
@@ -166,12 +190,14 @@ function start(mode, configuration = {}, invitation) {
       case 'guest': node = await BrowserNetwork.join_guest(config, invitation); break;
       default: throw new Error('Unknown node start mode.');
     }
+    const owner = node;
+    observe(owner).catch(error => { if (node === owner) failure(error); });
     return display();
   });
 }
 
 function close() {
-  return serialize(async () => {
+  return exclusive(async () => {
     if (node) {
       clearTimeout(fileRefresh);
       const closing = node;
@@ -209,6 +235,6 @@ const failure = error => {
 };
 document.querySelector('#open').onclick = () => start('open').catch(failure);
 document.querySelector('#close').onclick = () => close().catch(failure);
-document.querySelector('#refresh-files').onclick = () => serialize(display);
-enableFiles.onclick = () => fileAction(network => network.enable_files());
+document.querySelector('#refresh-files').onclick = () => lifecycle.then(display);
+enableFiles.onclick = () => fileAction(network => network.enable_files(), true);
 ready.catch(failure);

@@ -1,11 +1,9 @@
 use std::process::Command;
 
-use miocube_native::management_auth::ManagementExtension;
+use miocube_native::management_auth::fixtures;
 use miocube_native::native_network::{NativeNetwork, NodeError};
 use p2panda_auth::Access;
-use p2panda_auth::GroupsExtensionArgs;
-use p2panda_auth::group::{GroupAction, GroupMember};
-use p2panda_core::{Hash, Header, SigningKey};
+use p2panda_core::{Header, SigningKey};
 
 fn cli(args: &[&str]) -> std::process::Output {
     Command::new(test_cli::executable())
@@ -87,6 +85,11 @@ async fn new_credential_is_new_network_and_secrets_are_not_status() {
     let second = dir.path().join("second");
     let first_node = NativeNetwork::create(&first).await.unwrap();
     let first_status = first_node.status();
+    let original = first_node
+        .management_record(first_status.anchor.genesis)
+        .await
+        .unwrap()
+        .unwrap();
     first_node.close().await;
     let second_node = NativeNetwork::create(&second).await.unwrap();
     assert_ne!(first_status.anchor.root, second_node.status().anchor.root);
@@ -102,6 +105,12 @@ async fn new_credential_is_new_network_and_secrets_are_not_status() {
     let credential = std::fs::read(first.join("genesis.credential")).unwrap();
     let secret = std::fs::read(first.join("admission.secret")).unwrap();
     assert_eq!(&credential[32..], first_status.anchor.genesis.as_bytes());
+    let root = SigningKey::from_bytes(&credential[..32].try_into().unwrap());
+    let signed = original.verify_complete(first_status.anchor).unwrap();
+    let (anchor, expected) =
+        fixtures::create(&root, first_status.node_id, signed.extensions.log_id, None);
+    assert_eq!(first_status.anchor, anchor);
+    assert_eq!(original, expected);
     assert!(!status.contains(&hex::encode(&credential[..32])));
     assert!(!status.contains(&hex::encode(secret)));
     #[cfg(unix)]
@@ -142,31 +151,10 @@ async fn wrong_root_and_alternate_create_cannot_replace_pinned_network() {
     std::fs::write(&credential_path, &original).unwrap();
     let root = SigningKey::from_bytes(&original[..32].try_into().unwrap());
     let alternate_admin = SigningKey::generate();
-    let alternate_create = Header::<ManagementExtension>::builder()
-        .build(
-            &root,
-            ManagementExtension {
-                version: 1,
-                log_id: [77; 16],
-                group: GroupsExtensionArgs {
-                    group_id: anchor.root,
-                    action: GroupAction::Create {
-                        initial_members: vec![
-                            (GroupMember::Individual(anchor.root), Access::manage()),
-                            (
-                                GroupMember::Individual(alternate_admin.verifying_key()),
-                                Access::manage(),
-                            ),
-                        ],
-                    },
-                    dependencies: vec![],
-                },
-            },
-        )
-        .encode();
-    let alternate_hash = Hash::digest(&alternate_create);
+    let (other, alternate_create) =
+        fixtures::create(&root, alternate_admin.verifying_key(), [77; 16], None);
     let mut alternate = original.clone();
-    alternate[32..].copy_from_slice(alternate_hash.as_bytes());
+    alternate[32..].copy_from_slice(other.genesis.as_bytes());
     std::fs::write(&credential_path, alternate).unwrap();
     assert!(matches!(
         NativeNetwork::open(&path).await,
@@ -176,7 +164,7 @@ async fn wrong_root_and_alternate_create_cannot_replace_pinned_network() {
     let mut network = NativeNetwork::open(&path).await.unwrap();
     assert!(matches!(
         network
-            .ingest_management_record(&alternate_create, None)
+            .ingest_management_record(alternate_create.header(), alternate_create.body())
             .await,
         Err(NodeError::NotApplied)
     ));

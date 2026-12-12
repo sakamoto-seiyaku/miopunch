@@ -1,4 +1,5 @@
 //! Android's bounded decoder mailbox and adapter to the v2 desktop viewer.
+use miocube_types::desktop_stream::Codec;
 use std::collections::VecDeque;
 
 const VIDEO_FRAME: i32 = 1;
@@ -15,7 +16,7 @@ const AUDIO_LIMIT: usize = 4;
 #[derive(Clone, Copy)]
 struct VideoFormat {
     epoch: u64,
-    codec: u8,
+    codec: Codec,
     width: u32,
     height: u32,
 }
@@ -27,7 +28,7 @@ impl VideoFormat {
             0,
             0,
             0,
-            self.codec.into(),
+            self.codec as i64,
             self.width.into(),
             self.height.into(),
             0,
@@ -145,7 +146,7 @@ mod transport {
     #[cfg(target_os = "android")]
     use miocube_native::{
         desktop_stream::{
-            AudioStreamReceiver, Codec, EncodeResolutionCap, StreamIssue, StreamSettings, Viewer,
+            AudioStreamReceiver, EncodeResolutionCap, StreamIssue, StreamSettings, Viewer,
             ViewerAudioEvent, ViewerInput, ViewerMediaEvent, ViewerVideo, stream_issue_from_error,
         },
         native_client::{EndpointId, NativeClient},
@@ -214,7 +215,7 @@ mod transport {
             let (width, height) = viewer.frame_size();
             let format = VideoFormat {
                 epoch: viewer.initial_media_epoch(),
-                codec: viewer.codec() as u8,
+                codec: viewer.codec(),
                 width,
                 height,
             };
@@ -575,7 +576,7 @@ mod transport {
                         let (width, height) = video.frame_size();
                         let format = VideoFormat {
                             epoch: media_epoch,
-                            codec: video.codec() as u8,
+                            codec: video.codec(),
                             width,
                             height,
                         };
@@ -612,7 +613,7 @@ mod transport {
                         }
                         state.mailbox.reset_video(VideoFormat {
                             epoch: media_epoch,
-                            codec: codec as u8,
+                            codec,
                             width,
                             height,
                         });
@@ -787,7 +788,7 @@ mod transport {
 
         const FORMAT: VideoFormat = VideoFormat {
             epoch: 5,
-            codec: 1,
+            codec: Codec::H264,
             width: 1920,
             height: 1080,
         };
@@ -988,7 +989,7 @@ mod tests {
 
     const FORMAT: VideoFormat = VideoFormat {
         epoch: 5,
-        codec: 2,
+        codec: Codec::Hevc,
         width: 1920,
         height: 1080,
     };

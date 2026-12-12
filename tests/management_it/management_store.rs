@@ -1,5 +1,6 @@
+use miocube_native::daily_management::ManagementAction;
 use miocube_native::management_auth::{
-    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor,
+    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, fixtures,
 };
 use miocube_native::management_store::{ManagementRecord, ManagementStore, StoreError};
 use p2panda_auth::group::{GroupAction, GroupMember};
@@ -8,79 +9,32 @@ use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
 use std::process::Command;
 use std::str::FromStr;
 
-fn create(root: &SigningKey, admin: &SigningKey, body: Option<&[u8]>) -> ManagementRecord {
-    let mut builder = Header::<ManagementExtension>::builder();
-    if let Some(body) = body {
-        builder = builder.body(body);
-    }
-    let header = builder
-        .build(
-            root,
-            ManagementExtension {
-                version: 1,
-                log_id: [1; 16],
-                group: GroupsExtensionArgs {
-                    group_id: root.verifying_key(),
-                    action: GroupAction::Create {
-                        initial_members: vec![
-                            (
-                                GroupMember::Individual(root.verifying_key()),
-                                Access::manage(),
-                            ),
-                            (
-                                GroupMember::Individual(admin.verifying_key()),
-                                Access::manage(),
-                            ),
-                        ],
-                    },
-                    dependencies: vec![],
-                },
-            },
-        )
-        .encode();
-    ManagementRecord::new(header, body)
-}
-
-fn anchor(root: &SigningKey, record: &ManagementRecord) -> NetworkAnchor {
-    NetworkAnchor {
-        root: root.verifying_key(),
-        genesis: Hash::digest(record.header()),
-    }
-}
-
 fn add_member(
+    auth: &ManagementAuth,
     admin: &SigningKey,
-    root: VerifyingKey,
     member: &SigningKey,
-    dependency: Hash,
+    log: u8,
 ) -> ManagementRecord {
-    let header = Header::<ManagementExtension>::builder()
-        .body(b"approval evidence")
-        .build(
-            admin,
-            ManagementExtension {
-                version: 1,
-                log_id: [2; 16],
-                group: GroupsExtensionArgs {
-                    group_id: root,
-                    action: GroupAction::Add {
-                        member: GroupMember::Individual(member.verifying_key()),
-                        access: Access::read(),
-                    },
-                    dependencies: vec![dependency],
-                },
-            },
-        )
-        .encode();
-    ManagementRecord::new(header, Some(b"approval evidence"))
+    fixtures::author(
+        auth,
+        admin,
+        ManagementAction::AddMember(member.verifying_key()),
+        None,
+        [log; 16],
+        Some(b"approval evidence"),
+    )
 }
 
 #[tokio::test]
 async fn full_signed_record_survives_process_restart_with_body_intact() {
     let root = SigningKey::generate();
     let admin = SigningKey::generate();
-    let record = create(&root, &admin, Some(b"management attachment"));
-    let anchor = anchor(&root, &record);
+    let (anchor, record) = fixtures::create(
+        &root,
+        admin.verifying_key(),
+        [1; 16],
+        Some(b"management attachment"),
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("records.sqlite");
 
@@ -154,8 +108,12 @@ fn write_record_in_child_process() {
 async fn missing_body_does_not_claim_hash_before_complete_retransmission() {
     let root = SigningKey::generate();
     let admin = SigningKey::generate();
-    let record = create(&root, &admin, Some(b"required body"));
-    let anchor = anchor(&root, &record);
+    let (anchor, record) = fixtures::create(
+        &root,
+        admin.verifying_key(),
+        [1; 16],
+        Some(b"required body"),
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("records.sqlite");
     let missing = ManagementRecord::new(record.header().to_vec(), None);
@@ -184,8 +142,7 @@ async fn missing_body_does_not_claim_hash_before_complete_retransmission() {
 async fn no_body_management_record_is_applied_and_saved() {
     let root = SigningKey::generate();
     let admin = SigningKey::generate();
-    let record = create(&root, &admin, None);
-    let anchor = anchor(&root, &record);
+    let (anchor, record) = fixtures::create(&root, admin.verifying_key(), [1; 16], None);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("records.sqlite");
 
@@ -202,24 +159,22 @@ async fn no_body_management_record_is_applied_and_saved() {
 
 #[tokio::test]
 async fn out_of_order_and_duplicate_ingest_converges_after_restart() {
-    let root = SigningKey::generate();
-    let admin = SigningKey::generate();
-    let member = SigningKey::generate();
-    let genesis = create(&root, &admin, None);
-    let anchor = anchor(&root, &genesis);
-    let add = add_member(&admin, anchor.root, &member, anchor.genesis);
+    let (anchor, originals) = fixtures::fixed_history();
+    let genesis = &originals[0];
+    let add = &originals[1];
+    let member = SigningKey::from_bytes(&[13; 32]);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("records.sqlite");
 
     let mut store = ManagementStore::open(&path, anchor).await.unwrap();
-    let add_id = store.ingest(&add).await.unwrap();
+    let add_id = store.ingest(add).await.unwrap();
     assert_eq!(store.apply_ready().await.unwrap(), 0);
     assert_eq!(store.get_record(add_id).await.unwrap(), None);
     store.close().await;
 
     let mut restarted = ManagementStore::open(&path, anchor).await.unwrap();
-    assert_eq!(restarted.ingest(&add).await.unwrap(), add_id);
-    restarted.ingest(&genesis).await.unwrap();
+    assert_eq!(restarted.ingest(add).await.unwrap(), add_id);
+    restarted.ingest(genesis).await.unwrap();
     assert_eq!(restarted.apply_ready().await.unwrap(), 2);
     assert_eq!(restarted.apply_ready().await.unwrap(), 0);
     assert_eq!(restarted.applied_count(), 2);
@@ -233,7 +188,12 @@ async fn out_of_order_and_duplicate_ingest_converges_after_restart() {
 
     let reopened = ManagementStore::open(&path, anchor).await.unwrap();
     assert_eq!(reopened.applied_count(), 2);
-    assert_eq!(reopened.get_record(add_id).await.unwrap(), Some(add));
+    assert_eq!(reopened.tips(), vec![add_id]);
+    assert_eq!(reopened.applied_records().await.unwrap(), originals[..2]);
+    assert_eq!(
+        reopened.get_record(add_id).await.unwrap(),
+        Some(add.clone())
+    );
     reopened.close().await;
 }
 
@@ -242,9 +202,8 @@ async fn rejected_signed_record_does_not_block_later_valid_history() {
     let root = SigningKey::generate();
     let admin = SigningKey::generate();
     let other = SigningKey::generate();
-    let genesis = create(&root, &admin, None);
-    let alternate = create(&root, &other, None);
-    let anchor = anchor(&root, &genesis);
+    let (anchor, genesis) = fixtures::create(&root, admin.verifying_key(), [1; 16], None);
+    let (_, alternate) = fixtures::create(&root, other.verifying_key(), [1; 16], None);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("records.sqlite");
 
@@ -271,8 +230,7 @@ async fn policy_and_group_rejections_are_quarantined_across_reopen() {
     let stranger = SigningKey::generate();
     let candidate = SigningKey::generate();
     let valid_member = SigningKey::generate();
-    let genesis = create(&root, &admin, None);
-    let anchor = anchor(&root, &genesis);
+    let (anchor, genesis) = fixtures::create(&root, admin.verifying_key(), [1; 16], None);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("checked-errors.sqlite");
     let mut store = ManagementStore::open(&path, anchor).await.unwrap();
@@ -343,7 +301,7 @@ async fn policy_and_group_rejections_are_quarantined_across_reopen() {
     let mut reopened = ManagementStore::open(&path, anchor).await.unwrap();
     reopened.ingest(&policy).await.unwrap();
     reopened.ingest(&group).await.unwrap();
-    let valid = add_member(&admin, anchor.root, &valid_member, create_id);
+    let valid = add_member(&verifier, &admin, &valid_member, 2);
     let valid_id = reopened.ingest(&valid).await.unwrap();
     assert_eq!(reopened.apply_ready().await.unwrap(), 1);
     assert_eq!(reopened.applied_count(), 2);
@@ -375,11 +333,12 @@ async fn failed_append_preserves_live_view_and_waiting_child_until_retry() {
     let admin = SigningKey::generate();
     let member = SigningKey::generate();
     let child_member = SigningKey::generate();
-    let genesis = create(&root, &admin, None);
-    let anchor = anchor(&root, &genesis);
-    let parent = add_member(&admin, anchor.root, &member, anchor.genesis);
-    let parent_id = Hash::digest(parent.header());
-    let child = add_member(&root, anchor.root, &child_member, parent_id);
+    let (anchor, genesis) = fixtures::create(&root, admin.verifying_key(), [1; 16], None);
+    let mut auth = ManagementAuth::new(anchor);
+    auth.accept(genesis.header()).unwrap();
+    let parent = add_member(&auth, &admin, &member, 2);
+    let parent_id = auth.accept_record(parent.header(), parent.body()).unwrap();
+    let child = add_member(&auth, &admin, &child_member, 3);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("rollback.sqlite");
     let mut store = ManagementStore::open(&path, anchor).await.unwrap();

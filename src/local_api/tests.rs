@@ -7,6 +7,7 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::*;
+use crate::windows_service::LeaseRegistry;
 
 #[tokio::test]
 async fn local_api_refuses_onboarding_over_flat_residue_and_reports_inspection_errors() {
@@ -347,7 +348,9 @@ fn virtual_network_privileges_follow_the_command_and_its_target() {
                 LocalApiHostMode::UnixDaemon,
                 LocalApiHostMode::WindowsService,
             ] {
-                let result = authorize(host, tier, &request).and_then(|()| target());
+                let result = LocalControl { host }
+                    .authorize(tier, request.clone())
+                    .and_then(|_| target());
                 assert_eq!(
                     result.err().map(|failure| failure.0),
                     (!allowed).then_some(Code::PermissionDenied),
@@ -543,7 +546,8 @@ async fn per_request_authentication_and_privilege_boundaries() {
         }
     });
     let groups = [READS, OPERATIONS, ADMINISTRATION];
-    for current in 0..3 {
+    let tiers = [0, 1, 2, 0];
+    for current in tiers {
         tier.store(current, Ordering::Relaxed);
         for (required, group) in groups.iter().enumerate() {
             for request in *group {
@@ -565,7 +569,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
     }
     assert_eq!(
         calls.load(Ordering::Relaxed),
-        3 * groups.iter().map(|g| g.len()).sum::<usize>()
+        tiers.len() * groups.iter().map(|g| g.len()).sum::<usize>()
     );
     drop(client);
     finish(task).await;
@@ -1978,12 +1982,12 @@ impl LocalApiHostHooks for FileHost {
 
     fn send_cli_staged_file<'a>(
         &'a self,
-        target: NodeAddress,
+        target: NodeId,
         relative_name: &'a str,
         staged_path: &'a Path,
     ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
         Some(Box::pin(async move {
-            assert_eq!(target.id, commands::endpoint(self.expected_peer).unwrap());
+            assert_eq!(target, self.expected_peer);
             assert_eq!(relative_name, "upload.bin");
             let bytes = tokio::fs::read(staged_path).await.unwrap();
             let receipt = receipt(rand::random::<u128>().to_string(), &bytes, relative_name);
@@ -2124,9 +2128,9 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
             panic!("upload did not open: {opened:?}");
         };
         if !bytes.is_empty() {
-            let mut frame = vec![crate::windows_service::BinaryChannelKind::LocalApiStream as u8];
+            let mut frame = vec![local_frame::BinaryChannelKind::LocalApiStream as u8];
             frame.extend_from_slice(bytes);
-            crate::windows_service::write_raw_frame(&mut pipe, FrameKind::BinaryPayload, &frame)
+            local_frame::write_raw_frame(&mut pipe, FrameKind::BinaryPayload, &frame)
                 .await
                 .unwrap();
         }
@@ -2170,7 +2174,7 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         assert_eq!(kind, FrameKind::BinaryPayload);
         assert_eq!(
             body[0],
-            crate::windows_service::BinaryChannelKind::LocalApiStream as u8
+            local_frame::BinaryChannelKind::LocalApiStream as u8
         );
         received.extend_from_slice(&body[1..]);
     }

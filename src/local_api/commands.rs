@@ -17,15 +17,15 @@ use crate::{
     daily_management::ManagementAction,
     device_operation::DeviceAction,
     forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
-    native_client::DeviceAlias,
+    native_client::{DeviceAlias, ViewScope},
     native_forwarding::ServeEdit,
     netcheck::{
         self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
         ObservedEndpoint, ProbeFuture,
     },
+    protocol_types::{format_admission_request_id, join_request_dto, member_role},
     service_policy::{self, PolicyError, Service},
     virtual_network::VirtualNetworkError,
-    windows_service::user_protocol::format_admission_request_id,
 };
 
 use super::*;
@@ -59,12 +59,12 @@ impl NetcheckProbe for HostProbe {
 impl LocalApiServer {
     pub(super) async fn dispatch(
         &self,
-        tier: LocalApiAccessTier,
-        request: &Request,
+        grant: Grant,
         request_id: u64,
         events: Option<&mpsc::Sender<LocalApiEvent>>,
     ) -> ApiResult {
-        authorize(self.host_mode, tier, request)?;
+        let Grant { tier, request } = grant;
+        let request = &request;
         if let Some(hooks) = &self.host_hooks {
             match request {
                 Request::Init { .. }
@@ -195,7 +195,7 @@ impl LocalApiServer {
         let client = &active.client;
         match request {
             Request::Peers => Ok(Response::Peers {
-                peers: peers(client).await,
+                peers: peers(client).await?,
             }),
             Request::PeerPing { peer, count } => {
                 if !(1..=10).contains(count) {
@@ -341,27 +341,16 @@ impl LocalApiServer {
                 })
             }
             Request::ListRequests => {
-                // A read-only query does not invoke NativeClient::requests(),
-                // which also rolls forward pending durable admission commits.
-                let runtime = client.runtime();
-                let node = runtime.node.lock().await;
-                let requests = node
-                    .store
-                    .pending_admissions()
+                let snapshot = client
+                    .membership_view(ViewScope::PendingAdmissions)
                     .await
                     .map_err(|_| error(Code::Internal, "could not read pending requests"))?;
                 Ok(Response::Requests {
-                    requests: requests
+                    requests: snapshot
+                        .view
+                        .pending_admissions
                         .into_iter()
-                        .map(|request| ServiceJoinRequestDto {
-                            applicant: request.applicant.to_string(),
-                            name: node
-                                .device_naming
-                                .names
-                                .name(request.applicant)
-                                .map(str::to_owned),
-                            id: format_admission_request_id(&request),
-                        })
+                        .map(join_request_dto)
                         .collect(),
                 })
             }
@@ -415,7 +404,7 @@ impl LocalApiServer {
                 allowed_peers,
             } => {
                 let (protocol, target) = parse_serve_target(target)?;
-                let candidates = peers(client).await;
+                let candidates = peers(client).await?;
                 let mut allowed = BTreeSet::new();
                 for selector in allowed_peers {
                     allowed.insert(key(resolve_peer(&candidates, selector)?)?);
@@ -711,8 +700,11 @@ pub(super) fn endpoint(id: NodeId) -> ApiResult<EndpointId> {
     EndpointId::from_bytes(id.as_bytes()).map_err(|_| invalid("invalid peer endpoint"))
 }
 
-async fn peers(client: &NativeClient) -> Vec<LocalApiPeerDto> {
-    let status = client.status().await;
+async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
+    let snapshot = client
+        .membership_view(ViewScope::Members)
+        .await
+        .map_err(failed("could not read members"))?;
     let links = client.member_links().await;
     let online: BTreeSet<_> = links
         .peers
@@ -730,34 +722,30 @@ async fn peers(client: &NativeClient) -> Vec<LocalApiPeerDto> {
             .map(|access| access.ledger.declarations())
             .unwrap_or_default()
     };
-    status
-        .node
+    Ok(snapshot
+        .view
         .members
         .into_iter()
-        .filter(|(id, _)| *id != status.node.node_id)
-        .map(|(id, access)| {
-            let node_id = NodeId::from_bytes(*id.as_bytes());
+        .filter(|member| !member.current)
+        .map(|member| {
+            let node_id = NodeId::from_bytes(*member.id.as_bytes());
             LocalApiPeerDto {
                 node_id,
-                alias: status.member_display_names.get(&id).cloned(),
-                role: if access.is_manage() {
-                    MemberRoleDto::Administrator
-                } else {
-                    MemberRoleDto::Member
-                },
+                role: member_role(&member),
+                alias: member.display_name,
                 online: online.contains(&node_id),
                 active_services: declarations
                     .iter()
-                    .filter(|d| d.provider == id && d.capable && d.enabled)
+                    .filter(|d| d.provider == member.id && d.capable && d.enabled)
                     .map(|d| service_name(d.service).to_owned())
                     .collect(),
             }
         })
-        .collect()
+        .collect())
 }
 
 pub(super) async fn resolve(client: &NativeClient, selector: &str) -> ApiResult<NodeId> {
-    resolve_peer(&peers(client).await, selector)
+    resolve_peer(&peers(client).await?, selector)
 }
 
 pub(super) fn resolve_peer(peers: &[LocalApiPeerDto], selector: &str) -> ApiResult<NodeId> {
@@ -1516,7 +1504,7 @@ pub(super) async fn add_host_serve_rule(
     allowed_peers: &[NodeId],
 ) -> ApiResult<()> {
     let (protocol, address) = parse_serve_target(target)?;
-    let candidates = peers(client).await;
+    let candidates = peers(client).await?;
     let allowed = allowed_peers
         .iter()
         .map(|id| {
@@ -2268,4 +2256,92 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
         }
     };
     Ok(Response::AdminAction { result })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn list_requests_reads_names_without_applying_staged_management_records() {
+    use crate::{management_auth::ManagementRecord, manual_admission::AdmissionRequest};
+    use p2panda_core::SigningKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = Arc::new(
+        NativeClient::create_with_resources(
+            dir.path().join("node"),
+            Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig {
+                replacement: Some(Vec::new()),
+                lan_discovery: crate::resources::LanDiscovery::Disabled,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    client.mark_recovery_exported().await.unwrap();
+    client.acknowledge_recovery_saved().await.unwrap();
+    let server = LocalApiServer::with_client(
+        client.clone(),
+        dir.path().to_owned(),
+        LocalApiHostMode::WindowsService,
+        None,
+        local_frame::LeaseRegistry::new(),
+    );
+    let applicant = SigningKey::generate();
+    let (cursor, applied) = {
+        let runtime = client.runtime();
+        let mut node = runtime.node.lock().await;
+        node.update_device_names(|names| names.set_local(&applicant, "Laptop"))
+            .unwrap();
+        node.store
+            .record_admission_request(&AdmissionRequest {
+                applicant: applicant.verifying_key(),
+                request_id: [0x0a; 16],
+            })
+            .await
+            .unwrap();
+        let next = ManagementRecord::author(
+            &node.store.authorization(),
+            &node.node_key,
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+            None,
+        )
+        .unwrap();
+        node.store.ingest(&next).await.unwrap();
+        (node.store.changes.cursor(), node.status().applied_count)
+    };
+
+    let grant = server
+        .control()
+        .authorize(ReadOnly, Request::ListRequests)
+        .unwrap();
+    let Response::Requests { requests } = server.dispatch(grant, 1, None).await.unwrap() else {
+        panic!("expected the pending ledger");
+    };
+    assert_eq!(
+        requests,
+        vec![ServiceJoinRequestDto {
+            id: "0a".repeat(16),
+            applicant: applicant.verifying_key().to_string(),
+            name: Some("Laptop".into()),
+        }]
+    );
+    let snapshot = client.state_snapshot().await.unwrap();
+    assert_eq!(snapshot.cursor, cursor);
+    assert_eq!(snapshot.status.node.applied_count, applied);
+    // The record is ready: a recovering read would already have consumed it.
+    assert_eq!(
+        client
+            .runtime()
+            .node
+            .lock()
+            .await
+            .store
+            .apply_ready()
+            .await
+            .unwrap(),
+        1
+    );
+    drop(client);
+    server.shutdown().await;
 }

@@ -1,4 +1,4 @@
-//! Narrow signed-management-record validation for MIOPUNCH-23.
+//! Authoring and verification of original signed management records.
 //!
 //! The root key is an authority identity, never a device. An authenticated
 //! p2panda header carries a group action and causal dependencies. Receipt and
@@ -23,6 +23,12 @@ use p2panda_core::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+mod record;
+pub use crate::management_record::ManagementRecord;
+#[cfg(any(test, feature = "miocube-test-hooks"))]
+pub use record::fixtures;
+pub use record::{RecoveryOffer, VerifiedOriginal};
 
 type Resolver = StrongRemove<VerifyingKey, Hash, GroupsOperation, ()>;
 type Crdt = GroupCrdt<VerifyingKey, Hash, GroupsOperation, (), Resolver>;
@@ -87,8 +93,8 @@ impl TryFrom<miocube_types::NetworkId> for NetworkAnchor {
 
 /// Signed p2panda header extension. A fresh log id lets a device restored
 /// from the same root key start its own `(author, log_id)` sequence at zero.
-/// Log ids are per-author random values; their uniqueness and durable storage
-/// are the responsibility of the later storage/lifecycle integration.
+/// ManagementRecord selects an unused id against the verified author logs.
+/// Receipt also accepts valid continuations of existing logs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManagementExtension {
     pub version: u8,
@@ -119,52 +125,6 @@ impl ServiceFrontierCutoff {
                 !c.is_empty() && c.len() <= 256 && (i + 1 == self.0.len() || c.len() == 256)
             })
             && self.heads().zip(self.heads().skip(1)).all(|(a, b)| a < b)
-    }
-}
-
-// Read the optional extension only on demotions. Ordinary management record
-// constructors and historical signed bytes keep their existing contract.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct DemotionExtension {
-    version: u8,
-    log_id: [u8; 16],
-    group: GroupsExtensionArgs,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_frontier_cutoff: Option<ServiceFrontierCutoff>,
-}
-impl ManagementExtension {
-    pub fn sign_with_service_cutoff(
-        self,
-        key: &SigningKey,
-        cutoff: Option<ServiceFrontierCutoff>,
-    ) -> Result<Vec<u8>, AuthError> {
-        if let Some(cutoff) = cutoff {
-            if !matches!(self.group.action, GroupAction::Demote { .. }) || !cutoff.valid() {
-                return Err(AuthError::InvalidEnvelope);
-            }
-            Ok(Header::builder()
-                .build(
-                    key,
-                    DemotionExtension {
-                        version: self.version,
-                        log_id: self.log_id,
-                        group: self.group,
-                        service_frontier_cutoff: Some(cutoff),
-                    },
-                )
-                .encode())
-        } else {
-            Ok(Header::builder().build(key, self).encode())
-        }
-    }
-    pub(crate) fn service_cutoff(bytes: &[u8]) -> Result<Option<ServiceFrontierCutoff>, AuthError> {
-        let cutoff = Header::<DemotionExtension>::decode(bytes)?
-            .extensions
-            .service_frontier_cutoff;
-        if cutoff.as_ref().is_some_and(|c| !c.valid()) {
-            return Err(AuthError::InvalidEnvelope);
-        }
-        Ok(cutoff)
     }
 }
 
@@ -920,49 +880,28 @@ mod decision_tests {
         let root = SigningKey::generate();
         let admin = SigningKey::generate();
         let candidate = SigningKey::generate().verifying_key();
-        let sign = |author: &SigningKey, log: u8, dependencies, action| {
-            Header::<ManagementExtension>::builder()
-                .build(
-                    author,
-                    ManagementExtension {
-                        version: 1,
-                        log_id: [log; 16],
-                        group: GroupsExtensionArgs {
-                            group_id: root.verifying_key(),
-                            dependencies,
-                            action,
-                        },
+        let (anchor, original) = fixtures::create(&root, admin.verifying_key(), [1; 16], None);
+        let create = original.header;
+        let mut predecessor = ManagementAuth::new(anchor);
+        predecessor.accept(&create).unwrap();
+        let action = crate::management_action::ManagementAction::AppointAdministrator(candidate);
+        assert!(ManagementRecord::author(&predecessor, &admin, action, None).is_err());
+        let allowed = fixtures::author(&predecessor, &root, action, None, [2; 16], None).header;
+        // Deliberately sign outside the authoring API to exercise hostile receipt.
+        let denied = Header::<ManagementExtension>::builder()
+            .build(
+                &admin,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [2; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: anchor.root,
+                        dependencies: vec![anchor.genesis],
+                        action: action.group_action(None),
                     },
-                )
-                .encode()
-        };
-        let create = sign(
-            &root,
-            1,
-            vec![],
-            GroupAction::Create {
-                initial_members: vec![
-                    (
-                        GroupMember::Individual(root.verifying_key()),
-                        Access::manage(),
-                    ),
-                    (
-                        GroupMember::Individual(admin.verifying_key()),
-                        Access::manage(),
-                    ),
-                ],
-            },
-        );
-        let anchor = NetworkAnchor {
-            root: root.verifying_key(),
-            genesis: Hash::digest(&create),
-        };
-        let appointment = GroupAction::Add {
-            member: GroupMember::Individual(candidate),
-            access: Access::manage(),
-        };
-        let denied = sign(&admin, 2, vec![anchor.genesis], appointment.clone());
-        let allowed = sign(&root, 2, vec![anchor.genesis], appointment);
+                },
+            )
+            .encode();
         let mut auth = ManagementAuth::new(anchor);
         for bytes in [&denied, &allowed] {
             assert!(matches!(
@@ -988,6 +927,108 @@ mod decision_tests {
         assert!(auth.is_daily_administrator(candidate));
         assert_eq!(auth.member_view_bytes().unwrap(), preview);
         assert_eq!(auth.headers(), &[create, allowed]);
+    }
+
+    #[test]
+    fn fixed_originals_bind_exact_bytes_roles_logs_and_filtered_heads() {
+        let (anchor, records) = fixtures::fixed_history();
+        let (repeated_anchor, repeated) = fixtures::fixed_history();
+        assert_eq!(anchor, repeated_anchor);
+        assert_eq!(records, repeated);
+        let ids: Vec<_> = records.iter().map(|r| Hash::digest(r.header())).collect();
+        assert_eq!(anchor.genesis, ids[0]);
+        let admin = SigningKey::from_bytes(&[12; 32]).verifying_key();
+        let mut heads = vec![ids[2], ids[3]];
+        heads.sort_by_key(|id| *id.as_bytes());
+        let parents = [vec![], vec![ids[0]], vec![ids[1]], vec![ids[1]], heads];
+        let mut auth = ManagementAuth::new(anchor);
+        for (i, record) in records.iter().enumerate() {
+            let header = record.verify_complete(anchor).unwrap();
+            assert_eq!(header.hash(), ids[i]);
+            assert_eq!(header.extensions.group.group_id, anchor.root);
+            assert_eq!(header.extensions.group.dependencies, parents[i]);
+            assert_eq!(header.extensions.log_id, [i as u8 + 1; 16]);
+            assert_eq!((header.seq_num, header.backlink), (0, None));
+            let author = if i == 1 || i == 2 { admin } else { anchor.root };
+            assert_eq!(header.verifying_key, author);
+            auth.accept_record(record.header(), record.body()).unwrap();
+        }
+        assert!(auth.filtered_operation(ids[2]));
+        assert_eq!(auth.tips(), vec![ids[4]]);
+        assert_eq!(auth.target_access(admin), Some(Access::read()));
+        let (_, _, cutoff) = auth.service_cutoffs().next().unwrap();
+        assert_eq!(
+            cutoff.heads().collect::<Vec<_>>(),
+            [Hash::digest(b"observed service")]
+        );
+        assert!(matches!(
+            records[3].preflight(&auth),
+            Err(AuthError::InvalidLog)
+        ));
+    }
+
+    #[test]
+    fn a_cutoff_cannot_be_attached_to_an_ordinary_action() {
+        use crate::management_action::ManagementAction;
+        let (anchor, records) = fixtures::fixed_history();
+        let auth = fixtures::replay(anchor, &records[..1]);
+        let admin = SigningKey::from_bytes(&[12; 32]);
+        let member = SigningKey::from_bytes(&[13; 32]).verifying_key();
+        let action = ManagementAction::AddMember(member);
+        let cutoff = ServiceFrontierCutoff::from_heads([]);
+        assert!(matches!(
+            ManagementRecord::author(&auth, &admin, action, cutoff),
+            Err(AuthError::InvalidEnvelope)
+        ));
+        let root = SigningKey::from_bytes(&[11; 32]);
+        assert!(ManagementRecord::author(&auth, &root, action, None).is_err());
+        assert_eq!(auth.tips(), vec![anchor.genesis]);
+    }
+
+    #[test]
+    fn grant_uses_the_offered_heads_and_retries_only_the_same_effective_original() {
+        let root = SigningKey::from_bytes(&[11; 32]);
+        let admin = SigningKey::from_bytes(&[12; 32]);
+        let target = SigningKey::from_bytes(&[14; 32]).verifying_key();
+        let (anchor, records) = fixtures::fixed_history();
+        let mut auth = ManagementAuth::new(anchor);
+        auth.accept(records[0].header()).unwrap();
+        let offer = auth.recovery_offer();
+        let offered = auth.tips();
+        auth.accept_record(records[1].header(), records[1].body())
+            .unwrap();
+        assert!(
+            ManagementRecord::recovery_grant(&auth, &admin, target, auth.recovery_offer()).is_err()
+        );
+        let grant = ManagementRecord::recovery_grant(&auth, &root, target, offer).unwrap();
+        assert!(
+            grant
+                .verify_recovery_grant(&auth, target, &[auth.tips()], None)
+                .is_err()
+        );
+        let id = grant
+            .verify_recovery_grant(&auth, target, &[offered], None)
+            .unwrap();
+        assert_eq!(auth.accept(grant.header()).unwrap(), id);
+        assert_eq!(
+            grant
+                .verify_recovery_grant(&auth, target, &[], Some(id))
+                .unwrap(),
+            id
+        );
+        assert!(
+            grant
+                .verify_recovery_grant(&auth, target, &[], Some(anchor.genesis))
+                .is_err()
+        );
+        let removal = crate::management_action::ManagementAction::RemoveMember(target);
+        let removed = ManagementRecord::author(&auth, &root, removal, None).unwrap();
+        auth.accept(removed.header()).unwrap();
+        assert!(
+            grant
+                .verify_recovery_grant(&auth, target, &[], Some(id))
+                .is_err()
+        );
     }
 
     #[test]

@@ -2,9 +2,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use miocube_types::links::MemberPathKind;
 
-use iroh::endpoint::transports::{
-    ConnectionPathSelector, FourTuple, PathSelection, PathSelectionContext, PathStatus,
-};
+use iroh::endpoint::transports::{ConnectionPathSelector, PathSelection, PathSelectionContext};
 use n0_future::time::Instant;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +11,24 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+/// The desktop rate controller counts raw events, including later corrections.
+/// Compare samples only from the same path of the same connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamCounters {
+    pub lost_packets: u64,
+    pub raw_congestion_events: u64,
+}
+
+impl StreamCounters {
+    pub fn delta_since(self, previous: Self) -> u64 {
+        let lost = self.lost_packets.saturating_sub(previous.lost_packets);
+        let raw = self
+            .raw_congestion_events
+            .saturating_sub(previous.raw_congestion_events);
+        lost.saturating_add(raw)
+    }
+}
 
 /// Preferences rank permitted paths; resource disables always remain decisive.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,6 +69,15 @@ impl PathSelectionPolicy {
     ) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
         let carriers = CarrierClasses::native(rtc_installed);
         self.selector_with_carriers(carriers)
+    }
+
+    /// Only browser-installed carriers participate; never inherit native TCP.
+    pub fn browser_selector(
+        &self,
+        direct: impl IntoIterator<Item = u64>,
+        relay: impl IntoIterator<Item = u64>,
+    ) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
+        self.selector_with_carriers(CarrierClasses::new(direct, relay))
     }
 
     pub fn selector_with_carriers(
@@ -122,34 +147,72 @@ impl CarrierClasses {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn classify(&self, address: &iroh::TransportAddr) -> Option<MemberPathKind> {
-        match address {
-            iroh::TransportAddr::Ip(_) => Some(MemberPathKind::Direct),
-            iroh::TransportAddr::Relay(_) => Some(MemberPathKind::Relay),
-            iroh::TransportAddr::Custom(addr) if self.direct.contains(&addr.id()) => {
-                Some(MemberPathKind::Direct)
-            }
-            iroh::TransportAddr::Custom(addr) if self.relay.contains(&addr.id()) => {
-                Some(MemberPathKind::Relay)
-            }
+        match Carrier::from(address) {
+            Carrier::Ip => Some(MemberPathKind::Direct),
+            Carrier::Relay => Some(MemberPathKind::Relay),
+            Carrier::Custom(id) if self.direct.contains(&id) => Some(MemberPathKind::Direct),
+            Carrier::Custom(id) if self.relay.contains(&id) => Some(MemberPathKind::Relay),
             _ => None,
         }
     }
 
-    fn tier(&self, path: &FourTuple, preference: PathPreference) -> u8 {
+    fn tier(&self, path: &Carrier, preference: PathPreference) -> u8 {
         match preference {
             PathPreference::Quality => 0,
             PathPreference::PreferDirect => u8::from(
-                !(path.is_ip()
-                    || matches!(path, FourTuple::Custom { remote, .. } if self.direct.contains(&remote.id()))),
+                !matches!(path, Carrier::Ip)
+                    && !matches!(path, Carrier::Custom(id) if self.direct.contains(id)),
             ),
             PathPreference::PreferRelay => u8::from(!self.is_relay(path)),
         }
     }
 
-    fn is_relay(&self, path: &FourTuple) -> bool {
-        path.is_relay()
-            || matches!(path, FourTuple::Custom { remote, .. } if self.relay.contains(&remote.id()))
+    fn is_relay(&self, path: &Carrier) -> bool {
+        matches!(path, Carrier::Relay)
+            || matches!(path, Carrier::Custom(id) if self.relay.contains(id))
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Carrier {
+    Ip,
+    Relay,
+    Custom(u64),
+    Other,
+}
+
+impl From<&iroh::TransportAddr> for Carrier {
+    fn from(address: &iroh::TransportAddr) -> Self {
+        match address {
+            iroh::TransportAddr::Ip(_) => Self::Ip,
+            iroh::TransportAddr::Relay(_) => Self::Relay,
+            iroh::TransportAddr::Custom(addr) => Self::Custom(addr.id()),
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Scope {
+    PrivateLan,
+    Public,
+    Overlay,
+}
+
+impl From<iroh::AddressScope> for Scope {
+    fn from(scope: iroh::AddressScope) -> Self {
+        match scope {
+            iroh::AddressScope::PrivateLan => Self::PrivateLan,
+            iroh::AddressScope::Public => Self::Public,
+            iroh::AddressScope::Overlay => Self::Overlay,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerStatus {
+    Available,
+    Backup,
 }
 
 /// The score uses measured RTT after carrier preference, with unchanged jitter
@@ -158,15 +221,6 @@ impl CarrierClasses {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PathScore(u8, Duration);
 impl PathScore {
-    pub fn new(
-        path: &FourTuple,
-        rtt: Duration,
-        preference: PathPreference,
-        carriers: &CarrierClasses,
-    ) -> Self {
-        Self(carriers.tier(path, preference), rtt)
-    }
-
     pub(crate) fn should_replace(self, current: Option<Self>) -> bool {
         current.is_none_or(|old| {
             self.0 < old.0
@@ -191,56 +245,125 @@ impl ConnectionPathSelector for QualityPathSelector {
     }
 
     fn select(&self, context: &PathSelectionContext<'_>) -> PathSelection {
-        if context.is_member_fusion() {
-            return self.select_member_fusion(context);
-        }
-        let mut best = None;
-        let mut best_confirmed = None;
-        let mut current = None;
-        let mut current_suspect = false;
-        for path in context.paths() {
-            let is_current = context.is_current(&path);
-            if path.is_suspect() {
-                current_suspect |= is_current;
-                continue;
-            }
-            let Some(stats) = path.stats() else { continue };
-            let key = PathScore::new(
-                path.network_path(),
-                stats.rtt,
-                self.policy.preference,
-                &self.carriers,
-            );
-            if is_current {
-                current = Some(key);
-            }
-            if context.has_fresh_ack(&stats)
-                && best_confirmed
-                    .as_ref()
-                    .is_none_or(|(_, previous)| key < *previous)
-            {
-                best_confirmed = Some((path.clone(), key));
-            }
-            if best.as_ref().is_none_or(|(_, previous)| key < *previous) {
-                best = Some((path, key));
-            }
-        }
-        let mut selection = PathSelection::none();
-        if current_suspect {
-            if let Some((path, _)) = best_confirmed {
-                selection.set(&path);
-            }
-            return selection;
-        }
-        if let Some((path, key)) = best {
-            // Keep iroh's five-millisecond hysteresis against jitter. Relay is
-            // equal to direct by default; an explicit preference changes tiers.
-            if key.should_replace(current) {
-                selection.set(&path);
-            }
-        }
-        selection
+        let Some(bindings) = context.qualified_round(tcp_socket) else {
+            return PathSelection::none();
+        };
+        let preference = self.policy.preference;
+        let candidates: Vec<_> = bindings
+            .observations()
+            .enumerate()
+            .map(|(index, path)| {
+                let carrier = Carrier::from(&path.remote);
+                let is_direct = !self.carriers.is_relay(&carrier);
+                let tier = if bindings.member && preference == PathPreference::Quality {
+                    u8::from(!is_direct)
+                } else {
+                    self.carriers.tier(&carrier, preference)
+                };
+                let (remote_status, remote_status_seq) =
+                    path.peer_available.map_or((None, 0), |(available, seq)| {
+                        let status = if available {
+                            PeerStatus::Available
+                        } else {
+                            PeerStatus::Backup
+                        };
+                        (Some(status), seq)
+                    });
+                let sample = path.sample;
+                let baseline_rtt = sample.min_rtt.unwrap_or(sample.rtt);
+                MemberCandidate {
+                    index,
+                    path_id: path.path_id,
+                    tier,
+                    is_current: path.current,
+                    is_suspect: path.suspect,
+                    fresh_ack: path.fresh_ack,
+                    is_direct,
+                    is_tcp: matches!(carrier, Carrier::Custom(_)) && path.remote_ip.is_some(),
+                    is_hairpin: path.hairpin,
+                    address_scope: path.scope.map(Scope::from),
+                    local_ip: path.local_ip,
+                    remote_ip: path.remote_ip,
+                    remote_status,
+                    remote_status_seq,
+                    rtt: sample.rtt,
+                    baseline_rtt,
+                    biased_baseline_ns: biased_baseline(baseline_rtt, path.remote_ip),
+                    tx_datagrams: sample.tx_datagrams,
+                    lost_packets: sample.lost_packets,
+                    genuine_congestion_events: sample.effective_congestion_events,
+                    pto_count: sample.pto_count,
+                }
+            })
+            .collect();
+        let round = QualifiedRound {
+            identity: bindings.identity(),
+            is_client: bindings.client,
+            prefer_relay: preference == PathPreference::PreferRelay,
+            now: Instant::now(),
+            candidates: &candidates,
+        };
+        let decision = if bindings.member {
+            let mut memory = self.member_memory.lock().unwrap_or_else(|e| e.into_inner());
+            decide(&mut memory, round)
+        } else {
+            decide_ordinary(round, bindings.current_suspect)
+        };
+        bindings.resolve(
+            decision.identity,
+            decision.switch_to,
+            &decision.stream_indices,
+        )
     }
+}
+
+/// Address codec shared by the connection selector and native link diagnostics.
+pub fn tcp_socket(addr: &iroh_base::CustomAddr) -> Option<SocketAddr> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::transport_ids::socket_addr(addr).ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = addr;
+        None
+    }
+}
+
+fn biased_baseline(baseline: Duration, remote_ip: Option<IpAddr>) -> i128 {
+    let bias = if remote_ip.is_some_and(|ip| ip.is_ipv6()) {
+        IPV6_RTT_ADVANTAGE_NS
+    } else {
+        0
+    };
+    (baseline.as_nanos() as i128).saturating_sub(bias)
+}
+
+fn decide_ordinary<'round>(
+    round: QualifiedRound<'round, '_>,
+    current_suspect: bool,
+) -> PathDecision<'round> {
+    let mut decision = PathDecision::empty(round.identity);
+    let mut best = None;
+    let mut current = None;
+    for path in round.candidates {
+        if path.is_suspect || (current_suspect && !path.fresh_ack) {
+            continue;
+        }
+        let score = PathScore(path.tier, path.rtt);
+        if path.is_current {
+            current = Some(score);
+        }
+        if best.is_none_or(|(_, previous)| score < previous) {
+            best = Some((path.index, score));
+        }
+    }
+    if let Some((index, score)) = best
+        && (current_suspect || score.should_replace(current))
+    {
+        decision.switch_to = Some(index);
+    }
+    decision
 }
 
 const IPV6_RTT_ADVANTAGE_NS: i128 = Duration::from_millis(3).as_nanos() as i128;
@@ -383,13 +506,14 @@ struct MemberCandidate {
     tier: u8,
     is_current: bool,
     is_suspect: bool,
+    fresh_ack: bool,
     is_direct: bool,
     is_tcp: bool,
     is_hairpin: bool,
-    address_scope: Option<iroh::AddressScope>,
+    address_scope: Option<Scope>,
     local_ip: Option<IpAddr>,
     remote_ip: Option<IpAddr>,
-    remote_status: Option<PathStatus>,
+    remote_status: Option<PeerStatus>,
     remote_status_seq: u64,
     rtt: Duration,
     baseline_rtt: Duration,
@@ -400,23 +524,29 @@ struct MemberCandidate {
     pto_count: u32,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct MemberDecision {
+struct QualifiedRound<'round, 'paths> {
+    identity: &'round (usize, u64),
+    is_client: Option<bool>,
+    prefer_relay: bool,
+    now: Instant,
+    candidates: &'paths [MemberCandidate],
+}
+
+#[derive(Debug)]
+struct PathDecision<'round> {
+    identity: &'round (usize, u64),
     switch_to: Option<usize>,
     stream_indices: Vec<usize>,
 }
 
-fn member_remote_socket_addr(path: &FourTuple) -> (Option<SocketAddr>, bool) {
-    if let iroh::endpoint::transports::Addr::Ip(sa) = path.remote() {
-        return (Some(sa), false);
+impl<'round> PathDecision<'round> {
+    fn empty(identity: &'round (usize, u64)) -> Self {
+        Self {
+            identity,
+            switch_to: None,
+            stream_indices: Vec::new(),
+        }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let FourTuple::Custom { remote, .. } = path
-        && let Ok(sa) = crate::transport_ids::socket_addr(remote)
-    {
-        return (Some(sa), true);
-    }
-    (None, false)
 }
 
 fn baseline_upgrade_margin(current_baseline: Duration) -> Duration {
@@ -476,15 +606,22 @@ impl InitialRanking {
     }
 }
 
-fn evaluate_member_fusion(
+fn decide<'round>(
     memory: &mut MemberFusionMemory,
-    conn_id: usize,
-    network_generation: u64,
-    is_client: Option<bool>,
-    prefer_relay: bool,
-    now: Instant,
-    candidates: &[MemberCandidate],
-) -> MemberDecision {
+    round: QualifiedRound<'round, '_>,
+) -> PathDecision<'round> {
+    let QualifiedRound {
+        identity,
+        is_client,
+        prefer_relay,
+        now,
+        candidates,
+    } = round;
+    let mut decision = PathDecision::empty(identity);
+    if candidates.is_empty() {
+        return decision;
+    }
+    let &(conn_id, network_generation) = identity;
     memory.connections.retain(|id, entry| {
         *id == conn_id
             || now.saturating_duration_since(entry.last_seen) < CONNECTION_MEMORY_IDLE_PRUNE
@@ -546,7 +683,7 @@ fn evaluate_member_fusion(
         conn.record_selected(
             current.path_id,
             now,
-            current.remote_status == Some(PathStatus::Available),
+            current.remote_status == Some(PeerStatus::Available),
         );
         // Congestion-based escape (`severe_loss` / `extreme_bloat`) is ONLY meaningful when
         // another healthy DIRECT path of the same or better physical scope exists (e.g. Public
@@ -638,7 +775,7 @@ fn evaluate_member_fusion(
     let mut deferred_veto_path: Option<u32> = None;
     // Bidirectional health veto via peer PATH_STATUS_BACKUP edge on the active primary path.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect)
-        && current.remote_status == Some(PathStatus::Backup)
+        && current.remote_status == Some(PeerStatus::Backup)
     {
         let prev_seq = conn
             .paths
@@ -670,7 +807,7 @@ fn evaluate_member_fusion(
                         let server_still_on_prev = conn.prev_selected_path.is_some_and(|prev_id| {
                             candidates.iter().any(|c| {
                                 c.path_id == prev_id
-                                    && c.remote_status == Some(PathStatus::Available)
+                                    && c.remote_status == Some(PeerStatus::Available)
                             })
                         });
                         if !(recently_switched && server_still_on_prev)
@@ -688,7 +825,7 @@ fn evaluate_member_fusion(
                             .filter(|c| {
                                 c.path_id != current.path_id
                                     && !c.is_suspect
-                                    && c.remote_status == Some(PathStatus::Available)
+                                    && c.remote_status == Some(PeerStatus::Available)
                                     && !conn
                                         .paths
                                         .get(&c.path_id)
@@ -756,7 +893,7 @@ fn evaluate_member_fusion(
     if healthy.is_empty() {
         conn.upgrade_candidate = None;
         conn.udp_takeover = None;
-        return MemberDecision::default();
+        return decision;
     }
 
     let degraded_ids: BTreeSet<u32> = conn
@@ -781,7 +918,6 @@ fn evaluate_member_fusion(
         .expect("healthy is non-empty");
 
     let current_healthy = healthy.iter().copied().find(|c| c.is_current);
-    let mut decision = MemberDecision::default();
 
     // Server side: mirror the Client's announced Available primary path with zero cooldown
     // whenever that path is locally qualified, healthy, non-degraded, and permitted by policy.
@@ -790,7 +926,7 @@ fn evaluate_member_fusion(
         let client_adv = healthy
             .iter()
             .copied()
-            .filter(|c| c.remote_status == Some(PathStatus::Available) && !is_degraded(c))
+            .filter(|c| c.remote_status == Some(PeerStatus::Available) && !is_degraded(c))
             .max_by(|a, b| {
                 a.remote_status_seq
                     .cmp(&b.remote_status_seq)
@@ -839,7 +975,7 @@ fn evaluate_member_fusion(
                         .copied()
                         .filter(|c| {
                             c.path_id != current.path_id
-                                && c.remote_status == Some(PathStatus::Available)
+                                && c.remote_status == Some(PeerStatus::Available)
                                 && !is_degraded(c)
                                 && c.tier <= best.tier
                         })
@@ -952,7 +1088,7 @@ fn evaluate_member_fusion(
         conn.record_selected(
             target.path_id,
             now,
-            target.remote_status == Some(PathStatus::Available),
+            target.remote_status == Some(PeerStatus::Available),
         );
     }
 
@@ -963,11 +1099,11 @@ fn evaluate_member_fusion(
         .or(current_healthy)
         .unwrap_or(best);
     if effective.is_direct && !is_degraded(effective) && effective.tier == best.tier {
-        if effective.address_scope == Some(iroh::AddressScope::Overlay) {
+        if effective.address_scope == Some(Scope::Overlay) {
             // Overlay virtual tunnels never join the high-priority direct split pool.
             decision.stream_indices.push(effective.index);
         } else {
-            let is_public = effective.address_scope == Some(iroh::AddressScope::Public);
+            let is_public = effective.address_scope == Some(Scope::Public);
             let mut eligible: Vec<&MemberCandidate> = healthy
                 .iter()
                 .copied()
@@ -1028,113 +1164,6 @@ fn evaluate_member_fusion(
     decision
 }
 
-impl QualityPathSelector {
-    fn select_member_fusion(&self, context: &PathSelectionContext<'_>) -> PathSelection {
-        let mut psds = Vec::new();
-        let mut candidates = Vec::new();
-        let mut conn_id = 0usize;
-
-        for psd in context.paths() {
-            let Some(stats) = psd.stats() else {
-                continue;
-            };
-            let network_path = psd.network_path();
-            let tier = match self.policy.preference {
-                PathPreference::Quality => u8::from(self.carriers.is_relay(network_path)),
-                preference => self.carriers.tier(network_path, preference),
-            };
-            let (remote_sa, is_tcp) = member_remote_socket_addr(network_path);
-            let local_ip = match network_path {
-                FourTuple::Ip { local, .. } => local.map(|ip| ip.to_canonical()),
-                #[cfg(not(target_arch = "wasm32"))]
-                FourTuple::Custom {
-                    local: Some(addr), ..
-                } => crate::transport_ids::socket_addr(addr)
-                    .ok()
-                    .map(|sa| sa.ip().to_canonical()),
-                _ => None,
-            };
-            let remote_ip = remote_sa.map(|sa| sa.ip());
-            let is_ipv6 = remote_ip.is_some_and(|ip| ip.is_ipv6());
-            let address_scope = remote_ip.and_then(|ip| context.classify_ip_scope(ip));
-            let is_hairpin = remote_ip.is_some_and(|ip| context.is_local_reflexive_ip(ip));
-            let (remote_status, remote_status_seq) = psd
-                .remote_status()
-                .map_or((None, 0), |(status, seq)| (Some(status), seq));
-            let is_direct = !self.carriers.is_relay(network_path);
-            let baseline_rtt = stats.min_rtt.unwrap_or(stats.rtt);
-            let biased_baseline_ns = (baseline_rtt.as_nanos() as i128).saturating_sub(if is_ipv6 {
-                IPV6_RTT_ADVANTAGE_NS
-            } else {
-                0
-            });
-            let (cid, path_id) = psd
-                .member_path_key()
-                .unwrap_or((0, candidates.len() as u32));
-            if cid != 0 {
-                conn_id = cid;
-            }
-            let index = psds.len();
-            psds.push(psd);
-            candidates.push(MemberCandidate {
-                index,
-                path_id,
-                tier,
-                is_current: context.is_current(&psds[index]),
-                is_suspect: psds[index].is_suspect(),
-                is_direct,
-                is_tcp,
-                is_hairpin,
-                address_scope,
-                local_ip,
-                remote_ip,
-                remote_status,
-                remote_status_seq,
-                rtt: stats.rtt,
-                baseline_rtt,
-                biased_baseline_ns,
-                tx_datagrams: stats.udp_tx.datagrams,
-                lost_packets: stats.lost_packets,
-                genuine_congestion_events: stats
-                    .congestion_events
-                    .saturating_sub(stats.spurious_congestion_events),
-                pto_count: stats.pto_count,
-            });
-        }
-
-        let mut selection = PathSelection::none();
-        if candidates.is_empty() {
-            return selection;
-        }
-        let network_generation = context.member_network_generation();
-        let is_client = context.is_client();
-        let prefer_relay = self.policy.preference == PathPreference::PreferRelay;
-        let decision = {
-            let mut memory = self
-                .member_memory
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let now = Instant::now();
-            evaluate_member_fusion(
-                &mut memory,
-                conn_id,
-                network_generation,
-                is_client,
-                prefer_relay,
-                now,
-                &candidates,
-            )
-        };
-        if let Some(idx) = decision.switch_to {
-            selection.set(&psds[idx]);
-        }
-        for idx in decision.stream_indices {
-            selection.push_stream_path(&psds[idx]);
-        }
-        selection
-    }
-}
-
 #[cfg(test)]
 mod member_fusion_selector_tests {
     use super::*;
@@ -1172,6 +1201,26 @@ mod member_fusion_selector_tests {
         assert!(ranking.compare(&candidates[0], &candidates[2]).is_lt());
     }
 
+    fn evaluate_member_fusion<'round>(
+        memory: &mut MemberFusionMemory,
+        identity: &'round (usize, u64),
+        is_client: Option<bool>,
+        prefer_relay: bool,
+        now: Instant,
+        candidates: &[MemberCandidate],
+    ) -> PathDecision<'round> {
+        decide(
+            memory,
+            QualifiedRound {
+                identity,
+                is_client,
+                prefer_relay,
+                now,
+                candidates,
+            },
+        )
+    }
+
     fn make_candidate(
         index: usize,
         path_id: u32,
@@ -1187,21 +1236,18 @@ mod member_fusion_selector_tests {
             tier: 0,
             is_current: false,
             is_suspect: false,
+            fresh_ack: false,
             is_direct: true,
             is_tcp,
             is_hairpin: false,
-            address_scope: iroh::address_scope::classify_ip_scope(ip),
+            address_scope: iroh::address_scope::classify_ip_scope(ip).map(Scope::from),
             local_ip: None,
             remote_ip: Some(ip),
             remote_status: None,
             remote_status_seq: 0,
             rtt: Duration::from_millis(rtt_ms),
             baseline_rtt: baseline,
-            biased_baseline_ns: (baseline.as_nanos() as i128).saturating_sub(if ip.is_ipv6() {
-                IPV6_RTT_ADVANTAGE_NS
-            } else {
-                0
-            }),
+            biased_baseline_ns: biased_baseline(baseline, Some(ip)),
             tx_datagrams: 0,
             lost_packets: 0,
             genuine_congestion_events: 0,
@@ -1217,6 +1263,7 @@ mod member_fusion_selector_tests {
             tier: 1,
             is_current: false,
             is_suspect: false,
+            fresh_ack: false,
             is_direct: false,
             is_tcp: false,
             is_hairpin: false,
@@ -1247,8 +1294,7 @@ mod member_fusion_selector_tests {
         let direct = make_candidate(1, 3, lan, false, 45, 4);
         let d1 = evaluate_member_fusion(
             &mut mem,
-            1,
-            0,
+            &(1, 0),
             Some(true),
             false,
             t0,
@@ -1264,8 +1310,7 @@ mod member_fusion_selector_tests {
         direct2.is_suspect = true;
         let d2 = evaluate_member_fusion(
             &mut mem,
-            1,
-            0,
+            &(1, 0),
             Some(true),
             false,
             t0 + Duration::from_millis(100),
@@ -1291,8 +1336,7 @@ mod member_fusion_selector_tests {
             udp_lan.tx_datagrams += 4_000;
             let d = evaluate_member_fusion(
                 &mut mem,
-                7,
-                0,
+                &(7, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(sec),
@@ -1302,6 +1346,57 @@ mod member_fusion_selector_tests {
             // stream_paths keeps LAN UDP and excludes both public hairpin and same-IP TCP.
             assert_eq!(d.stream_indices, vec![0]);
         }
+    }
+
+    #[test]
+    fn spurious_events_count_for_streaming_but_not_for_selection() {
+        use iroh::endpoint::Path;
+
+        let mut memory = MemberFusionMemory::default();
+        let start = Instant::now();
+        let public = "8.8.8.8".parse().unwrap();
+        let mut udp = make_candidate(0, 10, public, false, 20, 20);
+        udp.is_current = true;
+        let tcp = make_candidate(1, 11, public, true, 22, 22);
+        let mut previous = StreamCounters::default();
+        // The same 10% loss and three raw events per tick. Only the last
+        // three ticks have enough non-spurious congestion to warrant escape.
+        for tick in 0..=6u64 {
+            let sample =
+                Path::test_transport_sample(tick * 200, tick * 20, tick * 3, tick.min(3) * 3);
+            let stream = StreamCounters {
+                lost_packets: sample.lost_packets,
+                raw_congestion_events: sample.raw_congestion_events,
+            };
+            assert_eq!(stream.delta_since(previous), if tick == 0 { 0 } else { 23 });
+            previous = stream;
+            udp.tx_datagrams = sample.tx_datagrams;
+            udp.lost_packets = sample.lost_packets;
+            udp.genuine_congestion_events = sample.effective_congestion_events;
+            let decision = evaluate_member_fusion(
+                &mut memory,
+                &(96, 0),
+                Some(true),
+                false,
+                start + Duration::from_secs(tick),
+                &[udp.clone(), tcp.clone()],
+            );
+            assert_eq!(decision.switch_to, (tick == 6).then_some(1));
+        }
+        // Identical path IDs on a replacement connection start without backoff.
+        let next = evaluate_member_fusion(
+            &mut memory,
+            &(97, 0),
+            Some(true),
+            false,
+            start + Duration::from_secs(7),
+            &[udp, tcp],
+        );
+        assert_eq!(next.switch_to, None);
+        assert_eq!(next.stream_indices.first(), Some(&0));
+        let corrected = Path::test_transport_sample(0, 0, 1, 2);
+        assert_eq!(corrected.effective_congestion_events, 0);
+        assert_eq!(corrected.raw_congestion_events, 1);
     }
 
     #[test]
@@ -1317,8 +1412,7 @@ mod member_fusion_selector_tests {
         // Warm initial sample at t0.
         let d0 = evaluate_member_fusion(
             &mut mem,
-            9,
-            0,
+            &(9, 0),
             Some(true),
             false,
             t0,
@@ -1335,8 +1429,7 @@ mod member_fusion_selector_tests {
             udp.rtt = Duration::from_millis(85);
             let d = evaluate_member_fusion(
                 &mut mem,
-                9,
-                0,
+                &(9, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(step),
@@ -1359,8 +1452,7 @@ mod member_fusion_selector_tests {
         tcp_active.tx_datagrams = 10_000;
         let d_hold = evaluate_member_fusion(
             &mut mem,
-            9,
-            0,
+            &(9, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(10),
@@ -1372,8 +1464,7 @@ mod member_fusion_selector_tests {
         tcp_active.is_suspect = true;
         let d_failover = evaluate_member_fusion(
             &mut mem,
-            9,
-            0,
+            &(9, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(11),
@@ -1397,8 +1488,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                12,
-                0,
+                &(12, 0),
                 Some(true),
                 false,
                 t0,
@@ -1410,8 +1500,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                12,
-                0,
+                &(12, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(4),
@@ -1424,8 +1513,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                12,
-                0,
+                &(12, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(5),
@@ -1439,7 +1527,8 @@ mod member_fusion_selector_tests {
         let mut nic1 = make_candidate(0, 10, wifi, false, 45, 3);
         nic1.is_current = true;
         let nic2 = make_candidate(1, 11, eth, false, 5, 4);
-        let d_dual = evaluate_member_fusion(&mut mem, 13, 0, Some(true), false, t0, &[nic1, nic2]);
+        let d_dual =
+            evaluate_member_fusion(&mut mem, &(13, 0), Some(true), false, t0, &[nic1, nic2]);
         assert_eq!(d_dual.switch_to, None);
         assert_eq!(d_dual.stream_indices, vec![0, 1]);
     }
@@ -1457,8 +1546,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                21,
-                0,
+                &(21, 0),
                 Some(true),
                 false,
                 t0,
@@ -1471,8 +1559,7 @@ mod member_fusion_selector_tests {
         udp.pto_count = 3;
         let d_escape = evaluate_member_fusion(
             &mut mem,
-            21,
-            0,
+            &(21, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(1),
@@ -1486,8 +1573,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                21,
-                0,
+                &(21, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(3),
@@ -1505,8 +1591,7 @@ mod member_fusion_selector_tests {
         for sec in [5u64, 12] {
             let d = evaluate_member_fusion(
                 &mut mem,
-                21,
-                0,
+                &(21, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(sec),
@@ -1524,8 +1609,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                21,
-                1,
+                &(21, 1),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(13),
@@ -1537,8 +1621,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                21,
-                1,
+                &(21, 1),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(15),
@@ -1568,8 +1651,7 @@ mod member_fusion_selector_tests {
             other.local_ip = other_local;
             let decision = evaluate_member_fusion(
                 &mut MemberFusionMemory::default(),
-                1,
-                0,
+                &(1, 0),
                 Some(true),
                 false,
                 Instant::now(),
@@ -1597,8 +1679,7 @@ mod member_fusion_selector_tests {
         let tcp_v6 = make_candidate(2, 3, v6, true, 6, 6);
         let d = evaluate_member_fusion(
             &mut mem,
-            30,
-            0,
+            &(30, 0),
             Some(true),
             false,
             t0,
@@ -1610,19 +1691,31 @@ mod member_fusion_selector_tests {
         // Exact tie in the same address scope prefers native UDP over TCP (ADR 0026).
         let udp_tie = make_candidate(0, 1, v4, false, 10, 10);
         let tcp_tie = make_candidate(1, 2, v4, true, 10, 10);
-        let d_tie =
-            evaluate_member_fusion(&mut mem, 31, 0, Some(true), false, t0, &[udp_tie, tcp_tie]);
+        let d_tie = evaluate_member_fusion(
+            &mut mem,
+            &(31, 0),
+            Some(true),
+            false,
+            t0,
+            &[udp_tie, tcp_tie],
+        );
         assert_eq!(d_tie.switch_to, Some(0));
 
         // Public scope: same-IP healthy native UDP and healthy direct TCP ARE allowed to split
         // concurrently across streams!
         let mut pub_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
-        assert_eq!(pub_udp.address_scope, Some(iroh::AddressScope::Public));
+        assert_eq!(pub_udp.address_scope, Some(Scope::Public));
         pub_udp.is_current = true;
         let pub_tcp = make_candidate(1, 11, pub_ip, true, 24, 24);
-        assert_eq!(pub_tcp.address_scope, Some(iroh::AddressScope::Public));
-        let d_pub =
-            evaluate_member_fusion(&mut mem, 32, 0, Some(true), false, t0, &[pub_udp, pub_tcp]);
+        assert_eq!(pub_tcp.address_scope, Some(Scope::Public));
+        let d_pub = evaluate_member_fusion(
+            &mut mem,
+            &(32, 0),
+            Some(true),
+            false,
+            t0,
+            &[pub_udp, pub_tcp],
+        );
         assert_eq!(d_pub.switch_to, None);
         assert_eq!(d_pub.stream_indices, vec![0, 1]);
     }
@@ -1640,15 +1733,14 @@ mod member_fusion_selector_tests {
         let public = make_candidate(1, 2, public_ip, false, 5, 5);
         let overlay = make_candidate(2, 3, overlay_ip, false, 5, 5);
 
-        assert_eq!(lan.address_scope, Some(iroh::AddressScope::PrivateLan));
-        assert_eq!(public.address_scope, Some(iroh::AddressScope::Public));
-        assert_eq!(overlay.address_scope, Some(iroh::AddressScope::Overlay));
+        assert_eq!(lan.address_scope, Some(Scope::PrivateLan));
+        assert_eq!(public.address_scope, Some(Scope::Public));
+        assert_eq!(overlay.address_scope, Some(Scope::Overlay));
 
         // PrivateLan beats Overlay within tie window.
         let d1 = evaluate_member_fusion(
             &mut mem,
-            40,
-            0,
+            &(40, 0),
             Some(true),
             false,
             t0,
@@ -1659,8 +1751,7 @@ mod member_fusion_selector_tests {
         // Public beats Overlay within tie window.
         let d2 = evaluate_member_fusion(
             &mut mem,
-            41,
-            0,
+            &(41, 0),
             Some(true),
             false,
             t0,
@@ -1674,8 +1765,7 @@ mod member_fusion_selector_tests {
         let overlay_peer = make_candidate(1, 5, overlay_ip2, false, 5, 5);
         let d_ov_split = evaluate_member_fusion(
             &mut mem,
-            43,
-            0,
+            &(43, 0),
             Some(true),
             false,
             t0,
@@ -1687,8 +1777,7 @@ mod member_fusion_selector_tests {
         let lan_new = make_candidate(1, 4, lan_ip, false, 6, 6);
         let d3 = evaluate_member_fusion(
             &mut mem,
-            42,
-            0,
+            &(42, 0),
             Some(true),
             false,
             t0,
@@ -1697,8 +1786,7 @@ mod member_fusion_selector_tests {
         assert_eq!(d3.switch_to, None);
         let d4 = evaluate_member_fusion(
             &mut mem,
-            42,
-            0,
+            &(42, 0),
             Some(true),
             false,
             t0 + BASELINE_UPGRADE_UP_DELAY + Duration::from_millis(1),
@@ -1718,17 +1806,16 @@ mod member_fusion_selector_tests {
         // while Client announced direct LAN TCP (PathId 7) as Available.
         let mut srv_overlay = make_candidate(0, 3, overlay, false, 2, 2);
         srv_overlay.is_current = true;
-        srv_overlay.remote_status = Some(PathStatus::Backup);
+        srv_overlay.remote_status = Some(PeerStatus::Backup);
         srv_overlay.remote_status_seq = 1;
         let mut cli_tcp = make_candidate(1, 7, lan, true, 5, 5);
-        cli_tcp.remote_status = Some(PathStatus::Available);
+        cli_tcp.remote_status = Some(PeerStatus::Available);
         cli_tcp.remote_status_seq = 2;
 
         // Server mirrors Client's PathId 7 with zero cooldown!
         let d = evaluate_member_fusion(
             &mut mem,
-            50,
-            0,
+            &(50, 0),
             Some(false),
             false,
             t0,
@@ -1742,8 +1829,14 @@ mod member_fusion_selector_tests {
         relay.is_current = true;
         let mut direct_adv = cli_tcp;
         direct_adv.tier = 1;
-        let d_relay =
-            evaluate_member_fusion(&mut mem, 51, 0, Some(false), true, t0, &[relay, direct_adv]);
+        let d_relay = evaluate_member_fusion(
+            &mut mem,
+            &(51, 0),
+            Some(false),
+            true,
+            t0,
+            &[relay, direct_adv],
+        );
         assert_eq!(d_relay.switch_to, None);
     }
 
@@ -1757,16 +1850,15 @@ mod member_fusion_selector_tests {
         // Both Client and Server are converged on Public UDP (PathId 10); TCP (PathId 11) is backup.
         let mut c_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
         c_udp.is_current = true;
-        c_udp.remote_status = Some(PathStatus::Available);
+        c_udp.remote_status = Some(PeerStatus::Available);
         c_udp.remote_status_seq = 1;
         let mut c_tcp = make_candidate(1, 11, pub_ip, true, 24, 24);
-        c_tcp.remote_status = Some(PathStatus::Backup);
+        c_tcp.remote_status = Some(PeerStatus::Backup);
         c_tcp.remote_status_seq = 1;
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_client,
-                60,
-                0,
+                &(60, 0),
                 Some(true),
                 false,
                 t0,
@@ -1777,14 +1869,13 @@ mod member_fusion_selector_tests {
         );
 
         // Server detects one-way blackhole on UDP -> announces Backup(10) and Available(11).
-        c_udp.remote_status = Some(PathStatus::Backup);
+        c_udp.remote_status = Some(PeerStatus::Backup);
         c_udp.remote_status_seq = 2;
-        c_tcp.remote_status = Some(PathStatus::Available);
+        c_tcp.remote_status = Some(PeerStatus::Available);
         c_tcp.remote_status_seq = 3;
         let d_client_escape = evaluate_member_fusion(
             &mut mem_client,
-            60,
-            0,
+            &(60, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(1),
@@ -1797,8 +1888,7 @@ mod member_fusion_selector_tests {
         c_tcp.is_current = true;
         let d_client_hold = evaluate_member_fusion(
             &mut mem_client,
-            60,
-            0,
+            &(60, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(5),
@@ -1812,15 +1902,14 @@ mod member_fusion_selector_tests {
         let mut mem_shield = MemberFusionMemory::default();
         let mut sh_tcp = make_candidate(0, 11, pub_ip, true, 24, 24);
         sh_tcp.is_current = true;
-        sh_tcp.remote_status = Some(PathStatus::Available);
+        sh_tcp.remote_status = Some(PeerStatus::Available);
         sh_tcp.remote_status_seq = 1;
         let mut sh_udp = make_candidate(1, 10, pub_ip, false, 20, 20);
         // Trigger 2s lossless UDP takeover on Client.
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_shield,
-                61,
-                0,
+                &(61, 0),
                 Some(true),
                 false,
                 t0,
@@ -1832,8 +1921,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_shield,
-                61,
-                0,
+                &(61, 0),
                 Some(true),
                 false,
                 t0 + UDP_TAKEOVER_STABLE_DELAY,
@@ -1845,12 +1933,11 @@ mod member_fusion_selector_tests {
         // 50ms later, stale Backup(10) arrives while Server still reports Available(11).
         sh_tcp.is_current = false;
         sh_udp.is_current = true;
-        sh_udp.remote_status = Some(PathStatus::Backup);
+        sh_udp.remote_status = Some(PeerStatus::Backup);
         sh_udp.remote_status_seq = 2;
         let d_shield = evaluate_member_fusion(
             &mut mem_shield,
-            61,
-            0,
+            &(61, 0),
             Some(true),
             false,
             t0 + UDP_TAKEOVER_STABLE_DELAY + Duration::from_millis(50),
@@ -1865,14 +1952,13 @@ mod member_fusion_selector_tests {
         // Server must BOTH mirror Relay(1) AND back off degraded UDP(10).
         let mut s_udp = make_candidate(0, 10, pub_ip, false, 20, 20);
         s_udp.is_current = true;
-        s_udp.remote_status = Some(PathStatus::Available);
+        s_udp.remote_status = Some(PeerStatus::Available);
         s_udp.remote_status_seq = 1;
         let mut s_relay = make_relay(1, 1, 30);
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_server,
-                62,
-                0,
+                &(62, 0),
                 Some(false),
                 false,
                 t0,
@@ -1881,14 +1967,13 @@ mod member_fusion_selector_tests {
             .switch_to,
             None
         );
-        s_udp.remote_status = Some(PathStatus::Backup);
+        s_udp.remote_status = Some(PeerStatus::Backup);
         s_udp.remote_status_seq = 2;
-        s_relay.remote_status = Some(PathStatus::Available);
+        s_relay.remote_status = Some(PeerStatus::Available);
         s_relay.remote_status_seq = 3;
         let d_srv_escape = evaluate_member_fusion(
             &mut mem_server,
-            62,
-            0,
+            &(62, 0),
             Some(false),
             false,
             t0 + Duration::from_secs(1),
@@ -1902,13 +1987,12 @@ mod member_fusion_selector_tests {
         let mut mem_init = MemberFusionMemory::default();
         let mut init_udp = make_candidate(0, 20, pub_ip, false, 15, 15);
         init_udp.is_current = true;
-        init_udp.remote_status = Some(PathStatus::Backup);
+        init_udp.remote_status = Some(PeerStatus::Backup);
         init_udp.remote_status_seq = 1;
         let init_tcp = make_candidate(1, 21, pub_ip, true, 16, 16);
         let d_init = evaluate_member_fusion(
             &mut mem_init,
-            63,
-            0,
+            &(63, 0),
             Some(false),
             false,
             t0,
@@ -1927,14 +2011,13 @@ mod member_fusion_selector_tests {
         let mut mem_norm = MemberFusionMemory::default();
         let mut n_tcp = make_candidate(0, 30, pub_ip, true, 12, 12);
         n_tcp.is_current = true;
-        n_tcp.remote_status = Some(PathStatus::Available);
+        n_tcp.remote_status = Some(PeerStatus::Available);
         n_tcp.remote_status_seq = 1;
         let mut n_udp = make_candidate(1, 31, pub_ip, false, 30, 30);
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_norm,
-                64,
-                0,
+                &(64, 0),
                 Some(false),
                 false,
                 t0,
@@ -1943,14 +2026,13 @@ mod member_fusion_selector_tests {
             .switch_to,
             None
         );
-        n_tcp.remote_status = Some(PathStatus::Backup);
+        n_tcp.remote_status = Some(PeerStatus::Backup);
         n_tcp.remote_status_seq = 2;
-        n_udp.remote_status = Some(PathStatus::Available);
+        n_udp.remote_status = Some(PeerStatus::Available);
         n_udp.remote_status_seq = 3;
         let d_norm = evaluate_member_fusion(
             &mut mem_norm,
-            64,
-            0,
+            &(64, 0),
             Some(false),
             false,
             t0 + Duration::from_secs(1),
@@ -1986,8 +2068,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                70,
-                0,
+                &(70, 0),
                 Some(true),
                 false,
                 t0,
@@ -2000,8 +2081,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                70,
-                0,
+                &(70, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_millis(1500),
@@ -2015,8 +2095,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                70,
-                0,
+                &(70, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_millis(1800),
@@ -2029,8 +2108,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                70,
-                0,
+                &(70, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_millis(3700),
@@ -2043,8 +2121,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                70,
-                0,
+                &(70, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_millis(3800),
@@ -2066,7 +2143,7 @@ mod member_fusion_selector_tests {
 
         // All five comparable public paths qualify; the NAT hairpin duplicate does not.
         let mut p1 = make_candidate(0, 1, pub_b, false, 15, 15);
-        assert_eq!(p1.address_scope, Some(iroh::AddressScope::Public));
+        assert_eq!(p1.address_scope, Some(Scope::Public));
         p1.is_current = true;
         let p2 = make_candidate(1, 2, pub_b, true, 16, 16);
         let mut hairpin = make_candidate(2, 3, pub_a, false, 14, 14);
@@ -2077,8 +2154,7 @@ mod member_fusion_selector_tests {
 
         let d = evaluate_member_fusion(
             &mut mem,
-            80,
-            0,
+            &(80, 0),
             Some(true),
             false,
             t0,
@@ -2095,8 +2171,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                81,
-                0,
+                &(81, 0),
                 Some(true),
                 false,
                 t0,
@@ -2111,8 +2186,7 @@ mod member_fusion_selector_tests {
             bloated.rtt = Duration::from_millis(260);
             let res = evaluate_member_fusion(
                 &mut mem,
-                81,
-                0,
+                &(81, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(step),
@@ -2134,8 +2208,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                82,
-                0,
+                &(82, 0),
                 Some(true),
                 false,
                 t0,
@@ -2149,8 +2222,7 @@ mod member_fusion_selector_tests {
             stalled.pto_count = 2;
             let res = evaluate_member_fusion(
                 &mut mem,
-                82,
-                0,
+                &(82, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(step),
@@ -2176,17 +2248,16 @@ mod member_fusion_selector_tests {
         // Server starts converged on healthy Public TCP (30); same-scope native UDP (31) is open.
         let mut tcp = make_candidate(0, 30, pub_ip, true, 12, 12);
         tcp.is_current = true;
-        tcp.remote_status = Some(PathStatus::Available);
+        tcp.remote_status = Some(PeerStatus::Available);
         tcp.remote_status_seq = 1;
         let mut udp = make_candidate(1, 31, pub_ip, false, 20, 20);
-        udp.remote_status = Some(PathStatus::Backup);
+        udp.remote_status = Some(PeerStatus::Backup);
         udp.remote_status_seq = 1;
 
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                90,
-                0,
+                &(90, 0),
                 Some(false),
                 false,
                 t0,
@@ -2199,12 +2270,11 @@ mod member_fusion_selector_tests {
         // Tick 1 (t1): PATH_STATUS_BACKUP(TCP) arrives BEFORE PATH_STATUS_AVAILABLE(UDP).
         // Server must defer the veto without putting healthy TCP into 30s backoff.
         let t1 = t0 + Duration::from_secs(1);
-        tcp.remote_status = Some(PathStatus::Backup);
+        tcp.remote_status = Some(PeerStatus::Backup);
         tcp.remote_status_seq = 2;
         let d_tick1 = evaluate_member_fusion(
             &mut mem,
-            90,
-            0,
+            &(90, 0),
             Some(false),
             false,
             t1,
@@ -2223,12 +2293,11 @@ mod member_fusion_selector_tests {
         // Tick 2 (t1 + 30ms): PATH_STATUS_AVAILABLE(UDP) arrives.
         // Server mirrors UDP and recognizes normal same-scope upgrade, keeping TCP healthy!
         let t2 = t1 + Duration::from_millis(30);
-        udp.remote_status = Some(PathStatus::Available);
+        udp.remote_status = Some(PeerStatus::Available);
         udp.remote_status_seq = 3;
         let d_tick2 = evaluate_member_fusion(
             &mut mem,
-            90,
-            0,
+            &(90, 0),
             Some(false),
             false,
             t2,
@@ -2250,14 +2319,13 @@ mod member_fusion_selector_tests {
         let mut mem_solo = MemberFusionMemory::default();
         let mut s_udp = make_candidate(0, 40, pub_ip, false, 15, 15);
         s_udp.is_current = true;
-        s_udp.remote_status = Some(PathStatus::Available);
+        s_udp.remote_status = Some(PeerStatus::Available);
         s_udp.remote_status_seq = 1;
         let s_relay = make_relay(1, 41, 30);
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem_solo,
-                91,
-                0,
+                &(91, 0),
                 Some(false),
                 false,
                 t0,
@@ -2267,12 +2335,11 @@ mod member_fusion_selector_tests {
             None
         );
 
-        s_udp.remote_status = Some(PathStatus::Backup);
+        s_udp.remote_status = Some(PeerStatus::Backup);
         s_udp.remote_status_seq = 2;
         evaluate_member_fusion(
             &mut mem_solo,
-            91,
-            0,
+            &(91, 0),
             Some(false),
             false,
             t1,
@@ -2282,8 +2349,7 @@ mod member_fusion_selector_tests {
 
         let d_expired = evaluate_member_fusion(
             &mut mem_solo,
-            91,
-            0,
+            &(91, 0),
             Some(false),
             false,
             t1 + PEER_VETO_INFLIGHT_MIN,
@@ -2310,8 +2376,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                92,
-                0,
+                &(92, 0),
                 Some(true),
                 false,
                 t0,
@@ -2326,8 +2391,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                92,
-                0,
+                &(92, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(1),
@@ -2342,8 +2406,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             evaluate_member_fusion(
                 &mut mem,
-                92,
-                0,
+                &(92, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(2),
@@ -2361,8 +2424,7 @@ mod member_fusion_selector_tests {
         udp.pto_count = 3;
         let d_hard = evaluate_member_fusion(
             &mut mem,
-            92,
-            0,
+            &(92, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(3),
@@ -2380,8 +2442,7 @@ mod member_fusion_selector_tests {
         // it must NOT re-escalate degrade_count every tick.
         let _ = evaluate_member_fusion(
             &mut mem,
-            92,
-            0,
+            &(92, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(4),
@@ -2417,8 +2478,7 @@ mod member_fusion_selector_tests {
 
         let d0 = evaluate_member_fusion(
             &mut mem,
-            95,
-            0,
+            &(95, 0),
             Some(true),
             false,
             t0,
@@ -2437,8 +2497,7 @@ mod member_fusion_selector_tests {
             udp.pto_count = 0;
             let d = evaluate_member_fusion(
                 &mut mem,
-                95,
-                0,
+                &(95, 0),
                 Some(true),
                 false,
                 t0 + Duration::from_secs(tick),
@@ -2454,8 +2513,7 @@ mod member_fusion_selector_tests {
         udp.pto_count = 3;
         let d_dead = evaluate_member_fusion(
             &mut mem,
-            95,
-            0,
+            &(95, 0),
             Some(true),
             false,
             t0 + Duration::from_secs(6),
@@ -2471,50 +2529,48 @@ mod member_fusion_selector_tests {
 
 #[cfg(test)]
 mod unified_path_selection_tests {
-    //! Scoring checks only, not SDK admission, RTC qualification or route selection.
-    //! Compile the actual private scorer with the repository's real dependencies;
-    //! no synthetic iroh PathSelectionContext grants a path to a connection.
+    //! Domain scoring and selector round trips, without granting path admission.
 
-    // The source's existing native selector defaults refer to actual carriers.
-    use super::{CarrierClasses, PathPreference, PathScore, PathSelectionPolicy};
+    use super::{Carrier, CarrierClasses, PathPreference, PathScore, PathSelectionPolicy};
     #[cfg(feature = "rtc-probe")]
     use crate::rtc_transport;
     use crate::transport_ids::{
         MEMBER_DATA_TRANSPORT_ID, MEMBER_SIGNALING_TRANSPORT_ID, TCP_DATA_TRANSPORT_ID, tcp_address,
     };
 
-    use iroh::endpoint::transports::FourTuple;
     use std::time::Duration;
 
     const RTC: u64 = 0x6d696f727463;
     const UNKNOWN: u64 = 0x756e6b6e6f776e;
 
-    fn custom(id: u64) -> FourTuple {
-        FourTuple::Custom {
-            remote: iroh_base::CustomAddr::from_parts(id, &[1]),
-            local: None,
-        }
+    fn custom(id: u64) -> Carrier {
+        Carrier::Custom(id)
     }
 
-    fn ip() -> FourTuple {
-        FourTuple::Ip {
-            remote: "127.0.0.1:41000".parse().unwrap(),
-            local: None,
-        }
+    fn ip() -> Carrier {
+        Carrier::Ip
     }
 
-    fn relay() -> FourTuple {
-        FourTuple::Relay {
-            url: "http://127.0.0.1:42000".parse().unwrap(),
-            endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
-        }
+    fn relay() -> Carrier {
+        Carrier::Relay
     }
 
     fn classes() -> CarrierClasses {
         CarrierClasses::new([TCP_DATA_TRANSPORT_ID, RTC], [MEMBER_DATA_TRANSPORT_ID])
     }
 
-    fn score(path: &FourTuple, millis: u64, preference: PathPreference) -> PathScore {
+    impl PathScore {
+        fn new(
+            path: &Carrier,
+            rtt: Duration,
+            preference: PathPreference,
+            carriers: &CarrierClasses,
+        ) -> Self {
+            Self(carriers.tier(path, preference), rtt)
+        }
+    }
+
+    fn score(path: &Carrier, millis: u64, preference: PathPreference) -> PathScore {
         PathScore::new(path, Duration::from_millis(millis), preference, &classes())
     }
 
@@ -2670,7 +2726,7 @@ mod unified_path_selection_tests {
     #[cfg(feature = "rtc-probe")]
     #[test]
     fn native_installed_carrier_classes_rank_rtc_without_biasing_uninstalled_or_signaling() {
-        let score = |classes: &CarrierClasses, path: &FourTuple, ms, preference| {
+        let score = |classes: &CarrierClasses, path: &Carrier, ms, preference| {
             PathScore::new(path, Duration::from_millis(ms), preference, classes)
         };
         let installed = CarrierClasses::native(true);
@@ -2711,45 +2767,46 @@ mod unified_path_selection_tests {
     }
 
     #[test]
-    fn fused_tcp_ties_preserve_family_bias_preference_health_and_current_path() {
-        use iroh::endpoint::transports::PathSelectionContext;
+    fn native_selector_maps_tcp_and_udp_observations_with_hysteresis() {
+        use iroh::{TransportAddr, endpoint::transports::PathSelectionContext};
+
         for address in ["127.0.0.1:5000", "[::1]:5000"] {
-            let remote = address.parse::<std::net::SocketAddr>().unwrap();
-            let udp = FourTuple::Ip {
-                remote,
-                local: None,
-            };
-            let tcp = FourTuple::Custom {
-                remote: tcp_address(remote),
-                local: None,
-            };
-            let select = |current, udp_rtt, tcp_rtt, prefer_udp| {
-                let stats = |rtt: Option<u64>| {
-                    rtt.map(|millis| {
-                        let mut stats = noq::PathStats::default();
-                        stats.rtt = Duration::from_millis(millis);
-                        stats
-                    })
+            let remote = address.parse().unwrap();
+            let udp = TransportAddr::Ip(remote);
+            let tcp = TransportAddr::Custom(tcp_address(remote));
+            let select = |current, udp_ms, tcp_ms: Option<u64>, prefer_udp| {
+                let policy = PathSelectionPolicy {
+                    preference: if prefer_udp {
+                        PathPreference::PreferDirect
+                    } else {
+                        PathPreference::Quality
+                    },
+                    ..PathSelectionPolicy::default()
                 };
-                PathSelectionContext::test_select_biased_rtt_with_tcp(
+                let selector = if prefer_udp {
+                    policy.selector_with_carriers(CarrierClasses::default())
+                } else {
+                    policy.selector_with_native_rtc(false)
+                }
+                .unwrap();
+                PathSelectionContext::test_observed_selection(
+                    selector.as_ref(),
                     current,
-                    vec![(&udp, stats(udp_rtt)), (&tcp, stats(tcp_rtt))],
-                    |path| Some(u8::from(prefer_udp && path == &tcp)),
-                    |path| (path == &tcp).then_some(remote),
+                    &[
+                        (udp.clone(), Some(Duration::from_millis(udp_ms))),
+                        (tcp.clone(), tcp_ms.map(Duration::from_millis)),
+                    ],
                 )
             };
-            assert_eq!(select(None, Some(20), Some(20), false), Some(udp.clone()));
-            assert_eq!(select(None, Some(19), Some(20), false), Some(udp.clone()));
-            assert_eq!(select(None, Some(20), Some(19), false), Some(tcp.clone()));
-            assert_eq!(select(None, Some(20), Some(20), true), Some(udp.clone()));
-            assert_eq!(select(None, Some(20), None, false), Some(udp.clone()));
-            assert_eq!(select(Some(&udp), Some(20), Some(20), false), None);
-            assert_eq!(select(Some(&udp), Some(20), Some(16), false), None);
-            assert_eq!(
-                select(Some(&udp), Some(20), Some(15), false),
-                Some(tcp.clone())
-            );
-            assert_eq!(select(Some(&tcp), Some(15), Some(20), false), Some(udp));
+            assert_eq!(select(None, 20, Some(20), false), Some(0));
+            assert_eq!(select(None, 19, Some(20), false), Some(0));
+            assert_eq!(select(None, 20, Some(19), false), Some(1));
+            assert_eq!(select(None, 20, Some(1), true), Some(0));
+            assert_eq!(select(None, 20, None, false), Some(0));
+            assert_eq!(select(Some(0), 20, Some(20), false), None);
+            assert_eq!(select(Some(0), 20, Some(16), false), None);
+            assert_eq!(select(Some(0), 20, Some(15), false), Some(1));
+            assert_eq!(select(Some(1), 15, Some(20), false), Some(0));
         }
     }
 }

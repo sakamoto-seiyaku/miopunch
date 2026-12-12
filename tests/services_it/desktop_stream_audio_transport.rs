@@ -16,7 +16,8 @@ use miocube_native::{
         AudioResetReason, AudioSendOutcome, AudioStreamReceiver, AudioStreamSender,
         AudioTelemetryBridge, BacklogSignal, Codec, DEFAULT_AUDIO_BACKLOG_BUDGET,
         DesktopStreamHost, Frame, HostSession, HostStreamItem, MediaResetReason, PROTOCOL_VERSION,
-        PlaybackStatus, StreamSettings, ViewerAudioEvent, ViewerEvent, ViewerMediaEvent,
+        PlaybackStatus, StreamSettings, VerifiedCapture, ViewerAudioEvent, ViewerEvent,
+        ViewerMediaEvent,
         audio_engine::{AUDIO_FRAME_INTERLEAVED_SAMPLES, AdaptiveJitterBuffer, PopMode},
     },
     manual_admission::AdmissionStage,
@@ -97,7 +98,12 @@ impl DesktopStreamHost for AudioTestHost {
             }
 
             session
-                .serve_hardware_stream("av1_nvenc", 1920, 1080, video_rx, |_event| Ok(()))
+                .serve_capture(
+                    VerifiedCapture::fixture(Codec::Av1, 1920, 1080, Some("custom-av1")),
+                    video_rx,
+                    None,
+                    |_event| Ok(()),
+                )
                 .await
         })
     }
@@ -198,6 +204,7 @@ async fn audio_stream_decoupled_from_video_resets_toggles_and_revocation() {
         .unwrap();
     assert_eq!(view.audio_state(), AudioHostState::ProcessLoopback);
     assert!(view.host_muted());
+    assert_eq!(view.encoder_name(), Some("custom-av1"));
     assert_eq!(view.initial_audio_epoch(), 1);
     assert_eq!(view.media_epoch(), 1);
 

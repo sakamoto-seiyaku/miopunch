@@ -9,40 +9,48 @@ use std::time::Duration;
 
 use iroh::{EndpointAddr, endpoint::Connection};
 use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
-use miocube_native::management_auth::ManagementExtension;
+use miocube_native::daily_management::ManagementAction;
+use miocube_native::management_auth::{ManagementAuth, ManagementExtension, fixtures};
 use miocube_native::manual_admission::ManualExchange;
 use miocube_native::native_network::NativeNetwork;
 use miocube_native::offline_replica::REPLICA_ALPN;
+use p2panda_auth::Access;
+#[cfg(feature = "replica-test-hooks")]
 use p2panda_auth::{
-    Access, GroupsExtensionArgs,
+    GroupsExtensionArgs,
     group::{GroupAction, GroupMember},
 };
 use p2panda_core::{Hash, Header, SigningKey};
 
-fn add_record(
-    c: &NativeNetwork,
-    path: &std::path::Path,
-    dependency: Hash,
-    target: p2panda_core::VerifyingKey,
-    body: Option<&[u8]>,
-) -> Vec<u8> {
-    add_record_with_log(c, path, dependency, target, body, rand::random())
-}
-
-fn add_record_with_log(
-    c: &NativeNetwork,
-    path: &std::path::Path,
-    dependency: Hash,
-    target: p2panda_core::VerifyingKey,
-    body: Option<&[u8]>,
-    log_id: [u8; 16],
-) -> Vec<u8> {
-    let author = SigningKey::from_bytes(
+fn node_key(path: &std::path::Path) -> SigningKey {
+    SigningKey::from_bytes(
         &std::fs::read(path.join("node.key"))
             .unwrap()
             .try_into()
             .unwrap(),
-    );
+    )
+}
+
+// A concurrent branch starts at the signed Create, not the later join.
+async fn genesis_view(node: &NativeNetwork) -> ManagementAuth {
+    let anchor = node.status().anchor;
+    let genesis = node
+        .management_record(anchor.genesis)
+        .await
+        .unwrap()
+        .unwrap();
+    fixtures::replay(anchor, &[genesis])
+}
+
+#[cfg(feature = "replica-test-hooks")]
+fn unauthorized_add(
+    c: &NativeNetwork,
+    path: &std::path::Path,
+    dependency: Hash,
+    target: p2panda_core::VerifyingKey,
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let author = node_key(path);
     let mut builder = Header::<ManagementExtension>::builder();
     if let Some(body) = body {
         builder = builder.body(body);
@@ -52,7 +60,7 @@ fn add_record_with_log(
             &author,
             ManagementExtension {
                 version: 1,
-                log_id,
+                log_id: rand::random(),
                 group: GroupsExtensionArgs {
                     group_id: c.status().anchor.root,
                     action: GroupAction::Add {
@@ -210,7 +218,15 @@ async fn crash_case(stage: &str) {
     let history = c.management_history().await.unwrap();
     let dependency = Hash::digest(history.last().unwrap().header());
     let body = b"durable replica checkpoint attachment";
-    let header = add_record(&c, &cp, dependency, target, Some(body));
+    let header = fixtures::author(
+        &fixtures::replay(c.status().anchor, &history),
+        &node_key(&cp),
+        ManagementAction::AddMember(target),
+        None,
+        rand::random(),
+        Some(body),
+    )
+    .header;
     let id = c
         .ingest_management_record(&header, Some(body))
         .await
@@ -362,7 +378,15 @@ async fn required_body_missing_then_complete_retry_survives_restart() {
     let mut b = join(&mut c, &bp).await;
     let target = SigningKey::generate().verifying_key();
     let body = b"required approval attachment";
-    let header = add_record(&c, &cp, c.status().anchor.genesis, target, Some(body));
+    let header = fixtures::author(
+        &genesis_view(&c).await,
+        &node_key(&cp),
+        ManagementAction::AddMember(target),
+        None,
+        rand::random(),
+        Some(body),
+    )
+    .header;
     let id = Hash::digest(&header);
     let ce = endpoint(&c).await;
     let be = endpoint(&b).await;
@@ -413,8 +437,17 @@ async fn signed_extension_only_action_is_applied_by_replica_consumer() {
     let mut c = create_local_node(&cp).await;
     let mut b = join(&mut c, &dir.path().join("b")).await;
     let target = SigningKey::generate().verifying_key();
-    let header = add_record(&c, &cp, c.status().anchor.genesis, target, None);
-    let id = c.ingest_management_record(&header, None).await.unwrap();
+    let record = miocube_native::management_store::ManagementRecord::author(
+        &genesis_view(&c).await,
+        &node_key(&cp),
+        ManagementAction::AddMember(target),
+        None,
+    )
+    .unwrap();
+    let id = c
+        .ingest_management_record(record.header(), record.body())
+        .await
+        .unwrap();
     let ce = endpoint(&c).await;
     let be = endpoint(&b).await;
     let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
@@ -437,7 +470,6 @@ async fn signed_extension_only_action_is_applied_by_replica_consumer() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicates_apply_once() {
-    use miocube_native::management_store::ManagementRecord;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("c");
     let bp = dir.path().join("b");
@@ -447,20 +479,27 @@ async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicat
     let child_target = SigningKey::generate().verifying_key();
     // Distinct logs deliberately put the dependent operation first on the
     // actual LogSync wire, independently of the array's fixture order.
-    let parent = add_record_with_log(
-        &c,
-        &cp,
-        c.status().anchor.genesis,
-        parent_target,
+    let mut auth = genesis_view(&c).await;
+    let admin = node_key(&cp);
+    let parent = fixtures::author(
+        &auth,
+        &admin,
+        ManagementAction::AddMember(parent_target),
         None,
         [2; 16],
+        None,
     );
-    let parent_id = Hash::digest(&parent);
+    let parent_id = auth.accept(parent.header()).unwrap();
     let body = b"dependent original author attachment";
-    let child = add_record_with_log(&c, &cp, parent_id, child_target, Some(body), [1; 16]);
-    let child_id = Hash::digest(&child);
-    let child = ManagementRecord::new(child, Some(body));
-    let parent = ManagementRecord::new(parent, None);
+    let child = fixtures::author(
+        &auth,
+        &admin,
+        ManagementAction::AddMember(child_target),
+        None,
+        [1; 16],
+        Some(body),
+    );
+    let child_id = Hash::digest(child.header());
     let ce = endpoint(&c).await;
     let be = endpoint(&b).await;
     let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
@@ -518,7 +557,7 @@ async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicat
 #[cfg(feature = "replica-test-hooks")]
 mod pending_orderer {
     use super::*;
-    use miocube_native::management_store::{ManagementRecord, RecordCheckpoint};
+    use miocube_native::management_store::RecordCheckpoint;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
@@ -538,27 +577,26 @@ mod pending_orderer {
         let bp = directory.path().join("receiver");
         let mut source = create_local_node(&cp).await;
         let mut receiver = join(&mut source, &bp).await;
-        let parent = add_record_with_log(
-            &source,
-            &cp,
-            source.status().anchor.genesis,
-            SigningKey::generate().verifying_key(),
+        let mut auth = genesis_view(&source).await;
+        let admin = node_key(&cp);
+        let parent = fixtures::author(
+            &auth,
+            &admin,
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
             None,
             [255; 16],
+            None,
         );
-        let parent_id = Hash::digest(&parent);
+        auth.accept(parent.header()).unwrap();
         let body = vec![9; 512];
         let originals: Vec<_> = (0..count)
             .map(|index| {
-                ManagementRecord::new(
-                    add_record_with_log(
-                        &source,
-                        &cp,
-                        parent_id,
-                        SigningKey::generate().verifying_key(),
-                        Some(&body),
-                        (index as u128).to_be_bytes(),
-                    ),
+                fixtures::author(
+                    &auth,
+                    &admin,
+                    ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+                    None,
+                    (index as u128).to_be_bytes(),
                     Some(&body),
                 )
             })
@@ -624,7 +662,7 @@ mod pending_orderer {
                 .sum::<usize>()
         );
         VERIFIED.store(0, Ordering::Relaxed);
-        let mut full = vec![ManagementRecord::new(parent, None)];
+        let mut full = vec![parent];
         full.extend(originals.clone());
         let mut complete = false;
         for attempt in 0..4 {
@@ -908,33 +946,19 @@ async fn original_author_offline_restarted_member_supplies_body_and_dependencies
     let mut b = join(&mut c, &bp).await;
     let mut a = join(&mut c, &ap).await;
     let target = SigningKey::generate().verifying_key();
-    let author = SigningKey::from_bytes(
-        &std::fs::read(cp.join("node.key"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    );
+    let author = node_key(&cp);
     let before = c.management_history().await.unwrap();
     let dependency = Hash::digest(before.last().unwrap().header());
     let body = b"original C approval attachment";
-    let header = Header::<ManagementExtension>::builder()
-        .body(body)
-        .build(
-            &author,
-            ManagementExtension {
-                version: 1,
-                log_id: [71; 16],
-                group: GroupsExtensionArgs {
-                    group_id: c.status().anchor.root,
-                    action: GroupAction::Add {
-                        member: GroupMember::Individual(target),
-                        access: Access::read(),
-                    },
-                    dependencies: vec![dependency],
-                },
-            },
-        )
-        .encode();
+    let header = fixtures::author(
+        &fixtures::replay(c.status().anchor, &before),
+        &author,
+        ManagementAction::AddMember(target),
+        None,
+        [71; 16],
+        Some(body),
+    )
+    .header;
     let id = c
         .ingest_management_record(&header, Some(body))
         .await
@@ -1506,23 +1530,19 @@ mod paged_history {
         let mut c = create_local_node(&cp).await;
         let mut b = join(&mut c, &bp).await;
         let anchor = c.status().anchor;
-        let approval = b.management_history().await.unwrap().pop().unwrap();
-        let parent = ManagementRecord::new(
-            add_record(
-                &c,
-                &cp,
-                Hash::digest(approval.header()),
-                SigningKey::generate().verifying_key(),
-                None,
-            ),
+        let parent = ManagementRecord::author(
+            &fixtures::replay(anchor, &b.management_history().await.unwrap()),
+            &node_key(&cp),
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
             None,
-        );
+        )
+        .unwrap();
         let parent_id = Hash::digest(parent.header());
         // B is an ordinary member, not an administrator. Its attempted Add
         // cannot be judged until C's missing predecessor has been applied.
         let body = b"retired on page two";
         let child = ManagementRecord::new(
-            add_record(
+            unauthorized_add(
                 &c,
                 &bp,
                 parent_id,

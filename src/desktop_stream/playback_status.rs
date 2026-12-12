@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::path_selection::MemberPathKind;
 
 use super::{
-    AudioHostState, Codec, CtrlAltDelFeedback, CtrlAltDelOutcome, DisplayTopology, EncoderBackend,
+    AudioHostState, Codec, CtrlAltDelFeedback, CtrlAltDelOutcome, DisplayTopology,
     MediaResetReason, StreamIssue, ViewerPhase, ViewerStatus, clamp_audio_volume_percent,
 };
 
@@ -148,12 +148,7 @@ impl PlaybackStatus {
         state.status.audio_resets = state.status.audio_resets.saturating_add(1);
     }
 
-    pub fn update_audio_metrics(
-        &self,
-        bitrate_kbps: u32,
-        jitter_ms: u32,
-        underruns: u64,
-    ) {
+    pub fn update_audio_metrics(&self, bitrate_kbps: u32, jitter_ms: u32, underruns: u64) {
         let mut state = self.0.lock().unwrap();
         state.status.audio_bitrate_kbps = bitrate_kbps;
         state.status.audio_jitter_ms = jitter_ms;
@@ -199,12 +194,12 @@ impl PlaybackStatus {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(super) fn ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
+    pub(super) fn ready(&self, codec: Codec, encoder_name: Option<String>) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::WaitingForKeyframe;
         state.status.codec = Some(codec);
         state.status.encoder = Some(codec);
-        state.status.encoder_backend = backend;
+        state.status.encoder_name = encoder_name;
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -213,16 +208,18 @@ impl PlaybackStatus {
         state.status.phase = ViewerPhase::Switching;
         state.status.codec = Some(codec);
         state.status.decoder = None;
+        state.status.decoder_name = None;
         state.received.clear();
         state.presented.clear();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(super) fn epoch_ready(&self, codec: Codec, backend: Option<EncoderBackend>) {
+    pub(super) fn epoch_ready(&self, codec: Codec, encoder_name: Option<String>) {
         let mut state = self.0.lock().unwrap();
         let codec_changed = state.status.codec != Some(codec);
         if codec_changed || state.status.phase == ViewerPhase::Switching {
             state.status.decoder = None;
+            state.status.decoder_name = None;
             state.received.clear();
             state.presented.clear();
         }
@@ -231,14 +228,15 @@ impl PlaybackStatus {
         }
         state.status.codec = Some(codec);
         state.status.encoder = Some(codec);
-        state.status.encoder_backend = backend;
+        state.status.encoder_name = encoder_name;
     }
 
     #[cfg(windows)]
-    pub(super) fn decoder(&self, codec: Codec, stop: &CancellationToken) {
+    pub(super) fn decoder(&self, codec: Codec, name: &str, stop: &CancellationToken) {
         let mut state = self.0.lock().unwrap();
         if !stop.is_cancelled() {
             state.status.decoder = Some(codec);
+            state.status.decoder_name = Some(name.to_owned());
         }
     }
 
@@ -305,10 +303,7 @@ mod tests {
             .ctrl_alt_del_feedback
             .expect("PolicyBlocked feedback recorded");
         assert_eq!(fb.outcome, CtrlAltDelOutcome::PolicyBlocked);
-        assert_eq!(
-            fb.detail.as_deref(),
-            Some("SoftwareSASGeneration disabled")
-        );
+        assert_eq!(fb.detail.as_deref(), Some("SoftwareSASGeneration disabled"));
 
         status.set_ctrl_alt_del_result(CtrlAltDelOutcome::Sent, None);
         let snap = status.snapshot();

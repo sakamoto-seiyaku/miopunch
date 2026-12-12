@@ -26,8 +26,11 @@ pub use tokio_util::sync::CancellationToken;
 
 use crate::{
     client_host::HostLease,
-    local_api::{LocalApiConnectionContext, LocalApiServer, OperatorTransportPolicy},
-    local_frame::LeaseRegistry,
+    local_api::{
+        LocalApiConnectionContext, LocalApiServer, NodeDirectory, NodeStore,
+        OperatorTransportPolicy,
+    },
+    local_frame::{FrameFault, LeaseRegistry},
     native_client::NativeClient,
 };
 
@@ -42,9 +45,7 @@ pub struct UnixDaemonConfig {
     pub operator_uid: Option<u32>,
 }
 
-pub fn default_socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("localapi.sock")
-}
+pub use miocube_types::host_ipc::default_socket_path;
 
 // The rustix process feature is not enabled for normal builds.
 unsafe extern "C" {
@@ -76,6 +77,20 @@ fn access_tier(
 enum DirectoryPolicy {
     Private,
     SocketParent { public_if_created: bool },
+}
+
+/// The listener selected and leased this exact path before accepting clients.
+struct LeasedNode(PathBuf);
+
+impl NodeStore for LeasedNode {
+    fn inspect(&self, _: &Path) -> io::Result<NodeDirectory> {
+        let node_dir = self.0.clone();
+        if node_dir.try_exists()? {
+            Ok(NodeDirectory::Existing { node_dir })
+        } else {
+            Ok(NodeDirectory::Fresh { node_dir })
+        }
+    }
 }
 
 struct PinnedDirectory {
@@ -396,6 +411,24 @@ impl OperatorTransportPolicy for OperatorSocket {
     }
 }
 
+fn authenticate_peer(
+    stream: &UnixStream,
+    owner: u32,
+    operator: Option<&str>,
+    traversable: bool,
+) -> Result<LocalApiConnectionContext, FrameFault> {
+    let cred = stream.peer_cred()?;
+    let denied = || FrameFault::UnauthorizedClient("invalid LocalAPI socket peer".into());
+    let pid = cred.pid().ok_or_else(denied)?;
+    let operator = operator.and_then(|id| id.parse().ok());
+    let tier = access_tier(cred.uid(), owner, operator, traversable).ok_or_else(denied)?;
+    Ok(LocalApiConnectionContext {
+        tier,
+        caller_id: format!("uid:{}:pid:{pid}", cred.uid()),
+        transport_label: "unix-uds".to_owned(),
+    })
+}
+
 async fn authenticate_uid(
     server: &LocalApiServer,
     uid: u32,
@@ -608,7 +641,7 @@ pub async fn run_unix_daemon(
     };
     let (operator, _) = server.unix_operator().await;
     let permissions = socket.update_permissions(operator);
-    let server = Arc::new(server.with_unix_transport(node_dir, socket));
+    let server = Arc::new(server.with_unix_transport(LeasedNode(node_dir), socket));
     if let Err(error) = permissions {
         drop(listener);
         server.shutdown().await;
@@ -631,19 +664,16 @@ pub async fn run_unix_daemon(
                 };
                 let cred = match stream.peer_cred() { Ok(cred) => cred, Err(_) => continue };
                 let Some((tier, epoch)) = authenticate_uid(&server, cred.uid(), owner).await else { continue };
-                let Some(pid) = cred.pid() else { continue };
+                if cred.pid().is_none() { continue; }
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
-                let context = LocalApiConnectionContext {
-                    tier,
-                    caller_id: format!("uid:{}:pid:{pid}", cred.uid()),
-                    transport_label: "unix-uds".to_owned(),
-                };
                 let server = server.clone();
                 let cancel = connection_shutdown.child_token();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let operator_epoch = (tier == LocalApiAccessTier::Operator).then_some(epoch);
-                    let authenticate = |_: &UnixStream| Ok(context.clone());
+                    let authenticate = |stream: &UnixStream, operator: Option<&str>| {
+                        authenticate_peer(stream, owner, operator, server.unix_socket_publicly_traversable())
+                    };
                     if let Err(error) = server.serve_authenticated_stream(stream, authenticate, cancel, operator_epoch).await {
                         tracing::debug!(%error, "LocalAPI connection closed");
                     }
@@ -865,7 +895,7 @@ mod tests {
             Some(old.to_string()),
             LeaseRegistry::new(),
         )
-        .with_unix_transport(data.join("node"), socket);
+        .with_unix_transport(LeasedNode(data.join("node")), socket);
 
         let _caller = UnixStream::connect(&path).await.unwrap();
         let (accepted, _) = listener.accept().await.unwrap();
@@ -881,11 +911,19 @@ mod tests {
                 .map(|(tier, _)| tier),
             ordinary
         );
-        let context = LocalApiConnectionContext {
-            tier,
-            caller_id: format!("uid:{uid}:pid:{}", std::process::id()),
-            transport_label: "unix-uds".to_owned(),
-        };
+        let context = authenticate_peer(
+            &accepted,
+            owner,
+            Some(&old.to_string()),
+            server.unix_socket_publicly_traversable(),
+        )
+        .unwrap();
+        assert_eq!(context.tier, tier);
+        assert_eq!(context.tier, LocalApiAccessTier::Admin);
+        assert_eq!(
+            context.caller_id,
+            format!("uid:{uid}:pid:{}", std::process::id())
+        );
         let (mut idle_operator, operator_transport) = UnixStream::pair().unwrap();
         let operator_session = tokio::spawn({
             let server = server.clone();
@@ -894,7 +932,7 @@ mod tests {
                 server
                     .serve_authenticated_stream(
                         operator_transport,
-                        |_| {
+                        |_, _| {
                             Ok(LocalApiConnectionContext {
                                 tier: LocalApiAccessTier::Operator,
                                 caller_id: format!("uid:{old}:pid:1"),
@@ -972,7 +1010,7 @@ mod tests {
             LeaseRegistry::new(),
         )
         .with_unix_transport(
-            data.join("node"),
+            LeasedNode(data.join("node")),
             OperatorSocket {
                 guard,
                 owner,
@@ -1031,7 +1069,7 @@ mod tests {
             Some(operator.to_string()),
             LeaseRegistry::new(),
         )
-        .with_unix_transport(node_dir, socket);
+        .with_unix_transport(LeasedNode(node_dir), socket);
         assert_eq!(fs::metadata(data).unwrap().mode() & 0o777, 0o700);
         assert_eq!(
             fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
@@ -1055,7 +1093,7 @@ mod tests {
                 server
                     .serve_authenticated_stream(
                         stream,
-                        |_| Ok(context.clone()),
+                        |_, _| Ok(context.clone()),
                         CancellationToken::new(),
                         None,
                     )
@@ -1258,29 +1296,74 @@ mod tests {
         let shutdown = CancellationToken::new();
         let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
         let mut stream = wait_for_socket(&config.socket_path).await;
-        let pong = timeout(
-            Duration::from_secs(5),
-            connect_and_call(&mut stream, LocalApiRequest::Ping { seq: 42 }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(matches!(pong, LocalApiResponse::Pong { seq: 42 }));
-        let status = timeout(
-            Duration::from_secs(5),
-            connect_and_call(&mut stream, LocalApiRequest::Status),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        match status {
-            LocalApiResponse::Status { snapshot } => {
-                assert_eq!(snapshot.stage, LocalApiStage::Unconfigured);
-                assert_eq!(snapshot.host_mode, LocalApiHostMode::UnixDaemon);
-                assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+        // The socket authenticates its actual OS peer. Its replies must match
+        // both direct dispatch and MCIP on an in-memory connection.
+        let reference = LocalApiServer::unconfigured(
+            temp.path().join("reference"),
+            LocalApiHostMode::UnixDaemon,
+            None,
+            LeaseRegistry::new(),
+        );
+        let admin = LocalApiConnectionContext {
+            tier: LocalApiAccessTier::Admin,
+            caller_id: "owner".into(),
+            transport_label: "in-process".into(),
+        };
+        let (mut client, pipe) = tokio::io::duplex(8192);
+        let framed = tokio::spawn({
+            let server = reference.clone();
+            let caller = admin.clone();
+            async move {
+                server
+                    .serve_stream(pipe, |_| Ok(caller.clone()), CancellationToken::new())
+                    .await
             }
-            _ => panic!("expected unconfigured status"),
+        });
+        for request in [
+            LocalApiRequest::Ping { seq: 42 },
+            LocalApiRequest::Status,
+            LocalApiRequest::Up,
+            LocalApiRequest::Peers,
+            LocalApiRequest::Status,
+        ] {
+            let expected = reference.handle_request(&admin, request.clone()).await;
+            match &request {
+                LocalApiRequest::Ping { .. } => {
+                    assert!(matches!(expected, LocalApiResponse::Pong { seq: 42 }));
+                }
+                LocalApiRequest::Status => {
+                    let LocalApiResponse::Status { snapshot } = &expected else {
+                        panic!("expected unconfigured status")
+                    };
+                    assert_eq!(snapshot.stage, LocalApiStage::Unconfigured);
+                    assert_eq!(snapshot.host_mode, LocalApiHostMode::UnixDaemon);
+                    assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+                }
+                LocalApiRequest::Up | LocalApiRequest::Peers => assert!(matches!(
+                    expected,
+                    LocalApiResponse::Error {
+                        code: LocalApiErrorCode::Unconfigured,
+                        ..
+                    }
+                )),
+                _ => unreachable!(),
+            }
+            let expected = serde_json::to_value(expected).unwrap();
+            let (duplex, uds) = timeout(Duration::from_secs(5), async {
+                let duplex = connect_and_call(&mut client, request.clone())
+                    .await
+                    .unwrap();
+                let uds = connect_and_call(&mut stream, request).await.unwrap();
+                (duplex, uds)
+            })
+            .await
+            .unwrap();
+            assert_eq!(serde_json::to_value(duplex).unwrap(), expected);
+            assert_eq!(serde_json::to_value(uds).unwrap(), expected);
         }
+        drop(client);
+        framed.await.unwrap().unwrap();
+        reference.shutdown().await;
         let initialized = timeout(
             Duration::from_secs(15),
             connect_and_call(

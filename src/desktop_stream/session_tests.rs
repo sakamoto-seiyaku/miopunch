@@ -321,11 +321,10 @@ impl DesktopStreamHost for TestHost {
             .await
             .unwrap();
             tokio::select! {
-                result = session.serve_hardware_frames(
-                    codec.hardware_encoder_name(),
-                    2560,
-                    1440,
+                result = session.serve_capture(
+                    VerifiedCapture::fixture(codec, 2560, 1440, None),
                     source,
+                    None,
                     |event| {
                         self.events.send(Observed::Input(event)).map_err(io::Error::other)
                     },
@@ -716,11 +715,16 @@ impl DesktopStreamHost for ResettableTestHost {
                 let _ = tx.send((session.keyframe_request(), session.media_backlog_resets()));
             }
             session
-                .serve_hardware_frames(codec.hardware_encoder_name(), 1920, 1080, frames, |event| {
-                    self.events
-                        .send(Observed::Input(event))
-                        .map_err(io::Error::other)
-                })
+                .serve_capture(
+                    VerifiedCapture::fixture(codec, 1920, 1080, Some("custom-hardware")),
+                    frames,
+                    None,
+                    |event| {
+                        self.events
+                            .send(Observed::Input(event))
+                            .map_err(io::Error::other)
+                    },
+                )
                 .await
         })
     }
@@ -1131,11 +1135,10 @@ impl DesktopStreamHost for MediaFirstHost {
             })
             .is_ok()
         );
-        Box::pin(session.serve_hardware_stream(
-            codec.hardware_encoder_name(),
-            1920,
-            1080,
+        Box::pin(session.serve_capture(
+            VerifiedCapture::fixture(codec, 1920, 1080, Some("custom-av1")),
             frames,
+            None,
             |_| Ok(()),
         ))
     }
@@ -1197,10 +1200,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
     let first = idr(10, Codec::Hevc);
     items
         .send(Ok(HostStreamItem::Reconfigured {
-            codec: Codec::Hevc,
-            encoder_implementation: "hevc_nvenc".into(),
-            width: 1280,
-            height: 720,
+            capture: VerifiedCapture::fixture(Codec::Hevc, 1280, 720, Some("custom-hevc")),
             first_frame: first.clone(),
             topology: None,
             on_epoch_switch: None,
@@ -1214,7 +1214,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
             media_epoch: 2,
             reason: Some(MediaResetReason::SettingsChanged),
             codec: Codec::Hevc,
-            backend: EncoderBackend::Nvenc,
+            encoder_name: None,
             width: 1280,
             height: 720,
         }
@@ -1263,13 +1263,14 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         ]
     );
 
+    assert_eq!(view.encoder_name(), Some("custom-hevc"));
+
     // A media-only replacement starts directly with its IDR, without a reason
     // tag or any control record. Reading the tag must not eat its length prefix.
     let header = MediaHeader {
         session_id: view.session_id(),
         media_epoch: 3,
         codec: Codec::Hevc,
-        backend: EncoderBackend::Nvenc,
         width: 1280,
         height: 720,
     };
@@ -1321,14 +1322,14 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
         session_id: 42,
         media_epoch: 2,
         codec: Codec::Av1,
-        backend: EncoderBackend::Amf,
         width: 1920,
         height: 1080,
     };
     // The encoder supplies settings and a frame while we are waiting for an IDR.
     fence.begin_reset(header.media_epoch);
     let deadline = Some(Instant::now() + OPEN_TIMEOUT);
-    let encoder_status = Mutex::new(Some((header.codec, Some(header.backend))));
+    let initial = VerifiedCapture::fixture(header.codec, header.width, header.height, None);
+    let encoder_status = Mutex::new(Some(initial.clone()));
     let mut video = VideoGeneration {
         writer: None,
         header,
@@ -1354,10 +1355,7 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
     fn settings<'a>(frame: &'a Frame, callbacks: &Arc<AtomicU64>) -> VideoTransition<'a> {
         let callbacks = callbacks.clone();
         VideoTransition::UseFirstFrame {
-            codec: Codec::Hevc,
-            encoder_implementation: "hevc_nvenc",
-            width: 1280,
-            height: 720,
+            capture: VerifiedCapture::fixture(Codec::Hevc, 1280, 720, Some("custom-hevc")),
             first_frame: frame,
             on_epoch_switch: Some(Box::new(move || {
                 callbacks.fetch_add(1, Ordering::Relaxed);
@@ -1372,10 +1370,7 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(video.header, header);
     assert_eq!(video.first_frame_deadline, deadline);
-    assert_eq!(
-        *encoder_status.lock().unwrap(),
-        Some((header.codec, Some(header.backend)))
-    );
+    assert_eq!(*encoder_status.lock().unwrap(), Some(initial));
     assert_eq!(callbacks.load(Ordering::Relaxed), 0);
     assert!(matches!(
         rx.try_recv(),
@@ -1402,10 +1397,10 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
         HostControl::MediaReset {
             media_epoch: 3,
             reason: MediaResetReason::SettingsChanged,
-            codec: Some(Codec::Hevc),
-            backend: Some(EncoderBackend::Nvenc),
-            width: Some(1280),
-            height: Some(720),
+            codec: Codec::Hevc,
+            encoder_name: Some("custom-hevc".into()),
+            width: 1280,
+            height: 720,
         }
     );
     assert_eq!(video.first_frame_deadline, None);
@@ -1418,7 +1413,7 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
 }
 
 struct NamedEncoderHost {
-    implementation: Arc<Mutex<&'static str>>,
+    implementation: Arc<Mutex<Option<&'static str>>>,
     released: mpsc::UnboundedSender<()>,
 }
 
@@ -1449,14 +1444,19 @@ impl DesktopStreamHost for NamedEncoderHost {
             .await
             .unwrap();
             session
-                .serve_hardware_frames(implementation, 3072, 1920, source, |_| Ok(()))
+                .serve_capture(
+                    VerifiedCapture::fixture(codec, 3072, 1920, implementation),
+                    source,
+                    None,
+                    |_| Ok(()),
+                )
                 .await
         })
     }
 }
 
 #[tokio::test]
-async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
+async fn desktop_stream_negotiates_the_codec_without_requiring_an_encoder_label() {
     let root = tempfile::tempdir().unwrap();
     let config = local_test_config();
     let host = NativeClient::create_with_resources(
@@ -1472,7 +1472,7 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
-    let implementation = Arc::new(Mutex::new("h264_nvenc"));
+    let implementation = Arc::new(Mutex::new(None));
     let (released_tx, mut released_rx) = mpsc::unbounded_channel();
     host.set_desktop_stream_member_allowed(viewer_key, true)
         .await
@@ -1487,22 +1487,21 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
     .await
     .unwrap();
 
-    for (codec, name, expected_backend) in [
-        (Codec::H264, "h264_nvenc", EncoderBackend::Nvenc),
-        (Codec::Hevc, "hevc_qsv", EncoderBackend::Qsv),
-        (Codec::Av1, "av1_amf", EncoderBackend::Amf),
+    for (codec, name) in [
+        (Codec::H264, Some("mediacodec-h264")),
+        (Codec::Hevc, Some("custom-hevc")),
+        (Codec::Av1, None),
     ] {
         *implementation.lock().unwrap() = name;
         let mut live = viewer
             .open_desktop_stream(host.address().id, codec)
             .await
             .unwrap();
-        assert_eq!(live.encoder_backend(), Some(expected_backend));
+        assert_eq!(live.encoder_name(), name);
         assert_eq!(live.frame_size(), (3072, 1920));
         let status = host.desktop_stream_status();
         assert_eq!(status.encoder, Some(codec));
-        assert_eq!(status.encoder_backend, Some(expected_backend));
-        assert_eq!(status.encoder_name(), Some(name));
+        assert_eq!(status.encoder_name(), name);
         let (video, _input) = live.parts();
         let frame = video.next().await.unwrap();
         assert!(frame.random_access);
@@ -1512,19 +1511,6 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
             .unwrap()
             .unwrap();
     }
-
-    // Software encoder must never advertise readiness.
-    *implementation.lock().unwrap() = "libx264";
-    assert!(
-        viewer
-            .open_desktop_stream(host.address().id, Codec::H264)
-            .await
-            .is_err()
-    );
-    tokio::time::timeout(Duration::from_secs(8), released_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
 
     viewer.close().await.unwrap();
     host.close().await.unwrap();
@@ -1561,12 +1547,10 @@ impl DesktopStreamHost for ControlDecoupledTestHost {
                 let _ = tx.send(());
             }
             session
-                .serve_hardware_stream_with_controls(
-                    codec.hardware_encoder_name(),
-                    1920,
-                    1080,
+                .serve_capture(
+                    VerifiedCapture::fixture(codec, 1920, 1080, None),
                     frames,
-                    controls,
+                    Some(controls),
                     |_| Ok(()),
                 )
                 .await

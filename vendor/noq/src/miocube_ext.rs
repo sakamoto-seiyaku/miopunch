@@ -27,6 +27,15 @@ use crate::{
 };
 
 impl Connection {
+    /// Process-local identity for observations retained beyond connection teardown.
+    /// Unlike stable_id, this cannot alias a newly allocated connection.
+    pub fn observation_generation(&self) -> usize {
+        self.0
+            .lock_without_waking("observation_generation")
+            .transmit
+            .observation_generation
+    }
+
     /// Resolve when this connection's driver has finished sending, including
     /// its closing packets. Waiting does not keep the connection alive.
     pub fn drained(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -640,6 +649,7 @@ pub struct PathFilterStats {
 
 /// Socket-aware packet I/O and admission, accessed under the connection lock.
 pub(crate) struct PathIo {
+    observation_generation: usize,
     pub(crate) sender: Pin<Box<dyn UdpSender>>,
     send_buffer: Vec<u8>,
     /// At most one pending batch per physical binding, bounded by the connection's
@@ -656,7 +666,12 @@ struct BufferedTransmit {
 
 impl PathIo {
     pub(crate) fn new(sender: Pin<Box<dyn UdpSender>>) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let observation_generation = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("connection generation exhausted");
         Self {
+            observation_generation,
             sender,
             send_buffer: Vec::new(),
             buffered_transmits: Vec::new(),
@@ -902,6 +917,23 @@ mod send_tests {
                 Poll::Pending
             }
         }
+    }
+
+    #[tokio::test]
+    async fn observation_generation_follows_the_connection_not_the_handle() {
+        let endpoint = crate::tests::endpoint_with_config(crate::TransportConfig::default());
+        let remote = endpoint.local_addr().unwrap();
+        let (client, server) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(endpoint.connect(remote, "localhost").unwrap(), async {
+                endpoint.accept().await.unwrap().await
+            })
+        })
+        .await
+        .unwrap();
+        let client = client.unwrap();
+        let generation = client.observation_generation();
+        assert_eq!(generation, client.clone().observation_generation());
+        assert_ne!(generation, server.unwrap().observation_generation());
     }
 
     #[tokio::test]

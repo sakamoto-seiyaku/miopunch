@@ -49,7 +49,7 @@ use crate::{
     desktop_stream::{
         AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
         DisplayTopology, HostControlItem, HostSession, HostStreamItem, SasDispatcher,
-        StreamSettings, ViewerEvent, ViewerPrefsStore, cursor_sync::CursorUpdate,
+        StreamSettings, VerifiedCapture, ViewerEvent, ViewerPrefsStore, cursor_sync::CursorUpdate,
     },
     desktop_stream_wire::KeyframeReason,
     native_desktop_input::{DesktopHost, DesktopInputEndReason, FocusStop, HeldInput},
@@ -157,9 +157,7 @@ enum AgentAudioControl {
 }
 
 struct StreamReadyInfo {
-    encoder_implementation: String,
-    width: u32,
-    height: u32,
+    capture: VerifiedCapture,
     topology: DisplayTopology,
 }
 
@@ -177,10 +175,7 @@ struct ReadyAgentStream {
 #[derive(Clone)]
 struct PendingStreamReconfigure {
     reconfigure_epoch: u64,
-    codec: Codec,
-    encoder_implementation: String,
-    width: u32,
-    height: u32,
+    capture: VerifiedCapture,
     topology: Option<DisplayTopology>,
 }
 
@@ -825,10 +820,6 @@ impl AgentBridgeHub {
         })
     }
 
-    pub fn sas_dispatcher(&self) -> Arc<dyn SasDispatcher> {
-        Arc::clone(&self.sas_dispatcher)
-    }
-
     pub fn subscribe_agent_state(&self) -> watch::Receiver<Option<(u64, u32)>> {
         self.agent_state_tx.subscribe()
     }
@@ -1137,7 +1128,7 @@ impl AgentBridgeHub {
                 }
                 ControlMessage::StreamReady {
                     stream_id,
-                    codec: _,
+                    codec,
                     encoder_implementation,
                     width,
                     height,
@@ -1149,12 +1140,14 @@ impl AgentBridgeHub {
                         && stream.agent_generation == generation
                         && let Some(tx) = stream.ready_tx.take()
                     {
-                        let _ = tx.send(Ok(StreamReadyInfo {
-                            encoder_implementation,
+                        let capture = VerifiedCapture::from_agent(
+                            codec,
                             width,
                             height,
-                            topology,
-                        }));
+                            encoder_implementation,
+                        );
+                        let _ =
+                            tx.send(capture.map(|capture| StreamReadyInfo { capture, topology }));
                     }
                 }
                 ControlMessage::StreamFailed { stream_id, message } => {
@@ -1182,14 +1175,21 @@ impl AgentBridgeHub {
                         && !stream.cancel.is_cancelled()
                         && stream.media.reset_video(reconfigure_epoch)
                     {
-                        stream.pending_reconfigure = Some(PendingStreamReconfigure {
-                            reconfigure_epoch,
+                        match VerifiedCapture::from_agent(
                             codec,
-                            encoder_implementation,
                             width,
                             height,
-                            topology,
-                        });
+                            encoder_implementation,
+                        ) {
+                            Ok(capture) => {
+                                stream.pending_reconfigure = Some(PendingStreamReconfigure {
+                                    reconfigure_epoch,
+                                    capture,
+                                    topology,
+                                });
+                            }
+                            Err(error) => stream.fail(error),
+                        }
                     }
                 }
                 ControlMessage::StreamDisplaysChanged {
@@ -1324,12 +1324,7 @@ impl AgentBridgeHub {
                                                     == reconf.reconfigure_epoch =>
                                         {
                                             HostStreamItem::Reconfigured {
-                                                codec: reconf.codec,
-                                                encoder_implementation: reconf
-                                                    .encoder_implementation
-                                                    .clone(),
-                                                width: reconf.width,
-                                                height: reconf.height,
+                                                capture: reconf.capture.clone(),
                                                 first_frame: video.frame,
                                                 topology: reconf.topology.clone(),
                                                 on_epoch_switch: None,
@@ -1820,83 +1815,70 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             let input_egress = egress.clone();
             let input_generation = Arc::new(AtomicU64::new(1));
             let input_gen_cb = Arc::clone(&input_generation);
-            let sas_dispatcher = self.hub.sas_dispatcher();
             let result = session
-                .serve_hardware_stream_with_controls_and_sas(
-                    &ready.encoder_implementation,
-                    ready.width,
-                    ready.height,
-                    frames_rx,
-                    controls_rx,
-                    Some(sas_dispatcher),
-                    move |event| {
-                        match event {
-                            ViewerEvent::ReleaseInput => {
-                                // P0 control priority with monotonic fence: overtakes video/audio
-                                // AND fences out any older queued P1 down events on the Agent!
-                                let next_gen = input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
-                                if !input_egress.send_p0_control(ControlMessage::StreamInputRelease {
-                                    stream_id,
-                                    input_generation: next_gen,
-                                }) {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "Desktop Agent disconnected",
-                                    ));
-                                }
+                .serve_capture(ready.capture, frames_rx, Some(controls_rx), move |event| {
+                    match event {
+                        ViewerEvent::ReleaseInput => {
+                            // P0 control priority with monotonic fence: overtakes video/audio
+                            // AND fences out any older queued P1 down events on the Agent!
+                            let next_gen = input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                            if !input_egress.send_p0_control(ControlMessage::StreamInputRelease {
+                                stream_id,
+                                input_generation: next_gen,
+                            }) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "Desktop Agent disconnected",
+                                ));
                             }
-                            ViewerEvent::RequestKeyframe { reason, .. } => {
-                                input_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
-                                    stream_id,
-                                    reason,
-                                });
+                        }
+                        ViewerEvent::RequestKeyframe { reason, .. } => {
+                            input_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
+                                stream_id,
+                                reason,
+                            });
+                        }
+                        ViewerEvent::SendCtrlAltDel => {
+                            // Handled locally in Session 0 via ServiceSasDispatcher.
+                        }
+                        ViewerEvent::Pointer { x, y } => {
+                            let cur_gen = input_gen_cb.load(Ordering::Acquire);
+                            if !input_egress.send_p1_stream_pointer(stream_id, cur_gen, x, y) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "Desktop Agent disconnected",
+                                ));
                             }
-                            ViewerEvent::SendCtrlAltDel => {
-                                // Handled locally in Session 0 via ServiceSasDispatcher.
-                            }
-                            ViewerEvent::Pointer { x, y } => {
+                        }
+                        other => {
+                            if let Some(wire_event) = StreamInputWireEvent::from_viewer_event(other)
+                            {
                                 let cur_gen = input_gen_cb.load(Ordering::Acquire);
-                                if !input_egress.send_p1_stream_pointer(stream_id, cur_gen, x, y) {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::BrokenPipe,
-                                        "Desktop Agent disconnected",
-                                    ));
-                                }
-                            }
-                            other => {
-                                if let Some(wire_event) =
-                                    StreamInputWireEvent::from_viewer_event(other)
-                                {
-                                    let cur_gen = input_gen_cb.load(Ordering::Acquire);
-                                    let frame = encode_input_packet(
-                                        &AgentInputPacket::StreamViewer {
+                                let frame = encode_input_packet(&AgentInputPacket::StreamViewer {
+                                    stream_id,
+                                    input_generation: cur_gen,
+                                    event: wire_event,
+                                });
+                                if !input_egress.send_p1_reliable(frame) {
+                                    // Never drop a discrete key/button transition: bump fence,
+                                    // trigger P0 Release, and close this input generation cleanly.
+                                    let next_gen = input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
+                                    input_egress.send_p0_control(
+                                        ControlMessage::StreamInputRelease {
                                             stream_id,
-                                            input_generation: cur_gen,
-                                            event: wire_event,
+                                            input_generation: next_gen,
                                         },
                                     );
-                                    if !input_egress.send_p1_reliable(frame) {
-                                        // Never drop a discrete key/button transition: bump fence,
-                                        // trigger P0 Release, and close this input generation cleanly.
-                                        let next_gen =
-                                            input_gen_cb.fetch_add(1, Ordering::AcqRel) + 1;
-                                        input_egress.send_p0_control(
-                                            ControlMessage::StreamInputRelease {
-                                                stream_id,
-                                                input_generation: next_gen,
-                                            },
-                                        );
-                                        return Err(io::Error::new(
-                                            io::ErrorKind::BrokenPipe,
-                                            "Desktop Agent P1 reliable input queue saturated or closed",
-                                        ));
-                                    }
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "Desktop Agent P1 reliable input queue saturated or closed",
+                                    ));
                                 }
                             }
                         }
-                        Ok(())
-                    },
-                )
+                    }
+                    Ok(())
+                })
                 .await;
 
             bridge_cancel.cancel();
@@ -2635,9 +2617,7 @@ impl ServiceClientCoordinator {
 #[cfg(test)]
 pub(crate) struct TestStreamHandle {
     pub stream_id: u64,
-    pub encoder_implementation: String,
-    pub width: u32,
-    pub height: u32,
+    pub capture: VerifiedCapture,
     pub topology: DisplayTopology,
     pub video_rx: mpsc::Receiver<io::Result<HostStreamItem>>,
     pub control_rx: mpsc::Receiver<HostControlItem>,
@@ -2800,9 +2780,7 @@ impl AgentBridgeHub {
 
         Ok(TestStreamHandle {
             stream_id,
-            encoder_implementation: ready.encoder_implementation,
-            width: ready.width,
-            height: ready.height,
+            capture: ready.capture,
             topology: ready.topology,
             video_rx,
             control_rx,

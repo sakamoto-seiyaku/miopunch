@@ -2,7 +2,7 @@
 //! Remote receipt and durable replay continue to use the causal verifier.
 use std::time::{Duration, Instant};
 
-use p2panda_auth::{Access, GroupsExtensionArgs};
+use p2panda_auth::Access;
 use p2panda_core::{Hash, SigningKey, VerifyingKey};
 use thiserror::Error;
 
@@ -11,7 +11,7 @@ use crate::device_operation::{
     ApprovalContext, ApprovalDecision, DeviceApproval, OperationJournal,
 };
 use crate::genesis_recovery::GenesisCredential;
-use crate::management_auth::{GenesisConfirmation, ManagementAuth, ManagementExtension};
+use crate::management_auth::{GenesisConfirmation, ManagementAuth};
 use crate::management_store::{ManagementRecord, StoreError};
 use crate::native_client::ClientError;
 use crate::native_network::{NativeNetwork, NodeError};
@@ -150,8 +150,7 @@ impl NativeNetwork {
             return Err(ManagementError::InvalidWindow);
         }
         let author = self.checked_genesis_key(credential)?;
-        let current = self.management_target_access(action.target());
-        let fingerprint = self.action_fingerprint(action, current)?;
+        let fingerprint = self.action_fingerprint(action)?;
         let confirmation = GenesisConfirmation::new(self.anchor, fingerprint, author)
             .ok_or(ManagementError::InvalidCredential)?;
         session.management = Some(PendingManagement {
@@ -174,37 +173,19 @@ impl NativeNetwork {
         if self.check_management_session(session).is_err() || pending.deadline <= Instant::now() {
             return false;
         }
-        let current = self.management_target_access(action.target());
-        self.action_fingerprint(action, current)
+        self.action_fingerprint(action)
             .is_ok_and(|fingerprint| pending.confirmation.matches(self.anchor, fingerprint))
     }
 
     fn management_target_access(&self, target: VerifyingKey) -> Option<Access> {
-        self.store
-            .nodes()
-            .into_iter()
-            .find_map(|(node, access)| (node == target).then_some(access))
+        self.store.authorization().target_access(target)
     }
 
-    fn action_fingerprint(
-        &self,
-        action: ManagementAction,
-        current_access: Option<Access>,
-    ) -> Result<Hash, StoreError> {
-        let target = action.target();
-        let current_grant = current_access.as_ref().and_then(|access| {
-            let auth = self.store.authorization();
-            auth.authorization_origin_at(target, &auth.tips(), *access == Access::manage())
-        });
-        let operation = action.group_action(current_access.clone());
-        let bytes = p2panda_core::cbor::encode_cbor(&(
-            "miocube/genesis-management-confirmation/1",
-            self.anchor,
-            operation,
-            current_access,
-            current_grant,
-        ))?;
-        Ok(Hash::digest(bytes))
+    fn action_fingerprint(&self, action: ManagementAction) -> Result<Hash, StoreError> {
+        Ok(self
+            .store
+            .authorization()
+            .confirmation_fingerprint(action)?)
     }
 
     /// Author against verified current causal heads, preflight with the same
@@ -224,14 +205,8 @@ impl NativeNetwork {
         let target = action.target();
         let current = self.management_target_access(target);
         let privileged = action.requires_genesis(current.clone());
-        let signed_action = action.group_action(current.clone());
-        let author_id = if privileged {
-            self.anchor.root
-        } else {
-            self.node_key.verifying_key()
-        };
         let confirmed = if let Some(pending) = pending {
-            let expected = self.action_fingerprint(action, current.clone())?;
+            let expected = self.action_fingerprint(action)?;
             if pending.deadline <= Instant::now()
                 || !pending.confirmation.matches(self.anchor, expected)
             {
@@ -248,21 +223,6 @@ impl NativeNetwork {
         {
             self.store.ensure_admissions_open().await?;
         }
-        let log_id = loop {
-            let candidate = rand::random();
-            if !self.store.has_author_log_id(author_id, candidate) {
-                break candidate;
-            }
-        };
-        let extension = ManagementExtension {
-            version: 1,
-            log_id,
-            group: GroupsExtensionArgs {
-                group_id: self.anchor.root,
-                action: signed_action,
-                dependencies: self.store.tips(),
-            },
-        };
         let cutoff = if matches!(action, ManagementAction::DemoteAdministrator(_)) {
             Some(
                 crate::native_services::NativeServices::saved_service_cutoff(self)
@@ -271,7 +231,7 @@ impl NativeNetwork {
         } else {
             None
         };
-        let header = if privileged {
+        let original = if privileged {
             let (pending, expected) = confirmed
                 .filter(|(pending, _)| pending.deadline > Instant::now())
                 .ok_or(ManagementError::ElevationRequired)?;
@@ -279,14 +239,12 @@ impl NativeNetwork {
                 .confirmation
                 .consume(self.anchor, expected)
                 .ok_or(ManagementError::ElevationRequired)?;
-            extension.sign_with_service_cutoff(&author, cutoff)
+            ManagementRecord::author(&self.store.authorization(), &author, action, cutoff)
         } else {
-            extension.sign_with_service_cutoff(&self.node_key, None)
+            ManagementRecord::author(&self.store.authorization(), &self.node_key, action, None)
         }
         .map_err(StoreError::from)?;
-        self.store
-            .validate_local_record(&ManagementRecord::new(header.clone(), None))?;
-        let record = self.ingest_management_record(&header, None).await?;
+        let record = self.commit_management_record(original).await?;
         let effective_access = self.management_target_access(target);
         Ok(ManagementResult {
             record,

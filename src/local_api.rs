@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    fs,
     future::Future,
     io,
     net::Ipv4Addr,
@@ -27,12 +28,6 @@ use tokio_util::{
 };
 use zeroize::Zeroizing;
 
-pub use EndpointAddress as NodeAddress;
-pub use iroh::EndpointAddr as EndpointAddress;
-
-#[cfg(test)]
-use crate::windows_service::LeaseRegistry;
-
 use crate::{
     local_frame::{
         self, ConnectionLeaseGuard, FrameFault as IpcError, FrameKind, FrameLimit, FrameReader,
@@ -42,13 +37,14 @@ use crate::{
     native_client::{ClientError, ClientStatus, NativeClient},
     native_pairing::NativePairing,
     resources::ContactClass,
-    windows_service::config::{NodeDirectory, resolve_node_directory},
 };
 
 mod commands;
 pub(crate) use commands::call_virtual_network;
 mod secrets;
 mod streams;
+#[cfg(windows)]
+pub(crate) use streams::sweep_file_staging;
 #[cfg(test)]
 mod tests;
 
@@ -213,7 +209,7 @@ pub trait LocalApiHostHooks: Send + Sync {
     /// directory. Return the native task ID so LocalAPI can track completion.
     fn send_cli_staged_file<'a>(
         &'a self,
-        _target: EndpointAddress,
+        _target: NodeId,
         _relative_name: &'a str,
         _staged_path: &'a Path,
     ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
@@ -244,7 +240,8 @@ pub(crate) trait OperatorTransportPolicy: Send + Sync {
 #[derive(Clone)]
 pub struct LocalApiServer {
     data_dir: PathBuf,
-    node_dir_override: Option<PathBuf>,
+    store: Arc<dyn NodeStore>,
+    identity: Option<Arc<dyn OperatorIdentity>>,
     host_mode: LocalApiHostMode,
     host_hooks: Option<Arc<dyn LocalApiHostHooks>>,
     #[cfg(unix)]
@@ -425,104 +422,117 @@ pub(crate) fn access_tier_allows(caller: LocalApiAccessTier, required: LocalApiA
     )
 }
 
-fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
-    if unix_diagnostics_only(host, tier)
-        && !matches!(
-            req,
+/// A grant owns exactly one operation; it cannot be cloned or reused for another.
+struct Grant {
+    tier: LocalApiAccessTier,
+    request: Request,
+}
+
+struct LocalControl {
+    host: LocalApiHostMode,
+}
+
+impl LocalControl {
+    fn authorize(&self, tier: LocalApiAccessTier, request: Request) -> ApiResult<Grant> {
+        let req = &request;
+        if unix_diagnostics_only(self.host, tier)
+            && !matches!(
+                req,
+                Request::Ping { .. }
+                    | Request::Status
+                    | Request::Peers
+                    | Request::PeerPing { .. }
+                    | Request::Netcheck
+                    | Request::VirtualNetworkStatus
+                    | Request::VirtualNetworkAcl { .. }
+            )
+        {
+            return Err(error(
+                Code::PermissionDenied,
+                "this LocalAPI caller only has diagnostic access",
+            ));
+        }
+        let required = match req {
             Request::Ping { .. }
-                | Request::Status
-                | Request::Peers
-                | Request::PeerPing { .. }
-                | Request::Netcheck
-                | Request::VirtualNetworkStatus
-                | Request::VirtualNetworkAcl { .. }
-        )
-    {
-        return Err(error(
-            Code::PermissionDenied,
-            "this LocalAPI caller only has diagnostic access",
-        ));
-    }
-    let required = match req {
-        Request::Ping { .. }
-        | Request::Status
-        | Request::Peers
-        | Request::PeerPing { .. }
-        | Request::Netcheck
-        | Request::Links {
-            throughput: false, ..
-        }
-        | Request::ListRequests
-        | Request::AclGet
-        | Request::ServeList
-        | Request::ForwardList
-        | Request::FilesList
-        | Request::ExportRedactedLog { .. }
-        | Request::VirtualNetworkStatus
-        | Request::VirtualNetworkAcl { .. } => ReadOnly,
+            | Request::Status
+            | Request::Peers
+            | Request::PeerPing { .. }
+            | Request::Netcheck
+            | Request::Links {
+                throughput: false, ..
+            }
+            | Request::ListRequests
+            | Request::AclGet
+            | Request::ServeList
+            | Request::ForwardList
+            | Request::FilesList
+            | Request::ExportRedactedLog { .. }
+            | Request::VirtualNetworkStatus
+            | Request::VirtualNetworkAcl { .. } => ReadOnly,
 
-        Request::Up
-        | Request::Down
-        | Request::PairCancel
-        | Request::SetConfig {
-            operator: None,
-            clear_operator: false,
-            ..
-        }
-        | Request::InviteOneTime
-        | Request::InvitePrecode { .. }
-        | Request::InviteGuest { .. }
-        | Request::ApproveRequest { .. }
-        | Request::RejectRequest { .. }
-        | Request::AclSetService { .. }
-        | Request::AclSetPeerRule { .. }
-        | Request::ServeAdd { .. }
-        | Request::ServeRemove { .. }
-        | Request::ForwardAddBg { .. }
-        | Request::ForwardRemove { .. }
-        | Request::FileApprove { .. }
-        | Request::FileReject { .. }
-        | Request::FileCancel { .. }
-        | Request::FileResume { .. }
-        | Request::OpenStream { .. }
-        | Request::StreamResize { .. }
-        | Request::StreamClose { .. }
-        | Request::SetVirtualNetworkEnabled { .. }
-        | Request::ClaimVirtualIp { .. }
-        | Request::AcceptSubnetRoute { .. }
-        | Request::AdvertiseSubnetRoute { .. }
-        | Request::WithdrawSubnetRoute { .. }
-        // The dispatcher requires Admin if the provider is not this client.
-        | Request::SetVirtualIpRule { .. }
-        | Request::SetSubnetRule { .. } => Operator,
+            Request::Up
+            | Request::Down
+            | Request::PairCancel
+            | Request::SetConfig {
+                operator: None,
+                clear_operator: false,
+                ..
+            }
+            | Request::InviteOneTime
+            | Request::InvitePrecode { .. }
+            | Request::InviteGuest { .. }
+            | Request::ApproveRequest { .. }
+            | Request::RejectRequest { .. }
+            | Request::AclSetService { .. }
+            | Request::AclSetPeerRule { .. }
+            | Request::ServeAdd { .. }
+            | Request::ServeRemove { .. }
+            | Request::ForwardAddBg { .. }
+            | Request::ForwardRemove { .. }
+            | Request::FileApprove { .. }
+            | Request::FileReject { .. }
+            | Request::FileCancel { .. }
+            | Request::FileResume { .. }
+            | Request::OpenStream { .. }
+            | Request::StreamResize { .. }
+            | Request::StreamClose { .. }
+            | Request::SetVirtualNetworkEnabled { .. }
+            | Request::ClaimVirtualIp { .. }
+            | Request::AcceptSubnetRoute { .. }
+            | Request::AdvertiseSubnetRoute { .. }
+            | Request::WithdrawSubnetRoute { .. }
+            // The dispatcher requires Admin if the provider is not this client.
+            | Request::SetVirtualIpRule { .. }
+            | Request::SetSubnetRule { .. } => Operator,
 
-        Request::Init { .. }
-        | Request::AcknowledgeRecoverySaved
-        | Request::PairStart { .. }
-        | Request::Join { .. }
-        | Request::SetConfig { .. }
-        | Request::BackupExport { .. }
-        | Request::BackupImport { .. }
-        | Request::RecoveryCardExport { .. }
-        | Request::RecoveryCardExportPaper { .. }
-        | Request::RecoveryCardVerify { .. }
-        | Request::LeaveNetwork { .. }
-        | Request::ReapplyAfterRemoval
-        | Request::AdminAction { .. }
-        | Request::SetVirtualNetworkPool { .. }
-        | Request::ApproveSubnetRoute { .. }
-        | Request::RevokeSubnetRoute { .. }
-        | Request::Links {
-            throughput: true, ..
-        } => Admin,
-    };
-    if access_tier_allows(tier, required) {
-        Ok(())
-    } else {
-        Err(error(
-            Code::PermissionDenied,
-            "this operation is not permitted for the authenticated caller",
-        ))
+            Request::Init { .. }
+            | Request::AcknowledgeRecoverySaved
+            | Request::PairStart { .. }
+            | Request::Join { .. }
+            | Request::SetConfig { .. }
+            | Request::BackupExport { .. }
+            | Request::BackupImport { .. }
+            | Request::RecoveryCardExport { .. }
+            | Request::RecoveryCardExportPaper { .. }
+            | Request::RecoveryCardVerify { .. }
+            | Request::LeaveNetwork { .. }
+            | Request::ReapplyAfterRemoval
+            | Request::AdminAction { .. }
+            | Request::SetVirtualNetworkPool { .. }
+            | Request::ApproveSubnetRoute { .. }
+            | Request::RevokeSubnetRoute { .. }
+            | Request::Links {
+                throughput: true, ..
+            } => Admin,
+        };
+        if access_tier_allows(tier, required) {
+            Ok(Grant { tier, request })
+        } else {
+            Err(error(
+                Code::PermissionDenied,
+                "this operation is not permitted for the authenticated caller",
+            ))
+        }
     }
 }
 
@@ -530,21 +540,118 @@ fn unix_diagnostics_only(host: LocalApiHostMode, tier: LocalApiAccessTier) -> bo
     host == LocalApiHostMode::UnixDaemon && tier == ReadOnly
 }
 
-fn local_node_directory(data_dir: &Path, pinned: Option<&Path>) -> ApiResult<NodeDirectory> {
-    let probe = if let Some(path) = pinned {
-        // The Unix listener already selected and leased this exact path.
-        path.try_exists().map(|exists| {
-            let node_dir = path.to_owned();
-            if exists {
-                NodeDirectory::Existing { node_dir }
-            } else {
-                NodeDirectory::Fresh { node_dir }
-            }
+/// Existing includes partial state: only an open or recovery may use that directory.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum NodeDirectory {
+    Fresh { node_dir: PathBuf },
+    Existing { node_dir: PathBuf },
+}
+
+/// Select the nested identity first, but never let an empty nested directory
+/// hide a flat identity. Probing neither creates directories nor follows links.
+pub(crate) fn resolve_node_directory(data_dir: &Path) -> io::Result<NodeDirectory> {
+    let nested = data_dir.join("node");
+    let flat_state = has_node_markers(data_dir)?;
+    if has_node_markers(&nested)? {
+        Ok(NodeDirectory::Existing { node_dir: nested })
+    } else if flat_state {
+        Ok(NodeDirectory::Existing {
+            node_dir: data_dir.to_owned(),
         })
     } else {
-        resolve_node_directory(data_dir)
+        Ok(NodeDirectory::Fresh { node_dir: nested })
+    }
+}
+
+fn has_node_markers(dir: &Path) -> io::Result<bool> {
+    let inspect_error = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot inspect '{}': {err}", dir.display()),
+        )
     };
-    probe.map_err(|err| failed("could not inspect the saved node")(err.into()))
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("node state path '{}' is not a directory", dir.display()),
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(inspect_error(err)),
+    }
+
+    // Inspect names, not file contents: even a damaged marker is evidence
+    // of an identity. Service logs, config and the sibling HostLease are not.
+    const MARKERS: &[&str] = &[
+        "node.key",
+        "identity.key",
+        "network.anchor",
+        "anchor",
+        "management.db",
+        "management.sqlite",
+        "management.sqlite-wal",
+        "management.sqlite-shm",
+        "management.sqlite-journal",
+        "genesis.credential",
+        "admission.secret",
+        "admission.material",
+        "client.invitation",
+        "join.invitation",
+        "recovery.binding",
+        "client.recovery-save",
+        "device.operations",
+        "credential.custody",
+        "credential.custody-check",
+        "services.records",
+        "services.guest-invitation",
+        "resources.json",
+        "maintenance.contacts.json",
+        "device-names.json",
+        "migration-target",
+    ];
+    for entry in fs::read_dir(dir).map_err(inspect_error)? {
+        let name = entry.map_err(inspect_error)?.file_name();
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if MARKERS.contains(&name.as_str())
+            || name.starts_with("migration.")
+            || name.starts_with("replacement.")
+            || name.starts_with("rotation.material.")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A host may pin a leased node path or supply protected staging storage.
+pub(crate) trait NodeStore: Send + Sync {
+    fn inspect(&self, data_dir: &Path) -> io::Result<NodeDirectory>;
+
+    fn file_staging_directory(&self, data_dir: &Path) -> io::Result<PathBuf> {
+        Ok(data_dir.to_owned())
+    }
+}
+
+struct ProfileStore;
+
+impl NodeStore for ProfileStore {
+    fn inspect(&self, data_dir: &Path) -> io::Result<NodeDirectory> {
+        resolve_node_directory(data_dir)
+    }
+}
+
+/// A host-managed delegation is read afresh, never captured when a pipe opens.
+pub(crate) trait OperatorIdentity: Send + Sync {
+    fn live_operator(&self, data_dir: &Path) -> Option<String>;
+    fn is_current_operator(&self, data_dir: &Path, caller_id: &str) -> bool;
+}
+
+fn local_node_directory(store: &dyn NodeStore, data_dir: &Path) -> ApiResult<NodeDirectory> {
+    store
+        .inspect(data_dir)
+        .map_err(|err| failed("could not inspect the saved node")(err.into()))
 }
 
 fn idle_node(probe: &ApiResult<NodeDirectory>) -> Node {
@@ -609,7 +716,8 @@ impl LocalApiServer {
         };
         Self {
             data_dir,
-            node_dir_override: None,
+            store: Arc::new(ProfileStore),
+            identity: None,
             host_mode,
             host_hooks: None,
             #[cfg(unix)]
@@ -629,6 +737,18 @@ impl LocalApiServer {
         }
     }
 
+    pub(crate) fn with_service_adapter(
+        mut self,
+        adapter: impl NodeStore + OperatorIdentity + 'static,
+    ) -> Self {
+        if self.host_mode == LocalApiHostMode::WindowsService {
+            let adapter = Arc::new(adapter);
+            self.identity = Some(adapter.clone());
+            self.store = adapter;
+        }
+        self
+    }
+
     pub fn with_host_hooks(mut self, hooks: Arc<dyn LocalApiHostHooks>) -> Self {
         self.host_hooks = Some(hooks);
         self
@@ -637,10 +757,10 @@ impl LocalApiServer {
     #[cfg(unix)]
     pub(crate) fn with_unix_transport(
         mut self,
-        node_dir: PathBuf,
+        store: impl NodeStore + 'static,
         operator_transport: impl OperatorTransportPolicy + 'static,
     ) -> Self {
-        self.node_dir_override = Some(node_dir);
+        self.store = Arc::new(store);
         self.operator_transport = Some(Arc::new(operator_transport));
         self
     }
@@ -675,7 +795,7 @@ impl LocalApiServer {
     }
 
     fn node_directory(&self) -> ApiResult<NodeDirectory> {
-        local_node_directory(&self.data_dir, self.node_dir_override.as_deref())
+        local_node_directory(self.store.as_ref(), &self.data_dir)
     }
 
     fn fresh_node_dir(&self) -> ApiResult<PathBuf> {
@@ -697,10 +817,10 @@ impl LocalApiServer {
         }
     }
 
-    fn live_windows_operator(&self) -> Option<String> {
-        crate::windows_service::config::resolve_effective_operator_sid(&self.data_dir)
-            .ok()
-            .and_then(|op| op.sid().map(str::to_owned))
+    fn host_operator(&self) -> Option<String> {
+        self.identity
+            .as_ref()
+            .and_then(|identity| identity.live_operator(&self.data_dir))
     }
 
     async fn effective_tier(&self, context: &LocalApiConnectionContext) -> LocalApiAccessTier {
@@ -708,10 +828,9 @@ impl LocalApiServer {
             return context.tier;
         }
         if self.host_mode == LocalApiHostMode::WindowsService {
-            return if self
-                .live_windows_operator()
-                .is_some_and(|sid| sid.eq_ignore_ascii_case(&context.caller_id))
-            {
+            return if self.identity.as_ref().is_some_and(|identity| {
+                identity.is_current_operator(&self.data_dir, &context.caller_id)
+            }) {
                 Operator
             } else {
                 ReadOnly
@@ -777,12 +896,10 @@ impl LocalApiServer {
             access_tier: tier,
             operator: if unix_diagnostics_only(self.host_mode, tier) {
                 None
+            } else if self.host_mode == LocalApiHostMode::WindowsService {
+                self.host_operator()
             } else {
-                if self.host_mode == LocalApiHostMode::WindowsService {
-                    self.live_windows_operator()
-                } else {
-                    state.operator.clone()
-                }
+                state.operator.clone()
             },
             alias: None,
             active_services: Vec::new(),
@@ -925,13 +1042,18 @@ impl LocalApiServer {
         }
     }
 
+    fn control(&self) -> LocalControl {
+        LocalControl {
+            host: self.host_mode,
+        }
+    }
+
     async fn dispatch_tracked(
         &self,
-        tier: LocalApiAccessTier,
-        request: Request,
+        grant: Grant,
         operator_epoch: Option<CancellationToken>,
     ) -> ApiResult {
-        authorize(self.host_mode, tier, &request)?;
+        let request = &grant.request;
         let tracked = matches!(request, Request::SetConfig { .. })
             || self.host_hooks.is_none()
                 && matches!(
@@ -952,7 +1074,7 @@ impl LocalApiServer {
                         }
                 );
         if !tracked {
-            return self.dispatch(tier, &request, 0, None).await;
+            return self.dispatch(grant, 0, None).await;
         }
         let server = self.clone();
         let task = self.lifecycle.spawn(async move {
@@ -962,7 +1084,7 @@ impl LocalApiServer {
             if operator_epoch.is_some_and(|epoch| epoch.is_cancelled()) {
                 return Err(error(Code::PermissionDenied, "operator changed"));
             }
-            server.dispatch(tier, &request, 0, None).await
+            server.dispatch(grant, 0, None).await
         })?;
         task.await
             .map_err(|_| error(Code::Internal, "LocalAPI lifecycle worker stopped"))?
@@ -1092,7 +1214,7 @@ impl LocalApiServer {
         let stop = lifecycle.stop.clone();
         let generation_tasks = lifecycle.clone();
         let data_dir = self.data_dir.clone();
-        let pinned = self.node_dir_override.clone();
+        let store = self.store.clone();
         let state = Arc::downgrade(&self.state);
         let transition = self.transition.clone();
         let service_mode = self.host_mode == LocalApiHostMode::WindowsService;
@@ -1137,7 +1259,7 @@ impl LocalApiServer {
                         };
                         Node::Running(active)
                     }
-                    Err(_) => idle_node(&local_node_directory(&data_dir, pinned.as_deref())),
+                    Err(_) => idle_node(&local_node_directory(store.as_ref(), &data_dir)),
                 };
                 let active = match &node {
                     Node::Running(active) => Some(active.clone()),
@@ -1245,10 +1367,11 @@ impl LocalApiServer {
         self.start_saved_generation().await;
         let tier = self.effective_tier(context).await;
         let operation = format!("{request:?}");
-        let result = self
-            .dispatch_tracked(tier, request, None)
-            .await
-            .unwrap_or_else(Response::from);
+        let result = match self.control().authorize(tier, request) {
+            Ok(grant) => self.dispatch_tracked(grant, None).await,
+            Err(denial) => Err(denial),
+        }
+        .unwrap_or_else(Response::from);
         self.log_request(tier, &operation, &result);
         result
     }
@@ -1258,10 +1381,10 @@ impl LocalApiServer {
     pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &self,
         stream: S,
-        authenticate: impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError> + Send,
+        mut authenticate: impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError> + Send,
         shutdown: CancellationToken,
     ) -> Result<(), IpcError> {
-        self.serve_authenticated_stream(stream, authenticate, shutdown, None)
+        self.serve_authenticated_stream(stream, |stream, _| authenticate(stream), shutdown, None)
             .await
     }
 
@@ -1270,7 +1393,8 @@ impl LocalApiServer {
     >(
         &self,
         mut stream: S,
-        mut authenticate: impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError> + Send,
+        mut authenticate: impl FnMut(&S, Option<&str>) -> Result<LocalApiConnectionContext, IpcError>
+        + Send,
         shutdown: CancellationToken,
         idle_operator_epoch: Option<CancellationToken>,
     ) -> Result<(), IpcError> {
@@ -1296,8 +1420,11 @@ impl LocalApiServer {
             if kind != FrameKind::ControlJson {
                 return Err(protocol("expected a LocalAPI control request"));
             }
-            let operator_epoch = self.state.read().await.operator_epoch.clone();
-            let context = authenticate(&stream)?;
+            let (context, operator_epoch) = {
+                let state = self.state.read().await;
+                let context = authenticate(&stream, state.operator.as_deref())?;
+                (context, state.operator_epoch.clone())
+            };
             let LocalApiEnvelope {
                 request_id,
                 request,
@@ -1317,9 +1444,17 @@ impl LocalApiServer {
                 .await?;
                 continue;
             }
-            if let Request::OpenStream { stream: spec } = &request
-                && authorize(self.host_mode, tier, &request).is_ok()
-            {
+            let operation_name = format!("{request:?}");
+            let grant = match self.control().authorize(tier, request) {
+                Ok(grant) => grant,
+                Err(denial) => {
+                    let result = Response::from(denial);
+                    self.log_request(tier, &operation_name, &result);
+                    respond(&mut stream, request_id, result).await?;
+                    continue;
+                }
+            };
+            if let Request::OpenStream { stream: spec } = &grant.request {
                 return self
                     .serve_dedicated(
                         &mut stream,
@@ -1335,14 +1470,12 @@ impl LocalApiServer {
                     )
                     .await;
             }
-            if matches!(request, Request::ForwardAddBg { .. })
-                && authorize(self.host_mode, tier, &request).is_ok()
-            {
+            if matches!(grant.request, Request::ForwardAddBg { .. }) {
                 let prepared = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => return Ok(()),
                     _ = &mut revoked => return Ok(()),
-                    result = self.prepare_background_forward(&request) => result,
+                    result = self.prepare_background_forward(&grant.request) => result,
                 };
                 let (result, mut rollback) = match prepared {
                     Ok((result, guard)) => (result, Some(guard)),
@@ -1369,9 +1502,8 @@ impl LocalApiServer {
                 continue;
             }
 
-            let operation_name = format!("{request:?}");
             let result = if matches!(
-                request,
+                grant.request,
                 Request::PeerPing { .. }
                     | Request::Links {
                         throughput: true,
@@ -1379,7 +1511,7 @@ impl LocalApiServer {
                     }
             ) {
                 let (events, mut pending) = tokio::sync::mpsc::channel(16);
-                let operation = self.dispatch(tier, &request, request_id, Some(&events));
+                let operation = self.dispatch(grant, request_id, Some(&events));
                 tokio::pin!(operation);
                 let result = loop {
                     tokio::select! {
@@ -1400,8 +1532,7 @@ impl LocalApiServer {
                     _ = shutdown.cancelled() => return Ok(()),
                     _ = &mut revoked => return Ok(()),
                     result = self.dispatch_tracked(
-                        tier,
-                        request,
+                        grant,
                         (tier == Operator).then(|| idle_operator_epoch.clone().unwrap_or(operator_epoch)),
                     ) => result,
                 }
@@ -1449,47 +1580,7 @@ fn operator_uid(value: Option<&str>) -> Option<u32> {
 
 fn parse_operator(host: LocalApiHostMode, value: &str) -> ApiResult<String> {
     if cfg!(windows) || host == LocalApiHostMode::WindowsService {
-        let invalid_sid = || invalid("operator must be a Windows SID");
-        let fields = value
-            .strip_prefix("S-")
-            .or_else(|| value.strip_prefix("s-"))
-            .ok_or_else(invalid_sid)?;
-        let mut fields = fields.split('-');
-        if fields.next() != Some("1") {
-            return Err(invalid_sid());
-        }
-        let authority = fields.next().ok_or_else(invalid_sid)?;
-        let authority = if let Some(hex) = authority
-            .strip_prefix("0x")
-            .or_else(|| authority.strip_prefix("0X"))
-        {
-            u64::from_str_radix(hex, 16)
-        } else {
-            authority.parse::<u64>()
-        }
-        .map_err(|_| invalid_sid())?;
-        if authority >= 1u64 << 48 {
-            return Err(invalid_sid());
-        }
-        let mut sid = if authority > u64::from(u32::MAX) {
-            format!("S-1-0x{authority:012x}")
-        } else {
-            format!("S-1-{authority}")
-        };
-        let mut count = 0;
-        for field in fields {
-            if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) || count == 15 {
-                return Err(invalid_sid());
-            }
-            let sub = field.parse::<u32>().map_err(|_| invalid_sid())?;
-            use std::fmt::Write as _;
-            write!(sid, "-{sub}").expect("write to string");
-            count += 1;
-        }
-        if count == 0 {
-            return Err(invalid_sid());
-        }
-        Ok(sid)
+        operator_sid(value).map_err(invalid)
     } else {
         value
             .parse::<u32>()
@@ -1647,7 +1738,7 @@ async fn sync_member_services(Active { client, cancel }: Active) {
                     let runtime = Arc::clone(&runtime);
                     async move {
                         let _ = runtime
-                            .sync_full_services(EndpointAddress::new(peer), ContactClass::Background)
+                            .sync_full_services(iroh::EndpointAddr::new(peer), ContactClass::Background)
                             .await;
                     }
                 }) => {}

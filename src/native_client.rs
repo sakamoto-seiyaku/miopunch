@@ -16,6 +16,10 @@ use std::{
 };
 
 use iroh::{EndpointAddr, endpoint::Connection};
+pub use miocube_core::membership_view::{
+    ManualJoinPhase, MembershipStage, MembershipView, ViewScope,
+};
+use miocube_core::membership_view::{MembershipFacts, StageFacts};
 use miocube_types::virtual_network::{
     SubnetAcceptMode, SubnetRouteViewDto, SubnetRuleDto, VirtualIpRuleDto,
     VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
@@ -132,28 +136,51 @@ pub struct ClientStatus {
     pub replacement_ready: bool,
 }
 
-/// Applicant-side admission, before host-specific recovery, rejection or guest handling.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManualJoinPhase {
-    Contacting,
-    AwaitingApproval,
-    Joining,
-    Complete,
-}
-
 impl ClientStatus {
     pub fn manual_join_phase(&self) -> ManualJoinPhase {
         match self.admission {
             AdmissionStage::Complete => ManualJoinPhase::Complete,
             AdmissionStage::Approved | AdmissionStage::PendingMaterials => ManualJoinPhase::Joining,
-            AdmissionStage::AwaitingApproval => match self.admission_attempt {
-                Some(attempt) if attempt.progress == ApplicationProgress::Delivered => {
-                    ManualJoinPhase::AwaitingApproval
-                }
-                _ => ManualJoinPhase::Contacting,
-            },
+            AdmissionStage::AwaitingApproval => {
+                ManualJoinPhase::awaiting_delivery(self.admission_attempt)
+            }
         }
     }
+
+    pub fn stage_facts(
+        &self,
+        holds_genesis: bool,
+        guest: Option<crate::service_policy::GuestPhase>,
+    ) -> StageFacts {
+        StageFacts {
+            admission: self.manual_join_phase(),
+            guest,
+            membership_ended: self.membership_ended,
+            holds_genesis,
+            recovery_saved: self.recovery_saved,
+            manual_rejected: self.manual_rejected,
+        }
+    }
+}
+
+/// Common read of the applied revision for the SDK ledger and host projections.
+struct MembershipRead {
+    cursor: u64,
+    status: ClientStatus,
+    pending_admissions: Vec<AdmissionRequest>,
+}
+
+/// Only host metadata accompanies the scoped rows; the ledger and name
+/// cache stay with the runtime.
+pub struct NativeMembershipSnapshot {
+    pub view: MembershipView,
+    pub node_id: VerifyingKey,
+    pub anchor: crate::management_auth::NetworkAnchor,
+    pub display_name: Option<String>,
+    pub has_device_alias: bool,
+    pub holds_genesis: bool,
+    pub recovery_exported: Option<bool>,
+    pub(crate) directory: PathBuf,
 }
 
 /// The locally applied membership, this device's admission, and the provider
@@ -450,14 +477,78 @@ impl NativeClient {
 
     pub async fn state_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
         let _transition = self.migration.transition.lock().await;
-        let mut snapshot = self.runtime().runtime_snapshot().await?;
-        snapshot.network_migration = self.migration.progress();
-        Ok(snapshot)
+        let runtime = self.runtime();
+        loop {
+            let mut snapshot = runtime.runtime_snapshot().await?;
+            snapshot.network_migration = self.migration.progress();
+            if snapshot.cursor == self.migration.changes.cursor() {
+                return Ok(snapshot);
+            }
+        }
+    }
+
+    /// Observe the installed node without advancing admission or mounting host services.
+    pub async fn membership_view(
+        &self,
+        scope: ViewScope,
+    ) -> Result<NativeMembershipSnapshot, ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        let (read, guest) = loop {
+            let read = runtime.read_membership(&node, scope).await?;
+            let services = runtime.services.lock().await;
+            let guest = match &services.guest {
+                Some(invitation) => Some(
+                    services
+                        .access_shared(&node)?
+                        .local_guest_status(invitation)?
+                        .phase,
+                ),
+                None => None,
+            };
+            if read.cursor == node.store.changes.cursor() {
+                break (read, guest);
+            }
+        };
+        let MembershipRead {
+            cursor,
+            status,
+            pending_admissions,
+        } = read;
+        let holds_genesis = node.directory.join("genesis.credential").is_file();
+        let view = MembershipView::project(
+            MembershipFacts {
+                cursor,
+                local: status.node.node_id,
+                members: &status.node.members,
+                stage: status.stage_facts(holds_genesis, guest),
+                pending_admissions: pending_admissions
+                    .into_iter()
+                    .map(|r| (r.applicant, r.request_id)),
+                admission_display_names: &node.device_naming.names,
+            },
+            scope,
+        );
+        Ok(NativeMembershipSnapshot {
+            view,
+            node_id: status.node.node_id,
+            anchor: status.node.anchor,
+            display_name: status.display_name,
+            has_device_alias: status.has_device_alias,
+            holds_genesis,
+            recovery_exported: status.recovery_exported,
+            directory: node.directory.clone(),
+        })
+    }
+
+    pub(crate) fn state_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.migration.changes.subscribe()
     }
 
     /// Wait without polling across changes to either active network or migration.
     pub async fn observe_state(&self, after: u64) -> Result<ClientStateSnapshot, ClientError> {
-        let mut updates = self.migration.changes.subscribe();
+        let mut updates = self.state_changes();
         tokio::select! {
             biased;
             _ = self.migration.cancel.cancelled() => return Err("client closed".into()),
@@ -1505,7 +1596,7 @@ impl NativeClient {
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub async fn install_test_virtual_network_tun(
         &self,
-        tun: Arc<dyn crate::virtual_network::tun::TunDriver>,
+        tun: Arc<dyn crate::virtual_network::tun::TestTun>,
         allow_loopback_lan: bool,
     ) {
         self.runtime()
@@ -1576,10 +1667,33 @@ impl NativeClient {
 }
 
 impl NativeClientRuntime {
+    async fn read_membership(
+        &self,
+        node: &NativeNetwork,
+        scope: ViewScope,
+    ) -> Result<MembershipRead, ClientError> {
+        // An already handed-off SQLite commit can publish even if its original
+        // waiter dropped the node lock. Callers recheck this cursor after reading.
+        let cursor = node.store.changes.cursor();
+        let pending_admissions = if scope == ViewScope::Members {
+            Vec::new()
+        } else {
+            node.store.pending_admissions().await?
+        };
+        Ok(MembershipRead {
+            status: self.status_of(node).await,
+            pending_admissions,
+            cursor,
+        })
+    }
+
     async fn runtime_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
-        let mut node = self.node.lock().await;
-        node.recover_admission_state().await?;
-        let pending_admissions = node.store.pending_admissions().await?;
+        let node = self.node.lock().await;
+        let MembershipRead {
+            cursor,
+            status,
+            pending_admissions,
+        } = self.read_membership(&node, ViewScope::Host).await?;
         let admission_history = node.store.admission_history().await?;
         let admission_display_names = node.device_naming.names.display_names(
             pending_admissions
@@ -1588,14 +1702,14 @@ impl NativeClientRuntime {
                 .chain(admission_history.iter().map(|entry| entry.applicant)),
         );
         Ok(ClientStateSnapshot {
-            status: self.status_of(&node).await,
+            status,
             pending_admissions,
             admission_display_names,
             admission_history,
             admission_rotation: node.rotation_progress().await?,
             network_migration: None,
             device_operations: crate::native_device_management::operation_state(&node)?,
-            cursor: node.store.changes.cursor(),
+            cursor,
         })
     }
 }
@@ -2100,9 +2214,9 @@ impl NativeClient {
             .ok_or_else(|| "precode count unavailable".into())
     }
     pub async fn requests(&self) -> Result<Vec<AdmissionRequest>, ClientError> {
-        let client_runtime = self.runtime();
-        let mut node = client_runtime.node.lock().await;
-        node.recover_admission_state().await?;
+        let _transition = self.migration.transition.lock().await;
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
         Ok(node.store.pending_admissions().await?)
     }
 
@@ -2110,21 +2224,19 @@ impl NativeClient {
     pub async fn requests_with_display_names(
         &self,
     ) -> Result<Vec<(AdmissionRequest, Option<String>)>, ClientError> {
-        let client_runtime = self.runtime();
-        let mut node = client_runtime.node.lock().await;
-        node.recover_admission_state().await?;
-        Ok(node
-            .store
-            .pending_admissions()
-            .await?
+        let snapshot = self.membership_view(ViewScope::PendingAdmissions).await?;
+        Ok(snapshot
+            .view
+            .pending_admissions
             .into_iter()
-            .map(|request| {
-                let name = node
-                    .device_naming
-                    .names
-                    .name(request.applicant)
-                    .map(str::to_owned);
-                (request, name)
+            .map(|row| {
+                (
+                    AdmissionRequest {
+                        applicant: row.applicant,
+                        request_id: row.request_id,
+                    },
+                    row.display_name,
+                )
             })
             .collect())
     }
@@ -3231,6 +3343,9 @@ mod tests {
         };
         assert_eq!(request.applicant, id);
         assert_eq!(name.as_deref(), Some("Laptop before approval"));
+        let before = provider.state_snapshot().await.unwrap();
+        assert!(!before.status.member_display_names.contains_key(&id));
+        assert_eq!(before.admission_display_names.get(&id), name.as_ref());
 
         applicant
             .set_device_display_name("Laptop renamed")
@@ -3249,6 +3364,14 @@ mod tests {
             provider.requests_with_display_names().await.unwrap(),
             vec![(request.clone(), Some("Laptop renamed".into()))]
         );
+        let renamed = provider.membership_view(ViewScope::Host).await.unwrap();
+        assert_ne!(before.cursor, renamed.view.cursor);
+        let [row] = renamed.view.pending_admissions.as_slice() else {
+            panic!("renaming must not create another request");
+        };
+        assert_eq!(row.request_id, request.request_id);
+        assert_eq!(row.applicant, id);
+        assert_eq!(row.display_name.as_deref(), Some("Laptop renamed"));
         provider.approve(request).await.unwrap();
         assert_eq!(
             applicant.request_admission(&invitation).await.unwrap(),

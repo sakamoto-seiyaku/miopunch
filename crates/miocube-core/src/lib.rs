@@ -37,6 +37,7 @@ pub mod member_data_wire;
 pub mod member_message;
 pub mod member_path_protocol;
 pub mod member_service;
+pub mod membership_view;
 pub mod migration_progress;
 pub mod node_backup;
 pub mod node_control_backup;

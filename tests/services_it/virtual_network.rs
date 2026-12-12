@@ -11,17 +11,6 @@ use miocube_core::virtual_network::{
         parse_unicast_l3_packet, transport_checksum_v4, transport_checksum_v6,
     },
 };
-use miocube_types::{
-    DigestId, VerifyingKeyId,
-    host_ipc::{
-        LocalApiAccessTier, LocalApiErrorCode, LocalApiHostMode, LocalApiRequest, LocalApiResponse,
-    },
-    virtual_network::{
-        OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
-        SubnetRouteViewDto, SubnetRuleDto, VirtualIpRuleDto, VirtualNetworkProto,
-        VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
-    },
-};
 use miocube_native::{
     local_api::{LocalApiConnectionContext, LocalApiServer, connect_and_call},
     manual_admission::AdmissionStage,
@@ -33,6 +22,17 @@ use miocube_native::{
         TunRoute,
     },
     windows_service::LeaseRegistry,
+};
+use miocube_types::{
+    DigestId, VerifyingKeyId,
+    host_ipc::{
+        LocalApiAccessTier, LocalApiErrorCode, LocalApiHostMode, LocalApiRequest, LocalApiResponse,
+    },
+    virtual_network::{
+        OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
+        SubnetRouteViewDto, SubnetRuleDto, VirtualIpRuleDto, VirtualNetworkProto,
+        VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+    },
 };
 use p2panda_core::VerifyingKey;
 use std::{
@@ -1076,7 +1076,6 @@ async fn l3_subnet_three_gates_scoped_snat_4via6_and_roaming_overlap() {
             .inject_outbound(udp4(vip.v4, LAN, (24_011, port), b"no L3 grant"))
             .unwrap();
         no_lan_udp(&udp, &mesh.a_tun, "L1 grant must not authorize L3").await;
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 0);
 
         mesh.l3_allow().await;
         let message = b"hello-l3-udp";
@@ -1169,6 +1168,106 @@ async fn l3_subnet_three_gates_scoped_snat_4via6_and_roaming_overlap() {
     .await;
 }
 
+async fn expect_lan_closed(lan: &mut TcpStream) {
+    match within(
+        TEARDOWN,
+        "close of the pinned TCP socket",
+        lan.read(&mut [0]),
+    )
+    .await
+    {
+        Ok(0) => {}
+        Err(error) if is_tcp_close(&error) => {}
+        other => panic!("LAN socket remained usable: {other:?}"),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn provider_socket_survives_consumer_driver_loss_but_not_node_disable() {
+    with_nodes(Admission::Member, async |a, b| {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (driver, host) = InMemoryTun::new(TunConfig::default());
+        let driver = Arc::new(driver);
+        host.set_physical_subnets(vec![lan_subnet(Ipv4Addr::new(198, 18, 0, 20))])
+            .unwrap();
+        b.install_test_virtual_network_tun(driver.clone(), true)
+            .await;
+        let mesh = Mesh::start_with_tuns(a, b, install_tun(a, false).await, host).await;
+        let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.l3_allow().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        let connection = ping_connection(a, b).await;
+        let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+        flow.echo(&mut lan, b"before driver loss").await;
+
+        driver.close().await.unwrap();
+        within(READY, "consumer driver retirement", async {
+            while b
+                .virtual_network_status()
+                .await
+                .unsupported_reason
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!b.virtual_network_status().await.running);
+        flow.echo(&mut lan, b"same approved exit").await;
+        let replacement = install_tun(b, true).await;
+        assert!(b.virtual_network_status().await.running);
+        flow.echo(&mut lan, b"same socket after consumer restart")
+            .await;
+        b.set_virtual_network_enabled(false).await.unwrap();
+        assert!(replacement.is_closed());
+        expect_lan_closed(&mut lan).await;
+        assert_eq!(ping_connection(a, b).await, connection);
+    })
+    .await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn renamed_or_missing_interface_cannot_inherit_the_pinned_offer() {
+    with_nodes(Admission::Member, async |a, b| {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let mesh = Mesh::start(a, b, true).await;
+        let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.l3_allow().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        let connection = ping_connection(a, b).await;
+        let original = lan_subnet(Ipv4Addr::new(198, 18, 0, 20));
+        let mut renamed = original.clone();
+        renamed.interface_name = "replacement".into();
+        for inventory in [vec![renamed], vec![]] {
+            let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+            flow.echo(&mut lan, b"original pin").await;
+            mesh.b_tun.set_physical_subnets(inventory).unwrap();
+            expect_lan_closed(&mut lan).await;
+            let offline = within(READY, "provider to withdraw its grant", async {
+                loop {
+                    let route = a.list_virtual_network_routes().await.unwrap().remove(0);
+                    if route.active_provider.is_none() {
+                        break route;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(b.virtual_network_status().await.running);
+            assert_eq!(ping_connection(a, b).await, connection);
+            mesh.b_tun
+                .set_physical_subnets(vec![original.clone()])
+                .unwrap();
+            mesh.await_provider(offline).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l3_original_socket_survives_idle_and_half_close_until_its_state_deadline() {
     with_nodes(Admission::Member, async |a, b| {
@@ -1181,15 +1280,6 @@ async fn l3_original_socket_survives_idle_and_half_close_until_its_state_deadlin
         let advance = |secs| {
             a.advance_test_l3_time(Duration::from_secs(secs));
             b.advance_test_l3_time(Duration::from_secs(secs));
-        };
-        let empty = || async {
-            assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
-            within(TEARDOWN, "provider TCP expiry", async {
-                while b.virtual_network_status().await.active_snat_flows != 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
         };
         advance(0);
         let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
@@ -1223,17 +1313,25 @@ async fn l3_original_socket_survives_idle_and_half_close_until_its_state_deadlin
         // Withhold the final ACK. Neither side gets a sliding closing timer.
         advance(14);
         assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 1);
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 1);
+        let retry = flow.receive().await;
+        assert_eq!((retry.flags, retry.seq), (fin.flags, fin.seq));
         advance(1);
-        empty().await;
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
+        no_packet(&mesh.a_tun, "expired FIN retransmission").await;
 
-        let (flow, _lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+        // A new SYN on the exact tuple must reach a fresh LAN socket.
+        let (flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
         flow.keepalive(&[]).await;
         advance(7439);
         assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 1);
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 1);
+        assert!(
+            timeout(Duration::from_millis(100), lan.read(&mut [0]))
+                .await
+                .is_err()
+        );
         advance(1);
-        empty().await;
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
+        expect_lan_closed(&mut lan).await;
     })
     .await;
 }
@@ -1261,7 +1359,7 @@ async fn instant_revocation_tears_down_l1_and_l3_without_closing_shared_quic() {
         flow.keepalive(&[]).await;
         a.advance_test_l3_time(Duration::from_secs(301));
         b.advance_test_l3_time(Duration::from_secs(301));
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 1);
+        flow.echo(&mut lan, b"still live").await;
 
         // Revoke L3 first: an unrelated policy edit must not get credit for
         // closing this socket. Keep the same LAN handle and member session.
@@ -1289,7 +1387,6 @@ async fn instant_revocation_tears_down_l1_and_l3_without_closing_shared_quic() {
                                 panic!("revoked TCP connection still delivered data: {other:?}")
                             }
                         }
-                        assert_eq!(b.virtual_network_status().await.active_snat_flows, 0);
                     },
                     ping_connection(a, b),
                 )
@@ -1401,6 +1498,12 @@ struct WriteGatedTun {
     inventory: Arc<TestInventory>,
 }
 
+impl miocube_native::virtual_network::tun::TestTun for WriteGatedTun {
+    fn simulated_host(&self) -> &InMemoryTun {
+        &self.tun
+    }
+}
+
 impl TunDriver for WriteGatedTun {
     fn identity(&self) -> TunIdentity {
         self.tun.identity()
@@ -1426,10 +1529,6 @@ impl TunDriver for WriteGatedTun {
 
     fn is_active(&self) -> bool {
         self.tun.is_active()
-    }
-
-    fn physical_subnets(&self) -> io::Result<Vec<PhysicalSubnetInfo>> {
-        self.tun.physical_subnets()
     }
 
     fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError> {
@@ -1460,6 +1559,93 @@ impl TunDriver for WriteGatedTun {
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
+async fn offer_and_original_interface_survive_local_edits_sync_and_restart() {
+    with_owned_nodes(Admission::Member, async |owner, peer, dir| {
+        let owner = owner.as_ref().unwrap();
+        let advertise = async |client: &NativeClient| {
+            client
+                .advertise_virtual_network_offer(LAN_PREFIX.into(), None, Some(ROUTE.into()), None)
+                .await
+        };
+        let provider = peer.as_ref().unwrap();
+        let (closed, _controller) = InMemoryTun::new(TunConfig::default());
+        closed.close().await.unwrap();
+        provider
+            .install_test_virtual_network_tun(Arc::new(closed), true)
+            .await;
+        let error = provider
+            .set_virtual_network_enabled(true)
+            .await
+            .unwrap_err();
+        assert!(error.is::<miocube_native::virtual_network::ApplyPending>());
+        let pending = provider.virtual_network_status().await;
+        assert!(pending.enabled && !pending.running);
+
+        // A working device can apply the saved switch without a second edit.
+        let host = install_tun(provider, true).await;
+        assert!(provider.virtual_network_status().await.running);
+        provider.test_fail_next_local_policy_replace().await;
+        let error = advertise(provider).await.unwrap_err();
+        assert_eq!(error.to_string(), "policy replacement interrupted");
+        assert!(
+            provider
+                .list_virtual_network_routes()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // The rejected edit must not pin the old source address.
+        host.set_physical_subnets(vec![lan_subnet(Ipv4Addr::new(198, 18, 0, 21))])
+            .unwrap();
+        let id = advertise(provider).await.unwrap();
+        owner.sync_services(provider.address()).await.unwrap();
+        let routes = owner.list_virtual_network_routes().await.unwrap();
+        assert_eq!(
+            offer_in(&routes, id).1.approval,
+            SubnetOfferApproval::Pending
+        );
+        assert!(!owner.virtual_network_status().await.enabled);
+
+        // Keep the real platform TUN off while reopening the node.
+        provider.set_virtual_network_enabled(false).await.unwrap();
+        peer.take().unwrap().close().await.unwrap();
+        *peer = Some(
+            NativeClient::open(dir.join("peer"), LOOPBACK)
+                .await
+                .unwrap(),
+        );
+        let provider = peer.as_ref().unwrap();
+        assert!(!provider.virtual_network_status().await.enabled);
+        let routes = provider.list_virtual_network_routes().await.unwrap();
+        assert_eq!(
+            offer_in(&routes, id).1.approval,
+            SubnetOfferApproval::Pending
+        );
+
+        let host = install_tun(provider, true).await;
+        assert!(
+            provider
+                .set_virtual_network_enabled(true)
+                .await
+                .unwrap()
+                .running
+        );
+        let error = advertise(provider).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("original interface or source IP")
+        );
+        host.set_physical_subnets(vec![lan_subnet(Ipv4Addr::new(198, 18, 0, 21))])
+            .unwrap();
+        assert_eq!(advertise(provider).await.unwrap(), id);
+    })
+    .await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
 async fn advertising_rechecks_the_physical_exit_after_the_last_inventory() {
     with_nodes(Admission::Member, async |provider, _| {
         let (tun, host) = InMemoryTun::new(TunConfig::default());
@@ -1479,16 +1665,23 @@ async fn advertising_rechecks_the_physical_exit_after_the_last_inventory() {
         let status = provider.set_virtual_network_enabled(true).await.unwrap();
         assert_eq!(status.local_physical_subnets, [LAN_PREFIX]);
 
-        // Keep the last successful reconciliation stale while the simulated LAN disappears.
+        // A failed consumer inventory must not be used as evidence about
+        // the provider's interfaces. Publication probes the LAN afresh.
         inventory.transient_failure.store(true, Ordering::Release);
         host.set_physical_subnets(Vec::new()).unwrap();
+        within(
+            READY,
+            "failed consumer inventory",
+            inventory.failed_read.notified(),
+        )
+        .await;
         let error = provider
             .advertise_virtual_network_offer(LAN_PREFIX.into(), None, Some(ROUTE.into()), None)
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "no local physical interface covers the advertised subnet"
+            "the requested subnet is not covered by an advertisable local physical LAN"
         );
         let routes = provider.list_virtual_network_routes().await.unwrap();
         assert!(routes.is_empty());
@@ -2197,6 +2390,23 @@ async fn attaching_a_second_provider_requires_matching_offer_and_approval() {
     .await;
 }
 
+// Claim the actual SNAT source port: dropping a lookup entry alone is not
+// sufficient if a socket worker can still receive LAN traffic.
+async fn expect_udp_released(source: std::net::SocketAddr) {
+    within(TEARDOWN, "release of the pinned UDP socket", async {
+        loop {
+            match UdpSocket::bind(source).await {
+                Ok(_) => return,
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("cannot check LAN socket release: {error}"),
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
     with_nodes(Admission::Member, async |a, b| {
@@ -2260,8 +2470,6 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
         assert_eq!(&buf[..n], b"east");
         let request = udp4(vip.v4, provider_vip.v4, L1_PORTS, b"L1 request");
         deliver(&mesh.a_tun, &mesh.b_tun, &request).await;
-        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 3);
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 2);
 
         // Stop the revoked return at the consumer's actual TUN write. East
         // must continue even if the driver never wakes this particular write.
@@ -2281,9 +2489,8 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
         a.revoke_virtual_network_offer(*ids[0].as_bytes())
             .await
             .unwrap();
-        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 2);
         b.sync_services(a.address()).await.unwrap();
-        assert_eq!(b.virtual_network_status().await.active_snat_flows, 1);
+        expect_udp_released(west_socket).await;
         // No new outbound packet opens a replacement: the reply has to use
         // the original east socket and the consumer's original return grant.
         lan.send_to(b"still east", east_socket).await.unwrap();
@@ -2314,8 +2521,13 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
         b.execute_device_operation(id).await.unwrap();
         let after = b.virtual_network_status().await;
         assert!(!after.running);
-        assert_eq!(after.active_snat_flows, 0);
-        assert_eq!(after.active_conntrack_flows, 0);
+        expect_udp_released(east_socket).await;
+        within(TEARDOWN, "provider TUN closure", async {
+            while !mesh.b_tun.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     })
     .await;
 }

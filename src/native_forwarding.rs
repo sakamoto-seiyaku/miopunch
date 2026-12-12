@@ -4,7 +4,7 @@ use crate::{
         BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, OpenOutcomeUnknown,
         RecoveryExpired,
     },
-    channel_stream::{ChannelStream, MemberPair, ReplacementDenied, ReplacementSlot},
+    channel_stream::{BoundChannel, ReplacementDenied, ReplacementSlot},
     data_stream::DataStream,
     forwarding::{
         self, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, ServeRule, ServeRuleError,
@@ -91,17 +91,17 @@ struct ChannelAttachment {
     peer: VerifyingKey,
     target: SocketAddr,
     mode: TcpMode,
-    slot: ReplacementSlot<(ServiceTransport, ChannelStream)>,
+    slot: ReplacementSlot<(ServiceTransport, BoundChannel)>,
     connected: tokio::sync::watch::Receiver<bool>,
     cancel: CancellationToken,
 }
 enum ChannelOpen {
     New {
         owner: FlowOwner,
-        replacements: tokio::sync::mpsc::Receiver<(ServiceTransport, ChannelStream)>,
+        replacements: tokio::sync::mpsc::Receiver<(ServiceTransport, BoundChannel)>,
         connected: tokio::sync::watch::Sender<bool>,
     },
-    Replace(tokio::sync::mpsc::OwnedPermit<(ServiceTransport, ChannelStream)>),
+    Replace(tokio::sync::mpsc::OwnedPermit<(ServiceTransport, BoundChannel)>),
     Duplicate(tokio::sync::watch::Receiver<bool>),
     Decline(ChannelReady),
 }
@@ -921,7 +921,7 @@ impl NativeForwarding {
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
         open: &MemberTcpOpen,
-        transport: &ServiceTransport,
+        stream: &BoundChannel,
     ) -> Result<ChannelOpen, ClientError> {
         let target = open.target;
         let request = &open.channel;
@@ -956,12 +956,7 @@ impl NativeForwarding {
                 });
             }
         }
-        let member = transport
-            .member_connection()
-            .ok_or("member channel required")?;
-        let data_stream = transport.flow_id().1.ok_or("member stream required")?;
-        let origin = MemberPair::origin(&member, MemberService::TcpChannel, data_stream)?;
-        let (slot, replacements) = match ReplacementSlot::open(origin, request) {
+        let (slot, replacements) = match stream.open_slot(request) {
             Ok(channel) => channel,
             Err(ready) => return Ok(ChannelOpen::Decline(ready)),
         };
@@ -995,15 +990,13 @@ impl NativeForwarding {
 
     async fn serve_channel(
         self: &Arc<Self>,
-        mut stream: ChannelStream,
+        mut stream: BoundChannel,
         mut transport: ServiceTransport,
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
         open: MemberTcpOpen,
     ) -> Result<(), ClientError> {
-        let reservation = self
-            .reserve_channel(receiver, peer, &open, &transport)
-            .await;
+        let reservation = self.reserve_channel(receiver, peer, &open, &stream).await;
         let target = open.target;
         let (owner, mut replacements, connected) = match reservation {
             Err(error) => {
@@ -1133,7 +1126,7 @@ impl NativeForwarding {
         resources: &crate::resources::ResourceEndpoint,
         address: EndpointAddr,
         target: SocketAddr,
-        (transport, stream, request): (ServiceTransport, ChannelStream, ChannelRequest),
+        (transport, stream, request): (ServiceTransport, BoundChannel, ChannelRequest),
         mode: TcpMode,
         owner: &FlowOwner,
     ) -> Result<(), ClientError> {
@@ -1468,7 +1461,7 @@ impl NativeClient {
                 let resources = &client_runtime.resources;
                 let forwarding = &client_runtime.forwarding;
                 let contact = resources.dial_service(address.clone(), protocol.into()).await?;
-                if protocol == Protocol::Tcp && matches!(contact, crate::native_member_services::ServiceContact::Member(_)) {
+                if protocol == Protocol::Tcp && contact.is_member() {
                     let carrier = contact.channel(MemberService::TcpChannel, None).await?;
                     forwarding.attach(&owner, carrier.0.clone())?;
                     let channel = forwarding.outgoing_channel(&owner, &carrier.2)?;
@@ -1675,10 +1668,10 @@ impl NativeClient {
                                     _ = cancel.cancelled() => Err("forward stopped".into()),
                                     result = async {
                                         let contact = resources.dial_service(address.clone(), protocol.into()).await?;
-                                        if protocol == Protocol::Tcp && matches!(contact, crate::native_member_services::ServiceContact::Member(_)) {
+                                        if protocol == Protocol::Tcp && contact.is_member() {
                                             let Input::Tcp(socket) = input else { unreachable!("TCP listener input") };
                                             let carrier = contact.channel(MemberService::TcpChannel, None).await?;
-                                            original = carrier.0.member_connection();
+                                            original = Some(carrier.0.clone());
                                             runtime.attach(&owner, carrier.0.clone())?;
                                             let channel = runtime.outgoing_channel(&owner, &carrier.2)?;
                                             let network = runtime.carry_outgoing(&channel, &resources, address, target, carrier, TcpMode::Stream, &owner);
@@ -1686,7 +1679,7 @@ impl NativeClient {
                                             return channel.run(read, write, network).await;
                                         }
                                         let connection = contact.open(protocol.into()).await?;
-                                        original = connection.member_connection();
+                                        original = Some(connection.clone());
                                         runtime.attach(&owner, connection.clone())?;
                                         match input {
                                             Input::Tcp(socket) => {
@@ -1712,7 +1705,7 @@ impl NativeClient {
                                         "peer_busy_not_opened"
                                     } else if result.as_ref().err().is_some_and(|error| error.is::<RecoveryExpired>()) {
                                         "business_channel_recovery_expired"
-                                    } else if original.is_some_and(|connection| connection.close_reason().is_some()) {
+                                    } else if original.as_ref().is_some_and(ServiceTransport::member_ended) {
                                         "member_connection_terminated"
                                     } else {
                                         "forward_flow_ended"

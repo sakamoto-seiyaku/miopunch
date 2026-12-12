@@ -2,6 +2,294 @@
 //! routes and member stream/health publication share only the resulting selection.
 use super::*;
 
+/// Counters from one binding at one instant. Selection and streaming use
+/// different congestion signals; neither is an estimate of packet loss.
+#[derive(Clone, Copy, Debug)]
+#[allow(unreachable_pub)]
+pub struct TransportSample {
+    /// Current estimate, including the initial estimate before the first ACK.
+    pub rtt: Duration,
+    /// ACK-backed estimate for diagnostics.
+    pub measured_rtt: Option<Duration>,
+    /// Minimum measured RTT on this path.
+    pub min_rtt: Option<Duration>,
+    /// Sent datagrams.
+    pub tx_datagrams: u64,
+    /// Received datagrams.
+    pub rx_datagrams: u64,
+    /// Cumulative packet losses.
+    pub lost_packets: u64,
+    /// No loss reading before the first datagram was sent.
+    pub measured_lost_packets: Option<u64>,
+    /// Selection counter after removing spurious events.
+    pub effective_congestion_events: u64,
+    /// Streaming counter, differenced without subtracting spurious events.
+    pub raw_congestion_events: u64,
+    /// Cumulative spurious events for diagnostics.
+    pub spurious_congestion_events: u64,
+    /// Consecutive probe timeouts, not cumulative.
+    pub pto_count: u32,
+    /// Congestion window in bytes.
+    pub cwnd_bytes: u64,
+    /// Current maximum datagram size.
+    pub current_mtu: u16,
+}
+
+impl Path<'_> {
+    /// Decode an IP-bearing carrier against the same interface view for live
+    /// selection and for diagnostics (including paths that just closed).
+    pub fn observe_address(
+        address: &TransportAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+        custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
+    ) -> Option<(SocketAddr, Option<netwatch::AddressScope>)> {
+        let socket = match address {
+            TransportAddr::Ip(socket) => *socket,
+            TransportAddr::Custom(addr) => custom_socket(addr)?,
+            _ => return None,
+        };
+        let scope = match interfaces {
+            Some(state) => state.classify_remote_ip_scope(socket.ip()),
+            None => netwatch::interfaces::classify_ip_scope(socket.ip()),
+        };
+        Some((socket, scope))
+    }
+
+    /// Replay cumulative transport counters without exposing the stats layout.
+    #[cfg(feature = "miocube-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_transport_sample(tx: u64, lost: u64, raw: u64, spurious: u64) -> TransportSample {
+        let mut stats = PathStats::default();
+        stats.udp_tx.datagrams = tx;
+        stats.lost_packets = lost;
+        stats.congestion_events = raw;
+        stats.spurious_congestion_events = spurious;
+        Self::sample_stats(&stats)
+    }
+
+    /// Observe a live path using the same projection as the connection selector.
+    pub fn transport_sample(&self) -> TransportSample {
+        Self::sample_stats(&self.stats())
+    }
+
+    /// Project a retained snapshot, including the last sample of a closed path.
+    pub fn sample_stats(stats: &PathStats) -> TransportSample {
+        TransportSample {
+            rtt: stats.rtt,
+            measured_rtt: stats.acknowledgment.map(|_| stats.rtt),
+            min_rtt: stats.min_rtt,
+            tx_datagrams: stats.udp_tx.datagrams,
+            rx_datagrams: stats.udp_rx.datagrams,
+            lost_packets: stats.lost_packets,
+            measured_lost_packets: (stats.udp_tx.datagrams > 0).then_some(stats.lost_packets),
+            effective_congestion_events: stats
+                .congestion_events
+                .saturating_sub(stats.spurious_congestion_events),
+            raw_congestion_events: stats.congestion_events,
+            spurious_congestion_events: stats.spurious_congestion_events,
+            pto_count: stats.pto_count,
+            cwnd_bytes: stats.cwnd,
+            current_mtu: stats.current_mtu,
+        }
+    }
+}
+
+/// Read-only facts about a qualified binding. No socket or routing capability.
+#[derive(Debug)]
+#[allow(unreachable_pub)]
+pub struct PathObservation {
+    /// Connection-local path number.
+    pub path_id: u32,
+    /// Remote carrier, without any local binding information.
+    pub remote: TransportAddr,
+    /// Canonical source IP, if known.
+    pub local_ip: Option<IpAddr>,
+    /// Peer IP on an IP-addressed carrier.
+    pub remote_ip: Option<IpAddr>,
+    /// Interface-aware scope at observation time.
+    pub scope: Option<netwatch::AddressScope>,
+    /// The peer address is also one of our reflexive addresses.
+    pub hairpin: bool,
+    /// Current binding, including the original socket.
+    pub current: bool,
+    /// Unacknowledged traffic without recovery evidence.
+    pub suspect: bool,
+    /// ACK within the current health window.
+    pub fresh_ack: bool,
+    /// Peer availability and sequence, absent until the first announcement.
+    pub peer_available: Option<(bool, u64)>,
+    /// Counters for this binding.
+    pub sample: TransportSample,
+}
+
+/// One synchronous selector invocation. The private bindings never leave iroh.
+#[derive(Debug)]
+#[allow(unreachable_pub)]
+pub struct QualifiedRound<'a> {
+    identity: (usize, u64),
+    paths: Vec<(PathSelectionData<'a>, PathObservation)>,
+    /// Whether this connection participates in member coordination.
+    pub member: bool,
+    /// Whether this endpoint is the client.
+    pub client: Option<bool>,
+    /// Includes a suspect current binding even if its stats disappeared.
+    pub current_suspect: bool,
+}
+
+#[allow(unreachable_pub)]
+impl QualifiedRound<'_> {
+    /// Borrow the connection and network generations. The borrow identifies
+    /// this exact invocation, even if the next one has identical generations.
+    pub fn identity(&self) -> &(usize, u64) {
+        &self.identity
+    }
+
+    /// Stable order for both the primary and stream decisions.
+    pub fn observations(&self) -> impl Iterator<Item = &PathObservation> {
+        self.paths.iter().map(|(_, observation)| observation)
+    }
+
+    /// Resolve against the very same borrowed slice, never another enumeration
+    /// of live paths. The actor still rechecks qualification before activation.
+    pub fn resolve(
+        &self,
+        identity: &(usize, u64),
+        primary: Option<usize>,
+        streams: &[usize],
+    ) -> PathSelection {
+        let mut selection = PathSelection::none();
+        if !std::ptr::eq(identity, &self.identity)
+            || primary
+                .into_iter()
+                .chain(streams.iter().copied())
+                .any(|i| i >= self.paths.len())
+        {
+            return selection;
+        }
+        if let Some(i) = primary {
+            selection.set(&self.paths[i].0);
+        }
+        for &i in streams {
+            selection.push_stream_path(&self.paths[i].0);
+        }
+        selection
+    }
+}
+
+#[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
+impl<'a> PathSelectionContext<'a> {
+    /// Capture only this connection's qualified paths. The caller supplies
+    /// its address codec, not a way to create or authorize additional paths.
+    pub fn qualified_round(
+        &self,
+        custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
+    ) -> Option<QualifiedRound<'a>> {
+        let (owner, generation) = match &self.source {
+            PathsSource::Connection(state) => {
+                let conn = state.handle.upgrade()?;
+                (Some(state.connection_id), conn.observation_generation())
+            }
+            PathsSource::Live(_) => return None,
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
+            PathsSource::Test { .. } => (None, 0),
+        };
+        let mut round = QualifiedRound {
+            identity: (generation, self.member_network_generation()),
+            member: self.is_member_fusion(),
+            client: self.is_client(),
+            current_suspect: false,
+            paths: Vec::new(),
+        };
+        for path in self.paths() {
+            let path_id = match path.member_path_key() {
+                Some((id, path_id)) if Some(id) == owner => path_id,
+                #[cfg(any(test, feature = "miocube-test-hooks"))]
+                None if owner.is_none() => round.paths.len() as u32,
+                _ => return None,
+            };
+            let current = self.is_current(&path);
+            let suspect = path.is_suspect();
+            round.current_suspect |= current && suspect;
+            let Some(stats) = path.stats() else { continue };
+            let local_ip = match path.network_path() {
+                transports::FourTuple::Ip { local, .. } => *local,
+                transports::FourTuple::Custom { local, .. } => {
+                    local.as_ref().and_then(&custom_socket).map(|sa| sa.ip())
+                }
+                transports::FourTuple::Relay { .. } => None,
+            };
+            let remote = path.network_path().remote().into();
+            let address = Path::observe_address(&remote, self.interfaces, &custom_socket);
+            let remote_ip = address.map(|(socket, _)| socket.ip());
+            let observation = PathObservation {
+                path_id,
+                remote,
+                local_ip: local_ip.map(|ip| ip.to_canonical()),
+                remote_ip,
+                scope: address.and_then(|(_, scope)| scope),
+                hairpin: remote_ip.is_some_and(|ip| self.is_local_reflexive_ip(ip)),
+                current,
+                suspect,
+                fresh_ack: self.has_fresh_ack(&stats),
+                peer_available: path
+                    .remote_status()
+                    .map(|(status, seq)| (status == PathStatus::Available, seq)),
+                sample: Path::sample_stats(&stats),
+            };
+            round.paths.push((path, observation));
+        }
+        Some(round)
+    }
+
+    /// Drive a production selector with measured carrier observations only.
+    #[cfg(feature = "miocube-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_observed_selection(
+        selector: &dyn ConnectionPathSelector,
+        current: Option<usize>,
+        observations: &[(TransportAddr, Option<Duration>)],
+    ) -> Option<usize> {
+        let bindings: Vec<_> = observations
+            .iter()
+            .map(|(remote, _)| match remote {
+                TransportAddr::Ip(addr) => transports::FourTuple::Ip {
+                    remote: *addr,
+                    local: None,
+                },
+                TransportAddr::Custom(addr) => transports::FourTuple::Custom {
+                    remote: addr.clone(),
+                    local: None,
+                },
+                TransportAddr::Relay(url) => transports::FourTuple::Relay {
+                    url: url.clone(),
+                    endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+                },
+                _ => panic!("unsupported test carrier"),
+            })
+            .collect();
+        let paths = bindings
+            .iter()
+            .zip(observations)
+            .map(|(binding, (_, rtt))| {
+                PathSelectionData::for_test(
+                    binding,
+                    rtt.map(|rtt| {
+                        let mut stats = PathStats::default();
+                        stats.rtt = rtt;
+                        stats
+                    }),
+                )
+            })
+            .collect();
+        let context = PathSelectionContext::for_test(current.map(|i| &bindings[i]), paths);
+        let selection = selector.select(&context);
+        let selected = selection.selected()?;
+        bindings
+            .iter()
+            .position(|binding| *binding == selected.address)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionRouting {
     Ordinary,
@@ -481,6 +769,67 @@ impl RoutingDecision {
             }
             state.path_state.record_selected(selected_for_conn);
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn qualified_indices_are_local_to_one_invocation_even_with_identical_paths() {
+        let bindings =
+            ["192.168.1.5:9", "8.8.8.8:9", "100.64.1.5:9"].map(|addr| transports::FourTuple::Ip {
+                local: None,
+                remote: addr.parse().unwrap(),
+            });
+        let paths = bindings
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let mut stats = PathStats::default();
+                stats.udp_tx.datagrams = index as u64 * 200;
+                stats.congestion_events = index as u64 * 3;
+                stats.spurious_congestion_events = index as u64 * 2;
+                let mut data = PathSelectionData::for_test(path, Some(stats));
+                data.remote_status = match index {
+                    0 => Some((PathStatus::Available, 10)),
+                    1 => Some((PathStatus::Backup, 11)),
+                    _ => None,
+                };
+                data
+            })
+            .collect();
+        let context = PathSelectionContext::for_test(None, paths);
+        let round = context.qualified_round(|_| None).unwrap();
+        let observations = round.observations().collect::<Vec<_>>();
+        assert_eq!(observations[0].peer_available, Some((true, 10)));
+        assert_eq!(observations[1].peer_available, Some((false, 11)));
+        assert_eq!(observations[2].peer_available, None);
+        assert_eq!(observations[0].sample.measured_lost_packets, None);
+        assert_eq!(observations[1].sample.measured_lost_packets, Some(0));
+        assert_eq!(observations[1].sample.measured_rtt, None);
+        assert_eq!(observations[1].sample.effective_congestion_events, 1);
+        assert_eq!(observations[1].sample.raw_congestion_events, 3);
+        assert_eq!(
+            round.observations().map(|p| p.scope).collect::<Vec<_>>(),
+            [
+                Some(netwatch::AddressScope::PrivateLan),
+                Some(netwatch::AddressScope::Public),
+                Some(netwatch::AddressScope::Overlay),
+            ]
+        );
+        let chosen = round.resolve(round.identity(), Some(1), &[1]);
+        assert_eq!(chosen.selected().unwrap().address, bindings[1]);
+        let mut next = context.qualified_round(|_| None).unwrap();
+        for generation in [(0, 0), (0, 1), (1, 0)] {
+            next.identity = generation;
+            let stale = next.resolve(round.identity(), Some(1), &[0, 1]);
+            assert!(stale.selected().is_none());
+            assert!(stale.stream_paths.is_empty());
+        }
+        let invalid = round.resolve(round.identity(), Some(0), &[3]);
+        assert!(invalid.selected().is_none());
     }
 }
 

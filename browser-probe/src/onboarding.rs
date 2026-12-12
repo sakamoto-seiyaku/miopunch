@@ -3,10 +3,7 @@
 use super::*;
 use crate::client_invitation::{BootstrapContact, ClientInvitation};
 use crate::invitation_pairing::{PAIRING_ALPN, PairingInfo};
-use crate::management_auth::ManagementExtension;
-use p2panda_auth::GroupsExtensionArgs;
-use p2panda_auth::group::{GroupAction, GroupMember};
-use p2panda_core::{Header, SigningKey};
+use crate::management_auth::ManagementRecord;
 
 impl SavedNode {
     pub(super) fn create(&mut self) -> Result<(), JsValue> {
@@ -14,35 +11,13 @@ impl SavedNode {
             return Err(error("a network is already selected"));
         }
         let root = SigningKey::generate();
-        let header = Header::<ManagementExtension>::builder()
-            .build(
-                &root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: rand::random(),
-                    group: GroupsExtensionArgs {
-                        group_id: root.verifying_key(),
-                        action: GroupAction::Create {
-                            initial_members: vec![
-                                (
-                                    GroupMember::Individual(root.verifying_key()),
-                                    Access::manage(),
-                                ),
-                                (GroupMember::Individual(self.identity()), Access::manage()),
-                            ],
-                        },
-                        dependencies: Vec::new(),
-                    },
-                },
-            )
-            .encode();
-        let genesis = Hash::digest(&header);
-        let mut material = root.verifying_key().as_bytes().to_vec();
-        material.extend_from_slice(genesis.as_bytes());
+        let (anchor, create) = ManagementRecord::create(&root, self.identity()).map_err(error)?;
+        let mut material = anchor.root.as_bytes().to_vec();
+        material.extend_from_slice(anchor.genesis.as_bytes());
         material.extend_from_slice(self.identity().as_bytes());
         self.invitation = Some(material);
-        self.records = vec![(header, None)].into();
-        self.authorization = Some(genesis);
+        self.records = vec![create.into_parts()].into();
+        self.authorization = Some(anchor.genesis);
         self.secret = Some(rand::random());
         self.creator_seed = Some(*root.as_bytes());
         self.recovery_exported = false;
@@ -98,7 +73,9 @@ pub(super) fn import_recovery_card(
 
     if paper_confirmed == Some(true) {
         if passphrase.is_some() {
-            return Err(error("choose either an encrypted card or a confirmed paper card"));
+            return Err(error(
+                "choose either an encrypted card or a confirmed paper card",
+            ));
         }
         RecoveryCard::import_paper(text, PlaintextPaperConfirmation::Confirmed).map_err(error)
     } else {
@@ -113,7 +90,9 @@ impl BrowserNetwork {
     ) -> Result<String, JsValue> {
         self.gate
             .update_saved(|saved| {
-                let seed = saved.creator_seed.ok_or_else(|| error("no genesis credential"))?;
+                let seed = saved
+                    .creator_seed
+                    .ok_or_else(|| error("no genesis credential"))?;
                 let card = crate::recovery_card::RecoveryCard::new(
                     seed,
                     saved.invitation()?.anchor.genesis,
@@ -184,10 +163,7 @@ impl BrowserNetwork {
     }
 
     /// Encrypted export does not confirm the user saved the recovery card.
-    pub async fn export_recovery_card(
-        &mut self,
-        passphrase: String,
-    ) -> Result<String, JsValue> {
+    pub async fn export_recovery_card(&mut self, passphrase: String) -> Result<String, JsValue> {
         self.save_recovery_card_export(|card| card.export_encrypted(&passphrase).map_err(error))
             .await
     }
@@ -201,7 +177,9 @@ impl BrowserNetwork {
             return Err(error("paper card export requires explicit confirmation"));
         }
         self.save_recovery_card_export(|card| {
-            Ok(card.export_paper(crate::recovery_card::PlaintextPaperConfirmation::Confirmed).to_string())
+            Ok(card
+                .export_paper(crate::recovery_card::PlaintextPaperConfirmation::Confirmed)
+                .to_string())
         })
         .await
     }

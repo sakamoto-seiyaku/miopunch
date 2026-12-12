@@ -344,6 +344,124 @@ async fn wait_until(mut check: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn paired_tcp_keeps_one_socket_until_service_revocation_and_leaves_ping_alive() {
+    let relay = relay().await;
+    let pair = Pair::admit(relay.http_url().unwrap()).await;
+    let Pair {
+        provider,
+        consumer,
+        target,
+        ..
+    } = &pair;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rule = grant_member_forward(
+        provider,
+        Protocol::Tcp,
+        address,
+        consumer.status().await.node.node_id,
+    )
+    .await
+    .unwrap();
+    consumer.sync_services(target.clone()).await.unwrap();
+    let forward = consumer
+        .start_forwarding(
+            target.clone(),
+            Protocol::Tcp,
+            address,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .await
+        .unwrap();
+    let local: SocketAddr = serde_json::from_value(forward["listen"].clone()).unwrap();
+    let mut sender = TcpStream::connect(local).await.unwrap();
+    let (mut receiver, _) = timeout(IO, listener.accept()).await.unwrap().unwrap();
+    let nodes = [consumer, provider];
+    // Both sockets receive sequence 1, but neither side can report progress
+    // before the control-only cut. Reconciliation must prevent a replay.
+    #[cfg(feature = "nat-lab-test-hooks")]
+    for node in nodes {
+        node.test_pause_channel_progress(true);
+    }
+    sequence_reply(&mut sender, &mut receiver, 1).await;
+
+    let before = nodes.map(|node| flow(node, Protocol::Tcp));
+    assert!(before[0]["channel"].is_string());
+    assert_eq!(before[0]["channel"], before[1]["channel"]);
+    for side in &before {
+        assert!(side["transport"]["connection"].is_u64());
+        assert!(side["transport"]["stream"].is_string());
+        assert!(side["transport"]["control_stream"].is_string());
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    {
+        assert!(consumer.test_interrupt_forward_control(before[0]["id"].as_str().unwrap()));
+        sequence_reply(&mut sender, &mut receiver, 2).await;
+        wait_until(|| {
+            nodes
+                .iter()
+                .all(|node| node.test_forward_reconciliation().0 > 0)
+        })
+        .await;
+        for (node, old) in nodes.into_iter().zip(&before) {
+            node.test_pause_channel_progress(false);
+            assert_eq!(node.test_forward_reconciliation(), (1, 1));
+            let current = flow(node, Protocol::Tcp);
+            assert_eq!(current["id"], old["id"]);
+            assert_eq!(current["channel"], old["channel"]);
+            assert_eq!(
+                current["transport"]["connection"],
+                old["transport"]["connection"]
+            );
+            for key in ["stream", "control_stream"] {
+                assert!(current["transport"][key].is_string());
+                assert_ne!(current["transport"][key], old["transport"][key]);
+            }
+        }
+        sequence_reply(&mut sender, &mut receiver, 3).await;
+        let pong = member_pong(consumer, target.clone()).await;
+        assert_eq!(
+            pong["transport"]["connection"],
+            before[0]["transport"]["connection"]
+        );
+    }
+
+    provider
+        .set_service_rule(
+            provider.status().await.node.node_id,
+            Service::TcpForward,
+            Some(rule),
+            ServiceRule {
+                members: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(|| nodes.iter().all(|node| flow(node, Protocol::Tcp).is_null())).await;
+    for socket in [&mut sender, &mut receiver] {
+        let mut tail = Vec::new();
+        timeout(IO, socket.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tail.is_empty(), "unexpected replay before EOF: {tail:?}");
+    }
+    assert!(
+        timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    let pong = member_pong(consumer, target.clone()).await;
+    assert_eq!(
+        pong["transport"]["connection"],
+        before[0]["transport"]["connection"]
+    );
+    pair.close().await;
+}
+
+#[tokio::test]
 async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends() {
     let relay = relay().await;
     let pair = Pair::admit(relay.http_url().unwrap()).await;

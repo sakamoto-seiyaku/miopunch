@@ -13,6 +13,7 @@ use iroh::{EndpointAddr, endpoint::Connection};
 use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
 use miocube_native::daily_management::ManagementAction;
 use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::management_auth::{ManagementRecord, fixtures};
 use miocube_native::management_recovery::{
     MANAGEMENT_RECOVERY_ALPN, RecoveryRequest, RecoveryStage,
 };
@@ -85,45 +86,24 @@ async fn recovery_endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
 
 #[tokio::test]
 async fn interrupted_history_reopens_without_authority_and_finishes_recovery() {
-    use miocube_native::management_auth::ManagementExtension;
-    use p2panda_auth::{
-        GroupsExtensionArgs,
-        group::{GroupAction, GroupMember},
-    };
-    use p2panda_core::{Header, SigningKey};
+    use p2panda_core::SigningKey;
 
     let (dir, root, original, mut member) = security_fixture().await;
-    let mut tip = Hash::digest(
-        member
-            .management_history()
-            .await
-            .unwrap()
-            .last()
-            .unwrap()
-            .header(),
-    );
+    let admin = creator_key(dir.path());
+    let mut auth = fixtures::replay(original.anchor, &member.management_history().await.unwrap());
     for value in 0..3 {
         let body = vec![value; 6 * 1024 * 1024];
-        let header = Header::builder()
-            .body(&body)
-            .build(
-                &root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: rand::random(),
-                    group: GroupsExtensionArgs {
-                        group_id: original.anchor.root,
-                        dependencies: vec![tip],
-                        action: GroupAction::Add {
-                            member: GroupMember::Individual(SigningKey::generate().verifying_key()),
-                            access: Access::read(),
-                        },
-                    },
-                },
-            )
-            .encode();
-        tip = member
-            .ingest_management_record(&header, Some(&body))
+        let record = fixtures::author(
+            &auth,
+            &admin,
+            ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+            None,
+            [value; 16],
+            Some(&body),
+        );
+        auth.accept_record(record.header(), record.body()).unwrap();
+        member
+            .ingest_management_record(record.header(), record.body())
             .await
             .unwrap();
     }
@@ -566,6 +546,11 @@ async fn process_exit_after_authorization_save_resumes_same_root_grant_without_a
 }
 
 // Additional adversarial checks use genuine root signatures and TLS streams.
+fn creator_key(directory: &Path) -> p2panda_core::SigningKey {
+    let saved = std::fs::read(directory.join("creator/node.key")).unwrap();
+    p2panda_core::SigningKey::from_bytes(&saved.try_into().unwrap())
+}
+
 async fn security_fixture() -> (
     tempfile::TempDir,
     p2panda_core::SigningKey,
@@ -660,15 +645,9 @@ async fn client_serves_another_recovery_while_a_recipient_processes_history() {
     .unwrap();
     assert_eq!(result["stage"], "Complete");
     assert!(first_contact.close_reason().is_none());
-    let grant = root_record(
-        &root,
-        p2panda_auth::group::GroupAction::Add {
-            member: p2panda_auth::group::GroupMember::Individual(request.target),
-            access: Access::manage(),
-        },
-        auth.tips(),
-        rand::random(),
-    );
+    let grant =
+        ManagementRecord::recovery_grant(&auth, &root, request.target, auth.recovery_offer())
+            .unwrap();
     send_field(&exchange, &(grant.header().len() as u32).to_be_bytes())
         .await
         .unwrap();
@@ -775,24 +754,8 @@ async fn invalid_saved_credential(wrong_root: bool) {
             original.anchor.genesis,
         )
     } else {
-        let alternate = root_record(
-            &root,
-            p2panda_auth::group::GroupAction::Create {
-                initial_members: vec![
-                    (
-                        p2panda_auth::group::GroupMember::Individual(original.anchor.root),
-                        Access::manage(),
-                    ),
-                    (
-                        p2panda_auth::group::GroupMember::Individual(original.node_id),
-                        Access::manage(),
-                    ),
-                ],
-            },
-            vec![],
-            rand::random(),
-        );
-        GenesisCredential::from_saved(*root.as_bytes(), Hash::digest(alternate.header()))
+        let (alternate, _) = ManagementRecord::create(&root, original.node_id).unwrap();
+        GenesisCredential::from_saved(*root.as_bytes(), alternate.genesis)
     };
     let mut node = NativeNetwork::recover(dir.path().join("recovering"), &credential, me.id())
         .await
@@ -1103,44 +1066,21 @@ async fn persisted_root_proof_is_not_accepted_on_a_replayed_tls_session() {
 
 #[tokio::test]
 async fn same_root_alternate_signed_history_cannot_replace_canonical_network_after_proof() {
-    use miocube_native::management_auth::{ManagementAuth, NetworkAnchor};
-    use p2panda_auth::group::{GroupAction, GroupMember};
     let (dir, root, original, member) = security_fixture().await;
     let me = recovery_endpoint(&member).await;
-    let create = root_record(
-        &root,
-        GroupAction::Create {
-            initial_members: vec![
-                (
-                    GroupMember::Individual(original.anchor.root),
-                    Access::manage(),
-                ),
-                (GroupMember::Individual(original.node_id), Access::manage()),
-            ],
-        },
-        vec![],
-        rand::random(),
-    );
-    let alternate_anchor = NetworkAnchor {
-        genesis: Hash::digest(create.header()),
-        ..original.anchor
-    };
+    let (alternate_anchor, create) = ManagementRecord::create(&root, original.node_id).unwrap();
     assert_ne!(alternate_anchor.genesis, original.anchor.genesis);
-    let member_grant = root_record(
-        &root,
-        GroupAction::Add {
-            member: GroupMember::Individual(member.status().node_id),
-            access: Access::read(),
-        },
-        vec![alternate_anchor.genesis],
-        rand::random(),
-    );
+    let admin = creator_key(dir.path());
+    let auth = fixtures::replay(alternate_anchor, std::slice::from_ref(&create));
+    let member_grant = ManagementRecord::author(
+        &auth,
+        &admin,
+        ManagementAction::AddMember(member.status().node_id),
+        None,
+    )
+    .unwrap();
     let fork = vec![create, member_grant];
-    let raw: Vec<_> = fork
-        .iter()
-        .map(|r| (r.header().to_vec(), r.body().map(<[u8]>::to_vec)))
-        .collect();
-    let alternate = ManagementAuth::replay_records(alternate_anchor, &raw).unwrap();
+    let alternate = fixtures::replay(alternate_anchor, &fork);
     assert!(
         alternate
             .nodes()
