@@ -533,22 +533,16 @@ pub async fn run_unix_daemon(
         store.inspect(&config.data_dir).map_err(|e| e.to_string())?,
         NodeDirectory::Existing { .. }
     );
-    let paused = match fs::symlink_metadata(node_dir.join("replacement.source")) {
-        Ok(marker) if marker.is_file() => true,
-        Ok(_) => {
-            return Err(format!(
-                "unsafe replacement source marker in {}",
-                node_dir.display()
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect replacement source in {}: {error}",
-                node_dir.display()
-            ));
-        }
-    };
+    // The active store may be a migration target. Keep the profile lease and
+    // LocalAPI store rooted at node_dir for reopen and offline operations.
+    let active = crate::native_migration::active_node_directory(node_dir)
+        .map_err(|e| format!("cannot resolve migration in {}: {e}", node_dir.display()))?;
+    let paused = crate::native_node_replacement::replacement_paused(&active).map_err(|e| {
+        format!(
+            "cannot inspect replacement source in {}: {e}",
+            active.display()
+        )
+    })?;
     let operator = config.operator_uid.map(|uid| uid.to_string());
     let bound = bind_socket(&config.socket_path, directory, owner).await?;
     let server = if paused {
@@ -1219,23 +1213,38 @@ mod tests {
         assert!(!socket_path.exists());
     }
 
-    #[tokio::test]
-    async fn paused_replacement_source_starts_down() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        fs::create_dir_all(data_dir.join("node")).unwrap();
-        let marker = data_dir.join("node/replacement.source");
-        fs::write(&marker, b"durable pause").unwrap();
-        let socket_path = temp.path().join("run").join("api.sock");
+    async fn ready_node(path: &Path) -> NativeClient {
+        let client = NativeClient::create_with_resources(
+            path,
+            Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig::with_defaults(crate::resources::ResourceTable {
+                revision: 2,
+                resources: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        client
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        client
+    }
+
+    fn daemon_config(data: &Path) -> UnixDaemonConfig {
+        UnixDaemonConfig {
+            data_dir: data.to_owned(),
+            socket_path: data.parent().unwrap().join("run/api.sock"),
+            operator_uid: None,
+        }
+    }
+
+    async fn assert_startup(data: &Path, profile: &Path, stage: LocalApiStage) {
+        let config = daemon_config(data);
+        let socket_path = config.socket_path.clone();
         let shutdown = CancellationToken::new();
-        let daemon = tokio::spawn(run_unix_daemon(
-            UnixDaemonConfig {
-                data_dir,
-                socket_path: socket_path.clone(),
-                operator_uid: None,
-            },
-            shutdown.clone(),
-        ));
+        let daemon = tokio::spawn(run_unix_daemon(config, shutdown.clone()));
         let mut caller = wait_for_socket(&socket_path).await;
         let status = timeout(
             Duration::from_secs(5),
@@ -1244,12 +1253,148 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(
-            matches!(status, LocalApiResponse::Status { snapshot } if snapshot.stage == LocalApiStage::Down)
-        );
+        let LocalApiResponse::Status { snapshot } = status else {
+            panic!("expected daemon status");
+        };
+        assert_eq!(snapshot.stage, stage);
+        assert!(HostLease::acquire(profile).is_err());
+        if stage == LocalApiStage::Down {
+            assert!(matches!(
+                connect_and_call(&mut caller, LocalApiRequest::Up)
+                    .await
+                    .unwrap(),
+                LocalApiResponse::Error {
+                    code: LocalApiErrorCode::Internal,
+                    ..
+                }
+            ));
+        }
+        drop(caller);
         shutdown.cancel();
         daemon.await.unwrap().unwrap();
-        assert_eq!(fs::read(marker).unwrap(), b"durable pause");
+    }
+
+    async fn assert_startup_error(data: &Path, expected: &str) {
+        let config = daemon_config(data);
+        let error = timeout(
+            Duration::from_secs(5),
+            run_unix_daemon(config.clone(), CancellationToken::new()),
+        )
+        .await
+        .expect("daemon accepted damaged state")
+        .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!config.socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn flat_and_nested_paused_profiles_stay_down() {
+        for nested in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path().join("data");
+            let profile = if nested {
+                fs::create_dir(&data).unwrap();
+                data.join("node")
+            } else {
+                data.clone()
+            };
+            ready_node(&profile)
+                .await
+                .prepare_node_replacement(temp.path().join("backup"), "test-passphrase")
+                .await
+                .unwrap();
+            let marker = profile.join("replacement.source");
+            let pause = fs::read(&marker).unwrap();
+            assert_startup(&data, &profile, LocalApiStage::Down).await;
+            assert_eq!(fs::read(&marker).unwrap(), pause);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_committed_switch_selects_the_paused_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let profile = data.join("node");
+        let mover = ready_node(&profile).await;
+        let destination = ready_node(&temp.path().join("destination")).await;
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let invite = destination.issue_precode(expiry, Some(1)).await.unwrap();
+        mover.begin_network_migration(&invite).await.unwrap();
+        timeout(Duration::from_secs(20), async {
+            while !mover.migration_progress().is_some_and(|p| p.switched) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        mover
+            .prepare_node_replacement(temp.path().join("backup"), "test-passphrase")
+            .await
+            .unwrap();
+        destination.close().await.unwrap();
+        let marker = profile.join("migration-target/replacement.source");
+        let pause = fs::read(&marker).unwrap();
+        assert!(!profile.join("replacement.source").exists());
+        assert_startup(&data, &profile, LocalApiStage::Down).await;
+
+        // A prepared target alone must neither suppress the original runtime
+        // nor be activated by its resumed migration worker while paused.
+        let switched = profile.join("migration.switched");
+        fs::remove_file(&switched).unwrap();
+        assert_startup(&data, &profile, LocalApiStage::Running).await;
+        assert!(!switched.exists());
+        assert_eq!(fs::read(&marker).unwrap(), pause);
+
+        fs::write(&switched, b"1").unwrap();
+        fs::remove_file(&marker).unwrap();
+        symlink("missing", &marker).unwrap();
+        assert_startup_error(&data, "unsafe marker").await;
+        fs::remove_file(&marker).unwrap();
+        fs::write(&marker, pause).unwrap();
+        let invitation = profile.join("migration.invitation");
+        let saved = fs::read(&invitation).unwrap();
+        fs::remove_file(&invitation).unwrap();
+        assert_startup_error(&data, "cannot resolve migration").await;
+        fs::write(invitation, saved).unwrap();
+        fs::remove_file(profile.join("migration.validated")).unwrap();
+        assert_startup_error(&data, "cannot resolve migration").await;
+    }
+
+    #[tokio::test]
+    async fn damaged_markers_cannot_hide_behind_a_pause() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        ready_node(&data)
+            .await
+            .prepare_node_replacement(temp.path().join("backup"), "test-passphrase")
+            .await
+            .unwrap();
+        let invitation = data.join("migration.invitation");
+        fs::create_dir(&invitation).unwrap();
+        assert_startup_error(&data, "cannot resolve migration").await;
+        fs::remove_dir(&invitation).unwrap();
+        let switched = data.join("migration.switched");
+        fs::write(&switched, b"invalid").unwrap();
+        assert_startup_error(&data, "cannot resolve migration").await;
+        fs::remove_file(switched).unwrap();
+
+        let marker = data.join("replacement.source");
+        let mut pause: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        pause["package"]["network"]["genesis"] =
+            serde_json::json!(p2panda_core::Hash::digest(b"other"));
+        fs::write(&marker, serde_json::to_vec(&pause).unwrap()).unwrap();
+        assert_startup_error(&data, "paused replacement identity changed").await;
+        fs::write(&marker, b"corrupt").unwrap();
+        assert_startup_error(&data, "cannot inspect replacement source").await;
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert_startup_error(&data, "unsafe marker").await;
     }
 
     async fn wait_for_socket(socket_path: &Path) -> UnixStream {

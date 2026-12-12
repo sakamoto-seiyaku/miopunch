@@ -1,17 +1,18 @@
-//! Deterministic pure-Rust console session supervisor state machine.
-//!
-//! Driven by SCM `SERVICE_CONTROL_SESSIONCHANGE` events and generation-tagged
-//! Desktop agent exits / restart timers, returning ordered
-//! [`SupervisorCommand`] actions for the platform runtime to execute.
+//! Single owner of the console agent, its pipe admission and its restart deadline.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::time::Instant;
 
 /// Sentinel returned by `WTSGetActiveConsoleSessionId` when no physical
 /// console session is currently attached.
-pub const NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
+const NO_CONSOLE_SESSION: u32 = 0xFFFF_FFFF;
 
 /// Bounded restart backoff progression for repeated Desktop agent exits.
-pub const RESTART_BACKOFF_SCHEDULE: [Duration; 4] = [
+const RESTART_BACKOFF_SCHEDULE: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -19,11 +20,11 @@ pub const RESTART_BACKOFF_SCHEDULE: [Duration; 4] = [
 ];
 
 /// Minimum continuous Desktop agent uptime that resets restart backoff to 500 ms.
-pub const BACKOFF_RESET_UPTIME: Duration = Duration::from_secs(30);
+const BACKOFF_RESET_UPTIME: Duration = Duration::from_secs(30);
 
 /// Converts a raw Win32 session ID into `Option<u32>`, mapping
 /// [`NO_CONSOLE_SESSION`] (`0xFFFF_FFFF`) to `None`.
-pub fn normalize_console_session(raw_session_id: u32) -> Option<u32> {
+pub(super) fn normalize_console_session(raw_session_id: u32) -> Option<u32> {
     if raw_session_id == NO_CONSOLE_SESSION {
         None
     } else {
@@ -31,783 +32,743 @@ pub fn normalize_console_session(raw_session_id: u32) -> Option<u32> {
     }
 }
 
-/// Inputs feeding [`SessionSupervisor`].
+/// Session notifications delivered by the service dispatcher.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SupervisorEvent {
-    Started {
-        active_console_session: Option<u32>,
-    },
+    Started { active_console_session: Option<u32> },
     ConsoleConnect(u32),
     ConsoleDisconnect(u32),
     SessionLogon(u32),
     SessionLogoff(u32),
     SessionLock(u32),
     SessionUnlock(u32),
-    AgentExited {
-        generation: u64,
-        session_id: u32,
-        pid: u32,
-        exit_code: u32,
-        ran_for: Duration,
-    },
-    BackoffElapsed {
-        generation: u64,
-    },
     StopRequested,
 }
 
-/// Ordered side effects emitted by [`SessionSupervisor`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SupervisorCommand {
-    /// Immediately cancels all live `UserCompanion` pipe connections and drops their leases.
-    RevokeUserCompanions {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AgentIdentity {
+    pub generation: u64,
+    pub session_id: u32,
+    pub pid: u32,
+}
+
+pub(super) enum AgentEvent {
+    Exited(AgentIdentity, Duration),
+    ObserverFailed(AgentIdentity, String),
+    BackoffElapsed(u64),
+    CheckRetirement(u64),
+}
+
+/// The pipe listener can look up an identity but cannot publish or retire one.
+#[derive(Clone, Default)]
+pub(super) struct AgentAdmission(Arc<Mutex<Option<AgentIdentity>>>);
+
+impl AgentAdmission {
+    pub fn generation_for(&self, pid: u32, session_id: u32) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|id| id.pid == pid && id.session_id == session_id)
+            .map(|id| id.generation)
+    }
+}
+
+/// A process stays owned by the supervisor even if handing its wait handle to
+/// the observer fails. Only a signaled process may yield Exited or a successful
+/// terminate_and_wait.
+pub(super) trait AgentPlatform {
+    type Process;
+    type WaitHandle;
+
+    fn spawn_suspended(&mut self, session_id: u32) -> Result<(u32, Self::Process), String>;
+    fn resume(&mut self, process: &mut Self::Process) -> Result<Self::WaitHandle, String>;
+    fn observe_exit(&mut self, id: AgentIdentity, handle: Self::WaitHandle) -> Result<(), String>;
+    fn terminate_and_wait(
+        &mut self,
+        id: AgentIdentity,
+        process: &Self::Process,
         reason: &'static str,
-    },
-    /// Spawns a Session N `SYSTEM` Desktop agent tagged with a monotonic `generation`.
-    SpawnAgent {
-        generation: u64,
-        session_id: u32,
-    },
-    /// Terminates and awaits exit of the tracked Desktop agent identified by `generation`.
-    TerminateAgent {
-        generation: u64,
-        pid: u32,
-    },
-    /// Schedules a generation-tagged restart timer after an unexpected agent exit.
-    ScheduleRestart {
-        generation: u64,
-        session_id: u32,
-        delay: Duration,
-    },
-    UpdateActiveConsoleSession(Option<u32>),
+    ) -> Result<(), String>;
+    fn revoke_companions(&mut self, reason: &'static str, permanent: bool);
+    fn report_started(&mut self, id: AgentIdentity);
+    fn report_failure(&self, message: &str);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RunningAgent {
+enum Phase {
+    Starting,
+    Running,
+    Retiring { check_at: Instant },
+}
+
+struct Agent<P> {
+    id: AgentIdentity,
+    process: P,
+    phase: Phase,
+}
+
+struct Backoff {
     generation: u64,
-    session_id: u32,
-    pid: Option<u32>,
+    started: Instant,
+    delay: Duration,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PendingRestart {
-    generation: u64,
-    session_id: u32,
-}
-
-/// Pure deterministic supervisor for the Session N `SYSTEM` Desktop agent.
-#[derive(Clone, Debug)]
-pub struct SessionSupervisor {
+pub(super) struct SessionSupervisor<P: AgentPlatform> {
+    platform: P,
+    admission: AgentAdmission,
     next_generation: u64,
     active_console_session: Option<u32>,
-    running_agent: Option<RunningAgent>,
-    pending_restart: Option<PendingRestart>,
     locked_session: Option<u32>,
+    agent: Option<Agent<P::Process>>,
+    restart: Option<Backoff>,
     backoff_step: usize,
     stopping: bool,
 }
 
-impl Default for SessionSupervisor {
-    fn default() -> Self {
+impl<P: AgentPlatform> SessionSupervisor<P> {
+    pub fn new(platform: P) -> Self {
         Self {
+            platform,
+            admission: AgentAdmission::default(),
             next_generation: 1,
             active_console_session: None,
-            running_agent: None,
-            pending_restart: None,
             locked_session: None,
+            agent: None,
+            restart: None,
             backoff_step: 0,
             stopping: false,
         }
     }
-}
 
-impl SessionSupervisor {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn admission(&self) -> AgentAdmission {
+        self.admission.clone()
     }
 
     pub fn active_console_session(&self) -> Option<u32> {
         self.active_console_session
     }
 
-    pub fn running_agent_pid(&self) -> Option<u32> {
-        self.running_agent.and_then(|agent| agent.pid)
-    }
-
-    pub fn running_agent_session(&self) -> Option<u32> {
-        self.running_agent.map(|agent| agent.session_id)
-    }
-
-    pub fn running_agent_generation(&self) -> Option<u64> {
-        self.running_agent.map(|agent| agent.generation)
-    }
-
-    pub fn locked_session(&self) -> Option<u32> {
-        self.locked_session
-    }
-
-    pub fn is_stopping(&self) -> bool {
-        self.stopping
-    }
-
-    fn alloc_generation(&mut self) -> u64 {
-        let current = self.next_generation;
-        self.next_generation = self.next_generation.saturating_add(1);
-        current
-    }
-
-    /// Processes a [`SupervisorEvent`] and returns ordered commands to run.
-    pub fn handle_event(&mut self, event: SupervisorEvent) -> Vec<SupervisorCommand> {
+    pub fn handle_event(&mut self, event: SupervisorEvent) {
+        if self.stopping {
+            return;
+        }
         match event {
             SupervisorEvent::Started {
                 active_console_session,
-            } => self.on_started(active_console_session),
-            SupervisorEvent::ConsoleConnect(raw_sid) => self.on_console_connect(raw_sid),
-            SupervisorEvent::ConsoleDisconnect(raw_sid) => self.on_console_disconnect(raw_sid),
-            SupervisorEvent::SessionLogon(raw_sid) => self.on_session_logon(raw_sid),
-            SupervisorEvent::SessionLogoff(raw_sid) => self.on_session_logoff(raw_sid),
-            SupervisorEvent::SessionLock(raw_sid) => self.on_session_lock(raw_sid),
-            SupervisorEvent::SessionUnlock(raw_sid) => self.on_session_unlock(raw_sid),
-            SupervisorEvent::AgentExited {
-                generation,
-                session_id,
-                pid,
-                exit_code: _,
-                ran_for,
-            } => self.on_agent_exited(generation, session_id, pid, ran_for),
-            SupervisorEvent::BackoffElapsed { generation } => self.on_backoff_elapsed(generation),
-            SupervisorEvent::StopRequested => self.on_stop_requested(),
-        }
-    }
-
-    /// Records the OS process ID after executing [`SupervisorCommand::SpawnAgent`].
-    ///
-    /// If the active console session changed, generation advanced, or shutdown
-    /// began while the spawn was in flight, immediately returns
-    /// [`SupervisorCommand::TerminateAgent`].
-    pub fn record_agent_started(
-        &mut self,
-        generation: u64,
-        session_id: u32,
-        pid: u32,
-    ) -> Vec<SupervisorCommand> {
-        if self.stopping || self.active_console_session != Some(session_id) {
-            return vec![SupervisorCommand::TerminateAgent { generation, pid }];
-        }
-        match self.running_agent {
-            Some(agent)
-                if agent.generation == generation
-                    && agent.session_id == session_id
-                    && agent.pid.is_none() =>
-            {
-                self.running_agent = Some(RunningAgent {
-                    generation,
-                    session_id,
-                    pid: Some(pid),
-                });
-                Vec::new()
+            } => {
+                self.change_console(
+                    active_console_session.and_then(normalize_console_session),
+                    "console_session_changed",
+                );
             }
-            Some(agent)
-                if agent.generation == generation
-                    && agent.session_id == session_id
-                    && agent.pid == Some(pid) =>
-            {
-                Vec::new()
+            SupervisorEvent::ConsoleConnect(raw) => {
+                let session = normalize_console_session(raw);
+                let reason = if session.is_some() {
+                    "console_session_changed"
+                } else {
+                    "console_connect_none"
+                };
+                self.change_console(session, reason);
             }
-            _ => vec![SupervisorCommand::TerminateAgent { generation, pid }],
-        }
-    }
-
-    /// Records a failed `SpawnAgent` attempt and schedules a bounded retry if
-    /// `generation` and `session_id` are still current and the supervisor is not stopping.
-    pub fn record_agent_spawn_failed(
-        &mut self,
-        generation: u64,
-        session_id: u32,
-    ) -> Vec<SupervisorCommand> {
-        let matches = self.running_agent.is_some_and(|agent| {
-            agent.generation == generation && agent.session_id == session_id && agent.pid.is_none()
-        });
-        if !matches {
-            return Vec::new();
-        }
-        self.running_agent = None;
-        if self.stopping || self.active_console_session != Some(session_id) {
-            return Vec::new();
-        }
-        let delay = self.next_backoff_delay(Duration::ZERO);
-        let timer_gen = self.alloc_generation();
-        self.pending_restart = Some(PendingRestart {
-            generation: timer_gen,
-            session_id,
-        });
-        vec![SupervisorCommand::ScheduleRestart {
-            generation: timer_gen,
-            session_id,
-            delay,
-        }]
-    }
-
-    fn on_started(&mut self, active_console_session: Option<u32>) -> Vec<SupervisorCommand> {
-        let session = active_console_session.and_then(normalize_console_session);
-        self.stopping = false;
-        self.active_console_session = session;
-        self.pending_restart = None;
-        self.backoff_step = 0;
-
-        let mut cmds = vec![SupervisorCommand::UpdateActiveConsoleSession(session)];
-        if let Some(sid) = session {
-            let generation = self.alloc_generation();
-            self.running_agent = Some(RunningAgent {
-                generation,
-                session_id: sid,
-                pid: None,
-            });
-            // Startup display/audio recovery runs inside the Session N SYSTEM
-            // Desktop agent (not Session 0) as soon as it boots.
-            cmds.push(SupervisorCommand::SpawnAgent {
-                generation,
-                session_id: sid,
-            });
-        }
-        cmds
-    }
-
-    fn on_console_connect(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        let Some(sid) = normalize_console_session(raw_sid) else {
-            return self.clear_active_console_session("console_connect_none");
-        };
-
-        if self.active_console_session == Some(sid) {
-            if self.running_agent.is_none() && self.pending_restart.is_none() {
-                let generation = self.alloc_generation();
-                self.running_agent = Some(RunningAgent {
-                    generation,
-                    session_id: sid,
-                    pid: None,
-                });
-                return vec![SupervisorCommand::SpawnAgent {
-                    generation,
-                    session_id: sid,
-                }];
+            SupervisorEvent::ConsoleDisconnect(raw) => {
+                if raw == NO_CONSOLE_SESSION || self.active_console_session == Some(raw) {
+                    self.change_console(None, "console_disconnected");
+                }
             }
-            return Vec::new();
+            SupervisorEvent::SessionLock(sid) => {
+                if let Some(sid) = normalize_console_session(sid) {
+                    self.locked_session = Some(sid);
+                    if self.active_console_session == Some(sid) {
+                        self.ensure_agent();
+                    }
+                }
+            }
+            SupervisorEvent::SessionLogon(sid) => {
+                self.unlock(sid);
+                if self.active_console_session == Some(sid) {
+                    self.ensure_agent();
+                }
+            }
+            SupervisorEvent::SessionUnlock(sid) => self.unlock(sid),
+            SupervisorEvent::SessionLogoff(sid) => {
+                self.unlock(sid);
+                // Winlogon still needs the SYSTEM agent after user logoff.
+                if self.active_console_session == Some(sid) {
+                    self.platform
+                        .revoke_companions("console_session_logoff", false);
+                }
+            }
+            SupervisorEvent::StopRequested => {
+                self.stopping = true;
+                self.restart = None;
+                self.active_console_session = None;
+                self.locked_session = None;
+                self.platform.revoke_companions("service_stopping", true);
+                let _ = self.finish_stop();
+            }
         }
-
-        let had_previous = self.active_console_session.is_some();
-        self.active_console_session = Some(sid);
-        self.pending_restart = None;
-        self.backoff_step = 0;
-        self.locked_session = None;
-
-        let mut cmds = Vec::new();
-        if had_previous {
-            cmds.push(SupervisorCommand::RevokeUserCompanions {
-                reason: "console_session_changed",
-            });
-        }
-        cmds.push(SupervisorCommand::UpdateActiveConsoleSession(Some(sid)));
-        if let Some(old_agent) = self.running_agent.take()
-            && let Some(pid) = old_agent.pid
-        {
-            cmds.push(SupervisorCommand::TerminateAgent {
-                generation: old_agent.generation,
-                pid,
-            });
-        }
-        let generation = self.alloc_generation();
-        self.running_agent = Some(RunningAgent {
-            generation,
-            session_id: sid,
-            pid: None,
-        });
-        cmds.push(SupervisorCommand::SpawnAgent {
-            generation,
-            session_id: sid,
-        });
-        cmds
     }
 
-    fn on_console_disconnect(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        if raw_sid == NO_CONSOLE_SESSION || self.active_console_session == Some(raw_sid) {
-            return self.clear_active_console_session("console_disconnected");
-        }
-        Vec::new()
-    }
-
-    fn clear_active_console_session(&mut self, reason: &'static str) -> Vec<SupervisorCommand> {
-        let had_session = self.active_console_session.is_some();
-        self.active_console_session = None;
-        self.pending_restart = None;
-        self.locked_session = None;
-
-        let mut cmds = Vec::new();
-        if had_session {
-            cmds.push(SupervisorCommand::RevokeUserCompanions { reason });
-            cmds.push(SupervisorCommand::UpdateActiveConsoleSession(None));
-        }
-        if let Some(agent) = self.running_agent.take()
-            && let Some(pid) = agent.pid
-        {
-            cmds.push(SupervisorCommand::TerminateAgent {
-                generation: agent.generation,
-                pid,
-            });
-        }
-        cmds
-    }
-
-    fn on_session_logon(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        let Some(sid) = normalize_console_session(raw_sid) else {
-            return Vec::new();
-        };
+    fn unlock(&mut self, sid: u32) {
         if self.locked_session == Some(sid) {
             self.locked_session = None;
         }
-        // Keep an already-running pre-login SYSTEM agent uninterrupted across logon.
-        if self.active_console_session == Some(sid)
-            && self.running_agent.is_none()
-            && self.pending_restart.is_none()
-        {
-            let generation = self.alloc_generation();
-            self.running_agent = Some(RunningAgent {
-                generation,
-                session_id: sid,
-                pid: None,
-            });
-            return vec![SupervisorCommand::SpawnAgent {
-                generation,
-                session_id: sid,
-            }];
-        }
-        Vec::new()
     }
 
-    fn on_session_logoff(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        let Some(sid) = normalize_console_session(raw_sid) else {
-            return Vec::new();
-        };
-        if self.locked_session == Some(sid) {
+    /// Shutdown gets one final bounded wait if the first attempt was uncertain.
+    pub fn finish_stop(&mut self) -> Result<(), String> {
+        debug_assert!(self.stopping);
+        self.retire("service_stopping")
+    }
+
+    fn change_console(&mut self, session: Option<u32>, reason: &'static str) {
+        if self.active_console_session != session {
+            if self.active_console_session.is_some() {
+                self.platform.revoke_companions(reason, false);
+            }
+            self.active_console_session = session;
             self.locked_session = None;
+            self.restart = None;
+            self.backoff_step = 0;
+            if self.retire("session_transition").is_err() {
+                return;
+            }
         }
-        // Revoke active UserCompanion connections/leases for the logged-off console
-        // session while retaining the SYSTEM Desktop agent for Winlogon access.
-        if self.active_console_session == Some(sid) {
-            return vec![SupervisorCommand::RevokeUserCompanions {
-                reason: "console_session_logoff",
-            }];
-        }
-        Vec::new()
+        self.ensure_agent();
     }
 
-    fn on_session_lock(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        let Some(sid) = normalize_console_session(raw_sid) else {
-            return Vec::new();
+    fn ensure_agent(&mut self) {
+        let Some(session_id) = self.active_console_session else {
+            return;
         };
-        self.locked_session = Some(sid);
-        if self.active_console_session == Some(sid)
-            && self.running_agent.is_none()
-            && self.pending_restart.is_none()
-        {
-            let generation = self.alloc_generation();
-            self.running_agent = Some(RunningAgent {
-                generation,
-                session_id: sid,
-                pid: None,
-            });
-            return vec![SupervisorCommand::SpawnAgent {
-                generation,
-                session_id: sid,
-            }];
+        if self.stopping || self.agent.is_some() || self.restart.is_some() {
+            return;
         }
-        Vec::new()
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        if let Err(err) = self.start(generation, session_id) {
+            self.recover(generation);
+            self.platform.report_failure(&format!(
+                "failed to start Desktop agent generation={generation} session={session_id}: {err}"
+            ));
+        }
     }
 
-    fn on_session_unlock(&mut self, raw_sid: u32) -> Vec<SupervisorCommand> {
-        if let Some(sid) = normalize_console_session(raw_sid)
-            && self.locked_session == Some(sid)
-        {
-            self.locked_session = None;
-        }
-        Vec::new()
-    }
-
-    fn on_agent_exited(
-        &mut self,
-        generation: u64,
-        session_id: u32,
-        pid: u32,
-        ran_for: Duration,
-    ) -> Vec<SupervisorCommand> {
-        let matches_current = self.running_agent.is_some_and(|agent| {
-            agent.generation == generation
-                && agent.session_id == session_id
-                && (agent.pid == Some(pid) || agent.pid.is_none())
-        });
-        if !matches_current {
-            return Vec::new();
-        }
-        self.running_agent = None;
-
-        if self.stopping || self.active_console_session != Some(session_id) {
-            return Vec::new();
-        }
-
-        let delay = self.next_backoff_delay(ran_for);
-        let timer_gen = self.alloc_generation();
-        self.pending_restart = Some(PendingRestart {
-            generation: timer_gen,
+    fn start(&mut self, generation: u64, session_id: u32) -> Result<(), String> {
+        let (pid, process) = self.platform.spawn_suspended(session_id)?;
+        let id = AgentIdentity {
+            generation,
             session_id,
-        });
-        vec![SupervisorCommand::ScheduleRestart {
-            generation: timer_gen,
-            session_id,
-            delay,
-        }]
-    }
-
-    fn on_backoff_elapsed(&mut self, generation: u64) -> Vec<SupervisorCommand> {
-        if self.stopping {
-            return Vec::new();
-        }
-        let Some(pending) = self.pending_restart else {
-            return Vec::new();
+            pid,
         };
-        if pending.generation != generation {
-            return Vec::new();
+        let agent = self.agent.insert(Agent {
+            id,
+            process,
+            phase: Phase::Starting,
+        });
+
+        // Register before ResumeThread. A racing pipe connection waits for
+        // observer attachment, never seeing a failed or half-started generation.
+        let mut slot = self.admission.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(id);
+        let result = self
+            .platform
+            .resume(&mut agent.process)
+            .and_then(|handle| self.platform.observe_exit(id, handle));
+        if let Err(err) = result {
+            *slot = None;
+            return Err(err);
         }
-        self.pending_restart = None;
-        if self.active_console_session == Some(pending.session_id) && self.running_agent.is_none() {
-            let spawn_gen = self.alloc_generation();
-            self.running_agent = Some(RunningAgent {
-                generation: spawn_gen,
-                session_id: pending.session_id,
-                pid: None,
-            });
-            return vec![SupervisorCommand::SpawnAgent {
-                generation: spawn_gen,
-                session_id: pending.session_id,
-            }];
-        }
-        Vec::new()
+        agent.phase = Phase::Running;
+        drop(slot);
+        self.platform.report_started(id);
+        Ok(())
     }
 
-    fn on_stop_requested(&mut self) -> Vec<SupervisorCommand> {
-        self.stopping = true;
-        self.pending_restart = None;
-        self.locked_session = None;
-        let had_session = self.active_console_session.take().is_some();
-
-        let mut cmds = vec![SupervisorCommand::RevokeUserCompanions {
-            reason: "service_stopping",
-        }];
-        if let Some(agent) = self.running_agent.take()
-            && let Some(pid) = agent.pid
+    fn retire(&mut self, reason: &'static str) -> Result<(), String> {
+        let Some(agent) = &mut self.agent else {
+            return Ok(());
+        };
+        *self.admission.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        match self
+            .platform
+            .terminate_and_wait(agent.id, &agent.process, reason)
         {
-            cmds.push(SupervisorCommand::TerminateAgent {
-                generation: agent.generation,
-                pid,
-            });
+            Ok(()) => {
+                self.agent = None;
+                Ok(())
+            }
+            Err(err) => {
+                // Keep both the original process and its job. A recheck can
+                // confirm retirement, but cannot launch a competing process.
+                agent.phase = Phase::Retiring {
+                    check_at: Instant::now() + Duration::from_secs(5),
+                };
+                self.platform.report_failure(&err);
+                Err(err)
+            }
         }
-        if had_session {
-            cmds.push(SupervisorCommand::UpdateActiveConsoleSession(None));
-        }
-        cmds
     }
 
-    fn next_backoff_delay(&mut self, ran_for: Duration) -> Duration {
+    fn recover(&mut self, generation: u64) {
+        if self.retire("agent_start_or_observer_failed").is_ok() {
+            self.schedule_restart(generation, Duration::ZERO);
+        }
+    }
+
+    fn schedule_restart(&mut self, generation: u64, ran_for: Duration) {
         if ran_for >= BACKOFF_RESET_UPTIME {
             self.backoff_step = 0;
         }
-        let idx = self.backoff_step.min(RESTART_BACKOFF_SCHEDULE.len() - 1);
-        let delay = RESTART_BACKOFF_SCHEDULE[idx];
-        self.backoff_step = (idx + 1).min(RESTART_BACKOFF_SCHEDULE.len() - 1);
-        delay
+        let delay = RESTART_BACKOFF_SCHEDULE[self.backoff_step];
+        self.backoff_step = (self.backoff_step + 1).min(RESTART_BACKOFF_SCHEDULE.len() - 1);
+        self.restart = Some(Backoff {
+            generation,
+            started: Instant::now(),
+            delay,
+        });
+    }
+
+    /// Select on an absolute deadline: unrelated SCM events neither extend
+    /// the delay nor leave a detached timer behind after a console change.
+    pub async fn next_timeout(&self) -> AgentEvent {
+        if let Some(restart) = &self.restart {
+            tokio::time::sleep_until(restart.started + restart.delay).await;
+            return AgentEvent::BackoffElapsed(restart.generation);
+        }
+        if let Some(agent) = &self.agent
+            && let Phase::Retiring { check_at } = agent.phase
+        {
+            tokio::time::sleep_until(check_at).await;
+            return AgentEvent::CheckRetirement(agent.id.generation);
+        }
+        std::future::pending().await
+    }
+
+    pub fn handle_agent_event(&mut self, event: AgentEvent) {
+        if self.stopping {
+            return;
+        }
+        match event {
+            AgentEvent::BackoffElapsed(generation) => {
+                if self
+                    .restart
+                    .as_ref()
+                    .is_some_and(|r| r.generation == generation)
+                {
+                    self.restart = None;
+                    self.ensure_agent();
+                }
+            }
+            AgentEvent::Exited(id, ran_for) => {
+                let Some(agent) = &self.agent else {
+                    return;
+                };
+                if agent.id != id {
+                    return;
+                }
+                let running = matches!(agent.phase, Phase::Running);
+                *self.admission.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.agent = None;
+                if running {
+                    self.schedule_restart(id.generation, ran_for);
+                } else {
+                    self.after_retirement(id);
+                }
+            }
+            AgentEvent::ObserverFailed(id, err) => {
+                if self
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.id == id && matches!(agent.phase, Phase::Running))
+                {
+                    self.recover(id.generation);
+                    self.platform.report_failure(&err);
+                }
+            }
+            AgentEvent::CheckRetirement(generation) => {
+                let Some(agent) = &self.agent else {
+                    return;
+                };
+                let id = agent.id;
+                if id.generation == generation
+                    && matches!(agent.phase, Phase::Retiring { .. })
+                    && self.retire("confirm_retirement").is_ok()
+                {
+                    self.after_retirement(id);
+                }
+            }
+        }
+    }
+
+    fn after_retirement(&mut self, id: AgentIdentity) {
+        if self.active_console_session == Some(id.session_id) {
+            self.schedule_restart(id.generation, Duration::ZERO);
+        } else {
+            self.ensure_agent();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AgentEvent::*, SupervisorEvent::*, *};
 
-    #[test]
-    fn startup_spawns_generation_tagged_agent_without_session0_recovery() {
-        let mut sup = SessionSupervisor::new();
-        let cmds = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
-        });
-        assert_eq!(
-            cmds,
-            vec![
-                SupervisorCommand::UpdateActiveConsoleSession(Some(1)),
-                SupervisorCommand::SpawnAgent {
-                    generation: 1,
-                    session_id: 1,
-                },
-            ]
-        );
-        assert_eq!(sup.active_console_session(), Some(1));
-        assert_eq!(sup.running_agent_generation(), Some(1));
-        assert!(sup.record_agent_started(1, 1, 1001).is_empty());
-        assert_eq!(sup.running_agent_pid(), Some(1001));
+    // Reuse a PID for every generation. Only the original process handle
+    // distinguishes live children in the fake, just as on Windows.
+    const PID: u32 = 404;
+
+    #[derive(PartialEq)]
+    enum Failure {
+        Spawn,
+        Resume,
+        Observer,
     }
 
-    #[test]
-    fn startup_handles_no_console_session_sentinel_cleanly() {
-        let mut sup = SessionSupervisor::new();
-        let cmds = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(NO_CONSOLE_SESSION),
-        });
-        assert_eq!(
-            cmds,
-            vec![SupervisorCommand::UpdateActiveConsoleSession(None)]
-        );
-        assert_eq!(sup.active_console_session(), None);
-        assert_eq!(sup.running_agent_session(), None);
-
-        assert!(
-            sup.handle_event(SupervisorEvent::ConsoleConnect(NO_CONSOLE_SESSION))
-                .is_empty()
-        );
+    #[derive(Default)]
+    struct Platform {
+        fail_once: Option<Failure>,
+        uncertain: bool,
+        launches: usize,
+        live_handle: Option<usize>,
+        observed: Option<AgentIdentity>,
+        committed: Option<AgentIdentity>,
+        retirements: usize,
+        revocations: Vec<(&'static str, bool)>,
     }
 
-    #[test]
-    fn console_session_migration_revokes_companions_terminates_old_and_ignores_stale_generation() {
-        let mut sup = SessionSupervisor::new();
-        let _ = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
-        });
-        assert!(sup.record_agent_started(1, 1, 2001).is_empty());
+    impl AgentPlatform for Platform {
+        type Process = usize;
+        type WaitHandle = usize;
 
-        let cmds = sup.handle_event(SupervisorEvent::ConsoleConnect(2));
-        assert_eq!(
-            cmds,
-            vec![
-                SupervisorCommand::RevokeUserCompanions {
-                    reason: "console_session_changed",
-                },
-                SupervisorCommand::UpdateActiveConsoleSession(Some(2)),
-                SupervisorCommand::TerminateAgent {
-                    generation: 1,
-                    pid: 2001,
-                },
-                SupervisorCommand::SpawnAgent {
-                    generation: 2,
-                    session_id: 2,
-                },
-            ]
-        );
-        assert!(sup.record_agent_started(2, 2, 2002).is_empty());
-
-        // Stale exit for generation 1 (even if PID were reused!) is strictly ignored.
-        let stale = sup.handle_event(SupervisorEvent::AgentExited {
-            generation: 1,
-            session_id: 2,
-            pid: 2002,
-            exit_code: 1,
-            ran_for: Duration::from_secs(1),
-        });
-        assert!(stale.is_empty());
-        assert_eq!(sup.running_agent_pid(), Some(2002));
-        assert_eq!(sup.running_agent_generation(), Some(2));
-    }
-
-    #[test]
-    fn logoff_revokes_user_companions_while_keeping_system_agent_alive_for_winlogon() {
-        let mut sup = SessionSupervisor::new();
-        let _ = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
-        });
-        assert!(sup.record_agent_started(1, 1, 3001).is_empty());
-
-        assert!(sup.handle_event(SupervisorEvent::SessionLogon(1)).is_empty());
-        assert!(sup.handle_event(SupervisorEvent::SessionLock(1)).is_empty());
-        assert_eq!(sup.locked_session(), Some(1));
-        assert!(sup.handle_event(SupervisorEvent::SessionUnlock(1)).is_empty());
-        assert_eq!(sup.locked_session(), None);
-
-        // Logoff on active console session revokes UserCompanion leases, keeps SYSTEM agent running.
-        assert_eq!(
-            sup.handle_event(SupervisorEvent::SessionLogoff(1)),
-            vec![SupervisorCommand::RevokeUserCompanions {
-                reason: "console_session_logoff",
-            }]
-        );
-        assert_eq!(sup.running_agent_pid(), Some(3001));
-
-        // Logoff on an unrelated session does nothing.
-        assert!(sup.handle_event(SupervisorEvent::SessionLogoff(9)).is_empty());
-    }
-
-    #[test]
-    fn console_disconnect_revokes_companions_terminates_agent_and_reconnect_respawns() {
-        let mut sup = SessionSupervisor::new();
-        let _ = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
-        });
-        assert!(sup.record_agent_started(1, 1, 4001).is_empty());
-
-        assert!(
-            sup.handle_event(SupervisorEvent::ConsoleDisconnect(99))
-                .is_empty()
-        );
-
-        let disc = sup.handle_event(SupervisorEvent::ConsoleDisconnect(1));
-        assert_eq!(
-            disc,
-            vec![
-                SupervisorCommand::RevokeUserCompanions {
-                    reason: "console_disconnected",
-                },
-                SupervisorCommand::UpdateActiveConsoleSession(None),
-                SupervisorCommand::TerminateAgent {
-                    generation: 1,
-                    pid: 4001,
-                },
-            ]
-        );
-        assert_eq!(sup.active_console_session(), None);
-
-        let reconn = sup.handle_event(SupervisorEvent::ConsoleConnect(3));
-        assert_eq!(
-            reconn,
-            vec![
-                SupervisorCommand::UpdateActiveConsoleSession(Some(3)),
-                SupervisorCommand::SpawnAgent {
-                    generation: 2,
-                    session_id: 3,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn bounded_backoff_generation_gating_and_thirty_second_reset() {
-        let mut sup = SessionSupervisor::new();
-        let _ = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
-        });
-
-        let expected = [
-            Duration::from_millis(500),
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-        ];
-
-        let mut current_gen = 1u64;
-        for (i, &delay) in expected.iter().enumerate() {
-            let pid = 5000 + i as u32;
-            assert!(sup.record_agent_started(current_gen, 1, pid).is_empty());
-            let exited = sup.handle_event(SupervisorEvent::AgentExited {
-                generation: current_gen,
-                session_id: 1,
-                pid,
-                exit_code: 1,
-                ran_for: Duration::from_secs(3),
-            });
-            let timer_gen = current_gen + 1;
-            assert_eq!(
-                exited,
-                vec![SupervisorCommand::ScheduleRestart {
-                    generation: timer_gen,
-                    session_id: 1,
-                    delay,
-                }]
-            );
-
-            // Stale timer generation MUST be ignored.
-            assert!(
-                sup.handle_event(SupervisorEvent::BackoffElapsed {
-                    generation: timer_gen - 1,
-                })
-                .is_empty()
-            );
-
-            let elapsed = sup.handle_event(SupervisorEvent::BackoffElapsed {
-                generation: timer_gen,
-            });
-            current_gen = timer_gen + 1;
-            assert_eq!(
-                elapsed,
-                vec![SupervisorCommand::SpawnAgent {
-                    generation: current_gen,
-                    session_id: 1,
-                }]
-            );
+        fn spawn_suspended(&mut self, _: u32) -> Result<(u32, usize), String> {
+            assert!(self.live_handle.is_none(), "competing desktop agents");
+            self.launches += 1;
+            if self.fail_once == Some(Failure::Spawn) {
+                self.fail_once = None;
+                return Err("create failed".into());
+            }
+            self.live_handle = Some(self.launches);
+            Ok((PID, self.launches))
         }
 
-        // Running >= 30s resets backoff to 500ms.
-        assert!(sup.record_agent_started(current_gen, 1, 6000).is_empty());
-        let exited = sup.handle_event(SupervisorEvent::AgentExited {
-            generation: current_gen,
-            session_id: 1,
-            pid: 6000,
-            exit_code: 1,
-            ran_for: Duration::from_secs(30),
+        fn resume(&mut self, process: &mut usize) -> Result<usize, String> {
+            assert_eq!(self.live_handle, Some(*process));
+            if self.fail_once == Some(Failure::Resume) {
+                self.fail_once = None;
+                return Err("resume failed".into());
+            }
+            Ok(*process)
+        }
+
+        fn observe_exit(&mut self, id: AgentIdentity, handle: usize) -> Result<(), String> {
+            assert_eq!(self.live_handle, Some(handle));
+            if self.fail_once == Some(Failure::Observer) {
+                self.fail_once = None;
+                return Err("waiter thread unavailable".into());
+            }
+            self.observed = Some(id);
+            Ok(())
+        }
+
+        fn terminate_and_wait(
+            &mut self,
+            _: AgentIdentity,
+            process: &usize,
+            _: &'static str,
+        ) -> Result<(), String> {
+            assert_eq!(self.live_handle, Some(*process));
+            if self.uncertain {
+                return Err("wait timed out".into());
+            }
+            self.retirements += 1;
+            self.live_handle = None;
+            self.observed = None;
+            Ok(())
+        }
+
+        fn revoke_companions(&mut self, reason: &'static str, permanent: bool) {
+            self.revocations.push((reason, permanent));
+        }
+
+        fn report_started(&mut self, id: AgentIdentity) {
+            assert_eq!(self.observed, Some(id), "committed without a waiter");
+            self.committed = Some(id);
+        }
+
+        fn report_failure(&self, _: &str) {}
+    }
+
+    type Supervisor = SessionSupervisor<Platform>;
+
+    fn start(platform: Platform) -> Supervisor {
+        let mut sup = Supervisor::new(platform);
+        sup.handle_event(Started {
+            active_console_session: Some(1),
         });
+        sup
+    }
+
+    fn running(sup: &Supervisor) -> AgentIdentity {
+        let agent = sup.agent.as_ref().expect("tracked process");
+        assert!(matches!(agent.phase, Phase::Running));
+        assert_eq!(sup.platform.observed, Some(agent.id));
+        assert_eq!(sup.platform.committed, Some(agent.id));
+        assert_eq!(sup.active_console_session(), Some(agent.id.session_id));
         assert_eq!(
-            exited,
-            vec![SupervisorCommand::ScheduleRestart {
-                generation: current_gen + 1,
-                session_id: 1,
-                delay: Duration::from_millis(500),
-            }]
+            sup.admission().generation_for(PID, agent.id.session_id),
+            Some(agent.id.generation)
         );
+        assert!(sup.restart.is_none());
+        agent.id
+    }
+
+    fn crash(sup: &mut Supervisor, uptime: Duration) -> AgentIdentity {
+        let id = running(sup);
+        sup.platform.live_handle = None;
+        sup.platform.observed = None;
+        sup.handle_agent_event(Exited(id, uptime));
+        assert!(sup.agent.is_none());
+        assert_eq!(sup.admission().generation_for(PID, id.session_id), None);
+        id
+    }
+
+    #[tokio::test]
+    async fn waiter_creation_failure_retires_before_retry_and_observed_successor() {
+        let mut sup = start(Platform {
+            fail_once: Some(Failure::Observer),
+            ..Platform::default()
+        });
+        assert_eq!(sup.platform.committed, None);
+        assert_eq!(sup.platform.retirements, 1);
+        assert!(sup.platform.live_handle.is_none());
+        assert!(sup.agent.is_none());
+        assert_eq!(sup.admission().generation_for(PID, 1), None);
+        let retry = sup.restart.as_ref().expect("retry after confirmed exit");
+        assert_eq!(retry.delay, Duration::from_millis(500));
+        let failed = retry.generation;
+
+        let timer = tokio::time::timeout(Duration::from_secs(3), sup.next_timeout())
+            .await
+            .expect("restart timer");
+        sup.handle_agent_event(timer);
+        let healthy = running(&sup);
+        assert!(healthy.generation > failed);
+        assert_eq!(sup.platform.launches, 2);
+
+        crash(&mut sup, Duration::from_secs(1));
+        assert_eq!(sup.restart.unwrap().delay, Duration::from_secs(1));
     }
 
     #[test]
-    fn stop_requested_revokes_companions_terminates_agent_and_suppresses_restarts() {
-        let mut sup = SessionSupervisor::new();
-        let _ = sup.handle_event(SupervisorEvent::Started {
-            active_console_session: Some(1),
+    fn uncertain_retirement_keeps_original_handle_and_blocks_all_replacement() {
+        let mut sup = start(Platform {
+            fail_once: Some(Failure::Observer),
+            uncertain: true,
+            ..Platform::default()
         });
-        assert!(sup.record_agent_started(1, 1, 7001).is_empty());
+        let agent = sup.agent.as_ref().unwrap();
+        assert!(matches!(agent.phase, Phase::Retiring { .. }));
+        let id = agent.id;
+        let handle = agent.process;
+        assert!(sup.restart.is_none());
+        assert_eq!(sup.admission().generation_for(PID, 1), None);
+        sup.handle_event(ConsoleConnect(1));
+        sup.handle_event(SessionLogon(1));
+        sup.handle_event(SessionLock(1));
+        sup.handle_agent_event(BackoffElapsed(id.generation));
+        sup.handle_agent_event(CheckRetirement(id.generation));
+        assert_eq!(sup.platform.live_handle, Some(handle));
+        assert_eq!(sup.platform.launches, 1);
+        assert_eq!(sup.platform.committed, None);
+        assert!(sup.restart.is_none());
 
-        let stop = sup.handle_event(SupervisorEvent::StopRequested);
+        sup.platform.uncertain = false;
+        sup.handle_agent_event(CheckRetirement(id.generation));
+        assert_eq!(sup.platform.retirements, 1);
+        assert_eq!(sup.platform.launches, 1);
         assert_eq!(
-            stop,
-            vec![
-                SupervisorCommand::RevokeUserCompanions {
-                    reason: "service_stopping",
-                },
-                SupervisorCommand::TerminateAgent {
-                    generation: 1,
-                    pid: 7001,
-                },
-                SupervisorCommand::UpdateActiveConsoleSession(None),
-            ]
+            sup.restart.as_ref().unwrap().delay,
+            Duration::from_millis(500)
         );
-        assert!(sup.is_stopping());
-        assert!(sup.handle_event(SupervisorEvent::ConsoleConnect(2)).is_empty());
-        assert!(
-            sup.handle_event(SupervisorEvent::BackoffElapsed { generation: 99 })
-                .is_empty()
-        );
+        sup.handle_agent_event(BackoffElapsed(id.generation));
+        assert_ne!(running(&sup), id);
+    }
 
-        // Late in-flight spawn completion after StopRequested gets immediately terminated.
+    #[test]
+    fn failed_creation_and_failed_resume_retry_only_after_cleanup() {
+        for failure in [Failure::Spawn, Failure::Resume] {
+            let created = failure == Failure::Resume;
+            let mut sup = start(Platform {
+                fail_once: Some(failure),
+                ..Platform::default()
+            });
+            assert_eq!(sup.platform.retirements, if created { 1 } else { 0 });
+            assert_eq!(sup.platform.committed, None);
+            assert_eq!(sup.admission().generation_for(PID, 1), None);
+            let timer = sup.restart.as_ref().unwrap().generation;
+            sup.handle_agent_event(BackoffElapsed(timer));
+            running(&sup);
+        }
+    }
+
+    #[test]
+    fn failed_wait_is_not_proof_of_exit() {
+        let mut sup = start(Platform::default());
+        let id = running(&sup);
+        sup.platform.uncertain = true;
+        sup.handle_agent_event(ObserverFailed(id, "wait failed".into()));
+        assert!(sup.restart.is_none());
+        assert_eq!(sup.admission().generation_for(PID, 1), None);
+        assert!(sup.platform.live_handle.is_some());
+        sup.handle_event(StopRequested);
+        assert!(sup.finish_stop().is_err());
+        sup.platform.uncertain = false;
+        sup.finish_stop().unwrap();
+        assert!(sup.platform.live_handle.is_none());
+        assert!(sup.restart.is_none());
+    }
+
+    #[test]
+    fn stale_events_cannot_retire_a_reused_pid_or_bypass_a_later_backoff() {
+        let mut sup = start(Platform::default());
+        let old = crash(&mut sup, Duration::ZERO);
+        sup.handle_agent_event(BackoffElapsed(old.generation));
+        let current = running(&sup);
+        assert_eq!(old.pid, current.pid);
+        assert_ne!(old.generation, current.generation);
+        for event in [
+            Exited(old, Duration::ZERO),
+            ObserverFailed(old, "late failure".into()),
+            BackoffElapsed(old.generation),
+            CheckRetirement(old.generation),
+            Exited(AgentIdentity { pid: 99, ..current }, Duration::ZERO),
+            Exited(
+                AgentIdentity {
+                    session_id: 2,
+                    ..current
+                },
+                Duration::ZERO,
+            ),
+        ] {
+            sup.handle_agent_event(event);
+            assert_eq!(running(&sup), current);
+        }
+        crash(&mut sup, Duration::ZERO);
+        sup.handle_agent_event(BackoffElapsed(old.generation));
+        assert_eq!(sup.platform.launches, 2);
+        assert_eq!(sup.restart.as_ref().unwrap().generation, current.generation);
+        sup.handle_agent_event(BackoffElapsed(current.generation));
+        assert!(running(&sup).generation > current.generation);
+    }
+
+    #[test]
+    fn login_lock_and_logoff_keep_the_unattended_agent_alive() {
+        let mut sup = start(Platform::default());
+        let pre_login = running(&sup);
+        sup.handle_event(SessionLogon(1));
+        sup.handle_event(SessionLock(1));
+        assert_eq!(sup.locked_session, Some(1));
+        assert_eq!(running(&sup), pre_login);
+        sup.handle_event(SessionUnlock(1));
+        assert_eq!(sup.locked_session, None);
+        sup.handle_event(SessionLogoff(9));
+        assert!(sup.platform.revocations.is_empty());
+        sup.handle_event(SessionLock(1));
+        sup.handle_event(SessionLogoff(1));
+        assert_eq!(sup.locked_session, None);
         assert_eq!(
-            sup.record_agent_started(2, 1, 7002),
-            vec![SupervisorCommand::TerminateAgent {
-                generation: 2,
-                pid: 7002,
-            }]
+            sup.platform.revocations,
+            [("console_session_logoff", false)]
         );
+        assert_eq!(running(&sup), pre_login);
+        assert_eq!(sup.platform.launches, 1);
+    }
+
+    #[test]
+    fn migration_waits_for_confirmed_exit_and_uses_the_latest_console() {
+        let mut sup = start(Platform::default());
+        let old = running(&sup);
+        sup.platform.uncertain = true;
+        sup.handle_event(ConsoleConnect(2));
+        assert_eq!(sup.admission().generation_for(PID, 1), None);
+        assert_eq!(
+            sup.platform.revocations,
+            [("console_session_changed", false)]
+        );
+        sup.handle_event(ConsoleConnect(3));
+        assert!(sup.restart.is_none());
+        assert_eq!(sup.platform.launches, 1);
+
+        // A late signal from the old waiter resolves the uncertain termination.
+        sup.platform.live_handle = None;
+        sup.handle_agent_event(Exited(old, Duration::ZERO));
+        assert_eq!(running(&sup).session_id, 3);
+        sup.platform.uncertain = false;
+        sup.handle_event(ConsoleConnect(4));
+        assert_eq!(sup.platform.retirements, 1);
+        assert_eq!(running(&sup).session_id, 4);
+    }
+
+    #[test]
+    fn disconnect_and_console_change_cancel_obsolete_restarts() {
+        let mut sup = Supervisor::new(Platform::default());
+        sup.handle_event(Started {
+            active_console_session: Some(NO_CONSOLE_SESSION),
+        });
+        sup.handle_event(ConsoleConnect(NO_CONSOLE_SESSION));
+        assert_eq!(sup.active_console_session(), None);
+        assert_eq!(sup.platform.launches, 0);
+        sup.handle_event(ConsoleConnect(1));
+        sup.handle_event(ConsoleDisconnect(99));
+        assert_eq!(running(&sup).session_id, 1);
+        sup.handle_event(ConsoleDisconnect(1));
+        assert_eq!(sup.platform.revocations, [("console_disconnected", false)]);
+        assert!(sup.platform.live_handle.is_none());
+        assert_eq!(sup.active_console_session(), None);
+        sup.handle_event(ConsoleConnect(2));
+        let old = crash(&mut sup, Duration::ZERO);
+        sup.handle_event(ConsoleConnect(3));
+        sup.handle_agent_event(BackoffElapsed(old.generation));
+        assert_eq!(running(&sup).session_id, 3);
+        crash(&mut sup, Duration::ZERO);
+        assert_eq!(sup.restart.unwrap().delay, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn backoff_caps_at_five_seconds_and_resets_at_exactly_thirty_seconds() {
+        let mut sup = start(Platform::default());
+        for millis in [500, 1000, 2000, 5000, 5000] {
+            let id = crash(&mut sup, Duration::from_millis(29_999));
+            sup.handle_event(SessionLock(1));
+            sup.handle_event(SessionLogon(1));
+            let retry = sup.restart.as_ref().unwrap();
+            assert_eq!(retry.delay, Duration::from_millis(millis));
+            assert_eq!(retry.generation, id.generation);
+            sup.handle_agent_event(BackoffElapsed(id.generation));
+        }
+        crash(&mut sup, Duration::from_secs(30));
+        assert_eq!(sup.restart.unwrap().delay, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn stop_retires_the_live_agent_or_cancels_the_pending_restart() {
+        for in_backoff in [false, true] {
+            let mut sup = start(Platform::default());
+            let id = running(&sup);
+            if in_backoff {
+                crash(&mut sup, Duration::ZERO);
+            }
+            sup.handle_event(StopRequested);
+            assert_eq!(sup.platform.revocations, [("service_stopping", true)]);
+            assert_eq!(sup.active_console_session(), None);
+            assert!(sup.platform.live_handle.is_none());
+            assert_eq!(sup.admission().generation_for(PID, 1), None);
+            sup.handle_agent_event(Exited(id, Duration::ZERO));
+            sup.handle_agent_event(BackoffElapsed(id.generation));
+            sup.handle_event(ConsoleConnect(2));
+            assert_eq!(sup.platform.launches, 1);
+            assert!(sup.agent.is_none());
+            assert!(sup.restart.is_none());
+        }
     }
 }

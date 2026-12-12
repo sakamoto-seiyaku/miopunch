@@ -16,9 +16,8 @@
         android:allowBackup="false" android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <meta-data android:name="com.longbridge.nsh.RUST" android:value="true" />
-        <!-- NSH v0.6.1 handles back through Activity.onBackPressed before falling back to Android. -->
         <activity android:name=".MioCubeAppActivity" android:exported="true"
-            android:enableOnBackInvokedCallback="false"
+            android:enableOnBackInvokedCallback="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
             <intent-filter>

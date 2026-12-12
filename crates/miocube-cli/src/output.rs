@@ -815,6 +815,9 @@ fn render_response(
         LocalApiResponse::Pong { seq } => writeln!(out, "Pong {seq}"),
         LocalApiResponse::Status { snapshot } => {
             writeln!(out, "State:     {}", label(snapshot.stage))?;
+            if let Some(phase) = snapshot.guest_phase {
+                writeln!(out, "Guest:     {}", label(phase))?;
+            }
             writeln!(out, "Node:      {}", opt(snapshot.node_id.as_ref()))?;
             writeln!(
                 out,

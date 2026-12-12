@@ -34,34 +34,26 @@ function snapshot() {
   return cloneState(lastState);
 }
 
-function refreshSnapshot() {
-  lastState = node
-    ? { active: true, id: node.id(), status: JSON.parse(node.status()) }
+function renderSnapshot(projection) {
+  lastState = projection
+    ? { active: true, id: node.id(), status: projection.status }
     : { active: false };
   const text = JSON.stringify(lastState, null, 2);
   if (text !== lastStatusText) {
     lastStatusText = text;
     status.textContent = text;
   }
-  return snapshot();
 }
 
-async function observe(owner) {
-  let cursor = JSON.parse(owner.state_snapshot()).cursor;
+async function observe(owner, cursor) {
   while (owner === node) {
     // The Rust promise owns the subscription, not a borrow of BrowserNetwork.
     const update = JSON.parse(await owner.observe_state(cursor));
     await lifecycle;
     if (owner !== node) return;
     cursor = update.cursor;
-    refreshSnapshot();
+    renderSnapshot(update);
   }
-}
-
-function display() {
-  const state = refreshSnapshot();
-  displayFiles();
-  return state;
 }
 
 const stateLabels = {
@@ -93,7 +85,7 @@ function displayFiles() {
   const snapshot = node.file_status();
   const {enabled, tasks} = JSON.parse(snapshot);
   const needsFastRefresh = tasks.some(task => ['preparing', 'transferring', 'saving', 'checking_result', 'cancelling'].includes(task.state));
-  fileRefresh = setTimeout(() => lifecycle.then(display), needsFastRefresh ? 400 : 1500);
+  fileRefresh = setTimeout(() => lifecycle.then(displayFiles), needsFastRefresh ? 400 : 1500);
   if (snapshot === lastFileSnapshot) return;
   lastFileSnapshot = snapshot;
   fileList.replaceChildren();
@@ -156,7 +148,7 @@ function fileAction(action, mutable = false) {
     if (owner !== node || !owner) return;
     try { await action(owner); }
     catch (error) { fileMessage.textContent = taskErrors[String(error)] || String(error); }
-    display();
+    displayFiles();
   };
   if (mutable) return exclusive(run);
   return lifecycle.then(() => {
@@ -175,7 +167,9 @@ const ready = (async () => {
     throw new Error('Use HTTPS or localhost with IndexedDB and Web Locks enabled.');
   }
   await initialize();
-  return display();
+  renderSnapshot();
+  displayFiles();
+  return snapshot();
 })();
 
 function start(mode, configuration = {}, invitation) {
@@ -191,23 +185,21 @@ function start(mode, configuration = {}, invitation) {
       default: throw new Error('Unknown node start mode.');
     }
     const owner = node;
-    observe(owner).catch(error => { if (node === owner) failure(error); });
-    return display();
+    const initial = JSON.parse(owner.state_snapshot());
+    renderSnapshot(initial);
+    observe(owner, initial.cursor).catch(error => { if (node === owner) failure(error); });
+    displayFiles();
+    return snapshot();
   });
 }
 
 function close() {
   return exclusive(async () => {
     if (node) {
-      clearTimeout(fileRefresh);
       const closing = node;
       node = undefined;
-      lastState = { active: false };
-      lastStatusText = JSON.stringify(lastState, null, 2);
-      status.textContent = lastStatusText;
-      fileTasks.hidden = true;
-      lastFileSnapshot = undefined;
-      fileList.replaceChildren();
+      renderSnapshot();
+      displayFiles();
       fileMessage.textContent = '';
       try {
         await closing.close();
@@ -215,7 +207,7 @@ function close() {
         closing.free();
       }
     }
-    return display();
+    return snapshot();
   });
 }
 
@@ -235,6 +227,6 @@ const failure = error => {
 };
 document.querySelector('#open').onclick = () => start('open').catch(failure);
 document.querySelector('#close').onclick = () => close().catch(failure);
-document.querySelector('#refresh-files').onclick = () => lifecycle.then(display);
+document.querySelector('#refresh-files').onclick = () => lifecycle.then(displayFiles);
 enableFiles.onclick = () => fileAction(network => network.enable_files(), true);
 ready.catch(failure);

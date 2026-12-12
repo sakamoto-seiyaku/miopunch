@@ -762,11 +762,48 @@ async fn export(
     out: &mut Output<'_>,
 ) -> Result<Exit> {
     let mut interrupt = Interrupt::new()?;
-    let result = tokio::select! {
-        result = rpc(endpoint, request, out) => result?,
+    let mut connection = tokio::select! {
+        result = endpoint.connect() => result?,
         _ = interrupt.wait() => return Err(interrupted()),
     };
-    export_credential(path, result, kind)?;
+    export_on(&mut connection, request, path, kind, out, &mut interrupt).await
+}
+
+async fn export_on(
+    connection: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: LocalApiRequest,
+    path: &Path,
+    kind: Credential,
+    out: &mut Output<'_>,
+    interrupt: &mut Interrupt,
+) -> Result<Exit> {
+    let result = tokio::select! {
+        result = call(connection, request, |event| out.event(event)) => result?,
+        _ = interrupt.wait() => return Err(interrupted()),
+    };
+    if let Some(origin) = export_credential(path, result, kind)? {
+        let receipt = LocalApiRequest::RecordRecoveryCardDelivery { origin };
+        let result = tokio::select! {
+            result = call(connection, receipt, |event| out.event(event)) => result,
+            _ = interrupt.wait() => Err(interrupted()),
+        };
+        if let Err(error) = result.and_then(|response| match response {
+            LocalApiResponse::Ok => Ok(()),
+            _ => Err(CliError::failed("unexpected delivery response")),
+        }) {
+            // A lost reply can also mean the daemon committed the receipt.
+            out.success(
+                &json!({"status":"saved", "path":path.to_string_lossy(), "delivery":"unconfirmed"}),
+                format_args!("Wrote {}", path.display()),
+            )?;
+            return Err(CliError::new(
+                error.exit,
+                format!(
+                    "recovery card delivery not confirmed: {error}. Retry export to a new path."
+                ),
+            ));
+        }
+    }
     out.success(
         &json!({"status":"ok", "path":path.to_string_lossy()}),
         format_args!("Wrote {}", path.display()),

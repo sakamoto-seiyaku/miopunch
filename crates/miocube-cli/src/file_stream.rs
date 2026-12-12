@@ -8,11 +8,14 @@ use std::{
 use miocube_core::file_transfer::{
     FileFuture, FileSource, MAX_BASENAME, is_basename, source_digest,
 };
+use miocube_native::local_frame::MAX_FRAME_BYTES;
 use miocube_types::{
     files::{FileError, FileReceipt},
-    host_ipc::{LocalApiAdminResult, LocalApiResponse, LocalApiStreamSpec, RecoveryPassphrase},
+    host_ipc::{
+        LocalApiAdminResult, LocalApiResponse, LocalApiStreamSpec, RecoveryExportOrigin,
+        RecoveryPassphrase,
+    },
 };
-use miocube_native::local_frame::MAX_FRAME_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -632,17 +635,17 @@ pub(crate) fn export_credential(
     destination: &Path,
     result: LocalApiResponse,
     kind: Credential,
-) -> Result<()> {
-    let bytes = match (kind, result) {
+) -> Result<Option<RecoveryExportOrigin>> {
+    let (bytes, origin) = match (kind, result) {
         (Credential::Backup, LocalApiResponse::Backup { bytes_b64 })
         | (
             Credential::Replacement,
             LocalApiResponse::AdminAction {
                 result: LocalApiAdminResult::ReplacementExport { bytes_b64 },
             },
-        ) => decode_base64(&bytes_b64)?,
-        (Credential::RecoveryCard, LocalApiResponse::RecoveryCard { card_text }) => {
-            Zeroizing::new(card_text.as_bytes().to_vec())
+        ) => (decode_base64(&bytes_b64)?, None),
+        (Credential::RecoveryCard, LocalApiResponse::RecoveryCard { card_text, origin }) => {
+            (Zeroizing::new(card_text.as_bytes().to_vec()), Some(origin))
         }
         _ => {
             return Err(CliError::failed(
@@ -655,7 +658,21 @@ pub(crate) fn export_credential(
     let result = file.write_all(&bytes).and_then(|()| file.sync_all());
     drop(file);
     result.map_err(|error| CliError::io(error, format!("write {}", destination.display())))?;
-    pending.publish()
+    pending.publish()?;
+    // Windows publishes with MOVEFILE_WRITE_THROUGH. On Unix flush the new
+    // directory entry before allowing the adapter to report delivery.
+    #[cfg(unix)]
+    if origin.is_some() {
+        File::open(output_parent(destination))
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| {
+                CliError::io(
+                    error,
+                    format!("sync directory after publishing {}", destination.display()),
+                )
+            })?;
+    }
+    Ok(origin)
 }
 
 pub(crate) enum Credential {

@@ -12,12 +12,13 @@ use std::{
 };
 
 use futures_util::future::poll_fn;
-use iroh::endpoint::transports::CustomTransport;
 use iroh::{
-    Endpoint,
+    Endpoint, TransportAddr,
     endpoint::{Connection, presets},
 };
-use miocube_native::rtc_transport::{RtcTransport, TRANSPORT_ID};
+use miocube_native::rtc_transport::{
+    RtcDatagramIo, RtcPathProbe, RtcRouteLease, RtcTransport, TRANSPORT_ID,
+};
 
 const ALPN: &[u8] = b"miocube/rtc-path-qualification-test/1";
 
@@ -91,6 +92,57 @@ async fn maintenance_retirement_closes_only_the_exact_original_member_associatio
     tokio::join!(a.close(), b.close());
 }
 
+fn forward(from: RtcDatagramIo, to: RtcDatagramIo) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(packet) = poll_fn(|cx| from.poll_outbound(cx)).await {
+            if to.receive(packet).is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+async fn start_probes(
+    lease: &RtcRouteLease,
+    client: &Connection,
+    peer: &RtcRouteLease,
+    server: &Connection,
+) -> (RtcPathProbe, RtcPathProbe) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let (Ok(probe), Ok(remote_probe)) =
+                (lease.start_probe(client), peer.start_probe(server))
+            {
+                break (probe, remote_probe);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ends can probe the original RTC path")
+}
+
+async fn deliver_datagram(sender: &Connection, receiver: &Connection, payload: &'static [u8]) {
+    sender.send_datagram(payload.into()).unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), receiver.read_datagram())
+        .await
+        .expect("application datagram delivered")
+        .unwrap();
+    assert_eq!(&received[..], payload);
+}
+
+async fn assert_open_denied(
+    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    connection: &Connection,
+    route: &TransportAddr,
+) {
+    endpoint
+        .open_data_transport_path(connection, route.clone())
+        .await
+        .expect_err("foreign or retired RTC path must not open");
+}
+
 #[tokio::test]
 async fn rtc_route_is_owned_by_one_original_live_member_and_retirement_is_terminal() {
     let at = RtcTransport::new();
@@ -113,32 +165,103 @@ async fn rtc_route_is_owned_by_one_original_live_member_and_retirement_is_termin
     peer.set_remote(lease.local_addr()).unwrap();
     lease.activate().unwrap();
     peer.activate().unwrap();
-    let sender = at.bind().unwrap().create_sender();
-    assert!(sender.is_valid_connection_addr(&peer.local_addr(), first.stable_id()));
+    let ab = forward(lease.io(), peer.io());
+    let ba = forward(peer.io(), lease.io());
+    let route = TransportAddr::Custom(peer.local_addr());
+    a.open_data_transport_path(&first, route.clone())
+        .await
+        .unwrap();
+    let (probe, remote_probe) = start_probes(&lease, &first, &peer, &remote).await;
+    assert_open_denied(&a, &second, &route).await;
+    assert!(lease.start_probe(&second).is_err());
+    let owner = a.control_handle(&first);
     assert!(
-        !sender.can_bootstrap_connection(&peer.local_addr()),
-        "a current RTC route cannot bootstrap another connection"
+        owner
+            .retain_data_transport_path(peer.local_addr())
+            .await
+            .is_err()
     );
+
+    deliver_datagram(&first, &remote, b"owner over IP").await;
+    deliver_datagram(&second, &second_remote, b"other over IP").await;
+    for connection in [&first, &second] {
+        assert!(
+            connection
+                .paths()
+                .iter()
+                .any(|path| path.is_ip() && path.stats().frame_tx.datagram > 0)
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !probe.is_acknowledged().unwrap() || !remote_probe.is_acknowledged().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pending RTC path carries authenticated probes");
+    let paths = first.paths();
+    let pending = paths
+        .iter()
+        .find(|path| path.remote_addr() == &route)
+        .unwrap();
+    assert!(!pending.is_selected());
+    assert_eq!(pending.stats().frame_tx.datagram, 0);
+    assert_eq!(pending.stats().frame_tx.stream, 0);
+
+    lease.retain(&first, &probe).unwrap();
+    peer.retain(&remote, &remote_probe).unwrap();
+    owner
+        .retain_data_transport_path(peer.local_addr())
+        .await
+        .unwrap();
+    b.control_handle(&remote)
+        .retain_data_transport_path(lease.local_addr())
+        .await
+        .unwrap();
+    assert_open_denied(&a, &second, &route).await;
     assert!(
-        second.close_reason().is_none(),
-        "second Ordinary M remains live"
+        second
+            .paths()
+            .iter()
+            .all(|path| path.remote_addr() != &route)
     );
-    assert!(!sender.is_valid_connection_addr(&peer.local_addr(), second.stable_id()));
-    assert!(
-        !sender.is_data_path_qualified(&peer.local_addr(), first.stable_id()),
-        "channel open does not qualify ordinary data"
-    );
+
+    // Remove the admitted IP alternative only on the owner. A successful
+    // application read must now come from this exact RTC route.
+    owner
+        .test_limit_transport_paths(vec![route.clone()])
+        .await
+        .unwrap();
+    for path in first.paths().iter().filter(|path| path.is_ip()) {
+        path.close().unwrap();
+    }
+    deliver_datagram(&first, &remote, b"qualified RTC").await;
+    assert!(pending.stats().frame_tx.datagram > 0);
+
     valid.store(false, Ordering::Release);
-    assert!(!sender.is_valid_send_addr(&peer.local_addr()));
+    assert_open_denied(&a, &first, &route).await;
+    assert_eq!(at.active_associations(), 0);
     valid.store(true, Ordering::Release);
-    assert!(
-        !sender.is_valid_send_addr(&peer.local_addr()),
-        "old scope cannot revive"
-    );
+    assert_open_denied(&a, &first, &route).await;
+    assert!(lease.retain(&first, &probe).is_err());
+    peer.close();
+    ab.await.unwrap();
+    ba.await.unwrap();
     first.close(0u32.into(), b"fixture ended");
+    remote.close(0u32.into(), b"fixture ended");
+    let (later, later_remote) = pair(&a, &b).await;
+    assert_open_denied(&a, &later, &route).await;
+    deliver_datagram(&later, &later_remote, b"reconnected over IP").await;
+    assert!(
+        later
+            .paths()
+            .iter()
+            .all(|path| path.remote_addr() != &route)
+    );
+    later.close(0u32.into(), b"fixture ended");
+    later_remote.close(0u32.into(), b"fixture ended");
     second.close(0u32.into(), b"fixture ended");
     second_remote.close(0u32.into(), b"fixture ended");
-    remote.close(0u32.into(), b"fixture ended");
     tokio::join!(a.close(), b.close());
 }
 
@@ -165,17 +288,6 @@ async fn pending_rtc_path_never_carries_stream_data_and_only_its_fresh_probe_can
     peer.set_remote(lease.local_addr()).unwrap();
     lease.activate().unwrap();
     peer.activate().unwrap();
-    let forward = |from: miocube_native::rtc_transport::RtcDatagramIo,
-                   to: miocube_native::rtc_transport::RtcDatagramIo| {
-        tokio::spawn(async move {
-            while let Ok(packet) = poll_fn(|cx| from.poll_outbound(cx)).await {
-                if to.receive(packet).is_err() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-    };
     let ab = forward(lease.io(), peer.io());
     let ba = forward(peer.io(), lease.io());
     assert!(
@@ -187,18 +299,7 @@ async fn pending_rtc_path_never_carries_stream_data_and_only_its_fresh_probe_can
     a.open_data_transport_path(&client, iroh::TransportAddr::Custom(peer.local_addr()))
         .await
         .unwrap();
-    let (probe, remote_probe) = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let (Ok(probe), Ok(remote_probe)) =
-                (lease.start_probe(&client), peer.start_probe(&server))
-            {
-                break (probe, remote_probe);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (probe, remote_probe) = start_probes(&lease, &client, &peer, &server).await;
     assert!(
         lease.retain(&client, &remote_probe).is_err(),
         "the opposite local probe is not transferable"
@@ -512,17 +613,6 @@ async fn full_rtc_queue_preserves_the_unsent_packet_while_udp_stream_keeps_progr
     peer.set_remote(lease.local_addr()).unwrap();
     lease.activate().unwrap();
     peer.activate().unwrap();
-    let forward = |from: miocube_native::rtc_transport::RtcDatagramIo,
-                   to: miocube_native::rtc_transport::RtcDatagramIo| {
-        tokio::spawn(async move {
-            while let Ok(packet) = poll_fn(|cx| from.poll_outbound(cx)).await {
-                if to.receive(packet).is_err() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-    };
     let ab = forward(lease.io(), peer.io());
     let ba = forward(peer.io(), lease.io());
     a.open_data_transport_path(&client, iroh::TransportAddr::Custom(peer.local_addr()))

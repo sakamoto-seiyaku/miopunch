@@ -40,7 +40,7 @@ use super::{
         AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MultipathMappedAddr,
         RelayMappedAddr,
     },
-    transports,
+    transports::{self, custom::CustomPathQualification},
 };
 use crate::{
     address_lookup::{self, AddressLookupFailed},
@@ -134,24 +134,26 @@ impl MappedAddrs {
         })
     }
 
+    fn custom_path_qualification(
+        &self,
+        address: &CustomAddr,
+        connection_id: usize,
+    ) -> CustomPathQualification {
+        self.custom_route_senders
+            .iter()
+            .flatten()
+            .map(|sender| sender.path_qualification(address, connection_id))
+            .max()
+            .unwrap_or(CustomPathQualification::Unguarded)
+    }
+
     pub(crate) fn permits_custom_connection(
         &self,
         address: &CustomAddr,
         connection_id: usize,
     ) -> bool {
-        self.custom_route_senders.as_ref().is_none_or(|senders| {
-            // An ownership restriction is a property of a connection-bound
-            // carrier. Preserve legacy carrier error/lifetime handling rather
-            // than filtering its terminal send error before it reaches Noq.
-            let guarded = senders
-                .iter()
-                .any(|sender| sender.guards_application_data(address));
-            !guarded
-                || senders.iter().any(|sender| {
-                    sender.guards_application_data(address)
-                        && sender.is_valid_connection_addr(address, connection_id)
-                })
-        })
+        self.custom_path_qualification(address, connection_id)
+            .permits_path()
     }
 
     pub(crate) fn permits_custom_application_data(
@@ -159,17 +161,8 @@ impl MappedAddrs {
         address: &CustomAddr,
         connection_id: usize,
     ) -> bool {
-        self.custom_route_senders.as_ref().is_none_or(|senders| {
-            let guarded = senders
-                .iter()
-                .any(|sender| sender.guards_application_data(address));
-            !guarded
-                || senders.iter().any(|sender| {
-                    sender.guards_application_data(address)
-                        && sender.is_valid_connection_addr(address, connection_id)
-                        && sender.is_data_path_qualified(address, connection_id)
-                })
-        })
+        self.custom_path_qualification(address, connection_id)
+            .permits_data()
     }
 
     pub(crate) fn qualifies_connection_owned_custom(
@@ -177,14 +170,8 @@ impl MappedAddrs {
         address: &CustomAddr,
         connection_id: usize,
     ) -> bool {
-        self.custom_route_senders.as_ref().is_some_and(|senders| {
-            senders.iter().any(|sender| {
-                sender.guards_application_data(address)
-                    && !sender.can_bootstrap_connection(address)
-                    && sender.is_valid_connection_addr(address, connection_id)
-                    && sender.is_data_path_qualified(address, connection_id)
-            })
-        })
+        self.custom_path_qualification(address, connection_id)
+            == CustomPathQualification::QualifiedOwned
     }
 
     pub(crate) fn qualifies_custom_data(&self, address: &CustomAddr, connection_id: usize) -> bool {

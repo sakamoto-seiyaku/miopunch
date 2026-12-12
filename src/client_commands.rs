@@ -6,6 +6,7 @@ use crate::{
         ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, NativeClient,
     },
     native_forwarding::ServeEdit,
+    service_policy::{GuestPhase, LocalGuestStatus},
 };
 use miocube_types::{DigestId, EndpointAddress, NodeId, VerifyingKeyId};
 use serde::Deserialize;
@@ -431,36 +432,76 @@ pub fn save_private(path: &str, bytes: &[u8]) -> Result<Value, ClientError> {
     file.sync_all()?;
     Ok(json!({"saved":true}))
 }
+
 pub async fn status(client: &NativeClient) -> Value {
-    let status = client.status().await;
-    let guest = client.guest_status().await.ok().flatten();
-    status_json(status, guest)
+    // The host's ready event embeds a value, even when status is unavailable.
+    try_status(client)
+        .await
+        .unwrap_or_else(|_| json!({"error":"could not read membership status"}))
 }
 
-fn status_json(status: ClientStatus, guest: Option<Value>) -> Value {
-    let mut result = json!({"node":status.node.node_id.to_string(), "network":status.node.anchor.root.to_string(),
-        "genesis":status.node.anchor.genesis.to_string(),
-        "stage":if !status.recovery_saved {"AwaitingRecoverySave".into()} else if !status.replacement_ready {"RestoringAuthorization".into()} else if status.membership_ended {"Removed".into()} else if status.manual_rejected {"Rejected".into()} else {format!("{:?}",status.admission)},
-        "automatic_retry":!status.manual_rejected && !status.membership_ended,
-        "admission_attempt":status.admission_attempt.map(|attempt| attempt.public_json()),
-        "recovery_exported":status.recovery_exported, "recovery_saved":status.recovery_saved,
-        "replacement_ready":status.replacement_ready, "records":status.node.applied_count,
-        "members":status.node.members.iter().map(|(key,role)| crate::device_name::with_display_name(
-            json!({"node":key.to_string(),"role":if *role == p2panda_auth::Access::manage() {"admin"} else {"member"}}),
-            status.member_display_names.get(key).map(String::as_str),
-        )).collect::<Vec<_>>()});
+async fn try_status(client: &NativeClient) -> Result<Value, ClientError> {
+    let (status, guest) = client.membership_status().await?;
+    Ok(status_json(status, guest))
+}
+
+fn status_json(status: ClientStatus, guest: Option<LocalGuestStatus>) -> Value {
+    let mut result = json!({
+        "node": status.node.node_id.to_string(),
+        "network": status.node.anchor.root.to_string(),
+        "genesis": status.node.anchor.genesis.to_string(),
+        "recovery_exported": status.recovery_exported,
+        "recovery_saved": status.recovery_saved,
+        "replacement_ready": status.replacement_ready,
+        "records": status.node.applied_count,
+    });
     if let Some(guest) = guest {
-        if status.replacement_ready && status.recovery_saved {
-            result["stage"] = guest["stage"].clone();
-        }
+        result["automatic_retry"] = json!(guest.phase == GuestPhase::Pending);
+        let guest = guest.to_json();
+        result["stage"] = guest["stage"].clone();
         result["guest"] = guest;
+        result["admission_attempt"] = Value::Null;
         result["members"] = json!([]);
+    } else {
+        result["stage"] = if !status.recovery_saved {
+            json!("AwaitingRecoverySave")
+        } else if !status.replacement_ready {
+            json!("RestoringAuthorization")
+        } else if status.membership_ended {
+            json!("Removed")
+        } else if status.manual_rejected {
+            json!("Rejected")
+        } else {
+            json!(format!("{:?}", status.admission))
+        };
+        result["automatic_retry"] = json!(!status.manual_rejected && !status.membership_ended);
+        result["admission_attempt"] = status
+            .admission_attempt
+            .map_or(Value::Null, |attempt| attempt.public_json());
+        result["members"] = Value::Array(
+            status
+                .node
+                .members
+                .iter()
+                .map(|(key, role)| {
+                    let role = if *role == p2panda_auth::Access::manage() {
+                        "admin"
+                    } else {
+                        "member"
+                    };
+                    crate::device_name::with_display_name(
+                        json!({"node": key.to_string(), "role": role}),
+                        status.member_display_names.get(key).map(String::as_str),
+                    )
+                })
+                .collect(),
+        );
     }
     crate::device_name::with_display_name(result, status.display_name.as_deref())
 }
 
 fn state_snapshot_json(snapshot: ClientStateSnapshot) -> Value {
-    json!({"cursor":snapshot.cursor.to_string(),"status":status_json(snapshot.status, None),
+    json!({"cursor":snapshot.cursor.to_string(),"status":status_json(snapshot.status, snapshot.guest),
         "pending_admissions":snapshot.pending_admissions.iter().map(|request| admission_request_json(
             request, snapshot.admission_display_names.get(&request.applicant).map(String::as_str),
         )).collect::<Vec<_>>(),
@@ -1032,7 +1073,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                 json!({"network":card.anchor().root.to_string(),"genesis":card.anchor().genesis.to_string()}),
             )
         }
-        Command::Status => Ok(status(client).await),
+        Command::Status => try_status(client).await,
         Command::BeginNetworkMigration { invitation_path } => Ok(client
             .begin_network_migration(&read_invitation(&invitation_path)?)
             .await?

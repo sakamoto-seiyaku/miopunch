@@ -1,6 +1,6 @@
 //! Read-only observation around the real member transport; all decisions delegate.
 use iroh::endpoint::transports::{
-    CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
+    CustomEndpoint, CustomPathQualification, CustomSender, CustomTransport, RecvInfo, Transmit,
 };
 use iroh_base::CustomAddr;
 use miocube_native::member_transport::MemberSignalingTransport;
@@ -83,14 +83,8 @@ impl CustomSender for ObservedSender {
     fn can_bootstrap_connection(&self, addr: &CustomAddr) -> bool {
         self.real.can_bootstrap_connection(addr)
     }
-    fn is_valid_connection_addr(&self, addr: &CustomAddr, id: usize) -> bool {
-        self.real.is_valid_connection_addr(addr, id)
-    }
-    fn guards_application_data(&self, addr: &CustomAddr) -> bool {
-        self.real.guards_application_data(addr)
-    }
-    fn is_data_path_qualified(&self, addr: &CustomAddr, id: usize) -> bool {
-        self.real.is_data_path_qualified(addr, id)
+    fn path_qualification(&self, addr: &CustomAddr, id: usize) -> CustomPathQualification {
+        self.real.path_qualification(addr, id)
     }
     fn poll_send(
         &self,

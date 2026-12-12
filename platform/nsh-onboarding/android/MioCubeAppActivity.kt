@@ -14,7 +14,11 @@ import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
 import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import com.longbridge.nsh.NshView
 import java.io.File
 import java.io.IOException
@@ -23,9 +27,10 @@ import java.util.concurrent.Executors
 @Suppress("DEPRECATION")
 class MioCubeAppActivity : Activity() {
     private var nshView: NshView? = null
+    private var backHost: BackHost? = null
     private var host: HostService.LocalBinder? = null
     private var bridgesReady = false
-    private var clipboardResumed = false
+    private var workbenchResumed = false
     private var clipboardListenerGeneration = 0L
     private var bound: ServiceConnection? = null
     private var pendingPick: Long? = null
@@ -154,13 +159,19 @@ class MioCubeAppActivity : Activity() {
         val view = NshView(this)
         nshView = view
         NshShell.prepare(view)
-        setContentView(view)
+        if (Build.VERSION.SDK_INT >= 33) {
+            val container = BackHost(view)
+            backHost = container
+            setContentView(container)
+        } else {
+            setContentView(view)
+        }
         while (pendingIntents.isNotEmpty()) {
             val (incoming, forwardLink) = pendingIntents.removeFirst()
             view.handleNotificationIntent(incoming)
             if (forwardLink) view.handleUrlSchemeIntent(incoming)
         }
-        view.runRustApp("nsh")
+        NativeAndroidBridge.runWorkbench(view)
 
         if (Build.VERSION.SDK_INT >= 33 &&
             !getPreferences(MODE_PRIVATE).getBoolean(NOTIFICATION_ASKED, false) &&
@@ -171,9 +182,15 @@ class MioCubeAppActivity : Activity() {
         }
     }
 
-    private fun showStatus(message: String) {
+    private fun destroyWorkbench() {
+        backHost?.unregister()
+        backHost = null
         nshView?.destroy()
         nshView = null
+    }
+
+    private fun showStatus(message: String) {
+        destroyWorkbench()
         setContentView(TextView(this).apply {
             gravity = Gravity.CENTER
             textSize = 17f
@@ -185,7 +202,8 @@ class MioCubeAppActivity : Activity() {
         super.onResume()
         NativeAndroidBridge.attachResumed(this)
         if (hasWindowFocus()) NativeAndroidBridge.attach(this)
-        clipboardResumed = true
+        workbenchResumed = true
+        backHost?.sync()
         updateClipboardListener()
     }
 
@@ -197,7 +215,7 @@ class MioCubeAppActivity : Activity() {
 
     internal fun updateClipboardListener() {
         val active = NativeAndroidBridge.clipboardSessionGeneration
-        val desired = if (bridgesReady && clipboardResumed && hasWindowFocus() &&
+        val desired = if (bridgesReady && workbenchResumed && hasWindowFocus() &&
             NativeAndroidBridge.canUseClipboard(active)) active else 0L
         if (desired == clipboardListenerGeneration) return
         detachClipboardListener()
@@ -210,7 +228,8 @@ class MioCubeAppActivity : Activity() {
     }
 
     override fun onPause() {
-        clipboardResumed = false
+        workbenchResumed = false
+        backHost?.unregister()
         detachClipboardListener()
         NativeAndroidBridge.detachResumed(this)
         NativeAndroidBridge.detach(this)
@@ -219,7 +238,7 @@ class MioCubeAppActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && clipboardResumed) NativeAndroidBridge.attach(this)
+        if (hasFocus && workbenchResumed) NativeAndroidBridge.attach(this)
         else NativeAndroidBridge.detach(this)
         updateClipboardListener()
     }
@@ -243,9 +262,59 @@ class MioCubeAppActivity : Activity() {
         nshView?.let(NshShell::applyAppBars)
     }
 
-    @Deprecated("Legacy Activity back callback")
+    internal fun updateBackRegistration(viewId: Int, canConsumeBack: Boolean) {
+        if (nshView?.id == viewId) backHost?.sync(canConsumeBack)
+    }
+
+    @android.annotation.TargetApi(33)
+    private inner class BackHost(private val content: NshView) : FrameLayout(this@MioCubeAppActivity) {
+        private val dispatcher = this@MioCubeAppActivity.onBackInvokedDispatcher
+        private var available = false
+        private var registered = false
+        private val callback = OnBackInvokedCallback {
+            if (registered) content.handleBack()
+        }
+
+        init {
+            addView(content)
+        }
+
+        // NSH 0.6.1 also tries to register directly. Only the Activity owns
+        // the window callback; leave descendant dispatch (e.g. inputs) alone.
+        override fun findOnBackInvokedDispatcherForChild(child: View, requester: View): OnBackInvokedDispatcher? =
+            if (requester === content) null else super.findOnBackInvokedDispatcherForChild(child, requester)
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            sync()
+        }
+
+        override fun onDetachedFromWindow() {
+            unregister()
+            super.onDetachedFromWindow()
+        }
+
+        fun sync(canConsumeBack: Boolean = available) {
+            available = canConsumeBack
+            if (!available || !workbenchResumed || !isAttachedToWindow || backHost !== this) {
+                unregister()
+            } else if (!registered) {
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+                registered = true
+            }
+        }
+
+        fun unregister() {
+            if (!registered) return
+            dispatcher.unregisterOnBackInvokedCallback(callback)
+            registered = false
+        }
+    }
+
+    @Deprecated("Legacy Activity back callback before API 33")
     override fun onBackPressed() {
-        if (nshView?.handleBack() != true) super.onBackPressed()
+        if (Build.VERSION.SDK_INT < 33 && nshView?.handleBack() == true) return
+        super.onBackPressed()
     }
 
     internal fun requestVpnConsent(): Boolean {
@@ -336,8 +405,7 @@ class MioCubeAppActivity : Activity() {
         NativeAndroidBridge.detach(this)
         NativeAndroidBridge.unregisterWorkbench(this)
         unbindHost()
-        nshView?.destroy()
-        nshView = null
+        destroyWorkbench()
         if (!isChangingConfigurations && pendingConsent) NativeAndroidBridge.deliverVpnConsent(false)
         if (!isChangingConfigurations) pendingPick?.let { id ->
             fileCopies.execute { deliverFile(id, error = "已取消文件选择。") }

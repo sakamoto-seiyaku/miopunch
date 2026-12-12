@@ -24,6 +24,7 @@ from cargo_cache import (
     discover_rtc_probe_tests,
     ensure_worktree_allowed,
     run_cargo,
+    run_node_tests,
     temporary_pins,
 )
 
@@ -137,7 +138,7 @@ def cargo_test(args, selection, label, *, threads=4, test_filter=None):
     return cargo_run(args, "test", selection, label=label, test_args=test_args)
 
 
-def l1(args):
+def l1(args, *, details=None):
     started = time.monotonic()
     passed, root = check_manifests()
     if not passed:
@@ -153,14 +154,15 @@ def l1(args):
     nsh = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib"], "verify-l1-nsh", threads=8)
     nsh_pure = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib", "--no-default-features"],
                           "verify-l1-nsh-ui-pure", threads=8)
-    tests = sorted(HARNESS.glob("*.test.mjs"))
-    if not tests:
-        raise RuntimeError(f"No Node unit tests found in {HARNESS}")
-    node = command(["node", "--test", *map(str, tests)])
-    code = rust or nsh or nsh_pure or node
-    print(json.dumps({"layer": "l1", "exit": code,
-                      "passedSteps": sum(result == 0 for result in (rust, nsh, nsh_pure, node)),
-                      "totalSteps": 4, "seconds": round(time.monotonic() - started, 3)}))
+    with tempfile.TemporaryDirectory() as directory:
+        node = run_node_tests(HARNESS, Path(directory))
+    steps = (rust, nsh, nsh_pure, node["exit"])
+    code = next((code for code in steps if code), 0)
+    if details is None:
+        details = {}
+    details.update(passedSteps=steps.count(0), totalSteps=len(steps),
+                   node={key: value for key, value in node.items() if key not in ("start", "finish")})
+    print(json.dumps({"layer": "l1", "exit": code, **details, "seconds": round(time.monotonic() - started, 3)}))
     return code
 
 
@@ -398,12 +400,13 @@ class ProcessPipe:
         require(isinstance(message, dict), f"{self.name} sent an invalid reply during {operation}")
         return message
 
-    def call(self, op, *, expect_error=None, tolerate_error=None, **fields):
+    def call(self, op, *, expect_error=None, tolerate_error=None, deadline=None, **fields):
         self.identifier += 1
         request = {"id": self.identifier, "op": op, **fields}
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
-        deadline = time.monotonic() + 60
+        if deadline is None:
+            deadline = time.monotonic() + 60
         while True:
             reply = self.json_message(op, deadline=deadline)
             # Native SDK events can arrive between a request and its reply.
@@ -417,7 +420,7 @@ class ProcessPipe:
             if any(reason and detail.endswith(reason) for reason in (expect_error, tolerate_error)):
                 return None
         require(reply.get("ok") is True, f"{self.name} rejected {op}")
-        require(expect_error is None, f"{self.name} accepted {op} after revocation")
+        require(expect_error is None, f"{self.name} unexpectedly accepted {op}")
         return reply["result"]
 
 
@@ -457,7 +460,7 @@ def browser_admission(native, browser, directory, relay_url):
             "native administrator did not receive the browser's admission request")
     native.call("approve", applicant=browser_id, request_id=requests[0]["request_id"])
     require(joiner("request_join", False) == "Complete", "browser did not complete admission")
-    status = joiner("status")
+    status = joiner("state_snapshot")["status"]
     require(status["stage"] == "Complete" and status["authorization_saved"] and status["secret_saved"],
             "browser did not save its authorization and admission secret")
 
@@ -466,17 +469,55 @@ def browser_admission(native, browser, directory, relay_url):
             "browser did not synchronize management and service state with native")
     require(json.loads(joiner("ping", peer))["reply"] == "PONG", "native product Ping did not return PONG")
 
+    member = joiner("state_snapshot")
     removal = native.call("genesis_propose", action="remove-member", target=browser_id)
     applied = native.call("device_execute", operation=removal["operation"]["id"])
     require(applied["effective_locally"] is True, "native administrator did not revoke the browser member")
-    if joiner("status")["stage"] != "Removed":
+    if joiner("state_snapshot")["status"]["stage"] != "Removed":
         # Background synchronization may receive the same signed removal first.
         joiner("check_membership_removal", peer,
                tolerate_error="current membership required to request a removal notice")
-    require(joiner("status")["stage"] == "Removed", "browser did not apply the signed removal")
+    # Subscribing after the commit must still return the applied change.
+    removed = joiner("observe_state", member["cursor"])
+    require(removed["cursor"] != member["cursor"] and removed["status"]["stage"] == "Removed",
+            "browser did not publish the signed removal")
     joiner("ping", peer, expect_error="identity or admission rejected")
+
+    def guest(op, *args, **expectation):
+        return browser.call(op, actor="guest", args=args, **expectation)
+
+    guest("open")
+    native.call("service_rule", provider=peer, service="files",
+                rule={"members": False, "guests": True, "allowed": [], "denied": []})
+    ticket = directory / "guest.txt"
+    native.call("guest_issue", provider=ready["address"], service="files", path=str(ticket), seconds=15)
+    guest("start", "join_guest", config, ticket.read_text())
+    redeemed = json.loads(guest("redeem_guest"))
+    expires = redeemed["scope"]["expires"]
+    active = guest("state_snapshot")
+    require(active["status"]["stage"] == "GuestActive", "browser guest did not become active")
+    guest("begin_observation", active["cursor"])
+    # No writes or reads to drive expiry. Bound the wait by the signed deadline
+    # plus two one-second service refresh ticks, not the command timeout.
+    remaining = expires - time.time()
+    require(remaining > 0, "guest expired before the observation started")
+    expired = guest("finish_observation", deadline=time.monotonic() + remaining + 2)
+    require(expired["cursor"] != active["cursor"] and expired["status"]["stage"] == "GuestExpired"
+            and time.time() >= expires, "idle browser guest did not publish expiry at its deadline")
+
+    guest("begin_observation", expired["cursor"])
+    time.sleep(2.1)
+    guest("close")
+    # An unchanged tick that resolved the promise would mask cancellation here.
+    guest("finish_observation", expect_error="browser node disconnected")
+    guest("start", "start", config)
+    reopened = guest("state_snapshot")
+    require(reopened["cursor"] != expired["cursor"] and reopened["status"]["stage"] == "GuestExpired"
+            and reopened["status"]["id"] == active["status"]["id"],
+            "reopened guest did not start a fresh observation lease with current expiry")
     cleanup = browser.call("close", actor="runner")["cleanup"]
-    require(cleanup == [{"actor": "joiner", "closed": True}], "Chromium did not close the joiner profile")
+    require(cleanup == [{"actor": "joiner", "closed": True}, {"actor": "guest", "closed": True}],
+            "Chromium did not close both browser profiles")
     native.call("stop")
     return opened["browserVersion"]
 
@@ -511,7 +552,8 @@ def browser_e2e(args, driver, output, pins):
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
                 version = browser_admission(native, browser, directory, relay_url)
-    print(f"Chromium {version}: native admission, management/service sync, PONG and revocation passed",
+    print(f"Chromium {version}: native admission, management/service sync, PONG, revocation "
+          "and guest expiry observation passed",
           file=sys.stderr)
     return 0
 
@@ -679,8 +721,11 @@ def main():
         parser.error("--max-cache-gib must be finite and positive")
     started = time.monotonic()
     with redirect_stdout(sys.stderr):
-        results = [timed(name, lambda: layers[name](args))
-                   for name in (layers if args.action == "all" else (args.action,))]
+        results = []
+        for name in (layers if args.action == "all" else (args.action,)):
+            details = {}
+            options = {"details": details} if name == "l1" else {}
+            results.append(timed(name, lambda: layers[name](args, **options)) | details)
     passed = all(result["passed"] for result in results)
     print(json.dumps({"verify": args.action, "passed": passed, "layers": results,
                       "seconds": round(time.monotonic() - started, 3)}))

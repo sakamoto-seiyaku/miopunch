@@ -86,12 +86,12 @@ pub fn reauthorization_required() -> bool {
     REVOKED.load(Ordering::Acquire)
 }
 
-pub(in crate::virtual_network) fn restore_authorization_required() {
-    REVOKED.store(true, Ordering::Release);
+pub(in crate::virtual_network) fn set_revoked(revoked: bool) {
+    REVOKED.store(revoked, Ordering::Release);
 }
 
 pub fn clear_revocation() {
-    REVOKED.store(false, Ordering::Release);
+    set_revoked(false);
 }
 
 fn active_owner() -> Option<Arc<Shared>> {
@@ -114,10 +114,6 @@ pub fn suspend_data_plane() {
     if let Some(shared) = active_owner() {
         shared.stop(None, false);
     }
-}
-
-pub fn owns_lease(generation: u64) -> bool {
-    active_owner().is_some_and(|shared| shared.io.lock().unwrap().generation == Some(generation))
 }
 
 pub fn update_interface_identity(generation: u64, name: String, index: u32) {
@@ -334,7 +330,7 @@ impl Shared {
         }
         if revoked {
             self.revoked.store(true, Ordering::Release);
-            REVOKED.store(true, Ordering::Release);
+            set_revoked(true);
         }
         state.packet.take();
         self.shutdown.send_replace(true);
@@ -635,6 +631,14 @@ mod tests {
     };
     use tokio::{sync::oneshot, time::timeout};
 
+    // Both lifecycle tests install a process-wide VpnService.
+    static HOST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    fn active_generation() -> u64 {
+        let owner = active_owner().unwrap();
+        owner.io.lock().unwrap().applied().lease_generation.unwrap()
+    }
+
     #[test]
     fn rejects_non_host_routes_and_via6_outside_the_active_encoding() {
         let pool = VirtualNetworkPool {
@@ -703,7 +707,10 @@ mod tests {
                 std::num::NonZeroU64::new(self.stale_revoke.swap(0, Ordering::Relaxed))
             {
                 assert!(old.get() < spec.lease_generation);
-                assert!(owns_lease(spec.lease_generation));
+                assert_eq!(
+                    active_owner().unwrap().io.lock().unwrap().generation,
+                    Some(spec.lease_generation)
+                );
                 on_vpn_revoked(old.get());
                 assert!(!reauthorization_required());
             }
@@ -771,6 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_revoke_cannot_close_pending_or_active_generation() {
+        let _host = HOST_LOCK.lock().await;
         timeout(Duration::from_secs(5), async {
             clear_revocation();
             let host = Arc::new(MockHost::default());
@@ -831,7 +839,8 @@ mod tests {
                 "192.168.1.0/24".parse().unwrap(),
             ));
             assert!(tun.apply_config(invalid).await.is_err());
-            assert!(owns_lease(old) && tun.is_active());
+            assert_eq!(active_generation(), old);
+            assert!(tun.is_active());
             assert_eq!(host.closes.load(Ordering::Relaxed), 0);
             host.stale_revoke.store(old, Ordering::Relaxed);
             let replaced = tun.apply_config(next.clone()).await.unwrap();
@@ -934,5 +943,114 @@ mod tests {
         })
         .await
         .expect("VPN swap, close and revocation should wake pending I/O");
+    }
+
+    #[tokio::test]
+    async fn notification_stop_is_bound_to_the_committed_packet_lease() {
+        use crate::{
+            native_file_transfer::NativeFiles,
+            native_network::NativeNetwork,
+            native_services::{NativeServices, PolicyCommits},
+            virtual_network::{Control as NetworkControl, NativeVirtualNetwork, TunUpdate},
+        };
+        use miocube_types::virtual_network::VpnAuthorizationState::{NoRevocation, Revoked};
+
+        let _host = HOST_LOCK.lock().await;
+        clear_revocation();
+        let host = Arc::new(MockHost::default());
+        register_android_vpn_host(host.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let saved_enabled = || {
+            NativeServices::virtual_network_settings(&path)
+                .unwrap()
+                .enabled
+        };
+        let node = NativeNetwork::create(&path).await.unwrap();
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let access = services.access(&node).await.unwrap();
+        let vn = NativeVirtualNetwork::open(&node, &access, false, false).unwrap();
+        services.attach_virtual_network(Arc::downgrade(&vn));
+        let files = Arc::new(
+            NativeFiles::open(
+                node.admission_gate().clone(),
+                crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
+                &node.directory,
+                None,
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(PolicyCommits::new(
+            &Arc::new(AsyncMutex::new(node)),
+            &Arc::new(AsyncMutex::new(services)),
+            &files,
+        ));
+        assert!(
+            vn.control
+                .set(NetworkControl {
+                    policy: Arc::downgrade(&policy),
+                    resources: Weak::new(),
+                })
+                .is_ok()
+        );
+
+        timeout(Duration::from_secs(10), async {
+            let live = vn.set_enabled(true).await.unwrap();
+            assert!(live.running && saved_enabled());
+            let old = active_generation();
+            // Hold the real stop at the setup fence, then withdraw just the IPv4
+            // VIP. The same driver must replace its fd to keep IPv6 running.
+            let setup = vn.reconcile_lock.lock().await;
+            let stop = vn.disable_if_android_lease_matches(old);
+            tokio::pin!(stop);
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            notify_android_network_changed(Some(AndroidNetworkInventory {
+                physical_prefixes: vec![TunRoute::V4(live.pool.ipv4_cidr.parse().unwrap())],
+                ..Default::default()
+            }));
+            // Roaming can invalidate the first in-flight inventory sample.
+            loop {
+                match vn.configure_tun().await.unwrap() {
+                    TunUpdate::Applied => break,
+                    TunUpdate::Superseded => continue,
+                    TunUpdate::Deferred(error) => panic!("VPN replacement deferred: {error}"),
+                }
+            }
+            let current = active_generation();
+            assert_eq!(current, old + 1);
+            drop(setup);
+            stop.await.unwrap();
+            assert_eq!(active_generation(), current);
+            let live = vn.status();
+            assert!(live.running && live.enabled && saved_enabled());
+            assert!(live.local_ipv4.is_none() && live.local_ipv6.is_some());
+            assert_eq!(host.last_close.load(Ordering::Relaxed), old);
+
+            vn.disable_if_android_lease_matches(current).await.unwrap();
+            assert_eq!(host.last_close.load(Ordering::Relaxed), current);
+            let off = vn.status();
+            assert!(!off.running && !off.enabled && !saved_enabled());
+
+            assert!(vn.set_enabled(true).await.unwrap().running);
+            let revoked = active_generation();
+            on_vpn_revoked(revoked);
+            assert_eq!(vn.android_runtime_status().authorization_state, Revoked);
+            vn.disable_if_android_lease_matches(revoked).await.unwrap();
+            let runtime = vn.android_runtime_status();
+            assert_eq!(runtime.authorization_state, Revoked);
+            assert!(!runtime.running && vn.status().enabled && saved_enabled());
+
+            vn.set_enabled(false).await.unwrap();
+            assert!(vn.set_enabled(true).await.unwrap().running);
+            let stopped = active_generation();
+            suspend_data_plane();
+            vn.disable_if_android_lease_matches(stopped).await.unwrap();
+            vn.close().await;
+            let runtime = vn.android_runtime_status();
+            assert_eq!(runtime.authorization_state, NoRevocation);
+            assert!(!runtime.running && vn.status().enabled && saved_enabled());
+        })
+        .await
+        .expect("notification commit and teardown must release the setup lock");
     }
 }

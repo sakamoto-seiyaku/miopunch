@@ -87,20 +87,23 @@ impl crate::native_client::NativeClient {
         }
     }
 
-    /// Reconstruct the authorization requirement after a process restart,
-    /// even if there are no VIPs yet and no attempt to establish a descriptor.
-    pub fn android_restore_vpn_authorization_required(&self) {
-        let runtime = self.runtime();
-        let state = runtime.virtual_network.state.lock().unwrap();
-        if state.settings.enabled {
-            tun::android::restore_authorization_required();
-        }
-    }
-
     pub fn android_vpn_member(&self) -> bool {
         let runtime = self.runtime();
         let vpn = &runtime.virtual_network;
         vpn.require_member(&vpn.state.lock().unwrap()).is_ok()
+    }
+}
+
+#[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+impl crate::native_client::NativeClient {
+    /// Reconstruct the authorization requirement after a process restart,
+    /// even if there are no VIPs yet and no attempt to establish a descriptor.
+    pub fn android_restore_vpn_authorization_required(&self) {
+        let runtime = self.runtime();
+        let mut state = runtime.virtual_network.state.lock().unwrap();
+        if state.settings.enabled {
+            state.set_vpn_revoked(true);
+        }
     }
 }
 
@@ -596,7 +599,7 @@ impl Policy {
 
 struct RunningTun {
     driver: Arc<dyn TunDriver>,
-    identity: TunIdentity,
+    applied: tun::TunApplied,
     cancel: CancellationToken,
     reader: Option<JoinHandle<()>>,
     pool: VirtualNetworkPool,
@@ -646,6 +649,8 @@ struct State {
     dials: BTreeMap<EndpointId, (Instant, bool)>,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     test_tun: Option<Arc<dyn TunDriver>>,
+    #[cfg(all(feature = "miocube-test-hooks", not(target_os = "android")))]
+    test_vpn_revoked: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -653,6 +658,26 @@ enum L1Send {
     Denied,
     QueueRefused,
     Queued,
+}
+
+// Consent outlives the driver. On other platforms each simulated host owns its own.
+#[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+impl State {
+    fn vpn_revoked(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return tun::android::reauthorization_required();
+        #[cfg(not(target_os = "android"))]
+        self.test_vpn_revoked
+    }
+
+    fn set_vpn_revoked(&mut self, revoked: bool) {
+        #[cfg(target_os = "android")]
+        tun::android::set_revoked(revoked);
+        #[cfg(not(target_os = "android"))]
+        {
+            self.test_vpn_revoked = revoked;
+        }
+    }
 }
 
 impl State {
@@ -874,6 +899,8 @@ impl NativeVirtualNetwork {
             dials: BTreeMap::new(),
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             test_tun: None,
+            #[cfg(all(feature = "miocube-test-hooks", not(target_os = "android")))]
+            test_vpn_revoked: false,
         };
         state.rebuild_routes(&BTreeSet::new());
         let (inbound_tx, mut inbound_rx) = mpsc::channel(INBOUND_CAPACITY);
@@ -1720,7 +1747,11 @@ impl NativeVirtualNetwork {
                 self.watch_roaming(&driver, &cancel);
                 state.running = Some(RunningTun {
                     driver,
-                    identity,
+                    applied: tun::TunApplied {
+                        identity,
+                        active: false,
+                        lease_generation: None,
+                    },
                     cancel,
                     reader: None,
                     pool: state.policy.pool,
@@ -1806,18 +1837,18 @@ impl NativeVirtualNetwork {
                 && driver.is_active()
             {
                 let identity = driver.identity();
-                if running.identity != identity {
+                if running.applied.identity != identity {
                     running.exclusion.update(tun_exclusion(
                         &identity,
                         desired.pool,
                         &desired.routes,
                     ));
-                    running.identity = identity;
+                    running.applied.identity = identity;
                 }
                 return Ok(TunUpdate::Applied);
             }
             // Keep both scopes registered even if the driver fails halfway through.
-            let scope = tun_exclusion(&running.identity, desired.pool, &desired.routes);
+            let scope = tun_exclusion(&running.applied.identity, desired.pool, &desired.routes);
             running.installing = Some(register_virtual_network_exclusion(scope));
             (state.config_revision, desired)
         };
@@ -1828,14 +1859,14 @@ impl NativeVirtualNetwork {
         let running = state.running.as_mut().unwrap();
         // Even a superseded submission describes the OS state the next one replaces.
         let installed = running.installing.take().expect("installation guard");
-        if running.identity != applied.identity {
+        if running.applied.identity != applied.identity {
             installed.update(tun_exclusion(
                 &applied.identity,
                 desired.pool,
                 &desired.routes,
             ));
-            running.identity = applied.identity;
         }
+        running.applied = applied;
         running.pool = desired.pool;
         running.addresses = Some(desired.addresses);
         running.routes = desired.routes;
@@ -1848,7 +1879,7 @@ impl NativeVirtualNetwork {
         if running.reader.is_none() {
             running.reader = Some(self.spawn_tun_reader(driver.clone(), cancel));
         }
-        state.ready = applied.active && driver.is_active();
+        state.ready = running.applied.active && driver.is_active();
         self.control_changed.send_replace(());
         state.last_error = None;
         Ok(TunUpdate::Applied)
@@ -2713,12 +2744,14 @@ impl NativeVirtualNetwork {
     async fn set_settings(
         &self,
         edit: impl FnOnce(&State, &mut LocalSettings) -> Result<bool, ClientError>,
-    ) -> Result<(), ClientError> {
+    ) -> Result<bool, ClientError> {
+        let mut changed = false;
         self.policy_commits()?
             .commit_virtual_network_settings(|| {
                 let mut state = self.state.lock().unwrap();
                 let mut settings = state.settings.clone();
-                if !edit(&state, &mut settings)? {
+                changed = edit(&state, &mut settings)?;
+                if !changed {
                     return Ok(None);
                 }
                 Ok(Some(LocalPolicyEdit::virtual_network(
@@ -2726,7 +2759,8 @@ impl NativeVirtualNetwork {
                     move || self.apply_settings(&mut state, settings),
                 )))
             })
-            .await
+            .await?;
+        Ok(changed)
     }
 
     fn apply_settings(&self, state: &mut State, settings: LocalSettings) {
@@ -2891,11 +2925,11 @@ impl NativeVirtualNetwork {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
     pub(crate) fn android_runtime_status(&self) -> VirtualNetworkRuntimeDto {
         let state = self.state.lock().unwrap();
         let running = self.data_plane_running(&state);
-        let revoked = tun::android::reauthorization_required();
+        let revoked = state.vpn_revoked();
         let usable = state.local_addresses();
         let assigned = state.policy.local_addresses();
         let unresolved_conflict = state
@@ -2958,6 +2992,38 @@ impl NativeVirtualNetwork {
         tun::platform_tun_support(state.service_mode)
     }
 
+    /// Serialize notification acceptance and the durable edit with apply_config.
+    /// A revoke or host stop can invalidate the packet lease independently.
+    #[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+    pub async fn disable_if_android_lease_matches(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<(), ClientError> {
+        let changed = {
+            let _setup = self.reconcile_lock.lock().await;
+            self.set_settings(|state, settings| {
+                if !self.network_enabled(state)
+                    || state.vpn_revoked()
+                    || !state.running.as_ref().is_some_and(|tun| {
+                        tun.applied.active
+                            && tun.applied.lease_generation == Some(generation)
+                            && !tun.cancel.is_cancelled()
+                            && tun.driver.is_active()
+                    })
+                {
+                    return Ok(false);
+                }
+                settings.enabled = false;
+                Ok(true)
+            })
+            .await?
+        };
+        if changed {
+            self.finish_disable().await?;
+        }
+        Ok(())
+    }
+
     pub async fn set_enabled(
         self: &Arc<Self>,
         enabled: bool,
@@ -2973,20 +3039,30 @@ impl NativeVirtualNetwork {
         .await?;
         // An explicit enable also retries a previous OS open error.
         if enabled {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.last_error.take().is_some() {
+                    state.advance_config();
+                }
+            }
+            self.finish_policy_edit(None).await?;
+        } else {
+            self.finish_disable().await?;
+        }
+        Ok(self.status())
+    }
+
+    async fn finish_disable(self: &Arc<Self>) -> Result<(), ClientError> {
+        let result = self.finish_policy_edit(None).await;
+        #[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+        {
+            // A revoke can race retirement. Never clear a later enable's revocation.
             let mut state = self.state.lock().unwrap();
-            if state.last_error.take().is_some() {
-                state.advance_config();
+            if !state.settings.enabled {
+                state.set_vpn_revoked(false);
             }
         }
-        let result = self.finish_policy_edit(None).await;
-        #[cfg(target_os = "android")]
-        if !enabled {
-            // Clear after retirement too, so a revoke racing explicit disable
-            // cannot leave a disabled preference flagged as revoked.
-            tun::android::clear_revocation();
-        }
-        result?;
-        Ok(self.status())
+        result
     }
 
     pub fn set_service_mode(&self, service_mode: bool) {
@@ -4030,7 +4106,7 @@ impl NativeVirtualNetwork {
     }
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", feature = "miocube-test-hooks"))]
 fn project_subnet_installability(
     accepted: bool,
     enabled: bool,

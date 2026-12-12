@@ -66,18 +66,13 @@ impl SavedNode {
                 .any(|(id, _)| id == peer.as_bytes())
         })
     }
-    pub(super) fn guest_stage(&self) -> &'static str {
-        let stage = self.guest.as_ref().and_then(|invitation| {
+    pub(super) fn guest_phase(&self) -> Option<GuestPhase> {
+        self.guest.as_ref().map(|invitation| {
             self.service_access()
                 .ok()
-                .and_then(|access| access.guest_status(invitation).ok())
-        });
-        match stage.as_ref().and_then(|value| value["stage"].as_str()) {
-            Some("GuestActive") => "GuestActive",
-            Some("GuestEnded") => "GuestEnded",
-            Some("GuestExpired") => "GuestExpired",
-            _ => "GuestPending",
-        }
+                .and_then(|access| access.local_guest_status(invitation).ok())
+                .map_or(GuestPhase::Pending, |status| status.phase)
+        })
     }
     fn with_service_record(&self, bytes: Vec<u8>) -> Result<Self, JsValue> {
         let access = self.service_access()?;
@@ -1350,6 +1345,38 @@ mod tests {
     use super::*;
     use crate::file_transfer::{FileError, FileState, FileTaskStatus, FileTasks};
     use crate::management_action::ManagementAction;
+
+    #[test]
+    fn guest_stage_uses_the_signed_deadline_before_the_first_tick() {
+        let mut issuer = SavedNode::fresh(*SigningKey::generate().as_bytes());
+        issuer.create().unwrap();
+        let token = [7u8; 32];
+        let (_, record) = issuer
+            .with_service_action(ServiceAction::InviteGuest {
+                provider: issuer.identity(),
+                service: Service::Files,
+                token_hash: Hash::digest(token),
+                created: 1,
+                expires: 2,
+            })
+            .unwrap();
+        let address = EndpointAddr::new(SecretKey::from_bytes(&issuer.key).public());
+        let invitation = GuestInvitation {
+            anchor: issuer.invitation().unwrap().anchor,
+            issuer: address.clone(),
+            provider: address,
+            bootstrap: Default::default(),
+            record,
+            token,
+        };
+        let mut guest = SavedNode::fresh(*SigningKey::generate().as_bytes());
+        guest
+            .select_invitation(invitation.ordinary_contact().unwrap())
+            .unwrap();
+        guest.guest = Some(invitation);
+        assert_eq!(guest.guest_phase(), Some(GuestPhase::Expired));
+        assert_eq!(guest.stage(), "GuestExpired");
+    }
 
     #[test]
     fn mixed_history_revokes_running_file_access_before_reporting_policy_error() {

@@ -4,7 +4,7 @@ use crate::native_client::NativeInvitationExt;
 use std::{
     collections::BTreeSet,
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -33,9 +33,9 @@ use crate::{
     },
     native_network::NativeNetwork,
     network_migration::{
-        MigrationPhase, committed_switch, confirm_client_invitation, mark_switched,
-        mark_target_validated, recover_client_restart, restart_client_invitation, target_directory,
-        target_validated,
+        MigrationPhase, client_invitation, committed_switch, confirm_client_invitation,
+        mark_switched, mark_target_validated, recover_client_restart, restart_client_invitation,
+        target_directory, target_validated,
     },
     recovery_card::RecoveryCard,
     resources::ResourceEndpoint,
@@ -45,6 +45,41 @@ use crate::{
 const RETRY: Duration = Duration::from_millis(500);
 
 pub use crate::migration_progress::SourceExit;
+
+/// Only a committed client migration moves the active node. The host still
+/// leases and reopens the profile, even when the target owns the pause.
+pub(crate) fn active_node_directory(profile: &Path) -> Result<PathBuf, ClientError> {
+    let restarting = marker_present(&profile.join("migration.restart"))?;
+    let has_invitation = restarting || marker_present(&profile.join("migration.invitation"))?;
+    marker_present(&profile.join("migration.switched"))?;
+    marker_present(&profile.join("migration.validated"))?;
+    let invitation = client_invitation(profile)?;
+    if !committed_switch(profile)? {
+        if (target_validated(profile)? || has_invitation) && invitation.is_none() {
+            return Err("migration has no valid client invitation".into());
+        }
+        return Ok(profile.to_owned());
+    }
+    if restarting || invitation.is_none() {
+        return Err("committed migration requires a stable client invitation".into());
+    }
+    let target = target_directory(profile);
+    if !target.symlink_metadata()?.is_dir() {
+        return Err("invalid migration target directory".into());
+    }
+    Ok(target)
+}
+
+// A dangling link is not an absent marker. Reject non-files before reading
+// so that a damaged lifecycle marker can never select a different node.
+pub(crate) fn marker_present(path: &Path) -> Result<bool, ClientError> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(format!("unsafe marker: {}", path.display()).into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// Verified progress for the migration explicitly confirmed on this device.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,17 +230,13 @@ impl MigrationDriver {
         invitation: ClientInvitation,
         host: NativeHostCapabilities,
     ) -> Result<NativeClient, ClientError> {
+        let active = active_node_directory(path)?;
+        check_activation(&active)?;
         recover_client_restart(path)?;
-        let switched = committed_switch(path)?;
-        if switched {
-            NativeNetwork::check_replacement_open(&target_directory(path))?;
-        } else {
-            NativeNetwork::check_replacement_open(path)?;
-        }
         let mut source = NativeNetwork::open_migration_context(path).await?;
         let mut progress = progress_for(&source, &invitation)?;
-        if switched {
-            let target = open_target(&source, &invitation, true).await?;
+        if active != path {
+            let target = open_target(&source, &invitation, Some(active)).await?;
             crate::native_device_management::recover_saved_departure(&mut source).await?;
             restrict_source(&source);
             update_target_progress(&target, &mut progress).await?;
@@ -229,7 +260,7 @@ impl MigrationDriver {
         // have to be retried. Read any existing durable progress before ready.
         if target_directory(path).exists() {
             let recovered = async {
-                let target = open_target(&source, &invitation, false).await?;
+                let target = open_target(&source, &invitation, None).await?;
                 let result = update_target_progress(&target, &mut progress).await;
                 target.close().await;
                 result
@@ -281,7 +312,7 @@ impl MigrationDriver {
         let mut target = {
             let source = source.lock().await;
             // The worker first uses the same durable target store on every retry.
-            open_target(&source, invitation, false).await?
+            open_target(&source, invitation, None).await?
         };
         let extra_configuration = runtime
             .resources
@@ -368,7 +399,11 @@ impl MigrationDriver {
         source: &Arc<Mutex<NativeNetwork>>,
         host: &RwLock<NativeHostCapabilities>,
     ) -> Result<(), ClientError> {
-        source.lock().await.gate.restrict_lifecycle(None);
+        {
+            let source = source.lock().await;
+            check_activation(&source.directory)?;
+            source.gate.restrict_lifecycle(None);
+        }
         let handles = self.completed_runtime().service_handles.clone();
         let startup = host.read().expect("native host capabilities").clone();
         let runtime =
@@ -393,7 +428,7 @@ impl MigrationDriver {
         let mut selected_progress = progress.clone();
         let directory = {
             let source = source.lock().await;
-            NativeNetwork::check_replacement_open(&source.directory)?;
+            check_activation(&source.directory)?;
             update_exit_progress(&source, &mut selected_progress)?;
             target.copy_local_device_name_from(&source)?;
             source.directory.clone()
@@ -673,14 +708,25 @@ fn progress_for(
     })
 }
 
+fn check_activation(directory: &Path) -> Result<(), ClientError> {
+    if crate::native_node_replacement::replacement_paused(directory)? {
+        return Err(crate::native_network::NodeError::ReplacementPaused.into());
+    }
+    Ok(())
+}
+
 async fn open_target(
     source: &NativeNetwork,
     invitation: &ClientInvitation,
-    switched: bool,
+    committed: Option<PathBuf>,
 ) -> Result<NativeNetwork, ClientError> {
-    let path = target_directory(&source.directory);
+    let switched = committed.is_some();
+    let path = committed.unwrap_or_else(|| target_directory(&source.directory));
     let material = invitation.material()?;
-    let mut node = if path.exists() || switched {
+    if !switched {
+        check_activation(&path)?;
+    }
+    let mut node = if switched || path.try_exists()? {
         NativeNetwork::open_migration_context(&path).await?
     } else {
         NativeNetwork::join_migration(&path, material, &source.node_key).await?

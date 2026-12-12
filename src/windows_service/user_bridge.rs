@@ -90,7 +90,7 @@ use crate::{
     manual_admission::AdmissionStage,
     native_client::{
         ClientError, ClientInvitation, DeviceAlias, NativeClient, NativeClientRuntime,
-        NativeHostCapabilities, ViewScope,
+        NativeHostCapabilities, RecoveryExportOrigin, RecoverySaveConflict, ViewScope,
     },
     native_clipboard::ClipboardCapabilityProbe,
     native_pairing::NativePairing,
@@ -1144,6 +1144,23 @@ impl ServiceNodeHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    async fn record_recovery_delivery(
+        &self,
+        client: &Arc<NativeClient>,
+        origin: RecoveryExportOrigin,
+    ) -> Result<(), ClientError> {
+        let _transition = client.migration.transition.lock().await;
+        let runtime = client.runtime();
+        let node = runtime.node.lock().await;
+        // Pin the published client through the synchronous commit. Migration
+        // and service detach/reopen must both serialize with this check.
+        let active = self.active_client.lock().unwrap_or_else(|e| e.into_inner());
+        if !active.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
+            return Err(RecoverySaveConflict::StaleOrigin.into());
+        }
+        runtime.record_recovery_file_delivery(&node, origin)
     }
 
     fn begin_onboarding_op(
@@ -2285,6 +2302,15 @@ impl ServiceNodeHost {
 
     async fn local_api_lifecycle(self: &Arc<Self>, request: &ApiRequest) -> ApiResult {
         match request {
+            ApiRequest::RecordRecoveryCardDelivery { origin } => {
+                let client = self.active_client().ok_or_else(|| {
+                    local_api::error(ApiCode::NotRunning, "the node is not running")
+                })?;
+                self.record_recovery_delivery(&client, *origin)
+                    .await
+                    .map_err(local_api::LocalApiError::recovery_save)?;
+                Ok(ApiResponse::Ok)
+            }
             ApiRequest::AcknowledgeRecoverySaved => {
                 let client = self.active_client().ok_or_else(|| {
                     local_api::error(ApiCode::NotRunning, "the node is not running")
@@ -2292,9 +2318,7 @@ impl ServiceNodeHost {
                 client
                     .acknowledge_recovery_saved()
                     .await
-                    .map_err(local_api::failed(
-                        "could not acknowledge the saved recovery kit",
-                    ))?;
+                    .map_err(local_api::LocalApiError::recovery_save)?;
                 self.ensure_desktop_hosts(&client).await;
                 Ok(ApiResponse::Ok)
             }
@@ -3210,18 +3234,7 @@ impl UserControlBackend for ServiceNodeHost {
                             message: "节点尚未打开".to_owned(),
                         };
                     };
-                    let _transition = client.migration.transition.lock().await;
-                    let runtime = client.runtime();
-                    let node = runtime.node.lock().await;
-                    // Pin the published client through the synchronous commit. Migration
-                    // and service detach/reopen must both serialize with this check.
-                    let active = self.active_client.lock().unwrap_or_else(|e| e.into_inner());
-                    if !active.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                        return UserControlResponse::Error {
-                            message: "节点已切换，未登记此次恢复卡导出。".into(),
-                        };
-                    }
-                    rpc_result(runtime.record_recovery_file_delivery(&node, origin))
+                    rpc_result(self.record_recovery_delivery(&client, origin).await)
                 }
                 UserControlRequest::AcknowledgeRecoverySaved => {
                     if conn_cancel.is_cancelled() {

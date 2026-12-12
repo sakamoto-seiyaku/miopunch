@@ -1,6 +1,5 @@
 //! Installed browser authorization, session qualification and commit publication.
 use super::*;
-use crate::service_policy::GuestPhase;
 use miocube_core::membership_view::{
     ManualJoinPhase, MembershipFacts, MembershipStage, MembershipView, StageFacts, ViewScope,
 };
@@ -25,6 +24,7 @@ struct GateState {
     qualification_revision: Arc<std::sync::atomic::AtomicU64>,
     qualification_updates: Option<n0_watcher::Watchable<u64>>,
     changes: crate::state_observation::StateChanges,
+    published_guest: Option<GuestPhase>,
     installed_raw: Option<Arc<str>>,
     other_state_bytes: usize,
     version_is_snapshot: bool,
@@ -50,6 +50,17 @@ struct GateState {
     rtc_qualifications: std::collections::BTreeMap<usize, RtcQualificationSource>,
     #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     rtc_cleanup_observers: usize,
+}
+
+impl GateState {
+    // Expiry changes the projection without changing the signed snapshot.
+    // A commit that also changes the phase still publishes only one cursor.
+    fn publish_membership(&mut self, revision_changed: bool, guest: Option<GuestPhase>) {
+        if revision_changed || self.published_guest != guest {
+            self.published_guest = guest;
+            self.changes.publish();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -124,19 +135,19 @@ impl std::fmt::Debug for BrowserGate {
 }
 impl BrowserGate {
     pub(super) fn state_snapshot(&self, pairing: bool, running: bool) -> Result<String, JsValue> {
-        let (saved, cursor) = {
-            let state = self.0.lock().unwrap();
-            (
-                state.saved.clone().ok_or_else(rejected)?,
-                state.changes.cursor(),
-            )
+        let (saved, cursor, guest) = {
+            let mut state = self.0.lock().unwrap();
+            let saved = state.saved.clone().ok_or_else(rejected)?;
+            // A read can cross the deadline before the next refresh tick.
+            let guest = saved.guest_phase();
+            state.publish_membership(false, guest);
+            (saved, state.changes.cursor(), guest)
         };
         let auth = saved.management_view()?;
-        let mut status = saved.public_status(pairing, running);
+        let mut status = saved.public_status(pairing, running, guest);
         let members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
         let local = saved.identity();
-        // Keep the browser's pairing/replacement envelope and the guest clock
-        // sampled by public_status; neither is an ordinary admission attempt.
+        // Keep the browser's pairing/replacement envelope.
         let host_stage = status["stage"].as_str().unwrap_or_default();
         let host_transition = matches!(
             host_stage,
@@ -145,13 +156,6 @@ impl BrowserGate {
                 | "RestoringAuthorization"
                 | "AwaitingManagementRecovery"
         );
-        let guest = match host_stage {
-            "GuestPending" => Some(GuestPhase::Pending),
-            "GuestActive" => Some(GuestPhase::Active),
-            "GuestEnded" => Some(GuestPhase::Ended),
-            "GuestExpired" => Some(GuestPhase::Expired),
-            _ => None,
-        };
         let admission = if saved.authorization.is_none() {
             ManualJoinPhase::awaiting_delivery(saved.admission_attempt())
         } else if saved.secret.is_none() {
@@ -475,9 +479,7 @@ impl BrowserGate {
         if changed {
             gate.saved = Some(Arc::new(saved.clone()));
         }
-        if changed {
-            gate.changes.publish();
-        }
+        gate.publish_membership(changed, saved.guest_phase());
     }
     fn control_permitted(
         saved: &SavedNode,
@@ -992,9 +994,10 @@ impl BrowserGate {
         if let iroh::TransportAddr::Custom(address) = address
             && address.id() == crate::rtc_transport::TRANSPORT_ID
         {
-            use iroh::endpoint::transports::CustomSender;
+            use iroh::endpoint::transports::{CustomPathQualification, CustomSender};
             return gate.rtc.as_ref().is_some_and(|transport| {
-                transport.is_data_path_qualified(address, original.stable_id())
+                transport.path_qualification(address, original.stable_id())
+                    == CustomPathQualification::QualifiedOwned
             });
         }
         Self::permits_relay_path(&gate, saved, address)
@@ -1904,6 +1907,19 @@ impl BrowserGate {
         self.0.lock().unwrap().changes.subscribe()
     }
 
+    pub(super) async fn wait_for_change(
+        &self,
+        after: u64,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let mut updates = self.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            changed = updates.wait_for(|cursor| *cursor != after) => changed.is_ok(),
+        }
+    }
+
     pub(super) fn start_request(&self, deadline: n0_future::time::Instant) {
         self.0.lock().unwrap().request_deadline = Some(deadline);
     }
@@ -2197,5 +2213,45 @@ impl BrowserGate {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn expiry_publishes_once_without_a_saved_revision() {
+        let mut state = GateState::default();
+        let initial = state.changes.cursor();
+        state.publish_membership(true, Some(GuestPhase::Active));
+        let active = state.changes.cursor();
+        assert_eq!(active, initial.wrapping_add(1));
+        state.publish_membership(false, Some(GuestPhase::Active));
+        assert_eq!(state.changes.cursor(), active);
+
+        state.publish_membership(false, Some(GuestPhase::Expired));
+        let expired = state.changes.cursor();
+        assert_eq!(expired, active.wrapping_add(1));
+        state.publish_membership(false, Some(GuestPhase::Expired));
+        state.publish_membership(false, Some(GuestPhase::Expired));
+        assert_eq!(state.changes.cursor(), expired);
+    }
+
+    #[test]
+    fn close_cancels_pending_observation_even_if_a_tick_is_ready() {
+        let gate = BrowserGate::default();
+        let stop = CancellationToken::new();
+        let after = gate.0.lock().unwrap().changes.cursor();
+        let mut wait = std::pin::pin!(gate.wait_for_change(after, &stop));
+        assert_eq!(wait.as_mut().now_or_never(), None);
+        stop.cancel();
+        gate.0
+            .lock()
+            .unwrap()
+            .publish_membership(false, Some(GuestPhase::Expired));
+        assert_eq!(wait.now_or_never(), Some(false));
     }
 }

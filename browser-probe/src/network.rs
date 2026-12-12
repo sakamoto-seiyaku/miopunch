@@ -28,6 +28,7 @@ use crate::connection_coordinator::ADMISSION_RECEIPT_ALPN;
 use crate::device_name::{DeviceAlias, DeviceNaming, with_display_name};
 use crate::device_protocol::{DEPARTURE_ALPN, REMOVAL_ALPN};
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
+use crate::service_policy::GuestPhase;
 
 const REPLICA_ALPN: &[u8] = crate::connection_coordinator::REPLICA_ALPN;
 const REQUEST_ALPN: &[u8] = crate::connection_coordinator::ADMISSION_REQUEST_ALPN;
@@ -631,6 +632,10 @@ impl SavedNode {
         Ok(Some(auth.clone()))
     }
     fn stage(&self) -> &'static str {
+        self.stage_with_guest(self.guest_phase())
+    }
+
+    fn stage_with_guest(&self, guest: Option<GuestPhase>) -> &'static str {
         if self.replacement_source.is_some() {
             return "ReplacementPaused";
         }
@@ -640,8 +645,13 @@ impl SavedNode {
         if self.recovery.as_ref().is_some_and(|r| !r.complete) {
             return "AwaitingManagementRecovery";
         }
-        if self.guest.is_some() {
-            return self.guest_stage();
+        if let Some(phase) = guest {
+            return match phase {
+                GuestPhase::Pending => "GuestPending",
+                GuestPhase::Active => "GuestActive",
+                GuestPhase::Ended => "GuestEnded",
+                GuestPhase::Expired => "GuestExpired",
+            };
         }
         if self.creator_seed.is_some() && !self.recovery_saved {
             "AwaitingRecoverySave"
@@ -660,12 +670,17 @@ impl SavedNode {
         }
     }
 
-    fn public_status(&self, pairing: bool, running: bool) -> serde_json::Value {
+    fn public_status(
+        &self,
+        pairing: bool,
+        running: bool,
+        guest: Option<GuestPhase>,
+    ) -> serde_json::Value {
         let anchor = self.invitation().ok().map(|i| i.anchor);
         let stage = if pairing && self.complete_invitation.is_none() {
             "Pairing"
         } else {
-            self.stage()
+            self.stage_with_guest(guest)
         };
         with_display_name(
             serde_json::json!({
@@ -866,6 +881,7 @@ impl Drop for Delivery {
 pub struct BrowserNetwork {
     endpoint: RestrictedEndpoint,
     incoming: std::rc::Rc<incoming::IncomingDispatcher>,
+    observation_stop: tokio_util::sync::CancellationToken,
     member: iroh::endpoint::MemberFusionEndpoint,
     member_relay: crate::shared_member_relay::MemberRelay,
     standby: member_standby::Runtime,
@@ -1177,6 +1193,7 @@ impl BrowserNetwork {
             member,
             member_relay,
             endpoint,
+            observation_stop: incoming.service_stop_token(),
             incoming,
             standby: Default::default(),
             admission,
@@ -1237,11 +1254,14 @@ impl BrowserNetwork {
         self.endpoint.id().to_string()
     }
     pub fn status(&self) -> String {
-        self.gate
-            .service_snapshot()
-            .as_deref()
-            .unwrap_or(&self.saved)
-            .public_status(self.pairing.is_some(), self.lease.is_some())
+        let current = self.gate.service_snapshot();
+        let saved = current.as_deref().unwrap_or(&self.saved);
+        saved
+            .public_status(
+                self.pairing.is_some(),
+                self.lease.is_some(),
+                saved.guest_phase(),
+            )
             .to_string()
     }
 
@@ -1269,19 +1289,15 @@ impl BrowserNetwork {
             return Err(error("browser node disconnected"));
         }
         let after = after.parse::<u64>().map_err(error)?;
-        let mut updates = self.gate.subscribe();
         let gate = self.gate.clone();
         let pairing = self.pairing.is_some();
-        let cancellation = self.incoming.cancellation();
+        let cancellation = self.observation_stop.clone();
         Ok(wasm_bindgen_futures::future_to_promise(async move {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Err(error("browser node disconnected")),
-                changed = updates.wait_for(|cursor| *cursor != after) => {
-                    changed.map_err(error)?;
-                    gate.state_snapshot(pairing, true).map(|snapshot| JsValue::from_str(&snapshot))
-                }
+            if !gate.wait_for_change(after, &cancellation).await {
+                return Err(error("browser node disconnected"));
             }
+            gate.state_snapshot(pairing, true)
+                .map(|snapshot| JsValue::from_str(&snapshot))
         }))
     }
 
@@ -1519,6 +1535,7 @@ impl BrowserNetwork {
     /// Disconnect only. Closing, freezing or reclaiming a page never authors
     /// a membership Remove, and successful saved admission survives restart.
     pub async fn close(&mut self) {
+        self.observation_stop.cancel();
         self.standby.cancel();
         self.forwarding.close().await;
         self.stop_runtime().await;

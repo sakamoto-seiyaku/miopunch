@@ -223,6 +223,185 @@ async fn install_tun(client: &NativeClient, lan_provider: bool) -> InMemoryTunCo
     host
 }
 
+#[cfg(target_os = "linux")]
+mod android_vpn {
+    use super::*;
+    use miocube_native::virtual_network::tun::TestTun;
+    use miocube_types::virtual_network::VpnAuthorizationState::{NoRevocation, Revoked};
+    use std::sync::atomic::AtomicU64;
+
+    struct LeaseTun {
+        tun: InMemoryTun,
+        generation: AtomicU64,
+        replacing: Notify,
+        resume: Notify,
+        pause: AtomicBool,
+    }
+
+    impl LeaseTun {
+        async fn install(
+            client: &NativeClient,
+            previous: u64,
+        ) -> (Arc<Self>, InMemoryTunController) {
+            let (tun, host) = InMemoryTun::new(TunConfig::default());
+            let driver = Arc::new(Self {
+                tun,
+                generation: AtomicU64::new(previous),
+                replacing: Notify::new(),
+                resume: Notify::new(),
+                pause: AtomicBool::new(false),
+            });
+            client
+                .install_test_virtual_network_tun(driver.clone(), false)
+                .await;
+            (driver, host)
+        }
+
+        fn active_generation(&self) -> u64 {
+            assert!(self.is_active());
+            let generation = self.generation.load(Ordering::Acquire);
+            assert_ne!(generation, 0);
+            generation
+        }
+    }
+
+    impl TestTun for LeaseTun {
+        fn simulated_host(&self) -> &InMemoryTun {
+            &self.tun
+        }
+    }
+
+    impl TunDriver for LeaseTun {
+        fn identity(&self) -> TunIdentity {
+            self.tun.identity()
+        }
+
+        fn read_packet(&self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+            self.tun.read_packet()
+        }
+
+        fn write_packet<'a>(&'a self, packet: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+            self.tun.write_packet(packet)
+        }
+
+        fn apply_config(&self, desired: TunDesired) -> BoxFuture<'_, io::Result<TunApplied>> {
+            Box::pin(async move {
+                if self.pause.swap(false, Ordering::AcqRel) {
+                    self.replacing.notify_one();
+                    self.resume.notified().await;
+                }
+                let mut applied = self.tun.apply_config(desired).await?;
+                applied.lease_generation = Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1);
+                Ok(applied)
+            })
+        }
+
+        fn is_active(&self) -> bool {
+            self.tun.is_active()
+        }
+
+        fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError> {
+            self.tun.host_network_inventory()
+        }
+
+        fn guarantees_physical_precedence(&self) -> bool {
+            false
+        }
+
+        fn close(&self) -> BoxFuture<'_, io::Result<()>> {
+            self.tun.close()
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_stop_commits_only_for_the_active_lease() {
+        with_owned_nodes(Admission::Member, async |owner, peer, dir| {
+            let saved_enabled = || {
+                let bytes = std::fs::read(dir.join("owner/services.records")).unwrap();
+                let policy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                policy["local"]["virtual_network"]["enabled"]
+                    .as_bool()
+                    .unwrap()
+            };
+            let a = owner.as_ref().unwrap();
+            let b = peer.as_ref().unwrap();
+            let (vpn, host) = LeaseTun::install(a, 0).await;
+            let mesh = Mesh::start_with_tuns(a, b, host, install_tun(b, true).await).await;
+            mesh.ready(DEFAULT_POOL).await;
+            let approved = mesh.approve_lan().await;
+            let old = vpn.active_generation();
+            vpn.pause.store(true, Ordering::Release);
+            tokio::join!(mesh.accept_lan(SubnetAcceptMode::Via6), async {
+                vpn.replacing.notified().await;
+                assert_eq!(vpn.active_generation(), old);
+                // Poll the real notification entry point while setup still owns g.
+                // The next local replacement must remain armed for the current stop.
+                a.test_fail_next_local_policy_replace().await;
+                let stop = a.disable_virtual_network_for_android_lease(old);
+                tokio::pin!(stop);
+                assert!(futures_util::poll!(&mut stop).is_pending());
+                vpn.resume.notify_one();
+                stop.await.unwrap();
+            });
+            let current = vpn.active_generation();
+            assert_eq!(current, old + 1);
+            let site = TunRoute::V6(approved.via6_prefix.parse().unwrap());
+            assert!(mesh.a_tun.installed_routes().contains(&site));
+            let live = a.virtual_network_status().await;
+            assert!(live.running && live.enabled && saved_enabled());
+
+            let error = a
+                .disable_virtual_network_for_android_lease(current)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "policy replacement interrupted");
+            assert_eq!(vpn.active_generation(), current);
+            assert!(saved_enabled());
+            a.disable_virtual_network_for_android_lease(current)
+                .await
+                .unwrap();
+            let off = a.virtual_network_status().await;
+            assert!(!off.running && !off.enabled && !saved_enabled());
+            assert!(mesh.a_tun.is_closed());
+
+            let (vpn, _) = LeaseTun::install(a, current).await;
+            assert!(a.set_virtual_network_enabled(true).await.unwrap().running);
+            let revoked = vpn.active_generation();
+            // Simulate the two effects of onRevoke: lost consent and a closed fd.
+            a.android_restore_vpn_authorization_required();
+            vpn.close().await.unwrap();
+            assert_eq!(
+                a.android_virtual_network_runtime().authorization_state,
+                Revoked
+            );
+            a.disable_virtual_network_for_android_lease(revoked)
+                .await
+                .unwrap();
+            let runtime = a.android_virtual_network_runtime();
+            assert!(!runtime.running);
+            assert_eq!(runtime.authorization_state, Revoked);
+            assert!(a.virtual_network_status().await.enabled && saved_enabled());
+
+            a.set_virtual_network_enabled(false).await.unwrap();
+            let (vpn, _) = LeaseTun::install(a, revoked).await;
+            assert!(a.set_virtual_network_enabled(true).await.unwrap().running);
+            let stopped = vpn.active_generation();
+            // Host suspension closes the packet lease before runtime retirement.
+            vpn.close().await.unwrap();
+            a.disable_virtual_network_for_android_lease(stopped)
+                .await
+                .unwrap();
+            let client = owner.take().unwrap();
+            client.retire_runtime().await.unwrap();
+            let runtime = client.android_virtual_network_runtime();
+            assert!(!runtime.running && !vpn.is_active());
+            assert_eq!(runtime.authorization_state, NoRevocation);
+            assert!(client.virtual_network_status().await.enabled && saved_enabled());
+        })
+        .await;
+    }
+}
+
 fn key_id(key: VerifyingKey) -> VerifyingKeyId {
     VerifyingKeyId::from_bytes(*key.as_bytes())
 }

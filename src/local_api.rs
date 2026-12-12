@@ -369,6 +369,21 @@ impl LocalApiError {
     pub fn new(code: LocalApiErrorCode, message: impl Into<String>) -> Self {
         Self(code, message.into())
     }
+
+    pub fn recovery_save(err: ClientError) -> Self {
+        use crate::native_client::RecoverySaveConflict;
+
+        match err.downcast_ref::<RecoverySaveConflict>() {
+            Some(RecoverySaveConflict::StaleOrigin) => error(
+                Code::Conflict,
+                "the node changed; export the recovery card again",
+            ),
+            Some(RecoverySaveConflict::DeliveryRequired) => {
+                error(Code::Conflict, "export the recovery card first")
+            }
+            None => failed("could not update recovery card save status")(err),
+        }
+    }
 }
 
 impl std::fmt::Display for LocalApiError {
@@ -506,6 +521,7 @@ impl LocalControl {
             | Request::SetSubnetRule { .. } => Operator,
 
             Request::Init { .. }
+            | Request::RecordRecoveryCardDelivery { .. }
             | Request::AcknowledgeRecoverySaved
             | Request::PairStart { .. }
             | Request::Join { .. }
@@ -900,6 +916,7 @@ impl LocalApiServer {
         let state = self.state.read().await;
         let mut snapshot = LocalApiStatusDto {
             stage: Stage::Unconfigured,
+            guest_phase: None,
             node_id: None,
             network_id: None,
             host_mode: self.host_mode,
@@ -946,10 +963,23 @@ impl LocalApiServer {
         };
         drop(state);
         if let Some(active) = active {
-            let status = active.client.status().await;
+            let (status, guest) = match active.client.membership_status().await {
+                Ok(read) => read,
+                Err(err) => return failed("could not read membership status")(err).into(),
+            };
             set_identity(&mut snapshot, Identity::from(&status));
+            snapshot.guest_phase = guest.map(|guest| guest.phase);
             snapshot.stage = if active.cancel.is_cancelled() {
                 Stage::Down
+            } else if let Some(phase) = snapshot.guest_phase {
+                if !status.replacement_ready {
+                    Stage::RecoveryRequired
+                } else {
+                    if phase == GuestPhase::Active {
+                        snapshot.active_services = commands::active_services(&active.client).await;
+                    }
+                    Stage::Running
+                }
             } else if status.membership_ended {
                 snapshot
                     .pending_actions
@@ -959,14 +989,6 @@ impl LocalApiServer {
                 Stage::Rejected
             } else if !status.replacement_ready {
                 Stage::RecoveryRequired
-            } else if active
-                .client
-                .guest_status()
-                .await
-                .is_ok_and(|guest| guest.is_some_and(|guest| guest["stage"] == "GuestActive"))
-            {
-                snapshot.active_services = commands::active_services(&active.client).await;
-                Stage::Running
             } else {
                 match status.admission {
                     AdmissionStage::Complete => {
@@ -1075,6 +1097,7 @@ impl LocalApiServer {
                         | Request::PairStart { .. }
                         | Request::PairCancel
                         | Request::BackupImport { .. }
+                        | Request::RecordRecoveryCardDelivery { .. }
                         | Request::AcknowledgeRecoverySaved
                         | Request::LeaveNetwork { .. }
                         | Request::ReapplyAfterRemoval
@@ -1841,13 +1864,16 @@ async fn drive_admission(Active { client, cancel }: &Active) {
     // The host can stay up through an approval round. Retrying waits between
     // attempts and stops at terminal admission state or runtime retirement.
     loop {
-        let (status, guest) = tokio::select! {
+        let read = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            state = async { (client.status().await, client.guest_status().await) } => state,
+            state = client.membership_status() => state,
         };
-        if let Ok(Some(guest)) = guest {
-            if guest["stage"] != "GuestPending" {
+        let Ok((status, guest)) = read else {
+            break;
+        };
+        if let Some(guest) = guest {
+            if guest.phase != GuestPhase::Pending {
                 break;
             }
             tokio::select! {

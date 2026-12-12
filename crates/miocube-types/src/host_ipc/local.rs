@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FileTaskStatusDto, MemberLinksDto, MemberPingDto, MemberRoleDto, RecoveryPassphrase,
-    ServiceJoinRequestDto, ThroughputResultDto, ThroughputSampleDto, optional_ula, wipe_rpc_secret,
+    FileTaskStatusDto, GuestPhase, MemberLinksDto, MemberPingDto, MemberRoleDto,
+    RecoveryExportOrigin, RecoveryPassphrase, ServiceJoinRequestDto, ThroughputResultDto,
+    ThroughputSampleDto, optional_ula, wipe_rpc_secret,
 };
 use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
@@ -57,9 +58,6 @@ pub enum LocalApiRequest {
     Init {
         alias: Option<String>,
     },
-    /// Admin only. Send after durably saving the recovery card from
-    /// initialization. Returns [`LocalApiResponse::Ok`] once recorded.
-    AcknowledgeRecoverySaved,
     Join {
         credential: LocalApiSecret,
         alias: Option<String>,
@@ -159,6 +157,12 @@ pub enum LocalApiRequest {
     RecoveryCardExportPaper {
         confirm_plaintext_paper: bool,
     },
+    /// Admin only. Send after durably publishing the file returned by either export.
+    RecordRecoveryCardDelivery {
+        origin: RecoveryExportOrigin,
+    },
+    /// Admin only. Confirm a previously recorded delivery to unlock the creator.
+    AcknowledgeRecoverySaved,
     RecoveryCardVerify {
         card_text: String,
         passphrase: Option<RecoveryPassphrase>,
@@ -276,7 +280,6 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::Up => "Up",
             Self::Down => "Down",
             Self::Init { .. } => "Init",
-            Self::AcknowledgeRecoverySaved => "AcknowledgeRecoverySaved",
             Self::Join { .. } => "Join",
             Self::PairStart { .. } => "PairStart",
             Self::PairCancel => "PairCancel",
@@ -309,6 +312,8 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::BackupImport { .. } => "BackupImport",
             Self::RecoveryCardExport { .. } => "RecoveryCardExport",
             Self::RecoveryCardExportPaper { .. } => "RecoveryCardExportPaper",
+            Self::RecordRecoveryCardDelivery { .. } => "RecordRecoveryCardDelivery",
+            Self::AcknowledgeRecoverySaved => "AcknowledgeRecoverySaved",
             Self::RecoveryCardVerify { .. } => "RecoveryCardVerify",
             Self::LeaveNetwork { .. } => "LeaveNetwork",
             Self::ReapplyAfterRemoval => "ReapplyAfterRemoval",
@@ -534,6 +539,7 @@ pub enum LocalApiResponse {
     },
     RecoveryCard {
         card_text: LocalApiSecret,
+        origin: RecoveryExportOrigin,
     },
     RecoveryCardVerified {
         network_id: NetworkId,
@@ -671,6 +677,8 @@ pub enum LocalApiPendingAction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalApiStatusDto {
     pub stage: LocalApiStage,
+    /// A live host may still hold an ended or expired invitation.
+    pub guest_phase: Option<GuestPhase>,
     pub node_id: Option<NodeId>,
     pub network_id: Option<NetworkId>,
     pub host_mode: LocalApiHostMode,

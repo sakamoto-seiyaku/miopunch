@@ -1550,6 +1550,390 @@ async fn with_local_api<T>(
     result
 }
 
+#[tokio::test]
+async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
+    use std::{net::Ipv4Addr, sync::Arc};
+
+    use miocube_native::{
+        client_commands::{Command as NativeCommand, dispatch},
+        local_api::{
+            LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
+            LocalApiLiveClient,
+        },
+        native_client::NativeClient,
+        resources::{ResourceConfig, ResourceTable},
+        service_policy::{Service, ServiceRule, now},
+    };
+    use miocube_types::host_ipc::{GuestPhase, LocalApiPendingAction, LocalApiStage};
+
+    // The host owns redemption; serving a status request must not race it.
+    struct Host(LocalApiLiveClient);
+    impl LocalApiHostHooks for Host {
+        fn node(&self) -> LocalApiHostNode {
+            LocalApiHostNode::Running(self.0.clone())
+        }
+
+        fn lifecycle(self: Arc<Self>, _: &LocalApiRequest) -> LocalApiHostFuture<'_> {
+            unreachable!()
+        }
+
+        fn set_service(&self, _: Service, _: bool) -> LocalApiHostFuture<'_> {
+            unreachable!()
+        }
+
+        fn files<'a>(&'a self, _: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a> {
+            unreachable!()
+        }
+    }
+
+    async fn render(pipe: &mut DuplexStream, json: bool) -> String {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(json, &mut stdout, &mut stderr);
+        assert_eq!(
+            dispatch_request(pipe, LocalApiRequest::Status, &mut out)
+                .await
+                .unwrap(),
+            Exit::Ok
+        );
+        assert!(stderr.is_empty());
+        String::from_utf8(stdout).unwrap()
+    }
+
+    async fn check(path: &Path, client: &Arc<NativeClient>, expected: Option<GuestPhase>) {
+        let server = LocalApiServer::new_unconfigured(
+            path.to_owned(),
+            LocalApiHostMode::Standalone,
+            None,
+            Default::default(),
+        )
+        .with_host_hooks(Arc::new(Host(LocalApiLiveClient {
+            client: client.clone(),
+            cancel: Default::default(),
+        })));
+        let status = Box::pin(dispatch(client, NativeCommand::Status))
+            .await
+            .unwrap();
+        let state = Box::pin(dispatch(client, NativeCommand::StateSnapshot))
+            .await
+            .unwrap();
+        assert_eq!(state["status"], status);
+        with_local_api(&server, async |mut pipe| {
+            let response = crate::transport::call(&mut pipe, LocalApiRequest::Status, |_| Ok(()))
+                .await
+                .unwrap();
+            let text = render(&mut pipe, false).await;
+            let json: serde_json::Value =
+                serde_json::from_str(&render(&mut pipe, true).await).unwrap();
+            assert_eq!(json, serde_json::to_value(&response).unwrap());
+            let LocalApiResponse::Status { snapshot } = response else {
+                panic!("expected LocalAPI status");
+            };
+            assert_eq!(json["snapshot"]["node_id"], status["node"]);
+            assert!(text.contains(&format!("Node:      {}", snapshot.node_id.unwrap())));
+            assert_eq!(snapshot.guest_phase, expected);
+            if let Some(phase) = expected {
+                let label = format!("{phase:?}").to_lowercase();
+                assert_eq!(snapshot.stage, LocalApiStage::Running);
+                assert!(snapshot.pending_actions.is_empty());
+                assert_eq!(json["snapshot"]["guest_phase"], label);
+                assert!(text.contains("State:     running"));
+                assert!(text.contains(&format!("Guest:     {label}")));
+                assert!(!text.contains("admission_approval"));
+                assert_eq!(status["stage"], format!("Guest{phase:?}"));
+                assert_eq!(status["guest"]["stage"], status["stage"]);
+                assert_eq!(status["guest"]["scope"]["service"], "files");
+            } else {
+                assert_eq!(snapshot.stage, LocalApiStage::WaitingApproval);
+                assert_eq!(
+                    snapshot.pending_actions,
+                    [LocalApiPendingAction::AdmissionApproval]
+                );
+                assert!(text.contains("State:     waiting_approval"));
+                assert!(text.contains("Pending:   admission_approval"));
+                assert!(!text.contains("Guest:"));
+                assert_eq!(status["stage"], "AwaitingApproval");
+                assert!(status.get("guest").is_none());
+            }
+        })
+        .await;
+        server.shutdown().await;
+    }
+
+    let dir = Scratch::new();
+    let config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 2,
+        resources: vec![],
+    });
+    let issuer = NativeClient::create_with_resources(
+        dir.path().join("issuer"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    issuer
+        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    issuer.acknowledge_recovery_saved().await.unwrap();
+    issuer
+        .set_service_rule(
+            issuer.status().await.node.node_id,
+            Service::Files,
+            None,
+            ServiceRule {
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for (name, terminal, ttl) in [
+        ("guest", GuestPhase::Ended, 180),
+        ("short", GuestPhase::Expired, 15),
+    ] {
+        let path = dir.path().join(name);
+        let expires = now() + ttl;
+        let invitation = issuer.issue_guest(issuer.address(), expires).await.unwrap();
+        let guest = Arc::new(
+            NativeClient::join_guest_with_resources(
+                &path,
+                &invitation,
+                Ipv4Addr::LOCALHOST,
+                config.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        check(&path, &guest, Some(GuestPhase::Pending)).await;
+        guest.redeem_guest().await.unwrap();
+        check(&path, &guest, Some(GuestPhase::Active)).await;
+        if terminal == GuestPhase::Ended {
+            guest.end_guest().await.unwrap();
+        } else {
+            let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
+            tokio::time::sleep(
+                deadline
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default(),
+            )
+            .await;
+        }
+        check(&path, &guest, Some(terminal)).await;
+        Arc::into_inner(guest).unwrap().close().await.unwrap();
+        let reopened = Arc::new(
+            NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap(),
+        );
+        check(&path, &reopened, Some(terminal)).await;
+        Arc::into_inner(reopened).unwrap().close().await.unwrap();
+    }
+    let path = dir.path().join("applicant");
+    let invitation = issuer.invitation().await.unwrap();
+    let applicant = Arc::new(
+        NativeClient::join_with_resources(&path, &invitation, Ipv4Addr::LOCALHOST, config)
+            .await
+            .unwrap(),
+    );
+    applicant.request_admission(&invitation).await.unwrap();
+    check(&path, &applicant, None).await;
+    Arc::into_inner(applicant).unwrap().close().await.unwrap();
+    issuer.close().await.unwrap();
+}
+
+async fn export_card(
+    client: &mut DuplexStream,
+    request: LocalApiRequest,
+    path: &Path,
+    out: &mut Output<'_>,
+) -> crate::output::Result<Exit> {
+    super::export_on(
+        client,
+        request,
+        path,
+        crate::file_stream::Credential::RecoveryCard,
+        out,
+        &mut crate::tty::Interrupt::new()?,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
+    use miocube_types::host_ipc::{
+        LocalApiPendingAction, LocalApiRequest as Request, LocalApiResponse as Response,
+        LocalApiStage,
+    };
+
+    async fn ok(client: &mut DuplexStream, request: Request) {
+        let response = crate::transport::call(client, request, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(response, Response::Ok), "{response:?}");
+    }
+
+    async fn reopen(client: &mut DuplexStream, pending: bool) -> NetworkId {
+        ok(client, Request::Down).await;
+        ok(client, Request::Up).await;
+        let Response::Status { snapshot } =
+            crate::transport::call(client, Request::Status, |_| Ok(()))
+                .await
+                .unwrap()
+        else {
+            panic!("expected reopened node status")
+        };
+        assert_eq!(snapshot.stage, LocalApiStage::Running);
+        assert_eq!(
+            snapshot
+                .pending_actions
+                .contains(&LocalApiPendingAction::RecoveryCardExport),
+            pending
+        );
+        snapshot.network_id.unwrap()
+    }
+
+    for encrypted in [true, false] {
+        let dir = Scratch::new();
+        let server = LocalApiServer::new_unconfigured(
+            dir.path().to_owned(),
+            LocalApiHostMode::Standalone,
+            None,
+            Default::default(),
+        );
+        let paper = || Request::RecoveryCardExportPaper {
+            confirm_plaintext_paper: true,
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(true, &mut stdout, &mut stderr);
+        with_local_api(&server, async |mut client| {
+            ok(&mut client, Request::Init { alias: None }).await;
+            let occupied = dir.path().join("existing");
+            fs::write(&occupied, b"keep").unwrap();
+            let error = export_card(&mut client, paper(), &occupied, &mut out)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("already exists"));
+            assert_eq!(fs::read(&occupied).unwrap(), b"keep");
+            let error = dispatch_request(&mut client, Request::AcknowledgeRecoverySaved, &mut out)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("export the recovery card first"));
+            let network = reopen(&mut client, true).await;
+
+            let path = dir.path().join("card");
+            let passphrase = encrypted.then(|| "encrypted-test-passphrase".to_owned().into());
+            let request = match passphrase.clone() {
+                Some(passphrase) => Request::RecoveryCardExport { passphrase },
+                None => paper(),
+            };
+            assert_eq!(
+                export_card(&mut client, request, &path, &mut out)
+                    .await
+                    .unwrap(),
+                Exit::Ok
+            );
+            let card_text = fs::read_to_string(path).unwrap();
+            assert_eq!(card_text.starts_with("miocube-recovery:1:"), !encrypted);
+            let verify = Request::RecoveryCardVerify {
+                card_text,
+                passphrase,
+            };
+            let verified = crate::transport::call(&mut client, verify, |_| Ok(()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                verified,
+                Response::RecoveryCardVerified { network_id } if network_id == network
+            ));
+            // The delivery record is durable, but only a separate Admin ack unlocks use.
+            assert_eq!(reopen(&mut client, true).await, network);
+            assert_eq!(
+                dispatch_request(&mut client, Request::AcknowledgeRecoverySaved, &mut out)
+                    .await
+                    .unwrap(),
+                Exit::Ok
+            );
+            assert_eq!(reopen(&mut client, false).await, network);
+        })
+        .await;
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn lost_delivery_reply_reports_saved_card_and_retry_never_replaces_it() {
+    use miocube_types::host_ipc::RecoveryExportOrigin;
+
+    let dir = Scratch::new();
+    let path = dir.path().join("card");
+    let origin = RecoveryExportOrigin([9; 16]);
+    for (retry, text) in [(false, "original"), (true, "replacement")] {
+        let (mut client, mut daemon) = tokio::io::duplex(4096);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(true, &mut stdout, &mut stderr);
+        let request = LocalApiRequest::RecoveryCardExportPaper {
+            confirm_plaintext_paper: true,
+        };
+        let path = &path;
+        let serve = async move {
+            let envelope = read_envelope(&mut daemon).await;
+            assert!(matches!(
+                envelope.request,
+                LocalApiRequest::RecoveryCardExportPaper {
+                    confirm_plaintext_paper: true
+                }
+            ));
+            message(
+                &mut daemon,
+                LocalApiServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: LocalApiResponse::RecoveryCard {
+                        card_text: text.to_owned().into(),
+                        origin,
+                    },
+                },
+            )
+            .await;
+            if retry {
+                // A failed no-replace publish must not send a receipt.
+                assert_eq!(daemon.read(&mut [0]).await.unwrap(), 0);
+            } else {
+                let receipt = read_envelope(&mut daemon).await;
+                assert!(matches!(
+                    receipt.request,
+                    LocalApiRequest::RecordRecoveryCardDelivery { origin: received } if received == origin
+                ));
+                assert_eq!(fs::read_to_string(path).unwrap(), "original");
+                // Disconnect before replying.
+            }
+        };
+        let run = async {
+            let error = export_card(&mut client, request, path, &mut out)
+                .await
+                .unwrap_err();
+            drop(client);
+            out.error(&error);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, run) })
+            .await
+            .expect("delivery exchange stalled");
+        let error: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        let message = error["message"].as_str().unwrap();
+        if retry {
+            assert!(stdout.is_empty());
+            assert!(message.contains("already exists"));
+        } else {
+            let saved: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(saved["status"], "saved");
+            assert_eq!(saved["path"].as_str().unwrap(), path.to_str().unwrap());
+            assert_eq!(saved["delivery"], "unconfirmed");
+            assert!(message.contains("delivery not confirmed"));
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+}
+
 #[cfg(unix)]
 async fn run_invite(server: &LocalApiServer, line: &str) -> (i32, String) {
     let scratch = Scratch::new();

@@ -38,7 +38,6 @@ pub mod transports {
     //!
     //! </div>
 
-    pub use noq::PathStatus;
     pub use super::socket::{
         remote_map::{
             ConnectionPathSelector, PathSelection, PathSelectionContext, PathSelectionData,
@@ -46,9 +45,13 @@ pub mod transports {
         },
         transports::{
             Addr, AddrKind, FourTuple, RecvInfo, Transmit,
-            custom::{CustomEndpoint, CustomEndpointShutdown, CustomSender, CustomTransport},
+            custom::{
+                CustomEndpoint, CustomEndpointShutdown, CustomPathQualification, CustomSender,
+                CustomTransport,
+            },
         },
     };
+    pub use noq::PathStatus;
 }
 
 use self::hooks::EndpointHooksList;
@@ -117,9 +120,6 @@ pub mod presets;
 pub(crate) mod quic;
 pub(crate) mod restricted;
 
-#[cfg(not(wasm_browser))]
-pub use bind::{BindOpts, InvalidSocketAddr, ToSocketAddr};
-pub use hooks::{AfterHandshakeOutcome, BeforeConnectOutcome, EndpointHooks};
 #[cfg(feature = "qlog")]
 pub use self::quic::{QlogConfig, QlogFactory, QlogFileFactory};
 pub use self::{
@@ -147,6 +147,9 @@ pub use self::{
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
+#[cfg(not(wasm_browser))]
+pub use bind::{BindOpts, InvalidSocketAddr, ToSocketAddr};
+pub use hooks::{AfterHandshakeOutcome, BeforeConnectOutcome, EndpointHooks};
 
 /// Builder for [`Endpoint`].
 ///
@@ -282,10 +285,14 @@ impl Builder {
             #[cfg(feature = "miocube-test-hooks")]
             suppress_member_direct_announcements: self.miocube.suppress_member_direct_announcements,
             relay_resource_policy: self.miocube.relay_resource_policy,
-            server_config: tls_config
-                .make_server_config_with_early_data(self.keylog, self.miocube.admission.is_none())?,
-            client_config: tls_config
-                .make_client_config_with_early_data(self.keylog, self.miocube.admission.is_none())?,
+            server_config: tls_config.make_server_config_with_early_data(
+                self.keylog,
+                self.miocube.admission.is_none(),
+            )?,
+            client_config: tls_config.make_client_config_with_early_data(
+                self.keylog,
+                self.miocube.admission.is_none(),
+            )?,
             tls_config,
             transport_config: self.transport_config.clone(),
             admission: self.miocube.admission,
@@ -977,7 +984,6 @@ impl Builder {
         self.miocube.path_selector_explicit = true;
         self
     }
-
 }
 
 #[allow(missing_docs)]
@@ -1323,10 +1329,10 @@ impl Endpoint {
             options.exact_relay_bootstrap,
         )?;
         #[cfg(wasm_browser)]
-        let connect = self
-            .inner
-            .noq_endpoint()
-            .connect_with(client_config, dest_addr, server_name)?;
+        let connect =
+            self.inner
+                .noq_endpoint()
+                .connect_with(client_config, dest_addr, server_name)?;
 
         Ok(Connecting::new(
             connect,

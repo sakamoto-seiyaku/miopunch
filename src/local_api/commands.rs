@@ -69,19 +69,14 @@ impl LocalApiServer {
             match request {
                 Request::Init { .. }
                 | Request::Join { .. }
+                | Request::RecordRecoveryCardDelivery { .. }
+                | Request::AcknowledgeRecoverySaved
                 | Request::Up
                 | Request::Down
                 | Request::PairStart { .. }
                 | Request::PairCancel
                 | Request::LeaveNetwork { .. } => {
                     let _transition = Exclusive::begin(&self.transition)?;
-                    return Ok(hooks.clone().lifecycle(request).await);
-                }
-                Request::AcknowledgeRecoverySaved => {
-                    let _transition = Exclusive::begin(&self.transition)?;
-                    if let LocalApiHostNode::Running(active) = hooks.node() {
-                        secrets::record_recovery_export(&active.client).await?;
-                    }
                     return Ok(hooks.clone().lifecycle(request).await);
                 }
                 Request::BackupImport { .. }
@@ -148,6 +143,8 @@ impl LocalApiServer {
             }
             Request::Init { .. }
             | Request::Join { .. }
+            | Request::RecordRecoveryCardDelivery { .. }
+            | Request::AcknowledgeRecoverySaved
             | Request::Up
             | Request::Down
             | Request::PairStart { .. }
@@ -162,6 +159,13 @@ impl LocalApiServer {
                 let _transition = Exclusive::begin(&self.transition)?;
                 return match request {
                     Request::Init { .. } | Request::Join { .. } => self.initialize(request).await,
+                    Request::RecordRecoveryCardDelivery { origin } => {
+                        secrets::record_recovery_delivery(&self.active().await?.client, *origin)
+                            .await
+                    }
+                    Request::AcknowledgeRecoverySaved => {
+                        secrets::acknowledge_recovery_saved(&self.active().await?.client).await
+                    }
                     Request::Up => self.up().await,
                     Request::Down => self.down().await,
                     Request::PairStart { alias } => self.pair_start(alias).await,
@@ -432,10 +436,6 @@ impl LocalApiServer {
                 )?;
                 secrets::export_card(client, None).await
             }
-            Request::AcknowledgeRecoverySaved => {
-                let _transition = Exclusive::begin(&self.transition)?;
-                secrets::acknowledge_recovery_saved(client).await
-            }
             Request::LeaveNetwork { confirm } => leave_network(client, *confirm).await,
             Request::ReapplyAfterRemoval => {
                 client
@@ -468,6 +468,8 @@ impl LocalApiServer {
             | Request::StreamResize { .. }
             | Request::StreamClose { .. }
             | Request::RecoveryCardVerify { .. }
+            | Request::RecordRecoveryCardDelivery { .. }
+            | Request::AcknowledgeRecoverySaved
             | Request::Init { .. }
             | Request::Join { .. }
             | Request::Up

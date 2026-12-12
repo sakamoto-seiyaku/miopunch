@@ -53,6 +53,7 @@ use crate::{
     native_services::PolicyCommits,
     precode::Precode,
     resources::{ContactClass, ResourceEndpoint},
+    service_policy::LocalGuestStatus,
     virtual_network::{SubnetOfferTarget, VirtualNetworkRuleTarget},
 };
 
@@ -168,6 +169,7 @@ impl ClientStatus {
 struct MembershipRead {
     cursor: u64,
     status: ClientStatus,
+    guest: Option<LocalGuestStatus>,
     pending_admissions: Vec<AdmissionRequest>,
 }
 
@@ -189,6 +191,7 @@ pub struct NativeMembershipSnapshot {
 pub struct ClientStateSnapshot {
     pub cursor: u64,
     pub status: ClientStatus,
+    pub guest: Option<LocalGuestStatus>,
     pub pending_admissions: Vec<AdmissionRequest>,
     pub admission_display_names: BTreeMap<VerifyingKey, String>,
     pub admission_history: Vec<AdmissionHistoryEntry>,
@@ -488,6 +491,17 @@ impl NativeClient {
         }
     }
 
+    /// Read the local role and admission together, without loading the provider ledger.
+    pub(crate) async fn membership_status(
+        &self,
+    ) -> Result<(ClientStatus, Option<LocalGuestStatus>), ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        let read = runtime.read_membership(&node, ViewScope::Members).await?;
+        Ok((read.status, read.guest))
+    }
+
     /// Observe the installed node without advancing admission or mounting host services.
     pub async fn membership_view(
         &self,
@@ -496,34 +510,19 @@ impl NativeClient {
         let _transition = self.migration.transition.lock().await;
         let runtime = self.runtime();
         let node = runtime.node.lock().await;
-        let (read, guest) = loop {
-            let read = runtime.read_membership(&node, scope).await?;
-            let services = runtime.services.lock().await;
-            let guest = match &services.guest {
-                Some(invitation) => Some(
-                    services
-                        .access_shared(&node)?
-                        .local_guest_status(invitation)?
-                        .phase,
-                ),
-                None => None,
-            };
-            if read.cursor == node.store.changes.cursor() {
-                break (read, guest);
-            }
-        };
         let MembershipRead {
             cursor,
             status,
+            guest,
             pending_admissions,
-        } = read;
+        } = runtime.read_membership(&node, scope).await?;
         let holds_genesis = node.directory.join("genesis.credential").is_file();
         let view = MembershipView::project(
             MembershipFacts {
                 cursor,
                 local: status.node.node_id,
                 members: &status.node.members,
-                stage: status.stage_facts(holds_genesis, guest),
+                stage: status.stage_facts(holds_genesis, guest.map(|guest| guest.phase)),
                 pending_admissions: pending_admissions
                     .into_iter()
                     .map(|r| (r.applicant, r.request_id)),
@@ -1320,6 +1319,18 @@ impl NativeClient {
         self.runtime().virtual_network.set_enabled(enabled).await
     }
 
+    /// A notification belongs to one VPN lease, not to the whole client.
+    #[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+    pub async fn disable_virtual_network_for_android_lease(
+        &self,
+        generation: u64,
+    ) -> Result<(), ClientError> {
+        self.runtime()
+            .virtual_network
+            .disable_if_android_lease_matches(generation)
+            .await
+    }
+
     pub async fn set_virtual_network_pool(
         &self,
         ipv4_cidr: String,
@@ -1675,18 +1686,26 @@ impl NativeClientRuntime {
         scope: ViewScope,
     ) -> Result<MembershipRead, ClientError> {
         // An already handed-off SQLite commit can publish even if its original
-        // waiter dropped the node lock. Callers recheck this cursor after reading.
-        let cursor = node.store.changes.cursor();
-        let pending_admissions = if scope == ViewScope::Members {
-            Vec::new()
-        } else {
-            node.store.pending_admissions().await?
-        };
-        Ok(MembershipRead {
-            status: self.status_of(node).await,
-            pending_admissions,
-            cursor,
-        })
+        // waiter dropped the node lock. Validate the cursor after sampling policy too.
+        loop {
+            let cursor = node.store.changes.cursor();
+            let pending_admissions = if scope == ViewScope::Members {
+                Vec::new()
+            } else {
+                node.store.pending_admissions().await?
+            };
+            let status = self.status_of(node).await;
+            let services = self.services.lock().await;
+            let guest = services.local_guest_status(node)?;
+            if cursor == node.store.changes.cursor() {
+                return Ok(MembershipRead {
+                    status,
+                    guest,
+                    pending_admissions,
+                    cursor,
+                });
+            }
+        }
     }
 
     async fn runtime_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
@@ -1694,6 +1713,7 @@ impl NativeClientRuntime {
         let MembershipRead {
             cursor,
             status,
+            guest,
             pending_admissions,
         } = self.read_membership(&node, ViewScope::Host).await?;
         let admission_history = node.store.admission_history().await?;
@@ -1705,6 +1725,7 @@ impl NativeClientRuntime {
         );
         Ok(ClientStateSnapshot {
             status,
+            guest,
             pending_admissions,
             admission_display_names,
             admission_history,
@@ -2705,6 +2726,14 @@ impl NativeClientRuntime {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RecoverySaveConflict {
+    #[error("节点已切换，未登记此次恢复卡导出。")]
+    StaleOrigin,
+    #[error("export the recovery card first")]
+    DeliveryRequired,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RecoverySave {
     genesis: p2panda_core::Hash,
@@ -2811,16 +2840,21 @@ impl NativeClientRuntime {
 }
 
 impl NativeClient {
+    /// Capture the credential and its origin from one runtime before rendering.
+    pub(crate) async fn prepare_recovery_export(
+        &self,
+    ) -> Result<(crate::recovery_card::RecoveryCard, RecoveryExportOrigin), ClientError> {
+        let runtime = self.runtime();
+        let card = Self::recovery_card_for_render(&runtime).await?;
+        Ok((card, runtime.recovery_export_origin))
+    }
+
     pub async fn prepare_recovery_file(
         &self,
         passphrase: &str,
     ) -> Result<(String, RecoveryExportOrigin), ClientError> {
-        let runtime = self.runtime();
-        let card = Self::recovery_card_for_render(&runtime).await?;
-        Ok((
-            card.export_encrypted(passphrase)?,
-            runtime.recovery_export_origin,
-        ))
+        let (card, origin) = self.prepare_recovery_export().await?;
+        Ok((card.export_encrypted(passphrase)?, origin))
     }
 
     /// The file adapter calls this only after the final destination was written.
@@ -2842,7 +2876,7 @@ impl NativeClientRuntime {
         origin: RecoveryExportOrigin,
     ) -> Result<(), ClientError> {
         if origin != self.recovery_export_origin || self.cancel.is_cancelled() {
-            return Err("节点已切换，未登记此次恢复卡导出。".into());
+            return Err(RecoverySaveConflict::StaleOrigin.into());
         }
         recovery_state(node)?
             .ok_or("no genesis credential")?
@@ -2945,11 +2979,12 @@ impl NativeClient {
     /// User confirmation only. No password or read-back test is required.
     /// Retrying this confirmation does not create a new network or credential.
     pub async fn acknowledge_recovery_saved(&self) -> Result<(), ClientError> {
+        let _transition = self.migration.transition.lock().await;
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
         let mut state = recovery_state(&node)?.ok_or("not a network creator")?;
         if !state.exported {
-            return Err("export the recovery card first".into());
+            return Err(RecoverySaveConflict::DeliveryRequired.into());
         }
         state.saved = true;
         save_recovery_state(&node, &state)?;
@@ -3948,7 +3983,10 @@ impl NativeClient {
     ) {
         unsafe { iroh::dns::install_android_jni_context(vm, application) }
     }
+}
 
+#[cfg(any(target_os = "android", feature = "miocube-test-hooks"))]
+impl NativeClient {
     pub fn android_virtual_network_runtime(
         &self,
     ) -> miocube_types::virtual_network::VirtualNetworkRuntimeDto {

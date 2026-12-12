@@ -1825,7 +1825,7 @@ impl ConnectionState {
     pub(super) fn may_select(&self, path: &transports::PathBinding) -> bool {
         !excluded_remote_path(path)
             && self.owns_udp_binding(path)
-            && !self.forbids(path)
+            && !self.policy_forbids(path)
             && match &path.address {
                 transports::FourTuple::Custom { remote, .. } => self
                     .mapped_addrs
@@ -1836,12 +1836,22 @@ impl ConnectionState {
     }
 
     pub(super) fn forbids(&self, path: &transports::PathBinding) -> bool {
+        self.policy_forbids(path)
+            || matches!(&path.address, transports::FourTuple::Custom { remote, .. }
+                if !self.mapped_addrs.permits_custom_connection(remote, self.connection_id))
+    }
+
+    // Both opening and selection apply this policy, then project the carrier's
+    // live decision once for the requested use (validation or ordinary data).
+    fn policy_forbids(&self, path: &transports::PathBinding) -> bool {
         self.member_paths
             .as_ref()
             .is_some_and(|member| !member.policy.permits(path.remote()))
             || matches!(&path.address, transports::FourTuple::Custom { remote, .. }
-            if !self.mapped_addrs.permits_custom_connection(remote, self.connection_id)
-                || self.retired_custom.contains(remote) || (self.custom_data_policy && !self.allowed_data_custom_ids.contains(&remote.id()) && self.retained_control_custom.as_ref() != Some(remote)))
+                if self.retired_custom.contains(remote)
+                    || (self.custom_data_policy
+                        && !self.allowed_data_custom_ids.contains(&remote.id())
+                        && self.retained_control_custom.as_ref() != Some(remote)))
     }
 
     /// Records a peer-announced [`PathStatus`] with a monotonic local sequence number.
@@ -2533,6 +2543,8 @@ impl RemoteStateActor {
         let retirement_work = Arc::new(RetirementFilterWork::default());
         #[cfg(feature = "miocube-test-hooks")]
         let work = retirement_work.clone();
+        // Keep both Noq callbacks live: a lease can qualify or retire between
+        // packet admission and ordinary-frame scheduling (including retries).
         conn.restrict_paths(move |addr| {
             #[cfg(feature = "miocube-test-hooks")]
             {

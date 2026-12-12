@@ -173,6 +173,7 @@ impl LocalApiHostHooks for RecordingHost {
             let call = match request {
                 Request::Init { .. } => "init",
                 Request::PairStart { .. } => "pair",
+                Request::RecordRecoveryCardDelivery { .. } => "delivery",
                 Request::AcknowledgeRecoverySaved => "acknowledge",
                 Request::Join { .. } => "join",
                 Request::Up => {
@@ -244,8 +245,12 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
             ..
         }
     ));
+    let delivery = Request::RecordRecoveryCardDelivery {
+        origin: RecoveryExportOrigin([7; 16]),
+    };
     for request in [
         Request::PairStart { alias: None },
+        delivery.clone(),
         Request::AcknowledgeRecoverySaved,
     ] {
         assert!(matches!(
@@ -265,6 +270,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         clipboard(),
         Request::Init { alias: None },
         Request::PairStart { alias: None },
+        delivery,
         Request::AcknowledgeRecoverySaved,
         Request::Join {
             credential: "handled by the host".to_owned().into(),
@@ -309,6 +315,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
             "clipboard",
             "init",
             "pair",
+            "delivery",
             "acknowledge",
             "join",
             "leave",
@@ -596,6 +603,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"stream_close","stream_id":1}"#,
     ];
     const ADMINISTRATION: &[&str] = &[
+        r#"{"op":"record_recovery_card_delivery","origin":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#,
         r#"{"op":"acknowledge_recovery_saved"}"#,
         r#"{"op":"pair_start","alias":""}"#,
         r#"{"op":"set_config","clear_operator":true}"#,
@@ -789,20 +797,79 @@ async fn cold_start_down_up_and_operator_persistence() {
             ..
         }
     ));
-    let Response::RecoveryCard { card_text } = connect_and_call(
-        &mut client,
-        Request::RecoveryCardExportPaper {
-            confirm_plaintext_paper: true,
-        },
-    )
-    .await
-    .unwrap() else {
+    async fn assert_conflict(client: &mut DuplexStream, request: Request) {
+        let response = connect_and_call(client, request).await.unwrap();
+        assert!(
+            matches!(
+                response,
+                Response::Error {
+                    code: Code::Conflict,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+    }
+
+    let paper = || Request::RecoveryCardExportPaper {
+        confirm_plaintext_paper: true,
+    };
+    let Response::RecoveryCard { origin: stale, .. } =
+        connect_and_call(&mut client, paper()).await.unwrap()
+    else {
+        panic!("expected paper recovery card")
+    };
+    // Rendering alone must not enable confirmation, even after reopening.
+    assert_conflict(&mut client, Request::AcknowledgeRecoverySaved).await;
+    for request in [Request::Down, Request::Up] {
+        assert!(matches!(
+            connect_and_call(&mut client, request).await.unwrap(),
+            Response::Ok
+        ));
+    }
+    assert!(
+        status(&mut client, Stage::Running)
+            .await
+            .pending_actions
+            .contains(&LocalApiPendingAction::RecoveryCardExport)
+    );
+    let Response::RecoveryCard { card_text, origin } =
+        connect_and_call(&mut client, paper()).await.unwrap()
+    else {
         panic!("expected explicitly confirmed paper recovery card")
     };
+    assert_ne!(stale, origin);
+    assert_conflict(
+        &mut client,
+        Request::RecordRecoveryCardDelivery { origin: stale },
+    )
+    .await;
+    assert_conflict(&mut client, Request::AcknowledgeRecoverySaved).await;
+    let path = profile.path().join("paper-card");
+    crate::windows_service::user_bridge::write_recovery_card_file(&path, &card_text).unwrap();
+    assert!(matches!(
+        server
+            .handle_request(
+                &context(Operator),
+                Request::RecordRecoveryCardDelivery { origin }
+            )
+            .await,
+        Response::Error {
+            code: Code::PermissionDenied,
+            ..
+        }
+    ));
+    assert_conflict(&mut client, Request::AcknowledgeRecoverySaved).await;
+    assert!(matches!(
+        connect_and_call(&mut client, Request::RecordRecoveryCardDelivery { origin })
+            .await
+            .unwrap(),
+        Response::Ok
+    ));
     let verified = connect_and_call(
         &mut client,
         Request::RecoveryCardVerify {
-            card_text: card_text.to_string(),
+            card_text: fs::read_to_string(path).unwrap(),
             passphrase: None,
         },
     )
@@ -848,6 +915,11 @@ async fn cold_start_down_up_and_operator_persistence() {
     assert!(running.node_id.is_some());
     assert_eq!(reopened.node_id, running.node_id);
     assert_eq!(reopened.network_id, running.network_id);
+    assert!(
+        !reopened
+            .pending_actions
+            .contains(&LocalApiPendingAction::RecoveryCardExport)
+    );
 
     let operator = if cfg!(windows) {
         "S-1-5-21-1-2-3-1001"
@@ -2481,12 +2553,58 @@ async fn guest_note_save_failure_revokes_the_new_grant() {
 }
 
 #[tokio::test]
-async fn confirmed_localapi_leave_ends_a_guest_grant() {
+async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_and_reopen() {
     use crate::{
+        client_commands::{Command, dispatch},
         forwarding::Protocol,
         resources::{ResourceConfig, ResourceTable},
-        service_policy::{self, Service, ServiceRule},
+        service_policy::{Service, ServiceRule, now},
     };
+
+    // Control redemption explicitly so the first status observes the pending grant.
+    async fn serve(path: &Path, client: &Arc<NativeClient>) -> LocalApiServer {
+        let server = LocalApiServer::new_unconfigured(
+            path.to_owned(),
+            LocalApiHostMode::Standalone,
+            None,
+            LeaseRegistry::new(),
+        );
+        server.state.write().await.node = Node::Running(server.generation(client.clone()));
+        server
+    }
+
+    async fn check(server: &LocalApiServer, client: &NativeClient, expected: Option<GuestPhase>) {
+        let Response::Status { snapshot } = server
+            .handle_request(&context(Admin), Request::Status)
+            .await
+        else {
+            panic!("expected LocalAPI status");
+        };
+        let status = Box::pin(dispatch(client, Command::Status)).await.unwrap();
+        let state = Box::pin(dispatch(client, Command::StateSnapshot))
+            .await
+            .unwrap();
+        assert_eq!(state["status"], status);
+        assert_eq!(status["node"], snapshot.node_id.unwrap().to_string());
+        assert_eq!(snapshot.guest_phase, expected);
+        if let Some(phase) = expected {
+            assert_eq!(snapshot.stage, Stage::Running);
+            assert!(snapshot.pending_actions.is_empty());
+            assert_eq!(status["stage"], format!("Guest{phase:?}"));
+            assert_eq!(status["guest"]["stage"], status["stage"]);
+            assert_eq!(status["guest"]["scope"]["service"], "tcp_forward");
+            assert_eq!(status["automatic_retry"], phase == GuestPhase::Pending);
+            assert_eq!(status["members"], serde_json::json!([]));
+        } else {
+            assert_eq!(snapshot.stage, Stage::WaitingApproval);
+            assert_eq!(
+                snapshot.pending_actions,
+                [LocalApiPendingAction::AdmissionApproval]
+            );
+            assert_eq!(status["stage"], "AwaitingApproval");
+            assert!(status.get("guest").is_none());
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let config = ResourceConfig::with_defaults(ResourceTable {
@@ -2526,75 +2644,106 @@ async fn confirmed_localapi_leave_ends_a_guest_grant() {
         )
         .await
         .unwrap();
-    let invitation = issuer
-        .issue_service_guest(
-            issuer.address(),
-            Service::TcpForward,
-            service_policy::now() + 180,
-        )
-        .await
-        .unwrap();
-
-    let guest = NativeClient::join_guest_with_resources(
-        dir.path().join("guest"),
-        &invitation,
-        Ipv4Addr::LOCALHOST,
-        config,
-    )
-    .await
-    .unwrap();
-    let active = tokio::time::timeout(Duration::from_secs(15), guest.redeem_guest())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(active["stage"], "GuestActive");
-
-    let policy = guest
-        .service_rule_status(Service::TcpForward)
-        .await
-        .unwrap();
-    assert_eq!(policy.provider, invitation.details().unwrap().provider);
-    assert!(policy.rule.guests);
-    assert!(guest.service_rule_status(Service::Files).await.is_err());
-    for service in [Service::TcpForward, Service::Files] {
-        assert!(
-            guest
-                .set_local_service_peer_rule(service, policy.provider, true)
-                .await
-                .is_err()
+    for (name, terminal, ttl) in [
+        ("guest", GuestPhase::Ended, 180),
+        ("short", GuestPhase::Expired, 15),
+    ] {
+        let path = dir.path().join(name);
+        let expires = now() + ttl;
+        let invitation = issuer
+            .issue_service_guest(issuer.address(), Service::TcpForward, expires)
+            .await
+            .unwrap();
+        let guest = Arc::new(
+            NativeClient::join_guest_with_resources(
+                &path,
+                &invitation,
+                Ipv4Addr::LOCALHOST,
+                config.clone(),
+            )
+            .await
+            .unwrap(),
         );
+        let server = serve(&path, &guest).await;
+        check(&server, &guest, Some(GuestPhase::Pending)).await;
+        tokio::time::timeout(Duration::from_secs(15), guest.redeem_guest())
+            .await
+            .unwrap()
+            .unwrap();
+        check(&server, &guest, Some(GuestPhase::Active)).await;
+
+        let policy = guest
+            .service_rule_status(Service::TcpForward)
+            .await
+            .unwrap();
+        assert_eq!(policy.provider, invitation.details().unwrap().provider);
+        assert!(policy.rule.guests);
+        assert!(guest.service_rule_status(Service::Files).await.is_err());
+        for service in [Service::TcpForward, Service::Files] {
+            assert!(
+                guest
+                    .set_local_service_peer_rule(service, policy.provider, true)
+                    .await
+                    .is_err()
+            );
+        }
+
+        if terminal == GuestPhase::Ended {
+            assert!(matches!(
+                server
+                    .handle_request(&context(Admin), Request::LeaveNetwork { confirm: false })
+                    .await,
+                Response::Error {
+                    code: Code::ConfirmationRequired,
+                    ..
+                },
+            ));
+            check(&server, &guest, Some(GuestPhase::Active)).await;
+            assert!(matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    server.handle_request(&context(Admin), Request::LeaveNetwork { confirm: true })
+                )
+                .await
+                .unwrap(),
+                Response::Ok,
+            ));
+        } else {
+            let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
+            tokio::time::sleep(
+                deadline
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default(),
+            )
+            .await;
+        }
+        check(&server, &guest, Some(terminal)).await;
+        server.shutdown().await;
+        drop(guest);
+
+        let reopened = Arc::new(
+            NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap(),
+        );
+        let server = serve(&path, &reopened).await;
+        check(&server, &reopened, Some(terminal)).await;
+        server.shutdown().await;
     }
 
-    let guest = Arc::new(guest);
-    let server = LocalApiServer::new_with_client(
-        guest.clone(),
-        dir.path().to_owned(),
-        LocalApiHostMode::Standalone,
-        None,
-        LeaseRegistry::new(),
+    let path = dir.path().join("applicant");
+    let invitation = issuer.invitation().await.unwrap();
+    let applicant = Arc::new(
+        NativeClient::join_with_resources(&path, &invitation, Ipv4Addr::LOCALHOST, config)
+            .await
+            .unwrap(),
     );
-    assert!(matches!(
-        server
-            .handle_request(&context(Admin), Request::LeaveNetwork { confirm: false })
-            .await,
-        Response::Error {
-            code: Code::ConfirmationRequired,
-            ..
-        },
-    ));
-    assert!(matches!(
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            server.handle_request(&context(Admin), Request::LeaveNetwork { confirm: true })
-        )
-        .await
-        .unwrap(),
-        Response::Ok,
-    ));
     assert_eq!(
-        guest.guest_status().await.unwrap().unwrap()["stage"],
-        "GuestEnded"
+        applicant.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::AwaitingApproval
     );
+    let server = serve(&path, &applicant).await;
+    check(&server, &applicant, None).await;
     server.shutdown().await;
     issuer.close().await.unwrap();
 }

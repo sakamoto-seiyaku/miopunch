@@ -64,7 +64,7 @@
   - **守护测试**：`tests/services_it.rs`（`unsplit_forwarding_requeues_frames_when_an_old_path_stalls_after_switch`）、`tests/transport_it.rs`（`path_maintenance`、`tcp_direct`）。
 - **Transports：聚合调度、Custom、IP 与 Relay（5 个原文件）**：
   - `src/socket/transports.rs`（`+383 / -313`）：衔接 `src/socket/transports_miocube.rs`，维护动态 GSO、本地套接字标识与多传输分派。
-  - `src/socket/transports/custom.rs`（`+203 / -0`）：新增 `CustomEndpointShutdown` 及 `CustomSender` 策略与连接隔离钩子（`independent_sender`、`cancel_pending`、`network_changed`、`path_abandoned`、`can_bootstrap_connection`、`is_valid_connection_addr`、`network_path_is_current`、`guards_application_data`、`is_data_path_qualified`）。
+  - `src/socket/transports/custom.rs`（`+203 / -0`）：新增 `CustomEndpointShutdown` 及 `CustomSender` 生命周期、网络变更和建连钩子。R12-09：`path_qualification` 按原连接与地址返回 `CustomPathQualification`（不限制、禁止、仅验证、共享可用、独占可用）。Noq 的包准入与业务数据调度分别实时复核，建连和物理收发独立判断。回归：`tests/rtc_it/rtc_path_qualification.rs`。
   - `src/socket/transports/ip.rs`（`+130 / -16`）：接入 `SocketPool`、`poll_send_observing`（QAD 确认提交与 GSO 计数）、`max_transmit_segments_for` 与 `local_addr_for`。
   - `src/socket/transports/relay.rs`（`+305 / -92`）、`src/socket/transports/relay/actor.rs`（`+629 / -142`）（保留 `RelaySendRoute` 说明）：经核验上游 `iroh 1.6.0` 的单中继满队列隔离在出站队列满时直接丢弃报文，不满足 MioCube 多中继并行 QUIC 多路径下「单路满队列返回 `Poll::Pending` 施加按路背压且不阻塞健康中继，并在路由取消时精确释放预留槽位与监听中继不可用状态」的不变量；本地保留 `RelaySendRoute` 钩子，底层沿用上游 `Relay v3`。
   - **守护测试**：`iroh --lib`（`relay_pending_cancelled_actor_reservation_keeps_the_other_route`、`relay_pending_preserves_first_transmit_and_cancelled_queue_slot`、`endpoint::nat_execution::tests`、`endpoint::nat_selector::tests`）、`tests/signaling_it.rs`（`member_relay`、`a_refused_relay_candidate_can_recover_on_the_original_session`）。

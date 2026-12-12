@@ -354,11 +354,11 @@ impl CoordinatorHook {
         if let TransportAddr::Custom(address) = address
             && address.id() == crate::rtc_transport::TRANSPORT_ID
         {
-            use iroh::endpoint::transports::CustomSender;
-            return self
-                .rtc
-                .as_ref()
-                .is_some_and(|rtc| rtc.is_data_path_qualified(address, original.stable_id()));
+            use iroh::endpoint::transports::{CustomPathQualification, CustomSender};
+            return self.rtc.as_ref().is_some_and(|rtc| {
+                rtc.path_qualification(address, original.stable_id())
+                    == CustomPathQualification::QualifiedOwned
+            });
         }
         if !resources.allows_data_path(address) {
             return false;

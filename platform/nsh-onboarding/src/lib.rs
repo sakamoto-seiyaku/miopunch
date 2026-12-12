@@ -193,7 +193,7 @@ enum Overlay {
 }
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum BackAction {
     CloseOverlay,
     Navigate(Route),
@@ -201,14 +201,46 @@ enum BackAction {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn back_action(overlay: bool, route: &Route, network_tab: NetworkTab) -> Option<BackAction> {
-    if overlay {
-        return Some(BackAction::CloseOverlay);
+impl Ui {
+    fn back_action(self) -> Option<BackAction> {
+        if self.shows_onboarding() {
+            return None;
+        }
+        if self.overlay.with(Option::is_some) {
+            return Some(BackAction::CloseOverlay);
+        }
+        self.route.with(|route| {
+            let parent = route.root();
+            if *route != parent {
+                Some(BackAction::Navigate(parent))
+            } else if *route == Route::Network && self.network_tab.get() != NetworkTab::Members {
+                Some(BackAction::NetworkHome)
+            } else {
+                None
+            }
+        })
     }
-    match route {
-        route if *route != route.root() => Some(BackAction::Navigate(route.root())),
-        Route::Network if network_tab != NetworkTab::Members => Some(BackAction::NetworkHome),
-        _ => None,
+
+    fn mount_back_navigation(self, view_id: i32, notify: impl Fn(i32, bool) + 'static) {
+        let action = computed(move || self.back_action());
+        let can_consume_back = computed(move || action.with(Option::is_some));
+        effect(move || {
+            let available = can_consume_back.get();
+            if available {
+                // Read the current step on commit: closing a dialog over a detail
+                // changes the action without changing the registration.
+                element::on_back_press(move || {
+                    match action.get_untracked() {
+                        Some(BackAction::CloseOverlay) => self.close_overlay(),
+                        Some(BackAction::Navigate(route)) => self.navigate(route),
+                        Some(BackAction::NetworkHome) => self.network_tab.set(NetworkTab::Members),
+                        None => return false,
+                    }
+                    true
+                });
+            }
+            notify(view_id, available);
+        });
     }
 }
 
@@ -1040,16 +1072,12 @@ fn normalize_link(link: &str) -> String {
 }
 
 fn valid_link(link: &str) -> bool {
-    [
-        "miocube://invite/",
-        "miocube://pair/",
-        "miocube://guest/",
-    ]
-    .iter()
-    .any(|prefix| {
-        link.strip_prefix(*prefix)
-            .is_some_and(|payload| !payload.is_empty())
-    })
+    ["miocube://invite/", "miocube://pair/", "miocube://guest/"]
+        .iter()
+        .any(|prefix| {
+            link.strip_prefix(*prefix)
+                .is_some_and(|payload| !payload.is_empty())
+        })
 }
 
 fn is_guest_link(link: &str) -> bool {
@@ -1096,8 +1124,14 @@ fn peer_label(devices: &[node::Device], id: &str) -> String {
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+pub struct AppProps {
+    #[cfg(target_os = "android")]
+    view_id: i32,
+}
+
 #[component]
-pub fn App() -> impl IntoElement {
+pub fn App(_props: AppProps) -> impl IntoElement {
     #[cfg(target_os = "android")]
     {
         static STARTUP_CLEANUP: std::sync::Once = std::sync::Once::new();
@@ -1117,34 +1151,7 @@ pub fn App() -> impl IntoElement {
     let worker = worker();
     let ui = Ui::new(worker, Snapshot::default());
     #[cfg(target_os = "android")]
-    {
-        let wants_back = computed(move || {
-            !ui.shows_onboarding()
-                && back_action(
-                    ui.overlay.with(Option::is_some),
-                    &ui.route.get(),
-                    ui.network_tab.get(),
-                )
-                .is_some()
-        });
-        effect(move || {
-            if wants_back.get() {
-                element::on_back_press(move || {
-                    match back_action(
-                        ui.overlay.with_untracked(Option::is_some),
-                        &ui.route.get_untracked(),
-                        ui.network_tab.get_untracked(),
-                    ) {
-                        Some(BackAction::CloseOverlay) => ui.close_overlay(),
-                        Some(BackAction::Navigate(route)) => ui.navigate(route),
-                        Some(BackAction::NetworkHome) => ui.network_tab.set(NetworkTab::Members),
-                        None => return false,
-                    }
-                    true
-                });
-            }
-        });
-    }
+    ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
     ui_kit::apply_v3_theme(false);
     effect(move || ui.devices_home.width.set(element::window().width.0));
     #[cfg(all(windows, feature = "host-runtime"))]
@@ -1382,8 +1389,14 @@ fn default_data_dir() -> Option<PathBuf> {
 }
 
 pub fn root() -> element::Root {
-    element::Root::of::<App>()
-        .app_id(APP_ID)
+    #[cfg(target_os = "android")]
+    let root = {
+        let view_id = android_bridge::mounting_view_id();
+        element::Root::new::<App>(move || AppProps { view_id })
+    };
+    #[cfg(not(target_os = "android"))]
+    let root = element::Root::of::<App>();
+    root.app_id(APP_ID)
         .url_schemes(["miocube-onboarding", "miocube"])
 }
 

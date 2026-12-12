@@ -126,17 +126,19 @@ impl CustomSender for ResourceBoundSender {
         self.is_valid_send_addr(addr) && self.inner.can_bootstrap_connection(addr)
     }
 
-    fn is_valid_connection_addr(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        self.is_valid_send_addr(addr) && self.inner.is_valid_connection_addr(addr, connection_id)
-    }
-
-    fn guards_application_data(&self, addr: &CustomAddr) -> bool {
-        self.inner.guards_application_data(addr)
-    }
-
-    fn is_data_path_qualified(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        self.is_valid_connection_addr(addr, connection_id)
-            && self.inner.is_data_path_qualified(addr, connection_id)
+    fn path_qualification(
+        &self,
+        addr: &CustomAddr,
+        connection_id: usize,
+    ) -> CustomPathQualification {
+        let qualification = self.inner.path_qualification(addr, connection_id);
+        // Leave legacy send errors to poll_send. A denied guarded path must
+        // stay guarded even when the carrier or resource disappears.
+        if qualification != CustomPathQualification::Unguarded && !self.policy.allows_custom(addr) {
+            CustomPathQualification::Forbidden
+        } else {
+            qualification
+        }
     }
 
     fn path_associated(&self, addr: &CustomAddr) {
@@ -231,6 +233,40 @@ impl std::fmt::Display for Box<dyn CustomEndpoint> {
     }
 }
 
+/// Live permission for one custom address on one established connection.
+///
+/// Ordered for aggregation across senders: an explicit guard overrides an
+/// unrelated sender, and a matching carrier can grant its own route even if
+/// another instance of the same transport does not own it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(not(feature = "unstable-custom-transports"), allow(dead_code))]
+pub enum CustomPathQualification {
+    /// No additional restriction. Preserve legacy I/O and terminal errors.
+    Unguarded,
+    /// No packets, including probes (foreign, unavailable or retired route).
+    Forbidden,
+    /// Allow validation and acknowledgment probes, never ordinary frames.
+    ValidationOnly,
+    /// Ordinary data is allowed on a shared carrier, not an exclusive lease.
+    QualifiedShared,
+    /// Ordinary data is allowed on this connection's exclusive lease.
+    QualifiedOwned,
+}
+
+impl CustomPathQualification {
+    pub(crate) fn permits_path(self) -> bool {
+        self != Self::Forbidden
+    }
+
+    /// Whether ordinary frames may pass this gate, subject to admission policy.
+    pub fn permits_data(self) -> bool {
+        matches!(
+            self,
+            Self::Unguarded | Self::QualifiedShared | Self::QualifiedOwned
+        )
+    }
+}
+
 /// Custom sender
 ///
 /// A sender provides a poll based interface to send packets to custom addresses.
@@ -277,11 +313,16 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     fn can_bootstrap_connection(&self, addr: &CustomAddr) -> bool {
         self.is_valid_send_addr(addr)
     }
-    /// Some carriers belong to one original QUIC connection rather than a peer.
-    /// Unbound transports keep their existing behavior. Bound transports must
-    /// also reject a retired association and an original connection that closed.
-    fn is_valid_connection_addr(&self, addr: &CustomAddr, _connection_id: usize) -> bool {
-        self.is_valid_send_addr(addr)
+    /// Evaluate this exact connection and address at the point of use. Return
+    /// `Unguarded` for unrelated addresses, but `Forbidden` for an owned
+    /// transport ID with no live matching lease. This never grants bootstrap
+    /// or replaces the physical sender's address check.
+    fn path_qualification(
+        &self,
+        _addr: &CustomAddr,
+        _connection_id: usize,
+    ) -> CustomPathQualification {
+        CustomPathQualification::Unguarded
     }
     /// Report whether this carrier's actual source survived an interface update.
     /// Carriers with transparent reconnection keep their current path.
@@ -291,18 +332,6 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
         _local_ips: &std::collections::HashSet<std::net::IpAddr>,
     ) -> bool {
         true
-    }
-    /// Opt in to validation-only QUIC scheduling before ordinary-data
-    /// qualification. Legacy transports retain their existing packet/lifetime
-    /// behavior; a connection-owned RTC bridge must return true for its ID.
-    fn guards_application_data(&self, _addr: &CustomAddr) -> bool {
-        false
-    }
-    /// Whether this exact connection/address may carry ordinary data. A false
-    /// result still permits QUIC path validation and fresh acknowledgment probes;
-    /// it is never an ordinary-data fallback, even with no other usable path.
-    fn is_data_path_qualified(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        self.is_valid_connection_addr(addr, connection_id)
     }
     /// poll sending a packet on this sender.
     ///

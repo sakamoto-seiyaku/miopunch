@@ -20,8 +20,8 @@ use iroh::address_scope::{
     is_excluded_virtual_interface, is_excluded_virtual_ip, watch_virtual_network_exclusion_epoch,
 };
 use iroh::endpoint::transports::{
-    CustomEndpoint, CustomEndpointShutdown, CustomSender, CustomTransport, FourTuple,
-    PathSelection, PathSelectionContext, PathSelector, RecvInfo, Transmit,
+    CustomEndpoint, CustomEndpointShutdown, CustomPathQualification, CustomSender, CustomTransport,
+    FourTuple, PathSelection, PathSelectionContext, PathSelector, RecvInfo, Transmit,
 };
 use iroh_base::CustomAddr;
 use n0_watcher::{Direct, Watchable};
@@ -407,11 +407,13 @@ impl TcpTransport {
     }
 
     pub(crate) fn data_path_qualified(&self, address: &CustomAddr, connection_id: usize) -> bool {
-        self.shared
-            .lock()
-            .unwrap()
-            .upgrade()
-            .is_some_and(|shared| shared.data_path_qualified(address, connection_id))
+        // Unlike the endpoint-wide gate, this query is specific to TCP.
+        decode_custom(address).is_ok()
+            && self.shared.lock().unwrap().upgrade().is_some_and(|shared| {
+                shared
+                    .path_qualification(address, connection_id)
+                    .permits_data()
+            })
     }
 
     /// Retain the circuit already carrying an authenticated connection. This
@@ -961,15 +963,45 @@ impl Shared {
             })
     }
 
-    fn data_path_qualified(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        decode_custom(addr).is_ok_and(|peer| {
-            self.pending_paths
-                .lock()
-                .unwrap()
-                .routes
-                .get(&connection_id)
-                .is_none_or(|state| state.qualified.contains(&peer))
-        })
+    fn can_send_to(&self, peer: SocketAddr) -> bool {
+        !is_excluded_virtual_ip(peer.ip())
+            && self
+                .local_for(peer)
+                .is_ok_and(|local| !is_excluded_virtual_ip(local.ip()))
+            && self
+                .channel_source(peer)
+                .is_none_or(|local| !is_excluded_virtual_ip(local.ip()))
+    }
+
+    fn path_qualification(
+        &self,
+        addr: &CustomAddr,
+        connection_id: usize,
+    ) -> CustomPathQualification {
+        if !self.punching || addr.id() != DATA_TRANSPORT_ID {
+            return CustomPathQualification::Unguarded;
+        }
+        let paths = self.pending_paths.lock().unwrap();
+        if paths.routes.is_empty() {
+            return CustomPathQualification::Unguarded;
+        }
+        let Ok(peer) = decode_custom(addr) else {
+            return CustomPathQualification::Forbidden;
+        };
+        // A pending punch restricts only its original connection. Other
+        // connections retain ordinary TCP use, never an exclusive lease.
+        let qualified = paths
+            .routes
+            .get(&connection_id)
+            .is_none_or(|state| state.qualified.contains(&peer));
+        drop(paths);
+        if !self.can_send_to(peer) {
+            CustomPathQualification::Forbidden
+        } else if qualified {
+            CustomPathQualification::QualifiedShared
+        } else {
+            CustomPathQualification::ValidationOnly
+        }
     }
 
     fn associate_peer(&self, peer: SocketAddr) {
@@ -1673,27 +1705,15 @@ impl CustomSender for TcpSender {
     }
 
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        decode_custom(addr).is_ok_and(|addr| {
-            !is_excluded_virtual_ip(addr.ip())
-                && self
-                    .0
-                    .local_for(addr)
-                    .is_ok_and(|local| !is_excluded_virtual_ip(local.ip()))
-                && self
-                    .0
-                    .channel_source(addr)
-                    .is_none_or(|local| !is_excluded_virtual_ip(local.ip()))
-        })
+        decode_custom(addr).is_ok_and(|peer| self.0.can_send_to(peer))
     }
 
-    fn guards_application_data(&self, addr: &CustomAddr) -> bool {
-        self.0.punching
-            && addr.id() == DATA_TRANSPORT_ID
-            && !self.0.pending_paths.lock().unwrap().routes.is_empty()
-    }
-
-    fn is_data_path_qualified(&self, addr: &CustomAddr, connection_id: usize) -> bool {
-        self.0.data_path_qualified(addr, connection_id)
+    fn path_qualification(
+        &self,
+        addr: &CustomAddr,
+        connection_id: usize,
+    ) -> CustomPathQualification {
+        self.0.path_qualification(addr, connection_id)
     }
 
     fn path_associated(&self, addr: &CustomAddr) {

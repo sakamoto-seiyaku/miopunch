@@ -3,7 +3,6 @@
 //! `SendSAS(FALSE)`, and hardened T1 service/agent runtime loops.
 
 use std::{
-    collections::{HashMap, VecDeque},
     ffi::{OsString, c_void},
     fs, io,
     os::windows::{
@@ -19,10 +18,7 @@ use std::{
 };
 
 use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
-use tokio::{
-    net::windows::named_pipe::NamedPipeServer,
-    sync::{mpsc, watch},
-};
+use tokio::{net::windows::named_pipe::NamedPipeServer, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use windows::{
@@ -140,7 +136,8 @@ use super::{
     },
     leases::LeaseRegistry,
     supervisor::{
-        SessionSupervisor, SupervisorCommand, SupervisorEvent, normalize_console_session,
+        AgentAdmission, AgentEvent, AgentIdentity, AgentPlatform, SessionSupervisor,
+        SupervisorEvent, normalize_console_session,
     },
     user_bridge::{ServiceNodeHost, UserBridgeHub},
 };
@@ -337,32 +334,39 @@ pub struct SpawnedAgentProcess {
 }
 
 impl SpawnedAgentProcess {
-    /// Returns a shared handle reference for deterministic termination and wait.
-    fn shared_handle(&self) -> Arc<HandleGuard> {
-        Arc::clone(&self.handle)
-    }
-
     /// Blocks until the agent process exits and returns its Win32 exit code.
     pub fn wait_for_exit(self) -> (u32, Duration) {
-        let handle = self.handle.0;
-        // SAFETY: `handle` stays alive via `self.handle` for `WaitForSingleObject`
-        // and `GetExitCodeProcess`.
-        unsafe {
-            let _ = WaitForSingleObject(handle, INFINITE);
-            let mut exit_code = 0u32;
-            let _ = GetExitCodeProcess(handle, &mut exit_code);
-            (exit_code, self.started_at.elapsed())
+        if let Err(err) = self.wait_for_signal() {
+            warn!(%err, "could not confirm Desktop agent exit");
         }
+        let mut exit_code = 0;
+        // SAFETY: self retains the original handle and exit_code is writable.
+        unsafe {
+            let _ = GetExitCodeProcess(self.handle.0, &mut exit_code);
+        }
+        (exit_code, self.started_at.elapsed())
+    }
+
+    fn wait_for_signal(&self) -> Result<Duration, String> {
+        // SAFETY: self retains the original process handle throughout the wait.
+        let wait = unsafe { WaitForSingleObject(self.handle.0, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!(
+                "Desktop agent wait failed for pid={} (0x{:08x}): {}",
+                self.pid,
+                wait.0,
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(self.started_at.elapsed())
     }
 }
 
 struct TrackedAgent {
-    pid: u32,
-    handle: Arc<HandleGuard>,
-    /// Dedicated per-generation kill-on-close Job Object. Windows pins a Job
-    /// Object to the Terminal Services session of its first assigned process,
-    /// so every spawned generation must own its own job to support migration.
-    _job: Arc<HandleGuard>,
+    process: AgentProcess,
+    /// Windows pins a Job Object to the session of its first assigned process.
+    /// Each generation therefore needs its own kill-on-close job.
+    job: HandleGuard,
 }
 
 fn encode_wide(value: &str) -> Vec<u16> {
@@ -541,7 +545,7 @@ fn allowed_production_install_roots() -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
-fn create_kill_on_close_job() -> Result<Arc<HandleGuard>, String> {
+fn create_kill_on_close_job() -> Result<HandleGuard, String> {
     // SAFETY: Creates an unnamed Win32 Job Object owned by the returned HandleGuard.
     let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
         .map(HandleGuard)
@@ -562,7 +566,7 @@ fn create_kill_on_close_job() -> Result<Arc<HandleGuard>, String> {
     }
     .map_err(|err| format!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {err}"))?;
 
-    Ok(Arc::new(job))
+    Ok(job)
 }
 
 /// Compatibility entry point for callers that only consume success/failure.
@@ -1656,44 +1660,61 @@ unsafe fn service_ctrl_handler_ex_inner(
     }
 }
 
-/// Newly created, suspended Session N Desktop agent awaiting `expected_agent`
-/// registration before its primary thread is resumed.
-struct SuspendedAgentProcess {
+/// The supervisor retains the original process handle through startup and
+/// retirement. Only the primary thread handle is consumed by resume.
+struct AgentProcess {
     pid: u32,
     session_id: u32,
-    process_guard: HandleGuard,
-    thread_guard: HandleGuard,
+    process_guard: Arc<HandleGuard>,
+    thread_guard: Option<HandleGuard>,
 }
 
-impl SuspendedAgentProcess {
-    fn terminate_and_wait(&self) {
-        // SAFETY: `self.process_guard.0` is an owned process handle created by CreateProcessAsUserW.
-        unsafe {
-            let _ = TerminateProcess(self.process_guard.0, 1);
-            let _ = WaitForSingleObject(
-                self.process_guard.0,
-                AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
-            );
+impl AgentProcess {
+    fn terminate_and_wait(&self, exit_code: u32) -> Result<(), String> {
+        let pid = self.pid;
+        let wait_ms = AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32;
+        // SAFETY: this is the original process handle, never a lookup by recycled PID.
+        let outcome = unsafe {
+            let term_res = TerminateProcess(self.process_guard.0, exit_code);
+            let wait = WaitForSingleObject(self.process_guard.0, wait_ms);
+            (term_res, wait)
+        };
+
+        match outcome {
+            (_, wait) if wait == WAIT_OBJECT_0 => {
+                info!(pid, "Desktop agent terminated and exited cleanly");
+                Ok(())
+            }
+            (Err(term_err), wait) => Err(format!(
+                "TerminateProcess failed for pid={pid} ({term_err}) and WaitForSingleObject returned 0x{:08x}",
+                wait.0
+            )),
+            (Ok(()), wait) if wait == WAIT_TIMEOUT => Err(format!(
+                "timed out after {wait_ms}ms waiting for terminated Desktop agent pid={pid} to exit"
+            )),
+            (Ok(()), other) => Err(format!(
+                "unexpected WaitForSingleObject result 0x{:08x} for Desktop agent pid={pid}",
+                other.0
+            )),
         }
     }
 
-    fn resume(self) -> Result<SpawnedAgentProcess, String> {
+    fn resume(&mut self) -> Result<SpawnedAgentProcess, String> {
+        let thread = self.thread_guard.take().expect("resume once");
         // SAFETY: Resumes the newly assigned primary thread; `u32::MAX` signals failure.
-        let prev_suspend = unsafe { ResumeThread(self.thread_guard.0) };
+        let prev_suspend = unsafe { ResumeThread(thread.0) };
         if prev_suspend == u32::MAX {
             let err = std::io::Error::last_os_error();
-            self.terminate_and_wait();
             return Err(format!(
                 "ResumeThread(session={}, pid={}) failed: {err}",
                 self.session_id, self.pid
             ));
         }
-        drop(self.thread_guard);
         Ok(SpawnedAgentProcess {
             pid: self.pid,
             session_id: self.session_id,
             started_at: Instant::now(),
-            handle: Arc::new(self.process_guard),
+            handle: Arc::clone(&self.process_guard),
         })
     }
 }
@@ -1706,15 +1727,20 @@ pub fn spawn_desktop_agent_in_session(
     config: &ServiceConfig,
     session_id: u32,
 ) -> Result<SpawnedAgentProcess, String> {
-    spawn_desktop_agent_suspended(exe_path, config, session_id, None)?.resume()
+    let mut process = spawn_desktop_agent_suspended(exe_path, config, session_id)?;
+    process
+        .resume()
+        .map_err(|err| match process.terminate_and_wait(1) {
+            Ok(()) => err,
+            Err(cleanup) => format!("{err}; {cleanup}"),
+        })
 }
 
 fn spawn_desktop_agent_suspended(
     exe_path: &Path,
     config: &ServiceConfig,
     session_id: u32,
-    job: Option<HANDLE>,
-) -> Result<SuspendedAgentProcess, String> {
+) -> Result<AgentProcess, String> {
     let mut raw_token = HANDLE::default();
     // SAFETY: Opens the current LocalSystem service process token with MAXIMUM_ALLOWED.
     unsafe {
@@ -1761,7 +1787,7 @@ fn spawn_desktop_agent_suspended(
         ..Default::default()
     };
     let mut process_info = PROCESS_INFORMATION::default();
-    // Always spawn suspended so Job Object assignment AND `expected_agent`
+    // Always spawn suspended so Job Object assignment AND pipe identity
     // registration complete strictly before the Desktop agent executes its
     // first instruction and connects to the Agent Named Pipe.
     let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
@@ -1785,27 +1811,12 @@ fn spawn_desktop_agent_suspended(
     }
     .map_err(|err| format!("CreateProcessAsUserW(session={session_id}) failed: {err}"))?;
 
-    let suspended = SuspendedAgentProcess {
+    Ok(AgentProcess {
         pid: process_info.dwProcessId,
         session_id,
-        process_guard: HandleGuard(process_info.hProcess),
-        thread_guard: HandleGuard(process_info.hThread),
-    };
-
-    if let Some(job_handle) = job {
-        // SAFETY: Assigns the suspended Desktop agent to its generation-scoped kill-on-close
-        // Job Object before its first instruction executes so it can never outlive a crashed service.
-        if let Err(err) = unsafe { AssignProcessToJobObject(job_handle, suspended.process_guard.0) }
-        {
-            suspended.terminate_and_wait();
-            return Err(format!(
-                "AssignProcessToJobObject(session={session_id}, pid={}) failed: {err}",
-                suspended.pid
-            ));
-        }
-    }
-
-    Ok(suspended)
+        process_guard: Arc::new(HandleGuard(process_info.hProcess)),
+        thread_guard: Some(HandleGuard(process_info.hThread)),
+    })
 }
 
 /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) from the
@@ -1928,8 +1939,7 @@ async fn host_service_async_main(
         Arc::clone(&log_error),
         shutdown.clone(),
     );
-    let (active_session_tx, _active_session_rx) = watch::channel::<Option<u32>>(None);
-    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     // Bind all hardened Named Pipe listeners before publishing SERVICE_RUNNING.
     let agent_listener = HardenedPipeListener::bind(config.agent_pipe_name(), PipeRole::Agent)
@@ -1962,12 +1972,19 @@ async fn host_service_async_main(
     node_host.set_unattended_open_pending(true);
 
     let accept_cancel = CancellationToken::new();
-    let expected_agent: Arc<Mutex<Option<(u64, u32, u32)>>> = Arc::new(Mutex::new(None));
+    let mut supervisor = SessionSupervisor::new(ScmAgentPlatform {
+        exe_path: &exe_path,
+        config: &config,
+        logs_dir: &logs_dir,
+        agent_hub: &agent_hub,
+        user_session_cancel: &user_session_cancel,
+        events: internal_tx,
+    });
     let mut agent_task = tokio::spawn(run_agent_pipe_accept_loop(
         agent_listener,
         config.service_name.clone(),
         Arc::clone(&agent_hub),
-        Arc::clone(&expected_agent),
+        supervisor.admission(),
         accept_cancel.clone(),
         shutdown.clone(),
     ));
@@ -2064,122 +2081,41 @@ async fn host_service_async_main(
         }
     });
 
-    let mut supervisor = SessionSupervisor::new();
-    let mut tracked_agents: HashMap<u64, TrackedAgent> = HashMap::new();
-    let mut restart_timer: Option<tokio::task::JoinHandle<()>> = None;
-
-    let initial_console = current_active_console_session();
-    let initial_cmds = supervisor.handle_event(SupervisorEvent::Started {
-        active_console_session: initial_console,
+    supervisor.handle_event(SupervisorEvent::Started {
+        active_console_session: current_active_console_session(),
     });
-    execute_supervisor_commands(
-        initial_cmds,
-        &mut supervisor,
-        &exe_path,
-        &config,
-        &active_session_tx,
-        &internal_tx,
-        &user_session_cancel,
-        &agent_hub,
-        &expected_agent,
-        &mut tracked_agents,
-        &mut restart_timer,
-    )
-    .await;
 
     loop {
-        let next_event = tokio::select! {
-            ev = scm_event_rx.recv() => ev,
-            ev = internal_rx.recv() => ev,
-        };
-        let Some(event) = next_event else {
-            break;
-        };
-        let is_stop = matches!(event, SupervisorEvent::StopRequested);
-        let is_disconnect = matches!(event, SupervisorEvent::ConsoleDisconnect(_));
-        if let SupervisorEvent::AgentExited { generation, .. } = &event {
-            tracked_agents.remove(generation);
-            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_some_and(|(g, _, _)| g == *generation) {
-                *slot = None;
+        tokio::select! {
+            biased;
+            event = scm_event_rx.recv() => {
+                let Some(event) = event else { break };
+                if matches!(event, SupervisorEvent::StopRequested) {
+                    break;
+                }
+                let disconnect = matches!(event, SupervisorEvent::ConsoleDisconnect(_));
+                supervisor.handle_event(event);
+                // Fast user switching may already have attached a new console.
+                if disconnect
+                    && let Some(sid) = current_active_console_session()
+                    && supervisor.active_console_session() != Some(sid)
+                {
+                    supervisor.handle_event(SupervisorEvent::ConsoleConnect(sid));
+                }
             }
-        }
-
-        let mut cmds = supervisor.handle_event(event);
-        // Reconcile ConsoleDisconnect against live WTSGetActiveConsoleSessionId in case
-        // Windows fast-user-switching already attached a new console session.
-        if is_disconnect
-            && !supervisor.is_stopping()
-            && let Some(actual_sid) = current_active_console_session()
-            && supervisor.active_console_session() != Some(actual_sid)
-        {
-            cmds.extend(supervisor.handle_event(SupervisorEvent::ConsoleConnect(actual_sid)));
-        }
-
-        if is_stop {
-            // Close new admission immediately while keeping active agent IPC
-            // open long enough to send P0 Shutdown and let the Agent restore
-            // display mode, host audio mute, and held inputs cleanly.
-            accept_cancel.cancel();
-            revoke_user_companions(&user_session_cancel, "service_stopping", true);
-            status_reporter.report_stop_pending(10_000);
-        }
-
-        execute_supervisor_commands(
-            cmds,
-            &mut supervisor,
-            &exe_path,
-            &config,
-            &active_session_tx,
-            &internal_tx,
-            &user_session_cancel,
-            &agent_hub,
-            &expected_agent,
-            &mut tracked_agents,
-            &mut restart_timer,
-        )
-        .await;
-        if is_stop {
-            break;
+            Some(event) = internal_rx.recv() => supervisor.handle_agent_event(event),
+            event = supervisor.next_timeout() => supervisor.handle_agent_event(event),
         }
     }
 
-    status_reporter.report_stop_pending(5_000);
-    if let Some(handle) = restart_timer.take() {
-        handle.abort();
-    }
+    // Stop admission but retain active IPC for graceful display/audio/input restoration.
     accept_cancel.cancel();
-    revoke_user_companions(&user_session_cancel, "service_stopping", true);
-
-    let mut cleanup_errors: Vec<String> = Vec::new();
-    let remaining_gens: Vec<u64> = tracked_agents.keys().copied().collect();
-    for generation in remaining_gens {
-        if let Some(tracked) = tracked_agents.get(&generation) {
-            let pid = tracked.pid;
-            let handle = Arc::clone(&tracked.handle);
-            match terminate_and_wait_agent(
-                &agent_hub,
-                generation,
-                pid,
-                handle,
-                "service_stopping",
-                AGENT_TERMINATE_WAIT_TIMEOUT,
-            )
-            .await
-            {
-                Ok(()) => {
-                    tracked_agents.remove(&generation);
-                    let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_some_and(|(g, _, _)| g == generation) {
-                        *slot = None;
-                    }
-                }
-                Err(err) => {
-                    append_durable_service_log(&logs_dir, "ERROR", &err);
-                    cleanup_errors.push(err);
-                }
-            }
-        }
+    status_reporter.report_stop_pending(10_000);
+    supervisor.handle_event(SupervisorEvent::StopRequested);
+    status_reporter.report_stop_pending(5_000);
+    let mut cleanup_errors = Vec::new();
+    if let Err(err) = supervisor.finish_stop() {
+        cleanup_errors.push(err);
     }
 
     // Now tear down the Service-side IPC links, UserCompanion pipe loop (and all
@@ -2244,301 +2180,132 @@ fn revoke_user_companions(
     to_cancel.cancel();
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_supervisor_commands(
-    initial: Vec<SupervisorCommand>,
-    supervisor: &mut SessionSupervisor,
-    exe_path: &Path,
-    config: &ServiceConfig,
-    active_session_tx: &watch::Sender<Option<u32>>,
-    internal_tx: &mpsc::UnboundedSender<SupervisorEvent>,
-    user_session_cancel: &Arc<Mutex<CancellationToken>>,
-    agent_hub: &Arc<AgentBridgeHub>,
-    expected_agent: &Arc<Mutex<Option<(u64, u32, u32)>>>,
-    tracked_agents: &mut HashMap<u64, TrackedAgent>,
-    restart_timer: &mut Option<tokio::task::JoinHandle<()>>,
-) {
-    let logs_dir = config.logs_dir();
-    let mut queue = VecDeque::from(initial);
-    while let Some(cmd) = queue.pop_front() {
-        match cmd {
-            SupervisorCommand::RevokeUserCompanions { reason } => {
-                revoke_user_companions(user_session_cancel, reason, supervisor.is_stopping());
-            }
-            SupervisorCommand::UpdateActiveConsoleSession(session) => {
-                let _ = active_session_tx.send(session);
-            }
-            SupervisorCommand::TerminateAgent { generation, pid } => {
-                if let Some(tracked) = tracked_agents.get(&generation) {
-                    let handle = Arc::clone(&tracked.handle);
-                    let reason = if supervisor.is_stopping() {
-                        "service_stopping"
-                    } else {
-                        "session_transition"
-                    };
-                    match terminate_and_wait_agent(
-                        agent_hub,
-                        generation,
-                        tracked.pid,
-                        handle,
-                        reason,
-                        AGENT_TERMINATE_WAIT_TIMEOUT,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            tracked_agents.remove(&generation);
-                            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_some_and(|(g, _, _)| g == generation) {
-                                *slot = None;
-                            }
-                        }
-                        Err(err) => {
-                            error!(generation, pid, %err, "failed to confirm Desktop agent exit");
-                            append_durable_service_log(&logs_dir, "ERROR", &err);
-                        }
-                    }
-                } else {
-                    warn!(
-                        generation,
-                        pid, "TerminateAgent requested for already-exited agent generation"
-                    );
-                }
-            }
-            SupervisorCommand::SpawnAgent {
-                generation,
-                session_id,
-            } => {
-                if let Some(handle) = restart_timer.take() {
-                    handle.abort();
-                }
-                if !tracked_agents.is_empty() {
-                    let err = format!(
-                        "refusing to spawn Desktop agent generation={generation} session={session_id} while {} previous agent handle(s) have not confirmed exit",
-                        tracked_agents.len()
-                    );
-                    error!(%err);
-                    append_durable_service_log(&logs_dir, "ERROR", &err);
-                    let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
-                    queue.extend(follow_up);
-                    continue;
-                }
-                let generation_job = match create_kill_on_close_job() {
-                    Ok(job) => job,
-                    Err(err) => {
-                        error!(generation, session_id, %err, "failed to create per-generation Job Object");
-                        append_durable_service_log(
-                            &logs_dir,
-                            "ERROR",
-                            &format!(
-                                "generation={generation} session={session_id} CreateJobObjectW failed: {err}"
-                            ),
-                        );
-                        let follow_up =
-                            supervisor.record_agent_spawn_failed(generation, session_id);
-                        queue.extend(follow_up);
-                        continue;
-                    }
+struct ScmAgentPlatform<'a> {
+    exe_path: &'a Path,
+    config: &'a ServiceConfig,
+    logs_dir: &'a Path,
+    agent_hub: &'a AgentBridgeHub,
+    user_session_cancel: &'a Arc<Mutex<CancellationToken>>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl AgentPlatform for ScmAgentPlatform<'_> {
+    type Process = TrackedAgent;
+    type WaitHandle = SpawnedAgentProcess;
+
+    fn spawn_suspended(&mut self, session_id: u32) -> Result<(u32, TrackedAgent), String> {
+        let job = create_kill_on_close_job()?;
+        let process = spawn_desktop_agent_suspended(self.exe_path, self.config, session_id)?;
+        Ok((process.pid, TrackedAgent { process, job }))
+    }
+
+    fn resume(&mut self, agent: &mut TrackedAgent) -> Result<SpawnedAgentProcess, String> {
+        let pid = agent.process.pid;
+        // SAFETY: Both handles are owned by this generation. Assignment happens
+        // while suspended, so even assignment failure follows confirmed retirement.
+        unsafe { AssignProcessToJobObject(agent.job.0, agent.process.process_guard.0) }
+            .map_err(|err| format!("AssignProcessToJobObject(pid={pid}) failed: {err}"))?;
+        agent.process.resume()
+    }
+
+    fn observe_exit(
+        &mut self,
+        id: AgentIdentity,
+        child: SpawnedAgentProcess,
+    ) -> Result<(), String> {
+        let AgentIdentity {
+            generation, pid, ..
+        } = id;
+        let tx = self.events.clone();
+        std::thread::Builder::new()
+            .name(format!("miocube-agent-wait-{generation}-{pid}"))
+            .spawn(move || {
+                let event = match child.wait_for_signal() {
+                    Ok(ran_for) => AgentEvent::Exited(id, ran_for),
+                    Err(err) => AgentEvent::ObserverFailed(id, err),
                 };
-                match spawn_desktop_agent_suspended(
-                    exe_path,
-                    config,
-                    session_id,
-                    Some(generation_job.0),
-                ) {
-                    Ok(suspended) => {
-                        let pid = suspended.pid;
-                        // Register expected `(generation, pid, session_id)` BEFORE calling
-                        // `ResumeThread` so the newly resumed Desktop agent can never race
-                        // ahead of registration when connecting to the Agent Named Pipe.
-                        let prev_expected = {
-                            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-                            let prev = *slot;
-                            *slot = Some((generation, pid, session_id));
-                            prev
-                        };
-                        match suspended.resume() {
-                            Ok(child) => {
-                                info!(
-                                    generation,
-                                    session_id, pid, "spawned Session N SYSTEM Desktop agent"
-                                );
-                                append_durable_service_log(
-                                    &logs_dir,
-                                    "INFO",
-                                    &format!(
-                                        "spawned Desktop agent generation={generation} session={session_id} pid={pid}"
-                                    ),
-                                );
-                                tracked_agents.insert(
-                                    generation,
-                                    TrackedAgent {
-                                        pid,
-                                        handle: child.shared_handle(),
-                                        _job: generation_job,
-                                    },
-                                );
-                                let follow_up =
-                                    supervisor.record_agent_started(generation, session_id, pid);
-                                queue.extend(follow_up);
-                                let exit_tx = internal_tx.clone();
-                                std::thread::Builder::new()
-                                    .name(format!("miocube-agent-wait-{generation}-{pid}"))
-                                    .spawn(move || {
-                                        let (exit_code, ran_for) = child.wait_for_exit();
-                                        let _ = exit_tx.send(SupervisorEvent::AgentExited {
-                                            generation,
-                                            session_id,
-                                            pid,
-                                            exit_code,
-                                            ran_for,
-                                        });
-                                    })
-                                    .ok();
-                            }
-                            Err(err) => {
-                                {
-                                    let mut slot =
-                                        expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-                                    if *slot == Some((generation, pid, session_id)) {
-                                        *slot = prev_expected;
-                                    }
-                                }
-                                drop(generation_job);
-                                error!(
-                                    generation,
-                                    session_id,
-                                    pid,
-                                    %err,
-                                    "failed to resume suspended Desktop agent; rolled back registration"
-                                );
-                                append_durable_service_log(
-                                    &logs_dir,
-                                    "ERROR",
-                                    &format!(
-                                        "failed to resume Desktop agent generation={generation} session={session_id} pid={pid}: {err}"
-                                    ),
-                                );
-                                let follow_up =
-                                    supervisor.record_agent_spawn_failed(generation, session_id);
-                                queue.extend(follow_up);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error!(generation, session_id, %err, "failed to spawn Desktop agent");
-                        append_durable_service_log(
-                            &logs_dir,
-                            "ERROR",
-                            &format!(
-                                "failed to spawn Desktop agent generation={generation} session={session_id}: {err}"
-                            ),
-                        );
-                        let follow_up =
-                            supervisor.record_agent_spawn_failed(generation, session_id);
-                        queue.extend(follow_up);
-                    }
-                }
-            }
-            SupervisorCommand::ScheduleRestart {
-                generation,
-                session_id,
-                delay,
-            } => {
-                if let Some(handle) = restart_timer.take() {
-                    handle.abort();
-                }
+                let _ = tx.send(event);
+            })
+            .map(drop)
+            .map_err(|err| format!("could not attach Desktop agent exit waiter pid={pid}: {err}"))
+    }
+
+    fn terminate_and_wait(
+        &mut self,
+        id: AgentIdentity,
+        agent: &TrackedAgent,
+        reason: &'static str,
+    ) -> Result<(), String> {
+        // ServiceMain drives Runtime::block_on; the runtime workers remain
+        // free to serve IPC. Retirement itself must not require a new thread
+        // when waiter thread creation just failed.
+        let AgentIdentity {
+            generation, pid, ..
+        } = id;
+        // Attempt graceful P0 Shutdown first so the Desktop Agent can release held
+        // inputs, restore display mode, and unmute host audio cleanly before we
+        // fall back to TerminateProcess.
+        if self.agent_hub.request_graceful_shutdown(generation, reason) {
+            let graceful_ms = AGENT_GRACEFUL_SHUTDOWN_TIMEOUT
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            // SAFETY: the supervisor retains the original handle throughout retirement.
+            if unsafe { WaitForSingleObject(agent.process.process_guard.0, graceful_ms) }
+                == WAIT_OBJECT_0
+            {
                 info!(
                     generation,
-                    session_id,
-                    delay_ms = delay.as_millis() as u64,
-                    "scheduling Desktop agent restart"
+                    pid, reason, "Desktop agent exited cleanly after graceful Shutdown"
                 );
-                let tx = internal_tx.clone();
-                *restart_timer = Some(tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = tx.send(SupervisorEvent::BackoffElapsed { generation });
-                }));
+                return Ok(());
             }
+            warn!(
+                generation,
+                pid,
+                graceful_ms,
+                "Desktop agent did not exit within graceful Shutdown window; falling back to TerminateProcess"
+            );
         }
+
+        agent.process.terminate_and_wait(0)
+    }
+
+    fn revoke_companions(&mut self, reason: &'static str, permanent: bool) {
+        revoke_user_companions(self.user_session_cancel, reason, permanent);
+    }
+
+    fn report_started(&mut self, id: AgentIdentity) {
+        let AgentIdentity {
+            generation,
+            session_id,
+            pid,
+        } = id;
+        info!(
+            generation,
+            session_id, pid, "spawned Session N SYSTEM Desktop agent"
+        );
+        append_durable_service_log(
+            self.logs_dir,
+            "INFO",
+            &format!(
+                "spawned Desktop agent generation={generation} session={session_id} pid={pid}"
+            ),
+        );
+    }
+
+    fn report_failure(&self, message: &str) {
+        error!(error = %message, "Desktop agent supervision failed");
+        append_durable_service_log(self.logs_dir, "ERROR", message);
     }
 }
 
 const AGENT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-async fn terminate_and_wait_agent(
-    hub: &AgentBridgeHub,
-    generation: u64,
-    pid: u32,
-    handle: Arc<HandleGuard>,
-    reason: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    // Attempt graceful P0 Shutdown first so the Desktop Agent can release held
-    // inputs, restore display mode, and unmute host audio cleanly before we
-    // fall back to TerminateProcess.
-    if hub.request_graceful_shutdown(generation, reason) {
-        let graceful_ms = AGENT_GRACEFUL_SHUTDOWN_TIMEOUT
-            .as_millis()
-            .min(u32::MAX as u128) as u32;
-        let wait_handle = Arc::clone(&handle);
-        if let Ok(wait) = tokio::task::spawn_blocking(move || unsafe {
-            WaitForSingleObject(wait_handle.0, graceful_ms)
-        })
-        .await
-            && wait == WAIT_OBJECT_0
-        {
-            info!(
-                generation,
-                pid, reason, "Desktop agent exited cleanly after graceful Shutdown"
-            );
-            return Ok(());
-        }
-        warn!(
-            generation,
-            pid,
-            graceful_ms,
-            "Desktop agent did not exit within graceful Shutdown window; falling back to TerminateProcess"
-        );
-    }
-
-    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-    let outcome = tokio::task::spawn_blocking(move || {
-        // SAFETY: `handle.0` is the original process handle returned by CreateProcessAsUserW,
-        // kept alive by `Arc<HandleGuard>` across TerminateProcess + WaitForSingleObject.
-        unsafe {
-            let term_res = TerminateProcess(handle.0, 0);
-            let wait = WaitForSingleObject(handle.0, wait_ms);
-            (term_res, wait)
-        }
-    })
-    .await
-    .map_err(|err| format!("Desktop agent termination waiter task failed for pid={pid}: {err}"))?;
-
-    match outcome {
-        (_, wait) if wait == WAIT_OBJECT_0 => {
-            info!(pid, "Desktop agent terminated and exited cleanly");
-            Ok(())
-        }
-        (Err(term_err), wait) => Err(format!(
-            "TerminateProcess failed for pid={pid} ({term_err}) and WaitForSingleObject returned 0x{:08x}",
-            wait.0
-        )),
-        (Ok(()), wait) if wait == WAIT_TIMEOUT => Err(format!(
-            "timed out after {wait_ms}ms waiting for terminated Desktop agent pid={pid} to exit"
-        )),
-        (Ok(()), other) => Err(format!(
-            "unexpected WaitForSingleObject result 0x{:08x} for Desktop agent pid={pid}",
-            other.0
-        )),
-    }
-}
-
 async fn run_agent_pipe_accept_loop(
     mut listener: HardenedPipeListener,
     service_name: String,
     hub: Arc<AgentBridgeHub>,
-    expected_agent: Arc<Mutex<Option<(u64, u32, u32)>>>,
+    admission: AgentAdmission,
     accept_cancel: CancellationToken,
     shutdown: CancellationToken,
 ) {
@@ -2553,19 +2320,8 @@ async fn run_agent_pipe_accept_loop(
                 // Verify that the connecting SYSTEM client matches the exact
                 // `(generation, pid, session_id)` currently owned by the
                 // SessionSupervisor — reject stale or unauthorized callers.
-                let authorized_gen = {
-                    let slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
-                    match *slot {
-                        Some((gen_id, expected_pid, expected_session_id))
-                            if expected_pid == client.pid
-                                && expected_session_id == client.session_id =>
-                        {
-                            Some(gen_id)
-                        }
-                        _ => None,
-                    }
-                };
-                let Some(generation) = authorized_gen else {
+                let Some(generation) = admission.generation_for(client.pid, client.session_id)
+                else {
                     warn!(
                         pid = client.pid,
                         session_id = client.session_id,
@@ -2575,6 +2331,7 @@ async fn run_agent_pipe_accept_loop(
                 };
                 let svc = service_name.clone();
                 let hub_ref = Arc::clone(&hub);
+                let admission = admission.clone();
                 let cancel = shutdown.child_token();
                 tokio::spawn(async move {
                     let mut reader = FrameReader::new();
@@ -2591,6 +2348,12 @@ async fn run_agent_pipe_accept_loop(
                     .await
                     {
                         Ok(true) => {
+                            // Retirement or PID reuse can race the asynchronous handshake.
+                            if admission.generation_for(client.pid, client.session_id)
+                                != Some(generation)
+                            {
+                                return;
+                            }
                             if let Err(err) = hub_ref
                                 .serve_agent_transport_with_reader(
                                     pipe,

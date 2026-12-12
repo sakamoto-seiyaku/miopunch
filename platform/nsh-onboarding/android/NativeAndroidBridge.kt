@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.view.View
+import com.longbridge.nsh.NshView
 import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.util.concurrent.ExecutionException
@@ -66,6 +68,28 @@ object NativeAndroidBridge {
 
     internal fun unregisterWorkbench(activity: MioCubeAppActivity) {
         workbenches.remove(activity)
+    }
+
+    // Native.runRust constructs the root synchronously, but its engine can mount
+    // later, after another Activity has resumed. Bind observations to this view.
+    private var mountingId = View.NO_ID
+
+    internal fun runWorkbench(view: NshView) {
+        view.id = View.generateViewId()
+        mountingId = view.id
+        try {
+            view.runRustApp("nsh")
+        } finally {
+            mountingId = View.NO_ID
+        }
+    }
+
+    @JvmStatic fun mountingViewId(): Int = mountingId
+
+    @JvmStatic fun onBackAvailabilityChanged(viewId: Int, canConsumeBack: Boolean) {
+        main.post {
+            workbenches.forEach { it.updateBackRegistration(viewId, canConsumeBack) }
+        }
     }
 
     internal fun attachResumed(activity: Activity) {

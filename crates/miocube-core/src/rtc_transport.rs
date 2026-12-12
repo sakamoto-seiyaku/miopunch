@@ -7,7 +7,8 @@ use futures_util::{FutureExt, task::AtomicWaker};
 use iroh::endpoint::{
     Connection,
     transports::{
-        CustomEndpoint, CustomEndpointShutdown, CustomSender, CustomTransport, RecvInfo, Transmit,
+        CustomEndpoint, CustomEndpointShutdown, CustomPathQualification, CustomSender,
+        CustomTransport, RecvInfo, Transmit,
     },
 };
 use iroh_base::{CustomAddr, TransportAddr};
@@ -1402,27 +1403,30 @@ impl CustomSender for RtcTransport {
     fn is_valid_send_addr(&self, address: &CustomAddr) -> bool {
         self.0.matching(address, |route| route.active()).is_some()
     }
-    fn guards_application_data(&self, address: &CustomAddr) -> bool {
-        address.id() == TRANSPORT_ID
-    }
     fn can_bootstrap_connection(&self, _address: &CustomAddr) -> bool {
         false
     }
-    fn is_valid_connection_addr(&self, address: &CustomAddr, connection_id: usize) -> bool {
-        self.0
-            .matching(address, |route| {
-                route.connection_id == connection_id && route.active()
-            })
-            .is_some()
-    }
-    fn is_data_path_qualified(&self, address: &CustomAddr, connection_id: usize) -> bool {
-        self.0
-            .matching(address, |route| {
-                route.connection_id == connection_id
-                    && route.active()
-                    && route.qualified.load(Ordering::Acquire)
-            })
-            .is_some()
+    fn path_qualification(
+        &self,
+        address: &CustomAddr,
+        connection_id: usize,
+    ) -> CustomPathQualification {
+        if address.id() != TRANSPORT_ID {
+            return CustomPathQualification::Unguarded;
+        }
+        // active() can retire the route, so release the registry lock first.
+        let route = self.0.routes.lock().unwrap().get(&connection_id).cloned();
+        let Some(route) = route else {
+            return CustomPathQualification::Forbidden;
+        };
+        if route.remote.lock().unwrap().as_ref() != Some(address) || !route.active() {
+            return CustomPathQualification::Forbidden;
+        }
+        if route.qualified.load(Ordering::Acquire) {
+            CustomPathQualification::QualifiedOwned
+        } else {
+            CustomPathQualification::ValidationOnly
+        }
     }
     fn poll_send(
         &self,
@@ -1463,7 +1467,9 @@ fn poll_enqueue_tx(
     match queue.poll_capacity(cx, bytes.len()) {
         Poll::Pending => Poll::Pending,
         Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
-        Poll::Ready(Ok(())) => Poll::Ready(queue.try_push(bytes.to_vec()).map_err(io::Error::other)),
+        Poll::Ready(Ok(())) => {
+            Poll::Ready(queue.try_push(bytes.to_vec()).map_err(io::Error::other))
+        }
     }
 }
 impl CustomEndpointShutdown for RtcTransport {

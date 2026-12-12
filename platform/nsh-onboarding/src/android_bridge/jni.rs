@@ -102,6 +102,34 @@ fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> JniResult<T>) -> Re
     result.map_err(|error| error.to_string())
 }
 
+pub(crate) fn mounting_view_id() -> i32 {
+    with_bridge(|env, class| {
+        env.call_static_method(class, "mountingViewId", "()I", &[])?
+            .i()
+    })
+    .unwrap_or_else(|error| {
+        eprintln!("无法读取 Android 视图标识：{error}");
+        -1 // View.NO_ID
+    })
+}
+
+pub(crate) fn back_availability_changed(view_id: i32, can_consume_back: bool) {
+    if let Err(error) = with_bridge(|env, class| {
+        env.call_static_method(
+            class,
+            "onBackAvailabilityChanged",
+            "(IZ)V",
+            &[
+                JValue::Int(view_id),
+                JValue::Bool(java_bool(can_consume_back)),
+            ],
+        )?
+        .v()
+    }) {
+        eprintln!("无法更新 Android 返回手势：{error}");
+    }
+}
+
 pub(crate) fn open_stream_viewer(
     session_handle: i64,
     peer_label: &str,
@@ -1861,17 +1889,17 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = generation;
         #[cfg(feature = "host-runtime")]
         if generation > 0
-            && miocube_native::virtual_network::tun::android::owns_lease(generation as u64)
+            && let Some(client) = running_client()
         {
-            if let Some(client) = running_client() {
-                runtime().spawn(async move {
-                    if with_running_client(&client, || Ok(())).is_ok() {
-                        if let Err(error) = client.set_virtual_network_enabled(false).await {
-                            eprintln!("关闭虚拟组网失败：{error}");
-                        }
-                    }
-                });
-            }
+            runtime().spawn(async move {
+                if with_running_client(&client, || Ok(())).is_ok()
+                    && let Err(error) = client
+                        .disable_virtual_network_for_android_lease(generation as u64)
+                        .await
+                {
+                    eprintln!("关闭虚拟组网失败：{error}");
+                }
+            });
         }
         Ok(())
     });

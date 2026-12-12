@@ -1031,6 +1031,18 @@ impl NativeServices {
         });
         Ok(access)
     }
+
+    pub(crate) fn local_guest_status(
+        &self,
+        node: &NativeNetwork,
+    ) -> Result<Option<LocalGuestStatus>, ClientError> {
+        let Some(invitation) = &self.guest else {
+            return Ok(None);
+        };
+        let access = self.access_shared(node)?;
+        Ok(Some(access.local_guest_status(invitation)?))
+    }
+
     fn status_access(
         &self,
         node: &NativeNetwork,
@@ -1635,11 +1647,7 @@ impl crate::native_client::NativeClient {
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
         let state = client_runtime.services.lock().await;
-        let Some(invitation) = &state.guest else {
-            return Ok(None);
-        };
-        let access = state.access_shared(&node)?;
-        Ok(Some(access.local_guest_status(invitation)?))
+        state.local_guest_status(&node)
     }
     pub async fn issue_guest(
         &self,

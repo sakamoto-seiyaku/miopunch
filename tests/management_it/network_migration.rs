@@ -111,6 +111,39 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
         node.acknowledge_recovery_saved().await.unwrap();
     }
 
+    // Keep an old-network member available for the signed departure receipt.
+    #[cfg(unix)]
+    let source_peer = {
+        let code = mover.issue_precode(expiry(), Some(1)).await.unwrap();
+        let peer = NativeClient::join_with_resources(
+            dir.path().join("source-peer"),
+            &code,
+            Ipv4Addr::LOCALHOST,
+            source_resources.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.request_admission(&code).await.unwrap(),
+            miocube_native::manual_admission::AdmissionStage::Complete
+        );
+        mover.ping(peer.address()).await.unwrap();
+        // Contact observations are saved asynchronously. The new runtime
+        // needs a durable route back to this peer after the handoff.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !source_path
+                .join("member.contacts.json")
+                .try_exists()
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("old member contact was not saved");
+        peer
+    };
+
     mover
         .set_device_display_name("Before migration")
         .await
@@ -196,16 +229,160 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     let status = mover.status().await;
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
+    #[cfg(unix)]
+    {
+        mover.confirm_migration_source_exit(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !mover
+                .migration_progress()
+                .is_some_and(|p| p.phase == MigrationPhase::SourceExited)
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("old member did not acknowledge source exit");
+        source_peer.close().await.unwrap();
+    }
     mover.close().await.unwrap();
     destination.close().await.unwrap();
     relay.shutdown().await.unwrap();
+    #[cfg(unix)]
+    retry_migrated_export_over_uds(&source_path, id, status.node.anchor).await;
+}
+
+#[cfg(unix)]
+async fn retry_migrated_export_over_uds(
+    profile: &std::path::Path,
+    id: p2panda_core::VerifyingKey,
+    destination: miocube_native::management_auth::NetworkAnchor,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use miocube_native::{
+        local_api::connect_and_call,
+        node_backup::{NodeBackup, ReplacementPackage},
+        unix_local_api::{
+            CancellationToken, UnixDaemonConfig, connect_unix_socket, run_unix_daemon,
+        },
+    };
+    use miocube_types::host_ipc::{
+        LocalApiAccessTier, LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
+        LocalApiErrorCode, LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
+    };
+    use std::fs;
+
+    async fn assert_down(caller: &mut tokio::net::UnixStream) {
+        let Response::Status { snapshot } =
+            connect_and_call(caller, Request::Status).await.unwrap()
+        else {
+            panic!("missing paused status");
+        };
+        assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+        assert_eq!(snapshot.stage, LocalApiStage::Down);
+    }
+
+    const PASSPHRASE: &str = "replacement-retry-passphrase";
+    let config = UnixDaemonConfig {
+        data_dir: profile.to_owned(),
+        socket_path: profile.parent().unwrap().join("run/api.sock"),
+        operator_uid: None,
+    };
+    let start = || async {
+        let shutdown = CancellationToken::new();
+        let mut daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        let stream = tokio::select! {
+            result = &mut daemon => panic!("daemon exited during startup: {result:?}"),
+            stream = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(stream) = connect_unix_socket(&config.socket_path).await {
+                        break stream;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => stream.expect("daemon did not bind"),
+        };
+        (shutdown, daemon, stream)
+    };
+    let export = || Request::AdminAction {
+        action: Action::ReplacementExport {
+            passphrase: PASSPHRASE.to_owned().into(),
+        },
+    };
+    let (shutdown, daemon, mut caller) = start().await;
+    let Response::Status { snapshot } = connect_and_call(&mut caller, Request::Status)
+        .await
+        .unwrap()
+    else {
+        panic!("missing migrated status");
+    };
+    assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+    assert_eq!(snapshot.stage, LocalApiStage::Running);
+    assert_eq!(snapshot.network_id, Some(destination.into()));
+    assert_eq!(
+        snapshot.node_id,
+        Some(miocube_types::NodeId::from_bytes(*id.as_bytes()))
+    );
+
+    // The target has no genesis credential. Block the optional recovery-state
+    // read in the offline snapshot, after the durable pause and runtime stop.
+    let target = profile.join("migration-target");
+    let blocker = target.join("client.recovery-save");
+    fs::create_dir(&blocker).unwrap();
+    let failure = connect_and_call(&mut caller, export()).await.unwrap();
+    assert!(
+        matches!(
+            failure,
+            Response::Error { code: LocalApiErrorCode::Internal, ref message }
+                if message == "could not export the paused replacement source"
+        ),
+        "{failure:?}"
+    );
+    let marker = target.join("replacement.source");
+    let pause = fs::read(&marker).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&pause).unwrap();
+    let package: ReplacementPackage = serde_json::from_value(state["package"].clone()).unwrap();
+    assert_eq!(package.identity, id);
+    assert_eq!(package.network, destination);
+    assert!(!profile.join("replacement.source").exists());
+    assert_down(&mut caller).await;
+    drop(caller);
+    shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+    fs::remove_dir(blocker).unwrap();
+
+    let (shutdown, daemon, mut caller) = start().await;
+    assert_down(&mut caller).await;
+    assert!(matches!(
+        connect_and_call(&mut caller, Request::Up).await.unwrap(),
+        Response::Error {
+            code: LocalApiErrorCode::Internal,
+            ..
+        }
+    ));
+    assert_down(&mut caller).await;
+    let response = connect_and_call(&mut caller, export()).await.unwrap();
+    let Response::AdminAction {
+        result: ResultDto::ReplacementExport { bytes_b64 },
+    } = response
+    else {
+        panic!("offline replacement export failed: {response:?}");
+    };
+    let bytes = STANDARD.decode(bytes_b64.as_bytes()).unwrap();
+    let backup =
+        NodeBackup::import_encrypted(std::str::from_utf8(&bytes).unwrap(), PASSPHRASE).unwrap();
+    assert_eq!(backup.package, package);
+    assert_eq!(backup.node.identity(), id);
+    assert_eq!(backup.node.network, destination);
+    assert_down(&mut caller).await;
+    drop(caller);
+    shutdown.cancel();
+    daemon.await.unwrap().unwrap();
+    assert_eq!(fs::read(marker).unwrap(), pause);
 }
 
 #[tokio::test]
 async fn rejected_client_migration_releases_retry_and_replacement_after_reopen() {
-    use miocube_native::{
-        admission_progress::ApplicationProgress, native_client::NativeClient,
-    };
+    use miocube_native::{admission_progress::ApplicationProgress, native_client::NativeClient};
     let dir = tempfile::tempdir().unwrap();
     let (relay, _, resources) = spawn_local_relay_config(true).await;
     let create = |name: &'static str| {

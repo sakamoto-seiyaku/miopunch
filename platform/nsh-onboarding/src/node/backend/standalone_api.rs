@@ -5,6 +5,20 @@ use super::{Controller, manage_standalone_device};
 use crate::node::{Action, virtual_network_key};
 #[cfg(any(windows, test))]
 use crate::node::{Snapshot, Stage};
+#[cfg(any(windows, test))]
+use miocube_native::{
+    local_api::{
+        LocalApiError, LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks,
+        LocalApiHostNode, LocalApiLiveClient,
+    },
+    native_client::{ClientInvitation, DeviceAlias},
+    service_policy::{GuestInvitation, GuestPhase, Service},
+    windows_service::user_bridge::UserBridgeCancellationToken as CancellationToken,
+};
+use miocube_native::{
+    native_client::{ClientError, NativeClient},
+    protocol_types::verifying_key,
+};
 use miocube_types::{
     VerifyingKeyId,
     virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
@@ -16,20 +30,6 @@ use miocube_types::{
         FileTaskStatusDto, LocalApiErrorCode as Code, LocalApiRequest as Request,
         LocalApiResponse as Response, LocalApiStage as ApiStage,
     },
-};
-#[cfg(any(windows, test))]
-use miocube_native::{
-    local_api::{
-        LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
-        LocalApiLiveClient,
-    },
-    native_client::{ClientInvitation, DeviceAlias},
-    service_policy::{GuestInvitation, GuestPhase, Service},
-    windows_service::user_bridge::UserBridgeCancellationToken as CancellationToken,
-};
-use miocube_native::{
-    native_client::{ClientError, NativeClient},
-    protocol_types::verifying_key,
 };
 #[cfg(any(windows, test))]
 use std::{
@@ -410,12 +410,18 @@ impl Controller {
                     .map_err(failed("could not leave the network"))?;
                 Ok(Response::Ok)
             }
+            Request::RecordRecoveryCardDelivery { origin } => {
+                self.local_api_client()?
+                    .record_recovery_file_delivery(*origin)
+                    .await
+                    .map_err(LocalApiError::recovery_save)?;
+                Ok(Response::Ok)
+            }
             Request::AcknowledgeRecoverySaved => {
                 self.local_api_client()?;
-                // LocalAPI records the export before dispatching this lifecycle request.
                 Box::pin(self.perform(Action::RecoverySaved))
                     .await
-                    .map_err(failed("could not acknowledge the saved recovery card"))?;
+                    .map_err(LocalApiError::recovery_save)?;
                 Ok(Response::Ok)
             }
             Request::FilesList => Ok(Response::Files {
@@ -572,11 +578,11 @@ fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Response {
 mod tests {
     use super::*;
     use crate::node::WorkerOptions;
-    use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
     use miocube_native::{
         local_api::{LocalApiConnectionContext, LocalApiServer},
         windows_service::leases::LeaseRegistry,
     };
+    use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
     use std::{path::PathBuf, time::Duration};
 
     fn fixture(name: &str) -> (PathBuf, Controller) {
@@ -638,15 +644,15 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_and_conn1_follow_the_same_guest_until_end_or_expiry() {
-        use miocube_types::{
-            desktop_stream::CtrlAltDelOutcome,
-            host_ipc::{ServiceNodeStage, UserControlResponse},
-        };
         use miocube_native::{
             desktop_stream::SasDispatcher,
             resources::{ResourceConfig, ResourceTable},
             service_policy::{ServiceRule, now},
             windows_service::{AgentBridgeHub, config::ServiceConfig, user_bridge::UserBridgeHub},
+        };
+        use miocube_types::{
+            desktop_stream::CtrlAltDelOutcome,
+            host_ipc::{ServiceNodeStage, UserControlResponse},
         };
 
         struct NoopSas;
@@ -801,6 +807,46 @@ mod tests {
         let (host, mut calls) = node.bind_standalone_api();
         let api = api(&base, host.clone());
         let response = dispatch(&mut node, &api, &mut calls, Request::Init { alias: None }).await;
+        assert!(matches!(response, Response::Ok), "{response:?}");
+        assert_eq!(node.state.lock().unwrap().stage, Stage::Recovery);
+        let response = dispatch(
+            &mut node,
+            &api,
+            &mut calls,
+            Request::AcknowledgeRecoverySaved,
+        )
+        .await;
+        assert!(matches!(
+            response,
+            Response::Error {
+                code: Code::Conflict,
+                ..
+            }
+        ));
+        assert_eq!(node.state.lock().unwrap().stage, Stage::Recovery);
+        let Response::RecoveryCard { card_text, origin } = api
+            .handle_request(
+                &admin(),
+                Request::RecoveryCardExport {
+                    passphrase: "standalone-test-passphrase".to_owned().into(),
+                },
+            )
+            .await
+        else {
+            panic!("expected encrypted recovery card")
+        };
+        miocube_native::windows_service::user_bridge::write_recovery_card_file(
+            &base.join("card"),
+            &card_text,
+        )
+        .unwrap();
+        let response = dispatch(
+            &mut node,
+            &api,
+            &mut calls,
+            Request::RecordRecoveryCardDelivery { origin },
+        )
+        .await;
         assert!(matches!(response, Response::Ok), "{response:?}");
         assert_eq!(node.state.lock().unwrap().stage, Stage::Recovery);
         let response = dispatch(

@@ -109,18 +109,12 @@ pub(super) async fn export_card(
     passphrase: Option<RecoveryPassphrase>,
 ) -> ApiResult {
     let worker = passphrase.as_ref().map(|_| reserve_worker()).transpose()?;
-    let runtime = client.runtime();
-    let card = {
-        let node = runtime.node.lock().await;
-        node.saved_genesis_credential()
-            .map_err(|_| {
-                error(
-                    Code::NotFound,
-                    "this node does not hold a recovery credential",
-                )
-            })?
-            .recovery_card()
-    };
+    let (card, origin) = client.prepare_recovery_export().await.map_err(|_| {
+        error(
+            Code::NotFound,
+            "this node does not hold a recovery credential",
+        )
+    })?;
     let card_text = tokio::task::spawn_blocking(move || -> io::Result<LocalApiSecret> {
         let _worker = worker;
         Ok(match passphrase {
@@ -135,24 +129,25 @@ pub(super) async fn export_card(
     .map_err(|_| error(Code::Internal, "recovery card export worker stopped"))?
     .map_err(|_| invalid("invalid recovery card passphrase"))?;
     // Delivery over IPC is not proof of durable save on the caller's side.
-    Ok(Response::RecoveryCard { card_text })
+    Ok(Response::RecoveryCard { card_text, origin })
 }
 
-pub(super) async fn record_recovery_export(client: &NativeClient) -> ApiResult<()> {
-    // The Admin's explicit acknowledgement is the external durable-save
-    // confirmation the SDK requires. Export/render by itself records nothing.
+pub(super) async fn record_recovery_delivery(
+    client: &NativeClient,
+    origin: RecoveryExportOrigin,
+) -> ApiResult {
     client
-        .mark_recovery_exported()
+        .record_recovery_file_delivery(origin)
         .await
-        .map_err(failed("could not record the recovery card export"))
+        .map_err(LocalApiError::recovery_save)?;
+    Ok(Response::Ok)
 }
 
 pub(super) async fn acknowledge_recovery_saved(client: &NativeClient) -> ApiResult {
-    record_recovery_export(client).await?;
     client
         .acknowledge_recovery_saved()
         .await
-        .map_err(failed("could not acknowledge the saved recovery card"))?;
+        .map_err(LocalApiError::recovery_save)?;
     Ok(Response::Ok)
 }
 

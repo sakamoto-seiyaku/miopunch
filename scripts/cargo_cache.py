@@ -882,23 +882,56 @@ def unittest_results(stdout, stderr):
     return max(0, int(total[1]) - skipped - len(failures)), skipped, failures
 
 
-def node_results(stdout, stderr):
+def node_test_command(harness):
+    tests = sorted(path for path in harness.glob("*.mjs")
+                   if path.is_file() and (path.match("*.test.mjs") or path.match("test-*.mjs")))
+    if not tests:
+        raise ValueError(f"No Node unit tests found in {harness} (*.test.mjs or test-*.mjs)")
+    # The Android pair page exercises vm.SourceTextModule and vm.SyntheticModule.
+    command = ["node", "--experimental-vm-modules", "--test", "--test-reporter=junit", *map(str, tests)]
+    return tests, command
+
+
+def node_results(stdout, files):
     passed = skipped = 0
     failures = []
     for case in ET.fromstring(stdout).iter("testcase"):
+        name = Path(case.attrib["file"]).name
         error = case.find("failure")
         if error is None:
             error = case.find("error")
         if error is not None:
-            detail = failure_detail(case.attrib["name"], error.text or "")
+            files[name] = "failed"
+            detail = failure_detail(f"{name}: {case.attrib['name']}", error.text or "")
             if error.get("message") and error.get("message") not in detail["tail"]:
                 detail["tail"] = error.get("message") + "\n" + detail["tail"]
             failures.append(detail)
         elif case.find("skipped") is not None:
             skipped += 1
+            if files[name] == "unreported":
+                files[name] = "skipped"
         else:
             passed += 1
+            if files[name] != "failed":
+                files[name] = "passed"
+    for name, status in files.items():
+        if status == "unreported":
+            failures.append(failure_detail(name, "No Node test result for selected file"))
     return passed, skipped, failures
+
+
+def run_node_tests(harness, output):
+    try:
+        tests, command = node_test_command(harness)
+    except (OSError, ValueError) as error:
+        return {"exit": 1, "passed": 0, "failed": 0, "skipped": 0, "files": {},
+                "failures": [], "error": str(error)}
+    files = {path.name: "unreported" for path in tests}
+    result = fast_test_step(output, "node", command, None, lambda stdout, stderr: node_results(stdout, files))
+    result["files"] = files
+    if result["failed"] and not result["exit"]:
+        result["exit"] = 1
+    return result
 
 
 def fast_test_step(output, name, command, env, parse=None, *, build_jobs=None):
@@ -1029,14 +1062,8 @@ def run_fast_test(args, target):
             pending = {}
             if fast and not args.rust_only:
                 python = [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]
-                node_tests = sorted((ROOT / "browser-probe/harness").glob("*.test.mjs"))
-                node = ["node", "--test", "--test-reporter=junit", *map(str, node_tests)]
                 pending["python"] = pool.submit(fast_test_step, output, "python", python, None, unittest_results)
-                if node_tests:
-                    pending["node"] = pool.submit(fast_test_step, output, "node", node, None, node_results)
-                else:
-                    groups["node"] = {"exit": 1, "passed": 0, "failed": 0, "skipped": 0,
-                                      "failures": [], "error": "No browser-probe/harness/*.test.mjs files"}
+                pending["node"] = pool.submit(run_node_tests, ROOT / "browser-probe/harness", output)
             builds_pending = [
                 rust.submit(build_test_lane, output, lane_target_directory(target, lane), commands,
                             nextest, jobs[lane], active.enter_context(ExitStack()))
@@ -1089,6 +1116,8 @@ def report_suites(action, output, started, builds, groups):
         if "skipReason" in group:
             status += f" ({group['skipReason']})"
         print(f"{name}: {status}")
+        for filename, outcome in group.get("files", {}).items():
+            print(f"  {filename}: {outcome}")
         for failure in group["failures"]:
             details.append(f"[{name}] {failure['name']}\n{failure['tail']}\n")
         if "error" in group:

@@ -9,10 +9,10 @@ use miocube_types::clipboard::{ClipboardCapability, ClipboardStatus, Format};
 #[cfg(feature = "host-runtime")]
 use miocube_types::links::MemberPathKind;
 
-#[cfg(not(feature = "host-runtime"))]
-use miocube_types::desktop_input as input_values;
 #[cfg(feature = "host-runtime")]
 use miocube_native::desktop_input as input_values;
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_input as input_values;
 
 #[cfg(feature = "host-runtime")]
 use miocube_native::{
@@ -4508,8 +4508,8 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
 #[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload() {
-    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
     use miocube_native::desktop_stream::ViewerPrefsStore;
+    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
 
     let dir =
         std::env::temp_dir().join(format!("miocube-host-mute-ui-test-{}", std::process::id()));
@@ -4593,8 +4593,8 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
 #[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
-    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
     use miocube_native::desktop_stream::ViewerPrefsStore;
+    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
 
     let dir = std::env::temp_dir().join(format!(
         "miocube-viewer-audio-ui-test-{}",
@@ -5311,7 +5311,6 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
 #[cfg(feature = "host-runtime")]
 #[test]
 fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
-    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings, ViewerPrefsPatch};
     use miocube_native::desktop_stream::SasDispatcher;
     use miocube_native::windows_service::AgentBridgeHub;
     use miocube_native::windows_service::config::ServiceConfig;
@@ -5325,6 +5324,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         ServiceRuntimeSnapshot, ServiceUiSnapshot, UserControlRequest, UserControlResponse,
         UserControlServerMessage,
     };
+    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings, ViewerPrefsPatch};
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -5901,7 +5901,6 @@ async fn android_document_result_commits_only_a_delivered_card_from_the_current_
 #[cfg(feature = "host-runtime")]
 #[test]
 fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_errors() {
-    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings};
     use miocube_native::desktop_stream::SasDispatcher;
     use miocube_native::windows_service::AgentBridgeHub;
     use miocube_native::windows_service::config::ServiceConfig;
@@ -5914,6 +5913,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         MemberRoleDto, ServiceDeviceDto, ServiceNodeStage, ServiceRuntimeSnapshot,
         ServiceUiSnapshot, UserControlRequest, UserControlResponse, UserControlServerMessage,
     };
+    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings};
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6461,47 +6461,142 @@ fn android_export_and_guest_errors_keep_the_actionable_diagnosis() {
     );
 }
 
+thread_local! {
+    static BACK_UPDATES: std::cell::RefCell<Vec<(i32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct BackFixture {
+    view_id: i32,
+    recovery: bool,
+}
+
+#[component]
+fn BackWorkbench(props: BackFixture) -> impl IntoElement {
+    let ui = product_ui();
+    if props.recovery {
+        ui.open_network(NetworkTab::Recovery);
+    }
+    ui.mount_back_navigation(props.view_id, |id, available| {
+        BACK_UPDATES.with_borrow_mut(|updates| updates.push((id, available)));
+    });
+    view()
+        .flex_1()
+        .flex_col()
+        .child(control("打开邀请链接", move || {
+            ui.load_link("miocube://invite/example")
+        }))
+        .child(control("打开设备文件", move || {
+            let peer = ui.state.with_untracked(|s| s.devices[1].id.clone());
+            ui.open_files(Some(peer));
+        }))
+        .child(ui.screen_region())
+}
+
+fn mount_back_workbench(view_id: i32, recovery: bool) -> (Core<ApproxTextEngine>, Vec<MountItem>) {
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1080.), Points(920.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::new::<BackWorkbench>(move || BackFixture {
+        view_id,
+        recovery,
+    }));
+    let items = core.commit().unwrap().items;
+    (core, items)
+}
+
+fn assert_back_registration(core: &Core<ApproxTextEngine>, view_id: i32, available: bool) {
+    assert_eq!(
+        core.listens(nsh_core::ROOT_ID, EventKind::BackPress),
+        available
+    );
+    BACK_UPDATES.with(|updates| assert_eq!(updates.take(), [(view_id, available)]));
+}
+
+fn commit_back(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+    assert!(core.listens(nsh_core::ROOT_ID, EventKind::BackPress));
+    assert!(core.component_event(nsh_core::ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    core.commit().expect("Back changed the mounted UI").items
+}
+
 #[test]
-fn android_back_closes_layers_first_and_compact_controls_keep_touch_size() {
-    let detail = Route::Device("peer".into());
-    assert_eq!(
-        back_action(true, &detail, NetworkTab::Members),
-        Some(BackAction::CloseOverlay)
-    );
-    assert_eq!(
-        back_action(false, &detail, NetworkTab::Members),
-        Some(BackAction::Navigate(Route::Devices))
-    );
-    assert_eq!(
-        back_action(false, &Route::Diagnostics, NetworkTab::Members),
-        Some(BackAction::Navigate(Route::Settings))
-    );
-    assert_eq!(
-        back_action(false, &Route::Network, NetworkTab::Recovery),
-        Some(BackAction::NetworkHome)
-    );
-    for route in [
-        Route::Files(None),
-        Route::Files(Some("peer".into())),
-        Route::Stream,
-    ] {
-        assert_eq!(
-            back_action(false, &route, NetworkTab::Members),
-            Some(BackAction::Navigate(Route::Devices))
-        );
+fn android_back_keeps_detail_registered_until_the_second_commit() {
+    let (mut core, home) = mount_back_workbench(1, false);
+    assert_back_registration(&core, 1, false);
+    let detail = press(&mut core, find_press_node(&home, "详情 ›"));
+    let detail_back = find_press_node(&detail, "← 返回全部设备");
+    assert_back_registration(&core, 1, true);
+    let overlay = press(&mut core, find_press_node(&home, "打开邀请链接"));
+    let recovery = find_press_node(&overlay, "安全与恢复");
+    BACK_UPDATES.with(|updates| assert!(updates.borrow().is_empty()));
+
+    let closed = commit_back(&mut core);
+    assert!(closed.iter().any(|item| matches!(
+        item, MountItem::Delete { id } if *id == recovery
+    )));
+    assert!(!closed.iter().any(|item| matches!(
+        item, MountItem::Delete { id } if *id == detail_back
+    )));
+    BACK_UPDATES.with(|updates| assert!(updates.borrow().is_empty()));
+    let devices = commit_back(&mut core);
+    find_press_node(&devices, "详情 ›");
+    assert_back_registration(&core, 1, false);
+}
+
+#[test]
+fn android_back_resyncs_each_recreated_view_and_returns_to_members() {
+    let (mut core, home) = mount_back_workbench(1, false);
+    let network = press(&mut core, find_press_node(&home, "网络"));
+    assert_back_registration(&core, 1, false);
+    let recovery = press(&mut core, find_press_node(&network, "安全与恢复"));
+    assert!(recovery.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "备份与恢复"
+    )));
+    assert_back_registration(&core, 1, true);
+    drop(core);
+
+    // A replacement view needs its own initial notification even if the
+    // previous view requested exactly the same registration.
+    let (mut recreated, _) = mount_back_workbench(2, true);
+    assert_back_registration(&recreated, 2, true);
+    let members = commit_back(&mut recreated);
+    assert!(members.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "成员设备"
+    )));
+    assert_back_registration(&recreated, 2, false);
+    drop(recreated);
+    let (root, _) = mount_back_workbench(3, false);
+    assert_back_registration(&root, 3, false);
+}
+
+#[test]
+fn android_back_unregisters_at_each_subpage_parent() {
+    let (mut core, home) = mount_back_workbench(1, false);
+    press(&mut core, find_press_node(&home, "跨屏"));
+    let mut settings = press(&mut core, find_press_node(&home, "设置"));
+    assert_back_registration(&core, 1, false);
+    for label in ["诊断与身份", "链路与测速"] {
+        press(&mut core, find_press_node(&settings, label));
+        assert_back_registration(&core, 1, true);
+        settings = commit_back(&mut core);
+        find_press_node(&settings, "诊断与身份");
+        assert_back_registration(&core, 1, false);
     }
-    assert_eq!(
-        back_action(false, &Route::Links, NetworkTab::Members),
-        Some(BackAction::Navigate(Route::Settings))
-    );
-    for root in [
-        Route::Devices,
-        Route::Cross,
-        Route::Network,
-        Route::Settings,
-    ] {
-        assert_eq!(back_action(false, &root, NetworkTab::Members), None);
+    press(&mut core, find_press_node(&home, "打开设备文件"));
+    assert_back_registration(&core, 1, true);
+    let mut devices = commit_back(&mut core);
+    assert_back_registration(&core, 1, false);
+    for label in ["全部传输任务", "观看与串流设置"] {
+        let services = press(&mut core, find_press_node(&devices, "管理服务 ›"));
+        press(&mut core, find_press_node(&services, label));
+        assert_back_registration(&core, 1, true);
+        devices = commit_back(&mut core);
+        find_press_node(&devices, "详情 ›");
+        assert_back_registration(&core, 1, false);
     }
+}
+
+#[test]
+fn compact_android_controls_keep_touch_size() {
     assert!(ui_kit::compact_android(true, 411.0));
     assert!(!ui_kit::compact_android(false, 411.0));
     assert!(!ui_kit::compact_android(true, 600.0));

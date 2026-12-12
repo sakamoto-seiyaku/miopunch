@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, Read},
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::Ordering,
 };
 
@@ -20,7 +20,9 @@ use crate::{
     admission_proof::{AdmissionScope, AdmissionSecret},
     data_stream::DataStream,
     encrypted_envelope,
+    management_auth::NetworkAnchor,
     native_client::{ClientError, NativeClient},
+    native_migration::{active_node_directory, marker_present},
     native_network::{CredentialFile, NativeNetwork},
     node_backup::{
         MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableNode, PortableSettings, ReplacementPackage,
@@ -40,6 +42,47 @@ const SETTINGS: &str = "replacement.settings";
 struct SourcePause {
     package: ReplacementPackage,
     settings: PortableSettings,
+}
+
+fn read_pause(source: &Path) -> Result<Option<SourcePause>, ClientError> {
+    let path = source.join(SOURCE);
+    if !marker_present(&path)? {
+        return Ok(None);
+    }
+    let pause: SourcePause = serde_json::from_slice(&fs::read(path)?)?;
+    pause.package.verify()?;
+    pause.settings.contact.validate()?;
+    Ok(Some(pause))
+}
+
+fn anchor_bytes(network: NetworkAnchor) -> Vec<u8> {
+    let mut anchor = network.root.as_bytes().to_vec();
+    anchor.extend_from_slice(network.genesis.as_bytes());
+    anchor
+}
+
+/// Inspect the stopped source without opening its store or starting a runtime.
+pub(crate) fn replacement_paused(source: &Path) -> Result<bool, ClientError> {
+    let retired = marker_present(&source.join(RETIRED))?;
+    let Some(pause) = read_pause(source)? else {
+        if retired {
+            return Err("retired replacement has no source pause".into());
+        }
+        return Ok(false);
+    };
+    if retired {
+        // Finalization retains both markers but removes the identity files.
+        let receipt: ReplacementReceipt = serde_json::from_slice(&fs::read(source.join(RETIRED))?)?;
+        receipt.verify(&pause.package)?;
+    } else {
+        let key = CredentialFile::NodeKey.read::<32>(source)?;
+        if SigningKey::from_bytes(&key).verifying_key() != pause.package.identity
+            || fs::read(source.join("network.anchor"))? != anchor_bytes(pause.package.network)
+        {
+            return Err("paused replacement identity changed".into());
+        }
+    }
+    Ok(true)
 }
 
 fn restored(node: &NativeNetwork) -> Result<Option<RestoredNode>, ClientError> {
@@ -109,7 +152,10 @@ async fn export_paused(
     let source = source_directory.as_path();
     #[cfg(windows)]
     let _machine_state = crate::windows_service::config::verify_replacement_source(source)?;
-    let pause: SourcePause = serde_json::from_slice(&std::fs::read(source.join(SOURCE))?)?;
+    if marker_present(&source.join(RETIRED))? {
+        return Err("replacement source is already retired".into());
+    }
+    let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
     let node = NativeNetwork::open_migration_context(source).await?;
     let result = async {
         if node.status().node_id != pause.package.identity || node.anchor != pause.package.network {
@@ -246,7 +292,7 @@ impl NativeClient {
     ) -> Result<Value, ClientError> {
         encrypted_envelope::validate_passphrase(passphrase)?;
         export_paused(
-            &replacement_source_directory(source.as_ref())?,
+            &active_node_directory(source.as_ref())?,
             destination.as_ref(),
             passphrase,
         )
@@ -318,7 +364,8 @@ impl NativeClient {
                 let anchor = client_runtime.node.lock().await.anchor;
                 let remote = ServiceBundle::read_verified(&mut stream, anchor).await?;
                 let mut node = client_runtime.node.lock().await;
-                client_runtime.services
+                client_runtime
+                    .services
                     .lock()
                     .await
                     .merge(&mut node, &client_runtime.files, remote)
@@ -347,7 +394,9 @@ impl NativeClient {
             &node.directory.join(RESTORED),
             &serde_json::to_vec(&state)?,
         )?;
-        client_runtime.replacement_ready.store(true, Ordering::Release);
+        client_runtime
+            .replacement_ready
+            .store(true, Ordering::Release);
         node.store.changes.publish();
         Ok(json!({"ready":true,"receipt":receipt,"reused":false,
             "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}))
@@ -368,21 +417,22 @@ impl NativeClient {
         source: impl AsRef<Path>,
         receipt: &ReplacementReceipt,
     ) -> Result<Value, ClientError> {
-        let source_directory = replacement_source_directory(source.as_ref())?;
+        let source_directory = active_node_directory(source.as_ref())?;
         #[cfg(windows)]
         let source_directory = source_directory.canonicalize()?;
         let source = source_directory.as_path();
         #[cfg(windows)]
         let _machine_state = crate::windows_service::config::verify_replacement_source(source)?;
         let mut already_finalized = false;
-        if let Ok(bytes) = std::fs::read(source.join(RETIRED)) {
-            let prior: ReplacementReceipt = serde_json::from_slice(&bytes)?;
+        if marker_present(&source.join(RETIRED))? {
+            let prior: ReplacementReceipt =
+                serde_json::from_slice(&fs::read(source.join(RETIRED))?)?;
             if serde_json::to_vec(&prior)? != serde_json::to_vec(receipt)? {
                 return Err("another replacement already finalized".into());
             }
             already_finalized = true;
         }
-        let pause: SourcePause = serde_json::from_slice(&std::fs::read(source.join(SOURCE))?)?;
+        let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
         receipt.verify(&pause.package)?;
         if !already_finalized {
             let key = CredentialFile::NodeKey.read::<32>(source)?;
@@ -419,12 +469,12 @@ impl NativeClient {
         package: Hash,
         target_not_activated: bool,
     ) -> Result<(), ClientError> {
-        let source_directory = replacement_source_directory(source.as_ref())?;
+        let source_directory = active_node_directory(source.as_ref())?;
         let source = source_directory.as_path();
-        if !target_not_activated || source.join(RETIRED).exists() {
+        if !target_not_activated || marker_present(&source.join(RETIRED))? {
             return Err("target activation must be ruled out before source resumption".into());
         }
-        let pause: SourcePause = serde_json::from_slice(&std::fs::read(source.join(SOURCE))?)?;
+        let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
         if pause.package.id != package {
             return Err("different replacement operation".into());
         }
@@ -949,8 +999,7 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
         let n = &backup.node;
         let write = |name: &str, bytes: &[u8]| crate::native_network::write_private(&staging.join(name),bytes);
         CredentialFile::NodeKey.write(&staging, &n.key, false)?;
-        let mut anchor = n.network.root.as_bytes().to_vec(); anchor.extend_from_slice(n.network.genesis.as_bytes());
-        write("network.anchor", &anchor)?;
+        write("network.anchor", &anchor_bytes(n.network))?;
         let contact = n.complete_invitation.as_ref().map(|i| i.address().id)
             .or_else(|| n.guest.as_ref().map(|g| g.issuer.id))
             .unwrap_or(iroh_base::EndpointId::from_bytes(n.identity().as_bytes())?);
@@ -1037,14 +1086,6 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
     result?;
     Ok(NativeNetwork::open(target).await?)
 }
-fn replacement_source_directory(path: &Path) -> Result<PathBuf, ClientError> {
-    if crate::network_migration::client_invitation(path)?.is_some()
-        && crate::network_migration::committed_switch(path)?
-    {
-        return Ok(crate::network_migration::target_directory(path));
-    }
-    Ok(path.to_path_buf())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1080,10 +1121,8 @@ mod tests {
         assert!(config.disabled_uses.contains(&ResourceUse::DataRelay));
         assert!(!config.allows(RELAY, ResourceUse::DataRelay));
         assert!(!config.allows_member_data_relay());
-        let signaling = iroh_base::CustomAddr::from_parts(
-            crate::member_transport::TRANSPORT_ID,
-            &[0; 32],
-        );
+        let signaling =
+            iroh_base::CustomAddr::from_parts(crate::member_transport::TRANSPORT_ID, &[0; 32]);
         assert!(config.allows_member_contact_carrier(&signaling));
     }
 
@@ -1104,7 +1143,10 @@ mod tests {
         assert!(config.disabled_uses.is_empty());
         assert!(!config.allows(RELAY, ResourceUse::DataRelay));
         assert!(!config.allows("stun://stun.cloudflare.com:3478/", ResourceUse::Observation));
-        assert!(config.allows("stun://global.stun.twilio.com:3478/", ResourceUse::Observation));
+        assert!(config.allows(
+            "stun://global.stun.twilio.com:3478/",
+            ResourceUse::Observation
+        ));
         assert!(!config.allows_member_data_relay());
     }
 

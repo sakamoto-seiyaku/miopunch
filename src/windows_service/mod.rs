@@ -26,7 +26,8 @@ pub mod leases;
 mod media_mux;
 #[cfg(windows)]
 pub mod scm;
-pub mod supervisor;
+#[cfg(any(windows, test))]
+mod supervisor;
 pub mod user_bridge;
 pub mod user_protocol;
 #[cfg(test)]
@@ -83,7 +84,5 @@ pub use scm::{
     run_host_service, run_service_dispatcher, send_sas_as_service, spawn_desktop_agent_in_session,
     uninstall_service,
 };
-pub use supervisor::{
-    BACKOFF_RESET_UPTIME, NO_CONSOLE_SESSION, RESTART_BACKOFF_SCHEDULE, SessionSupervisor,
-    SupervisorCommand, SupervisorEvent, normalize_console_session,
-};
+#[cfg(windows)]
+pub use supervisor::SupervisorEvent;

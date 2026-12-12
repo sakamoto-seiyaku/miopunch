@@ -17,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_cache as cache
 import verify
+from test_cargo_cache import write_node_fixture
 from verify import ProcessPipe
 
 
@@ -42,6 +43,41 @@ class TestRunnerTests(unittest.TestCase):
     def args(self, jobs=None):
         return SimpleNamespace(jobs=jobs, max_cache_gib=None, allow_worktree_build=False,
                                all_targets=False)
+
+    def run_l1(self, harness, expected):
+        manifest = {"package": {"name": "miocube-native"}}
+        with patch.object(sys, "argv", ["verify.py", "l1"]), \
+                patch.object(verify, "check_manifests", return_value=(True, manifest)), \
+                patch.object(verify, "ensure_worktree_allowed"), patch.object(verify, "cargo_test", return_value=0), \
+                patch.object(verify, "HARNESS", harness), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(verify.main(), expected, err.getvalue())
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["passed"], expected == 0)
+        layer, = report["layers"]
+        self.assertEqual((layer["passedSteps"], layer["totalSteps"]), (4 - expected, 4))
+        return layer["node"]
+
+    def test_l1_runs_both_node_patterns_once_and_reports_per_file(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as directory:
+                harness = Path(directory) / "browser-probe/harness"
+                write_node_fixture(harness, fail=fail)
+                node = self.run_l1(harness, expected=int(fail))
+                self.assertEqual(node["files"], {"test-prefix.mjs": "failed" if fail else "passed",
+                                                 "z-suffix.test.mjs": "passed"})
+                self.assertCountEqual((harness / "executed").read_text().splitlines(), node["files"])
+                self.assertEqual((node["passed"], node["failed"]), (2 - int(fail), int(fail)))
+                if fail:
+                    failure, = node["failures"]
+                    self.assertIn("test-prefix.mjs", failure["name"])
+                    self.assertIn("prefix failure", failure["tail"])
+
+    def test_l1_rejects_empty_node_inventory(self):
+        with TemporaryDirectory() as directory:
+            node = self.run_l1(Path(directory), expected=1)
+            self.assertEqual(node["files"], {})
+            self.assertIn("No Node unit tests found", node["error"])
 
     def test_cargo_paths_set_default_stack_and_respect_explicit_values(self):
         for value, minimum, expected_value, expected_minimum in STACK_CASES:

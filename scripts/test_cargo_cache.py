@@ -453,6 +453,24 @@ class CargoCacheTests(unittest.TestCase):
             self.assertEqual(third['cacheBytes'], first['cacheBytes'])
 
 
+def write_node_fixture(harness, *, fail=False):
+    harness.mkdir(parents=True)
+    record = """import { appendFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+appendFileSync(new URL('./executed', import.meta.url), import.meta.url.split('/').pop() + '\\n');
+"""
+    failure = "throw new Error('prefix failure');" if fail else ""
+    (harness / "test-prefix.mjs").write_text(record + f"""
+test('local check', () => {{
+    new vm.SourceTextModule('export default 1');
+    {failure}
+}});
+""")
+    (harness / "z-suffix.test.mjs").write_text(record + "test('local check', () => {});")
+    (harness / "run.mjs").write_text(record + "throw new Error('not a unit test');")
+
+
 class FastTestTests(unittest.TestCase):
     def test_phase_wall_time_counts_overlaps_once_and_excludes_idle_gaps(self):
         steps = [{"start": 10, "finish": 15}, {"start": 9, "finish": 12},
@@ -469,7 +487,7 @@ class FastTestTests(unittest.TestCase):
             self.assertEqual(cache.android_skip_reason(), "android.jar missing")
 
     def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), barrier=None,
-                 action="fast-test", android_skip=None, cpus=12, environment=None):
+                 action="fast-test", android_skip=None, cpus=12, environment=None, node_fixture="pass"):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         output = Path(temporary.name)
@@ -479,6 +497,12 @@ class FastTestTests(unittest.TestCase):
         self.build_jobs = {}
         self.test_workers = {}
         self.niced = set()
+        self.harness = output / "browser-probe/harness"
+        if node_fixture == "empty":
+            self.harness.mkdir(parents=True)
+        elif action == "fast-test" and "--rust-only" not in args:
+            write_node_fixture(self.harness, fail=node_fixture == "fail")
+        real_run = subprocess.run
 
         def run(command, *, cwd, env, stdout, stderr):
             name, phase, _ = Path(stdout.name).name.split(".")
@@ -510,7 +534,8 @@ class FastTestTests(unittest.TestCase):
             if name == "python":
                 stderr.write("...\nRan 3 tests in 0.1s\n\nOK (skipped=1)\n")
             elif name == "node":
-                stdout.write('<testsuites><testcase name="node test"/></testsuites>')
+                self.assertEqual(command[0], "node")
+                return real_run(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
             elif nextest:
                 self.assertEqual(env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"], "1")
                 stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
@@ -526,7 +551,8 @@ class FastTestTests(unittest.TestCase):
 
         stderr = io.StringIO()
         with patch.object(sys, "argv", ["cargo_cache.py", action, *args]), \
-                patch.dict(os.environ, environment or {}, clear=True), patch.object(os, "cpu_count", return_value=cpus), \
+                patch.dict(os.environ, {"PATH": os.environ["PATH"], **(environment or {})}, clear=True), \
+                patch.object(os, "cpu_count", return_value=cpus), patch.object(cache, "ROOT", output), \
                 patch.object(cache, "allocate_receipt_directory", return_value=output), \
                 patch.object(cache, "target_directory", return_value=target), \
                 patch.object(cache, "android_skip_reason", return_value=android_skip), \
@@ -556,7 +582,10 @@ class FastTestTests(unittest.TestCase):
         groups = report["groups"]
         self.assertEqual(set(groups), {"workspace", "nsh-onboarding", "python", "node"})
         self.assertEqual(groups["python"]["passed"], 2)
-        self.assertEqual(groups["node"]["passed"], 1)
+        node = groups["node"]
+        self.assertEqual((node["exit"], node["passed"]), (0, 2))
+        self.assertEqual(node["files"], {"test-prefix.mjs": "passed", "z-suffix.test.mjs": "passed"})
+        self.assertCountEqual((self.harness / "executed").read_text().splitlines(), node["files"])
         for name in ("workspace", "nsh-onboarding"):
             build = report["builds"][name]["command"]
             command = groups[name]["command"]
@@ -574,6 +603,30 @@ class FastTestTests(unittest.TestCase):
             self.assertEqual(groups[name]["skipped"], 2)
             for test in ("first", "second"):
                 self.assertIn(f"[{name}] {test}\npanic: {test}", self.failures)
+
+    def test_node_failure_names_the_file_and_keeps_the_passing_result(self):
+        report = self.run_fast(node_fixture="fail")
+        node = report["groups"]["node"]
+        self.assertEqual((report["exit"], node["passed"], node["failed"]), (1, 1, 1))
+        self.assertEqual(node["files"], {"test-prefix.mjs": "failed", "z-suffix.test.mjs": "passed"})
+        self.assertCountEqual((self.harness / "executed").read_text().splitlines(), node["files"])
+        self.assertIn("test-prefix.mjs: local check", self.failures)
+        self.assertIn("prefix failure", self.failures)
+        self.assertIn("z-suffix.test.mjs: passed", self.stdout)
+
+    def test_empty_node_selection_fails_without_implicit_node_discovery(self):
+        report = self.run_fast(node_fixture="empty")
+        self.assertEqual(report["exit"], 1)
+        self.assertIn("No Node unit tests found", report["groups"]["node"]["error"])
+        self.assertNotIn(("node", "test"), self.calls)
+
+    def test_node_inventory_selects_only_local_harness_tests(self):
+        tests, command = cache.node_test_command(cache.ROOT / "browser-probe/harness")
+        self.assertEqual([path.name for path in tests], [
+            "file-storage.test.mjs", "storage-journal.test.mjs", "test-android-pair-page.mjs",
+            "test-relay-cdp-observer.mjs", "test-rtc-capability.mjs",
+        ])
+        self.assertEqual([arg for arg in command if arg.endswith(".mjs")], list(map(str, tests)))
 
     def test_explicit_jobs_and_environment_override_defaults(self):
         report = self.run_fast("--rust-only", "-j", "24",
@@ -749,9 +802,11 @@ class FastTestTests(unittest.TestCase):
                   "-" * 70 + "\nRan 2 tests in 0.1s\nFAILED (failures=1)\n")
         self.assertEqual(cache.unittest_results("", python),
                          (1, 0, [{"name": "test_one (Tests)", "tail": "AssertionError: mismatch"}]))
-        node = ('<testsuites><testcase name="a"><skipped/></testcase>'
-                '<testcase name="b"><failure>broken</failure></testcase></testsuites>')
-        self.assertEqual(cache.node_results(node, ""), (0, 1, [{"name": "b", "tail": "broken"}]))
+        node = ('<testsuites><testcase file="test-a.mjs" name="a"><skipped/></testcase>'
+                '<testcase file="test-a.mjs" name="b"><failure>broken</failure></testcase></testsuites>')
+        files = {"test-a.mjs": "unreported"}
+        self.assertEqual(cache.node_results(node, files), (0, 1, [{"name": "test-a.mjs: b", "tail": "broken"}]))
+        self.assertEqual(files, {"test-a.mjs": "failed"})
 
 
 if __name__ == '__main__':
