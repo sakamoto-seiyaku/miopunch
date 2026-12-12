@@ -7,7 +7,7 @@ use std::{
 
 use miocube_types::clipboard::{ClipboardCapability, ClipboardStatus, Format};
 #[cfg(feature = "host-runtime")]
-use miocube_types::links::MemberPathKind;
+use miocube_types::{host_ipc::ThroughputObservation, links::MemberPathKind};
 
 #[cfg(feature = "host-runtime")]
 use miocube_native::desktop_input as input_values;
@@ -1875,10 +1875,15 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         mbps: 440.0,
         avg_mb_per_sec: 55.0,
         avg_mbps: 440.0,
-        path_kind: Some(MemberPathKind::Relay),
-        rtt: Some(Duration::from_micros(42_500)),
-        lost_packets_delta: 1,
-        path_switches: 0,
+        observation: ThroughputObservation::MemberChannel {
+            path_kind: Some(MemberPathKind::Relay),
+            rtt_us: Some(42_500),
+            lost_packets_delta: Some(1),
+            congestion_events_delta: Some(0),
+            path_switches: 0,
+            current_consecutive_pto: Some(2),
+            peak_consecutive_pto: Some(2),
+        },
     };
     let probe_result = LinkThroughputResult {
         mode: LinkThroughputMode::Channel4,
@@ -1887,10 +1892,15 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         elapsed_ms: 5000,
         mb_per_sec: 82.4,
         mbps: 659.2,
-        path_kind: Some(MemberPathKind::Direct),
-        rtt: Some(Duration::from_millis(3)),
-        lost_packets_delta: 2,
-        path_switches: 1,
+        observation: Some(ThroughputObservation::MemberChannel {
+            path_kind: Some(MemberPathKind::Direct),
+            rtt_us: Some(3_000),
+            lost_packets_delta: Some(2),
+            congestion_events_delta: Some(1),
+            path_switches: 1,
+            current_consecutive_pto: Some(0),
+            peak_consecutive_pto: Some(2),
+        }),
         stop_reason: LinkThroughputStopReason::ManualStop,
         failure: None,
         detail: None,
@@ -2008,6 +2018,16 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     2,
                     LinkThroughputMode::RawTcp4
                 ));
+                assert!(snapshot.links.update_throughput(
+                    network,
+                    peer,
+                    2,
+                    LinkThroughputSample {
+                        mode: LinkThroughputMode::RawTcp4,
+                        observation: ThroughputObservation::RawTcp,
+                        ..live_sample.clone()
+                    },
+                ));
                 // Round 3 fails with a secret-tainted error; both Links tab and diagnostic strip must redact secrets.
                 let current = MemberLinks {
                     network,
@@ -2078,12 +2098,67 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     LinkThroughputResult {
                         mode: LinkThroughputMode::RawTcp1,
                         streams: 1,
+                        observation: None,
                         stop_reason: LinkThroughputStopReason::Failed,
                         failure: Some(LinkThroughputFailure::TcpUnreachable),
                         detail: Some("直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）".into()),
                         ..probe_result.clone()
                     },
                 );
+            }
+            6..=11 => {
+                // Exercise both live and final states while the separate Ping
+                // panel still has measured QUIC statistics.
+                let (run, mode) = match next_step {
+                    6 | 7 => (4, LinkThroughputMode::RawTcp1),
+                    8 | 9 => (5, LinkThroughputMode::Channel1),
+                    _ => (6, LinkThroughputMode::RawTcp4),
+                };
+                if next_step % 2 == 0 {
+                    assert!(snapshot.links.begin_throughput(network, peer, run, mode));
+                    let observation = if mode.is_raw_tcp() {
+                        ThroughputObservation::RawTcp
+                    } else {
+                        ThroughputObservation::MemberChannel {
+                            path_kind: Some(MemberPathKind::Direct),
+                            rtt_us: None,
+                            lost_packets_delta: None,
+                            congestion_events_delta: None,
+                            path_switches: 0,
+                            current_consecutive_pto: Some(0),
+                            peak_consecutive_pto: Some(0),
+                        }
+                    };
+                    assert!(snapshot.links.update_throughput(
+                        network,
+                        peer,
+                        run,
+                        LinkThroughputSample {
+                            mode,
+                            streams: mode.streams(),
+                            observation,
+                            ..live_sample.clone()
+                        },
+                    ));
+                } else {
+                    let observation = if mode.is_raw_tcp() {
+                        Some(ThroughputObservation::RawTcp)
+                    } else {
+                        probe_result.observation
+                    };
+                    snapshot.links.finish_throughput(
+                        network,
+                        peer,
+                        run,
+                        LinkThroughputResult {
+                            mode,
+                            streams: mode.streams(),
+                            observation,
+                            stop_reason: LinkThroughputStopReason::Completed,
+                            ..probe_result.clone()
+                        },
+                    );
+                }
             }
             _ => {}
         });
@@ -2156,7 +2231,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(round1.items.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. }
-            if text.text == "测速中(通道 4流)：55.0 MB/s (440.0 Mb/s) · 路径 中继 · RTT 42.5 ms · 丢包 +1 · 1s"
+            if text.text == "测速中(通道 4流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · QUIC 会话（中继） · RTT 42.5 ms · 丢包 +1 · 拥塞 +0 · 切路 0 次 · 连续 PTO 2（峰值 2）"
     )));
     assert!(
         !round1
@@ -2209,7 +2284,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(round2.items.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. }
-            if text.text == "测速(通道 4流)：82.4 MB/s (659.2 Mb/s) · 路径 直连 · RTT 3.0 ms · 丢包 +2 · 5.0s · 412 MB · 切路 1 次 · 已手动停止"
+            if text.text == "测速(通道 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2） · 已手动停止"
     )));
     assert!(
         !round2.items.iter().any(|item| {
@@ -2243,7 +2318,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     core.run_component_tasks();
     let round3 = core.commit().expect("round 3 applied");
     assert!(round3.items.iter().any(
-        |item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(裸TCP 4流)…")
+        |item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(裸TCP 4流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线")
     ));
     let error_line = round3
         .items
@@ -2293,8 +2368,14 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         Action::StopThroughput(_, _)
     ));
     for expected in [
-        "测速(裸TCP 4流)已停止",
+        "测速(裸TCP 4流)已停止 · 55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
         "测速(裸TCP 1流)失败：直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）",
+        "测速中(裸TCP 1流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
+        "测速(裸TCP 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线",
+        "测速中(通道 1流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · QUIC 会话（直连） · RTT — · 丢包 — · 拥塞 — · 切路 0 次 · 连续 PTO 0（峰值 0）",
+        "测速(通道 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2）",
+        "测速中(裸TCP 4流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
+        "测速(裸TCP 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线",
     ] {
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
@@ -6329,71 +6410,149 @@ fn android_host_controls_keep_stopping_and_failed_distinct() {
 
 #[test]
 fn android_download_workbench_uses_only_published_names_and_locations() {
-    use node::{DownloadExportStage as Stage, DownloadExportState::*};
-    use shares::download_export_text;
+    use crate::android_bridge::downloads::{
+        self, DownloadExportState, ExportViews, ExportWorker,
+        tests::{CONTENT, FIRST_URI, Profile, Readback, ScriptedStore},
+    };
+    use shares::android_download_text;
+    use std::{cell::Cell, sync::atomic::AtomicBool};
 
-    let pending = "content://media/pending/17";
-    let candidate = "candidate.txt";
-    let states = [
-        (PrivateReceived, "等待导出"),
-        (
-            Reserved {
-                pending_uri: pending.into(),
-                candidate_name: candidate.into(),
-            },
-            "已预留",
-        ),
-        (
-            Copied {
-                pending_uri: pending.into(),
-                candidate_name: candidate.into(),
-                bytes: 42,
-            },
-            "已复制 42 字节",
-        ),
-    ];
-    let mut snapshot = Snapshot::default();
-    for (state, label) in states {
-        snapshot.downloads_export.insert("transfer".into(), state);
-        let text = download_export_text(&snapshot.downloads_export["transfer"]);
+    let profile = Profile::new();
+    let tasks = [profile.task("transfer")];
+    let task = &tasks[0];
+    let private = task.saved_receive_path().unwrap();
+    let mut store = ScriptedStore::default();
+    let shutdown = AtomicBool::new(false);
+    let time = Cell::new(100);
+    let now = || time.get();
+    let views = ExportViews::default();
+    let mut worker =
+        ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &shutdown, &now);
+    let workbench = |views: &ExportViews| {
+        let snapshot = Snapshot {
+            downloads_export: downloads::snapshot(views, &tasks),
+            ..Snapshot::default()
+        };
+        let text = android_download_text(task, &snapshot).unwrap();
+        assert!(text.contains(&private.display().to_string()), "{text}");
+        text
+    };
+    let unpublished = |views: &ExportViews, label: &str| {
+        let text = workbench(views);
         assert!(text.contains(label), "{text}");
-        assert!(!text.contains(pending));
-        assert!(!text.contains(candidate));
-    }
-    let published = download_export_text(&Published {
-        uri: "content://media/downloads/42".into(),
-        display_name: "actual (2).txt".into(),
-        relative_path: "Download/MioCube/".into(),
-    });
-    for part in [
-        "content://media/downloads/42",
-        "actual (2).txt",
-        "Download/MioCube/",
-    ] {
+        for hidden in [
+            FIRST_URI,
+            "name.txt",
+            "name (2).txt",
+            "Download/MioCube/",
+            "已发布",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        text
+    };
+
+    unpublished(&views, "等待导出");
+    store.replies.push_back(Readback::Transient);
+    worker.poll(&mut store, &tasks);
+    let pending = unpublished(&views, "已复制 42 字节");
+    assert!(pending.contains("等待确认") && pending.contains("readback unavailable"));
+    assert!(matches!(&downloads::snapshot(&views, &tasks)["transfer"],
+        DownloadExportState::Copied { pending_uri, confirmation: Some(_), .. } if pending_uri == FIRST_URI));
+    assert_eq!(store.public[FIRST_URI], CONTENT);
+    assert_eq!((store.reservations, store.copies), (1, 1));
+    drop(worker);
+
+    // Reopen with empty views and no notification channel. The journal must
+    // restore both the diagnostic and the deadline before the provider recovers.
+    let views = ExportViews::default();
+    let mut worker =
+        ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &shutdown, &now);
+    time.set(101);
+    worker.poll(&mut store, &tasks);
+    assert_eq!(workbench(&views), pending);
+    assert_eq!(store.kept, [FIRST_URI]);
+    assert_eq!(store.probes, [FIRST_URI]);
+    time.set(102);
+    worker.poll(&mut store, &tasks);
+    let published = workbench(&views);
+    for part in ["已发布", FIRST_URI, "name (2).txt", "Download/MioCube/"] {
         assert!(published.contains(part), "{published}");
     }
-    for (stage, label) in [
-        (Stage::ReadSource, "读取源文件"),
-        (Stage::Reserve, "预留下载位置"),
-        (Stage::Copy, "复制"),
-        (Stage::Publish, "发布"),
-        (Stage::Journal, "记录导出状态"),
+    assert!(!published.contains("name.txt") && !published.contains("等待确认"));
+    assert_eq!(std::fs::read(private).unwrap(), CONTENT);
+    assert_eq!(store.public.len(), 1);
+    assert_eq!(store.public[FIRST_URI], CONTENT);
+    assert_eq!(store.probes, [FIRST_URI, FIRST_URI]);
+    assert_eq!((store.reservations, store.copies), (1, 1));
+    assert!(store.cleanups.is_empty());
+}
+
+#[test]
+fn android_download_failures_report_the_worker_stage_and_cleanup() {
+    use crate::android_bridge::downloads::{
+        self, ExportViews, ExportWorker, PreparationError,
+        tests::{FIRST_URI, Profile, Readback, ScriptedStore},
+    };
+    use std::sync::atomic::AtomicBool;
+
+    for (stage, cleanup) in [
+        ("读取源文件", false),
+        ("预留下载位置", false),
+        ("复制", true),
+        ("发布", false),
+        ("记录导出状态", false),
     ] {
-        for cleanup_attempted in [true, false] {
-            let text = download_export_text(&Failed {
-                stage,
-                error: "provider rejected request".into(),
-                pending_uri: Some(pending.into()),
-                cleanup_attempted,
-            });
-            assert!(text.contains(label) && text.contains("provider rejected request"));
-            assert!(text.contains(if cleanup_attempted {
-                "已尝试清理"
-            } else {
-                "未尝试清理"
-            }));
-            assert!(!text.contains(pending));
+        let profile = Profile::new();
+        let mut task = profile.task("transfer");
+        let mut store = ScriptedStore::default();
+        let views = ExportViews::default();
+        let shutdown = AtomicBool::new(false);
+        let time = std::cell::Cell::new(100);
+        let now = || time.get();
+        let mut worker =
+            ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &shutdown, &now);
+        let denied = PreparationError::PermanentError("provider rejected request".into());
+        match stage {
+            "读取源文件" => task.local_path = None,
+            "预留下载位置" => store.reserve_error = Some(denied),
+            "复制" => {
+                store.copy_error = Some(PreparationError::Transient("provider busy".into()));
+                worker.poll(&mut store, std::slice::from_ref(&task));
+                let reserved = Snapshot {
+                    downloads_export: views.lock().unwrap().clone(),
+                    ..Snapshot::default()
+                };
+                let text = shares::android_download_text(&task, &reserved).unwrap();
+                assert!(text.contains("已预留") && text.contains("provider busy"));
+                assert!(!text.contains(FIRST_URI) && !text.contains("name.txt"));
+                store.copy_error = Some(denied);
+                time.set(102);
+            }
+            "发布" => store.replies.push_back(Readback::Missing),
+            "记录导出状态" => {
+                std::fs::create_dir(profile.0.join("android-download-exports.json")).unwrap()
+            }
+            _ => unreachable!(),
         }
+        let tasks = [task];
+        worker.poll(&mut store, &tasks);
+        let snapshot = Snapshot {
+            downloads_export: downloads::snapshot(&views, &tasks),
+            ..Snapshot::default()
+        };
+        let text = shares::android_download_text(&tasks[0], &snapshot).unwrap();
+        assert!(text.contains("导出失败") && text.contains(stage), "{text}");
+        if matches!(stage, "预留下载位置" | "复制") {
+            assert!(text.contains("provider rejected request"));
+        }
+        assert!(text.contains(if cleanup {
+            "已尝试清理"
+        } else {
+            "未尝试清理"
+        }));
+        assert!(!text.contains(FIRST_URI));
+        assert_eq!(!store.cleanups.is_empty(), cleanup);
     }
 }
 

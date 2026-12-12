@@ -1,6 +1,7 @@
 //! Task metadata and permitted handles share the browser node's storage lease.
-use super::{FileError, FileFuture, SendCheckpoint, TaskRecord};
-use std::cell::Cell;
+use super::{FileError, FileFuture, Hash, SendCheckpoint, TaskRecord};
+use crate::file_transfer::{ReceiptJournal, SettledSend};
+use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/src/storage.js")]
@@ -38,12 +39,16 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn new(token: u32, scope: String) -> Self {
-        Self { token, scope }
+    pub fn new(token: u32, namespace: &str, network: Option<Hash>) -> Self {
+        let genesis = network.map_or_else(String::new, |hash| hash.to_string());
+        Self {
+            token,
+            scope: format!("{namespace}:{genesis}"),
+        }
     }
 
-    pub fn scoped(&self, scope: String) -> Self {
-        Self::new(self.token, scope)
+    pub fn for_network(&self, namespace: &str, network: Hash) -> Self {
+        Self::new(self.token, namespace, Some(network))
     }
 
     pub async fn records(&self) -> Result<Vec<(Record, JsValue)>, JsValue> {
@@ -80,7 +85,7 @@ impl Journal {
             &record.identity().offer.id,
             &bytes,
             handle,
-            matches!(record, Record::Saved { .. }),
+            record.evictable(),
             cleared,
             crate::file_transfer::TASK_HISTORY as u32,
         )
@@ -131,30 +136,84 @@ fn decode_record(raw: &str) -> Result<Record, FileError> {
     Ok(record)
 }
 
+/// The terminal row supersedes the checkpoint in one transaction. A leftover
+/// handle is only a pending cleanup marker, never a resumable source.
+pub(super) struct Settlement<'a> {
+    pub journal: &'a Journal,
+    pub handle: &'a JsValue,
+}
+
+impl ReceiptJournal for Settlement<'_> {
+    fn persist<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()> {
+        Box::pin(self.journal.write(Record::Sent(sent.clone()), self.handle))
+    }
+
+    fn prune<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.handle.is_null() {
+                self.journal
+                    .write(Record::Sent(sent.clone()), &JsValue::NULL)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn diagnostic(&self, id: &str, operation: &'static str, error: FileError) {
+        warn(&format!(
+            "MioCube file sender {id}: {operation} failed: {error:?}"
+        ));
+    }
+}
+
 pub(super) struct Sending<'a> {
     pub journal: &'a Journal,
     pub handle: &'a JsValue,
     pub durable: Cell<bool>,
     pub commit_possible: Cell<bool>,
+    pub pending: RefCell<Option<FileFuture<'a, bool>>>,
+}
+
+impl Sending<'_> {
+    // Dropping the upload future does not cancel IndexedDB. Keep ownership
+    // of the write until its transaction commits or aborts, even on close.
+    pub async fn flush(&self) -> Result<(), FileError> {
+        let result = std::future::poll_fn(|cx| {
+            let mut slot = self.pending.borrow_mut();
+            let Some(write) = slot.as_mut() else {
+                return std::task::Poll::Ready(None);
+            };
+            let result = std::task::ready!(write.as_mut().poll(cx));
+            *slot = None;
+            std::task::Poll::Ready(Some(result))
+        })
+        .await;
+        if let Some(result) = result {
+            self.commit_possible.set(result?);
+            self.durable.set(true);
+        }
+        Ok(())
+    }
 }
 
 impl crate::file_transfer::SendJournal for Sending<'_> {
     fn save(&self, checkpoint: SendCheckpoint) -> FileFuture<'_, ()> {
-        Box::pin(async move {
-            self.durable.set(true);
+        let journal = self.journal;
+        let handle = self.handle;
+        self.pending.replace(Some(Box::pin(async move {
             let commit_possible = checkpoint.commit_possible;
-            self.journal
+            journal
                 .write(
                     Record::Send {
                         checkpoint,
                         source: (),
                     },
-                    self.handle,
+                    handle,
                 )
                 .await?;
-            self.commit_possible.set(commit_possible);
-            Ok(())
-        })
+            Ok(commit_possible)
+        })));
+        Box::pin(self.flush())
     }
 }
 

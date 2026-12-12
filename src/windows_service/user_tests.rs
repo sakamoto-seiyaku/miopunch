@@ -15,7 +15,7 @@ use std::{
 
 use miocube_types::{
     device::DeviceAction,
-    host_ipc::{AclService, LocalApiAccessTier},
+    host_ipc::{AclService, LocalApiAccessTier, ThroughputObservation},
 };
 use p2panda_core::{Hash, SigningKey};
 use tokio::sync::mpsc;
@@ -31,7 +31,9 @@ use crate::{
         KeyframeReason, StreamSettings, TargetFps,
     },
     management_auth::NetworkAnchor,
-    native_client::{LinkThroughputMode, MemberPathKind},
+    native_client::{
+        LinkThroughputMode, LinkThroughputResult, LinkThroughputSample, MemberPathKind,
+    },
     windows_service::{
         agent_bridge::{AgentBridgeHub, ServiceSasDispatcher},
         config::ServiceConfig,
@@ -78,7 +80,6 @@ struct MockControlBackend {
     force_release_count: AtomicUsize,
     request_count: AtomicUsize,
     allowed_stream_peers: Mutex<Vec<String>>,
-    throughput_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl MockControlBackend {
@@ -94,7 +95,6 @@ impl MockControlBackend {
             force_release_count: AtomicUsize::new(0),
             request_count: AtomicUsize::new(0),
             allowed_stream_peers: Mutex::new(Vec::new()),
-            throughput_cancel: Mutex::new(None),
         })
     }
 }
@@ -104,8 +104,8 @@ impl UserControlBackend for MockControlBackend {
         &'a self,
         request: UserControlRequest,
         runtime: ServiceRuntimeSnapshot,
-        event_tx: mpsc::Sender<UserControlServerMessage>,
-        conn_cancel: CancellationToken,
+        _event_tx: mpsc::Sender<UserControlServerMessage>,
+        _conn_cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
         Box::pin(async move {
             self.request_count.fetch_add(1, Ordering::AcqRel);
@@ -218,86 +218,6 @@ impl UserControlBackend for MockControlBackend {
                         member_data_relay_available: true,
                     },
                 },
-                UserControlRequest::StartLinkThroughput { token, peer, mode } => {
-                    let run_cancel = conn_cancel.child_token();
-                    {
-                        let mut slot = self
-                            .throughput_cancel
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(prev) = slot.replace(run_cancel.clone()) {
-                            prev.cancel();
-                        }
-                    }
-                    let task_peer = peer.clone();
-                    tokio::spawn(async move {
-                        let sample = ThroughputSampleDto {
-                            mode,
-                            streams: 4,
-                            elapsed_ms: 1000,
-                            interval_ms: 1000,
-                            interval_bytes: 50_000_000,
-                            total_bytes: 50_000_000,
-                            mb_per_sec: 50.0,
-                            mbps: 400.0,
-                            avg_mb_per_sec: 50.0,
-                            avg_mbps: 400.0,
-                            path_kind: Some(MemberPathKind::Direct),
-                            rtt_us: Some(3_500),
-                            lost_packets_delta: 0,
-                            path_switches: 0,
-                        };
-                        let _ = event_tx
-                            .send(UserControlServerMessage::Event {
-                                event: UserControlEvent::ThroughputSample {
-                                    token,
-                                    peer: task_peer.clone(),
-                                    sample,
-                                },
-                            })
-                            .await;
-                        let result = ThroughputResultDto {
-                            mode,
-                            streams: 4,
-                            bytes: 50_000_000,
-                            elapsed_ms: 1000,
-                            mb_per_sec: 50.0,
-                            mbps: 400.0,
-                            path_kind: Some(MemberPathKind::Direct),
-                            rtt_us: Some(3_500),
-                            lost_packets_delta: 0,
-                            path_switches: 0,
-                            stop_reason: if run_cancel.is_cancelled() {
-                                LinkThroughputStopReasonDto::ManualStop
-                            } else {
-                                LinkThroughputStopReasonDto::Completed
-                            },
-                            failure: None,
-                            detail: None,
-                        };
-                        let _ = event_tx
-                            .send(UserControlServerMessage::Event {
-                                event: UserControlEvent::ThroughputFinished {
-                                    token,
-                                    peer: task_peer,
-                                    result,
-                                },
-                            })
-                            .await;
-                    });
-                    UserControlResponse::Ok
-                }
-                UserControlRequest::StopLinkThroughput { .. } => {
-                    if let Some(cancel) = self
-                        .throughput_cancel
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
-                        cancel.cancel();
-                    }
-                    UserControlResponse::Ok
-                }
                 _ => UserControlResponse::Ok,
             }
         })
@@ -620,6 +540,7 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
             mode: LinkThroughputMode::RawTcp4,
         },
         StopLinkThroughput {
+            token: 1,
             peer: String::new(),
         },
     ];
@@ -696,7 +617,10 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
 #[tokio::test]
 async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
     async fn assert_ui_tier(client: &UserControlClient, expected: LocalApiAccessTier) {
-        let response = client.call(UserControlRequest::GetUiSnapshot).await.unwrap();
+        let response = client
+            .call(UserControlRequest::GetUiSnapshot)
+            .await
+            .unwrap();
         let UserControlResponse::UiSnapshot { snapshot } = response else {
             panic!("expected UI snapshot, got {response:?}");
         };
@@ -919,7 +843,7 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
 }
 
 #[tokio::test]
-async fn control_rpc_conn1_snapshot_ping_throughput_and_host_mute_propagation() {
+async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().to_path_buf();
     let active_log_path = data_dir.join("logs").join("link-20260417-service.log");
@@ -1042,7 +966,7 @@ async fn control_rpc_conn1_snapshot_ping_throughput_and_host_mute_propagation() 
     ));
     assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
 
-    // Ping + 4-mode LinkThroughput async event stream.
+    // Ping.
     let ping = client
         .call(UserControlRequest::PingMember {
             peer: peer_key.clone(),
@@ -1054,50 +978,6 @@ async fn control_rpc_conn1_snapshot_ping_throughput_and_host_mute_propagation() 
         UserControlResponse::PingResult {
             ping: MemberPingDto {
                 response_time_us: Some(4_200),
-                ..
-            },
-            ..
-        }
-    ));
-
-    let mut events = client.subscribe_events();
-    assert!(matches!(
-        client
-            .call(UserControlRequest::StartLinkThroughput {
-                token: 42,
-                peer: peer_key.clone(),
-                mode: LinkThroughputMode::RawTcp4,
-            })
-            .await
-            .expect("StartLinkThroughput"),
-        UserControlResponse::Ok
-    ));
-    let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .expect("throughput sample timeout")
-        .expect("throughput sample event");
-    assert!(matches!(
-        first,
-        UserControlEvent::ThroughputSample {
-            token: 42,
-            sample: ThroughputSampleDto {
-                mode: LinkThroughputMode::RawTcp4,
-                ..
-            },
-            ..
-        }
-    ));
-    let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
-        .await
-        .expect("throughput finished timeout")
-        .expect("throughput finished event");
-    assert!(matches!(
-        second,
-        UserControlEvent::ThroughputFinished {
-            token: 42,
-            result: ThroughputResultDto {
-                mode: LinkThroughputMode::RawTcp4,
-                stop_reason: LinkThroughputStopReasonDto::Completed,
                 ..
             },
             ..
@@ -1154,6 +1034,359 @@ async fn control_rpc_conn1_snapshot_ping_throughput_and_host_mute_propagation() 
     reattached.disconnect();
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), reattach_task).await;
+}
+
+#[tokio::test]
+async fn conn1_throughput_reserves_before_ack_and_stops_only_its_own_run() {
+    use crate::native_link_throughput::tests::admitted_pair;
+    use futures_util::FutureExt;
+    use tokio::time::timeout;
+
+    let (dir, sender, receiver) = admitted_pair().await;
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeThroughput".into()), Some(dir.path().into())).unwrap(),
+        new_test_agent_hub(),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(sender.clone())).await;
+    let peer = receiver.address().id;
+    let peer_key = peer.to_string();
+    let start = |token, mode| UserControlRequest::StartLinkThroughput {
+        token,
+        peer: peer_key.clone(),
+        mode,
+    };
+    let stop = |token| UserControlRequest::StopLinkThroughput {
+        token,
+        peer: peer_key.clone(),
+    };
+
+    // No yield on this current-thread runtime until after Stop. Run the real
+    // dispatcher synchronously so the spawned worker cannot claim a late slot.
+    let conn = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(16);
+    let dispatch = |request| {
+        host.handle_request(request, hub.runtime_snapshot(), tx.clone(), conn.clone())
+            .now_or_never()
+            .expect("admission and stop must be synchronous")
+    };
+    let mode = LinkThroughputMode::Channel1;
+    assert!(matches!(dispatch(start(1, mode)), UserControlResponse::Ok));
+    assert!(matches!(
+        dispatch(start(2, mode)),
+        UserControlResponse::CodedError { code, .. } if code == "busy"
+    ));
+    assert!(matches!(dispatch(stop(1)), UserControlResponse::Ok));
+    let first = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+    assert!(matches!(
+        first,
+        Some(UserControlServerMessage::Event {
+            event: UserControlEvent::ThroughputFinished { token: 1, result, .. }
+        }) if result.stop_reason == LinkThroughputStopReasonDto::ManualStop
+            && result.bytes == 0 && result.failure.is_none()
+    ));
+    assert!(matches!(dispatch(start(2, mode)), UserControlResponse::Ok));
+    assert!(matches!(dispatch(stop(1)), UserControlResponse::Ok));
+    let (foreign, _foreign_rx) = mpsc::channel(1);
+    host.handle_request(
+        stop(2),
+        hub.runtime_snapshot(),
+        foreign,
+        CancellationToken::new(),
+    )
+    .now_or_never()
+    .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(8), rx.recv()).await.unwrap(),
+        Some(UserControlServerMessage::Event {
+            event: UserControlEvent::ThroughputSample { token: 2, sample, .. }
+        }) if sample.total_bytes > 0
+    ));
+    assert!(matches!(dispatch(stop(2)), UserControlResponse::Ok));
+    loop {
+        let msg = timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let UserControlServerMessage::Event {
+            event: UserControlEvent::ThroughputFinished { token, result, .. },
+        } = msg
+        {
+            assert_eq!(token, 2);
+            assert_eq!(result.stop_reason, LinkThroughputStopReasonDto::ManualStop);
+            assert!(result.bytes > 0);
+            break;
+        }
+    }
+    assert!(matches!(
+        dispatch(start(1, mode)),
+        UserControlResponse::Error { .. }
+    ));
+    conn.cancel();
+
+    let (io, server) = spawn_hub_connection(&hub, 4103, 1, shutdown.clone());
+    let client = UserControlClient::connect_stream(io, 4103, 1)
+        .await
+        .unwrap();
+    for (token, mode) in [
+        (42, LinkThroughputMode::RawTcp4),
+        (43, LinkThroughputMode::Channel1),
+        (44, LinkThroughputMode::RawTcp1),
+        (45, LinkThroughputMode::Channel4),
+    ] {
+        let mut events = client.subscribe_throughput(&peer_key, token).unwrap();
+        assert!(matches!(
+            client
+                .call(start(token, mode))
+                .await
+                .expect("StartLinkThroughput"),
+            UserControlResponse::Ok
+        ));
+        let UserControlEvent::ThroughputSample {
+            token: live_token,
+            peer,
+            sample,
+        } = timeout(Duration::from_secs(8), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected live sample");
+        };
+        assert_eq!((live_token, &peer), (token, &peer_key));
+        assert_eq!((sample.mode, sample.streams), (mode, mode.streams()));
+        assert!(sample.total_bytes > 0);
+        assert!(matches!(
+            client.call(stop(token)).await.unwrap(),
+            UserControlResponse::Ok
+        ));
+        loop {
+            let event = timeout(Duration::from_secs(8), events.recv())
+                .await
+                .unwrap()
+                .expect("finish before disconnect");
+            if let UserControlEvent::ThroughputFinished {
+                token: final_token,
+                peer,
+                result,
+            } = event
+            {
+                assert_eq!((final_token, &peer), (token, &peer_key));
+                assert_eq!((result.mode, result.streams), (mode, mode.streams()));
+                assert_eq!(result.stop_reason, LinkThroughputStopReasonDto::ManualStop);
+                assert!(result.bytes >= sample.total_bytes);
+                assert!(events.recv().await.is_none());
+                break;
+            }
+        }
+    }
+
+    let mut events = client.subscribe_throughput(&peer_key, 46).unwrap();
+    assert!(matches!(
+        client.call(start(46, mode)).await.unwrap(),
+        UserControlResponse::Ok
+    ));
+    drop(client);
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            assert!(matches!(event, UserControlEvent::ThroughputSample { .. }));
+        }
+        server.await.unwrap();
+        while sender.reserve_link_throughput(peer, mode).is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping Conn #1 must cancel its reservation");
+    drop(sender);
+    host.shutdown().await;
+    Arc::try_unwrap(receiver)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conn1_finish_survives_a_full_mailbox_and_later_sample_flood() {
+    use crate::windows_service::{
+        ipc::{
+            ControlMessage, IPC_VERSION, WRITE_TIMEOUT, write_control_with_timeout,
+            write_json_frame_with_timeout,
+        },
+        user_protocol::USER_CONTROL_EVENT_CAPACITY,
+    };
+
+    let (io, mut wire) = tokio::io::duplex(16 * 1024);
+    write_control_with_timeout(
+        &mut wire,
+        &ControlMessage::Welcome {
+            service_name: "MioCubeEvents".into(),
+            service_pid: std::process::id(),
+            active_console_session: Some(1),
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let client = UserControlClient::connect_stream(io, 4104, 1)
+        .await
+        .unwrap();
+    let peer_key = SigningKey::generate().verifying_key().to_string();
+    for (token, mode) in [
+        (42, LinkThroughputMode::RawTcp4),
+        (43, LinkThroughputMode::Channel1),
+        (44, LinkThroughputMode::RawTcp1),
+        (45, LinkThroughputMode::Channel4),
+    ] {
+        let mut events = client.subscribe_throughput(&peer_key, token).unwrap();
+        let other = token + 100;
+        let mut later = client.subscribe_throughput(&peer_key, other).unwrap();
+        let observation = |current| {
+            if mode.is_raw_tcp() {
+                ThroughputObservation::RawTcp
+            } else {
+                ThroughputObservation::MemberChannel {
+                    path_kind: Some(MemberPathKind::Direct),
+                    rtt_us: Some(3_500),
+                    lost_packets_delta: Some(0),
+                    congestion_events_delta: Some(1),
+                    path_switches: 1,
+                    current_consecutive_pto: Some(current),
+                    peak_consecutive_pto: Some(2),
+                }
+            }
+        };
+        let sample = ThroughputSampleDto {
+            mode,
+            streams: mode.streams(),
+            elapsed_ms: 1000,
+            interval_ms: 1000,
+            interval_bytes: 50_000_000,
+            total_bytes: 50_000_000,
+            mb_per_sec: 50.0,
+            mbps: 400.0,
+            avg_mb_per_sec: 50.0,
+            avg_mbps: 400.0,
+            observation: observation(2),
+        };
+        let result = ThroughputResultDto {
+            mode,
+            streams: mode.streams(),
+            bytes: 50_000_000,
+            elapsed_ms: 1000,
+            mb_per_sec: 50.0,
+            mbps: 400.0,
+            observation: Some(observation(0)),
+            stop_reason: LinkThroughputStopReasonDto::Completed,
+            failure: None,
+            detail: None,
+        };
+        let tick = |token| UserControlServerMessage::Event {
+            event: UserControlEvent::ThroughputSample {
+                token,
+                peer: peer_key.clone(),
+                sample: sample.clone(),
+            },
+        };
+        let finish = UserControlServerMessage::Event {
+            event: UserControlEvent::ThroughputFinished {
+                token,
+                peer: peer_key.clone(),
+                result: result.clone(),
+            },
+        };
+        for _ in 0..=USER_CONTROL_EVENT_CAPACITY {
+            write_json_frame_with_timeout(&mut wire, &tick(token), WRITE_TIMEOUT)
+                .await
+                .unwrap();
+        }
+        write_json_frame_with_timeout(&mut wire, &finish, WRITE_TIMEOUT)
+            .await
+            .unwrap();
+        for _ in 0..=USER_CONTROL_EVENT_CAPACITY {
+            write_json_frame_with_timeout(&mut wire, &tick(other), WRITE_TIMEOUT)
+                .await
+                .unwrap();
+            assert!(matches!(
+                later.recv().await,
+                Some(UserControlEvent::ThroughputSample { .. })
+            ));
+        }
+        // The reader has routed more than a full broadcast window since finish.
+        let UserControlEvent::ThroughputSample {
+            token: live_token,
+            peer,
+            sample,
+        } = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected live sample");
+        };
+        assert_eq!((live_token, &peer), (token, &peer_key));
+        for _ in 1..USER_CONTROL_EVENT_CAPACITY {
+            assert!(matches!(
+                events.recv().await,
+                Some(UserControlEvent::ThroughputSample { .. })
+            ));
+        }
+        let expected = result;
+        let UserControlEvent::ThroughputFinished {
+            token: final_token,
+            peer,
+            result,
+        } = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected throughput result");
+        };
+        assert_eq!((final_token, &peer), (token, &peer_key));
+        assert_eq!(result, expected);
+        assert_eq!(result.stop_reason, LinkThroughputStopReasonDto::Completed);
+        assert!(events.recv().await.is_none());
+        let live = LinkThroughputSample::from(sample.clone());
+        let finished = LinkThroughputResult::from(result.clone());
+        assert_eq!(ThroughputSampleDto::from(&live), sample);
+        assert_eq!(ThroughputResultDto::from(&finished), result);
+        assert_eq!((live.mode, live.streams), (mode, mode.streams()));
+        assert_eq!((finished.mode, finished.streams), (mode, mode.streams()));
+        assert_eq!(live.total_bytes, 50_000_000);
+        assert_eq!(finished.bytes, live.total_bytes);
+        for (observation, current) in [(live.observation, 2), (finished.observation.unwrap(), 0)] {
+            if mode.is_raw_tcp() {
+                assert_eq!(
+                    serde_json::to_value(observation).unwrap(),
+                    serde_json::json!({"transport": "raw_tcp"})
+                );
+            } else {
+                assert_eq!(
+                    observation,
+                    ThroughputObservation::MemberChannel {
+                        path_kind: Some(MemberPathKind::Direct),
+                        rtt_us: Some(3_500),
+                        lost_packets_delta: Some(0),
+                        congestion_events_delta: Some(1),
+                        path_switches: 1,
+                        current_consecutive_pto: Some(current),
+                        peak_consecutive_pto: Some(2),
+                    }
+                );
+            }
+        }
+    }
+
+    assert!(!client.is_closed());
 }
 
 #[tokio::test]

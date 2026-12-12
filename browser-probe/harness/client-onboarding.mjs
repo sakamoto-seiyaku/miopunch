@@ -325,7 +325,7 @@ async function dispatch(command) {
     });
   }
   if (op === 'block_migration_commit') {
-    return actor.page.evaluate(checkpoint => {
+    return actor.page.evaluate(([checkpoint, files]) => {
       if (!window.migrationCommitHook) {
         window.migrationCommitHook = true;
         const put = IDBObjectStore.prototype.put;
@@ -334,12 +334,26 @@ async function dispatch(command) {
           ...complete,
           set(callback) {
             complete.set.call(this, event => {
-              if (this.holdMigrationCompletion) window.migrationCommitBlocked = true;
+              if (this.holdFileCompletion) {
+                // Delay only the continuation: the transaction has committed
+                // and must not keep the node's switch transaction locked out.
+                window.releaseSettlement = () => callback.call(this, event);
+              } else if (this.holdMigrationCompletion) window.migrationCommitBlocked = true;
               else callback.call(this, event);
             });
           },
         });
         IDBObjectStore.prototype.put = function (...args) {
+          if (window.delayedFile && args[1]?.[0] === 'file-tasks-v1') {
+            const sent = Object.values(args[0]).some(row => {
+              const record = JSON.parse(row.record);
+              return row.handle && record.state === 'sent' && record.identity.offer.name === window.delayedFile;
+            });
+            if (sent) {
+              this.transaction.holdFileCompletion = true;
+              window.delayedFile = null;
+            }
+          }
           if (window.migrationCheckpoint && args[1] === 'state') {
             const migration = JSON.parse(args[0]).migration;
             const phase = migration?.verified ? 'switch' : migration?.inactive?.secret ? 'materials' : null;
@@ -347,6 +361,22 @@ async function dispatch(command) {
               this.transaction.holdMigrationCompletion = true;
             }
             if (phase === window.migrationCheckpoint) {
+              if (window.pausedFile) {
+                // One abort. Exercise A before the worker retries, without
+                // depending on a controller round trip beating its retry timer.
+                window.migrationCheckpoint = null;
+                this.transaction.addEventListener('abort', () => {
+                  window.afterAbort = {
+                    progress: JSON.parse(window.node.migration_progress()),
+                    files: JSON.parse(window.node.file_status()),
+                  };
+                  // The first abandon reserves A's task and queues its removal
+                  // behind the delayed write. A second action must see it busy.
+                  window.removal = window.node.abandon_file(window.pausedFile);
+                  window.reservation = window.node.abandon_file(window.pausedFile)
+                    .then(() => 'unexpected success', error => String(error));
+                }, {once: true});
+              }
               window.migrationCommitBlocked = true;
               this.transaction.abort();
               throw new DOMException('owned migration commit failure', 'QuotaExceededError');
@@ -357,8 +387,34 @@ async function dispatch(command) {
       }
       window.migrationCheckpoint = checkpoint;
       window.migrationCommitBlocked = false;
+      window.delayedFile = files?.delayed;
+      window.pausedFile = files?.paused;
       return true;
-    }, args[0]);
+    }, args);
+  }
+  if (op === 'wait_file_settlement') {
+    await actor.page.waitForFunction(() => !!window.releaseSettlement, undefined, {timeout: 20000});
+    return true;
+  }
+  if (op === 'migration_file_status') {
+    const snapshot = await actor.page.waitForFunction(() => {
+      const progress = JSON.parse(window.node.migration_progress());
+      if (progress?.phase === 'Switched') {
+        return {progress, files: JSON.parse(window.node.file_status()), status: JSON.parse(window.node.status())};
+      }
+    }, undefined, {polling: 10, timeout: 30000});
+    return snapshot.jsonValue();
+  }
+  if (op === 'migration_abort_status') {
+    await actor.page.waitForFunction(() => !!window.afterAbort, undefined, {timeout: 30000});
+    return actor.page.evaluate(async () => ({...window.afterAbort, reservation: await window.reservation}));
+  }
+  if (op === 'release_file_settlement') {
+    return actor.page.evaluate(async () => {
+      window.releaseSettlement();
+      await window.removal;
+      return true;
+    });
   }
   if (op === 'wait_migration_commit_blocked') {
     await actor.page.waitForFunction(() => window.migrationCommitBlocked, undefined, { timeout: 20000 });
@@ -495,6 +551,87 @@ async function dispatch(command) {
       window.sourceFiles.set(name, handle);
       return true;
     }, args[0]);
+  }
+  if (op === 'file_watch_original') {
+    // Install before reopening the node, including when its OPFS source is gone.
+    return actor.page.evaluate(async ([name, remove]) => {
+      if (remove) {
+        const root = await navigator.storage.getDirectory();
+        const originals = await root.getDirectoryHandle('fixture-originals');
+        await originals.removeEntry(name);
+      }
+      window.sourceReads = 0;
+      for (const [prototype, method] of [[FileSystemFileHandle.prototype, 'getFile'],
+                                         [Blob.prototype, 'slice']]) {
+        const original = prototype[method];
+        prototype[method] = function (...values) {
+          if (this.name === name) window.sourceReads++;
+          return original.apply(this, values);
+        };
+      }
+      return true;
+    }, args);
+  }
+  if (op === 'file_fail_settlement') {
+    return actor.page.evaluate(([name, phase]) => {
+      const probe = window.settlement = { aborted: false, warnings: [] };
+      const warn = console.warn;
+      console.warn = function (...values) {
+        if (String(values[0]).startsWith('MioCube file sender ')) probe.warnings.push(values[0]);
+        return warn.apply(this, values);
+      };
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (rows, key) {
+        if (key?.[0] === 'file-tasks-v1') {
+          for (const row of Object.values(rows)) {
+            const record = JSON.parse(row.record);
+            if (record.state !== 'sent' || record.identity.offer.name !== name) continue;
+            const operation = row.handle === null ? 'prune checkpoint' : 'persist receipt';
+            if (operation !== phase) continue;
+            IDBObjectStore.prototype.put = put;
+            probe.aborted = true;
+            this.transaction.abort();
+            return;
+          }
+        }
+        return put.apply(this, arguments);
+      };
+      return true;
+    }, args);
+  }
+  if (op === 'file_settlement' || op === 'file_journal') {
+    return actor.page.evaluate(async ([operation, id, seed]) => {
+      const db = await new Promise((resolve, reject) => {
+        const open = indexedDB.open('miocube-browser-network', 1);
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      try {
+        if (operation === 'file_journal') {
+          const key = ['file-tasks-v1', window.node.id() + ':' + id];
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction('node', seed ? 'readwrite' : 'readonly');
+            const store = tx.objectStore('node');
+            if (seed) store.add(seed, key);
+            const request = store.get(key);
+            tx.oncomplete = () => resolve(request.result);
+            tx.onabort = () => reject(tx.error);
+          });
+        }
+        const rows = await new Promise((resolve, reject) => {
+          const store = db.transaction('node').objectStore('node');
+          const request = store.getAll(IDBKeyRange.bound(['file-tasks-v1'], ['file-tasks-v1', []]));
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const row = rows.find(tasks => Object.hasOwn(tasks, id))?.[id];
+        if (!row) throw new Error('missing sender journal row');
+        const record = JSON.parse(row.record);
+        return { ...window.settlement, reads: window.sourceReads, state: record.state,
+          receipt: record.receipt, saved: row.saved, handle: row.handle !== null,
+          commitPossible: record.checkpoint?.commit_possible };
+      } finally { db.close(); }
+    }, [op, ...args]);
   }
   if (op === 'file_continue_source') {
     return actor.page.evaluate(([task, name]) => window.node.continue_file(task,

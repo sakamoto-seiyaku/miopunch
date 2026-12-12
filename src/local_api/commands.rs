@@ -19,6 +19,7 @@ use crate::{
     forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
     native_client::{DeviceAlias, ViewScope},
     native_forwarding::ServeEdit,
+    native_link_throughput::{LinkThroughputMode, LinkThroughputResult, LinkThroughputSample},
     netcheck::{
         self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
         ObservedEndpoint, ProbeFuture,
@@ -149,7 +150,7 @@ impl LocalApiServer {
             | Request::Down
             | Request::PairStart { .. }
             | Request::PairCancel
-            | Request::SetConfig { .. }
+            | Request::SetConfig(_)
             | Request::BackupImport { .. }
             | Request::AdminAction {
                 action:
@@ -170,11 +171,13 @@ impl LocalApiServer {
                     Request::Down => self.down().await,
                     Request::PairStart { alias } => self.pair_start(alias).await,
                     Request::PairCancel => self.pair_cancel().await,
-                    Request::SetConfig {
-                        alias,
-                        operator,
-                        clear_operator,
-                    } => self.set_config(alias, operator, *clear_operator).await,
+                    Request::SetConfig(edit) => match edit {
+                        ConfigEdit::SetAlias { alias } => self.set_alias(alias).await,
+                        ConfigEdit::SetOperator { operator } => {
+                            self.set_operator(Some(operator)).await
+                        }
+                        ConfigEdit::ClearOperator {} => self.set_operator(None).await,
+                    },
                     Request::BackupImport {
                         bytes_b64,
                         passphrase,
@@ -240,36 +243,34 @@ impl LocalApiServer {
                     let peer =
                         peer.ok_or_else(|| invalid("a throughput probe requires one peer"))?;
                     let target = endpoint(peer)?;
-                    let run = client.run_link_throughput(
-                        target,
-                        crate::native_link_throughput::LinkThroughputMode::Channel1,
-                        |sample| {
-                            if let Some(events) = events {
-                                let _ = events.try_send(LocalApiEvent::ThroughputSample {
-                                    request_id,
-                                    peer,
-                                    sample: ThroughputSampleDto::from(&sample),
-                                });
-                            }
-                        },
-                    );
-                    tokio::pin!(run);
-                    let result = tokio::select! {
-                        biased;
-                        _ = active.cancel.cancelled() => return Err(error(Code::Cancelled, "the node stopped")),
-                        result = &mut run => result,
-                        _ = tokio::time::sleep(Duration::from_secs(8)) => {
-                            client.stop_link_throughput(target);
-                            tokio::time::timeout(Duration::from_secs(5), &mut run).await
-                                .map_err(|_| error(Code::TimedOut, "throughput probe did not finish"))?
+                    let mode = LinkThroughputMode::Channel1;
+                    let report = |sample: LinkThroughputSample| {
+                        if let Some(events) = events {
+                            let _ = events.try_send(LocalApiEvent::ThroughputSample {
+                                request_id,
+                                peer,
+                                sample: ThroughputSampleDto::from(&sample),
+                            });
                         }
                     };
+                    let result = match client.reserve_link_throughput(target, mode) {
+                        Err(failure) => LinkThroughputResult::failed(mode, failure),
+                        Ok(run) => tokio::select! {
+                            biased;
+                            _ = active.cancel.cancelled() => return Err(error(Code::Cancelled, "the node stopped")),
+                            result = run.run_for(Duration::from_secs(8), Duration::from_secs(5), report) => {
+                                result.map_err(|_| error(Code::TimedOut, "throughput probe did not finish"))?
+                            }
+                        },
+                    };
                     if let Some(events) = events {
-                        let _ = events.try_send(LocalApiEvent::ThroughputFinished {
-                            request_id,
-                            peer,
-                            result: ThroughputResultDto::from(&result),
-                        });
+                        let _ = events
+                            .send(LocalApiEvent::ThroughputFinished {
+                                request_id,
+                                peer,
+                                result: ThroughputResultDto::from(&result),
+                            })
+                            .await;
                     }
                 }
                 let mut links = client.member_links().await;
@@ -476,7 +477,7 @@ impl LocalApiServer {
             | Request::Down
             | Request::PairStart { .. }
             | Request::PairCancel
-            | Request::SetConfig { .. }
+            | Request::SetConfig(_)
             | Request::BackupImport { .. } => {
                 unreachable!("dispatched before requiring a running node")
             }

@@ -109,9 +109,17 @@ impl SavedNode {
     pub(super) fn migration_relay_node(&self) -> Option<&Self> {
         let migration = self.migration.as_ref()?;
         let needed = if migration.switched() {
-            migration.inactive.migration_source_exit().is_ok_and(|exit| {
-                matches!(exit, SourceExit::NotStarted | SourceExit::GenesisConfirmationRequired | SourceExit::PendingDelivery { .. })
-            })
+            migration
+                .inactive
+                .migration_source_exit()
+                .is_ok_and(|exit| {
+                    matches!(
+                        exit,
+                        SourceExit::NotStarted
+                            | SourceExit::GenesisConfirmationRequired
+                            | SourceExit::PendingDelivery { .. }
+                    )
+                })
         } else {
             !migration.preparation_ended()
         };
@@ -229,45 +237,49 @@ impl BrowserNetwork {
     /// Confirm this device's participation using a trusted new-network invitation.
     pub async fn begin_network_migration(&self, invitation: String) -> Result<String, JsValue> {
         let invitation = ClientInvitation::decode(invitation.as_bytes()).map_err(error)?;
-        let progress = self.gate.update_saved(|active| {
-            let source = active.invitation()?.anchor;
-            let destination = invitation.anchor().map_err(error)?;
-            if active.stage() != "Complete"
-                || active.guest.is_some()
-                || active
-                    .migration
+        let progress = self
+            .gate
+            .update_saved(|active| {
+                let source = active.invitation()?.anchor;
+                let destination = invitation.anchor().map_err(error)?;
+                if active.stage() != "Complete"
+                    || active.guest.is_some()
+                    || active
+                        .migration
+                        .as_ref()
+                        .is_some_and(|migration| !migration.preparation_ended())
+                {
+                    return Err(error("this device cannot start a new migration"));
+                }
+                if source.root == destination.root
+                    || invitation.contact().as_bytes() == active.identity().as_bytes()
+                {
+                    return Err(error(
+                        "migration requires another network and an independent contact",
+                    ));
+                }
+                let resources = active
+                    .resources
                     .as_ref()
-                    .is_some_and(|migration| !migration.preparation_ended())
-            {
-                return Err(error("this device cannot start a new migration"));
-            }
-            if source.root == destination.root
-                || invitation.contact().as_bytes() == active.identity().as_bytes()
-            {
-                return Err(error(
-                    "migration requires another network and an independent contact",
-                ));
-            }
-            let resources = active
-                .resources
-                .as_ref()
-                .ok_or_else(rejected)?
-                .migration_target(active.complete_invitation.as_ref(), &invitation)?;
-            let mut target = SavedNode::fresh(active.key);
-            target.device_naming.copy_local_from(active.identity(), &active.device_naming);
-            target.resources = Some(resources);
-            target.select_invitation(invitation)?;
-            target.reset_admission_progress();
-            active.migration = Some(SavedMigration {
-                source,
-                destination,
-                inactive: Box::new(target),
-                verified: None,
-                receipt_pending: false,
-            });
-            active.migration_progress()?.ok_or_else(rejected)
-        })
-        .await?;
+                    .ok_or_else(rejected)?
+                    .migration_target(active.complete_invitation.as_ref(), &invitation)?;
+                let mut target = SavedNode::fresh(active.key);
+                target
+                    .device_naming
+                    .copy_local_from(active.identity(), &active.device_naming);
+                target.resources = Some(resources);
+                target.select_invitation(invitation)?;
+                target.reset_admission_progress();
+                active.migration = Some(SavedMigration {
+                    source,
+                    destination,
+                    inactive: Box::new(target),
+                    verified: None,
+                    receipt_pending: false,
+                });
+                active.migration_progress()?.ok_or_else(rejected)
+            })
+            .await?;
         self.migration.wake.notify_one();
         Ok(progress.to_string())
     }
@@ -295,35 +307,37 @@ impl BrowserNetwork {
                 onboarding::import_recovery_card(card, passphrase.as_deref(), paper_confirmed)
             })
             .transpose()?;
-        let progress = self.gate.update_saved(|active| {
-            let migration = active
-                .migration
-                .as_mut()
-                .filter(|item| item.switched())
-                .ok_or_else(rejected)?;
-            let source = &mut migration.inactive;
-            if !matches!(
-                source.migration_source_exit()?,
-                SourceExit::GenesisConfirmationRequired
-            ) {
-                return Err(error(
-                    "the old network does not need genesis confirmation for departure",
-                ));
-            }
-            let seed = if let Some(card) = card {
-                if card.anchor() != migration.source {
-                    return Err(error("card belongs to another network"));
+        let progress = self
+            .gate
+            .update_saved(|active| {
+                let migration = active
+                    .migration
+                    .as_mut()
+                    .filter(|item| item.switched())
+                    .ok_or_else(rejected)?;
+                let source = &mut migration.inactive;
+                if !matches!(
+                    source.migration_source_exit()?,
+                    SourceExit::GenesisConfirmationRequired
+                ) {
+                    return Err(error(
+                        "the old network does not need genesis confirmation for departure",
+                    ));
                 }
-                card.credential().0
-            } else {
-                source.creator_seed.ok_or_else(|| {
-                    error("this node does not hold the old network genesis credential")
-                })?
-            };
-            source.sign_migration_departure(&SigningKey::from_bytes(&seed))?;
-            active.migration_progress()?.ok_or_else(rejected)
-        })
-        .await?;
+                let seed = if let Some(card) = card {
+                    if card.anchor() != migration.source {
+                        return Err(error("card belongs to another network"));
+                    }
+                    card.credential().0
+                } else {
+                    source.creator_seed.ok_or_else(|| {
+                        error("this node does not hold the old network genesis credential")
+                    })?
+                };
+                source.sign_migration_departure(&SigningKey::from_bytes(&seed))?;
+                active.migration_progress()?.ok_or_else(rejected)
+            })
+            .await?;
         self.migration.wake.notify_one();
         Ok(progress.to_string())
     }
@@ -396,7 +410,8 @@ impl Worker {
             // Only network awaits are cancellable. A write already started
             // must finish installing its snapshot before explicit close.
             let step = self.step(&mut last_peer).await;
-            self.gate.record_migration_failure(step.as_ref().err().and_then(JsValue::as_string));
+            self.gate
+                .record_migration_failure(step.as_ref().err().and_then(JsValue::as_string));
             let wait = async {
                 if step.unwrap_or(true) {
                     sleep(RETRY).await;
@@ -437,7 +452,8 @@ impl Worker {
                 "Rejected" | "Removed" => return Ok(false),
                 "Complete" => {
                     let mut other = other.as_ref().clone();
-                    if migration.receipt_pending && self.retry_receipt(&other, lease).await.is_ok() {
+                    if migration.receipt_pending && self.retry_receipt(&other, lease).await.is_ok()
+                    {
                         other = self.mark_receipt_done().await?;
                     }
                     if self.validate_target(&other, lease, last_peer).await? {
@@ -466,10 +482,11 @@ impl Worker {
         &self,
         edit: impl FnOnce(&mut SavedNode) -> Result<T, JsValue>,
     ) -> Result<T, JsValue> {
-        self.gate.update_saved(|saved| {
-            edit(&mut saved.migration.as_mut().ok_or_else(rejected)?.inactive)
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                edit(&mut saved.migration.as_mut().ok_or_else(rejected)?.inactive)
+            })
+            .await
     }
 
     fn scoped_dial(
@@ -627,14 +644,24 @@ impl Worker {
         }
         let gate = self.gate.clone();
         let history = self
-            .network_until(deadline, saved.authorized_admission(&exchange, status, move |checkpoint| {
-                let gate = gate.clone();
-                async move {
-                gate.update_saved_owned(move |active| {
-                    active.migration.as_mut().ok_or_else(rejected)?.inactive.save_admission_history(checkpoint)
-                }).await.map_err(|failure| std::io::Error::other(format!("{failure:?}")))
-                }
-            }))
+            .network_until(
+                deadline,
+                saved.authorized_admission(&exchange, status, move |checkpoint| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.update_saved_owned(move |active| {
+                            active
+                                .migration
+                                .as_mut()
+                                .ok_or_else(rejected)?
+                                .inactive
+                                .save_admission_history(checkpoint)
+                        })
+                        .await
+                        .map_err(|failure| std::io::Error::other(format!("{failure:?}")))
+                    }
+                }),
+            )
             .await?;
         let mut authorized = None;
         self.update_inactive(|target| {
@@ -650,13 +677,14 @@ impl Worker {
         let mut complete = authorized.with_admission_secret(material)?;
         complete = complete.declare_files(false)?;
         complete = complete.declare_clipboard(false, false)?;
-        self.gate.update_saved(|active| {
-            let migration = active.migration.as_mut().ok_or_else(rejected)?;
-            *migration.inactive = complete;
-            migration.receipt_pending = true;
-            Ok(())
-        })
-        .await?;
+        self.gate
+            .update_saved(|active| {
+                let migration = active.migration.as_mut().ok_or_else(rejected)?;
+                *migration.inactive = complete;
+                migration.receipt_pending = true;
+                Ok(())
+            })
+            .await?;
         if self
             .network_until(deadline, admission::acknowledge_material(&exchange, |_| {}))
             .await
@@ -668,13 +696,14 @@ impl Worker {
     }
 
     async fn mark_receipt_done(&self) -> Result<SavedNode, JsValue> {
-        self.gate.update_saved_owned(|node| {
-            let migration = node.migration.as_mut().ok_or_else(rejected)?;
-            migration.receipt_pending = false;
-            migration.inactive.admission_history = None;
-            Ok(migration.inactive.as_ref().clone())
-        })
-        .await
+        self.gate
+            .update_saved_owned(|node| {
+                let migration = node.migration.as_mut().ok_or_else(rejected)?;
+                migration.receipt_pending = false;
+                migration.inactive.admission_history = None;
+                Ok(migration.inactive.as_ref().clone())
+            })
+            .await
     }
 
     async fn retry_receipt(&self, target: &SavedNode, lease: u32) -> Result<(), JsValue> {
@@ -793,7 +822,8 @@ impl Worker {
             })
             .await?;
         let tested = expected_target.borrow().clone();
-        self.apply_validation(&tested, peer, capture, incoming).await
+        self.apply_validation(&tested, peer, capture, incoming)
+            .await
     }
 
     async fn apply_validation(
@@ -829,7 +859,9 @@ impl Worker {
             write.commit(&active).await?;
             return Ok(false);
         }
-        target.device_naming.copy_local_from(active.identity(), &active.device_naming);
+        target
+            .device_naming
+            .copy_local_from(active.identity(), &active.device_naming);
         migration.inactive = Box::new(active);
         migration.verified = Some(VerifiedTarget {
             peer,
@@ -842,12 +874,11 @@ impl Worker {
         };
         migration.receipt_pending = false;
         target.migration = Some(migration);
-        write.switch(
-            &target,
-            pending.as_deref(),
-            &self.files,
-        )
-        .await?;
+        let files = self
+            .files
+            .prepare_switch(target.invitation()?.anchor.genesis)
+            .await?;
+        write.switch(&target, pending.as_deref(), files).await?;
         if pending.is_some() {
             self.receipt_ready.notify_one();
         }

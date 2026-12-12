@@ -87,7 +87,8 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "join credential --precode --alias office",
         "pair --alias office",
         "pair --cancel",
-        "set --alias office --operator 1000",
+        "set --alias office",
+        "set --operator 1000",
         "set --clear-operator",
         "set --vnet on",
         "set --vnet off",
@@ -95,6 +96,8 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "set --vnet-pool 100.64.0.0/10 --vnet-ula fd12:3456:789a::/48",
         "set --claim-vip 100.64.0.12 --claim-vip6 fd12:3456:789a::12",
         "set --claim-vip6 fd12:3456:789a::12",
+        "set --vnet-claim-ipv4-salt 81",
+        "set --vnet-claim-ipv6-salt 81",
         "set --vnet-claim-ipv4-salt 81 --vnet-claim-ipv6-salt 81",
         "invite",
         "invite --precode --uses 3 --ttl 900",
@@ -245,6 +248,8 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
     for case in [
         "",
         "set",
+        "set --alias office --operator 1000",
+        "set --alias office --clear-operator",
         "set --operator 1000 --clear-operator",
         "set --alias office --vnet on",
         "set --alias office --vnet-pool 100.64.0.0/10",
@@ -254,6 +259,14 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
         "set --vnet-pool 100.64.0.0/10 --vnet on",
         "set --vnet-pool 100.64.0.0/10 --claim-vip 100.64.0.12",
         "set --vnet-ula fd12:3456:789a::/48",
+        "set --alias office --vnet-ula fd12:3456:789a::/48",
+        "set --operator 1000 --vnet-ula fd12:3456:789a::/48",
+        "set --clear-operator --vnet-ula fd12:3456:789a::/48",
+        "set --vnet on --vnet-ula fd12:3456:789a::/48",
+        "set --claim-vip 100.64.0.12 --vnet-ula fd12:3456:789a::/48",
+        "set --claim-vip6 fd12:3456:789a::12 --vnet-ula fd12:3456:789a::/48",
+        "set --vnet-claim-ipv4-salt 1 --vnet-ula fd12:3456:789a::/48",
+        "set --vnet-claim-ipv6-salt 1 --vnet-ula fd12:3456:789a::/48",
         "set --vnet enabled",
         "set --vnet-pool 100.64.0.0/33",
         "set --claim-vip 2001:db8::1",
@@ -295,7 +308,7 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
 }
 
 #[tokio::test]
-async fn virtual_network_set_builds_typed_requests() {
+async fn set_builds_one_typed_request_per_edit() {
     let cases = [
         (
             "set --vnet on",
@@ -329,8 +342,16 @@ async fn virtual_network_set_builds_typed_requests() {
             }),
         ),
         (
-            "set --alias office --operator 1000",
-            serde_json::json!({"op":"set_config","alias":"office","operator":"1000","clear_operator":false}),
+            "set --alias office",
+            serde_json::json!({"op":"set_config","edit":"set_alias","alias":"office"}),
+        ),
+        (
+            "set --operator 1000",
+            serde_json::json!({"op":"set_config","edit":"set_operator","operator":"1000"}),
+        ),
+        (
+            "set --clear-operator",
+            serde_json::json!({"op":"set_config","edit":"clear_operator"}),
         ),
     ];
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -1317,82 +1338,6 @@ async fn dispatch_consumes_live_ping_events_and_keeps_stdout_one_json_value() {
     assert_eq!(response["replies"][0]["response_time_us"], 1250);
 }
 
-#[tokio::test]
-async fn upload_uses_a_basename_and_streams_binary_bytes_under_the_callers_identity() {
-    let dir = Scratch::new();
-    let file = dir.path().join("hello.txt");
-    fs::write(&file, b"hello").unwrap();
-
-    let (client, mut daemon) = tokio::io::duplex(128);
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let server = async {
-        let envelope = read_envelope(&mut daemon).await;
-        let LocalApiRequest::OpenStream {
-            stream:
-                LocalApiStreamSpec::FileSend {
-                    peer,
-                    relative_name,
-                    total_bytes,
-                    sha256_hex,
-                },
-        } = &envelope.request
-        else {
-            panic!("expected FileSend")
-        };
-        assert_eq!(peer, "office");
-        assert_eq!(relative_name, "hello.txt");
-        assert_eq!(*total_bytes, 5);
-        assert_eq!(
-            sha256_hex,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-        message(
-            &mut daemon,
-            LocalApiServerMessage::Response {
-                request_id: envelope.request_id,
-                result: LocalApiResponse::StreamOpened {
-                    stream_id: 17,
-                    receipt: None,
-                },
-            },
-        )
-        .await;
-        let mut reader = FrameReader::new();
-        let IpcFrame::Binary(data) = reader.read_frame(&mut daemon).await.unwrap() else {
-            panic!("expected binary frame");
-        };
-        assert_eq!(data.channel, BinaryChannelKind::LocalApiStream);
-        assert_eq!(data.payload, b"hello");
-        message(
-            &mut daemon,
-            LocalApiServerMessage::Event {
-                event: LocalApiEvent::StreamClosed {
-                    stream_id: 17,
-                    error: None,
-                    exit_code: None,
-                },
-            },
-        )
-        .await;
-        let mut extra = [0];
-        assert_eq!(
-            daemon.read(&mut extra).await.unwrap(),
-            0,
-            "upload sent a trailer"
-        );
-    };
-    let mut out = Output::new(true, &mut stdout, &mut stderr);
-    let send = Upload::open(&file)
-        .unwrap()
-        .send(client, "office", &mut out);
-    let (result, ()) =
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, server) })
-            .await
-            .expect("file upload stalled");
-    result.unwrap();
-    assert!(stdout.is_empty());
-}
-
 const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -1533,12 +1478,20 @@ async fn with_local_api<T>(
     server: &LocalApiServer,
     exchange: impl AsyncFnOnce(DuplexStream) -> T,
 ) -> T {
+    with_local_api_as(server, LocalApiAccessTier::Admin, exchange).await
+}
+
+async fn with_local_api_as<T>(
+    server: &LocalApiServer,
+    tier: LocalApiAccessTier,
+    exchange: impl AsyncFnOnce(DuplexStream) -> T,
+) -> T {
     let (client, daemon) = tokio::io::duplex(128 * 1024);
     let daemon: Pin<Box<dyn Future<Output = _>>> = Box::pin(server.serve_stream(
         daemon,
         |_| {
             Ok(LocalApiConnectionContext {
-                tier: LocalApiAccessTier::Admin,
+                tier,
                 caller_id: "file-cli-test".into(),
                 transport_label: "duplex".into(),
             })
@@ -1548,6 +1501,41 @@ async fn with_local_api<T>(
     let (result, served) = tokio::join!(exchange(client), daemon);
     served.unwrap();
     result
+}
+
+#[tokio::test]
+async fn set_reports_permission_denied_before_applying_an_edit() {
+    use LocalApiAccessTier::{Operator, ReadOnly};
+
+    let dir = Scratch::new();
+    let server = LocalApiServer::new_unconfigured(
+        dir.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+    for (tier, line) in [
+        (ReadOnly, "set --alias office"),
+        (ReadOnly, "set --operator 1000"),
+        (ReadOnly, "set --clear-operator"),
+        (Operator, "set --operator 1000"),
+        (Operator, "set --clear-operator"),
+    ] {
+        let Command::Set(args) = parse(line).unwrap().command else {
+            panic!("expected set for {line}");
+        };
+        with_local_api_as(&server, tier, async |mut client| {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let mut out = Output::new(true, &mut stdout, &mut stderr);
+            let request = set_request(args, &mut out).unwrap();
+            let error = dispatch_request(&mut client, request, &mut out)
+                .await
+                .unwrap_err();
+            assert_eq!(error.exit as i32, 4, "{tier:?}: {line}");
+        })
+        .await;
+    }
+    assert_eq!(LocalApiServer::load_operator(dir.path()).unwrap(), None);
 }
 
 #[tokio::test]
@@ -2115,148 +2103,225 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     server.shutdown().await;
 }
 
-#[tokio::test]
-async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
+struct FilePair {
+    provider: std::sync::Arc<miocube_native::native_client::NativeClient>,
+    sender: std::sync::Arc<miocube_native::native_client::NativeClient>,
+    download_server: LocalApiServer,
+    upload_server: LocalApiServer,
+    peer: String,
+}
+
+async fn file_pair(dir: &Scratch) -> FilePair {
     use std::{net::Ipv4Addr, sync::Arc};
 
     use miocube_native::{
-        file_transfer::FileState,
         manual_admission::AdmissionStage,
         native_client::{FileReceiveFolder, NativeClient},
         resources::{ResourceConfig, ResourceTable},
         service_policy::{self, Service, ServiceRule},
     };
 
+    let provider_path = dir.path().join("provider");
+    let sender_path = dir.path().join("sender");
+    let inbox = dir.path().join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![],
+    });
+    config.business_channel.recovery_ms = 1_200;
+    let provider = Arc::new(
+        NativeClient::create_with_resources(&provider_path, Ipv4Addr::LOCALHOST, config.clone())
+            .await
+            .unwrap(),
+    );
+    let download_server = LocalApiServer::new_with_client(
+        provider.clone(),
+        provider_path,
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+    provider
+        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut out = Output::new(true, &mut stdout, &mut stderr);
+    with_local_api(&download_server, async |mut client| {
+        assert_eq!(
+            dispatch_request(
+                &mut client,
+                LocalApiRequest::AcknowledgeRecoverySaved,
+                &mut out
+            )
+            .await
+            .unwrap(),
+            Exit::Ok,
+        );
+    })
+    .await;
+
+    let invitation = provider
+        .issue_precode(service_policy::now() + 300, Some(1))
+        .await
+        .unwrap();
+    let sender = Arc::new(
+        NativeClient::join_with_resources(&sender_path, &invitation, Ipv4Addr::LOCALHOST, config)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        sender.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    let provider_id = provider.status().await.node.node_id;
+    provider
+        .set_service_rule(
+            provider_id,
+            Service::Files,
+            None,
+            ServiceRule {
+                allowed: [sender.status().await.node.node_id].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    provider
+        .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(inbox))
+        .await
+        .unwrap();
+    provider.enable_preferred_files().await.unwrap();
+    sender.sync_services(provider.address()).await.unwrap();
+    let peer = NodeId::from_bytes(*provider_id.as_bytes()).to_string();
+    let upload_server = LocalApiServer::new_with_client(
+        sender.clone(),
+        sender_path,
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+    FilePair {
+        provider,
+        sender,
+        download_server,
+        upload_server,
+        peer,
+    }
+}
+
+async fn approve_upload(provider: &miocube_native::native_client::NativeClient, name: &str) {
+    use miocube_native::file_transfer::FileState;
+
+    loop {
+        if let Some(task) = provider
+            .file_tasks()
+            .into_iter()
+            .find(|task| task.name == name && task.direction == "receive")
+        {
+            if task.state == FileState::AwaitingApproval {
+                assert!(provider.approve_file(&task.id).unwrap());
+                return;
+            }
+            if task.state == FileState::Complete {
+                return;
+            }
+            assert!(!task.state.terminal(), "receive failed: {task:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
+    use crate::output::{UploadReport, UploadResult};
+    use miocube_native::file_transfer::FileState;
+    use miocube_types::host_ipc::LocalApiUploadOutcome;
+
     let dir = Scratch::new();
     tokio::time::timeout(Duration::from_secs(60), async {
-        let provider_path = dir.path().join("provider");
-        let sender_path = dir.path().join("sender");
-        let inbox = dir.path().join("inbox");
+        let FilePair {
+            provider,
+            sender,
+            download_server,
+            upload_server,
+            peer,
+        } = file_pair(&dir).await;
         let download_dir = dir.path().join("download");
-        fs::create_dir(&inbox).unwrap();
         fs::create_dir(&download_dir).unwrap();
-        let config = ResourceConfig::with_defaults(ResourceTable {
-            revision: 1,
-            resources: vec![],
-        });
-        let provider = Arc::new(
-            NativeClient::create_with_resources(
-                &provider_path,
-                Ipv4Addr::LOCALHOST,
-                config.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-        let download_server = LocalApiServer::new_with_client(
-            provider.clone(),
-            provider_path,
-            LocalApiHostMode::Standalone,
-            None,
-            Default::default(),
-        );
-        provider
-            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
-            .await
-            .unwrap();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut out = Output::new(true, &mut stdout, &mut stderr);
-        with_local_api(&download_server, async |mut client| {
-            assert_eq!(
-                dispatch_request(
-                    &mut client,
-                    LocalApiRequest::AcknowledgeRecoverySaved,
-                    &mut out
-                )
-                .await
-                .unwrap(),
-                Exit::Ok,
-            );
-        })
-        .await;
-
-        let invitation = provider
-            .issue_precode(service_policy::now() + 300, Some(1))
-            .await
-            .unwrap();
-        let sender = Arc::new(
-            NativeClient::join_with_resources(
-                &sender_path,
-                &invitation,
-                Ipv4Addr::LOCALHOST,
-                config,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(
-            sender.request_admission(&invitation).await.unwrap(),
-            AdmissionStage::Complete
-        );
-        let provider_id = provider.status().await.node.node_id;
-        provider
-            .set_service_rule(
-                provider_id,
-                Service::Files,
-                None,
-                ServiceRule {
-                    allowed: [sender.status().await.node.node_id].into_iter().collect(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        provider
-            .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(inbox))
-            .await
-            .unwrap();
-        provider.enable_preferred_files().await.unwrap();
-        sender.sync_services(provider.address()).await.unwrap();
-        let peer = NodeId::from_bytes(*provider_id.as_bytes()).to_string();
-        let upload_server = LocalApiServer::new_with_client(
-            sender.clone(),
-            sender_path,
-            LocalApiHostMode::Standalone,
-            None,
-            Default::default(),
-        );
-
         for (name, body, digest) in [
             ("empty.txt", b"".as_slice(), EMPTY_SHA256),
             ("hello.txt", b"hello".as_slice(), HELLO_SHA256),
         ] {
             let source = dir.path().join(name);
             fs::write(&source, body).unwrap();
-            let send = with_local_api(&upload_server, async |client| {
-                Upload::open(&source)
-                    .unwrap()
-                    .send(client, &peer, &mut out)
-                    .await
-            });
-            let approve = async {
-                loop {
-                    if let Some(task) = provider
-                        .file_tasks()
-                        .into_iter()
-                        .find(|task| task.name == name && task.direction == "receive")
-                    {
-                        if task.state == FileState::AwaitingApproval {
-                            assert!(provider.approve_file(&task.id).unwrap());
-                            break;
-                        }
-                        if task.state == FileState::Complete {
-                            break;
-                        }
-                        assert!(!task.state.terminal(), "receive failed: {task:?}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+            let mut report = UploadReport {
+                path: source.to_string_lossy(),
+                task_id: None,
+                result: UploadResult::NotAttempted,
             };
-            tokio::try_join!(send, async {
-                approve.await;
-                Ok(())
-            })
-            .unwrap();
+            let send = with_local_api(&upload_server, async |host| {
+                // Inspect the actual request and payload en route to LocalAPI.
+                let (client, tap) = tokio::io::duplex(8192);
+                let (mut requests, mut replies) = tokio::io::split(tap);
+                let (mut from_host, mut to_host) = tokio::io::split(host);
+                let forward = async {
+                    let envelope = read_envelope(&mut requests).await;
+                    let LocalApiRequest::OpenStream {
+                        stream:
+                            LocalApiStreamSpec::FileSend {
+                                peer: target,
+                                relative_name,
+                                total_bytes,
+                                sha256_hex,
+                            },
+                    } = &envelope.request
+                    else {
+                        panic!("expected FileSend");
+                    };
+                    assert_eq!(target, &peer);
+                    assert_eq!(relative_name, name);
+                    assert_eq!(*total_bytes, body.len() as u64);
+                    assert_eq!(sha256_hex, digest);
+                    write_json_frame_with_timeout(&mut to_host, &envelope, WRITE_TIMEOUT)
+                        .await
+                        .unwrap();
+                    if !body.is_empty() {
+                        let frame = FrameReader::new().read_frame(&mut requests).await.unwrap();
+                        let IpcFrame::Binary(data) = frame else {
+                            panic!("expected binary upload");
+                        };
+                        assert_eq!(data.channel, BinaryChannelKind::LocalApiStream);
+                        assert_eq!(data.payload, body);
+                        write_binary_frame_with_timeout(
+                            &mut to_host,
+                            data.channel,
+                            &data.payload,
+                            WRITE_TIMEOUT,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        requests.read(&mut [0]).await.unwrap(),
+                        0,
+                        "unexpected trailer"
+                    );
+                };
+                let (result, (), copied) = tokio::join!(
+                    Upload::open(&source)
+                        .unwrap()
+                        .send(client, &peer, &mut out, &mut report),
+                    forward,
+                    tokio::io::copy(&mut from_host, &mut replies),
+                );
+                result.unwrap();
+                copied.unwrap();
+            });
+            tokio::join!(send, approve_upload(&provider, name));
             let task = provider
                 .file_tasks()
                 .into_iter()
@@ -2264,6 +2329,14 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
                 .unwrap();
             assert_eq!(task.state, FileState::Complete);
             assert_eq!(task.receipt.as_ref().unwrap().sha256, digest);
+            assert_eq!(report.task_id.as_ref(), Some(&task.id));
+            let UploadResult::Transfer(LocalApiUploadOutcome::Completed { receipt }) =
+                report.result
+            else {
+                panic!("expected confirmed save");
+            };
+            assert_eq!(Some(&receipt), task.receipt.as_ref());
+            assert_eq!(fs::read(task.saved_receive_path().unwrap()).unwrap(), body);
             let record = with_local_api(&download_server, async |mut client| {
                 let response =
                     crate::transport::call(&mut client, LocalApiRequest::FilesList, |event| {
@@ -2317,4 +2390,419 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
     })
     .await
     .expect("real LocalAPI file round trips stalled");
+}
+
+#[cfg(unix)]
+mod upload_batch {
+    use super::*;
+    use miocube_native::file_transfer::FileState;
+    use serde_json::{Value, json};
+    use tokio::net::UnixListener;
+
+    async fn run(
+        server: &LocalApiServer,
+        mut cli: Cli,
+        connections: usize,
+    ) -> (i32, Value, String) {
+        let scratch = Scratch::new();
+        let socket = scratch.path().join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        cli.endpoint.socket = Some(socket);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
+        let serve = async move {
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().await.unwrap();
+                Box::pin(server.serve_stream(
+                    stream,
+                    |_| {
+                        Ok(LocalApiConnectionContext {
+                            tier: LocalApiAccessTier::Admin,
+                            caller_id: "file-cli-test".into(),
+                            transport_label: "unix".into(),
+                        })
+                    },
+                    Default::default(),
+                ))
+                .await
+                .unwrap();
+            }
+        };
+        let (exit, ()) = tokio::join!(super::super::dispatch(cli, &mut out), serve);
+        (
+            exit.unwrap(),
+            serde_json::from_slice(&stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Second {
+        Complete,
+        Cancel,
+        Cut,
+        LoseReceipt,
+    }
+
+    async fn batch(second: Second) {
+        let dir = Scratch::new();
+        let FilePair {
+            provider,
+            sender,
+            download_server,
+            upload_server,
+            peer,
+        } = file_pair(&dir).await;
+        let paths = ["a.txt", "b.bin", "c.txt"].map(|name| dir.path().join(name));
+        fs::write(&paths[0], b"hello").unwrap();
+        let body = if matches!(second, Second::Cut | Second::Cancel) {
+            vec![0x92; 8 << 20]
+        } else {
+            vec![0x92; 23]
+        };
+        fs::write(&paths[1], &body).unwrap();
+        fs::write(&paths[2], b"never sent").unwrap();
+
+        // The native test hooks belong to the dependency, not a CLI feature.
+        let fault = match second {
+            Second::Cut => Some(json!({
+                "op": "file_cut_after", "name": "b.bin", "after": 262144, "permanent": true
+            })),
+            Second::LoseReceipt => Some(json!({
+                "op": "file_drop_reply", "name": "b.bin", "reply": "hold_saved"
+            })),
+            _ => None,
+        };
+        if let Some(command) = fault {
+            miocube_native::client_commands::dispatch(
+                &provider,
+                serde_json::from_value(command).expect("enable miocube-native/nat-lab-test-hooks"),
+            )
+            .await
+            .unwrap();
+        }
+
+        let complete = second == Second::Complete;
+        let inputs = &paths[..if complete { 2 } else { 3 }];
+        let cli = Cli::try_parse_from(
+            ["miocube", "file", "send", peer.as_str()]
+                .into_iter()
+                .chain(inputs.iter().map(|path| path.to_str().unwrap()))
+                .chain(["--json"]),
+        )
+        .unwrap();
+        let receive = async {
+            approve_upload(&provider, "a.txt").await;
+            // Members accept automatically. Cancel during sender preparation,
+            // or wait for publication with the receiver's final reply held.
+            if second == Second::Cancel {
+                loop {
+                    if let Some(task) = sender.file_tasks().into_iter().find(|t| t.name == "b.bin")
+                    {
+                        assert!(sender.cancel_file(&task.id).unwrap());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } else if second == Second::LoseReceipt {
+                loop {
+                    if let Some(task) = provider
+                        .file_tasks()
+                        .into_iter()
+                        .find(|task| task.name == "b.bin" && task.state == FileState::Complete)
+                    {
+                        // When the saved reply is held, stop the sender before
+                        // it can recover the receiver's receipt by lookup.
+                        assert!(sender.cancel_file(&task.id).unwrap());
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let ((exit, batch, stderr), ()) = tokio::join!(run(&upload_server, cli, 2), receive);
+        assert_eq!(exit == 0, complete);
+        assert_eq!(batch["status"], "file_send");
+        let outcomes = batch["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), inputs.len());
+        for (entry, path) in outcomes.iter().zip(inputs) {
+            assert_eq!(entry["path"], path.to_str().unwrap());
+        }
+        assert!(
+            stderr.lines().any(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["event"] == "progress"
+            })
+        );
+        let (exit, list, _) = run(&upload_server, parse("file ls --json").unwrap(), 1).await;
+        assert_eq!(exit, 0);
+        let tasks = list["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2, "must not retry A or start C");
+        let task = |name: &str| tasks.iter().find(|row| row["name"] == name).unwrap();
+        let a = task("a.txt");
+        assert_eq!(a["state"], "complete");
+        assert_eq!(outcomes[0]["status"], "completed");
+        assert_eq!(outcomes[0]["task_id"], a["id"]);
+        assert_eq!(outcomes[0]["receipt"], a["receipt"]);
+        assert_eq!(a["receipt"]["sha256"], HELLO_SHA256);
+        assert_eq!(fs::read(dir.path().join("inbox/a.txt")).unwrap(), b"hello");
+
+        let b = task("b.bin");
+        assert_eq!(outcomes[1]["task_id"], b["id"]);
+        let (status, state) = match second {
+            Second::Complete => ("completed", "complete"),
+            Second::Cancel => ("cancelled", "cancelled"),
+            Second::Cut => ("paused", "paused"),
+            Second::LoseReceipt => ("unconfirmed", "result_unconfirmed"),
+        };
+        assert_eq!(b["state"], state);
+        assert_eq!(outcomes[1]["status"], status);
+        if matches!(second, Second::Complete | Second::LoseReceipt) {
+            assert_eq!(fs::read(dir.path().join("inbox/b.bin")).unwrap(), body);
+        }
+        if complete {
+            assert_eq!(outcomes[1]["receipt"], b["receipt"]);
+            assert_eq!(b["receipt"]["size"], body.len());
+        } else {
+            assert!(outcomes[1].get("receipt").is_none());
+            assert!(b["receipt"].is_null());
+            assert!(!outcomes[1]["detail"].as_str().unwrap().is_empty());
+            assert_eq!(
+                outcomes[2],
+                json!({"path": paths[2], "status": "not_attempted"})
+            );
+            assert!(!dir.path().join("inbox/c.txt").exists());
+        }
+        if second == Second::Cut {
+            let bytes = b["bytes"].as_u64().unwrap();
+            assert!(bytes > 0 && bytes < body.len() as u64);
+            assert!(!dir.path().join("inbox/b.bin").exists());
+        }
+        drop(sender);
+        drop(provider);
+        upload_server.shutdown().await;
+        download_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_exits_zero_only_with_all_save_receipts() {
+        for second in [Second::Complete, Second::Cancel] {
+            tokio::time::timeout(Duration::from_secs(60), batch(second))
+                .await
+                .expect("batch upload stalled");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires miocube-native/nat-lab-test-hooks"]
+    async fn accepted_transfer_pauses_on_recovery_expiry_and_lost_receipt_is_unconfirmed() {
+        for second in [Second::Cut, Second::LoseReceipt] {
+            tokio::time::timeout(Duration::from_secs(90), batch(second))
+                .await
+                .expect("batch recovery stalled");
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_identifies_the_bad_path_before_any_connect() {
+        let dir = Scratch::new();
+        let paths = ["a", "missing", "c"].map(|name| dir.path().join(name));
+        fs::write(&paths[0], b"a").unwrap();
+        fs::write(&paths[2], b"c").unwrap();
+        let endpoint = Endpoint {
+            socket: Some(dir.path().join("no-server")),
+            ..Default::default()
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let exit = crate::send_files(
+            &endpoint,
+            "office",
+            &paths,
+            &mut Output::new(true, &mut stdout, &mut stderr),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(exit, 0);
+        let batch: Value = serde_json::from_slice(&stdout).unwrap();
+        let items = &batch["outcomes"];
+        assert_eq!(items[0]["status"], "not_attempted");
+        assert_eq!(items[1]["status"], "failed");
+        assert_eq!(items[1]["path"], paths[1].to_str().unwrap());
+        assert_eq!(items[2]["status"], "not_attempted");
+        assert!(stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_outcome_and_interrupt_preserve_the_first_receipt() {
+        use miocube_types::host_ipc::LocalApiUploadOutcome;
+
+        for fault in ["close", "wrong_hash", "paused", "unconfirmed", "interrupt"] {
+            let dir = Scratch::new();
+            let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
+            for path in &paths {
+                fs::write(path, b"").unwrap();
+            }
+            let socket = dir.path().join("upload.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let endpoint = Endpoint {
+                socket: Some(socket),
+                ..Default::default()
+            };
+            // Interrupt only once the CLI has consumed B's task ID and progress.
+            let (signal, interrupted) = tokio::sync::oneshot::channel();
+            struct Progress(Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
+            impl std::io::Write for Progress {
+                fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                    self.0.extend_from_slice(data);
+                    Ok(data.len())
+                }
+
+                fn flush(&mut self) -> std::io::Result<()> {
+                    if let Some(signal) = self.1.take() {
+                        signal.send(()).unwrap();
+                    }
+                    Ok(())
+                }
+            }
+            let json = fault != "interrupt";
+            let mut stdout = Vec::new();
+            let mut stderr = Progress(Vec::new(), (!json).then_some(signal));
+            let mut out = Output::new(json, &mut stdout, &mut stderr);
+            let send = crate::send_files(&endpoint, "office", &paths, &mut out, async {
+                if interrupted.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let serve = async move {
+                for name in ["a", "b"] {
+                    let (mut pipe, _) = listener.accept().await.unwrap();
+                    let envelope = read_envelope(&mut pipe).await;
+                    let LocalApiRequest::OpenStream {
+                        stream: LocalApiStreamSpec::FileSend { relative_name, .. },
+                    } = &envelope.request
+                    else {
+                        panic!("expected upload");
+                    };
+                    assert_eq!(relative_name, name);
+                    let request_id = envelope.request_id;
+                    let stream_id = 17;
+                    message(
+                        &mut pipe,
+                        LocalApiServerMessage::Response {
+                            request_id,
+                            result: LocalApiResponse::StreamOpened {
+                                stream_id,
+                                receipt: None,
+                            },
+                        },
+                    )
+                    .await;
+                    let task_id = name.repeat(32);
+                    let event = |event| LocalApiServerMessage::Event { event };
+                    message(
+                        &mut pipe,
+                        event(LocalApiEvent::FileUploadStarted {
+                            stream_id,
+                            task_id: task_id.clone(),
+                        }),
+                    )
+                    .await;
+                    if name == "b" {
+                        message(
+                            &mut pipe,
+                            event(LocalApiEvent::Progress {
+                                request_id,
+                                completed: 0,
+                                total: Some(0),
+                                message: "Sending file".into(),
+                            }),
+                        )
+                        .await;
+                        if fault == "interrupt" {
+                            assert_eq!(
+                                tokio::io::AsyncReadExt::read(&mut pipe, &mut [0])
+                                    .await
+                                    .unwrap(),
+                                0
+                            );
+                            break;
+                        }
+                    }
+                    let outcome = match (name, fault) {
+                        ("b", "close") => None,
+                        ("b", "paused") => Some(LocalApiUploadOutcome::Paused {
+                            detail: "Transfer paused.".into(),
+                        }),
+                        ("b", "unconfirmed") => Some(LocalApiUploadOutcome::Unconfirmed {
+                            detail: "Save not confirmed.".into(),
+                        }),
+                        _ => Some(LocalApiUploadOutcome::Completed {
+                            receipt: FileReceipt {
+                                id: task_id.clone(),
+                                size: 0,
+                                sha256: if name == "a" {
+                                    EMPTY_SHA256
+                                } else {
+                                    HELLO_SHA256
+                                }
+                                .into(),
+                                saved_name: name.into(),
+                            },
+                        }),
+                    };
+                    if let Some(outcome) = outcome {
+                        message(
+                            &mut pipe,
+                            event(LocalApiEvent::FileUploadOutcome {
+                                stream_id,
+                                task_id,
+                                outcome,
+                            }),
+                        )
+                        .await;
+                        if name == "b" && fault == "wrong_hash" {
+                            break;
+                        }
+                    }
+                    message(
+                        &mut pipe,
+                        event(LocalApiEvent::StreamClosed {
+                            stream_id,
+                            error: None,
+                            exit_code: None,
+                        }),
+                    )
+                    .await;
+                }
+            };
+            let (exit, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, serve) })
+                    .await
+                    .expect("upload did not stop");
+            assert_ne!(exit.unwrap(), 0);
+            if json {
+                let result: Value = serde_json::from_slice(&stdout).unwrap();
+                let items = &result["outcomes"];
+                assert_eq!(items[0]["receipt"]["sha256"], EMPTY_SHA256);
+                assert_eq!(items[1]["task_id"], "b".repeat(32));
+                let status = if fault == "paused" {
+                    "paused"
+                } else {
+                    "unconfirmed"
+                };
+                assert_eq!(items[1]["status"], status);
+                assert!(items[1].get("receipt").is_none());
+                assert_eq!(items[2]["status"], "not_attempted");
+            } else {
+                let text = String::from_utf8(stdout).unwrap();
+                let lines: Vec<_> = text.lines().collect();
+                assert_eq!(lines.len(), 3);
+                assert!(lines[0].contains("completed; saved as a"));
+                assert!(lines[0].contains(EMPTY_SHA256));
+                assert!(lines[1].contains(&format!("[task {}]: unconfirmed", "b".repeat(32))));
+                assert!(lines[2].ends_with(": not_attempted"));
+                assert_eq!(stderr.0, b"Sending file: 0/0\n");
+            }
+        }
+    }
 }

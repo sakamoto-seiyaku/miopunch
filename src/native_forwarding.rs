@@ -80,13 +80,6 @@ struct ListenerCounters {
     dropped_datagrams: u64,
     last_error: Option<&'static str>,
 }
-#[cfg(feature = "nat-lab-test-hooks")]
-#[derive(Default)]
-struct ReadyHook {
-    paused: std::sync::atomic::AtomicBool,
-    changed: tokio::sync::Notify,
-}
-
 struct ChannelAttachment {
     peer: VerifyingKey,
     target: SocketAddr,
@@ -407,7 +400,7 @@ pub(crate) struct NativeForwarding {
     #[cfg(feature = "nat-lab-test-hooks")]
     channel_hooks: Arc<crate::business_channel::TestHooks>,
     #[cfg(feature = "nat-lab-test-hooks")]
-    ready_hook: ReadyHook,
+    ready_hook: Arc<crate::native_member_services::ReadyHook>,
     #[cfg(feature = "nat-lab-test-hooks")]
     target_send_buffer: std::sync::atomic::AtomicUsize,
     state: Mutex<State>,
@@ -1066,6 +1059,8 @@ impl NativeForwarding {
                 #[cfg(feature = "nat-lab-test-hooks")]
                 let channel = self.instrument_channel(channel);
                 let network = async {
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    let ready_hook = self.ready_hook.clone();
                     // The channel fence aborts both streams on business failure.
                     // Only the final, successful pair needs a TCP drain.
                     let last = channel.serve_provider(
@@ -1076,16 +1071,10 @@ impl NativeForwarding {
                             self.attach(&owner, next.clone())?;
                             Ok(next)
                         },
-                        async |_transport: &ServiceTransport| {
-                            #[cfg(feature = "nat-lab-test-hooks")]
-                            while self.ready_hook.paused.load(std::sync::atomic::Ordering::SeqCst) {
-                                tokio::select! {
-                                    _ = self.ready_hook.changed.notified() => {},
-                                    error = _transport.carrier_ended() => return Err(error),
-                                }
-                            }
-                            Ok(())
-                        },
+                        #[cfg(feature = "nat-lab-test-hooks")]
+                        move |transport: &ServiceTransport| ready_hook.clone().wait(transport.clone()),
+                        #[cfg(not(feature = "nat-lab-test-hooks"))]
+                        async |_| Ok(()),
                     ).await?;
                     tokio::time::timeout(IDLE, last.wait_for_drain()).await?;
                     Ok(())
@@ -1339,17 +1328,7 @@ impl NativeClient {
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_forward_ready(&self, paused: bool) {
-        let client_runtime = self.runtime();
-        client_runtime
-            .forwarding
-            .ready_hook
-            .paused
-            .store(paused, std::sync::atomic::Ordering::SeqCst);
-        client_runtime
-            .forwarding
-            .ready_hook
-            .changed
-            .notify_waiters();
+        self.runtime().forwarding.ready_hook.set_paused(paused);
     }
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_channel_buffers(&self) -> Value {

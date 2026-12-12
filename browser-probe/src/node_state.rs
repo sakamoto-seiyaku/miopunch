@@ -1,6 +1,5 @@
 //! The browser node's strict IndexedDB commit and runtime publication.
 use super::*;
-use std::rc::Rc;
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
@@ -202,14 +201,8 @@ impl NodeVersion<'_> {
         next: &SavedNode,
         raw: String,
         receipt: Option<&str>,
-        retire: Option<&Rc<files::BrowserFiles>>,
+        switch: Option<files::PreparedSwitch<'_>>,
     ) -> Result<(), JsValue> {
-        let file_network = retire
-            .map(|_| {
-                next.invitation()
-                    .map(|invitation| invitation.anchor.genesis)
-            })
-            .transpose()?;
         let other_state_bytes = next.other_state_bytes(raw.len());
         let previous = JsValue::from_str(&self.previous);
         if let Some(receipt) = receipt {
@@ -217,8 +210,9 @@ impl NodeVersion<'_> {
         } else {
             save_node(self.lease, previous, raw.clone()).await?;
         }
-        if let Some((files, network)) = retire.zip(file_network) {
-            files.reset_for_network(network);
+        // No await between the durable commit and either runtime publication.
+        if let Some(switch) = switch {
+            switch.publish();
         }
         self.other_state_bytes = other_state_bytes;
         self.previous = raw.into();
@@ -276,7 +270,7 @@ impl NodeWrite<'_> {
         &mut self,
         next: &SavedNode,
         receipt: Option<&str>,
-        files: &Rc<files::BrowserFiles>,
+        files: files::PreparedSwitch<'_>,
     ) -> Result<(), JsValue> {
         self.version
             .persist(next, encode_saved(next)?, receipt, Some(files))

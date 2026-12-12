@@ -8,8 +8,8 @@ use crate::{
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileScope,
         FileSink, FileSource, FileTaskStatus, FileTasks, FileUpload, MAX_BASENAME, NameUnits,
-        PartialFile, ReceiveCheckpoint, Reply, SendCheckpoint, SendError, SendProgress, SendStream,
-        TaskRecord,
+        PartialFile, ReceiptJournal, ReceiveCheckpoint, Reply, SendCheckpoint, SendError,
+        SendProgress, SendStream, TaskRecord,
         channel::{self, FileChannels, FileFlow, Purpose},
     },
     forwarding::ChannelOrigin,
@@ -129,17 +129,19 @@ struct BrowserSink {
     task: String,
     location: String,
     journal: journal::Journal,
+    work: Rc<FileWork>,
     retained: bool,
 }
 impl BrowserSink {
-    fn new(service: &BrowserFiles, offer: &FileOffer, handle: JsValue, retained: bool) -> Self {
+    fn new(service: &NetworkFiles, offer: &FileOffer, handle: JsValue, retained: bool) -> Self {
         Self {
             handle: Some(handle),
             basename: offer.name.clone(),
             published: None,
             task: offer.id.clone(),
             location: service.partial_path(&offer.id),
-            journal: service.journal.borrow().clone(),
+            journal: service.journal.clone(),
+            work: service.work.clone(),
             retained,
         }
     }
@@ -233,7 +235,7 @@ impl Drop for BrowserSink {
     fn drop(&mut self) {
         if let Some(sink) = self.handle.take() {
             let retained = self.retained;
-            wasm_bindgen_futures::spawn_local(async move {
+            self.work.spawn(async move {
                 if retained {
                     let _ = sink_release(&sink).await;
                 } else {
@@ -352,8 +354,28 @@ struct RetainedSend {
     commit_possible: bool,
 }
 
+/// Stable endpoint registration. Only dispatchers look up the current scope;
+/// an operation keeps the same Rc through every await, including settlement.
 pub(super) struct BrowserFiles {
-    pub(super) enabled: Cell<bool>,
+    active: RefCell<Rc<NetworkFiles>>,
+    cancel: tokio_util::sync::CancellationToken,
+    work: Rc<FileWork>,
+}
+
+pub(super) struct PreparedSwitch<'a> {
+    files: &'a BrowserFiles,
+    next: Rc<NetworkFiles>,
+}
+
+impl PreparedSwitch<'_> {
+    pub(super) fn publish(self) {
+        let previous = self.files.active.replace(self.next);
+        previous.retire();
+    }
+}
+
+pub(super) struct NetworkFiles {
+    enabled: Cell<bool>,
     gate: BrowserGate,
     namespace: String,
     partials: RefCell<BTreeMap<String, Partial>>,
@@ -362,36 +384,31 @@ pub(super) struct BrowserFiles {
     paused_sends: RefCell<BTreeMap<String, RetainedSend>>,
     channel_budget: Arc<ChannelContext>,
     channels: Arc<FileChannels<Connection>>,
-    pub(super) tasks: FileTasks,
+    tasks: FileTasks,
     cancel: tokio_util::sync::CancellationToken,
-    running: Cell<usize>,
-    joined: Notify,
+    work: Rc<FileWork>,
     connections: RefCell<Vec<Connection>>,
     generation: Cell<u64>,
-    journal: RefCell<journal::Journal>,
+    journal: journal::Journal,
 }
 
 pub(super) struct FileOwner(pub Rc<BrowserFiles>);
 impl Drop for FileOwner {
     fn drop(&mut self) {
-        self.0.cancel.cancel();
-        self.0.tasks.stop_all(false, FileError::Interrupted);
-        self.0
-            .channels
-            .stop_receivers(FileError::Interrupted, |_, _| true);
-        for connection in self.0.connections.borrow().iter() {
-            stop_receive_transport(connection, FileError::Interrupted);
-        }
+        self.0.stop();
     }
 }
 
-struct Running(Rc<BrowserFiles>);
-impl Running {
-    fn new(service: &Rc<BrowserFiles>) -> Self {
-        service.running.set(service.running.get() + 1);
-        Self(service.clone())
-    }
+// One lease-wide join barrier covers the dispatchers and all scopes still
+// draining. It owns no task state and cannot route work to another network.
+#[derive(Default)]
+struct FileWork {
+    running: Cell<usize>,
+    joined: Notify,
 }
+
+struct Running(Rc<FileWork>);
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.0.running.set(self.0.running.get() - 1);
@@ -399,7 +416,69 @@ impl Drop for Running {
     }
 }
 
+impl FileWork {
+    fn track(self: &Rc<Self>) -> Running {
+        self.running.set(self.running.get() + 1);
+        Running(self.clone())
+    }
+
+    fn spawn(self: &Rc<Self>, work: impl Future<Output = ()> + 'static) {
+        let owner = self.track();
+        wasm_bindgen_futures::spawn_local(async move {
+            work.await;
+            drop(owner);
+        });
+    }
+}
+
 impl BrowserFiles {
+    pub(super) fn current(&self) -> Rc<NetworkFiles> {
+        self.active.borrow().clone()
+    }
+
+    pub(super) fn enforce_access(&self) {
+        self.current().enforce_access();
+    }
+
+    pub(super) fn receive_member(
+        &self,
+        connection: Connection,
+        stream: ChannelStream,
+        origin: ChannelOrigin,
+    ) {
+        self.current().receive_member(connection, stream, origin);
+    }
+
+    pub(super) async fn prepare_switch(
+        &self,
+        network: Hash,
+    ) -> Result<PreparedSwitch<'_>, JsValue> {
+        let current = self.current();
+        let next = NetworkFiles::new(
+            current.gate.clone(),
+            current.namespace.clone(),
+            current.channel_budget.clone(),
+            self.cancel.child_token(),
+            self.work.clone(),
+            current.journal.for_network(&current.namespace, network),
+        )
+        .open()
+        .await?;
+        Ok(PreparedSwitch { files: self, next })
+    }
+
+    fn stop(&self) {
+        self.cancel.cancel();
+        self.current().stop(FileError::Interrupted);
+    }
+
+    pub async fn close(&self) {
+        self.stop();
+        while self.work.running.get() != 0 {
+            self.work.joined.notified().await;
+        }
+    }
+
     pub async fn start(
         endpoint: RestrictedEndpoint,
         gate: BrowserGate,
@@ -410,19 +489,223 @@ impl BrowserFiles {
         network: Option<Hash>,
     ) -> Result<Rc<Self>, JsValue> {
         let namespace = endpoint.id().to_string();
-        let journal = journal::Journal::new(lease, file_scope(&namespace, network));
-        let tasks = FileTasks::default();
-        let mut reopened = BTreeMap::new();
-        let mut cleared = BTreeMap::new();
-        let mut paused_sends = BTreeMap::new();
-        for (record, handle) in journal.records().await? {
+        let cancel = incoming.service_stop_token();
+        let work = Rc::new(FileWork::default());
+        let journal = journal::Journal::new(lease, &namespace, network);
+        let active = NetworkFiles::new(
+            gate.clone(),
+            namespace,
+            channel_budget,
+            cancel.child_token(),
+            work.clone(),
+            journal,
+        )
+        .open()
+        .await?;
+        let service = Rc::new(Self {
+            active: RefCell::new(active),
+            cancel,
+            work,
+        });
+        for _ in 0..ACTIVE_TASKS {
+            let files = service.clone();
+            let endpoint = endpoint.clone();
+            let gate = gate.clone();
+            let incoming = incoming.clone();
+            service.work.spawn(async move {
+                loop {
+                    let wait = async {
+                        files.current().expire().await;
+                        n0_future::time::timeout(
+                            Duration::from_secs(60),
+                            incoming.receive_service(
+                                file_transfer::FILE_ALPN,
+                                budget,
+                                &files.cancel,
+                            ),
+                        )
+                        .await
+                    }
+                    .fuse();
+                    let stopped = files.cancel.cancelled().fuse();
+                    futures_util::pin_mut!(wait, stopped);
+                    let (accepting, deadline) = match futures_util::select_biased! {
+                        _ = stopped => break,
+                        result = wait => result,
+                    } {
+                        Ok(Ok(received)) => received,
+                        Ok(Err(_)) => break,
+                        Err(_) => continue, // Periodic maintenance while the dispatcher is idle.
+                    };
+                    let service = files.current();
+                    let attempt = crate::connection_coordinator::AttemptContext::new(
+                        deadline,
+                        service.cancel.clone(),
+                    );
+                    use crate::connection_coordinator::{
+                        AttemptRole, MemberPathAdapter, SessionPurpose,
+                    };
+                    let caps = gate.capabilities(AttemptRole::Responder);
+                    let coordinator =
+                        crate::connection_coordinator::ConnectionCoordinator::new_restricted(
+                            endpoint.clone(),
+                            caps.permitted,
+                            vec![],
+                        );
+                    let work = async {
+                        let connection = coordinator
+                            .accept_accepting(accepting, SessionPurpose::MemberBusiness, attempt)
+                            .await
+                            .map_err(error)?;
+                        gate.qualified_snapshot(&connection).await?;
+                        Ok::<_, JsValue>(Connection::from(connection))
+                    }
+                    .fuse();
+                    let stopped = service.cancel.cancelled().fuse();
+                    futures_util::pin_mut!(work, stopped);
+                    let result = futures_util::select_biased! {
+                        _ = stopped => continue,
+                        result = work => result,
+                    };
+                    let Ok(connection) = result else { continue };
+                    let _connection = RequestConnection(Some(connection.clone()));
+                    service.connections.borrow_mut().push(connection.clone());
+                    service.receive(connection.clone()).await;
+                    service
+                        .connections
+                        .borrow_mut()
+                        .retain(|item| !item.same_flow(&connection));
+                }
+            });
+        }
+        Ok(service)
+    }
+
+    pub(super) fn start_reconciling(self: &Rc<Self>, dialer: ServiceDialer, budget: Duration) {
+        let files = self.clone();
+        self.work.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = files.cancel.cancelled() => break,
+                    _ = n0_future::time::sleep(Duration::from_secs(10)) => (),
+                }
+                use futures_util::{StreamExt, stream};
+                let service = files.current();
+                let cleared_receives: Vec<_> = service.cleared.borrow().values().cloned().collect();
+                let tasks = service
+                    .tasks
+                    .paused_receives()
+                    .into_iter()
+                    .map(|task| (task, false))
+                    .chain(cleared_receives.into_iter().map(|task| (task, true)));
+                let work =
+                    stream::iter(tasks).for_each_concurrent(ACTIVE_TASKS, |(original, cleared)| {
+                        let service = service.clone();
+                        let dialer = dialer.clone();
+                        async move {
+                            if service.cancel.is_cancelled() {
+                                return;
+                            }
+                            let Ok(target) = original.peer.parse() else {
+                                return;
+                            };
+                            let Ok(saved) = service.gate.service_snapshot() else {
+                                return;
+                            };
+                            let Ok(address) = saved.service_address_for(target) else {
+                                return;
+                            };
+                            let released = file_transfer::sender_released(
+                                &original,
+                                budget.min(Duration::from_secs(8)),
+                                |deadline| {
+                                    service.open_file_for(
+                                        dialer,
+                                        address,
+                                        deadline,
+                                        service.cancel.clone(),
+                                        Purpose::CheckSender,
+                                        FileScope::Original(original.guest_grant),
+                                    )
+                                },
+                            );
+                            file_transfer::reconcile_retained_receive(
+                                || service.retained_receive_access(target, original.guest_grant),
+                                service
+                                    .cancel
+                                    .run_until_cancelled(released)
+                                    .map(|reply| reply == Some(true)),
+                                (!cleared).then_some(
+                                    service.clear_receive(&original.offer.id, Some(&original)),
+                                ),
+                                service.forget_cleared(&original),
+                            )
+                            .await;
+                        }
+                    });
+                work.await;
+            }
+        });
+    }
+}
+
+impl NetworkFiles {
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled.get()
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn new(
+        gate: BrowserGate,
+        namespace: String,
+        channel_budget: Arc<ChannelContext>,
+        cancel: tokio_util::sync::CancellationToken,
+        work: Rc<FileWork>,
+        journal: journal::Journal,
+    ) -> Self {
+        Self {
+            enabled: Cell::new(false),
+            gate,
+            namespace,
+            partials: RefCell::default(),
+            reopened: RefCell::default(),
+            cleared: RefCell::default(),
+            paused_sends: RefCell::default(),
+            channel_budget,
+            channels: Default::default(),
+            tasks: FileTasks::default(),
+            cancel,
+            work,
+            connections: RefCell::default(),
+            generation: Cell::new(0),
+            journal,
+        }
+    }
+
+    async fn open(mut self) -> Result<Rc<Self>, JsValue> {
+        let records = self.journal.records().await?;
+        self.restore(records).await;
+        Ok(Rc::new(self))
+    }
+
+    async fn restore(&mut self, records: Vec<(journal::Record, JsValue)>) {
+        let namespace = &self.namespace;
+        let journal = &self.journal;
+        let tasks = &self.tasks;
+        let reopened = self.reopened.get_mut();
+        let cleared = self.cleared.get_mut();
+        let paused_sends = self.paused_sends.get_mut();
+        for (record, handle) in records {
             let id = record.identity().offer.id.clone();
             let recovered = async {
-                let record = recover_publication(&namespace, &journal, record, &handle).await?;
+                let record = recover_publication(namespace, journal, record, &handle).await?;
                 if let journal::Record::Cleared { identity, staging } = &record {
                     let cleaned = match staging {
                         Some((checkpoint, location)) => {
-                            remove_staging(&namespace, checkpoint, location, &handle)
+                            remove_staging(namespace, checkpoint, location, &handle)
                                 .await
                                 .is_ok()
                                 && journal
@@ -444,6 +727,16 @@ impl BrowserFiles {
                     }
                 }
                 match &record {
+                    journal::Record::Sent(sent) => {
+                        tasks.restore(&record, None, false).map_err(error)?;
+                        let settlement = journal::Settlement {
+                            journal,
+                            handle: &handle,
+                        };
+                        if let Err(error) = settlement.prune(sent).await {
+                            settlement.diagnostic(&id, "prune checkpoint", error);
+                        }
+                    }
                     journal::Record::Send { checkpoint, .. } => {
                         let identity = &checkpoint.identity;
                         let peer = identity.peer.parse().map_err(error)?;
@@ -466,7 +759,7 @@ impl BrowserFiles {
                         location,
                     } => {
                         if checkpoint.identity.offer.tree_entries.is_some()
-                            || *location != opfs_partial_path(&namespace, &id)
+                            || *location != opfs_partial_path(namespace, &id)
                             || handle.is_null()
                         {
                             return Err(error(FileError::SaveFailed));
@@ -506,104 +799,12 @@ impl BrowserFiles {
                 journal::log_quarantined(&id, "could not restore journal record or its local file");
             }
         }
-        let service = Rc::new(Self {
-            enabled: Cell::new(false),
-            gate: gate.clone(),
-            namespace,
-            partials: RefCell::new(BTreeMap::new()),
-            reopened: RefCell::new(reopened),
-            cleared: RefCell::new(cleared),
-            paused_sends: RefCell::new(paused_sends),
-            channel_budget,
-            channels: Default::default(),
-            tasks,
-            cancel: incoming.service_stop_token(),
-            running: Cell::new(0),
-            joined: Notify::new(),
-            connections: RefCell::new(Vec::new()),
-            generation: Cell::new(0),
-            journal: RefCell::new(journal),
-        });
-        for _ in 0..ACTIVE_TASKS {
-            let owner = Running::new(&service);
-            let endpoint = endpoint.clone();
-            let gate = gate.clone();
-            let incoming = incoming.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let service = owner.0.clone();
-                let _owner = owner;
-                loop {
-                    let wait = async {
-                        service.expire().await;
-                        n0_future::time::timeout(
-                            Duration::from_secs(60),
-                            incoming.receive_service(
-                                file_transfer::FILE_ALPN,
-                                budget,
-                                &service.cancel,
-                            ),
-                        )
-                        .await
-                    }
-                    .fuse();
-                    let stopped = service.cancel.cancelled().fuse();
-                    futures_util::pin_mut!(wait, stopped);
-                    let (accepting, deadline) = match futures_util::select_biased! {
-                        _ = stopped => break,
-                        result = wait => result,
-                    } {
-                        Ok(Ok(received)) => received,
-                        Ok(Err(_)) => break,
-                        Err(_) => continue, // Periodic maintenance while the dispatcher is idle.
-                    };
-                    let attempt = crate::connection_coordinator::AttemptContext::new(
-                        deadline,
-                        service.cancel.clone(),
-                    );
-                    use crate::connection_coordinator::{
-                        AttemptRole, MemberPathAdapter, SessionPurpose,
-                    };
-                    let caps = gate.capabilities(AttemptRole::Responder);
-                    let coordinator =
-                        crate::connection_coordinator::ConnectionCoordinator::new_restricted(
-                            endpoint.clone(),
-                            caps.permitted,
-                            vec![],
-                        );
-                    let work = async {
-                        let connection = coordinator
-                            .accept_accepting(accepting, SessionPurpose::MemberBusiness, attempt)
-                            .await
-                            .map_err(error)?;
-                        gate.qualified_snapshot(&connection).await?;
-                        Ok::<_, JsValue>(Connection::from(connection))
-                    }
-                    .fuse();
-                    let stopped = service.cancel.cancelled().fuse();
-                    futures_util::pin_mut!(work, stopped);
-                    let result = futures_util::select_biased! {
-                        _ = stopped => break,
-                        result = work => result,
-                    };
-                    let Ok(connection) = result else { continue };
-                    let _connection = RequestConnection(Some(connection.clone()));
-                    service.connections.borrow_mut().push(connection.clone());
-                    service.receive(connection.clone()).await;
-                    service
-                        .connections
-                        .borrow_mut()
-                        .retain(|item| !item.same_flow(&connection));
-                }
-            });
-        }
-        Ok(service)
     }
 
     async fn abandon(self: &Rc<Self>, id: &str) -> Result<(), FileError> {
-        let _running = Running::new(self);
+        let _running = self.work.track();
         let removal = self.tasks.begin_removal(id, None, false)?;
-        let journal = self.journal.borrow().clone();
-        journal.remove(id).await?;
+        self.journal.remove(id).await?;
         self.paused_sends.borrow_mut().remove(id);
         removal.finish();
         Ok(())
@@ -614,7 +815,7 @@ impl BrowserFiles {
         id: &str,
         original: Option<&file_transfer::TaskIdentity>,
     ) -> Result<(), FileError> {
-        let _running = Running::new(self);
+        let _running = self.work.track();
         let removal = self.tasks.begin_receive_removal(id, original)?;
         let original = match self.remove_receive(id).await {
             Ok(original) => original,
@@ -631,7 +832,7 @@ impl BrowserFiles {
     }
 
     async fn remove_receive(&self, id: &str) -> Result<file_transfer::TaskIdentity, FileError> {
-        let journal = self.journal.borrow().clone();
+        let journal = &self.journal;
         let (record, handle) = journal.record(id).await?.ok_or(FileError::UnknownTask)?;
         let (checkpoint, location) = match record {
             journal::Record::Receive {
@@ -678,75 +879,11 @@ impl BrowserFiles {
         if self.cleared.borrow().get(id) != Some(original) {
             return;
         }
-        let journal = self.journal.borrow().clone();
-        if journal.forget_cleared(id).await.is_ok()
+        if self.journal.forget_cleared(id).await.is_ok()
             && self.cleared.borrow().get(id) == Some(original)
         {
             self.cleared.borrow_mut().remove(id);
         }
-    }
-
-    pub(super) fn start_reconciling(self: &Rc<Self>, dialer: ServiceDialer, budget: Duration) {
-        let service = self.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            loop {
-                tokio::select! {
-                    _ = service.cancel.cancelled() => break,
-                    _ = n0_future::time::sleep(Duration::from_secs(10)) => (),
-                }
-                use futures_util::{StreamExt, stream};
-                let cleared_receives: Vec<_> = service.cleared.borrow().values().cloned().collect();
-                let tasks = service
-                    .tasks
-                    .paused_receives()
-                    .into_iter()
-                    .map(|task| (task, false))
-                    .chain(cleared_receives.into_iter().map(|task| (task, true)));
-                let work =
-                    stream::iter(tasks).for_each_concurrent(ACTIVE_TASKS, |(original, cleared)| {
-                        let service = service.clone();
-                        let dialer = dialer.clone();
-                        async move {
-                            let Ok(target) = original.peer.parse() else {
-                                return;
-                            };
-                            let Ok(saved) = service.gate.service_snapshot() else {
-                                return;
-                            };
-                            let Ok(address) = saved.service_address_for(target) else {
-                                return;
-                            };
-                            let released = file_transfer::sender_released(
-                                &original,
-                                budget.min(Duration::from_secs(8)),
-                                |deadline| {
-                                    service.open_file_for(
-                                        dialer,
-                                        address,
-                                        deadline,
-                                        service.cancel.clone(),
-                                        Purpose::CheckSender,
-                                        FileScope::Original(original.guest_grant),
-                                    )
-                                },
-                            );
-                            file_transfer::reconcile_retained_receive(
-                                || service.retained_receive_access(target, original.guest_grant),
-                                service
-                                    .cancel
-                                    .run_until_cancelled(released)
-                                    .map(|reply| reply == Some(true)),
-                                (!cleared).then_some(
-                                    service.clear_receive(&original.offer.id, Some(&original)),
-                                ),
-                                service.forget_cleared(&original),
-                            )
-                            .await;
-                        }
-                    });
-                work.await;
-            }
-        });
     }
 
     fn partial_path(&self, id: &str) -> String {
@@ -778,18 +915,16 @@ impl BrowserFiles {
         }
     }
 
-    pub(super) fn request_cancel(self: &Rc<Self>, id: &str) -> Result<bool, FileError> {
+    fn request_cancel(self: &Rc<Self>, id: &str) -> Result<bool, FileError> {
         self.stop_task(id, FileError::Cancelled)
     }
 
     fn stop_task(self: &Rc<Self>, id: &str, reason: FileError) -> Result<bool, FileError> {
         let action = self.tasks.stop_for_host(id, reason)?;
         if action == file_transfer::FileStop::DiscardPartial {
-            let owner = Running::new(self);
+            let service = self.clone();
             let id = id.to_owned();
-            wasm_bindgen_futures::spawn_local(async move {
-                let service = owner.0.clone();
-                let _owner = owner;
+            self.work.spawn(async move {
                 let partial = service.partials.borrow().get(&id).cloned();
                 if let Some(partial) = partial {
                     file_transfer::discard_partial(
@@ -958,7 +1093,7 @@ impl BrowserFiles {
         }
     }
 
-    pub(super) async fn receive(self: &Rc<Self>, connection: Connection) {
+    async fn receive(self: &Rc<Self>, connection: Connection) {
         let peer = connection.remote_id();
         let guest = self.gate.service_snapshot().is_ok_and(|saved| {
             saved.guest.is_some() || saved.guest_pair(peer, file_transfer::FILE_ALPN)
@@ -970,7 +1105,6 @@ impl BrowserFiles {
             );
             return;
         }
-        let _owner = Running::new(self);
         if let Ok(mut stream) = connection.stream(false).await {
             match file_transfer::accept_guest_files(
                 &mut stream,
@@ -993,7 +1127,7 @@ impl BrowserFiles {
         }
     }
 
-    pub(super) fn receive_member(
+    fn receive_member(
         self: &Rc<Self>,
         connection: Connection,
         stream: ChannelStream,
@@ -1004,13 +1138,13 @@ impl BrowserFiles {
             return;
         }
         self.connections.borrow_mut().push(connection.clone());
-        let owner = Running::new(self);
-        wasm_bindgen_futures::spawn_local(async move {
-            let service = &owner.0;
+        let service = self.clone();
+        self.work.spawn(async move {
             let peer = connection.remote_id();
-            if connection
-                .track(&service.gate, file_transfer::FILE_ALPN)
-                .is_ok()
+            if !service.cancel.is_cancelled()
+                && connection
+                    .track(&service.gate, file_transfer::FILE_ALPN)
+                    .is_ok()
             {
                 service
                     .channels
@@ -1049,6 +1183,9 @@ impl BrowserFiles {
     }
 
     fn member_pair(&self, peer: iroh::EndpointId) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         self.gate
             .service_snapshot()
             .and_then(|saved| saved.service_access())
@@ -1074,6 +1211,9 @@ impl BrowserFiles {
     }
 
     fn permits(&self, peer: iroh::EndpointId, receive: bool) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         self.gate
             .service_snapshot()
             .and_then(|saved| saved.service_access())
@@ -1115,6 +1255,9 @@ impl BrowserFiles {
     }
 
     fn permits_guest_files(&self, peer: iroh::EndpointId, grant: Hash) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         self.gate
             .service_snapshot()
             .and_then(|saved| saved.service_access())
@@ -1131,7 +1274,7 @@ impl BrowserFiles {
         guest_grant: Option<Hash>,
     ) -> file_transfer::ReceiveCleanup {
         use file_transfer::ReceiveCleanup;
-        let journal = self.journal.borrow().clone();
+        let journal = &self.journal;
         match journal.record(&offer.id).await {
             Ok(Some((journal::Record::Cleared { identity, staging }, _)))
                 if identity.offer == *offer
@@ -1331,26 +1474,25 @@ impl BrowserFiles {
         }
     }
 
-    pub(super) fn reset_for_network(self: &Rc<Self>, network: Hash) {
-        let journal = self
-            .journal
-            .borrow()
-            .scoped(file_scope(&self.namespace, Some(network)));
-        self.journal.replace(journal);
-        self.paused_sends.borrow_mut().clear();
-        self.reopened.borrow_mut().clear();
-        self.cleared.borrow_mut().clear();
+    fn stop(&self, reason: FileError) {
+        self.cancel.cancel();
         self.enabled.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.tasks.stop_all(false, FileError::AccessRevoked);
-        self.channels
-            .stop_receivers(FileError::AccessRevoked, |_, _| true);
+        self.tasks.stop_all(false, reason);
+        self.channels.stop_receivers(reason, |_, _| true);
         for connection in self.connections.borrow().iter() {
-            stop_receive_transport(connection, FileError::AccessRevoked);
+            stop_receive_transport(connection, reason);
+        }
+    }
+
+    fn retire(self: &Rc<Self>) {
+        self.stop(FileError::AccessRevoked);
+        if self.partials.borrow().is_empty() {
+            return;
         }
         let partials = std::mem::take(&mut *self.partials.borrow_mut());
         let files = self.clone();
-        wasm_bindgen_futures::spawn_local(async move {
+        self.work.spawn(async move {
             for partial in partials.into_values() {
                 file_transfer::discard_partial(
                     &mut *partial.lock().await,
@@ -1362,25 +1504,10 @@ impl BrowserFiles {
         });
     }
 
-    pub async fn close(&self) {
-        self.cancel.cancel();
-        self.enabled.set(false);
-        self.generation.set(self.generation.get().wrapping_add(1));
-        self.tasks.stop_all(false, FileError::Interrupted);
-        self.channels
-            .stop_receivers(FileError::Interrupted, |_, _| true);
-        for connection in self.connections.borrow().iter() {
-            stop_receive_transport(connection, FileError::Interrupted);
-        }
-        loop {
-            let joined = self.joined.notified();
-            if self.running.get() == 0 {
-                break;
-            }
-            joined.await;
-        }
-    }
     pub(super) fn enforce_access(self: &Rc<Self>) {
+        if self.retired() {
+            return;
+        }
         let Ok(access) = self
             .gate
             .service_snapshot()
@@ -1423,14 +1550,6 @@ impl BrowserFiles {
 
 fn opfs_partial_path(namespace: &str, id: &str) -> String {
     format!("miocube-file-partials-{namespace}/.partial-{id}")
-}
-
-fn file_scope(namespace: &str, network: Option<Hash>) -> String {
-    format!(
-        "{}:{}",
-        namespace,
-        network.map_or_else(String::new, |hash| hash.to_string())
-    )
 }
 
 async fn recover_publication(
@@ -1511,93 +1630,112 @@ async fn wait_for_sender(connection: &FileFlow<Connection>) {
 impl BrowserNetwork {
     /// Explicit local opt-in to this node's origin-private file directory.
     pub async fn enable_files(&mut self) -> Result<(), JsValue> {
+        let files = self.files.current();
         self.refresh_service_snapshot().await?;
-        if !matches!(self.saved.stage(), "Complete" | "GuestActive") || self.files.enabled.get() {
+        if !matches!(self.saved.stage(), "Complete" | "GuestActive") || files.enabled.get() {
             return Err(rejected());
         }
-        let generation = self.files.generation.get();
+        let generation = files.generation.get();
         self.check_store().await?;
-        files_enable(&self.files.namespace).await?;
-        if self.files.cancel.is_cancelled()
-            || self.files.enabled.get()
-            || generation != self.files.generation.get()
+        files_enable(&files.namespace).await?;
+        if files.cancel.is_cancelled()
+            || files.enabled.get()
+            || generation != files.generation.get()
         {
             return Err(rejected());
         }
         self.gate
             .update_saved(|saved| {
-                if generation != self.files.generation.get() {
+                if generation != files.generation.get() {
                     return Err(rejected());
                 }
                 *saved = saved.declare_files(true)?;
                 Ok(())
             })
             .await?;
-        self.files
-            .generation
-            .set(self.files.generation.get().wrapping_add(1));
-        self.files.enabled.set(true);
+        files.generation.set(files.generation.get().wrapping_add(1));
+        if files.cancel.is_cancelled() {
+            return Err(rejected());
+        }
+        files.enabled.set(true);
         Ok(())
     }
     pub async fn disable_files(&mut self) -> Result<(), JsValue> {
-        self.files.disable().await;
+        let files = self.files.current();
+        files.disable().await;
         self.gate
             .update_saved(|saved| {
+                if files.cancel.is_cancelled() {
+                    return Err(rejected());
+                }
                 *saved = saved.declare_files(false)?;
                 Ok(())
             })
             .await
     }
     pub fn file_status(&self) -> String {
-        serde_json::json!({"enabled":self.files.enabled.get(), "tasks":self.files.tasks.status(),
+        let files = self.files.current();
+        serde_json::json!({"enabled":files.enabled.get(), "tasks":files.tasks.status(),
             "chunk_bytes":CHUNK_BYTES,"active_limit":ACTIVE_TASKS,"history_limit":file_transfer::TASK_HISTORY}).to_string()
     }
     pub async fn abandon_file(&self, task: String) -> Result<(), JsValue> {
+        let files = self.files.current();
         self.check_store().await?;
-        self.files.abandon(&task).await.map_err(error)
+        files.abandon(&task).await.map_err(error)
     }
     pub async fn clear_file_partial(&self, task: String) -> Result<(), JsValue> {
+        let files = self.files.current();
         self.check_store().await?;
-        self.files.clear_receive(&task, None).await.map_err(error)
+        files.clear_receive(&task, None).await.map_err(error)
     }
     pub fn cancel_file(&self, task: String) -> Result<bool, JsValue> {
-        self.files.request_cancel(&task).map_err(error)
+        self.files.current().request_cancel(&task).map_err(error)
     }
     pub fn disconnect_file(&self, task: String) -> Result<(), JsValue> {
-        self.files.tasks.disconnect(&task).map_err(error)
+        self.files.current().tasks.disconnect(&task).map_err(error)
     }
     pub fn approve_file(&self, task: String) -> Result<bool, JsValue> {
-        self.files.tasks.decide_file(&task, true).map_err(error)
+        self.files
+            .current()
+            .tasks
+            .decide_file(&task, true)
+            .map_err(error)
     }
     pub fn reject_file(&self, task: String) -> Result<bool, JsValue> {
-        self.files.tasks.decide_file(&task, false).map_err(error)
+        self.files
+            .current()
+            .tasks
+            .decide_file(&task, false)
+            .map_err(error)
     }
     /// Returns a real saved File handle; the host may export it through platform
     /// save UI. This does not allocate or serialize its complete contents.
     pub async fn received_file(&self, name: String) -> Result<JsValue, JsValue> {
+        let files = self.files.current();
         self.check_store().await?;
         if !file_transfer::is_basename(&name) || name.len() > MAX_BASENAME {
             return Err(error(FileError::InvalidFile));
         }
-        received_file(&self.files.namespace, &name).await
+        received_file(&files.namespace, &name).await
     }
 
     pub async fn send_file(&self, target: String, file: JsValue) -> Result<String, JsValue> {
+        let files = self.files.current();
         self.check_store().await?;
         let target: iroh_base::EndpointId = target.parse().map_err(error)?;
         let saved = self.gate.service_snapshot()?;
-        if !matches!(saved.stage(), "Complete" | "GuestActive")
-            || !self.files.permits(target, false)
-        {
+        if !matches!(saved.stage(), "Complete" | "GuestActive") || !files.permits(target, false) {
             return Err(rejected());
         }
         let address = saved.service_address_for(target)?;
         let handle = source_handle(&file);
         let file = source_file(&file).await?;
+        if files.cancel.is_cancelled() {
+            return Err(rejected());
+        }
         let metadata: Metadata = serde_json::from_str(&file_metadata(&file)?).map_err(error)?;
         let id = hex::encode(rand::random::<[u8; 16]>());
-        let cancel = self
-            .files
+        let cancel = files
             .tasks
             .begin(FileTaskStatus::new(
                 id.clone(),
@@ -1608,11 +1746,10 @@ impl BrowserNetwork {
             ))
             .map_err(error)?;
         let dialer = self.service_dialer();
-        let owner = Running::new(&self.files);
+        let service = files.clone();
         let budget = self.caller_budget;
         let task = id.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let service = &owner.0;
+        files.work.spawn(async move {
             let work = async {
                 let mut source = BrowserSource(file);
                 let offer = FileOffer {
@@ -1671,32 +1808,30 @@ impl BrowserNetwork {
         replacement: Option<JsValue>,
         check_only: bool,
     ) -> Result<(), JsValue> {
+        let files = self.files.current();
         self.check_store().await?;
-        let status = self
-            .files
+        let status = files
             .tasks
             .status_for(&task)
             .ok_or_else(|| error(FileError::UnknownTask))?;
         let target: iroh::EndpointId = status.peer.parse().map_err(error)?;
-        if !self.files.permits(target, false) {
+        if !files.permits(target, false) {
             return Err(error(FileError::AccessRevoked));
         }
         let address = self.gate.service_snapshot()?.service_address_for(target)?;
         let (mut retained, cancel) = {
-            let mut paused = self.files.paused_sends.borrow_mut();
+            let mut paused = files.paused_sends.borrow_mut();
             if !paused.contains_key(&task) {
                 return Err(error(FileError::UnknownTask));
             }
-            let cancel = self.files.tasks.begin_resume(&task).map_err(error)?;
+            let cancel = files.tasks.begin_resume(&task).map_err(error)?;
             (paused.remove(&task).expect("owned paused Blob"), cancel)
         };
         let dialer = self.service_dialer();
-        let owner = Running::new(&self.files);
+        let service = files.clone();
         let budget = self.caller_budget;
-        wasm_bindgen_futures::spawn_local(async move {
-            let service = &owner.0;
+        files.work.spawn(async move {
             retained.address = address;
-            let store = service.journal.borrow().clone();
             {
                 let outcome = service
                     .tasks
@@ -1719,8 +1854,8 @@ impl BrowserNetwork {
                     )
                     .await;
                 let keep = match outcome {
-                    file_transfer::ContinueFrom::Settled(result) => {
-                        let result = store.remove(&task).await.and(result);
+                    file_transfer::ContinueFrom::Finish(result) => {
+                        let result = service.settle_send(retained, true, result).await;
                         service.tasks.finish(&task, &result);
                         return;
                     }
@@ -1816,7 +1951,7 @@ impl BrowserNetwork {
                         .update(&task, |status| status.error = Some(reason));
                     Err(FileError::Paused)
                 }
-                Err(reason) => store.remove(&task).await.and(Err(reason)),
+                Err(reason) => service.journal.remove(&task).await.and(Err(reason)),
             };
             service.tasks.finish(&task, &result);
         });
@@ -1830,7 +1965,7 @@ struct Metadata {
     size: u64,
 }
 
-impl BrowserFiles {
+impl NetworkFiles {
     async fn send_prepared(
         self: &Rc<Self>,
         mut retained: RetainedSend,
@@ -1840,14 +1975,14 @@ impl BrowserFiles {
         resume: bool,
     ) -> Result<FileReceipt, FileError> {
         let id = retained.offer.id.clone();
-        let store = self.journal.borrow().clone();
         let journal = journal::Sending {
-            journal: &store,
+            journal: &self.journal,
             handle: &retained.handle,
             durable: Cell::new(resume),
+            pending: RefCell::default(),
             commit_possible: Cell::new(retained.commit_possible),
         };
-        let mut result = {
+        let result = {
             let work = file_transfer::run_send(
                 &self.tasks,
                 &retained.offer,
@@ -1867,21 +2002,47 @@ impl BrowserFiles {
                 Some(&journal),
             );
             tokio::select! { biased;
-                _ = cancel.cancelled() => Err(self.tasks.send_stop_reason(&id, journal.commit_possible.get())),
-                result = work => result,
+                _ = cancel.cancelled() => None,
+                result = work => Some(result),
             }
         };
+        // A cancelled IndexedDB wait may still commit. Classify the stop only
+        // after we know which checkpoint will actually be present on reopen.
+        journal.flush().await?;
         retained.commit_possible = journal.commit_possible.get();
-        match self.tasks.after_send(
-            &retained.offer,
-            self.cancel.is_cancelled(),
-            journal.durable.get(),
-            retained.commit_possible,
-            &mut result,
-        )? {
+        let result = result
+            .unwrap_or_else(|| Err(self.tasks.send_stop_reason(&id, retained.commit_possible)));
+        let durable = journal.durable.get();
+        drop(journal);
+        self.settle_send(retained, durable, result).await
+    }
+
+    async fn settle_send(
+        &self,
+        retained: RetainedSend,
+        durable: bool,
+        mut result: Result<FileReceipt, FileError>,
+    ) -> Result<FileReceipt, FileError> {
+        let id = retained.offer.id.clone();
+        let settlement = journal::Settlement {
+            journal: &self.journal,
+            handle: &retained.handle,
+        };
+        match self
+            .tasks
+            .after_send(
+                &retained.offer,
+                self.cancel.is_cancelled(),
+                durable,
+                retained.commit_possible,
+                &mut result,
+                &settlement,
+            )
+            .await?
+        {
             file_transfer::AfterSend::Keep(checkpoint) => {
                 if let Some(checkpoint) = checkpoint {
-                    store
+                    self.journal
                         .write(
                             journal::Record::Send {
                                 checkpoint,
@@ -1893,8 +2054,8 @@ impl BrowserFiles {
                 }
                 self.paused_sends.borrow_mut().insert(id, retained);
             }
-            file_transfer::AfterSend::Remove => store.remove(&id).await?,
-            file_transfer::AfterSend::Untracked => {}
+            file_transfer::AfterSend::Remove => self.journal.remove(&id).await?,
+            file_transfer::AfterSend::Done => {}
         }
         result
     }
@@ -1972,5 +2133,153 @@ impl BrowserFiles {
             }),
             stream,
         ))
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    fn identity(byte: u8, name: &str) -> file_transfer::TaskIdentity {
+        file_transfer::TaskIdentity {
+            offer: FileOffer {
+                selected_destination: false,
+                tree_entries: None,
+                id: hex::encode([byte; 16]),
+                name: name.into(),
+                size: 32,
+                sha256: hex::encode([byte; 32]),
+            },
+            peer: iroh::SecretKey::from_bytes(&[7; 32]).public().to_string(),
+            attempts: 1,
+            guest_grant: None,
+        }
+    }
+
+    fn receipt(offer: &FileOffer) -> FileReceipt {
+        FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        }
+    }
+
+    #[test]
+    fn aborted_switch_preserves_controls_and_late_completion_stays_in_source() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let work = Rc::new(FileWork::default());
+        let gate = BrowserGate::default();
+        let budget = ChannelContext::new(Default::default()).unwrap();
+        let restore = |network, records| {
+            let mut scope = NetworkFiles::new(
+                gate.clone(),
+                "node".into(),
+                budget.clone(),
+                cancel.child_token(),
+                work.clone(),
+                journal::Journal::new(1, "node", Some(Hash::from_bytes([network; 32]))),
+            );
+            scope.restore(records).now_or_never().unwrap();
+            Rc::new(scope)
+        };
+        let paused = identity(1, "paused");
+        let saved = identity(2, "saved");
+        let source = restore(
+            1,
+            vec![
+                (
+                    journal::Record::Send {
+                        checkpoint: SendCheckpoint {
+                            identity: paused.clone(),
+                            bytes: 16,
+                            resumed: 0,
+                            commit_possible: false,
+                        },
+                        source: (),
+                    },
+                    JsValue::NULL,
+                ),
+                (
+                    journal::Record::Saved {
+                        receipt: receipt(&saved.offer),
+                        location: saved.offer.name.clone(),
+                        identity: saved.clone(),
+                    },
+                    JsValue::NULL,
+                ),
+            ],
+        );
+        source.enabled.set(true);
+        let files = BrowserFiles {
+            active: RefCell::new(source.clone()),
+            cancel: cancel.clone(),
+            work: work.clone(),
+        };
+        // Reuse a task id across networks: an incorrectly routed finish would
+        // overwrite B's receipt rather than be ignored as an unknown task.
+        let history = identity(3, "target");
+        let delayed = identity(3, "delayed");
+        let id = &delayed.offer.id;
+        let running = source
+            .tasks
+            .begin(FileTaskStatus::new(
+                id.clone(),
+                "send",
+                delayed.peer.clone(),
+                delayed.offer.name.clone(),
+                delayed.offer.size,
+            ))
+            .unwrap();
+        let prepare = || PreparedSwitch {
+            files: &files,
+            next: restore(
+                2,
+                vec![(
+                    journal::Record::Sent(file_transfer::SettledSend {
+                        identity: history.clone(),
+                        receipt: receipt(&history.offer),
+                        resumed: 0,
+                    }),
+                    JsValue::NULL,
+                )],
+            ),
+        };
+
+        let before = source.tasks.status();
+        let aborted = prepare();
+        assert!(Rc::ptr_eq(&files.current(), &source));
+        drop(aborted);
+        assert!(files.current().enabled());
+        assert_eq!(files.current().tasks.status(), before);
+        assert!(source.paused_sends.borrow().contains_key(&paused.offer.id));
+        assert!(!running.is_cancelled());
+        let removal = source
+            .tasks
+            .begin_removal(&paused.offer.id, None, false)
+            .unwrap();
+        let continuation = files.current();
+        prepare().publish();
+        assert!(running.is_cancelled());
+        let target = files.current();
+        assert!(!target.enabled());
+        assert!(target.paused_sends.borrow().is_empty());
+        assert!(target.tasks.status_for(&saved.offer.id).is_none());
+        assert!(matches!(
+            target.tasks.begin_resume(&paused.offer.id),
+            Err(FileError::UnknownTask)
+        ));
+        let expected = target.tasks.status();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].receipt, Some(receipt(&history.offer)));
+
+        removal.finish();
+        continuation.tasks.finish(id, &Ok(receipt(&delayed.offer)));
+        assert_eq!(
+            source.tasks.status_for(id).unwrap().receipt,
+            Some(receipt(&delayed.offer))
+        );
+        assert_eq!(files.current().tasks.status(), expected);
+        assert_eq!(prepare().next.tasks.status(), expected);
     }
 }

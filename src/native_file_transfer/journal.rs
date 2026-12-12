@@ -1,7 +1,10 @@
 //! Small atomic records in the owning node profile. Received bytes remain in
-//! the original staging object; outgoing entries contain only a source path.
+//! the original staging object; settled sends retain no source path.
 use super::{FileError, FileIdentity, tree_fs};
-use crate::file_transfer::{self, ReceiveCheckpoint, SendCheckpoint, TaskRecord, TreeEntry};
+use crate::file_transfer::{
+    self, FileFuture, ReceiptJournal, ReceiveCheckpoint, SendCheckpoint, SettledSend, TaskRecord,
+    TreeEntry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -136,7 +139,17 @@ impl<'de> Deserialize<'de> for StoredPath {
     }
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+#[derive(Default)]
+pub(super) struct SettlementProbe {
+    pub fail: Option<&'static str>,
+    pub diagnostic: Option<(String, &'static str)>,
+    pub source_opens: usize,
+}
+
 struct Store {
+    #[cfg(feature = "nat-lab-test-hooks")]
+    probe: Mutex<SettlementProbe>,
     directory: PathBuf,
     records: Mutex<BTreeMap<String, (SystemTime, Record)>>,
 }
@@ -154,21 +167,39 @@ impl Journal {
         let directory = profile.join("file-tasks-v1");
         fs::create_dir_all(&directory)?;
         let mut records = BTreeMap::new();
+        // A crash or failed unlink can leave both files. Read receipts first:
+        // never even deserialize a superseded source checkpoint.
+        let mut paths = Vec::new();
         for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            let path = entry?.path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("sent") => paths.push((true, path)),
+                Some("json") => paths.push((false, path)),
+                _ => {}
+            }
+        }
+        paths.sort_unstable_by_key(|(terminal, _)| !*terminal);
+        let mut stale = Vec::new();
+        for (terminal, path) in paths {
+            let stem = path.file_stem().and_then(|name| name.to_str());
+            if !terminal
+                && let Some(id) = stem
+                && matches!(records.get(id), Some((_, Record::Sent(_))))
+            {
+                stale.push(id.to_owned());
                 continue;
             }
             let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
             record.validate().map_err(io::Error::other)?;
             let id = record.identity().offer.id.clone();
-            if path.file_stem().and_then(|name| name.to_str()) != Some(&id)
+            if stem != Some(id.as_str())
+                || terminal != matches!(record, Record::Sent(_))
                 || records.contains_key(&id)
             {
                 return Err(io::Error::other("invalid file task record name"));
             }
             let valid_location = match &record {
+                Record::Sent(_) => true,
                 Record::Send {
                     checkpoint, source, ..
                 } => {
@@ -253,18 +284,24 @@ impl Journal {
             }
             records.insert(id, (fs::metadata(&path)?.modified()?, record));
         }
-        Ok(Self(Arc::new(Store {
+        let journal = Self(Arc::new(Store {
             directory,
             records: Mutex::new(records),
-        })))
+            #[cfg(feature = "nat-lab-test-hooks")]
+            probe: Mutex::default(),
+        }));
+        for id in stale {
+            if let Err(error) = journal.unlink(&journal.path(&id)) {
+                journal.diagnostic(&id, "prune checkpoint", error);
+            }
+        }
+        Ok(journal)
     }
 
     pub fn records(&self) -> Vec<Record> {
         let records = self.0.records.lock().unwrap();
         let mut sorted: Vec<_> = records.values().collect();
-        sorted.sort_unstable_by_key(|(modified, record)| {
-            (!matches!(record, Record::Saved { .. }), *modified)
-        });
+        sorted.sort_unstable_by_key(|(modified, record)| (!record.evictable(), *modified));
         sorted
             .into_iter()
             .map(|(_, record)| record.clone())
@@ -528,15 +565,20 @@ impl Journal {
         {
             let oldest = records
                 .iter()
-                .filter(|(_, (_, record))| matches!(record, Record::Saved { .. }))
+                .filter(|(_, (_, record))| record.evictable())
                 .min_by_key(|(_, (modified, _))| *modified)
                 .map(|(key, _)| key.clone())
                 .ok_or(FileError::Busy)?;
-            self.remove_file(&oldest)?;
+            self.remove_file(&oldest, &records[&oldest].1)?;
             records.remove(&oldest);
         }
         let bytes = serde_json::to_vec(&record).map_err(|_| FileError::SaveFailed)?;
-        crate::native_files::write_private_atomic(&self.path(&id), &bytes)
+        let path = if matches!(record, Record::Sent(_)) {
+            self.path(&id).with_extension("sent")
+        } else {
+            self.path(&id)
+        };
+        crate::native_files::write_private_atomic(&path, &bytes)
             .map_err(|_| FileError::SaveFailed)?;
         let discard_manifest = matches!(
             record,
@@ -552,7 +594,7 @@ impl Journal {
     pub fn remove(&self, id: &str) -> Result<(), FileError> {
         let mut records = self.0.records.lock().unwrap();
         if records.contains_key(id) {
-            self.remove_file(id)?;
+            self.remove_file(id, &records[id].1)?;
             records.remove(id);
         }
         remove_manifest(&self.0.directory, id).map_err(|_| FileError::SaveFailed)?;
@@ -565,14 +607,24 @@ impl Journal {
             records.get(id),
             Some((_, Record::Cleared { staging: None, .. }))
         ) {
-            self.remove_file(id)?;
+            self.remove_file(id, &records[id].1)?;
             records.remove(id);
         }
         Ok(())
     }
 
-    fn remove_file(&self, id: &str) -> Result<(), FileError> {
-        match fs::remove_file(self.path(id)) {
+    fn remove_file(&self, id: &str, record: &Record) -> Result<(), FileError> {
+        // Never evict the receipt first: that could resurrect an old checkpoint.
+        let path = self.path(id);
+        self.unlink(&path)?;
+        if matches!(record, Record::Sent(_)) {
+            self.unlink(&path.with_extension("sent"))?;
+        }
+        Ok(())
+    }
+
+    fn unlink(&self, path: &Path) -> Result<(), FileError> {
+        match fs::remove_file(path) {
             Ok(()) => crate::native_files::sync_directory(&self.0.directory)
                 .map_err(|_| FileError::SaveFailed),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -859,6 +911,48 @@ pub(super) fn commit_fence(phase: &str, name: &str) {
     }
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+impl Journal {
+    pub fn probe(&self) -> std::sync::MutexGuard<'_, SettlementProbe> {
+        self.0.probe.lock().unwrap()
+    }
+}
+
+impl ReceiptJournal for Journal {
+    fn persist<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()> {
+        Box::pin(async move {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            if self.probe().fail == Some("persist receipt") {
+                return Err(FileError::SaveFailed);
+            }
+            self.write(Record::Sent(sent.clone()))
+        })
+    }
+
+    fn prune<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()> {
+        Box::pin(async move {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            if self.probe().fail == Some("prune checkpoint") {
+                return Err(FileError::SaveFailed);
+            }
+            self.unlink(&self.path(&sent.identity.offer.id))
+        })
+    }
+
+    fn diagnostic(&self, id: &str, operation: &'static str, error: FileError) {
+        tracing::warn!(
+            id,
+            operation,
+            ?error,
+            "file sender journal maintenance failed"
+        );
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            self.probe().diagnostic = Some((id.to_owned(), operation));
+        }
+    }
+}
+
 pub(super) struct Sending<'a> {
     pub journal: &'a Journal,
     pub source: &'a Source,
@@ -966,6 +1060,61 @@ mod tests {
             destination: StoredPath(destination.clone()),
         };
         (staging, destination, record)
+    }
+
+    #[test]
+    fn history_evicts_a_settled_send_without_reviving_its_unpruned_checkpoint() {
+        let profile = tempfile::tempdir().unwrap();
+        let journal = Journal::open(profile.path()).unwrap();
+        let (_, _, publication) = publishing_file(profile.path());
+        let Record::Publishing {
+            checkpoint,
+            receipt,
+            ..
+        } = publication
+        else {
+            unreachable!();
+        };
+        let identity = checkpoint.identity;
+        let paused = |id: String| {
+            let mut original = identity.clone();
+            original.offer.id = id;
+            Record::Send {
+                source: Source {
+                    address: iroh::EndpointAddr::new(original.peer.parse().unwrap()),
+                    path: None,
+                    blake3: None,
+                },
+                checkpoint: SendCheckpoint {
+                    identity: original,
+                    bytes: 0,
+                    resumed: 0,
+                    commit_possible: false,
+                },
+            }
+        };
+        journal.write(paused(TASK.into())).unwrap();
+        journal
+            .write(Record::Sent(SettledSend {
+                identity: identity.clone(),
+                resumed: 0,
+                receipt,
+            }))
+            .unwrap();
+        // Leave both files on disk. Only the settled send may be evicted.
+        assert!(journal.path(TASK).exists());
+        for index in 0..file_transfer::TASK_HISTORY {
+            journal.write(paused(format!("{index:032x}"))).unwrap();
+        }
+        drop(journal);
+        let records = Journal::open(profile.path()).unwrap().records();
+        assert_eq!(records.len(), file_transfer::TASK_HISTORY);
+        assert!(
+            records
+                .iter()
+                .all(|record| matches!(record, Record::Send { .. })
+                    && record.identity().offer.id != TASK)
+        );
     }
 
     #[derive(Debug, Clone, Copy)]

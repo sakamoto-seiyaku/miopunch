@@ -17,19 +17,6 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
-internal sealed interface HostStart {
-    data object Started : HostStart
-    data object AlreadyRunning : HostStart
-    data object MissingIdentity : HostStart
-    data class Failed(val detail: String) : HostStart
-}
-
-internal sealed interface HostStop {
-    data object AlreadyStopped : HostStop
-    data object Released : HostStop
-    data class Failed(val detail: String) : HostStop
-}
-
 object NativeAndroidBridge {
     private val initLock = Any()
     private var libraryLoaded = false
@@ -118,34 +105,33 @@ object NativeAndroidBridge {
 
     // Init takes the Android files directory. Start takes the selected profile (parent of node/).
     @JvmStatic external fun nativeInitAppContext(application: Context, dataDir: String)
-    @JvmStatic private external fun nativeStartHost(dataDir: String): String?
-    @JvmStatic private external fun nativeStopHost(byUser: Boolean): String?
+    @JvmStatic external fun nativeHostCommand(expected: Long, stop: Boolean): Long
+    @JvmStatic private external fun nativeHostState(generation: Long): String?
+    @JvmStatic external fun nativeStartHost(generation: Long, dataDir: String): Boolean
+    @JvmStatic external fun nativeStopHost(generation: Long, byUser: Boolean): Boolean
+    @JvmStatic external fun nativeHostStoppedByUser(generation: Long)
+    @JvmStatic external fun nativeFailHostCommand(generation: Long, detail: String)
     @JvmStatic external fun nativeIsHostRunning(): Boolean
-    @JvmStatic external fun nativeHostStopping()
-    @JvmStatic external fun nativeHostStoppedByUser()
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
-    @JvmStatic external fun nativeReportHostFailure(detail: String)
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
 
-    // Only the tag is framed; the diagnostic after the first colon is returned verbatim.
-    internal fun startHost(profile: String): HostStart {
-        val reply = checkNotNull(nativeStartHost(profile)) { "Missing host start result" }
-        return when {
-            reply == "started" -> HostStart.Started
-            reply == "alreadyRunning" -> HostStart.AlreadyRunning
-            reply == "missingIdentity" -> HostStart.MissingIdentity
-            reply.startsWith("startFailed:") -> HostStart.Failed(reply.substringAfter(':'))
-            else -> error("Invalid host start result")
-        }
+    // An Activity's binding can fail independently of the service's lease.
+    fun nativeReportHostFailure(detail: String) {
+        android.util.Log.e("MioCubeHost", detail)
     }
 
-    internal fun stopHost(byUser: Boolean): HostStop {
-        val reply = checkNotNull(nativeStopHost(byUser)) { "Missing host stop result" }
-        return when {
-            reply == "alreadyStopped" -> HostStop.AlreadyStopped
-            reply == "released" -> HostStop.Released
-            reply.startsWith("stopFailed:") -> HostStop.Failed(reply.substringAfter(':'))
-            else -> error("Invalid host stop result")
+    internal fun hostState(generation: Long): HostService.State? {
+        val reply = nativeHostState(generation) ?: return null
+        return when (reply) {
+            "starting" -> HostService.State.Starting
+            "running" -> HostService.State.Running
+            "missingIdentity" -> HostService.State.NeedsIdentity
+            "stopping" -> HostService.State.Stopping
+            "stopped" -> HostService.State.Stopped
+            else -> {
+                check(reply.startsWith("failed:")) { "Invalid host state" }
+                HostService.State.Failed(reply.substringAfter(':'))
+            }
         }
     }
 
@@ -213,13 +199,14 @@ object NativeAndroidBridge {
     @JvmStatic fun writeSecretClipboardText(text: String): Boolean =
         onMain(false) { AndroidClipboardBridge.writeSecretText(text) }
 
-    @JvmStatic fun ensureHostStarted(): Boolean = onMain(false, finishIfStarted = true) {
+    @JvmStatic fun ensureHostStarted(generation: Long): Boolean = onMain(false, finishIfStarted = true) {
         val context = appContext ?: return@onMain false
-        if (!HostService.start(context)) return@onMain false
+        if (!HostService.start(context, generation)) return@onMain false
         workbenches.forEach { it.bindToHost() }
         true
     }
-    @JvmStatic fun requestHostStop(): Boolean = appContext?.let { HostService.stop(it) } ?: false
+    @JvmStatic fun requestHostStop(generation: Long): Boolean =
+        appContext?.let { HostService.stop(it, generation) } ?: false
     @JvmStatic fun autoStartOnBoot(): Boolean = BootReceiver.autoStart(checkNotNull(appContext))
     @JvmStatic fun setAutoStartOnBoot(enabled: Boolean): Boolean =
         BootReceiver.setAutoStart(checkNotNull(appContext), enabled)

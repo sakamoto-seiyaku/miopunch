@@ -16,6 +16,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::AudioCaptureMode;
+
 /// File name of the crash-recovery record inside the application data directory.
 pub const AUDIO_MUTE_RESTORE_FILE_NAME: &str = "audio_mute_restore.json";
 
@@ -85,7 +87,10 @@ impl AudioMuteRestoreStore {
         let mut temp = self.path.clone().into_os_string();
         temp.push(format!(".tmp.{pid}.{seq}"));
         let temp = PathBuf::from(temp);
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let written = (|| -> io::Result<()> {
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -118,16 +123,36 @@ pub trait MuteEndpointBackend {
     fn set_muted(&mut self, device_id: &str, muted: bool) -> Result<(), AudioMuteError>;
 }
 
+/// Latest worker observations. Missing capture is a temporary degradation,
+/// not a new viewer session.
+#[derive(Clone, Debug)]
+pub enum SpeakerSession {
+    Viewing {
+        device_id: Option<String>,
+        capture_mode: Option<AudioCaptureMode>,
+        mute_enabled: bool,
+    },
+    Disconnected,
+}
+
 /// Outcome returned by [`HostAudioMuteController`] state transitions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MuteAction {
+    Idle,
+    Restored,
     /// Endpoint was originally unmuted; MioCube persisted the record and muted it.
-    Muted { device_id: String },
+    Muted {
+        device_id: String,
+    },
     /// MioCube already holds the mute on this endpoint.
-    AlreadyMutedByMiocube { device_id: String },
+    AlreadyMutedByMiocube {
+        device_id: String,
+    },
     /// Endpoint was already muted before MioCube acted; not owned by MioCube and
     /// will NOT be unmuted on restore.
-    AlreadyMutedByHost { device_id: String },
+    AlreadyMutedByHost {
+        device_id: String,
+    },
     /// Restored `previous_device_id`, then muted the new default `device_id` and
     /// atomically updated the restore record.
     SwitchedAndMuted {
@@ -141,16 +166,22 @@ pub enum MuteAction {
     SkippedUserOverridden,
 }
 
+enum SpeakerState {
+    /// Resolve a prior run's record before acquiring any endpoint.
+    Unchecked,
+    Idle,
+    /// Observe a pre-existing mute without ever taking ownership of it.
+    HostMuted(String),
+    Owned(String),
+    /// The endpoint is released. Only file deletion may be retried.
+    CleanupPending,
+}
+
 /// Pure, crash-safe host auto-mute controller.
 pub struct HostAudioMuteController<B: MuteEndpointBackend> {
     backend: B,
     store: AudioMuteRestoreStore,
-    active_record: Option<AudioMuteRestoreRecord>,
-    /// True when the endpoint no longer needs `set_muted(false)` (already
-    /// restored, manually unmuted by the local user, device gone, or rolled
-    /// back after a failed mute), but deleting the persisted restore record
-    /// previously failed and must be retried without re-unmuting.
-    cleanup_pending: bool,
+    state: SpeakerState,
     user_overridden: bool,
 }
 
@@ -159,8 +190,7 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         Self {
             backend,
             store,
-            active_record: None,
-            cleanup_pending: false,
+            state: SpeakerState::Unchecked,
             user_overridden: false,
         }
     }
@@ -179,320 +209,193 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
 
     /// Endpoint ID currently muted by MioCube in this session, if any.
     pub fn active_device_id(&self) -> Option<&str> {
-        self.active_record
-            .as_ref()
-            .filter(|record| record.muted_by_miocube)
-            .map(|record| record.device_id.as_str())
+        match &self.state {
+            SpeakerState::Owned(id) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn is_muted_by_miocube(&self) -> bool {
         self.active_device_id().is_some()
     }
 
-    /// True after the local user manually unmuted mid-session.
     pub fn is_user_overridden(&self) -> bool {
         self.user_overridden
     }
 
-    /// True when a previous `store.clear()` failed after the endpoint had
-    /// already been released, so a subsequent `restore()` / `Drop` will retry
-    /// deleting the file without calling `set_muted(false)` again.
     pub fn has_pending_cleanup(&self) -> bool {
-        self.cleanup_pending
+        matches!(self.state, SpeakerState::CleanupPending)
     }
 
-    /// Post-crash startup recovery: restores an endpoint left muted by a prior
-    /// run and clears the restore file. Never unmutes records where
-    /// `muted_by_miocube` is `false`. Gone devices are cleared cleanly.
+    /// Post-crash startup recovery. An unresolved record must not be overwritten
+    /// by a new mute, nor replayed after its endpoint has already been released.
     pub fn recover(&mut self) -> Result<Option<AudioMuteRestoreRecord>, AudioMuteError> {
-        if self.cleanup_pending {
-            self.flush_pending_cleanup()?;
+        if self.has_pending_cleanup() {
+            self.clear_store()?;
+            return Ok(None);
+        }
+        if !matches!(self.state, SpeakerState::Unchecked) {
             return Ok(None);
         }
         let Some(record) = self.store.load()? else {
+            self.state = SpeakerState::Idle;
             return Ok(None);
         };
-        if !record.muted_by_miocube {
-            self.clear_store_or_mark_pending()?;
-            return Ok(None);
-        }
-        match self.backend.set_muted(&record.device_id, false) {
-            Ok(()) => {
-                self.clear_store_or_mark_pending()?;
-                Ok(Some(record))
-            }
-            Err(AudioMuteError::DeviceGone(_)) => {
-                self.clear_store_or_mark_pending()?;
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        let restored = record.muted_by_miocube && self.unmute(&record.device_id)?;
+        self.clear_store()?;
+        Ok(restored.then_some(record))
     }
 
-    /// Engages auto-mute on the current default render endpoint.
-    ///
-    /// - If the local user already manually unmuted in this session, does nothing.
-    /// - If the endpoint is already muted by the host, does NOT mark
-    ///   `muted_by_miocube` and will NOT unmute on restore.
-    /// - If the endpoint is unmuted, persists `{device_id, muted_by_miocube: true}`
-    ///   atomically BEFORE muting.
-    pub fn engage(&mut self) -> Result<MuteAction, AudioMuteError> {
-        if self.user_overridden {
-            return Ok(MuteAction::SkippedUserOverridden);
-        }
-        let device_id = self.backend.default_render_device_id()?;
-        if let Some(active) = &self.active_record {
-            if active.device_id == device_id {
-                if !self.backend.is_muted(&device_id)? {
-                    self.mark_user_overridden()?;
-                    return Ok(MuteAction::UserOverridden);
+    /// Recompute the target every tick, including after a failed apply. A
+    /// rolled-back mute leaves no ownership, not a request to restore.
+    pub fn reconcile(&mut self, session: SpeakerSession) -> Result<MuteAction, AudioMuteError> {
+        let target = match session {
+            SpeakerSession::Disconnected => {
+                self.user_overridden = false;
+                return self.release();
+            }
+            SpeakerSession::Viewing { .. } if self.user_overridden => {
+                if self.has_pending_cleanup() {
+                    self.clear_store()?;
                 }
-                return Ok(MuteAction::AlreadyMutedByMiocube { device_id });
+                return Ok(MuteAction::SkippedUserOverridden);
             }
-            return self.on_default_device_changed(&device_id);
-        }
-        self.flush_pending_cleanup()?;
-        self.mute_new_device(&device_id, None)
-    }
+            // Master mute also silences Endpoint Loopback capture.
+            SpeakerSession::Viewing {
+                device_id,
+                capture_mode: Some(AudioCaptureMode::ProcessLoopback),
+                mute_enabled: true,
+            } => device_id,
+            SpeakerSession::Viewing { .. } => None,
+        };
 
-    /// Handles a Windows default render device switch mid-session:
-    /// restores the previously muted endpoint FIRST, then mutes `new_device_id`
-    /// (unless already muted by host) and updates the restore store atomically.
-    pub fn on_default_device_changed(
-        &mut self,
-        new_device_id: &str,
-    ) -> Result<MuteAction, AudioMuteError> {
-        if self.user_overridden {
-            return Ok(MuteAction::SkippedUserOverridden);
-        }
-        if let Some(active) = &self.active_record
-            && active.device_id == new_device_id
-        {
-            if !self.backend.is_muted(new_device_id)? {
-                self.mark_user_overridden()?;
-                return Ok(MuteAction::UserOverridden);
-            }
-            return Ok(MuteAction::AlreadyMutedByMiocube {
-                device_id: new_device_id.to_owned(),
-            });
-        }
-
-        let previous_device_id = if let Some(old) = self.active_record.clone() {
-            match self.backend.is_muted(&old.device_id) {
+        let mut previous = None;
+        // Observe the previous endpoint before a toggle, downgrade or switch
+        // can discard the evidence of a local unmute.
+        if let SpeakerState::Owned(id) | SpeakerState::HostMuted(id) = &self.state {
+            match self.backend.is_muted(id) {
                 Ok(false) => {
                     self.mark_user_overridden()?;
                     return Ok(MuteAction::UserOverridden);
                 }
-                Ok(true) => {
-                    match self.backend.set_muted(&old.device_id, false) {
-                        Ok(()) | Err(AudioMuteError::DeviceGone(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                    self.active_record = None;
-                    // Retire the old endpoint's persisted record BEFORE acquiring
-                    // the next endpoint so a failure on the new endpoint cannot
-                    // leave an orphaned record pointing at the old device.
-                    self.clear_store_or_mark_pending()?;
-                    Some(old.device_id)
+                Ok(true) if target.as_ref() == Some(id) => {
+                    let device_id = id.clone();
+                    return Ok(if self.is_muted_by_miocube() {
+                        MuteAction::AlreadyMutedByMiocube { device_id }
+                    } else {
+                        MuteAction::AlreadyMutedByHost { device_id }
+                    });
                 }
+                Ok(true) => previous = self.active_device_id().map(str::to_owned),
                 Err(AudioMuteError::DeviceGone(_)) => {
-                    self.active_record = None;
-                    self.clear_store_or_mark_pending()?;
-                    Some(old.device_id)
+                    if self.is_muted_by_miocube() {
+                        previous = Some(id.clone());
+                        self.clear_store()?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
-        } else {
-            self.flush_pending_cleanup()?;
-            None
-        };
-
-        self.mute_new_device(new_device_id, previous_device_id)
-    }
-
-    /// Queries the backend for the current default render endpoint and applies
-    /// [`Self::on_default_device_changed`]. If no default endpoint exists,
-    /// restores any previously muted device first.
-    pub fn handle_default_device_change(&mut self) -> Result<MuteAction, AudioMuteError> {
-        if self.user_overridden {
-            return Ok(MuteAction::SkippedUserOverridden);
         }
-        match self.backend.default_render_device_id() {
-            Ok(device_id) => self.on_default_device_changed(&device_id),
-            Err(AudioMuteError::NoDefaultDevice) => {
-                let _ = self.restore();
-                Err(AudioMuteError::NoDefaultDevice)
-            }
-            Err(error) => Err(error),
+
+        // Never acquire the new endpoint until the old record is retired.
+        let released = self.release()?;
+        match target {
+            Some(id) => self.mute_new_device(id, previous),
+            None => Ok(released),
         }
     }
 
-    /// Call when a WASAPI endpoint volume notification reports that `device_id`'s
-    /// mute state changed. If the local user unmuted the MioCube-muted endpoint,
-    /// marks the session as user-overridden, clears the persisted record, and
-    /// stops re-muting for the remainder of the session.
-    ///
-    /// Returns `Ok(true)` when a user override was recorded.
+    /// Record a manual unmute reported by an endpoint volume notification.
     pub fn observe_endpoint_mute_changed(
         &mut self,
         device_id: &str,
         muted: bool,
     ) -> Result<bool, AudioMuteError> {
-        if !muted
-            && self
-                .active_record
-                .as_ref()
-                .is_some_and(|record| record.muted_by_miocube && record.device_id == device_id)
-        {
+        if !muted && self.active_device_id() == Some(device_id) {
             self.mark_user_overridden()?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Polling fallback for detecting a local manual unmute mid-session when
-    /// volume callbacks are unavailable.
-    ///
-    /// Returns `Ok(true)` when a user override was detected.
-    pub fn poll_user_override(&mut self) -> Result<bool, AudioMuteError> {
-        let Some(active) = self.active_record.as_ref() else {
-            return Ok(false);
-        };
-        if !active.muted_by_miocube {
-            return Ok(false);
-        }
-        match self.backend.is_muted(&active.device_id) {
-            Ok(false) => {
-                self.mark_user_overridden()?;
-                Ok(true)
+    fn release(&mut self) -> Result<MuteAction, AudioMuteError> {
+        let restored = match &self.state {
+            SpeakerState::Owned(id) => {
+                let id = id.clone();
+                let restored = self.unmute(&id)?;
+                self.clear_store()?;
+                restored
             }
-            Ok(true) | Err(AudioMuteError::DeviceGone(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+            SpeakerState::Unchecked | SpeakerState::CleanupPending => self.recover()?.is_some(),
+            SpeakerState::HostMuted(_) | SpeakerState::Idle => {
+                self.state = SpeakerState::Idle;
+                false
+            }
+        };
+        Ok(if restored {
+            MuteAction::Restored
+        } else {
+            MuteAction::Idle
+        })
     }
 
-    /// Restores the endpoint muted by MioCube in this session (e.g. on
-    /// disconnect, toggle-off, or shutdown) and clears the persisted store.
-    ///
-    /// Returns `Ok(true)` if an endpoint was unmuted, `Ok(false)` if nothing
-    /// needed restoring (already muted by host, user-overridden, or device gone).
-    pub fn restore(&mut self) -> Result<bool, AudioMuteError> {
-        let Some(record) = self.active_record.clone() else {
-            // Even without an active in-memory record, retry any unresolved
-            // crash/startup restore record still sitting on disk.
-            if let Some(existing) = self.store.load()? {
-                if existing.muted_by_miocube {
-                    return Ok(self.recover()?.is_some());
-                }
-                self.clear_store_or_mark_pending()?;
-            } else {
-                self.flush_pending_cleanup()?;
-            }
-            return Ok(false);
-        };
-        if !record.muted_by_miocube {
-            self.active_record = None;
-            self.flush_pending_cleanup()?;
-            return Ok(false);
-        }
-        match self.backend.set_muted(&record.device_id, false) {
-            Ok(()) => {
-                self.active_record = None;
-                self.clear_store_or_mark_pending()?;
-                Ok(true)
-            }
-            Err(AudioMuteError::DeviceGone(_)) => {
-                self.active_record = None;
-                self.clear_store_or_mark_pending()?;
-                Ok(false)
-            }
+    fn unmute(&mut self, device_id: &str) -> Result<bool, AudioMuteError> {
+        match self.backend.set_muted(device_id, false) {
+            Ok(()) => Ok(true),
+            Err(AudioMuteError::DeviceGone(_)) => Ok(false),
             Err(error) => Err(error),
         }
-    }
-
-    /// Ends the current session cleanly: restores any MioCube-held mute and
-    /// clears `user_overridden` so the next viewer session starts fresh.
-    pub fn reset_session(&mut self) -> Result<(), AudioMuteError> {
-        self.restore()?;
-        self.user_overridden = false;
-        Ok(())
     }
 
     fn mute_new_device(
         &mut self,
-        device_id: &str,
+        device_id: String,
         previous_device_id: Option<String>,
     ) -> Result<MuteAction, AudioMuteError> {
-        // NEVER overwrite an unresolved restore record left on disk by an
-        // earlier crash or failed startup recovery. Attempt recovery first; if
-        // recovery fails, abort muting so the prior pre-mute snapshot stays
-        // intact for a later recovery attempt.
-        if let Some(existing) = self.store.load()? {
-            if existing.muted_by_miocube {
-                let _ = self.recover()?;
-            } else {
-                self.clear_store_or_mark_pending()?;
-            }
+        if self.backend.is_muted(&device_id)? {
+            self.state = SpeakerState::HostMuted(device_id.clone());
+            return Ok(MuteAction::AlreadyMutedByHost { device_id });
         }
-        let already_muted = self.backend.is_muted(device_id)?;
-        if already_muted {
-            return Ok(MuteAction::AlreadyMutedByHost {
-                device_id: device_id.to_owned(),
-            });
-        }
-        let record = AudioMuteRestoreRecord {
-            device_id: device_id.to_owned(),
-            muted_by_miocube: true,
-        };
         // Persist BEFORE muting so a sudden crash can always restore.
-        self.store.save(&record)?;
-        if let Err(error) = self.backend.set_muted(device_id, true) {
-            let _ = self.clear_store_or_mark_pending();
+        self.store.save(&AudioMuteRestoreRecord {
+            device_id: device_id.clone(),
+            muted_by_miocube: true,
+        })?;
+        if let Err(error) = self.backend.set_muted(&device_id, true) {
+            let _ = self.clear_store();
             return Err(error);
         }
-        self.cleanup_pending = false;
-        self.active_record = Some(record);
+        self.state = SpeakerState::Owned(device_id.clone());
         match previous_device_id {
             Some(previous_device_id) => Ok(MuteAction::SwitchedAndMuted {
                 previous_device_id,
-                device_id: device_id.to_owned(),
+                device_id,
             }),
-            None => Ok(MuteAction::Muted {
-                device_id: device_id.to_owned(),
-            }),
+            None => Ok(MuteAction::Muted { device_id }),
         }
     }
 
     fn mark_user_overridden(&mut self) -> Result<(), AudioMuteError> {
         self.user_overridden = true;
-        self.active_record = None;
-        self.clear_store_or_mark_pending()
+        if self.is_muted_by_miocube() {
+            self.clear_store()?;
+        } else {
+            self.state = SpeakerState::Idle;
+        }
+        Ok(())
     }
 
-    fn clear_store_or_mark_pending(&mut self) -> Result<(), AudioMuteError> {
-        match self.store.clear() {
-            Ok(()) => {
-                self.cleanup_pending = false;
-                Ok(())
-            }
-            Err(error) => {
-                self.cleanup_pending = true;
-                Err(error)
-            }
-        }
-    }
-
-    fn flush_pending_cleanup(&mut self) -> Result<(), AudioMuteError> {
-        if self.cleanup_pending {
-            self.clear_store_or_mark_pending()?;
-        }
+    fn clear_store(&mut self) -> Result<(), AudioMuteError> {
+        self.state = SpeakerState::CleanupPending;
+        self.store.clear()?;
+        self.state = SpeakerState::Idle;
         Ok(())
     }
 }
 
 impl<B: MuteEndpointBackend> Drop for HostAudioMuteController<B> {
     fn drop(&mut self) {
-        let _ = self.restore();
+        let _ = self.reconcile(SpeakerSession::Disconnected);
     }
 }
 
@@ -502,7 +405,9 @@ impl<B: MuteEndpointBackend> Drop for HostAudioMuteController<B> {
 fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+        Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        },
         core::PCWSTR,
     };
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
@@ -586,6 +491,18 @@ mod tests {
                 }
             }
             mock
+        }
+
+        fn viewing(&self, mode: Option<AudioCaptureMode>, mute_enabled: bool) -> SpeakerSession {
+            SpeakerSession::Viewing {
+                device_id: self.0.borrow().default_device.clone(),
+                capture_mode: mode,
+                mute_enabled,
+            }
+        }
+
+        fn process(&self, mute_enabled: bool) -> SpeakerSession {
+            self.viewing(Some(AudioCaptureMode::ProcessLoopback), mute_enabled)
         }
 
         fn is_endpoint_muted(&self, id: &str) -> bool {
@@ -741,7 +658,7 @@ mod tests {
         let store = temp_store("already-muted");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
-        let action = ctrl.engage().unwrap();
+        let action = ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             action,
             MuteAction::AlreadyMutedByHost {
@@ -754,7 +671,10 @@ mod tests {
         assert!(mock.log().is_empty());
 
         // Restore & drop must NOT unmute a host-muted endpoint.
-        assert!(!ctrl.restore().unwrap());
+        assert_eq!(
+            ctrl.reconcile(SpeakerSession::Disconnected).unwrap(),
+            MuteAction::Idle
+        );
         drop(ctrl);
         assert!(mock.is_endpoint_muted("spk-1"));
         assert!(mock.log().is_empty());
@@ -767,7 +687,7 @@ mod tests {
         mock.0.borrow_mut().verify_store_on_mute = Some(store.clone());
 
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
-        let action = ctrl.engage().unwrap();
+        let action = ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             action,
             MuteAction::Muted {
@@ -787,21 +707,24 @@ mod tests {
 
         // Idempotent re-engage while already muted by us.
         assert_eq!(
-            ctrl.engage().unwrap(),
+            ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::AlreadyMutedByMiocube {
                 device_id: "spk-1".into()
             }
         );
 
         // Explicit restore (disconnect / toggle-off).
-        assert!(ctrl.restore().unwrap());
+        assert_eq!(
+            ctrl.reconcile(SpeakerSession::Disconnected).unwrap(),
+            MuteAction::Restored
+        );
         assert!(!mock.is_endpoint_muted("spk-1"));
         assert_eq!(store.load().unwrap(), None);
         assert_eq!(ctrl.active_device_id(), None);
 
         // Engage again and verify Drop restores on shutdown.
         assert_eq!(
-            ctrl.engage().unwrap(),
+            ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::Muted {
                 device_id: "spk-1".into()
             }
@@ -885,7 +808,7 @@ mod tests {
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
         assert_eq!(
-            ctrl.engage().unwrap(),
+            ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::Muted {
                 device_id: "spk-1".into()
             }
@@ -893,7 +816,14 @@ mod tests {
 
         // Switch to unmuted headset-2: spk-1 MUST be unmuted BEFORE headset-2 is muted.
         mock.set_default(Some("headset-2"));
-        let action = ctrl.handle_default_device_change().unwrap();
+        mock.0.borrow_mut().fail_unmute_for = Some("spk-1".into());
+        assert!(ctrl.reconcile(mock.process(true)).is_err());
+        assert!(mock.is_endpoint_muted("spk-1"));
+        assert!(!mock.is_endpoint_muted("headset-2"));
+        assert_eq!(store.load().unwrap().unwrap().device_id, "spk-1");
+
+        mock.0.borrow_mut().fail_unmute_for = None;
+        let action = ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             action,
             MuteAction::SwitchedAndMuted {
@@ -917,7 +847,7 @@ mod tests {
 
         // Switch to already-muted hdmi-muted: restore headset-2, clear store, do NOT own hdmi-muted.
         mock.set_default(Some("hdmi-muted"));
-        let action2 = ctrl.handle_default_device_change().unwrap();
+        let action2 = ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             action2,
             MuteAction::AlreadyMutedByHost {
@@ -930,23 +860,24 @@ mod tests {
         assert!(!ctrl.is_muted_by_miocube());
 
         // Restore must leave hdmi-muted muted.
-        assert!(!ctrl.restore().unwrap());
+        assert_eq!(
+            ctrl.reconcile(SpeakerSession::Disconnected).unwrap(),
+            MuteAction::Idle
+        );
         assert!(mock.is_endpoint_muted("hdmi-muted"));
     }
 
     #[test]
     fn case_c_device_switch_when_old_unplugged_still_mutes_new_and_updates_store() {
-        let mock = MockMuteBackend::with_endpoints(
-            Some("usb-1"),
-            &[("usb-1", false), ("spk-2", false)],
-        );
+        let mock =
+            MockMuteBackend::with_endpoints(Some("usb-1"), &[("usb-1", false), ("spk-2", false)]);
         let store = temp_store("switch-unplugged");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
-        ctrl.engage().unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
 
         mock.remove_endpoint("usb-1");
         mock.set_default(Some("spk-2"));
-        let action = ctrl.handle_default_device_change().unwrap();
+        let action = ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             action,
             MuteAction::SwitchedAndMuted {
@@ -973,7 +904,7 @@ mod tests {
         let store = temp_store("user-override");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
-        ctrl.engage().unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
         assert!(ctrl.is_muted_by_miocube());
         assert!(store.load().unwrap().is_some());
 
@@ -985,22 +916,25 @@ mod tests {
         assert_eq!(store.load().unwrap(), None);
 
         // Subsequent engage or default-device switch in the SAME session MUST NOT re-mute.
-        assert_eq!(ctrl.engage().unwrap(), MuteAction::SkippedUserOverridden);
+        assert_eq!(
+            ctrl.reconcile(mock.process(true)).unwrap(),
+            MuteAction::SkippedUserOverridden
+        );
         assert!(!mock.is_endpoint_muted("spk-1"));
 
         mock.set_default(Some("headset-2"));
         assert_eq!(
-            ctrl.handle_default_device_change().unwrap(),
+            ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::SkippedUserOverridden
         );
         assert!(!mock.is_endpoint_muted("headset-2"));
         assert_eq!(store.load().unwrap(), None);
 
-        // Next session after reset_session() can engage auto-mute again.
-        ctrl.reset_session().unwrap();
+        // Next session after disconnect can engage auto-mute again.
+        ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
         assert!(!ctrl.is_user_overridden());
         assert_eq!(
-            ctrl.engage().unwrap(),
+            ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::Muted {
                 device_id: "headset-2".into()
             }
@@ -1014,26 +948,104 @@ mod tests {
         let store = temp_store("poll-override");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
-        ctrl.engage().unwrap();
-        assert!(!ctrl.poll_user_override().unwrap());
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert!(matches!(
+            ctrl.reconcile(mock.process(true)).unwrap(),
+            MuteAction::AlreadyMutedByMiocube { .. }
+        ));
 
         mock.simulate_user_unmute("spk-1");
-        assert!(ctrl.poll_user_override().unwrap());
+        assert_eq!(
+            ctrl.reconcile(mock.process(true)).unwrap(),
+            MuteAction::UserOverridden
+        );
         assert!(ctrl.is_user_overridden());
         assert_eq!(store.load().unwrap(), None);
-        assert_eq!(ctrl.engage().unwrap(), MuteAction::SkippedUserOverridden);
+        assert_eq!(
+            ctrl.reconcile(mock.process(true)).unwrap(),
+            MuteAction::SkippedUserOverridden
+        );
     }
 
     #[test]
-    fn mute_failure_rolls_back_persisted_store() {
+    fn healthy_process_tick_retries_failed_mute_then_disconnect_restores_once() {
         let mock = MockMuteBackend::with_endpoints(Some("spk-1"), &[("spk-1", false)]);
-        mock.0.borrow_mut().fail_set_muted_for = Some("spk-1".into());
-        let store = temp_store("rollback");
+        let store = temp_store("retry-mute");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
-        assert!(ctrl.engage().is_err());
+        mock.0.borrow_mut().fail_set_muted_for = Some("spk-1".into());
+        assert!(matches!(
+            ctrl.reconcile(mock.process(true)),
+            Err(AudioMuteError::Apply(_))
+        ));
+        assert!(!mock.is_endpoint_muted("spk-1"));
         assert!(!ctrl.is_muted_by_miocube());
         assert_eq!(store.load().unwrap(), None);
+
+        // Only the endpoint failure clears. Capture and preference never change.
+        mock.0.borrow_mut().fail_set_muted_for = None;
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert!(mock.is_endpoint_muted("spk-1"));
+        assert_eq!(ctrl.active_device_id(), Some("spk-1"));
+        assert_eq!(
+            store.load().unwrap(),
+            Some(AudioMuteRestoreRecord {
+                device_id: "spk-1".into(),
+                muted_by_miocube: true,
+            })
+        );
+        ctrl.reconcile(mock.process(true)).unwrap();
+        ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
+        assert!(!mock.is_endpoint_muted("spk-1"));
+        assert_eq!(store.load().unwrap(), None);
+        drop(ctrl);
+        assert_eq!(mock.log(), ["mute spk-1", "unmute spk-1"]);
+    }
+
+    #[test]
+    fn endpoint_loopback_never_mutes_and_retries_only_an_owned_release() {
+        let mock = MockMuteBackend::with_endpoints(Some("A"), &[("A", false)]);
+        let store = temp_store("endpoint-downgrade");
+        let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
+        let endpoint = mock.viewing(Some(AudioCaptureMode::EndpointLoopback), true);
+
+        ctrl.reconcile(endpoint.clone()).unwrap();
+        assert!(mock.log().is_empty());
+        mock.0.borrow_mut().fail_set_muted_for = Some("A".into());
+        assert!(ctrl.reconcile(mock.process(true)).is_err());
+        mock.0.borrow_mut().fail_set_muted_for = None;
+        ctrl.reconcile(endpoint.clone()).unwrap();
+        assert!(mock.log().is_empty());
+
+        ctrl.reconcile(mock.process(true)).unwrap();
+        mock.0.borrow_mut().fail_unmute_for = Some("A".into());
+        assert!(ctrl.reconcile(endpoint.clone()).is_err());
+        assert_eq!(ctrl.active_device_id(), Some("A"));
+        assert!(store.load().unwrap().is_some());
+
+        mock.0.borrow_mut().fail_unmute_for = None;
+        ctrl.reconcile(endpoint.clone()).unwrap();
+        assert!(!mock.is_endpoint_muted("A"));
+        assert_eq!(store.load().unwrap(), None);
+        ctrl.reconcile(endpoint).unwrap();
+        ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
+        assert_eq!(mock.log(), ["mute A", "unmute A"]);
+    }
+
+    #[test]
+    fn reopen_uses_current_intent_instead_of_replaying_failed_restore() {
+        let mock = MockMuteBackend::with_endpoints(Some("A"), &[("A", false)]);
+        let mut ctrl = HostAudioMuteController::new(mock.clone(), temp_store("reopen"));
+        ctrl.reconcile(mock.process(true)).unwrap();
+        mock.0.borrow_mut().fail_unmute_for = Some("A".into());
+        assert!(ctrl.reconcile(mock.viewing(None, true)).is_err());
+        mock.0.borrow_mut().fail_unmute_for = None;
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert_eq!(mock.log(), ["mute A"]);
+
+        mock.set_default(None);
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert_eq!(mock.log(), ["mute A", "unmute A"]);
     }
 
     #[test]
@@ -1061,7 +1073,7 @@ mod tests {
         );
         let store = temp_store("switch-retire-before-new");
         let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
-        ctrl.engage().unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
         assert_eq!(
             store.load().unwrap(),
             Some(AudioMuteRestoreRecord {
@@ -1074,7 +1086,7 @@ mod tests {
         // AND its restore record deleted (never left orphaned pointing to spk-1).
         mock.0.borrow_mut().fail_set_muted_for = Some("headset-2".into());
         mock.set_default(Some("headset-2"));
-        assert!(ctrl.handle_default_device_change().is_err());
+        assert!(ctrl.reconcile(mock.process(true)).is_err());
         assert!(!mock.is_endpoint_muted("spk-1"));
         assert!(!ctrl.is_muted_by_miocube());
         assert_eq!(store.load().unwrap(), None);
@@ -1082,9 +1094,10 @@ mod tests {
         // Also test when querying the new endpoint fails (device missing):
         mock.0.borrow_mut().fail_set_muted_for = None;
         mock.set_default(Some("spk-1"));
-        ctrl.engage().unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
         assert!(store.load().unwrap().is_some());
-        assert!(ctrl.on_default_device_changed("nonexistent-3").is_err());
+        mock.set_default(Some("nonexistent-3"));
+        assert!(ctrl.reconcile(mock.process(true)).is_err());
         assert!(!mock.is_endpoint_muted("spk-1"));
         assert_eq!(store.load().unwrap(), None);
     }
@@ -1094,19 +1107,19 @@ mod tests {
     fn cleanup_pending_retries_delete_on_restore_and_drop_without_duplicate_unmute() {
         use std::os::unix::fs::PermissionsExt;
 
-        // 1. After normal restore() where store.clear() fails: retry deletes file
+        // 1. After normal disconnect where store.clear() fails: retry deletes file
         //    without issuing a second set_muted(false) call.
         {
             let mock = MockMuteBackend::with_endpoints(Some("spk-1"), &[("spk-1", false)]);
             let store = temp_store("cleanup-pending-restore");
             let parent = store.path().parent().unwrap().to_path_buf();
             let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
-            ctrl.engage().unwrap();
+            ctrl.reconcile(mock.process(true)).unwrap();
             assert!(store.path().exists());
 
             // Make parent dir read-only so remove_file fails with PermissionDenied.
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
-            let err = ctrl.restore();
+            let err = ctrl.reconcile(SpeakerSession::Disconnected);
             assert!(err.is_err());
             assert!(!mock.is_endpoint_muted("spk-1"));
             assert!(ctrl.has_pending_cleanup());
@@ -1120,9 +1133,12 @@ mod tests {
                 .count();
             assert_eq!(unmutes_after_first_restore, 1);
 
-            // Re-enable directory write permission and retry restore().
+            // Re-enable directory write permission and retry disconnect.
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(!ctrl.restore().unwrap());
+            assert_eq!(
+                ctrl.reconcile(SpeakerSession::Disconnected).unwrap(),
+                MuteAction::Idle
+            );
             assert!(!ctrl.has_pending_cleanup());
             assert!(!store.path().exists());
 
@@ -1143,7 +1159,7 @@ mod tests {
             let parent = store.path().parent().unwrap().to_path_buf();
             {
                 let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
-                ctrl.engage().unwrap();
+                ctrl.reconcile(mock.process(true)).unwrap();
                 mock.simulate_user_unmute("spk-1");
 
                 fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
@@ -1165,7 +1181,7 @@ mod tests {
         }
 
         // 3. Startup recover() where store.clear() fails routes through
-        //    cleanup_pending so a subsequent recover()/restore()/Drop only
+        //    CleanupPending so a subsequent recover()/disconnect/Drop only
         //    deletes the file and NEVER re-unmutes an endpoint the user later
         //    deliberately muted.
         {
@@ -1205,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn engage_recovers_unresolved_record_and_never_overwrites_on_recovery_failure() {
+    fn reconcile_recovers_unresolved_record_and_never_overwrites_on_recovery_failure() {
         // Case 1: Unresolved prior crash record for old-spk where recovery fails
         // must NOT be overwritten when engaging on new-spk.
         let mock_fail = MockMuteBackend::with_endpoints(
@@ -1221,17 +1237,17 @@ mod tests {
         store_fail.save(&stale_record).unwrap();
 
         let mut ctrl_fail = HostAudioMuteController::new(mock_fail.clone(), store_fail.clone());
-        assert!(ctrl_fail.engage().is_err());
+        assert!(ctrl_fail.reconcile(mock_fail.process(true)).is_err());
         assert!(!ctrl_fail.is_muted_by_miocube());
         // The unresolved prior record must remain intact on disk, and new-spk must stay unmuted.
         assert_eq!(store_fail.load().unwrap(), Some(stale_record));
         assert!(!mock_fail.is_endpoint_muted("new-spk"));
         assert!(mock_fail.is_endpoint_muted("old-spk"));
 
-        // Case 2: Once old-spk recovers cleanly, engage() restores old-spk first,
+        // Case 2: Once old-spk recovers cleanly, reconciliation restores old-spk first,
         // clears the stale record, then mutes new-spk and records new-spk.
         mock_fail.0.borrow_mut().fail_unmute_for = None;
-        let action = ctrl_fail.engage().unwrap();
+        let action = ctrl_fail.reconcile(mock_fail.process(true)).unwrap();
         assert_eq!(
             action,
             MuteAction::Muted {
@@ -1247,42 +1263,44 @@ mod tests {
                 muted_by_miocube: true,
             })
         );
-        ctrl_fail.restore().unwrap();
+        ctrl_fail.reconcile(SpeakerSession::Disconnected).unwrap();
     }
 
     #[test]
-    fn user_override_persists_across_restore_and_reengage_until_reset_session() {
-        let mock = MockMuteBackend::with_endpoints(Some("spk-1"), &[("spk-1", false)]);
-        let store = temp_store("user-override-persists");
-        let mut ctrl = HostAudioMuteController::new(mock.clone(), store);
+    fn manual_unmute_after_switch_survives_toggles_and_reopen_until_disconnect() {
+        let mock = MockMuteBackend::with_endpoints(Some("A"), &[("A", false), ("B", false)]);
+        let store = temp_store("switch-override");
+        let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
 
+        ctrl.reconcile(mock.process(true)).unwrap();
+        mock.set_default(Some("B"));
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert!(!mock.is_endpoint_muted("A"));
+        assert!(mock.is_endpoint_muted("B"));
+        assert_eq!(mock.log(), ["mute A", "unmute A", "mute B"]);
+
+        // The first observation of the manual unmute coincides with toggle-off.
+        mock.simulate_user_unmute("B");
+        ctrl.reconcile(mock.process(false)).unwrap();
+        assert!(!mock.is_endpoint_muted("B"));
+        assert!(ctrl.is_user_overridden());
+        assert_eq!(store.load().unwrap(), None);
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert!(!mock.is_endpoint_muted("B"));
+        ctrl.reconcile(mock.viewing(None, true)).unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
+        assert!(!mock.is_endpoint_muted("B"));
+        ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
         assert_eq!(
-            ctrl.engage().unwrap(),
-            MuteAction::Muted {
-                device_id: "spk-1".to_owned()
-            }
+            mock.log(),
+            ["mute A", "unmute A", "mute B", "user_unmute B"]
         );
-        // Local user manually unmutes mid-session.
-        mock.simulate_user_unmute("spk-1");
-        assert!(ctrl.poll_user_override().unwrap());
-        assert!(ctrl.is_user_overridden());
 
-        // Host toggles auto-mute OFF (`restore()`) then ON (`engage()`) mid-session
-        // WITHOUT ending the viewer session: manual override MUST stay latched!
-        assert!(!ctrl.restore().unwrap());
-        assert!(ctrl.is_user_overridden());
-        assert_eq!(ctrl.engage().unwrap(), MuteAction::SkippedUserOverridden);
-        assert!(!mock.is_endpoint_muted("spk-1"));
-
-        // Only a new viewer session (`reset_session()`) clears user_overridden.
-        ctrl.reset_session().unwrap();
+        ctrl.reconcile(mock.process(true)).unwrap();
         assert!(!ctrl.is_user_overridden());
-        assert_eq!(
-            ctrl.engage().unwrap(),
-            MuteAction::Muted {
-                device_id: "spk-1".to_owned()
-            }
-        );
-        ctrl.restore().unwrap();
+        assert!(mock.is_endpoint_muted("B"));
+        assert_eq!(ctrl.active_device_id(), Some("B"));
+        ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
+        assert!(!mock.is_endpoint_muted("B"));
     }
 }

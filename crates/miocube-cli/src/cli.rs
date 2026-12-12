@@ -68,8 +68,8 @@ pub(crate) enum Command {
         #[arg(long)]
         cancel: bool,
     },
-    /// Update the node alias, local operator, or virtual networking.
-    #[command(override_usage = "miocube set <SETTING-OPTION>...")]
+    /// Make one change to the node alias, local operator, or virtual networking.
+    #[command(override_usage = "miocube set <SETTING-OPTION> [RELATED-OPTIONS]")]
     Set(SetArgs),
     /// Create a one-time invitation, pre-authorization code, or guest pass.
     Invite(InviteArgs),
@@ -160,32 +160,42 @@ fn pool_ula(value: &str) -> Result<String, String> {
 #[derive(Args)]
 #[group(required = true, multiple = true)]
 pub(crate) struct SetArgs {
-    #[arg(long)]
+    #[arg(long, group = "config_edit")]
     pub alias: Option<String>,
-    #[arg(long, conflicts_with = "clear_operator", value_name = "SID_OR_UID")]
+    #[arg(long, group = "config_edit", value_name = "SID_OR_UID")]
     pub operator: Option<String>,
-    #[arg(long)]
+    #[arg(long, group = "config_edit")]
     pub clear_operator: bool,
     /// Switch the local virtual network on or off.
-    #[arg(long, value_enum, conflicts_with_all = ["alias", "operator", "clear_operator", "vnet_pool", "claim_vip", "claim_vip6"])]
+    #[arg(long, value_enum, conflicts_with_all = ["config_edit", "vnet_pool", "claim_vip", "claim_vip6"])]
     pub vnet: Option<Switch>,
     /// Change the shared IPv4 pool. Existing virtual IP connections may disconnect.
-    #[arg(long, value_name = "IPV4_CIDR", conflicts_with_all = ["alias", "operator", "clear_operator", "claim_vip", "claim_vip6"])]
+    #[arg(long, value_name = "IPV4_CIDR", conflicts_with_all = ["config_edit", "claim_vip", "claim_vip6"])]
     pub vnet_pool: Option<Ipv4Cidr>,
     /// Change the shared IPv6 ULA with --vnet-pool. Defaults to the current ULA.
-    #[arg(long, value_name = "IPV6_ULA", value_parser = pool_ula, requires = "vnet_pool")]
+    // Clap waives a missing required pool when another edit conflicts with it.
+    #[arg(
+        long,
+        value_name = "IPV6_ULA",
+        value_parser = pool_ula,
+        requires = "vnet_pool",
+        conflicts_with_all = [
+            "config_edit", "vnet", "claim_vip", "claim_vip6",
+            "vnet_claim_ipv4_salt", "vnet_claim_ipv6_salt",
+        ]
+    )]
     pub vnet_ula: Option<String>,
     /// Claim a replacement IPv4 address (requires host support for IP claims).
-    #[arg(long, hide = true, value_name = "IPV4", conflicts_with_all = ["alias", "operator", "clear_operator"])]
+    #[arg(long, hide = true, value_name = "IPV4", conflicts_with = "config_edit")]
     pub claim_vip: Option<Ipv4Addr>,
     /// Claim a replacement IPv6 address (requires host support for IP claims).
-    #[arg(long, hide = true, value_name = "IPV6", conflicts_with_all = ["alias", "operator", "clear_operator"])]
+    #[arg(long, hide = true, value_name = "IPV6", conflicts_with = "config_edit")]
     pub claim_vip6: Option<Ipv6Addr>,
     /// Claim a replacement virtual IPv4 address using this derivation salt.
-    #[arg(long, value_name = "SALT", conflicts_with_all = ["alias", "operator", "clear_operator", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
+    #[arg(long, value_name = "SALT", conflicts_with_all = ["config_edit", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
     pub vnet_claim_ipv4_salt: Option<u32>,
     /// Claim a replacement virtual IPv6 address. If both salts are supplied, they must match.
-    #[arg(long, value_name = "SALT", conflicts_with_all = ["alias", "operator", "clear_operator", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
+    #[arg(long, value_name = "SALT", conflicts_with_all = ["config_edit", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
     pub vnet_claim_ipv6_salt: Option<u32>,
 }
 

@@ -1,6 +1,6 @@
 //! Local task records. Neither a ready checkpoint nor a publication intent is
 //! another wire request or authority to replay a transfer.
-use super::{FileError, FileOffer, FileReceipt, FileTaskStatus};
+use super::{FileError, FileFuture, FileOffer, FileReceipt, FileTaskStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +29,20 @@ pub struct SendCheckpoint {
     pub bytes: u64,
     pub resumed: u64,
     pub commit_possible: bool,
+}
+
+/// Sender history has no authority to open a source or a saved destination.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettledSend {
+    pub identity: Identity,
+    pub receipt: FileReceipt,
+    pub resumed: u64,
+}
+
+pub trait ReceiptJournal {
+    fn persist<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()>;
+    fn prune<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()>;
+    fn diagnostic(&self, id: &str, operation: &'static str, error: FileError);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +103,7 @@ pub enum Record<Source, Partial, Saved> {
         checkpoint: SendCheckpoint,
         source: Source,
     },
+    Sent(SettledSend),
     Receive {
         checkpoint: ReceiveCheckpoint,
         location: Partial,
@@ -113,8 +128,13 @@ pub enum Record<Source, Partial, Saved> {
 }
 
 impl<S, P, F> Record<S, P, F> {
+    pub fn evictable(&self) -> bool {
+        matches!(self, Self::Saved { .. } | Self::Sent(_))
+    }
+
     pub fn identity(&self) -> &Identity {
         match self {
+            Self::Sent(sent) => &sent.identity,
             Self::Send { checkpoint, .. } => &checkpoint.identity,
             Self::Receive { checkpoint, .. } | Self::Publishing { checkpoint, .. } => {
                 &checkpoint.identity
@@ -139,6 +159,9 @@ impl<S, P, F> Record<S, P, F> {
             {
                 Ok(())
             }
+            Self::Sent(sent) if sent.resumed <= sent.receipt.size => {
+                check_receipt(identity, &sent.receipt)
+            }
             Self::Receive { checkpoint, .. } => checkpoint.validate(),
             Self::Publishing {
                 checkpoint,
@@ -159,11 +182,10 @@ impl<S, P, F> Record<S, P, F> {
             }
             Self::Saved { receipt, .. } => check_receipt(identity, receipt),
             Self::Cleared { staging: None, .. } => Ok(()),
-            Self::Cleared { staging: Some((checkpoint, _)), .. }
-                if checkpoint.identity == *identity =>
-            {
-                checkpoint.validate()
-            }
+            Self::Cleared {
+                staging: Some((checkpoint, _)),
+                ..
+            } if checkpoint.identity == *identity => checkpoint.validate(),
             _ => Err(FileError::SaveFailed),
         }
     }

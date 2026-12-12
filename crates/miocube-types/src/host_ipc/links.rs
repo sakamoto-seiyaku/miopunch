@@ -82,6 +82,26 @@ pub enum LinkThroughputStopReasonDto {
     Failed,
 }
 
+/// Receiver bytes and rates belong to the run. Only a member channel observes
+/// QUIC, and its counters cover the shared session, not individual streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum ThroughputObservation {
+    RawTcp,
+    MemberChannel {
+        path_kind: Option<MemberPathKind>,
+        /// Selected path, only after an ACK.
+        rtt_us: Option<u64>,
+        lost_packets_delta: Option<u64>,
+        congestion_events_delta: Option<u64>,
+        path_switches: u32,
+        /// Current gauge on the selected path.
+        current_consecutive_pto: Option<u32>,
+        /// Highest gauge observed across session paths during this run.
+        peak_consecutive_pto: Option<u32>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThroughputSampleDto {
     pub mode: LinkThroughputMode,
@@ -94,10 +114,7 @@ pub struct ThroughputSampleDto {
     pub mbps: f64,
     pub avg_mb_per_sec: f64,
     pub avg_mbps: f64,
-    pub path_kind: Option<MemberPathKind>,
-    pub rtt_us: Option<u64>,
-    pub lost_packets_delta: u64,
-    pub path_switches: u32,
+    pub observation: ThroughputObservation,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,10 +125,7 @@ pub struct ThroughputResultDto {
     pub elapsed_ms: u64,
     pub mb_per_sec: f64,
     pub mbps: f64,
-    pub path_kind: Option<MemberPathKind>,
-    pub rtt_us: Option<u64>,
-    pub lost_packets_delta: u64,
-    pub path_switches: u32,
+    pub observation: Option<ThroughputObservation>,
     pub stop_reason: LinkThroughputStopReasonDto,
     pub failure: Option<LinkThroughputFailureDto>,
     pub detail: Option<String>,

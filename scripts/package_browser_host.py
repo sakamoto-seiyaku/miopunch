@@ -9,32 +9,31 @@ import os
 from pathlib import Path
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 import time
 
 from build_browser_client import (
     DELIVERY_FEATURES,
+    FROZEN_STEM,
     WASM_STEM,
     check_stamp,
     default_bindgen,
+    file_manifest,
+    manifest_digest,
+    sha,
+    verify_manifest,
+    verify_package,
 )
 from pin_artifact import GIB, ROOT, create_artifact_directory, pin_artifact
 
-COMPILED_JS_SHIM = (
-    '/* @ts-self-types="./compiled.d.ts" */\n'
+COMPILED_DTS_SHIM = (
     f"export * from './{WASM_STEM}.js';\n"
     f"export {{ default }} from './{WASM_STEM}.js';\n"
 )
-COMPILED_DTS_SHIM = (
-    f"export * from './{WASM_STEM}';\n"
-    f"export {{ default }} from './{WASM_STEM}';\n"
-)
+COMPILED_JS_SHIM = '/* @ts-self-types="./compiled.d.ts" */\n' + COMPILED_DTS_SHIM
+STATIC_FILES = ("index.html", "entry.js", "manifest.webmanifest")
 DEFAULT_STORE_CAP = 6 * GIB
 FORBIDDEN_PROBE_EXPORT = "class BrowserNode"
-
-
-def sha(path):
-    with Path(path).open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def link_or_copy(source, destination):
@@ -67,49 +66,48 @@ def collect_entry_inputs(include_builder=False):
     return inputs
 
 
-def assert_delivery_exports(pkg_dir):
-    compiled_js = pkg_dir / "compiled.js"
-    compiled_dts = pkg_dir / "compiled.d.ts"
-    if not compiled_js.is_file():
-        raise RuntimeError(f"packaged SDK is missing {compiled_js.name}")
-    if not compiled_dts.is_file():
-        raise RuntimeError(f"packaged SDK is missing {compiled_dts.name}")
-    for path in sorted(pkg_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.suffix in (".js", ".ts") or path.name.endswith(".d.ts"):
+def assert_delivery_exports(pkg_dir, artifacts):
+    for name in artifacts:
+        path = pkg_dir / name
+        if path.suffix in (".js", ".ts"):
             text = path.read_text(encoding="utf-8", errors="replace")
             if FORBIDDEN_PROBE_EXPORT in text:
                 raise RuntimeError(
-                    f"delivery browser SDK must not export BrowserNode (found in {path.relative_to(pkg_dir).as_posix()})"
+                    f"delivery browser SDK must not export BrowserNode (found in {name})"
                 )
 
 
 def copy_static_site(site):
     source = ROOT / "platform/browser"
-    for path in sorted(source.rglob("*")):
-        if path.is_file():
-            destination = site / path.relative_to(source)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(path.read_bytes())
-            destination.chmod(0o444)
-    for required in ("index.html", "entry.js", "manifest.webmanifest"):
-        if not (site / required).is_file():
-            raise RuntimeError(f"platform/browser is missing required file: {required}")
+    for name in STATIC_FILES:
+        destination = site / name
+        destination.write_bytes((source / name).read_bytes())
+        destination.chmod(0o444)
+
+
+def verify_archive(archive, expected):
+    """Check the bytes destined for the pin independently of the staged directory."""
+    files = {}
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            if not member.isfile() or member.name in files:
+                raise RuntimeError(f"unexpected archive entry: {member.name}")
+            with tar.extractfile(member) as source:
+                files[member.name] = hashlib.file_digest(source, "sha256").hexdigest()
+    verify_manifest(files, expected)
 
 
 def prepare_from_receipt(receipt, plan):
-    build = json.loads(receipt.read_text())
+    recorded = receipt.read_bytes()
+    receipt_sha = hashlib.sha256(recorded).hexdigest()
+    build = json.loads(recorded)
     if build.get("exit") != 0 or build.get("bindgenExit") != 0:
         raise RuntimeError("frozen WASM build receipt did not succeed")
     features = build.get("features", list(DELIVERY_FEATURES))
     if "probe-demo" in features:
         raise RuntimeError("frozen WASM build receipt must not enable probe-demo")
-    expected_pkg_sha = hashlib.sha256(
-        json.dumps(build["artifacts"], sort_keys=True).encode()
-    ).hexdigest()
-    if expected_pkg_sha != build.get("packageSHA256"):
-        raise RuntimeError("frozen WASM receipt packageSHA256 mismatch")
+    pkg = receipt.parent / "pkg"
+    artifacts = verify_package(pkg, build, FROZEN_STEM)
     selected = json.loads(
         receipt.with_name("selected-dependency-inputs.json").read_text()
     )["selectedRepositoryInputs"]
@@ -120,7 +118,7 @@ def prepare_from_receipt(receipt, plan):
     store_cap = DEFAULT_STORE_CAP
     archive_budget = None
     if plan is not None:
-        if sha(receipt) != plan["wasm_receipt_sha256"]:
+        if receipt_sha != plan["wasm_receipt_sha256"]:
             raise RuntimeError("wasm receipt digest does not match plan")
         if inputs != plan["entry_inputs"]:
             raise RuntimeError("entry inputs do not match plan")
@@ -135,19 +133,14 @@ def prepare_from_receipt(receipt, plan):
         store_cap = plan["store_cap"]
         archive_budget = plan["archive_budget"]
 
-    for name, digest in sorted(build["artifacts"].items()):
-        src = receipt.parent / "pkg" / name
-        if sha(src) != digest:
-            raise RuntimeError(f"frozen WASM artifact digest mismatch: {name}")
-
     def stage(site):
-        for name in sorted(build["artifacts"]):
-            link_or_copy(receipt.parent / "pkg" / name, site / "pkg" / name)
+        for name in artifacts:
+            link_or_copy(pkg / name, site / "pkg" / name)
         metadata = {
             "mode": "frozen-receipt",
             "features": list(features),
             "original_wasm_receipt": str(receipt),
-            "original_wasm_receipt_sha256": sha(receipt),
+            "original_wasm_receipt_sha256": receipt_sha,
             "wasm_package_sha256": build["packageSHA256"],
             "selected_repository_inputs": selected,
         }
@@ -156,9 +149,12 @@ def prepare_from_receipt(receipt, plan):
             "original_receipt": str(receipt),
             "selected_current_inputs": len(selected),
         }
-        return metadata, report_extra
+        return artifacts, metadata, report_extra
 
     def revalidate():
+        if receipt.read_bytes() != recorded:
+            raise RuntimeError("frozen WASM receipt changed during packaging")
+        verify_package(pkg, build, FROZEN_STEM)
         if not all(sha(ROOT / name) == digest for name, digest in selected.items()):
             raise RuntimeError("selected WASM source changed during packaging")
 
@@ -177,50 +173,26 @@ def prepare_from_package(pkg, bindgen, bindgen_sha, release_only):
         )
         raise RuntimeError(f"WASM package is not fresh ({reason}); run {hint} first")
 
-    stamp_path = pkg / ".stamp.json"
-    stamp = json.loads(stamp_path.read_text())
-    features = stamp.get("features")
-    if features != list(DELIVERY_FEATURES):
-        raise RuntimeError(
-            f"WASM package features {features!r} do not match delivery features {list(DELIVERY_FEATURES)!r}"
-        )
-
     inputs = collect_entry_inputs(include_builder=True)
+    shims = {"compiled.js": COMPILED_JS_SHIM.encode(), "compiled.d.ts": COMPILED_DTS_SHIM.encode()}
+    artifacts = status["artifacts"] | {
+        name: hashlib.sha256(data).hexdigest() for name, data in shims.items()
+    }
+    pkg_sha = manifest_digest(artifacts)
 
     def stage(site):
-        for path in sorted(pkg.rglob("*")):
-            if not path.is_file() or path.name == ".stamp.json":
-                continue
-            destination = site / "pkg" / path.relative_to(pkg)
+        for name in artifacts:
+            destination = site / "pkg" / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(path.read_bytes())
+            destination.write_bytes(shims[name] if name in shims else (pkg / name).read_bytes())
             destination.chmod(0o444)
 
-        compiled_js = site / "pkg/compiled.js"
-        if not compiled_js.is_file():
-            if not (site / "pkg" / f"{WASM_STEM}.js").is_file():
-                raise RuntimeError(f"WASM package is missing {WASM_STEM}.js and compiled.js")
-            compiled_js.write_text(COMPILED_JS_SHIM, encoding="utf-8")
-            compiled_js.chmod(0o444)
-        compiled_dts = site / "pkg/compiled.d.ts"
-        if not compiled_dts.is_file():
-            if not (site / "pkg" / f"{WASM_STEM}.d.ts").is_file():
-                raise RuntimeError(f"WASM package is missing {WASM_STEM}.d.ts and compiled.d.ts")
-            compiled_dts.write_text(COMPILED_DTS_SHIM, encoding="utf-8")
-            compiled_dts.chmod(0o444)
-
-        pkg_artifacts = {
-            path.relative_to(site / "pkg").as_posix(): sha(path)
-            for path in sorted((site / "pkg").rglob("*"))
-            if path.is_file()
-        }
-        pkg_sha = hashlib.sha256(json.dumps(pkg_artifacts, sort_keys=True).encode()).hexdigest()
         metadata = {
             "mode": "verified-package",
             "profile": status["profile"],
-            "features": list(features),
+            "features": status["features"],
             "package_directory": str(pkg),
-            "package_stamp_sha256": sha(stamp_path),
+            "package_stamp_sha256": status["stampSHA256"],
             "workspace_input_digest": status["inputDigest"],
             "wasm_package_sha256": pkg_sha,
         }
@@ -230,11 +202,11 @@ def prepare_from_package(pkg, bindgen, bindgen_sha, release_only):
             "package_directory": str(pkg),
             "workspace_input_digest": status["inputDigest"],
         }
-        return metadata, report_extra
+        return artifacts, metadata, report_extra
 
     def revalidate():
         again = check_stamp(pkg, bindgen, bindgen_sha, status["profile"], features=DELIVERY_FEATURES)
-        if not again.get("fresh") or again.get("inputDigest") != status["inputDigest"]:
+        if again != status:
             raise RuntimeError("WASM package or workspace source changed during packaging")
 
     return inputs, DEFAULT_STORE_CAP, None, stage, revalidate
@@ -294,18 +266,16 @@ def main():
         output = (args.output or default_output()).resolve()
         with ExitStack() as active:
             create_artifact_directory(output, active, store=ROOT / ".artifacts")
-            site = output / "site"
+            staging = Path(active.enter_context(TemporaryDirectory(dir=output)))
+            site = staging / "site"
             site.mkdir()
 
-            metadata, report_extra = stage(site)
-            assert_delivery_exports(site / "pkg")
+            artifacts, metadata, report_extra = stage(site)
+            assert_delivery_exports(site / "pkg", artifacts)
             copy_static_site(site)
 
-            files = {
-                path.relative_to(site).as_posix(): sha(path)
-                for path in sorted(site.rglob("*"))
-                if path.is_file()
-            }
+            files = {f"pkg/{name}": digest for name, digest in artifacts.items()}
+            files.update({name: inputs[f"platform/browser/{name}"] for name in STATIC_FILES})
             release = {
                 "entry": "MioCube browser platform host",
                 **metadata,
@@ -318,14 +288,16 @@ def main():
                 "native_proxy": False,
             }
             release_path = site / "release.json"
-            release_path.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+            release_bytes = (json.dumps(release, indent=2) + "\n").encode()
+            release_path.write_bytes(release_bytes)
             release_path.chmod(0o444)
+            expected = files | {"release.json": hashlib.sha256(release_bytes).hexdigest()}
 
-            archive = output / "package.tar.gz"
-            with tarfile.open(archive, "w:gz") as tar:
-                for path in sorted(site.rglob("*")):
-                    if path.is_file():
-                        tar.add(path, arcname=path.relative_to(site).as_posix(), recursive=False)
+            archive = staging / "package.tar.gz"
+            # Identical frozen pins can share an inode; ship independent regular entries.
+            with tarfile.open(archive, "w:gz", dereference=True) as tar:
+                for name in sorted(expected):
+                    tar.add(site / name, arcname=name, recursive=False)
             if archive_budget is not None and archive.stat().st_size > archive_budget:
                 raise RuntimeError(
                     f"archive size {archive.stat().st_size} exceeds plan budget {archive_budget}"
@@ -334,9 +306,13 @@ def main():
             revalidate()
             if not all(sha(ROOT / name) == digest for name, digest in inputs.items()):
                 raise RuntimeError("entry inputs changed during packaging")
+            verify_manifest(file_manifest(site), expected)
+            verify_archive(archive, expected)
 
             pin_destination = ROOT / ".artifacts/runs" / output.name / "miocube-browser.tar.gz"
             pin = pin_artifact(archive, pin_destination, max_bytes=store_cap)
+            archive = archive.rename(output / "package.tar.gz")
+            site = site.rename(output / "site")
             report = {
                 "status": "packaged",
                 "mode": metadata["mode"],
@@ -347,7 +323,7 @@ def main():
                 "sha256": sha(pin),
                 "bytes": pin.stat().st_size,
                 "site": str(site),
-                "release_sha256": sha(release_path),
+                "release_sha256": expected["release.json"],
                 "SDK_reused": True,
                 **report_extra,
                 "entry_inputs": inputs,

@@ -33,6 +33,7 @@ WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
 WASM_TARGET = "wasm32-unknown-unknown"
 WASM_STEM = "miocube_browser"
+FROZEN_STEM = "compiled"
 DELIVERY_FEATURES = ("rtc-probe",)
 PROBE_DEMO_FEATURES = ("rtc-probe", "probe-demo")
 
@@ -140,13 +141,10 @@ def frozen_build(args, output, target, report, expected, bindgen):
                 report["exit"] = result.returncode
                 raise RuntimeError("wasm-bindgen failed; inspect retained raw logs")
             validate(expected, bindgen, args.wasm_bindgen_sha)
-            report["artifacts"] = {}
-            for path in sorted(generated.rglob("*")):
-                if path.is_file():
-                    name = path.relative_to(generated)
-                    report["artifacts"][name.as_posix()] = sha(path)
-                    pin_artifact(path, output / "pkg" / name)
-            report["packageSHA256"] = hashlib.sha256(json.dumps(report["artifacts"], sort_keys=True).encode()).hexdigest()
+            report.update(package_checksums(generated, FROZEN_STEM))
+            for name in report["artifacts"]:
+                pin_artifact(generated / name, output / "pkg" / name)
+            verify_package(output / "pkg", report, FROZEN_STEM)
             report["sourceFrozenDuringBuild"] = True
             report["diskAfter"] = disk_state(target)
         report["exit"] = 0
@@ -190,16 +188,60 @@ def build_identity(bindgen, expected_sha, features=DELIVERY_FEATURES):
     return digest, version, bindgen_sha
 
 
-def package_checksums(pkg):
-    return {
-        "wasmSha256": sha(pkg / f"{WASM_STEM}_bg.wasm"),
-        "jsSha256": sha(pkg / f"{WASM_STEM}.js"),
-        "snippetSha256": {
-            path.relative_to(pkg).as_posix(): sha(path)
-            for path in sorted((pkg / "snippets").rglob("*"))
-            if path.is_file()
-        },
-    }
+def file_manifest(root, *, stamped=False):
+    """Hash regular files only. The incremental stamp is metadata, never an SDK file."""
+    files = {}
+
+    def visit(directory):
+        for path in sorted(directory.iterdir()):
+            name = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                raise RuntimeError(f"unexpected symlink: {name}")
+            if path.is_dir():
+                visit(path)
+            elif not path.is_file():
+                raise RuntimeError(f"expected a regular file: {name}")
+            elif not (stamped and name == ".stamp.json"):
+                files[name] = sha(path)
+
+    visit(root)
+    return files
+
+
+def manifest_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def verify_manifest(actual, expected):
+    for name in sorted(actual.keys() | expected.keys()):
+        if name not in expected:
+            raise RuntimeError(f"unexpected file: {name}")
+        if name not in actual:
+            raise RuntimeError(f"missing file: {name}")
+        if actual[name] != expected[name]:
+            raise RuntimeError(f"checksum mismatch: {name}")
+
+
+def package_checksums(pkg, stem=WASM_STEM):
+    files = file_manifest(pkg, stamped=stem == WASM_STEM)
+    required = {stem + suffix for suffix in (".js", ".d.ts", "_bg.wasm", "_bg.wasm.d.ts")}
+    for name in sorted(required - files.keys()):
+        raise RuntimeError(f"missing WASM package file: {name}")
+    for name in files:
+        if name not in required and not name.startswith("snippets/"):
+            raise RuntimeError(f"unexpected WASM package file: {name}")
+    return {"artifacts": files, "packageSHA256": manifest_digest(files)}
+
+
+def verify_package(pkg, record, stem):
+    """Return only paths matched against the complete on-disk bindgen inventory."""
+    if not isinstance(record.get("artifacts"), dict):
+        raise RuntimeError("missing WASM package manifest; rebuild the package")
+    actual = package_checksums(pkg, stem)
+    verify_manifest(actual["artifacts"], record["artifacts"])
+    if actual["packageSHA256"] != record.get("packageSHA256"):
+        raise RuntimeError("WASM packageSHA256 mismatch")
+    return actual["artifacts"]
 
 
 def publish_package(staged, pkg):
@@ -225,7 +267,7 @@ def check_stamp(pkg, bindgen, expected_sha, profile, features=DELIVERY_FEATURES)
     stamp_path = pkg / ".stamp.json"
     expected_features = list(features)
     try:
-        recorded = stamp_path.read_text()
+        recorded = stamp_path.read_bytes()
         stamp = json.loads(recorded)
         if not isinstance(stamp, dict) or stamp.get("profile") not in ("debug", "release"):
             raise RuntimeError("invalid WASM stamp")
@@ -235,13 +277,11 @@ def check_stamp(pkg, bindgen, expected_sha, profile, features=DELIVERY_FEATURES)
             raise RuntimeError(
                 f"WASM package uses features {stamp.get('features')!r}, expected {expected_features!r}"
             )
+        artifacts = verify_package(pkg, stamp, WASM_STEM)
         digest, version, _ = build_identity(bindgen, expected_sha, features=features)
         if stamp.get("inputDigest") != digest or stamp.get("bindgen") != version:
             raise RuntimeError("workspace source or wasm-bindgen differs from the WASM stamp")
-        for key, actual in package_checksums(pkg).items():
-            if stamp.get(key) != actual:
-                raise RuntimeError(f"WASM package checksum differs from the WASM stamp: {key}")
-        if stamp_path.read_text() != recorded:
+        if stamp_path.read_bytes() != recorded:
             raise RuntimeError("WASM stamp changed during the check")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         return result | {"reason": str(error)}
@@ -250,6 +290,9 @@ def check_stamp(pkg, bindgen, expected_sha, profile, features=DELIVERY_FEATURES)
         "profile": stamp["profile"],
         "features": stamp["features"],
         "inputDigest": digest,
+        "stampSHA256": hashlib.sha256(recorded).hexdigest(),
+        "artifacts": artifacts,
+        "packageSHA256": stamp["packageSHA256"],
     }
 
 
@@ -265,7 +308,7 @@ def write_stamp(path, stamp):
 
 
 def build_incremental(args):
-    pkg = ROOT / "browser-probe/pkg"
+    pkg = args.pkg.resolve() if args.pkg else ROOT / "browser-probe/pkg"
     bindgen = args.wasm_bindgen.resolve()
     profile = "release" if args.release else "debug"
     features = PROBE_DEMO_FEATURES if args.probe_demo else DELIVERY_FEATURES
@@ -357,6 +400,7 @@ def main():
     parser.add_argument("--validate-only", action="store_true", help="validate frozen inputs without building")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-stamp", action="store_true", help="check the package without invoking Cargo")
+    parser.add_argument("--pkg", type=Path, help="package directory to verify with --check-stamp")
     mode.add_argument("--if-needed", action="store_true", help="build only when the package is stale")
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
@@ -368,6 +412,8 @@ def main():
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--allow-worktree-build", action="store_true")
     args = parser.parse_args()
+    if args.pkg is not None and not args.check_stamp:
+        parser.error("--pkg requires --check-stamp")
     if args.inputs is not None:
         if args.wasm_bindgen_sha is None or (args.output is None and not args.validate_only):
             parser.error("--inputs requires --wasm-bindgen-sha and, when building, --output")

@@ -18,7 +18,7 @@ use std::{
 
 use miocube_windows_media::{
     AudioCaptureMode, AudioMuteRestoreStore, HostAudioMuteController, HwBackend, OpusEncoder,
-    WasapiLoopbackCapture, Win32MuteEndpoint,
+    WasapiLoopbackCapture, Win32MuteEndpoint, audio_mute_store::SpeakerSession,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -74,11 +74,7 @@ pub(crate) trait AudioHostSink: Send + 'static {
         state: AudioHostState,
         host_muted: bool,
     );
-    fn publish_reset_epoch(
-        &mut self,
-        rt_handle: &tokio::runtime::Handle,
-        reason: AudioResetReason,
-    );
+    fn publish_reset_epoch(&mut self, rt_handle: &tokio::runtime::Handle, reason: AudioResetReason);
 }
 
 impl AudioHostSink for AudioStreamSender {
@@ -123,9 +119,7 @@ impl HostAudioWorker {
         self.cancel.cancel();
     }
 
-    /// Cancels and joins the audio OS thread on a blocking thread pool worker
-    /// so `HostAudioMuteController::Drop` restores host speaker mute without
-    /// ever stalling the Tokio async executor.
+    /// Join off the async executor so speaker restoration cannot stall Tokio.
     pub(crate) async fn stop_async(mut self) {
         self.cancel.cancel();
         if let Some(handle) = self.handle.take() {
@@ -206,12 +200,14 @@ pub(crate) fn start_host_audio_with_sink<S: AudioHostSink>(
 }
 
 struct OpenedAudioPipeline {
-    capture: Option<WasapiLoopbackCapture>,
-    encoder: Option<OpusEncoder>,
-    state: AudioHostState,
-    host_muted: bool,
-    default_device_id: Option<String>,
-    pending_restore: bool,
+    encoder: OpusEncoder,
+    capture: WasapiLoopbackCapture,
+}
+
+#[derive(PartialEq)]
+struct CaptureBinding {
+    device_id: Option<String>,
+    exclude_pid: Option<u32>,
 }
 
 fn read_host_mute_pref(rx: Option<&watch::Receiver<bool>>, data_dir: &Path) -> bool {
@@ -225,83 +221,13 @@ fn read_host_mute_pref(rx: Option<&watch::Receiver<bool>>, data_dir: &Path) -> b
 
 fn open_capture_and_encoder(
     backend: &HwBackend,
-    mute_ctrl: &mut HostAudioMuteController<Win32MuteEndpoint>,
-    host_mute_enabled: bool,
     exclude_pid: Option<u32>,
-) -> OpenedAudioPipeline {
-    let default_device_id = Win32MuteEndpoint::default_render_device_id()
-        .ok()
-        .flatten();
-
-    let capture = match WasapiLoopbackCapture::open_excluding_pid(exclude_pid) {
-        Ok(capture) => capture,
-        Err(_) => {
-            let pending_restore = mute_ctrl.restore().is_err();
-            return OpenedAudioPipeline {
-                capture: None,
-                encoder: None,
-                state: AudioHostState::Unavailable,
-                host_muted: mute_ctrl.is_muted_by_miocube(),
-                default_device_id,
-                pending_restore,
-            };
-        }
-    };
-
-    let encoder = match backend.open_opus_encoder(HOST_AUDIO_OPUS_BITRATE_BPS) {
-        Ok(encoder) => encoder,
-        Err(_) => {
-            drop(capture);
-            let pending_restore = mute_ctrl.restore().is_err();
-            return OpenedAudioPipeline {
-                capture: None,
-                encoder: None,
-                state: AudioHostState::Unavailable,
-                host_muted: mute_ctrl.is_muted_by_miocube(),
-                default_device_id,
-                pending_restore,
-            };
-        }
-    };
-
-    let mut pending_restore = false;
-    let (state, host_muted) = match capture.mode() {
-        AudioCaptureMode::ProcessLoopback => {
-            if host_mute_enabled {
-                if mute_ctrl.engage().is_err() {
-                    // If `engage()` failed (for example while attempting to recover
-                    // an unresolved crash record on disk), keep retrying recovery.
-                    pending_restore = true;
-                }
-            } else if mute_ctrl.restore().is_err() {
-                pending_restore = true;
-            }
-            (
-                AudioHostState::ProcessLoopback,
-                mute_ctrl.is_muted_by_miocube(),
-            )
-        }
-        AudioCaptureMode::EndpointLoopback => {
-            // Never mute host speakers in legacy EndpointLoopback mode because
-            // master mute also silences endpoint loopback capture.
-            if mute_ctrl.restore().is_err() {
-                pending_restore = true;
-            }
-            (
-                AudioHostState::EndpointLoopbackNoMute,
-                mute_ctrl.is_muted_by_miocube(),
-            )
-        }
-    };
-
-    OpenedAudioPipeline {
-        capture: Some(capture),
-        encoder: Some(encoder),
-        state,
-        host_muted,
-        default_device_id,
-        pending_restore,
-    }
+) -> Option<OpenedAudioPipeline> {
+    let capture = WasapiLoopbackCapture::open_excluding_pid(exclude_pid).ok()?;
+    let encoder = backend
+        .open_opus_encoder(HOST_AUDIO_OPUS_BITRATE_BPS)
+        .ok()?;
+    Some(OpenedAudioPipeline { encoder, capture })
 }
 
 fn run_host_audio_thread<S: AudioHostSink>(
@@ -315,31 +241,10 @@ fn run_host_audio_thread<S: AudioHostSink>(
 ) {
     let mut mute_ctrl =
         HostAudioMuteController::new(Win32MuteEndpoint, AudioMuteRestoreStore::in_dir(&data_dir));
-    let mut host_mute_enabled = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
-    let mut active_exclude_pid = exclude_pid_rx.as_ref().and_then(|rx| *rx.borrow());
-
-    let OpenedAudioPipeline {
-        mut capture,
-        mut encoder,
-        mut state,
-        mut host_muted,
-        mut default_device_id,
-        mut pending_restore,
-    } = open_capture_and_encoder(
-        &backend,
-        &mut mute_ctrl,
-        host_mute_enabled,
-        active_exclude_pid,
-    );
-
-    // Session began with provisional `(Unavailable, false)`. Publish the real
-    // state immediately (once `HostReady` has been sent, `update_host_state`
-    // waits cleanly on `ready_rx` and emits `HostControl::AudioState`).
+    let mut pipeline = None;
+    let mut binding: Option<CaptureBinding> = None;
+    let mut device_invalidated = false;
     let mut last_published = (AudioHostState::Unavailable, false);
-    if !cancel.is_cancelled() && (state, host_muted) != last_published {
-        audio_sender.publish_host_state(&rt_handle, state, host_muted);
-        last_published = (state, host_muted);
-    }
 
     let mut pcm_accum: Vec<f32> = Vec::with_capacity(AUDIO_FRAME_INTERLEAVED_SAMPLES * 4);
     let mut accum_all_silent = true;
@@ -348,141 +253,75 @@ fn run_host_audio_thread<S: AudioHostSink>(
     let mut pts_samples: i64 = 0;
     let started_at = Instant::now();
     let mut last_idle_tick = Instant::now();
-    let mut last_control_poll = Instant::now();
-    let mut last_retry_at = Instant::now();
+    let mut next_control_poll = started_at;
+    let mut next_open = started_at;
     let mut was_viewer_enabled = audio_sender.is_enabled();
     let mut consecutive_encode_errors: u32 = 0;
     let frame_duration = Duration::from_millis(AUDIO_FRAME_MS as u64);
 
     while !cancel.is_cancelled() {
-        // Periodic live control checks: user manual unmute FIRST (before any
-        // restore/retire can erase active ownership), pending restore retries,
-        // host auto-mute toggle, and Windows default render device hot-switch.
-        if last_control_poll.elapsed() >= CONTROL_POLL_INTERVAL {
-            last_control_poll = Instant::now();
-
-            // 0. Always observe manual user unmute BEFORE any toggle-off or
-            //    device-change restore can clear `active_record`.
-            if state == AudioHostState::ProcessLoopback && mute_ctrl.is_muted_by_miocube() {
-                let _ = mute_ctrl.poll_user_override();
-                host_muted = mute_ctrl.is_muted_by_miocube();
-            }
-
-            // 1. Retry any previously failed speaker-mute or disk-record restore.
-            if pending_restore {
-                if mute_ctrl.restore().is_ok() {
-                    pending_restore = false;
-                }
-                host_muted = mute_ctrl.is_muted_by_miocube();
-            }
-
-            // 2. Live `host_mute_enabled` toggle update from host UI.
-            //    CRITICAL: Never call `reset_session()` mid-session so a local
-            //    user's manual unmute override remains latched for the entire
-            //    viewer session even if the toggle is flipped off and back on.
-            let latest_pref = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
-            if latest_pref != host_mute_enabled {
-                host_mute_enabled = latest_pref;
-                if state == AudioHostState::ProcessLoopback {
-                    if host_mute_enabled {
-                        if mute_ctrl.engage().is_err() {
-                            pending_restore = true;
-                        } else {
-                            pending_restore = false;
-                        }
-                    } else if mute_ctrl.restore().is_err() {
-                        pending_restore = true;
-                    } else {
-                        pending_restore = false;
-                    }
-                    host_muted = mute_ctrl.is_muted_by_miocube();
-                }
-            }
-
-            // 3. Default render endpoint or excluded User companion PID change
-            //    detection (reopens WASAPI loopback without restarting video).
-            let observed_device = Win32MuteEndpoint::default_render_device_id()
-                .ok()
-                .flatten();
-            let exclude_pid_changed = exclude_pid_rx.as_ref().is_some_and(|rx| {
-                let next_pid = *rx.borrow();
-                if next_pid != active_exclude_pid {
-                    active_exclude_pid = next_pid;
-                    true
-                } else {
-                    false
-                }
-            });
-            if observed_device != default_device_id || exclude_pid_changed {
-                if mute_ctrl.restore().is_err() {
-                    pending_restore = true;
-                } else {
-                    pending_restore = false;
-                }
-                drop(encoder.take());
-                drop(capture.take());
+        let now = Instant::now();
+        if now >= next_control_poll {
+            let observed = CaptureBinding {
+                device_id: Win32MuteEndpoint::default_render_device_id().ok().flatten(),
+                exclude_pid: exclude_pid_rx.as_ref().and_then(|rx| *rx.borrow()),
+            };
+            let changed =
+                device_invalidated || binding.as_ref().is_some_and(|old| old != &observed);
+            let device_id = if changed || (pipeline.is_none() && now >= next_open) {
+                drop(pipeline.take());
                 pcm_accum.clear();
                 accum_all_silent = true;
                 silence_tracker.reset();
                 consecutive_encode_errors = 0;
+                pipeline = open_capture_and_encoder(&backend, observed.exclude_pid);
+                binding = Some(observed);
+                device_invalidated = false;
                 last_idle_tick = Instant::now();
+                next_open = last_idle_tick + RETRY_OPEN_INTERVAL;
+                // WASAPI activation can outlast a default-device change. Keep
+                // the opening binding for hot-switch detection, but never mute
+                // an endpoint based on the pre-open observation.
+                Win32MuteEndpoint::default_render_device_id().ok().flatten()
+            } else {
+                observed.device_id
+            };
 
-                let reopened = open_capture_and_encoder(
-                    &backend,
-                    &mut mute_ctrl,
-                    host_mute_enabled,
-                    active_exclude_pid,
-                );
-                capture = reopened.capture;
-                encoder = reopened.encoder;
-                state = reopened.state;
-                host_muted = reopened.host_muted;
-                default_device_id = reopened.default_device_id;
-                pending_restore |= reopened.pending_restore;
-
-                if state != AudioHostState::Unavailable {
-                    audio_sender.publish_reset_epoch(&rt_handle, AudioResetReason::DeviceChanged);
-                }
+            // Reconcile after opening: the actual capture mode, not the previous
+            // pipeline or the viewer's audio toggle, determines mute eligibility.
+            let capture_mode = pipeline.as_ref().map(|p| p.capture.mode());
+            let mute_enabled = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
+            if cancel.is_cancelled() {
+                break;
             }
+            let _ = mute_ctrl.reconcile(SpeakerSession::Viewing {
+                device_id,
+                capture_mode,
+                mute_enabled,
+            });
+            next_control_poll = Instant::now() + CONTROL_POLL_INTERVAL;
 
+            let state = match capture_mode {
+                Some(AudioCaptureMode::ProcessLoopback) => AudioHostState::ProcessLoopback,
+                Some(AudioCaptureMode::EndpointLoopback) => AudioHostState::EndpointLoopbackNoMute,
+                None => AudioHostState::Unavailable,
+            };
+            if changed && pipeline.is_some() {
+                audio_sender.publish_reset_epoch(&rt_handle, AudioResetReason::DeviceChanged);
+            }
+            let host_muted = mute_ctrl.is_muted_by_miocube();
             if (state, host_muted) != last_published {
                 audio_sender.publish_host_state(&rt_handle, state, host_muted);
                 last_published = (state, host_muted);
             }
         }
 
-        // If audio is degraded/unavailable, periodically retry opening capture
-        // without blocking video or burning CPU.
-        let (Some(cap), Some(enc)) = (capture.as_mut(), encoder.as_mut()) else {
-            if last_retry_at.elapsed() >= RETRY_OPEN_INTERVAL {
-                last_retry_at = Instant::now();
-                let reopened = open_capture_and_encoder(
-                    &backend,
-                    &mut mute_ctrl,
-                    host_mute_enabled,
-                    active_exclude_pid,
-                );
-                if reopened.capture.is_some() {
-                    capture = reopened.capture;
-                    encoder = reopened.encoder;
-                    state = reopened.state;
-                    host_muted = reopened.host_muted;
-                    default_device_id = reopened.default_device_id;
-                    pending_restore = reopened.pending_restore;
-                    pcm_accum.clear();
-                    accum_all_silent = true;
-                    silence_tracker.reset();
-                    last_idle_tick = Instant::now();
-                    if (state, host_muted) != last_published {
-                        audio_sender.publish_host_state(&rt_handle, state, host_muted);
-                        last_published = (state, host_muted);
-                    }
-                    continue;
-                }
-                pending_restore |= reopened.pending_restore;
-            }
+        let Some(OpenedAudioPipeline {
+            capture: cap,
+            encoder: enc,
+        }) = pipeline.as_mut()
+        else {
             thread::sleep(DEGRADED_SLEEP);
-            last_idle_tick = Instant::now();
             continue;
         };
 
@@ -516,9 +355,8 @@ fn run_host_audio_thread<S: AudioHostSink>(
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let chunk: Vec<f32> = pcm_accum
-                        .drain(..AUDIO_FRAME_INTERLEAVED_SAMPLES)
-                        .collect();
+                    let chunk: Vec<f32> =
+                        pcm_accum.drain(..AUDIO_FRAME_INTERLEAVED_SAMPLES).collect();
                     let chunk_silent = accum_all_silent;
                     if pcm_accum.is_empty() {
                         accum_all_silent = true;
@@ -558,23 +396,8 @@ fn run_host_audio_thread<S: AudioHostSink>(
                     }
                     pts_samples = pts_samples.saturating_add(AUDIO_FRAME_SAMPLES_PER_CH as i64);
                 }
-                if encode_degraded {
-                    if mute_ctrl.restore().is_err() {
-                        pending_restore = true;
-                    }
-                    drop(encoder.take());
-                    drop(capture.take());
-                    pcm_accum.clear();
-                    accum_all_silent = true;
-                    silence_tracker.reset();
-                    consecutive_encode_errors = 0;
-                    state = AudioHostState::Unavailable;
-                    host_muted = mute_ctrl.is_muted_by_miocube();
-                    last_retry_at = Instant::now();
-                    if (state, host_muted) != last_published {
-                        audio_sender.publish_host_state(&rt_handle, state, host_muted);
-                        last_published = (state, host_muted);
-                    }
+                if !encode_degraded {
+                    continue;
                 }
             }
             Ok(None) => {
@@ -606,72 +429,18 @@ fn run_host_audio_thread<S: AudioHostSink>(
                     seq = seq.wrapping_add(1);
                     audio_sender.enqueue_audio(frame);
                 }
+                continue;
             }
-            Err(err) if err.is_device_invalidated() => {
-                // Device invalidated mid-capture: restore old mute, reopen capture,
-                // advance audio_epoch (`DeviceChanged`), and re-apply auto-mute if
-                // still enabled + ProcessLoopback.
-                if mute_ctrl.restore().is_err() {
-                    pending_restore = true;
-                } else {
-                    pending_restore = false;
-                }
-                drop(encoder.take());
-                drop(capture.take());
-                pcm_accum.clear();
-                accum_all_silent = true;
-                silence_tracker.reset();
-                last_idle_tick = Instant::now();
-
-                let reopened = open_capture_and_encoder(
-                    &backend,
-                    &mut mute_ctrl,
-                    host_mute_enabled,
-                    active_exclude_pid,
-                );
-                capture = reopened.capture;
-                encoder = reopened.encoder;
-                state = reopened.state;
-                host_muted = reopened.host_muted;
-                default_device_id = reopened.default_device_id;
-                pending_restore |= reopened.pending_restore;
-
-                if state != AudioHostState::Unavailable {
-                    audio_sender.publish_reset_epoch(&rt_handle, AudioResetReason::DeviceChanged);
-                }
-                if (state, host_muted) != last_published {
-                    audio_sender.publish_host_state(&rt_handle, state, host_muted);
-                    last_published = (state, host_muted);
-                }
-                last_retry_at = Instant::now();
-            }
-            Err(_) => {
-                // Non-fatal audio degradation: restore host mute, mark Unavailable,
-                // keep video/input completely unaffected.
-                if mute_ctrl.restore().is_err() {
-                    pending_restore = true;
-                } else {
-                    pending_restore = false;
-                }
-                drop(encoder.take());
-                drop(capture.take());
-                pcm_accum.clear();
-                accum_all_silent = true;
-                silence_tracker.reset();
-                last_idle_tick = Instant::now();
-                state = AudioHostState::Unavailable;
-                host_muted = mute_ctrl.is_muted_by_miocube();
-                if (state, host_muted) != last_published {
-                    audio_sender.publish_host_state(&rt_handle, state, host_muted);
-                    last_published = (state, host_muted);
-                }
-                last_retry_at = Instant::now();
-            }
+            Err(err) => device_invalidated = err.is_device_invalidated(),
         }
+
+        // Reconcile immediately on capture/encoder failure. Invalidation
+        // reopens on that same control pass; other failures use the backoff.
+        drop(pipeline.take());
+        next_control_poll = Instant::now();
+        next_open = next_control_poll + RETRY_OPEN_INTERVAL;
     }
 
-    // Explicit teardown before Drop: release WASAPI/Opus and restore host mute.
-    drop(encoder);
-    drop(capture);
-    let _ = mute_ctrl.restore();
+    drop(pipeline);
+    let _ = mute_ctrl.reconcile(SpeakerSession::Disconnected);
 }

@@ -402,15 +402,14 @@ fn data_paths(
                 },
                 quality,
             };
-            if let Some(details) = &mut details {
-                details.push(json!({
-                    "pathId": link.id,
-                    "kind": kind,
-                    "selected": link.selected,
-                    "addressScope": link.address_scope.map(iroh::AddressScope::as_str),
-                    "transport": path_transport_detail_with_interfaces(remote, interfaces),
-                    "stats": stats,
-                }));
+            if let (Some(details), Some(stats)) = (&mut details, stats) {
+                details.push(path_detail(
+                    &link.id,
+                    kind,
+                    link.selected,
+                    &path_transport_detail_with_interfaces(remote, interfaces),
+                    stats,
+                ));
             }
             Some(link)
         })
@@ -684,38 +683,38 @@ fn observed_stats(stats: PathStats, include_detail: bool) -> (MemberPathQuality,
         json!({
             "rttUs": quality.rtt_us,
             "minRttUs": sample.min_rtt.map(|rtt| rtt.as_micros() as u64),
-            "lostPackets": sample.lost_packets,
+            "lostPackets": quality.lost_packets,
             "txDatagrams": sample.tx_datagrams,
             "rxDatagrams": sample.rx_datagrams,
             "cwndBytes": sample.cwnd_bytes,
             "congestionEvents": sample.raw_congestion_events,
             "spuriousCongestionEvents": sample.spurious_congestion_events,
-            "ptoCount": sample.pto_count,
+            "currentConsecutivePto": sample.pto_count,
             "currentMtu": sample.current_mtu,
         })
     });
     (quality, detail)
 }
 
+pub(crate) fn path_detail(
+    id: &str,
+    kind: MemberPathKind,
+    selected: bool,
+    transport: &Value,
+    stats: Value,
+) -> Value {
+    json!({
+        "pathId": id,
+        "kind": kind,
+        "selected": selected,
+        "addressScope": transport["addressScope"],
+        "transport": transport,
+        "stats": stats,
+    })
+}
+
 pub(crate) fn path_stats_detail(stats: PathStats) -> Value {
     observed_stats(stats, true).1.expect("detail requested")
-}
-
-pub(crate) fn path_details_snapshot(
-    connection: &MemberConnection,
-    classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
-) -> Vec<Value> {
-    path_details_snapshot_with_interfaces(connection, classify, None)
-}
-
-pub(crate) fn path_details_snapshot_with_interfaces(
-    connection: &MemberConnection,
-    classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
-    interfaces: Option<&iroh::address_scope::InterfaceState>,
-) -> Vec<Value> {
-    let mut details = Vec::new();
-    data_paths(connection, classify, interfaces, Some(&mut details));
-    details
 }
 
 #[cfg(test)]

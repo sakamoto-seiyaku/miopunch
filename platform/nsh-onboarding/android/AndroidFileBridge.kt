@@ -51,14 +51,23 @@ internal object AndroidFileBridge {
 
     private fun success(): JSONObject = JSONObject().put("ok", true)
 
-    private fun downloadOperation(action: () -> String): String = try {
+    private fun failure(outcome: String, reason: String): String =
+        JSONObject().put("ok", false).put("outcome", outcome).put("error", reason).toString()
+
+    private fun downloadOperation(publication: Boolean = false, action: () -> String): String = try {
         if (Build.VERSION.SDK_INT < 29) throw DownloadFailure("Downloads requires Android 10")
         // Keep name lookup + insertion atomic and prevent our other operations from publishing
         // or removing a row while its output stream is open.
         synchronized(downloadLock, action)
-    } catch (failure: Exception) {
-        val diagnostic = if (failure is DownloadFailure) failure.message else failure.javaClass.simpleName
-        JSONObject().put("ok", false).put("error", diagnostic ?: "Downloads operation failed").toString()
+    } catch (error: Exception) {
+        // Even an exception from update itself may follow a committed change.
+        val outcome = when {
+            publication -> "pending_confirmation"
+            error is DownloadFailure -> "permanent_error"
+            else -> "transient"
+        }
+        val diagnostic = if (error is DownloadFailure) error.message else error.javaClass.simpleName
+        failure(outcome, diagnostic ?: "Downloads operation failed")
     }
 
     private fun downloadId(value: String): DownloadId {
@@ -99,7 +108,7 @@ internal object AndroidFileBridge {
         } else {
             resolver.query(MediaStore.setIncludePending(uri), columns, selection, args, null)
         }
-        return cursor ?: throw DownloadFailure("Cannot query MediaStore Downloads")
+        return cursor ?: throw IOException("Cannot query MediaStore Downloads")
     }
 
     private fun readDownload(context: Context, id: DownloadId): DownloadRow? {
@@ -108,9 +117,10 @@ internal object AndroidFileBridge {
             MediaColumns.MIME_TYPE, MediaColumns.VOLUME_NAME,
         )
         return queryDownloads(context, id.uri(), columns).use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
+            if (cursor.count == 0) return@use null
+            if (!cursor.moveToFirst()) throw IOException("Cannot read Downloads item")
             val pending = if (cursor.isNull(0)) -1 else cursor.getInt(0)
-            val volume = cursor.getString(4) ?: throw DownloadFailure("Downloads row has no volume")
+            val volume = cursor.getString(4) ?: throw IOException("Downloads row has no volume")
             DownloadRow(
                 DownloadId(volume, id.id).uri(), pending, cursor.getString(1), cursor.getString(2), cursor.getString(3),
             )
@@ -195,7 +205,7 @@ internal object AndroidFileBridge {
                 put(MediaColumns.IS_PENDING, 1)
             }
             val row = context.contentResolver.insert(collection, values)
-                ?: throw DownloadFailure("Cannot reserve Downloads item")
+                ?: throw IOException("Cannot reserve Downloads item")
             // If the provider doesn't return an item URI, only startup reconciliation can identify the orphan.
             val uri = downloadId(row.toString()).uri()
             try {
@@ -229,7 +239,7 @@ internal object AndroidFileBridge {
                 checkExportRunning()
                 // Reserved can be replayed after an interrupted copy; never append.
                 val descriptor = context.contentResolver.openFileDescriptor(row.uri, "wt")
-                    ?: throw DownloadFailure("Cannot open pending Downloads item")
+                    ?: throw IOException("Cannot open pending Downloads item")
                 ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
                     val buffer = ByteArray(COPY_BLOCK_BYTES)
                     while (true) {
@@ -252,24 +262,29 @@ internal object AndroidFileBridge {
             success().put("bytes", bytes).toString()
         }
 
-    fun publishDownload(context: Context, pendingUri: String): String = downloadOperation {
+    fun publishDownload(context: Context, pendingUri: String): String = downloadOperation(publication = true) {
         val id = downloadId(pendingUri)
-        val before = readDownload(context, id) ?: throw DownloadFailure("Downloads item not found in export directory")
-        val changed = when (before.pending) {
-            0 -> false // Rust can replay Copied after MediaStore has already published it.
-            1 -> clearPending(context, before.uri) == 1
+        fun missing() = failure("confirmed_missing", "Downloads item not found in export directory")
+
+        val before = readDownload(context, id) ?: return@downloadOperation missing()
+        val published = when (before.pending) {
+            0 -> before // A previous update committed but its reply or readback was lost.
+            1 -> {
+                clearPending(context, before.uri)
+                readDownload(context, id) ?: return@downloadOperation missing()
+            }
             else -> throw DownloadFailure("Invalid Downloads pending state")
         }
-        val published = readDownload(context, id)
-        val name = published?.displayName
-        val path = published?.relativePath
-        if (published == null || published.pending != 0 || name.isNullOrEmpty() || path.isNullOrEmpty()) {
+        val name = published.displayName
+        val path = published.relativePath
+        if (published.pending != 0 || name.isNullOrBlank() || path.isNullOrBlank()) {
             throw DownloadFailure("Cannot confirm published Downloads item")
         }
-        if (changed) runCatching {
+        runCatching {
             notifySaved(context, published.uri, name, published.mime ?: "application/octet-stream")
         }
-        success().put("uri", published.uri.toString()).put("display_name", name).put("relative_path", path).toString()
+        success().put("outcome", "published").put("uri", id.uri().toString())
+            .put("display_name", name).put("relative_path", path).toString()
     }
 
     fun cleanupPendingDownload(context: Context, pendingUri: String): String = downloadOperation {
@@ -314,7 +329,7 @@ internal object AndroidFileBridge {
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val open = PendingIntent.getActivity(context, 0, view, PendingIntent.FLAG_IMMUTABLE)
         manager.notify(uri.toString(), 1, Notification.Builder(context, channel)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("已接收文件")
+            .setOnlyAlertOnce(true).setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("已接收文件")
             .setContentText(name).setContentIntent(open).setAutoCancel(true).build())
     }
 

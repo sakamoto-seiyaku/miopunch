@@ -80,9 +80,9 @@ pub(crate) struct NativeTerminal {
     #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) pairing_fault: crate::channel_stream::PairingFault,
     #[cfg(feature = "nat-lab-test-hooks")]
-    ready_paused: std::sync::atomic::AtomicBool,
+    ready_hook: Arc<crate::native_member_services::ReadyHook>,
     #[cfg(feature = "nat-lab-test-hooks")]
-    ready_changed: Notify,
+    input_changed: Notify,
     #[cfg(feature = "nat-lab-test-hooks")]
     input_paused: std::sync::atomic::AtomicBool,
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -147,9 +147,9 @@ impl NativeTerminal {
             #[cfg(feature = "nat-lab-test-hooks")]
             pairing_fault: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
-            ready_paused: Default::default(),
+            ready_hook: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
-            ready_changed: Default::default(),
+            input_changed: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
             input_paused: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
@@ -481,7 +481,7 @@ impl NativeTerminal {
                     #[cfg(feature = "nat-lab-test-hooks")]
                     while self.input_paused.load(Ordering::SeqCst) {
                         self.input_waiting.store(true, Ordering::SeqCst);
-                        self.ready_changed.notified().await;
+                        self.input_changed.notified().await;
                     }
                     #[cfg(feature = "nat-lab-test-hooks")]
                     self.input_waiting.store(false, Ordering::SeqCst);
@@ -636,6 +636,8 @@ impl NativeTerminal {
         let (logical, read, write) = DataStream::local(terminal::MAX_BYTES);
         let channel = BusinessChannel::new(self.budget.clone(), ChannelClass::Terminal);
         let network = async {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            let ready_hook = self.ready_hook.clone();
             channel
                 .serve_provider(
                     (transport, stream),
@@ -646,16 +648,10 @@ impl NativeTerminal {
                         self.attach_connection(owner, next.clone())?;
                         Ok(next)
                     },
-                    async |_transport: &ServiceTransport| {
-                        #[cfg(feature = "nat-lab-test-hooks")]
-                        while self.ready_paused.load(Ordering::SeqCst) {
-                            tokio::select! {
-                                _ = self.ready_changed.notified() => {},
-                                error = _transport.carrier_ended() => return Err(error),
-                            }
-                        }
-                        Ok(())
-                    },
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    move |transport: &ServiceTransport| ready_hook.clone().wait(transport.clone()),
+                    #[cfg(not(feature = "nat-lab-test-hooks"))]
+                    async |_| Ok(()),
                 )
                 .await?;
             Ok(())
@@ -756,12 +752,7 @@ impl NativeClient {
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_terminal_ready(&self, paused: bool) {
-        let client_runtime = self.runtime();
-        client_runtime
-            .terminal
-            .ready_paused
-            .store(paused, Ordering::SeqCst);
-        client_runtime.terminal.ready_changed.notify_waiters();
+        self.runtime().terminal.ready_hook.set_paused(paused);
     }
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_terminal_input(&self, paused: bool) {
@@ -770,7 +761,7 @@ impl NativeClient {
             .terminal
             .input_paused
             .store(paused, Ordering::SeqCst);
-        client_runtime.terminal.ready_changed.notify_waiters();
+        client_runtime.terminal.input_changed.notify_waiters();
     }
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_terminal_input_waiting(&self) -> bool {

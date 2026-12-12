@@ -30,8 +30,10 @@ use crate::{
 pub mod channel;
 #[path = "file_transfer/persistence.rs"]
 mod persistence;
-pub use persistence::ReceiveCheckpoint;
-pub use persistence::{Identity as TaskIdentity, Record as TaskRecord, SendCheckpoint};
+pub use persistence::{
+    Identity as TaskIdentity, ReceiptJournal, ReceiveCheckpoint, Record as TaskRecord,
+    SendCheckpoint, SettledSend,
+};
 
 pub const FILE_ALPN: &[u8] = b"miocube/file/1";
 pub const ACTIVE_TASKS: usize = 4;
@@ -1197,27 +1199,21 @@ pub enum ContinueFrom {
     Resume,
     Partial,
     RestartRequired,
-    Settled(Result<FileReceipt, FileError>),
+    Finish(Result<FileReceipt, FileError>),
     Unconfirmed,
 }
 
 /// A local stop ends this wait; only the receiver can settle the remote outcome.
 fn after_result_check(
-    offer: &FileOffer,
     outcome: Result<ReceiveResult, FileError>,
     commit_possible: bool,
     check_only: bool,
 ) -> ContinueFrom {
     let stop = match outcome {
-        Ok(ReceiveResult::Saved { receipt }) => {
-            if let Ok(receipt) = checked_receipt(offer, receipt) {
-                return ContinueFrom::Settled(Ok(receipt));
-            }
-            None
-        }
+        Ok(ReceiveResult::Saved { receipt }) => return ContinueFrom::Finish(Ok(receipt)),
         Ok(ReceiveResult::Failed { reason }) => {
             if let SendError::Failed(reason) = SendError::reply(reason) {
-                return ContinueFrom::Settled(Err(reason));
+                return ContinueFrom::Finish(Err(reason));
             }
             None
         }
@@ -1232,7 +1228,7 @@ fn after_result_check(
     }
     match stop {
         Some(FileError::Interrupted) => ContinueFrom::Partial,
-        Some(reason) => ContinueFrom::Settled(Err(reason)),
+        Some(reason) => ContinueFrom::Finish(Err(reason)),
         None => ContinueFrom::Resume,
     }
 }
@@ -1240,7 +1236,7 @@ fn after_result_check(
 pub enum AfterSend {
     Keep(Option<SendCheckpoint>),
     Remove,
-    Untracked,
+    Done,
 }
 
 pub async fn send_file(
@@ -2457,14 +2453,42 @@ impl FileTasks {
             .ok_or(FileError::UnknownTask)
     }
 
-    pub fn after_send(
+    /// Both upload and explicit lookup end here. Keep the active task slot
+    /// until finish_with publishes the result (and any share snapshot) once.
+    /// Only a protocol verdict can change that result, never journal I/O.
+    pub async fn after_send(
         &self,
         offer: &FileOffer,
         closing: bool,
         durable: bool,
         commit_possible: bool,
         result: &mut Result<FileReceipt, FileError>,
+        journal: &impl ReceiptJournal,
     ) -> Result<AfterSend, FileError> {
+        if let Ok(receipt) = result {
+            match checked_receipt(offer, receipt.clone()) {
+                Ok(receipt) => {
+                    let checkpoint = self.send_checkpoint(offer, true)?;
+                    let sent = SettledSend {
+                        identity: checkpoint.identity,
+                        resumed: checkpoint.resumed,
+                        receipt,
+                    };
+                    if let Err(error) = journal.persist(&sent).await {
+                        // Leave the last durable checkpoint available for explicit lookup.
+                        journal.diagnostic(&offer.id, "persist receipt", error);
+                    } else if let Err(error) = journal.prune(&sent).await {
+                        journal.diagnostic(&offer.id, "prune checkpoint", error);
+                    }
+                    return Ok(AfterSend::Done);
+                }
+                Err(_) => {
+                    // A mismatched lookup must not consume or rewrite the original checkpoint.
+                    *result = Err(FileError::ResultUnconfirmed);
+                    return Ok(AfterSend::Keep(None));
+                }
+            }
+        }
         if closing && durable && *result == Err(FileError::Interrupted) {
             *result = Err(FileError::Paused);
         }
@@ -2489,7 +2513,7 @@ impl FileTasks {
         Ok(if durable {
             AfterSend::Remove
         } else {
-            AfterSend::Untracked
+            AfterSend::Done
         })
     }
 
@@ -2501,7 +2525,7 @@ impl FileTasks {
     ) -> Result<(), FileError> {
         let identity = record.identity();
         let offer = &identity.offer;
-        let send = matches!(record, TaskRecord::Send { .. });
+        let send = matches!(record, TaskRecord::Send { .. } | TaskRecord::Sent(_));
         let mut status = FileTaskStatus::new(
             offer.id.clone(),
             if send { "send" } else { "receive" },
@@ -2524,6 +2548,12 @@ impl FileTasks {
                 } else {
                     source_required.then_some(FileError::SourceFailed)
                 };
+            }
+            TaskRecord::Sent(sent) => {
+                status.bytes = sent.receipt.size;
+                status.resumed_bytes = sent.resumed;
+                status.state = FileState::Complete;
+                status.receipt = Some(sent.receipt.clone());
             }
             TaskRecord::Receive { checkpoint, .. } => status.bytes = checkpoint.offset,
             TaskRecord::Saved { receipt, .. } => {
@@ -2551,7 +2581,7 @@ impl FileTasks {
             false,
         )?;
         let entry = entries.back_mut().expect("restored task");
-        entry.retained_send = send;
+        entry.retained_send = matches!(record, TaskRecord::Send { .. });
         entry.guest_grant = identity.guest_grant;
         Ok(())
     }
@@ -2624,7 +2654,7 @@ impl FileTasks {
             _ = cancel.cancelled() => Err(self.stop_reason(&offer.id)),
             outcome = lookup_result(&mut open, offer, Instant::now() + budget) => Ok(outcome),
         };
-        after_result_check(offer, outcome, commit_possible, check_only)
+        after_result_check(outcome, commit_possible, check_only)
     }
 
     pub fn begin_resume(&self, id: &str) -> Result<CancellationToken, FileError> {
@@ -3648,7 +3678,6 @@ mod storage_tests {
 
     #[test]
     fn unresolved_check_retains_a_possible_commit_or_an_explicit_lookup() {
-        let offer = offer();
         for (commit_possible, check_only) in [(true, false), (false, true), (true, true)] {
             for outcome in [
                 Err(FileError::Cancelled),
@@ -3658,43 +3687,130 @@ mod storage_tests {
                 Ok(ReceiveResult::Pending),
             ] {
                 assert_eq!(
-                    after_result_check(&offer, outcome, commit_possible, check_only),
+                    after_result_check(outcome, commit_possible, check_only),
                     ContinueFrom::Unconfirmed
                 );
             }
         }
         assert_eq!(
-            after_result_check(&offer, Err(FileError::Cancelled), false, false),
-            ContinueFrom::Settled(Err(FileError::Cancelled))
+            after_result_check(Err(FileError::Cancelled), false, false),
+            ContinueFrom::Finish(Err(FileError::Cancelled))
         );
         assert_eq!(
-            after_result_check(&offer, Ok(ReceiveResult::Unknown), false, false),
+            after_result_check(Ok(ReceiveResult::Unknown), false, false),
             ContinueFrom::Resume
         );
     }
 
-    #[test]
-    fn only_a_matching_receipt_completes_the_check() {
+    #[tokio::test]
+    async fn saved_lookup_settles_only_its_own_receipt_before_cleanup() {
+        #[derive(Default)]
+        struct Journal {
+            sent: Mutex<Option<SettledSend>>,
+            events: Mutex<Vec<&'static str>>,
+            fail_write: bool,
+        }
+
+        impl ReceiptJournal for Journal {
+            fn persist<'a>(&'a self, sent: &'a SettledSend) -> FileFuture<'a, ()> {
+                Box::pin(async move {
+                    self.events.lock().unwrap().push("write");
+                    if self.fail_write {
+                        return Err(FileError::SaveFailed);
+                    }
+                    *self.sent.lock().unwrap() = Some(sent.clone());
+                    Ok(())
+                })
+            }
+
+            fn prune<'a>(&'a self, _: &'a SettledSend) -> FileFuture<'a, ()> {
+                Box::pin(async move {
+                    self.events.lock().unwrap().push("prune");
+                    Err(FileError::SaveFailed)
+                })
+            }
+
+            fn diagnostic(&self, _: &str, operation: &'static str, error: FileError) {
+                assert_eq!(error, FileError::SaveFailed);
+                self.events.lock().unwrap().push(operation);
+            }
+        }
+
         let offer = offer();
-        let receipt = FileReceipt {
-            id: offer.id.clone(),
-            size: offer.size,
-            sha256: offer.sha256.clone(),
-            saved_name: offer.name.clone(),
+        let checkpoint = TaskRecord::<(), (), ()>::Send {
+            checkpoint: SendCheckpoint {
+                identity: TaskIdentity {
+                    offer: offer.clone(),
+                    peer: iroh::SecretKey::generate().public().to_string(),
+                    attempts: 1,
+                    guest_grant: None,
+                },
+                bytes: offer.size,
+                resumed: 0,
+                commit_possible: true,
+            },
+            source: (),
         };
-        let check =
-            |receipt| after_result_check(&offer, Ok(ReceiveResult::Saved { receipt }), true, true);
-        assert_eq!(
-            check(receipt.clone()),
-            ContinueFrom::Settled(Ok(receipt.clone()))
-        );
-        assert_eq!(
-            check(FileReceipt {
-                id: "another-task".into(),
-                ..receipt
-            }),
-            ContinueFrom::Unconfirmed
-        );
+        for (mismatch, fail_write) in [(true, false), (false, true), (false, false)] {
+            let tasks = FileTasks::default();
+            tasks.restore(&checkpoint, None, true).unwrap();
+            tasks.begin_resume(&offer.id).unwrap();
+            let receipt = FileReceipt {
+                id: if mismatch {
+                    "another-task".into()
+                } else {
+                    offer.id.clone()
+                },
+                size: offer.size,
+                sha256: offer.sha256.clone(),
+                saved_name: offer.name.clone(),
+            };
+            let saved = ReceiveResult::Saved {
+                receipt: receipt.clone(),
+            };
+            let ContinueFrom::Finish(mut result) = after_result_check(Ok(saved), true, true) else {
+                panic!("expected receipt for settlement");
+            };
+            let journal = Journal {
+                fail_write,
+                ..Journal::default()
+            };
+            let action = tasks
+                .after_send(&offer, false, true, true, &mut result, &journal)
+                .await
+                .unwrap();
+            tasks.finish(&offer.id, &result);
+            let live = tasks.status_for(&offer.id).unwrap();
+            let events = journal.events.into_inner().unwrap();
+            if mismatch {
+                assert!(matches!(action, AfterSend::Keep(None)));
+                assert!(events.is_empty());
+                assert_eq!(live.state, FileState::ResultUnconfirmed);
+                assert!(live.can_check_saved && live.receipt.is_none());
+                continue;
+            }
+            assert!(matches!(action, AfterSend::Done));
+            assert_eq!(live.state, FileState::Complete);
+            assert_eq!(live.receipt.as_ref(), Some(&receipt));
+            assert!(!live.can_check_saved && live.error.is_none());
+            let reopened = FileTasks::default();
+            if fail_write {
+                assert_eq!(events, ["write", "persist receipt"]);
+                reopened.restore(&checkpoint, None, true).unwrap();
+                let restored = reopened.status_for(&offer.id).unwrap();
+                assert_eq!(restored.state, FileState::ResultUnconfirmed);
+                assert!(restored.can_check_saved && restored.receipt.is_none());
+            } else {
+                assert_eq!(events, ["write", "prune", "prune checkpoint"]);
+                let record =
+                    TaskRecord::<(), (), ()>::Sent(journal.sent.into_inner().unwrap().unwrap());
+                record.validate().unwrap();
+                assert!(record.evictable());
+                reopened.restore(&record, None, false).unwrap();
+                assert_eq!(reopened.status_for(&offer.id).unwrap(), live);
+                assert!(reopened.begin_resume(&offer.id).is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -3735,7 +3851,7 @@ mod storage_tests {
             if reason == FileError::Rejected {
                 assert!(matches!(
                     result,
-                    ContinueFrom::Settled(Err(FileError::Rejected))
+                    ContinueFrom::Finish(Err(FileError::Rejected))
                 ));
             } else {
                 assert!(matches!(result, ContinueFrom::Unconfirmed));

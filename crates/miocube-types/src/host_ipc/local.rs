@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
-    files::FileReceipt,
+    files::{FileError, FileReceipt},
     virtual_network::{
         SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
         VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
@@ -44,6 +44,15 @@ pub enum LocalApiServerMessage {
     },
 }
 
+/// One edit per request. Keep even the fieldless edit strict about extra fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "edit", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConfigEdit {
+    SetAlias { alias: String },
+    SetOperator { operator: String },
+    ClearOperator {},
+}
+
 /// Requests own any credential strings and wipe them on drop. Match by
 /// reference when accessing fields; move secrets into a wiping owner if needed.
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,11 +76,7 @@ pub enum LocalApiRequest {
         alias: Option<String>,
     },
     PairCancel,
-    SetConfig {
-        alias: Option<String>,
-        operator: Option<String>,
-        clear_operator: bool,
-    },
+    SetConfig(ConfigEdit),
     Peers,
     PeerPing {
         peer: String,
@@ -283,7 +288,7 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::Join { .. } => "Join",
             Self::PairStart { .. } => "PairStart",
             Self::PairCancel => "PairCancel",
-            Self::SetConfig { .. } => "SetConfig",
+            Self::SetConfig(_) => "SetConfig",
             Self::Peers => "Peers",
             Self::PeerPing { .. } => "PeerPing",
             Self::Netcheck => "Netcheck",
@@ -584,6 +589,18 @@ pub enum LocalApiResponse {
     },
 }
 
+/// Result of a single send attempt. Only a matching receiver receipt proves completion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocalApiUploadOutcome {
+    Completed { receipt: FileReceipt },
+    Paused { detail: String },
+    Unconfirmed { detail: String },
+    NotSent { code: FileError, detail: String },
+    Failed { code: FileError, detail: String },
+    Cancelled { detail: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LocalApiEvent {
@@ -602,8 +619,16 @@ pub enum LocalApiEvent {
         peer: NodeId,
         reply: MemberPingDto,
     },
-    /// Lifecycle notification. The open response carries any file receipt.
+    /// The open response carries the receipt for downloads only.
     StreamOpened { request_id: u64, stream_id: u64 },
+    /// Sent after staging, once the host has registered the outgoing task.
+    FileUploadStarted { stream_id: u64, task_id: String },
+    /// Precedes StreamClosed. Closing the stream alone never confirms a save.
+    FileUploadOutcome {
+        stream_id: u64,
+        task_id: String,
+        outcome: LocalApiUploadOutcome,
+    },
     StreamClosed {
         stream_id: u64,
         error: Option<LocalApiErrorCode>,

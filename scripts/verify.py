@@ -429,6 +429,200 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def wait_file_task(status, task, owner, state='complete'):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        current = next((t for t in status()["tasks"] if t["id"] == task), None)
+        if current and current["state"] == state:
+            if state == "paused":
+                return current
+            require(current["receipt"] and not current["error"] and not current.get("can_check_saved"),
+                    f"{owner} did not settle the saved receipt")
+            return current["receipt"]
+        if current and current["state"] in ("failed", "cancelled", "not_sent", "complete"):
+            raise RuntimeError(f"{owner} failed the file transfer: {current['error']}")
+        time.sleep(0.05)
+    raise RuntimeError(f"{owner} did not reach {state}")
+
+
+def browser_file_receipts(native, joiner, directory, config, peer, browser_id):
+    inbox = directory / "inbox"
+    inbox.mkdir()
+    grant = native.call("service_rule", provider=peer, service="files",
+                        rule={"members": False, "guests": True, "allowed": [browser_id], "denied": []})
+    native.call("files_enable", directory=str(inbox))
+    joiner("sync_services", peer)
+
+    def sender():
+        return joiner("file_status")
+
+    def reopen(name, task, remove):
+        joiner("reload")
+        joiner("file_watch_original", name, remove)
+        require(joiner("start", "start", config)["id"] == browser_id, "sender identity changed on reopen")
+        joiner("sync_services", peer)
+        matches = [t for t in sender()["tasks"] if t["id"] == task]
+        require(len(matches) == 1 and matches[0]["direction"] == "send" and matches[0]["attempts"] == 1,
+                "reopen lost or replayed the original send")
+        return matches[0]
+
+    def check_pending(task, status):
+        row = joiner("file_settlement", task)
+        require(status["state"] == "result_unconfirmed" and status.get("can_check_saved")
+                and not status["receipt"] and row["state"] == "send" and row["commitPossible"]
+                and not row["saved"] and row["reads"] == 0,
+                "sender did not retain the last durable checkpoint for explicit checking")
+
+    destinations = set()
+    for case, phase in (("lookup", "prune checkpoint"), ("direct", "prune checkpoint"),
+                        ("write", "persist receipt")):
+        name = f"receipt-{case}.bin"
+        payload = bytes(i % 251 for i in range(8192))
+        joiner("file_make", name, len(payload))
+        joiner("file_retain_source_handle", name)
+        if case == "lookup":
+            native.call("file_drop_reply", name=name, reply="hold_saved")
+        else:
+            joiner("file_fail_settlement", name, phase)
+        task = joiner("file_send_source", peer, name)
+        receipt = wait_file_task(lambda: native.call("files_status"), task, "native receiver")
+        require(receipt["id"] == task and receipt["saved_name"] == name, "unexpected file receipt")
+        if case == "lookup":
+            check_pending(task, reopen(name, task, True))
+            joiner("file_fail_settlement", name, phase)
+            joiner("check_file_result", task)
+        require(wait_file_task(sender, task, "browser sender") == receipt, "live save receipt changed")
+        row = joiner("file_settlement", task)
+        require(row["aborted"] and any(f"{task}: {phase} failed" in w for w in row["warnings"]),
+                f"missing sender diagnostic for {phase}")
+        if case == "lookup":
+            require(row["reads"] == 0, "result check read the removed source")
+        if case != "write":
+            require(row["saved"] and row["state"] == "sent" and row["handle"] and row["receipt"] == receipt,
+                    "prune failure did not leave an evictable terminal sender record")
+        restored = reopen(name, task, case != "lookup")
+        if case == "write":
+            check_pending(task, restored)
+            joiner("check_file_result", task)
+            require(wait_file_task(sender, task, "explicit lookup") == receipt
+                    and joiner("file_settlement", task)["reads"] == 0,
+                    "explicit lookup changed the receipt or read the removed source")
+            restored = reopen(name, task, False)
+        row = joiner("file_settlement", task)
+        require(restored["state"] == "complete" and restored["receipt"] == receipt
+                and not restored["error"] and not restored.get("can_check_saved")
+                and row["state"] == "sent" and row["receipt"] == receipt and row["saved"]
+                and not row["handle"] and row["reads"] == 0,
+                "reopen did not preserve the terminal receipt and prune the stale handle")
+        destinations.add(name)
+        require({path.name for path in inbox.iterdir()} == destinations and (inbox / name).read_bytes() == payload,
+                "receiver did not save exactly one matching destination per send")
+    return grant["revision"]
+
+
+def browser_file_migration(native, browser, directory, config, relay_url, peer, browser_id, revision):
+    def mover(op, *args, **expectation):
+        return browser.call(op, actor="mover", args=args, **expectation)
+
+    def target(op, *args):
+        return browser.call(op, actor="target", args=args)
+
+    mover("open")
+    invitation = directory / "mover.txt"
+    native.call("issue_precode", path=str(invitation), seconds=300, max_uses=1)
+    source = mover("start", "join", config, invitation.read_text())
+    require(mover("request_join", False) == "Complete", "file migration actor did not join A")
+    node = source["id"]
+    native.call("service_rule", provider=peer, service="files", previous=revision,
+                rule={"members": False, "guests": True, "allowed": [browser_id, node], "denied": []})
+    native.call("service_rule", provider=node, service="files",
+                rule={"members": False, "guests": False, "allowed": [peer], "denied": []})
+    mover("enable_files")
+    mover("sync_services", peer)
+
+    def status():
+        return mover("file_status")
+
+    path = directory / "saved-on-a.bin"
+    path.write_bytes(bytes(range(256)) * 32)
+    saved = native.call("file_send", address={"id": node, "addrs": [{"Relay": relay_url}]},
+                        path=str(path))["task"]
+    receipt = wait_file_task(status, saved, "A receiver")
+    require(receipt == wait_file_task(lambda: native.call("files_status"), saved, "native sender"),
+            "A did not acknowledge the saved destination")
+    destination = mover("file_hash", path.name)
+    require(destination == {"size": path.stat().st_size, "sha256": receipt["sha256"]},
+            "A destination did not match the saved receipt")
+
+    name = "paused-on-a.bin"
+    native.call("file_cut_after", name=name, after=65536, permanent=True)
+    mover("file_make", name, 8 * 1024 * 1024)
+    paused = mover("file_send_source", peer, name)
+    wait_file_task(status, paused, "A sender", "paused")
+
+    target("open")
+    network = target("start", "create", config)
+    target("export_paper_recovery_card", True)
+    target("acknowledge_recovery_saved")
+    invite = target("precode_invitation", int(time.time()) + 300, 1)
+    # A nonempty target distinguishes restoring B from merely clearing all history.
+    history = "b1" * 16
+    offer = {"id": history, "name": "b-history.bin", **destination}
+    sent = {"state": "sent", "identity": {"offer": offer, "peer": network["id"], "attempts": 1},
+            "receipt": {"id": history, "saved_name": offer["name"], **destination}, "resumed": 0}
+    journal = {history: {"record": json.dumps(sent), "handle": None, "saved": True,
+                         "cleared": False, "updated": 1}}
+    genesis = network["genesis"]
+    require(mover("file_journal", genesis, journal) == journal, "B history was not seeded")
+
+    name = "settling-on-a.bin"
+    mover("block_migration_commit", "switch", {"paused": paused, "delayed": name})
+    mover("file_make", name, 8192)
+    mover("file_retain_source_handle", name)
+    delayed = mover("file_send_source", peer, name)
+    mover("wait_file_settlement")
+    before = status()
+    rows = {task["id"]: task for task in before["tasks"]}
+    require(before["enabled"] and set(rows) == {saved, paused, delayed}
+            and rows[paused]["state"] == "paused" and rows[saved]["receipt"] == receipt
+            and mover("file_settlement", delayed)["handle"], "missing A tasks before migration")
+
+    mover("begin_network_migration", invite)
+    aborted = mover("migration_abort_status")
+    require(not aborted["progress"]["switched"] and aborted["files"] == before
+            and aborted["reservation"] == "busy", "aborted switch lost A tasks or task control")
+    switched = mover("migration_file_status")
+    current = switched["files"]
+    require(switched["progress"]["switched"] and switched["status"]["genesis"] == genesis
+            and not current["enabled"] and len(current["tasks"]) == 1
+            and current["tasks"][0]["id"] == history and current["tasks"][0]["state"] == "complete"
+            and current["tasks"][0]["receipt"] == sent["receipt"], "wrong File scope at Switched")
+
+    def check_target():
+        for op, task in (("file_continue_source", paused), ("abandon_file", paused),
+                         ("clear_file_partial", saved), ("check_file_result", delayed)):
+            mover(op, task, expect_error="unknown_task")
+        require(status() == current and mover("file_journal", genesis) == journal,
+                "A work changed B history, controls or journal")
+        require(mover("file_hash", path.name) == destination, "A saved file was lost during migration")
+
+    check_target()
+    mover("release_file_settlement")
+    deadline = time.monotonic() + 10
+    while mover("file_settlement", delayed)["handle"]:
+        require(time.monotonic() < deadline, "A receipt continuation did not prune its own handle")
+        time.sleep(0.05)
+    old = mover("file_journal", source["genesis"])
+    require(set(old) == {saved, delayed} and json.loads(old[delayed]["record"])["state"] == "sent"
+            and json.loads(old[saved]["record"])["receipt"] == receipt,
+            "delayed settlement or queued abandonment did not finish in A")
+    check_target()
+    mover("reload")
+    reopened = mover("start", "start", config)
+    require(reopened["id"] == node and reopened["genesis"] == genesis, "did not reopen B")
+    check_target()
+
+
 def browser_admission(native, browser, directory, relay_url):
     ready = native.json_message("startup")
     require(ready.get("event") == "ready", "native client did not report readiness")
@@ -469,6 +663,9 @@ def browser_admission(native, browser, directory, relay_url):
             "browser did not synchronize management and service state with native")
     require(json.loads(joiner("ping", peer))["reply"] == "PONG", "native product Ping did not return PONG")
 
+    revision = browser_file_receipts(native, joiner, directory, config, peer, browser_id)
+    browser_file_migration(native, browser, directory, config, relay_url, peer, browser_id, revision)
+
     member = joiner("state_snapshot")
     removal = native.call("genesis_propose", action="remove-member", target=browser_id)
     applied = native.call("device_execute", operation=removal["operation"]["id"])
@@ -487,8 +684,6 @@ def browser_admission(native, browser, directory, relay_url):
         return browser.call(op, actor="guest", args=args, **expectation)
 
     guest("open")
-    native.call("service_rule", provider=peer, service="files",
-                rule={"members": False, "guests": True, "allowed": [], "denied": []})
     ticket = directory / "guest.txt"
     native.call("guest_issue", provider=ready["address"], service="files", path=str(ticket), seconds=15)
     guest("start", "join_guest", config, ticket.read_text())
@@ -516,8 +711,8 @@ def browser_admission(native, browser, directory, relay_url):
             and reopened["status"]["id"] == active["status"]["id"],
             "reopened guest did not start a fresh observation lease with current expiry")
     cleanup = browser.call("close", actor="runner")["cleanup"]
-    require(cleanup == [{"actor": "joiner", "closed": True}, {"actor": "guest", "closed": True}],
-            "Chromium did not close both browser profiles")
+    require(cleanup == [{"actor": name, "closed": True} for name in ("joiner", "mover", "target", "guest")],
+            "Chromium did not close all browser profiles")
     native.call("stop")
     return opened["browserVersion"]
 
@@ -529,7 +724,8 @@ def browser_e2e(args, driver, output, pins):
     chromium = chromium_path()
     binaries = build_executables(
         args, output / "browser-build", "build",
-        ["--manifest-path", NATIVE_MANIFEST, "--bin", "miocube-client", "--bin", "browser-probe-native"],
+        ["--manifest-path", NATIVE_MANIFEST, "--features", "nat-lab-test-hooks",
+         "--bin", "miocube-client", "--bin", "browser-probe-native"],
         "bin", ("miocube-client", "browser-probe-native"), pins,
     )
     with tempfile.TemporaryDirectory(prefix="browser-state-", dir=output) as private:
@@ -552,7 +748,7 @@ def browser_e2e(args, driver, output, pins):
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
                 version = browser_admission(native, browser, directory, relay_url)
-    print(f"Chromium {version}: native admission, management/service sync, PONG, revocation "
+    print(f"Chromium {version}: native admission, management/service sync, PONG, file receipts, file migration, revocation "
           "and guest expiry observation passed",
           file=sys.stderr)
     return 0

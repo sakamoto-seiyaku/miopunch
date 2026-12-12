@@ -292,12 +292,14 @@ pub enum UserControlRequest {
     PingMember {
         peer: String,
     },
+    /// Tokens increase per peer on this connection and cannot be reused.
     StartLinkThroughput {
         token: u64,
         peer: String,
         mode: LinkThroughputMode,
     },
     StopLinkThroughput {
+        token: u64,
         peer: String,
     },
     SetMemberDataRelayEnabled {

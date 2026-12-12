@@ -515,15 +515,7 @@ fn downloads_call(operation: &str, request: Value) -> Result<Value, String> {
         let reply = JString::from(reply);
         Ok(env.get_string(&reply)?.into())
     })?;
-    let value: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
-    match value["ok"].as_bool() {
-        Some(true) => Ok(value),
-        Some(false) => Err(value["error"]
-            .as_str()
-            .unwrap_or("Downloads 操作失败")
-            .to_owned()),
-        None => Err("Invalid Downloads response".into()),
-    }
+    serde_json::from_str(&reply).map_err(|error| error.to_string())
 }
 
 type PickResult = Result<PickedFile, String>;
@@ -585,8 +577,8 @@ fn owned_picker_path(path: PathBuf) -> Option<PathBuf> {
 
 #[cfg(feature = "host-runtime")]
 pub(crate) use host::{
-    android_host_state, downloads_export_snapshot, request_host_start, request_host_stop,
-    running_client, runtime, send_picked_file, with_running_client,
+    android_host_snapshot, android_host_state, downloads_export_snapshot, request_host_start,
+    request_host_stop, running_client, runtime, send_picked_file, with_running_client,
 };
 
 #[cfg(feature = "host-runtime")]
@@ -609,14 +601,19 @@ mod host {
         runtime::Runtime,
     };
 
-    use super::super::{AndroidHostState, DownloadExportStage, DownloadExportState};
+    use super::super::{
+        AndroidHostSnapshot, AndroidHostState,
+        downloads::{
+            self, ExportRecords, ExportViews, ExportWorker, MediaStore, PreparationError,
+            Publication, media_text, media_uri,
+        },
+    };
     use miocube_native::virtual_network::tun::{TunRoute, android::*};
     use serde_json::json;
     use std::{
-        collections::BTreeMap,
-        fs,
-        io::{self, Write},
+        io,
         sync::atomic::AtomicBool,
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     struct VpnHost;
@@ -723,425 +720,68 @@ mod host {
 
     pub(super) static EXPORT_SHUTDOWN: AtomicBool = AtomicBool::new(true);
 
-    type ExportRecords = BTreeMap<String, DownloadExportState>;
-    type ExportViews = Arc<Mutex<ExportRecords>>;
+    struct AndroidDownloads;
 
-    impl DownloadExportStage {
-        fn name(self) -> &'static str {
-            match self {
-                Self::ReadSource => "read_source",
-                Self::Reserve => "reserve",
-                Self::Copy => "copy",
-                Self::Publish => "publish",
-                Self::Journal => "journal",
-            }
+    fn prepare_call(operation: &str, request: Value) -> Result<Value, PreparationError> {
+        let reply = downloads_call(operation, request).map_err(PreparationError::Transient)?;
+        if reply["ok"].as_bool() == Some(true) {
+            return Ok(reply);
         }
-
-        fn parse(value: &Value) -> Result<Self, String> {
-            for stage in [
-                Self::ReadSource,
-                Self::Reserve,
-                Self::Copy,
-                Self::Publish,
-                Self::Journal,
-            ] {
-                if value.as_str() == Some(stage.name()) {
-                    return Ok(stage);
-                }
-            }
-            Err("invalid export stage".into())
-        }
-    }
-
-    fn media_uri(value: &Value) -> Result<String, String> {
-        value
+        let reason = reply["error"]
             .as_str()
-            .filter(|uri| uri.starts_with("content://media/"))
-            .map(str::to_owned)
-            .ok_or_else(|| "invalid MediaStore URI".into())
-    }
-
-    fn media_text(value: &Value) -> Result<String, String> {
-        value
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| "missing MediaStore metadata".into())
-    }
-
-    impl DownloadExportState {
-        fn to_json(&self) -> Value {
-            match self {
-                Self::PrivateReceived => json!({"state": "private_received"}),
-                Self::Reserved {
-                    pending_uri,
-                    candidate_name,
-                } => {
-                    json!({"state": "reserved", "pending_uri": pending_uri, "candidate_name": candidate_name})
-                }
-                Self::Copied {
-                    pending_uri,
-                    candidate_name,
-                    bytes,
-                } => {
-                    json!({"state": "copied", "pending_uri": pending_uri, "candidate_name": candidate_name, "bytes": bytes})
-                }
-                Self::Published {
-                    uri,
-                    display_name,
-                    relative_path,
-                } => {
-                    json!({"state": "published", "uri": uri, "display_name": display_name, "relative_path": relative_path})
-                }
-                Self::Failed {
-                    stage,
-                    error,
-                    pending_uri,
-                    cleanup_attempted,
-                } => {
-                    json!({"state": "failed", "stage": stage.name(), "error": error, "pending_uri": pending_uri,
-                        "cleanup_attempted": cleanup_attempted})
-                }
-            }
-        }
-
-        fn from_json(value: &Value) -> Result<Self, String> {
-            match value["state"].as_str() {
-                Some("reserved") => Ok(Self::Reserved {
-                    pending_uri: media_uri(&value["pending_uri"])?,
-                    candidate_name: media_text(&value["candidate_name"])?,
-                }),
-                Some("copied") => Ok(Self::Copied {
-                    pending_uri: media_uri(&value["pending_uri"])?,
-                    candidate_name: media_text(&value["candidate_name"])?,
-                    bytes: value["bytes"].as_u64().ok_or("missing copied byte count")?,
-                }),
-                Some("published") => Ok(Self::Published {
-                    uri: media_uri(&value["uri"])?,
-                    display_name: media_text(&value["display_name"])?,
-                    relative_path: media_text(&value["relative_path"])?,
-                }),
-                Some("failed") => Ok(Self::Failed {
-                    stage: DownloadExportStage::parse(&value["stage"])?,
-                    error: media_text(&value["error"])?,
-                    pending_uri: if value["pending_uri"].is_null() {
-                        None
-                    } else {
-                        Some(media_uri(&value["pending_uri"])?)
-                    },
-                    cleanup_attempted: value["cleanup_attempted"]
-                        .as_bool()
-                        .ok_or("missing cleanup status")?,
-                }),
-                _ => Err("invalid export journal state".into()),
-            }
-        }
-
-        fn unfinished_uri(&self) -> Option<&str> {
-            match self {
-                Self::Reserved { pending_uri, .. } | Self::Copied { pending_uri, .. } => {
-                    Some(pending_uri)
-                }
-                _ => None,
-            }
+            .unwrap_or("Downloads 操作失败")
+            .to_owned();
+        if reply["outcome"].as_str() == Some("permanent_error") {
+            Err(PreparationError::PermanentError(reason))
+        } else {
+            Err(PreparationError::Transient(reason))
         }
     }
 
-    fn read_export_journal(journal: &Path) -> io::Result<ExportRecords> {
-        let bytes = match fs::read(journal) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(error),
-        };
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-        let mut records = BTreeMap::new();
-        let mut damaged = false;
-        match parsed.as_ref().and_then(Value::as_object) {
-            Some(entries) => {
-                for (id, value) in entries {
-                    match DownloadExportState::from_json(value) {
-                        Ok(state) => {
-                            records.insert(id.clone(), state);
-                        }
-                        Err(_) => damaged = true,
-                    }
-                }
-            }
-            None => damaged = true,
-        }
-        if damaged {
-            // Reserve a new backup name exclusively; never overwrite another recovery copy.
-            let mut suffix = 0u32;
-            loop {
-                let backup = journal.with_extension(format!("corrupt-{suffix}.json"));
-                match fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&backup)
-                {
-                    Ok(mut file) => {
-                        file.write_all(&bytes)?;
-                        file.sync_all()?;
-                        write_export_journal(journal, &records)?;
-                        eprintln!(
-                            "MioCube Downloads index recovered; original: {}",
-                            backup.display()
-                        );
-                        break;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        Ok(records)
-    }
-
-    fn write_export_journal(journal: &Path, records: &ExportRecords) -> io::Result<()> {
-        let tmp = journal.with_extension("tmp");
-        let mut file = fs::File::create(&tmp)?;
-        let records = records
-            .iter()
-            .map(|(id, state)| (id.clone(), state.to_json()))
-            .collect::<serde_json::Map<String, Value>>();
-        serde_json::to_writer(&mut file, &records)?;
-        file.sync_all()?;
-        fs::rename(tmp, journal)
-    }
-
-    fn checkpoint(
-        journal: &Path,
-        records: &mut ExportRecords,
-        views: &ExportViews,
-        id: &str,
-        next: DownloadExportState,
-    ) -> io::Result<()> {
-        let previous = records.insert(id.to_owned(), next.clone());
-        if let Err(error) = write_export_journal(journal, records) {
-            let pending_uri = next.unfinished_uri().map(str::to_owned).or_else(|| {
-                previous
-                    .as_ref()
-                    .and_then(|state| state.unfinished_uri().map(str::to_owned))
-            });
-            views.lock().unwrap().insert(
-                id.to_owned(),
-                DownloadExportState::Failed {
-                    stage: DownloadExportStage::Journal,
-                    error: crate::sanitize_diagnostic_text(&error.to_string()),
-                    pending_uri,
-                    cleanup_attempted: false,
-                },
-            );
-            match previous {
-                Some(previous) => {
-                    records.insert(id.to_owned(), previous);
-                }
-                None => {
-                    records.remove(id);
-                }
-            }
-            return Err(error);
-        }
-        views.lock().unwrap().insert(id.to_owned(), next);
-        Ok(())
-    }
-
-    struct ExportJob<'a> {
-        id: &'a str,
-        journal: &'a Path,
-        records: &'a mut ExportRecords,
-        views: &'a ExportViews,
-    }
-
-    impl ExportJob<'_> {
-        fn checkpoint(&mut self, next: DownloadExportState) -> bool {
-            checkpoint(self.journal, self.records, self.views, self.id, next).is_ok()
-        }
-
-        fn fail(&mut self, stage: DownloadExportStage, error: &str, uri: Option<String>) {
-            let cleanup_attempted = uri.is_some();
-            if let Some(uri) = &uri {
-                let _ = downloads_call("cleanup", json!({"pending_uri": uri}));
-            }
-            self.checkpoint(DownloadExportState::Failed {
-                stage,
-                error: crate::sanitize_diagnostic_text(error),
-                pending_uri: uri,
-                cleanup_attempted,
-            });
-        }
-
-        fn run(
-            &mut self,
-            name: &str,
-            bytes: u64,
-            source: impl FnOnce() -> Result<PathBuf, String>,
-        ) {
-            use DownloadExportStage as Stage;
-            use DownloadExportState as State;
-            let prior = self.records.get(self.id).cloned();
-            if matches!(prior, Some(State::Published { .. } | State::Failed { .. })) {
-                return;
-            }
-            if bytes > i64::MAX as u64 {
-                self.fail(
-                    Stage::ReadSource,
-                    "Export size exceeds Android Long",
-                    prior
-                        .as_ref()
-                        .and_then(|state| state.unfinished_uri().map(str::to_owned)),
-                );
-                return;
-            }
-            let mut copied = false;
-            let source = if let Some(State::Copied {
-                bytes: count,
-                pending_uri,
-                ..
-            }) = &prior
-            {
-                if bytes != *count {
-                    self.fail(
-                        Stage::Copy,
-                        "Copied byte count differs from receipt",
-                        Some(pending_uri.clone()),
-                    );
-                    return;
-                }
-                copied = true;
-                None
+    impl MediaStore for AndroidDownloads {
+        fn reconcile(&mut self, keep: &[&str]) -> Result<(), String> {
+            let reply = downloads_call("reconcile", json!({"kept_pending_uris": keep}))?;
+            if reply["ok"].as_bool() == Some(true) {
+                Ok(())
             } else {
-                match source() {
-                    Ok(source) => Some(source),
-                    Err(error) => {
-                        self.fail(
-                            Stage::ReadSource,
-                            &error,
-                            prior
-                                .as_ref()
-                                .and_then(|state| state.unfinished_uri().map(str::to_owned)),
-                        );
-                        return;
-                    }
-                }
-            };
-            let (pending_uri, candidate_name) = match prior {
-                Some(
-                    State::Reserved {
-                        pending_uri,
-                        candidate_name,
-                    }
-                    | State::Copied {
-                        pending_uri,
-                        candidate_name,
-                        ..
-                    },
-                ) => (pending_uri, candidate_name),
-                _ => {
-                    let reserved = downloads_call(
-                        "reserve",
-                        json!({"transfer_id": self.id,
-                        "display_name": name, "mime_type": export_mime(name)}),
-                    );
-                    let value = match reserved {
-                        Ok(value) => value,
-                        Err(error) => {
-                            self.fail(Stage::Reserve, &error, None);
-                            return;
-                        }
-                    };
-                    let uri = match media_uri(&value["pending_uri"]) {
-                        Ok(uri) => uri,
-                        Err(error) => {
-                            self.fail(Stage::Reserve, &error, None);
-                            return;
-                        }
-                    };
-                    let candidate = match media_text(&value["candidate_name"]) {
-                        Ok(candidate) => candidate,
-                        Err(error) => {
-                            self.fail(Stage::Reserve, &error, Some(uri));
-                            return;
-                        }
-                    };
-                    if !self.checkpoint(State::Reserved {
-                        pending_uri: uri.clone(),
-                        candidate_name: candidate.clone(),
-                    }) {
-                        let _ = downloads_call("cleanup", json!({"pending_uri": uri}));
-                        return;
-                    }
-                    (uri, candidate)
-                }
-            };
-            if let Some(path) = source {
-                if EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                    return;
-                }
-                let Some(path) = path.to_str() else {
-                    self.fail(
-                        Stage::ReadSource,
-                        "Private receipt path is not UTF-8",
-                        Some(pending_uri),
-                    );
-                    return;
-                };
-                let reply = downloads_call(
-                    "copy",
-                    json!({
-                        "pending_uri": pending_uri, "staging_path": path, "expected_bytes": bytes,
-                    }),
-                );
-                if EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                    // Keep the durable reservation. Recovery truncates before recopying.
-                    return;
-                }
-                match reply {
-                    Ok(value) if value["bytes"].as_u64() == Some(bytes) => {}
-                    Ok(_) => {
-                        self.fail(
-                            Stage::Copy,
-                            "Copied byte count differs from receipt",
-                            Some(pending_uri),
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        self.fail(Stage::Copy, &error, Some(pending_uri));
-                        return;
-                    }
-                }
-                copied = self.checkpoint(State::Copied {
-                    pending_uri: pending_uri.clone(),
-                    candidate_name,
-                    bytes,
-                });
-            }
-            if !copied || EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                return;
-            }
-            let result =
-                downloads_call("publish", json!({"pending_uri": pending_uri})).and_then(|value| {
-                    Ok(State::Published {
-                        uri: media_uri(&value["uri"])?,
-                        display_name: media_text(&value["display_name"])?,
-                        relative_path: media_text(&value["relative_path"])?,
-                    })
-                });
-            match result {
-                Ok(published) => {
-                    self.checkpoint(published);
-                }
-                Err(error) => self.fail(Stage::Publish, &error, Some(pending_uri)),
+                Err(reply["error"]
+                    .as_str()
+                    .unwrap_or("Downloads 对账失败")
+                    .to_owned())
             }
         }
-    }
 
-    fn is_download_task(task: &miocube_native::file_transfer::FileTaskStatus) -> bool {
-        task.direction == "receive"
-            && !task.directory
-            && task.state == miocube_native::file_transfer::FileState::Complete
-            && task.receipt.is_some()
+        fn reserve(&mut self, id: &str, name: &str) -> Result<(String, String), PreparationError> {
+            let reply = prepare_call(
+                "reserve",
+                json!({"transfer_id": id, "display_name": name, "mime_type": export_mime(name)}),
+            )?;
+            Ok((
+                media_uri(&reply["pending_uri"]).map_err(PreparationError::Transient)?,
+                media_text(&reply["candidate_name"]).map_err(PreparationError::Transient)?,
+            ))
+        }
+
+        fn copy(&mut self, uri: &str, path: &Path, bytes: u64) -> Result<u64, PreparationError> {
+            let path = path.to_str().ok_or_else(|| {
+                PreparationError::PermanentError("Private receipt path is not UTF-8".into())
+            })?;
+            let reply = prepare_call(
+                "copy",
+                json!({"pending_uri": uri, "staging_path": path, "expected_bytes": bytes}),
+            )?;
+            reply["bytes"]
+                .as_u64()
+                .ok_or_else(|| PreparationError::Transient("Missing Downloads byte count".into()))
+        }
+
+        fn publish(&mut self, uri: &str) -> Publication {
+            Publication::from_reply(uri, downloads_call("publish", json!({"pending_uri": uri})))
+        }
+
+        fn cleanup_pending(&mut self, uri: &str) {
+            let _ = downloads_call("cleanup", json!({"pending_uri": uri}));
+        }
     }
 
     // The blocking worker owns the journal and all media operations for a host lease.
@@ -1152,122 +792,16 @@ mod host {
         handle: tokio::runtime::Handle,
         mut stop: oneshot::Receiver<()>,
     ) {
-        let journal = profile.join("android-download-exports.json");
-        let mut records = None;
-        let mut reconciled = false;
-        let private = app_data_dir().and_then(|path| path.canonicalize().ok());
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        let mut worker = ExportWorker::new(&profile, app_data_dir(), views, &EXPORT_SHUTDOWN, &now);
+        let mut store = AndroidDownloads;
         while !EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-            if records.is_none() {
-                match read_export_journal(&journal) {
-                    Ok(loaded) => {
-                        *views.lock().unwrap() = loaded.clone();
-                        records = Some(loaded);
-                    }
-                    Err(error) => {
-                        let error = crate::sanitize_diagnostic_text(&error.to_string());
-                        let mut views = views.lock().unwrap();
-                        for task in client.file_tasks().into_iter().filter(is_download_task) {
-                            views.insert(
-                                task.id,
-                                DownloadExportState::Failed {
-                                    stage: DownloadExportStage::Journal,
-                                    error: error.clone(),
-                                    pending_uri: None,
-                                    cleanup_attempted: false,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(records) = &mut records {
-                if !reconciled {
-                    let keep: Vec<_> = records
-                        .values()
-                        .filter_map(DownloadExportState::unfinished_uri)
-                        .collect();
-                    match downloads_call("reconcile", json!({"kept_pending_uris": keep})) {
-                        Ok(_) => reconciled = true,
-                        Err(error) => {
-                            eprintln!("MioCube Downloads startup reconciliation: {error}")
-                        }
-                    }
-                }
-                let tasks: Vec<_> = client
-                    .file_tasks()
-                    .into_iter()
-                    .filter(is_download_task)
-                    .collect();
-                let ids: std::collections::BTreeSet<_> =
-                    tasks.iter().map(|task| task.id.clone()).collect();
-                let unfinished: Vec<_> = records
-                    .iter()
-                    .filter(|(id, state)| !ids.contains(*id) && state.unfinished_uri().is_some())
-                    .map(|(id, state)| (id.clone(), state.clone()))
-                    .collect();
-                for (id, state) in unfinished {
-                    if EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let mut job = ExportJob {
-                        id: &id,
-                        journal: &journal,
-                        records,
-                        views: &views,
-                    };
-                    match state {
-                        DownloadExportState::Copied {
-                            candidate_name,
-                            bytes,
-                            ..
-                        } => {
-                            job.run(&candidate_name, bytes, || {
-                                Err("Missing private receipt path".into())
-                            });
-                        }
-                        DownloadExportState::Reserved { pending_uri, .. } => {
-                            job.fail(
-                                DownloadExportStage::ReadSource,
-                                "Private receipt is no longer available",
-                                Some(pending_uri),
-                            );
-                        }
-                        _ => unreachable!("unfinished export"),
-                    }
-                }
-                for task in tasks {
-                    if EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let receipt = task.receipt.expect("complete task receipt");
-                    let mut job = ExportJob {
-                        id: &task.id,
-                        journal: &journal,
-                        records,
-                        views: &views,
-                    };
-                    job.run(&task.name, receipt.size, || {
-                        if !is_basename(&receipt.saved_name) {
-                            return Err("Invalid receipt file name".into());
-                        }
-                        let path = task.local_path.ok_or("Missing private receipt path")?;
-                        if path.file_name().and_then(|s| s.to_str())
-                            != Some(receipt.saved_name.as_str())
-                            || !path
-                                .symlink_metadata()
-                                .map_err(|e| e.to_string())?
-                                .is_file()
-                        {
-                            return Err("Invalid private receipt path".into());
-                        }
-                        let path = path.canonicalize().map_err(|e| e.to_string())?;
-                        if !private.as_ref().is_some_and(|root| path.starts_with(root)) {
-                            return Err("Receipt path outside private files".into());
-                        }
-                        Ok(path)
-                    });
-                }
-            }
+            worker.poll(&mut store, &client.file_tasks());
             // Host retirement closes the channel independently of any filesystem/MediaStore locks.
             let stopped = handle.block_on(async {
                 tokio::select! {
@@ -1281,22 +815,16 @@ mod host {
         }
     }
 
-    pub(crate) fn downloads_export_snapshot() -> BTreeMap<String, DownloadExportState> {
+    pub(crate) fn downloads_export_snapshot() -> ExportRecords {
         let Some((client, views)) = HOST
             .lock()
             .unwrap()
-            .as_ref()
+            .running()
             .map(|host| (host.client.clone(), host.export_views.clone()))
         else {
-            return BTreeMap::new();
+            return ExportRecords::new();
         };
-        let mut snapshot = views.lock().unwrap().clone();
-        for task in client.file_tasks().into_iter().filter(is_download_task) {
-            snapshot
-                .entry(task.id)
-                .or_insert(DownloadExportState::PrivateReceived);
-        }
-        snapshot
+        downloads::snapshot(&views, &client.file_tasks())
     }
 
     struct Host {
@@ -1307,111 +835,90 @@ mod host {
         exports: tokio::task::JoinHandle<()>,
     }
 
-    static HOST: Mutex<Option<Host>> = Mutex::new(None);
-    // HostService calls start/stop on its lease executor. Serialize transitions
-    // without holding the published-client mutex through IO or shutdown.
-    static TRANSITION: Mutex<()> = Mutex::new(());
+    impl lease::Host for Host {
+        type Client = Arc<NativeClient>;
 
-    enum HostLifecycle {
-        Idle,
-        Starting,
-        Running,
-        Stopping,
-        StoppedByUser,
-        Failed(String),
+        fn client(&self) -> Self::Client {
+            self.client.clone()
+        }
+
+        fn directory(&self) -> &Path {
+            self.lease.directory()
+        }
     }
 
-    static LIFECYCLE: Mutex<HostLifecycle> = Mutex::new(HostLifecycle::Idle);
+    static HOST: Mutex<lease::Lease<Host>> = Mutex::new(lease::Lease::new());
 
-    pub(super) fn record_failure(message: &str) {
-        let error = crate::sanitize_diagnostic_text(message);
-        *LIFECYCLE.lock().unwrap() = HostLifecycle::Failed(error);
+    pub(crate) fn android_host_snapshot() -> AndroidHostSnapshot<Arc<NativeClient>> {
+        HOST.lock().unwrap().snapshot()
     }
 
     pub(crate) fn android_host_state() -> AndroidHostState {
-        match &*LIFECYCLE.lock().unwrap() {
-            HostLifecycle::Idle | HostLifecycle::StoppedByUser => AndroidHostState::Stopped,
-            HostLifecycle::Starting => AndroidHostState::Starting,
-            HostLifecycle::Running => AndroidHostState::Running,
-            HostLifecycle::Stopping => AndroidHostState::Stopping,
-            HostLifecycle::Failed(detail) => AndroidHostState::Failed(detail.clone()),
-        }
-    }
-
-    pub(crate) fn request_host_start() -> AndroidHostState {
-        if android_host_state() != AndroidHostState::Stopping {
-            ensure_host_started();
-        }
-        android_host_state()
-    }
-
-    pub(super) fn mark_stopping() {
-        let mut lifecycle = LIFECYCLE.lock().unwrap();
-        *lifecycle = HostLifecycle::Stopping;
-        EXPORT_SHUTDOWN.store(true, Ordering::Release);
+        android_host_snapshot().phase
     }
 
     pub(super) fn is_host_stop_requested() -> bool {
-        matches!(
-            *LIFECYCLE.lock().unwrap(),
-            HostLifecycle::Stopping | HostLifecycle::StoppedByUser
-        )
+        HOST.lock().unwrap().blocks_auto_start()
     }
 
-    pub(super) fn mark_stopped_by_user() {
-        let mut lifecycle = LIFECYCLE.lock().unwrap();
-        if matches!(*lifecycle, HostLifecycle::Stopping) {
-            *lifecycle = HostLifecycle::StoppedByUser;
-        }
+    pub(super) fn record_failure(generation: i64, message: &str) {
+        let detail = crate::sanitize_diagnostic_text(message);
+        HOST.lock().unwrap().fail(generation, detail);
     }
 
-    pub(crate) fn request_host_stop() -> AndroidHostState {
-        {
-            let mut lifecycle = LIFECYCLE.lock().unwrap();
-            match &*lifecycle {
-                HostLifecycle::Stopping => return AndroidHostState::Stopping,
-                HostLifecycle::Idle | HostLifecycle::StoppedByUser => {
-                    return AndroidHostState::Stopped;
-                }
-                _ => *lifecycle = HostLifecycle::Stopping,
-            }
+    pub(super) fn observer(generation: i64) -> Option<String> {
+        HOST.lock().unwrap().observer(generation)
+    }
+
+    pub(super) fn complete_stop(generation: i64) {
+        HOST.lock().unwrap().complete_stop(generation, true);
+    }
+
+    pub(super) fn command(expected: i64, stop: bool) -> i64 {
+        let mut lease = HOST.lock().unwrap();
+        let generation = lease.service_command(expected, stop);
+        if stop && lease.snapshot().phase == AndroidHostState::Stopping {
+            EXPORT_SHUTDOWN.store(true, Ordering::Release);
         }
-        match with_bridge(|env, class| {
-            env.call_static_method(class, "requestHostStop", "()Z", &[])?
+        generation
+    }
+
+    fn submit(method: &str, generation: i64) -> Result<bool, String> {
+        with_bridge(|env, class| {
+            env.call_static_method(class, method, "(J)Z", &[JValue::Long(generation)])?
                 .z()
-        }) {
-            Ok(true) => {}
-            Ok(false) => {
-                record_failure("Android 未能提交停止节点请求。");
-            }
-            Err(error) => {
-                record_failure(&error);
+        })
+    }
+
+    pub(crate) fn request_host_start() -> AndroidHostState {
+        let generation = HOST.lock().unwrap().start(true);
+        if let Some(generation) = generation {
+            match submit("ensureHostStarted", generation) {
+                Ok(true) => {}
+                Ok(false) => record_failure(generation, "Android 未能启动后台节点服务。"),
+                Err(error) => record_failure(generation, &error),
             }
         }
         android_host_state()
     }
 
-    fn ensure_host_started() {
-        if running_client().is_some() {
-            return;
+    pub(crate) fn request_host_stop() -> AndroidHostState {
+        let current = android_host_snapshot();
+        if !matches!(
+            current.phase,
+            AndroidHostState::Running | AndroidHostState::Starting
+        ) {
+            return current.phase;
         }
-        {
-            let mut lifecycle = LIFECYCLE.lock().unwrap();
-            if matches!(*lifecycle, HostLifecycle::Stopping) {
-                return;
+        // Do not unpublish a live host if Android refuses the service intent.
+        match submit("requestHostStop", current.generation) {
+            Ok(true) => {
+                command(current.generation, true);
+                android_host_state()
             }
-            *lifecycle = HostLifecycle::Starting;
+            Ok(false) => AndroidHostState::Failed("Android 未能提交停止节点请求。".into()),
+            Err(error) => AndroidHostState::Failed(crate::sanitize_diagnostic_text(&error)),
         }
-        let result = with_bridge(|env, class| {
-            env.call_static_method(class, "ensureHostStarted", "()Z", &[])?
-                .z()
-        });
-        let error = match result {
-            Ok(true) => return,
-            Ok(false) => "Android 未能启动后台节点服务。".into(),
-            Err(error) => error,
-        };
-        record_failure(&error);
     }
 
     pub(crate) fn runtime() -> &'static Runtime {
@@ -1427,37 +934,35 @@ mod host {
         })
     }
 
-    pub(super) fn start(profile_dir: &Path) -> lease::Start {
-        let _transition = TRANSITION.lock().unwrap();
-        let directory = profile_dir.join("node");
-        let active = HOST
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|host| host.lease.directory().to_owned());
-        let result = lease::start(&directory, active.as_deref(), || {
-            open(profile_dir, &directory)
-        });
-        let mut lifecycle = LIFECYCLE.lock().unwrap();
-        if !matches!(*lifecycle, HostLifecycle::Stopping) {
-            match &result {
-                lease::Start::MissingIdentity => *lifecycle = HostLifecycle::Idle,
-                lease::Start::StartFailed(error) if active.is_none() => {
-                    *lifecycle = HostLifecycle::Failed(error.clone());
-                }
-                _ => {}
-            }
+    pub(super) fn start(generation: i64, profile: Option<&Path>) {
+        let plan = HOST.lock().unwrap().begin_open(generation);
+        if plan == lease::Open::Stale {
+            return;
         }
-        result
+        let Some(profile) = profile.filter(|path| path.is_absolute()) else {
+            record_failure(generation, "节点目录无效。");
+            return;
+        };
+        let directory = profile.join("node");
+        let identity = plan.check_directory(&directory);
+        if let lease::Open::Reuse(_) = plan {
+            if let Err(detail) = identity {
+                eprintln!("无法复用 Android 节点：{detail}");
+            }
+            return;
+        }
+        let result = identity.and_then(|present| {
+            present
+                .then(|| open(generation, profile, &directory))
+                .transpose()
+        });
+        let published = HOST.lock().unwrap().opened(generation, result);
+        if let Some(client) = published {
+            client.android_vpn_host_ready();
+        }
     }
 
-    fn open(profile_dir: &Path, directory: &Path) -> Result<(), String> {
-        {
-            let mut lifecycle = LIFECYCLE.lock().unwrap();
-            if !matches!(*lifecycle, HostLifecycle::Stopping) {
-                *lifecycle = HostLifecycle::Starting;
-            }
-        }
+    fn open(generation: i64, profile_dir: &Path, directory: &Path) -> Result<Host, String> {
         let profile = profile_dir.to_owned();
         let directory = directory.to_owned();
         // block_on polls its own future on the JNI caller. Only wait for the worker here.
@@ -1498,10 +1003,10 @@ mod host {
                     }
                     let client = Arc::new(client);
                     let (stop_exports, stopped) = oneshot::channel();
-                    let export_views = Arc::new(Mutex::new(BTreeMap::new()));
+                    let export_views = ExportViews::default();
                     {
-                        let lifecycle = LIFECYCLE.lock().unwrap();
-                        if !matches!(*lifecycle, HostLifecycle::Stopping) {
+                        let lease = HOST.lock().unwrap();
+                        if lease.snapshot().generation == generation {
                             EXPORT_SHUTDOWN.store(false, Ordering::Release);
                         }
                     }
@@ -1521,58 +1026,56 @@ mod host {
                 })
                 .await?
         });
-        let host = result.map_err(|error| crate::sanitize_diagnostic_text(&error.to_string()))?;
-        let client = host.client.clone();
-        *HOST.lock().unwrap() = Some(host);
-        client.android_vpn_host_ready();
-        let mut lifecycle = LIFECYCLE.lock().unwrap();
-        if !matches!(*lifecycle, HostLifecycle::Stopping) {
-            *lifecycle = HostLifecycle::Running;
-        }
-        Ok(())
+        result.map_err(|error| crate::sanitize_diagnostic_text(&error.to_string()))
     }
 
-    pub(super) fn stop(by_user: bool) -> lease::Stop {
-        let _transition = TRANSITION.lock().unwrap();
-        mark_stopping();
-        let host = HOST.lock().unwrap().take();
-        let result = lease::stop(host, |host| {
-            PICKS.lock().unwrap().clear();
-            suspend_data_plane();
-            host.client.android_stop_clipboard_session();
-            NativeClient::publish_android_interfaces(None);
-            notify_android_network_changed(None);
-            let result = runtime().block_on(async move {
-                runtime()
-                    .spawn(async move {
-                        let _ = host.stop_exports.send(());
-                        let exports = host.exports.await;
-                        SESSIONS.close_all().await;
-                        let retired = host.client.retire_runtime().await;
-                        drop(host.lease);
-                        retired?;
-                        exports?;
-                        Ok::<_, miocube_native::native_client::ClientError>(())
-                    })
-                    .await?
-            });
-            result.map_err(|error| crate::sanitize_diagnostic_text(&error.to_string()))
-        });
-        match &result {
-            lease::Stop::Failed(error) => record_failure(error),
-            // The Kotlin service publishes StoppedByUser only after unbinding
-            // the observers and releasing its started lifetime on the main looper.
-            _ if by_user => {}
-            _ => *LIFECYCLE.lock().unwrap() = HostLifecycle::Idle,
+    pub(super) fn stop(generation: i64, by_user: bool) {
+        let generation = if by_user {
+            generation
+        } else {
+            // Destruction belongs to the service instance that opened this lease.
+            let mut lease = HOST.lock().unwrap();
+            let Some(stop) = lease.stop(generation) else {
+                return;
+            };
+            EXPORT_SHUTDOWN.store(true, Ordering::Release);
+            stop
+        };
+        let host = HOST.lock().unwrap().begin_retirement(generation);
+        if let Some(host) = host {
+            let result = retire(host);
+            HOST.lock().unwrap().retired(generation, result);
         }
-        result
+        if !by_user {
+            HOST.lock().unwrap().complete_stop(generation, false);
+        }
+    }
+
+    fn retire(host: Host) -> Result<(), String> {
+        PICKS.lock().unwrap().clear();
+        suspend_data_plane();
+        host.client.android_stop_clipboard_session();
+        NativeClient::publish_android_interfaces(None);
+        notify_android_network_changed(None);
+        let result = runtime().block_on(async move {
+            runtime()
+                .spawn(async move {
+                    let _ = host.stop_exports.send(());
+                    let exports = host.exports.await;
+                    SESSIONS.close_all().await;
+                    let retired = host.client.retire_runtime().await;
+                    drop(host.lease);
+                    retired?;
+                    exports?;
+                    Ok::<_, miocube_native::native_client::ClientError>(())
+                })
+                .await?
+        });
+        result.map_err(|error| crate::sanitize_diagnostic_text(&error.to_string()))
     }
 
     pub(crate) fn running_client() -> Option<Arc<NativeClient>> {
-        HOST.lock()
-            .unwrap()
-            .as_ref()
-            .map(|host| host.client.clone())
+        android_host_snapshot().client
     }
 
     pub(crate) fn with_running_client<T>(
@@ -1581,7 +1084,7 @@ mod host {
     ) -> Result<T, String> {
         let host = HOST.lock().unwrap();
         if !host
-            .as_ref()
+            .running()
             .is_some_and(|host| Arc::ptr_eq(&host.client, client))
         {
             return Err("MioCube 节点已停止。".into());
@@ -1699,31 +1202,57 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeHostCommand(
+    mut env: JNIEnv,
+    _: JClass,
+    expected: jlong,
+    stop: jboolean,
+) -> jlong {
+    jni_boundary(&mut env, 0, |_| {
+        #[cfg(feature = "host-runtime")]
+        return Ok(host::command(expected, stop == JNI_TRUE));
+        #[cfg(not(feature = "host-runtime"))]
+        {
+            let _ = (expected, stop);
+            Ok(0)
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeHostState(
+    mut env: JNIEnv,
+    _: JClass,
+    generation: jlong,
+) -> jstring {
+    jni_boundary(&mut env, ptr::null_mut(), |env| {
+        #[cfg(feature = "host-runtime")]
+        match host::observer(generation) {
+            Some(reply) => jni_string(env, reply),
+            None => Ok(ptr::null_mut()),
+        }
+        #[cfg(not(feature = "host-runtime"))]
+        {
+            let _ = generation;
+            jni_string(env, "failed:此版本不支持后台节点。")
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeStartHost(
     mut env: JNIEnv,
     _: JClass,
+    generation: jlong,
     data_dir: JString,
-) -> jstring {
-    jni_boundary(&mut env, ptr::null_mut(), |env| {
+) -> jboolean {
+    jni_boundary(&mut env, JNI_FALSE, |env| {
         let profile = nullable_string(env, &data_dir)?;
         #[cfg(feature = "host-runtime")]
-        let outcome = match profile {
-            Some(profile) if Path::new(&profile).is_absolute() => host::start(Path::new(&profile)),
-            _ => lease::Start::StartFailed("节点目录无效。".into()),
-        };
-        #[cfg(feature = "host-runtime")]
-        let reply = match outcome {
-            lease::Start::Started => "started".into(),
-            lease::Start::AlreadyRunning => "alreadyRunning".into(),
-            lease::Start::MissingIdentity => "missingIdentity".into(),
-            lease::Start::StartFailed(detail) => format!("startFailed:{detail}"),
-        };
+        host::start(generation, profile.as_deref().map(Path::new));
         #[cfg(not(feature = "host-runtime"))]
-        let reply = {
-            let _ = profile;
-            "startFailed:此版本不支持后台节点。"
-        };
-        jni_string(env, reply)
+        let _ = (generation, profile);
+        Ok(JNI_TRUE)
     })
 }
 
@@ -1731,44 +1260,29 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeStopHost(
     mut env: JNIEnv,
     _: JClass,
+    generation: jlong,
     by_user: jboolean,
-) -> jstring {
-    jni_boundary(&mut env, ptr::null_mut(), |env| {
+) -> jboolean {
+    jni_boundary(&mut env, JNI_FALSE, |_| {
         #[cfg(feature = "host-runtime")]
-        let reply = match host::stop(by_user == JNI_TRUE) {
-            lease::Stop::AlreadyStopped => "alreadyStopped".into(),
-            lease::Stop::Released => "released".into(),
-            lease::Stop::Failed(error) => format!("stopFailed:{error}"),
-        };
+        host::stop(generation, by_user == JNI_TRUE);
         #[cfg(not(feature = "host-runtime"))]
-        let reply = {
-            let _ = by_user;
-            "alreadyStopped"
-        };
-        jni_string(env, reply)
+        let _ = (generation, by_user);
+        Ok(JNI_TRUE)
     })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeHostStopping(
-    mut env: JNIEnv,
-    _: JClass,
-) {
-    jni_boundary(&mut env, (), |_| {
-        #[cfg(feature = "host-runtime")]
-        host::mark_stopping();
-        Ok(())
-    });
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeHostStoppedByUser(
     mut env: JNIEnv,
     _: JClass,
+    generation: jlong,
 ) {
     jni_boundary(&mut env, (), |_| {
         #[cfg(feature = "host-runtime")]
-        host::mark_stopped_by_user();
+        host::complete_stop(generation);
+        #[cfg(not(feature = "host-runtime"))]
+        let _ = generation;
         Ok(())
     });
 }
@@ -1787,17 +1301,18 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeReportHostFailure(
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeFailHostCommand(
     mut env: JNIEnv,
     _: JClass,
+    generation: jlong,
     detail: JString,
 ) {
     jni_boundary(&mut env, (), |env| {
         #[cfg(not(feature = "host-runtime"))]
-        let _ = (env, detail);
+        let _ = (env, generation, detail);
         #[cfg(feature = "host-runtime")]
         if let Some(detail) = nullable_string(env, &detail)? {
-            host::record_failure(&detail);
+            host::record_failure(generation, &detail);
         }
         Ok(())
     });

@@ -230,10 +230,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         )
         .with_host_hooks(host.clone()),
     );
-    server
-        .set_config(&None, &Some(OPERATOR_SID.to_owned()), false)
-        .await
-        .unwrap();
+    server.set_operator(Some(OPERATOR_SID)).await.unwrap();
     let clipboard = || Request::AclSetService {
         service: "clipboard".to_owned(),
         enabled: true,
@@ -515,10 +512,10 @@ async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_record
         caller_id: "S-1-5-21-1-2-3-1002".into(),
         ..context(Operator)
     };
-    let change = |operator: Option<&str>| Request::SetConfig {
-        alias: None,
-        operator: operator.map(str::to_owned),
-        clear_operator: operator.is_none(),
+    let set_operator = |operator: &str| {
+        Request::SetConfig(ConfigEdit::SetOperator {
+            operator: operator.to_owned(),
+        })
     };
     assert_eq!(server.effective_tier(&first).await, Operator);
     cfg.operator_sid = Some(second.caller_id.clone());
@@ -529,14 +526,15 @@ async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_record
     std::fs::write(cfg.settings_path(), serde_json::to_vec(&cfg).unwrap()).unwrap();
     assert!(matches!(
         server
-            .handle_request(&context(Admin), change(Some(&second.caller_id)))
+            .handle_request(&context(Admin), set_operator(&second.caller_id))
             .await,
         Response::Ok
     ));
     assert_eq!(server.effective_tier(&first).await, ReadOnly);
     assert_eq!(server.effective_tier(&second).await, Operator);
+    let clear = Request::SetConfig(ConfigEdit::ClearOperator {});
     assert!(matches!(
-        server.handle_request(&context(Admin), change(None)).await,
+        server.handle_request(&context(Admin), clear).await,
         Response::Ok
     ));
     assert_eq!(server.effective_tier(&first).await, ReadOnly);
@@ -550,7 +548,7 @@ async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_record
     assert_eq!(server.effective_tier(&first).await, ReadOnly);
     assert!(matches!(
         server
-            .handle_request(&context(Admin), change(Some(OPERATOR_SID)))
+            .handle_request(&context(Admin), set_operator(OPERATOR_SID))
             .await,
         Response::Ok
     ));
@@ -583,7 +581,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"up"}"#,
         r#"{"op":"down"}"#,
         r#"{"op":"pair_cancel"}"#,
-        r#"{"op":"set_config","alias":"desk","clear_operator":false}"#,
+        r#"{"op":"set_config","edit":"set_alias","alias":"desk"}"#,
         r#"{"op":"invite_one_time"}"#,
         r#"{"op":"invite_precode","max_uses":1,"ttl_secs":60}"#,
         r#"{"op":"invite_guest","services":["files"],"ttl_secs":60}"#,
@@ -606,7 +604,8 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"record_recovery_card_delivery","origin":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#,
         r#"{"op":"acknowledge_recovery_saved"}"#,
         r#"{"op":"pair_start","alias":""}"#,
-        r#"{"op":"set_config","clear_operator":true}"#,
+        r#"{"op":"set_config","edit":"set_operator","operator":"1001"}"#,
+        r#"{"op":"set_config","edit":"clear_operator"}"#,
         r#"{"op":"join","credential":"not an invitation","precode":false}"#,
         r#"{"op":"backup_export","passphrase":"redacted"}"#,
         r#"{"op":"backup_import","bytes_b64":"no","passphrase":""}"#,
@@ -754,7 +753,7 @@ async fn status(pipe: &mut DuplexStream, expected: Stage) -> LocalApiStatusDto {
 }
 
 #[tokio::test]
-async fn cold_start_down_up_and_operator_persistence() {
+async fn cold_start_down_up_and_recovery_persistence() {
     let profile = tempfile::tempdir().unwrap();
     let server = Arc::new(LocalApiServer::new_unconfigured(
         profile.path().to_owned(),
@@ -921,28 +920,99 @@ async fn cold_start_down_up_and_operator_persistence() {
             .contains(&LocalApiPendingAction::RecoveryCardExport)
     );
 
-    let operator = if cfg!(windows) {
-        "S-1-5-21-1-2-3-1001"
-    } else {
-        "1001"
+    drop(client);
+    finish(task).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_edits_reopen_with_only_the_requested_change() {
+    use serde_json::json;
+
+    let profile = tempfile::tempdir().unwrap();
+    let server = Arc::new(LocalApiServer::new_unconfigured(
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut client, task) = connect(server.clone(), |_| Ok(context(Admin)));
+    let operator = if cfg!(windows) { OPERATOR_SID } else { "1001" };
+    let init = Request::Init {
+        alias: Some("Living room".into()),
     };
     assert!(matches!(
-        connect_and_call(
-            &mut client,
-            Request::SetConfig {
-                alias: None,
-                operator: Some(operator.to_owned()),
-                clear_operator: false,
-            }
-        )
-        .await
-        .unwrap(),
+        connect_and_call(&mut client, init).await.unwrap(),
         Response::Ok
     ));
-    assert_eq!(
-        LocalApiServer::load_operator(profile.path()).unwrap(),
-        Some(Some(operator.to_owned()))
-    );
+
+    for request in [
+        json!({"op":"set_config","alias":"mixed","operator":operator,"clear_operator":false}),
+        json!({"op":"set_config","alias":"mixed","operator":null,"clear_operator":true}),
+        json!({"op":"set_config","alias":null,"operator":null,"clear_operator":false}),
+        json!({"op":"set_config"}),
+        json!({"op":"set_config","edit":"set_alias"}),
+        json!({"op":"set_config","edit":"set_alias","alias":"mixed","operator":operator}),
+        json!({"op":"set_config","edit":"set_operator","operator":operator,"alias":"mixed"}),
+        json!({"op":"set_config","edit":"clear_operator","alias":"mixed"}),
+    ] {
+        let (mut raw, rejected) = connect(server.clone(), |_| Ok(context(Admin)));
+        let frame = json!({"request_id":1,"request":request});
+        write_json_frame_with_timeout(&mut raw, &frame, WRITE_TIMEOUT)
+            .await
+            .unwrap();
+        drop(raw);
+        assert!(
+            matches!(
+                rejected.await.unwrap(),
+                Err(IpcError::ProtocolViolation(message)) if message == "invalid LocalAPI request"
+            ),
+            "{frame}"
+        );
+    }
+
+    async fn reopen(
+        client: &mut DuplexStream,
+        profile: &Path,
+        alias: &str,
+        operator: Option<Option<&str>>,
+    ) {
+        for request in [Request::Down, Request::Up] {
+            assert!(matches!(
+                connect_and_call(client, request).await.unwrap(),
+                Response::Ok
+            ));
+        }
+        let snapshot = status(client, Stage::Running).await;
+        assert_eq!(snapshot.alias.as_deref(), Some(alias));
+        assert_eq!(snapshot.operator.as_deref(), operator.flatten());
+        assert_eq!(
+            LocalApiServer::load_operator(profile).unwrap(),
+            operator.map(|id| id.map(str::to_owned))
+        );
+    }
+
+    reopen(&mut client, profile.path(), "Living room", None).await;
+    let (mut delegated, session) = connect(server.clone(), |_| Ok(context(Operator)));
+    let rename = Request::SetConfig(ConfigEdit::SetAlias {
+        alias: "Office".into(),
+    });
+    assert!(matches!(
+        connect_and_call(&mut delegated, rename).await.unwrap(),
+        Response::Ok
+    ));
+    drop(delegated);
+    finish(session).await;
+    reopen(&mut client, profile.path(), "Office", None).await;
+
+    let assign = Request::SetConfig(ConfigEdit::SetOperator {
+        operator: operator.to_owned(),
+    });
+    assert!(matches!(
+        connect_and_call(&mut client, assign).await.unwrap(),
+        Response::Ok
+    ));
+    reopen(&mut client, profile.path(), "Office", Some(Some(operator))).await;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -958,23 +1028,12 @@ async fn cold_start_down_up_and_operator_persistence() {
             0o600
         );
     }
+    let clear = Request::SetConfig(ConfigEdit::ClearOperator {});
     assert!(matches!(
-        connect_and_call(
-            &mut client,
-            Request::SetConfig {
-                alias: None,
-                operator: None,
-                clear_operator: true,
-            }
-        )
-        .await
-        .unwrap(),
+        connect_and_call(&mut client, clear).await.unwrap(),
         Response::Ok
     ));
-    assert_eq!(
-        LocalApiServer::load_operator(profile.path()).unwrap(),
-        Some(None)
-    );
+    reopen(&mut client, profile.path(), "Office", Some(None)).await;
     drop(client);
     finish(task).await;
     server.shutdown().await;
@@ -1860,7 +1919,7 @@ async fn secret_frames_wipe_and_rejected_credentials_do_not_enter_diagnostics() 
     finish(task).await;
 }
 
-async fn stream_closed(pipe: &mut DuplexStream, expected_id: u64) -> (Option<Code>, Option<i32>) {
+async fn stream_event(pipe: &mut DuplexStream) -> LocalApiEvent {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut reader = FrameReader::new();
         loop {
@@ -1868,25 +1927,28 @@ async fn stream_closed(pipe: &mut DuplexStream, expected_id: u64) -> (Option<Cod
             assert_eq!(kind, FrameKind::ControlJson);
             match serde_json::from_slice(&body).unwrap() {
                 LocalApiServerMessage::Event {
-                    event:
-                        LocalApiEvent::StreamClosed {
-                            stream_id,
-                            error,
-                            exit_code,
-                        },
-                } => {
-                    assert_eq!(stream_id, expected_id);
-                    return (error, exit_code);
-                }
-                LocalApiServerMessage::Event {
                     event: LocalApiEvent::Progress { .. },
                 } => {}
+                LocalApiServerMessage::Event { event } => return event,
                 other => panic!("unexpected stream message: {other:?}"),
             }
         }
     })
     .await
-    .expect("stream did not close")
+    .expect("expected a stream lifecycle event")
+}
+
+async fn stream_closed(pipe: &mut DuplexStream, expected_id: u64) -> (Option<Code>, Option<i32>) {
+    let LocalApiEvent::StreamClosed {
+        stream_id,
+        error,
+        exit_code,
+    } = stream_event(pipe).await
+    else {
+        panic!("expected stream close");
+    };
+    assert_eq!(stream_id, expected_id);
+    (error, exit_code)
 }
 
 #[tokio::test]
@@ -2139,11 +2201,21 @@ impl LocalApiHostHooks for FileHost {
             assert_eq!(target, self.expected_peer);
             assert_eq!(relative_name, "upload.bin");
             let bytes = tokio::fs::read(staged_path).await.unwrap();
-            let receipt = receipt(rand::random::<u128>().to_string(), &bytes, relative_name);
+            let id = format!("{:032x}", rand::random::<u128>());
             let runtime = self.live.client.runtime();
-            register_file_task(&runtime.files.tasks, "send", &receipt, None);
+            runtime
+                .files
+                .tasks
+                .begin(crate::file_transfer::FileTaskStatus::new(
+                    id.clone(),
+                    "send",
+                    target.to_string(),
+                    relative_name.to_owned(),
+                    bytes.len() as u64,
+                ))
+                .unwrap();
             self.uploaded.lock().unwrap().push(bytes);
-            Ok(receipt.id)
+            Ok(id)
         }))
     }
 
@@ -2202,6 +2274,9 @@ fn register_file_task(
 
 #[tokio::test]
 async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_verified_receipt() {
+    use LocalApiUploadOutcome as Outcome;
+    use miocube_types::files::FileError;
+
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let host = Arc::new(FileHost {
@@ -2222,10 +2297,7 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         )
         .with_host_hooks(host.clone()),
     );
-    server
-        .set_config(&None, &Some(OPERATOR_SID.to_owned()), false)
-        .await
-        .unwrap();
+    server.set_operator(Some(OPERATOR_SID)).await.unwrap();
     let oversized = miocube_types::files::FileReceipt {
         size: 268_435_457,
         ..receipt("ce".repeat(16), b"", "oversized.bin")
@@ -2254,7 +2326,16 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         ));
         finish(task).await;
     }
-    for (bytes, half_close) in [(&b""[..], false), (&b""[..], true), (&b"data"[..], false)] {
+    for (bytes, half_close, failure) in [
+        (&b""[..], false, None),
+        (&b""[..], true, None),
+        (&b"data"[..], false, None),
+        (&b"partial"[..], false, Some(FileError::Paused)),
+        (&b"missing"[..], false, Some(FileError::ResultUnconfirmed)),
+        (&b"rejected"[..], false, Some(FileError::Rejected)),
+        (&b"cancel"[..], false, Some(FileError::Cancelled)),
+        (&b"unsent"[..], false, Some(FileError::NotSent)),
+    ] {
         let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
         let opened = connect_and_call(
             &mut pipe,
@@ -2286,13 +2367,54 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         if half_close {
             tokio::io::AsyncWriteExt::shutdown(&mut pipe).await.unwrap();
         }
+        let LocalApiEvent::FileUploadStarted {
+            stream_id: started,
+            task_id,
+        } = stream_event(&mut pipe).await
+        else {
+            panic!("task identity must be published before the result");
+        };
+        assert_eq!(started, stream_id);
+        let runtime = native.runtime();
+        let tasks = &runtime.files.tasks;
+        assert!(tasks.status_for(&task_id).unwrap().state.active());
+        let saved = receipt(task_id.clone(), bytes, "upload.bin");
+        tasks.finish(&task_id, &failure.map_or_else(|| Ok(saved.clone()), Err));
+        let LocalApiEvent::FileUploadOutcome {
+            stream_id: finished,
+            task_id: reported,
+            outcome,
+        } = stream_event(&mut pipe).await
+        else {
+            panic!("missing upload outcome");
+        };
+        assert_eq!(finished, stream_id);
+        assert_eq!(reported, task_id);
+        match (failure, outcome) {
+            (None, Outcome::Completed { receipt }) => assert_eq!(receipt, saved),
+            (Some(FileError::Paused), Outcome::Paused { detail })
+            | (Some(FileError::ResultUnconfirmed), Outcome::Unconfirmed { detail })
+            | (Some(FileError::Cancelled), Outcome::Cancelled { detail }) => {
+                assert!(!detail.is_empty());
+            }
+            (Some(FileError::Rejected), Outcome::Failed { code, detail })
+            | (Some(FileError::NotSent), Outcome::NotSent { code, detail }) => {
+                assert_eq!(Some(code), failure);
+                assert!(!detail.is_empty());
+            }
+            other => panic!("unexpected upload result: {other:?}"),
+        }
         assert_eq!(stream_closed(&mut pipe, stream_id).await, (None, None));
         finish(task).await;
+        if failure == Some(FileError::Paused) {
+            assert_eq!(
+                tasks.status_for(&task_id).unwrap().state,
+                crate::file_transfer::FileState::Paused
+            );
+        }
+        assert_eq!(host.uploaded.lock().unwrap().pop().unwrap(), bytes);
     }
-    assert_eq!(
-        *host.uploaded.lock().unwrap(),
-        vec![vec![], vec![], b"data".to_vec()]
-    );
+    assert!(host.uploaded.lock().unwrap().is_empty());
 
     let id = "13".repeat(16);
     let expected = receipt(id.clone(), &host.download, "download.bin");
@@ -2371,11 +2493,9 @@ async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() 
         &mut pipe,
         &LocalApiEnvelope {
             request_id: 1,
-            request: Request::SetConfig {
-                alias: Some("saved during shutdown".into()),
-                operator: None,
-                clear_operator: false,
-            },
+            request: Request::SetConfig(ConfigEdit::SetAlias {
+                alias: "saved during shutdown".into(),
+            }),
         },
         WRITE_TIMEOUT,
     )

@@ -516,10 +516,7 @@ impl From<ThroughputSampleDto> for LinkThroughputSample {
             mbps: dto.mbps,
             avg_mb_per_sec: dto.avg_mb_per_sec,
             avg_mbps: dto.avg_mbps,
-            path_kind: dto.path_kind,
-            rtt: dto.rtt_us.map(Duration::from_micros),
-            lost_packets_delta: dto.lost_packets_delta,
-            path_switches: dto.path_switches,
+            observation: dto.observation,
         }
     }
 }
@@ -533,10 +530,7 @@ impl From<ThroughputResultDto> for LinkThroughputResult {
             elapsed_ms: dto.elapsed_ms,
             mb_per_sec: dto.mb_per_sec,
             mbps: dto.mbps,
-            path_kind: dto.path_kind,
-            rtt: dto.rtt_us.map(Duration::from_micros),
-            lost_packets_delta: dto.lost_packets_delta,
-            path_switches: dto.path_switches,
+            observation: dto.observation,
             stop_reason: dto.stop_reason.into(),
             failure: dto.failure.map(Into::into),
             detail: dto.detail,

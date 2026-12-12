@@ -29,7 +29,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite},
-    sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -464,6 +464,22 @@ impl ProxiedViewerSession {
 // Production Session 0 Node Host (`ServiceNodeHost`)
 // =============================================================================
 
+// The reply lane identifies the authenticated Conn #1, not just its PID.
+// Keep the last token per peer to reject replay, without keeping the pipe alive.
+struct ControlThroughput {
+    owner: mpsc::WeakSender<UserControlServerMessage>,
+    token: u64,
+    stop: CancellationToken,
+}
+
+impl ControlThroughput {
+    fn belongs_to(&self, tx: &mpsc::Sender<UserControlServerMessage>) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.same_channel(tx))
+    }
+}
+
 struct ServiceNodeState {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
@@ -475,6 +491,7 @@ struct ServiceNodeState {
     lease: Option<Arc<HostLease>>,
     suspension_task: Option<tokio::task::JoinHandle<()>>,
     throughput_tasks: tokio::task::JoinSet<()>,
+    throughput_runs: HashMap<iroh::EndpointId, ControlThroughput>,
     last_error: Option<String>,
     opening_existing: bool,
     suspended: bool,
@@ -933,6 +950,7 @@ impl ServiceNodeHost {
                 lease: None,
                 suspension_task: None,
                 throughput_tasks: tokio::task::JoinSet::new(),
+                throughput_runs: HashMap::new(),
                 last_error: None,
                 opening_existing: false,
                 suspended: false,
@@ -3320,11 +3338,6 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::StartLinkThroughput { token, peer, mode } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
                     let peer_id = match peer.parse() {
                         Ok(id) => id,
                         Err(err) => {
@@ -3333,7 +3346,6 @@ impl UserControlBackend for ServiceNodeHost {
                             };
                         }
                     };
-                    let peer_str = peer.clone();
                     let host_shutdown = self.shutdown.clone();
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.shutting_down
@@ -3344,60 +3356,89 @@ impl UserControlBackend for ServiceNodeHost {
                             message: "会话已断开，已取消未提交操作".to_owned(),
                         };
                     }
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let run = match client.reserve_link_throughput(peer_id, mode) {
+                        Ok(run) => run,
+                        Err(failure) => {
+                            return UserControlResponse::CodedError {
+                                code: failure.as_str().to_owned(),
+                                message: "该对端已有测速进行中".to_owned(),
+                            };
+                        }
+                    };
+                    guard
+                        .throughput_runs
+                        .retain(|_, run| run.owner.upgrade().is_some());
+                    if let Some(previous) = guard.throughput_runs.get(&peer_id)
+                        && previous.belongs_to(&event_tx)
+                        && token <= previous.token
+                    {
+                        return UserControlResponse::Error {
+                            message: "测速标识已使用".to_owned(),
+                        };
+                    }
+                    guard.throughput_runs.insert(
+                        peer_id,
+                        ControlThroughput {
+                            owner: event_tx.downgrade(),
+                            token,
+                            stop: run.stop_token(),
+                        },
+                    );
                     while guard.throughput_tasks.try_join_next().is_some() {}
+                    // Even an abort before the first poll (e.g. node suspension)
+                    // must give the waiter an explicit disconnect, never silence.
+                    let disconnect = conn_cancel.clone().drop_guard();
                     guard.throughput_tasks.spawn(async move {
-                        let sample_tx = event_tx.clone();
-                        let sample_peer = peer_str.clone();
-                        let sample_cancel = conn_cancel.clone();
-                        let sample_shutdown = host_shutdown.clone();
                         let result = tokio::select! {
                             biased;
-                            _ = host_shutdown.cancelled() => {
-                                client.stop_link_throughput(peer_id);
-                                return;
-                            }
-                            _ = conn_cancel.cancelled() => {
-                                client.stop_link_throughput(peer_id);
-                                return;
-                            }
-                            res = client.run_link_throughput(
-                                peer_id,
-                                mode,
-                                move |sample| {
-                                    if !sample_cancel.is_cancelled()
-                                        && !sample_shutdown.is_cancelled()
-                                    {
-                                        let _ = sample_tx.try_send(UserControlServerMessage::Event {
-                                            event: UserControlEvent::ThroughputSample {
-                                                token,
-                                                peer: sample_peer.clone(),
-                                                sample: ThroughputSampleDto::from(&sample),
-                                            },
-                                        });
-                                    }
-                                },
-                            ) => res,
+                            _ = host_shutdown.cancelled() => return,
+                            _ = conn_cancel.cancelled() => return,
+                            result = run.run(|sample| {
+                                if conn_cancel.is_cancelled() || host_shutdown.is_cancelled() {
+                                    return;
+                                }
+                                let _ = event_tx.try_send(UserControlServerMessage::Event {
+                                    event: UserControlEvent::ThroughputSample {
+                                        token,
+                                        peer: peer.clone(),
+                                        sample: ThroughputSampleDto::from(&sample),
+                                    },
+                                });
+                            }) => result,
+                        };
+                        let finish = UserControlServerMessage::Event {
+                            event: UserControlEvent::ThroughputFinished {
+                                token,
+                                peer,
+                                result: ThroughputResultDto::from(&result),
+                            },
                         };
                         tokio::select! {
                             biased;
                             _ = host_shutdown.cancelled() => {}
                             _ = conn_cancel.cancelled() => {}
-                            _ = event_tx.send(UserControlServerMessage::Event {
-                                event: UserControlEvent::ThroughputFinished {
-                                    token,
-                                    peer: peer_str,
-                                    result: ThroughputResultDto::from(&result),
-                                },
-                            }) => {}
+                            sent = event_tx.send(finish) => {
+                                if sent.is_ok() {
+                                    disconnect.disarm();
+                                }
+                            }
                         }
                     });
                     UserControlResponse::Ok
                 }
-                UserControlRequest::StopLinkThroughput { peer } => {
-                    if let Some(client) = self.active_client()
-                        && let Ok(peer_id) = peer.parse()
+                UserControlRequest::StopLinkThroughput { token, peer } => {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(peer_id) = peer.parse::<iroh::EndpointId>()
+                        && let Some(run) = guard.throughput_runs.get(&peer_id)
+                        && run.token == token
+                        && run.belongs_to(&event_tx)
                     {
-                        client.stop_link_throughput(peer_id);
+                        run.stop.cancel();
                     }
                     UserControlResponse::Ok
                 }
@@ -5572,6 +5613,40 @@ impl Drop for PendingRequestGuard {
     }
 }
 
+// Only samples compete for capacity. The reader owns a permit for the
+// terminal event from before Start is sent, even if the caller stops polling.
+struct ThroughputMailbox {
+    samples: mpsc::Sender<UserControlEvent>,
+    finish: mpsc::OwnedPermit<UserControlEvent>,
+}
+
+#[derive(Default)]
+struct ThroughputEvents {
+    runs: Mutex<HashMap<(String, u64), ThroughputMailbox>>,
+}
+
+impl ThroughputEvents {
+    fn deliver(&self, event: UserControlEvent) {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        match &event {
+            UserControlEvent::ThroughputSample { token, peer, .. } => {
+                if let Some(mailbox) = runs.get(&(peer.clone(), *token)) {
+                    let _ = mailbox.samples.try_send(event);
+                }
+            }
+            UserControlEvent::ThroughputFinished { token, peer, .. } => {
+                if let Some(mailbox) = runs.remove(&(peer.clone(), *token)) {
+                    mailbox.finish.send(event);
+                }
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// Async Control RPC client connecting User Companion to Session 0 over Conn #1.
 #[derive(Clone)]
 pub struct UserControlClient {
@@ -5582,7 +5657,7 @@ pub struct UserControlClient {
     urgent_tx: mpsc::Sender<UserControlEnvelope>,
     tx: mpsc::Sender<UserControlEnvelope>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>>,
-    events_tx: broadcast::Sender<UserControlEvent>,
+    events: Arc<ThroughputEvents>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
 }
@@ -5684,7 +5759,7 @@ impl UserControlClient {
         let (tx, mut rx) = mpsc::channel::<UserControlEnvelope>(MAX_PENDING_USER_RPCS);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (events_tx, _) = broadcast::channel::<UserControlEvent>(USER_CONTROL_EVENT_CAPACITY);
+        let events = Arc::new(ThroughputEvents::default());
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
 
@@ -5721,7 +5796,7 @@ impl UserControlClient {
         let reader_cancel = cancel.clone();
         let reader_closed = Arc::clone(&closed);
         let reader_pending = Arc::clone(&pending);
-        let reader_events = events_tx.clone();
+        let reader_events = events.clone();
         tokio::spawn(async move {
             loop {
                 let raw = tokio::select! {
@@ -5747,17 +5822,18 @@ impl UserControlClient {
                             }
                         }
                         UserControlServerMessage::Event { event } => {
-                            let _ = reader_events.send(event);
+                            reader_events.deliver(event);
                         }
                     }
-                } else if let Ok(ControlMessage::Shutdown { .. }) =
-                    serde_json::from_slice::<ControlMessage>(&raw.1)
-                {
+                } else {
+                    // Shutdown or an undecodable event: no promised finish can
+                    // safely be assumed to still be in flight.
                     break;
                 }
             }
             reader_closed.store(true, Ordering::Release);
             reader_cancel.cancel();
+            reader_events.close();
             let mut map = reader_pending.lock().unwrap_or_else(|e| e.into_inner());
             map.clear();
         });
@@ -5770,7 +5846,7 @@ impl UserControlClient {
             urgent_tx,
             tx,
             pending,
-            events_tx,
+            events,
             closed,
             cancel,
         })
@@ -5827,8 +5903,28 @@ impl UserControlClient {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<UserControlEvent> {
-        self.events_tx.subscribe()
+    /// Register before Start. A closed receiver without a finish means the
+    /// control connection was lost.
+    pub fn subscribe_throughput(
+        &self,
+        peer: &str,
+        token: u64,
+    ) -> Result<mpsc::Receiver<UserControlEvent>, IpcError> {
+        let mut runs = self.events.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            return Err(IpcError::Io(io::ErrorKind::BrokenPipe.into()));
+        }
+        runs.retain(|_, mailbox| !mailbox.samples.is_closed());
+        let key = (peer.to_owned(), token);
+        if runs.contains_key(&key) {
+            return Err(IpcError::ProtocolViolation(
+                "duplicate throughput waiter".into(),
+            ));
+        }
+        let (samples, rx) = mpsc::channel(USER_CONTROL_EVENT_CAPACITY + 1);
+        let finish = samples.clone().try_reserve_owned().expect("new mailbox");
+        runs.insert(key, ThroughputMailbox { samples, finish });
+        Ok(rx)
     }
 
     /// Non-blocking fire-and-forget enqueue for emergency `ForceReleaseDesktopInput`
@@ -5970,6 +6066,7 @@ impl UserControlClient {
     pub fn disconnect(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
+        self.events.close();
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

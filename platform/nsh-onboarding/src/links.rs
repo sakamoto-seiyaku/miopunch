@@ -10,7 +10,8 @@ use std::{
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::host_ipc::{
-    LinkThroughputFailureDto, LinkThroughputStopReasonDto, ThroughputResultDto, ThroughputSampleDto,
+    LinkThroughputFailureDto, LinkThroughputStopReasonDto, ThroughputObservation,
+    ThroughputResultDto, ThroughputSampleDto,
 };
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
@@ -28,13 +29,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(all(feature = "host-runtime", any(windows, test)))]
-use miocube_native::native_client::{LinkLog, LinkThroughputResult, LinkThroughputSample};
 #[cfg(feature = "host-runtime")]
 use miocube_native::{
     management_auth::NetworkAnchor,
     native_client::{EndpointId, MemberAcquisition, MemberLinks, MemberPing},
     protocol_types::node_id,
+};
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+use miocube_native::{
+    native_client::{
+        LinkLog, LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample, NativeClient,
+    },
+    windows_service::user_bridge::UserBridgeCancellationToken as StopToken,
 };
 use nsh_core::{
     element::{AnyElement, dynamic, each, when},
@@ -88,6 +94,7 @@ struct Ping {
 enum Throughput {
     Running {
         run_id: u64,
+        stopping: bool,
         mode: LinkThroughputMode,
         latest: Option<ThroughputSampleDto>,
     },
@@ -144,6 +151,7 @@ impl Snapshot {
             node_id(peer),
             Throughput::Running {
                 run_id,
+                stopping: false,
                 mode,
                 latest: None,
             },
@@ -183,33 +191,58 @@ impl Snapshot {
         run_id: u64,
         result: LinkThroughputResult,
     ) {
-        if self.contains(network, peer) && self.throughput_run_id(node_id(peer)) == Some(run_id) {
-            self.throughput.insert(
-                node_id(peer),
-                Throughput::Finished(ThroughputResultDto::from(&result)),
-            );
+        if self.contains(network, peer)
+            && let Some(probe) = self.throughput.get_mut(&node_id(peer))
+            && let Throughput::Running {
+                run_id: current,
+                mode,
+                latest,
+                stopping,
+            } = probe
+            && *current == run_id
+        {
+            // Never attribute another mode's counters to the stopped probe.
+            *probe = if *mode == result.mode {
+                Throughput::Finished(ThroughputResultDto::from(&result))
+            } else {
+                Throughput::Stopped {
+                    mode: *mode,
+                    latest: latest.take(),
+                    interrupted: !*stopping,
+                }
+            };
         }
     }
 
     #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn cancel_throughput(&mut self, network: NetworkAnchor, peer: EndpointId) -> bool {
         if self.contains(network, peer)
-            && let Some(Throughput::Running { mode, latest, .. }) =
-                self.throughput.get(&node_id(peer))
+            && let Some(Throughput::Running { stopping, .. }) =
+                self.throughput.get_mut(&node_id(peer))
         {
-            let mode = *mode;
-            let latest = latest.clone();
-            self.throughput.insert(
-                node_id(peer),
-                Throughput::Stopped {
-                    mode,
-                    latest,
-                    interrupted: false,
-                },
-            );
+            *stopping = true;
             return true;
         }
         false
+    }
+
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
+    fn interrupt_throughput(&mut self, peer: EndpointId, run_id: u64) {
+        if let Some(probe) = self.throughput.get_mut(&node_id(peer))
+            && let Throughput::Running {
+                run_id: active,
+                mode,
+                latest,
+                ..
+            } = probe
+            && *active == run_id
+        {
+            *probe = Throughput::Stopped {
+                mode: *mode,
+                latest: latest.take(),
+                interrupted: true,
+            };
+        }
     }
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -539,20 +572,7 @@ pub(crate) struct Controller {
 struct ThroughputTask {
     run_id: u64,
     handle: AbortHandle,
-    stop: Option<Box<dyn Fn() + Send + Sync>>,
-}
-
-#[cfg(all(feature = "host-runtime", any(windows, test)))]
-impl ThroughputTask {
-    fn cancel(&self, abort: bool) {
-        if let Some(stop) = &self.stop {
-            stop();
-            if !abort {
-                return;
-            }
-        }
-        self.handle.abort();
-    }
+    stop: StopToken,
 }
 
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
@@ -610,22 +630,9 @@ impl Controller {
     #[cfg(any(windows, test))]
     pub(crate) fn disconnect_probes(&mut self, view: &mut Snapshot) {
         for (peer, task) in std::mem::take(&mut self.throughput_tasks) {
-            task.cancel(true);
-            let run_id = task.run_id;
-            if let Some(probe) = view.throughput.get_mut(&node_id(peer))
-                && let Throughput::Running {
-                    run_id: active,
-                    mode,
-                    latest,
-                } = probe
-                && *active == run_id
-            {
-                *probe = Throughput::Stopped {
-                    mode: *mode,
-                    latest: latest.take(),
-                    interrupted: true,
-                };
-            }
+            task.stop.cancel();
+            task.handle.abort();
+            view.interrupt_throughput(peer, task.run_id);
         }
         for (peer, (run_id, handle)) in std::mem::take(&mut self.running) {
             handle.abort();
@@ -661,7 +668,7 @@ impl Controller {
         self.throughput_tasks.retain(|peer, task| {
             let active = view.throughput_run_id(node_id(*peer)) == Some(task.run_id);
             if !active && !task.handle.is_finished() {
-                task.cancel(true);
+                task.stop.cancel();
             }
             active
         });
@@ -750,14 +757,36 @@ impl Controller {
     }
 
     #[cfg(any(windows, test))]
+    pub(crate) fn start_native_throughput(
+        &mut self,
+        view: Arc<Mutex<node::Snapshot>>,
+        network: NetworkAnchor,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+        client: &NativeClient,
+    ) {
+        self.start_throughput(view, network, peer, mode, |_, reporter| {
+            let run = client.reserve_link_throughput(peer, mode)?;
+            let stop = run.stop_token();
+            Ok((stop, async move {
+                let result = run
+                    .run(|sample| {
+                        reporter.sample(sample);
+                    })
+                    .await;
+                Some(result)
+            }))
+        });
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn start_throughput<Fut>(
         &mut self,
         view: Arc<Mutex<node::Snapshot>>,
         network: NetworkAnchor,
         peer: EndpointId,
         mode: LinkThroughputMode,
-        run: impl FnOnce(u64, ThroughputReporter) -> Fut,
-        stop: Option<Box<dyn Fn() + Send + Sync>>,
+        reserve: impl FnOnce(u64, ThroughputReporter) -> Result<(StopToken, Fut), LinkThroughputFailure>,
     ) where
         Fut: Future<Output = Option<LinkThroughputResult>> + Send + 'static,
     {
@@ -777,15 +806,29 @@ impl Controller {
             peer,
             run_id,
         };
-        let future = run(run_id, reporter.clone());
-        let handle = self.tasks.spawn(async move {
-            if let Some(result) = future.await {
+        let (stop, future) = match reserve(run_id, reporter.clone()) {
+            Ok(run) => run,
+            Err(failure) => {
                 reporter
                     .view
                     .lock()
                     .expect("onboarding view state")
                     .links
-                    .finish_throughput(network, peer, run_id, result);
+                    .finish_throughput(
+                        network,
+                        peer,
+                        run_id,
+                        LinkThroughputResult::failed(mode, failure),
+                    );
+                return;
+            }
+        };
+        let handle = self.tasks.spawn(async move {
+            let result = future.await;
+            let mut state = reporter.view.lock().expect("onboarding view state");
+            match result {
+                Some(result) => state.links.finish_throughput(network, peer, run_id, result),
+                None => state.links.interrupt_throughput(peer, run_id),
             }
         });
         let task = ThroughputTask {
@@ -794,7 +837,7 @@ impl Controller {
             stop,
         };
         if let Some(previous) = self.throughput_tasks.insert(peer, task) {
-            previous.cancel(true);
+            previous.stop.cancel();
         }
     }
 
@@ -804,20 +847,15 @@ impl Controller {
         view: &Mutex<node::Snapshot>,
         network: NetworkAnchor,
         peer: EndpointId,
-    ) -> bool {
-        if !view
-            .lock()
-            .expect("onboarding view state")
-            .links
-            .cancel_throughput(network, peer)
+    ) {
+        let mut state = view.lock().expect("onboarding view state");
+        if let Some(task) = self.throughput_tasks.get(&peer)
+            && state.links.throughput_run_id(node_id(peer)) == Some(task.run_id)
+            && state.links.cancel_throughput(network, peer)
         {
-            return false;
+            // Stop is a request. Only the matching finish or disconnect settles it.
+            task.stop.cancel();
         }
-        if let Some(task) = self.throughput_tasks.remove(&peer) {
-            // Let an in-process probe write its final log.
-            task.cancel(false);
-        }
-        true
     }
 
     #[cfg(any(windows, target_os = "android", test))]
@@ -1391,23 +1429,57 @@ fn throughput_path_tag(kind: Option<MemberPathKind>) -> &'static str {
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-fn format_sample_detail(sample: &ThroughputSampleDto) -> String {
-    let path = throughput_path_tag(sample.path_kind);
-    let rtt = sample
-        .rtt_us
-        .map(|us| format!(" · RTT {}", format_rtt_us(us)))
-        .unwrap_or_default();
-    let switches = if sample.path_switches > 0 {
-        format!(" · 切路 {} 次", sample.path_switches)
+fn format_throughput_detail(
+    mb_per_sec: f64,
+    mbps: f64,
+    elapsed_ms: u64,
+    bytes: u64,
+    observation: Option<ThroughputObservation>,
+) -> String {
+    let received = if bytes < 1_000_000 {
+        format!("{bytes} B")
     } else {
-        String::new()
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
     };
-    format!(
-        "{:.1} MB/s ({:.1} Mb/s) · 路径 {path}{rtt} · 丢包 +{} · {:.0}s{switches}",
+    let rate = format!(
+        "{mb_per_sec:.1} MB/s ({mbps:.1} Mb/s) · {:.1}s · {received}",
+        elapsed_ms as f64 / 1000.0,
+    );
+    match observation {
+        None => rate,
+        Some(ThroughputObservation::RawTcp) => format!("{rate} · TCP 直连基线"),
+        Some(ThroughputObservation::MemberChannel {
+            path_kind,
+            rtt_us,
+            lost_packets_delta,
+            congestion_events_delta,
+            path_switches,
+            current_consecutive_pto,
+            peak_consecutive_pto,
+        }) => {
+            let path = throughput_path_tag(path_kind);
+            let rtt = rtt_us.map_or_else(|| "—".into(), format_rtt_us);
+            let delta = |n: Option<u64>| n.map_or_else(|| "—".to_owned(), |n| format!("+{n}"));
+            let gauge = |n: Option<u32>| n.map_or_else(|| "—".to_owned(), |n| n.to_string());
+            format!(
+                "{rate} · QUIC 会话（{path}） · RTT {rtt} · 丢包 {} · 拥塞 {} · 切路 {path_switches} 次 · 连续 PTO {}（峰值 {}）",
+                delta(lost_packets_delta),
+                delta(congestion_events_delta),
+                gauge(current_consecutive_pto),
+                gauge(peak_consecutive_pto),
+            )
+        }
+    }
+}
+
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+fn format_sample_detail(sample: &ThroughputSampleDto) -> String {
+    format_throughput_detail(
         sample.mb_per_sec,
         sample.mbps,
-        sample.lost_packets_delta,
-        sample.elapsed_ms as f64 / 1000.0,
+        sample.elapsed_ms,
+        sample.total_bytes,
+        Some(sample.observation),
     )
 }
 
@@ -1415,6 +1487,11 @@ fn format_sample_detail(sample: &ThroughputSampleDto) -> String {
 fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
     use LinkThroughputFailureDto as Failure;
     match state.throughput.get(&peer) {
+        Some(Throughput::Running {
+            mode,
+            stopping: true,
+            ..
+        }) => format!("正在停止测速({})…", throughput_label(*mode)),
         Some(Throughput::Running {
             mode, latest: None, ..
         }) => format!("测速中({})…", throughput_label(*mode)),
@@ -1465,30 +1542,20 @@ fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
                     });
                 format!("测速({label})失败：{reason}")
             } else {
-                let path = throughput_path_tag(result.path_kind);
-                let rtt = result
-                    .rtt_us
-                    .map(|us| format!(" · RTT {}", format_rtt_us(us)))
-                    .unwrap_or_default();
-                let switches = if result.path_switches > 0 {
-                    format!(" · 切路 {} 次", result.path_switches)
-                } else {
-                    String::new()
-                };
+                let detail = format_throughput_detail(
+                    result.mb_per_sec,
+                    result.mbps,
+                    result.elapsed_ms,
+                    result.bytes,
+                    result.observation,
+                );
                 let stop_suffix = match result.stop_reason {
                     LinkThroughputStopReasonDto::SafetyCapReached => " · 达 5 分钟上限",
                     LinkThroughputStopReasonDto::ManualStop => " · 已手动停止",
                     LinkThroughputStopReasonDto::Completed
                     | LinkThroughputStopReasonDto::Failed => "",
                 };
-                format!(
-                    "测速({label})：{:.1} MB/s ({:.1} Mb/s) · 路径 {path}{rtt} · 丢包 +{} · {:.1}s · {:.0} MB{switches}{stop_suffix}",
-                    result.mb_per_sec,
-                    result.mbps,
-                    result.lost_packets_delta,
-                    result.elapsed_ms as f64 / 1000.0,
-                    result.bytes as f64 / 1_000_000.0,
-                )
+                format!("测速({label})：{detail}{stop_suffix}")
             }
         }
         None => String::new(),
@@ -1830,6 +1897,201 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_stop_before_first_poll_keeps_the_ui_slot_until_finish() {
+        use miocube_native::resources::{ResourceConfig, ResourceTable};
+
+        let base =
+            std::env::temp_dir().join(format!("miocube-stop-before-poll-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let client = NativeClient::create_with_resources(
+            base.join("node"),
+            std::net::Ipv4Addr::LOCALHOST,
+            ResourceConfig::with_defaults(ResourceTable {
+                revision: 2,
+                resources: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let network = test_network(0);
+        let peer = test_peer(1);
+        let mode = LinkThroughputMode::Channel1;
+        let view = Arc::new(Mutex::new(node::Snapshot::default()));
+        let mut controller = Controller::default();
+        let links = make_links(network, peer, None);
+        view.lock()
+            .unwrap()
+            .links
+            .refresh(1, Some(links.clone()), None);
+
+        // No yield between admission, Stop, refresh, and the second click.
+        controller.start_native_throughput(view.clone(), network, peer, mode, &client);
+        let first = controller.throughput_tasks[&peer].run_id;
+        let old_stop = controller.throughput_tasks[&peer].stop.clone();
+        assert!(matches!(
+            client.reserve_link_throughput(peer, mode),
+            Err(LinkThroughputFailure::Busy)
+        ));
+        controller.stop_throughput(&view, network, peer);
+        assert!(old_stop.is_cancelled());
+        controller.refresh(&mut view.lock().unwrap().links, 2, Some(links));
+        controller.start_native_throughput(view.clone(), network, peer, mode, &client);
+        assert_eq!(controller.throughput_tasks[&peer].run_id, first);
+        assert_eq!(
+            view.lock().unwrap().links.throughput_run_id(node_id(peer)),
+            Some(first)
+        );
+        controller.tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            view.lock().unwrap().links.throughput.get(&node_id(peer)),
+            Some(Throughput::Finished(result))
+                if result.stop_reason == LinkThroughputStopReasonDto::ManualStop
+                    && result.bytes == 0 && result.failure.is_none()
+        ));
+
+        controller.start_native_throughput(view.clone(), network, peer, mode, &client);
+        old_stop.cancel();
+        let next = &controller.throughput_tasks[&peer];
+        assert_ne!(next.run_id, first);
+        assert!(!next.stop.is_cancelled());
+        controller.stop_throughput(&view, network, peer);
+        controller.tasks.join_next().await.unwrap().unwrap();
+        assert!(!view.lock().unwrap().links.throughput_running(node_id(peer)));
+        client.close().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn companion_latches_stop_and_settles_even_when_finish_precedes_start_reply() {
+        use miocube_native::windows_service::{
+            ipc::{
+                ControlMessage, IPC_VERSION, WRITE_TIMEOUT, read_raw_frame,
+                write_control_with_timeout, write_json_frame_with_timeout,
+            },
+            user_bridge::UserControlClient,
+        };
+        use miocube_types::host_ipc::{
+            USER_CONTROL_EVENT_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
+            UserControlResponse, UserControlServerMessage as Message,
+        };
+
+        let (io, mut wire) = tokio::io::duplex(16 * 1024);
+        write_control_with_timeout(
+            &mut wire,
+            &ControlMessage::Welcome {
+                service_name: "MioCubeProbe".into(),
+                service_pid: std::process::id(),
+                active_console_session: Some(1),
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let control = Arc::new(UserControlClient::connect_stream(io, 101, 1).await.unwrap());
+        read_raw_frame(&mut wire).await.unwrap(); // Hello
+        let network = test_network(0);
+        let peer = test_peer(1);
+        let mode = LinkThroughputMode::RawTcp1;
+        let view = Arc::new(Mutex::new(node::Snapshot::default()));
+        view.lock()
+            .unwrap()
+            .links
+            .refresh(1, Some(make_links(network, peer, None)), None);
+        let mut controller = Controller::default();
+        let ack = |request_id| Message::Response {
+            request_id,
+            result: UserControlResponse::Ok,
+        };
+        let limit = Duration::from_secs(2);
+        for early_finish in [false, true] {
+            node::backend::start_ipc_throughput(
+                &mut controller,
+                control.clone(),
+                view.clone(),
+                network,
+                peer,
+                mode,
+            );
+            let token = controller.throughput_tasks[&peer].run_id;
+            controller.stop_throughput(&view, network, peer);
+            let frame = tokio::time::timeout(limit, read_raw_frame(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            let start: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+            assert!(matches!(
+                start.request,
+                UserControlRequest::StartLinkThroughput { token: id, peer: target, .. }
+                    if id == token && target == peer.to_string()
+            ));
+            if !early_finish {
+                write_json_frame_with_timeout(&mut wire, &ack(start.request_id), limit)
+                    .await
+                    .unwrap();
+                let frame = tokio::time::timeout(limit, read_raw_frame(&mut wire))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let stop: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+                assert!(matches!(
+                    stop.request,
+                    UserControlRequest::StopLinkThroughput { token: id, peer: target }
+                        if id == token && target == peer.to_string()
+                ));
+                write_json_frame_with_timeout(&mut wire, &ack(stop.request_id), limit)
+                    .await
+                    .unwrap();
+            }
+            assert!(view.lock().unwrap().links.throughput_running(node_id(peer)));
+            let result = ThroughputResultDto {
+                mode,
+                streams: 1,
+                bytes: 42_000,
+                elapsed_ms: 42,
+                mb_per_sec: 1.0,
+                mbps: 8.0,
+                observation: Some(ThroughputObservation::RawTcp),
+                stop_reason: LinkThroughputStopReasonDto::ManualStop,
+                failure: None,
+                detail: None,
+            };
+            let finish = |token| Message::Event {
+                event: UserControlEvent::ThroughputFinished {
+                    token,
+                    peer: peer.to_string(),
+                    result: result.clone(),
+                },
+            };
+            write_json_frame_with_timeout(&mut wire, &finish(token), limit)
+                .await
+                .unwrap();
+            if early_finish {
+                // Hold the consumer inside Start while the pipe reader processes
+                // the finish and more than a full window of unrelated events.
+                for later in 1..=USER_CONTROL_EVENT_CAPACITY + 1 {
+                    write_json_frame_with_timeout(&mut wire, &finish(token + later as u64), limit)
+                        .await
+                        .unwrap();
+                }
+                write_json_frame_with_timeout(&mut wire, &ack(start.request_id), limit)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(limit, controller.tasks.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                view.lock().unwrap().links.throughput.get(&node_id(peer)),
+                Some(Throughput::Finished(actual)) if *actual == result
+            ));
+            assert!(!control.is_closed());
+        }
+    }
+
+    #[tokio::test]
     async fn control_disconnect_settles_and_cancels_the_throughput_subscription() {
         let network = test_network(0);
         let peer = test_peer(1);
@@ -1843,7 +2105,7 @@ pub(crate) mod tests {
             ThroughputTask {
                 run_id: 7,
                 handle,
-                stop: None,
+                stop: StopToken::new(),
             },
         );
 

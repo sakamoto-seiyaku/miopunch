@@ -1644,6 +1644,19 @@ impl Drop for ReceiveOwner {
     }
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+impl crate::native_client::NativeClient {
+    pub fn test_fail_file_settlement(&self, operation: &'static str) {
+        self.runtime().files.journal.probe().fail = Some(operation);
+    }
+
+    pub fn test_file_settlement(&self) -> (Option<(String, &'static str)>, usize) {
+        let runtime = self.runtime();
+        let probe = runtime.files.journal.probe();
+        (probe.diagnostic.clone(), probe.source_opens)
+    }
+}
+
 impl NativeFiles {
     pub fn open(
         gate: crate::admission_gate::AdmissionGate,
@@ -1684,6 +1697,7 @@ impl NativeFiles {
                     (Some(location.path().to_owned()), false)
                 }
                 journal::Record::Saved { location, .. } => (Some(location.0.clone()), false),
+                journal::Record::Sent(_) => (None, false),
                 journal::Record::Cleared {
                     staging: Some((_, location)),
                     ..
@@ -2606,7 +2620,7 @@ impl NativeFiles {
             durable: AtomicBool::new(resume),
             commit_possible: AtomicBool::new(retained.commit_possible),
         };
-        let mut result = {
+        let result = {
             let work = file_transfer::run_send(
                 &self.tasks,
                 &retained.offer,
@@ -2632,13 +2646,29 @@ impl NativeFiles {
             }
         };
         retained.commit_possible = journal.commit_possible.load(Ordering::Acquire);
-        match self.tasks.after_send(
-            &retained.offer,
-            self.stopped.load(Ordering::Acquire),
-            journal.durable.load(Ordering::Acquire),
-            retained.commit_possible,
-            &mut result,
-        )? {
+        let durable = journal.durable.load(Ordering::Acquire);
+        self.settle_send(retained, durable, result).await
+    }
+
+    async fn settle_send(
+        &self,
+        retained: RetainedSend,
+        durable: bool,
+        mut result: Result<FileReceipt, FileError>,
+    ) -> Result<FileReceipt, FileError> {
+        let id = retained.offer.id.clone();
+        match self
+            .tasks
+            .after_send(
+                &retained.offer,
+                self.stopped.load(Ordering::Acquire),
+                durable,
+                retained.commit_possible,
+                &mut result,
+                &self.journal,
+            )
+            .await?
+        {
             file_transfer::AfterSend::Keep(checkpoint) => {
                 if let Some(checkpoint) = checkpoint {
                     self.journal.write(journal::Record::Send {
@@ -2649,7 +2679,7 @@ impl NativeFiles {
                 self.paused_sends.lock().unwrap().insert(id, retained);
             }
             file_transfer::AfterSend::Remove => self.journal.remove(&id)?,
-            file_transfer::AfterSend::Untracked => {}
+            file_transfer::AfterSend::Done => {}
         }
         result
     }
@@ -2719,6 +2749,10 @@ impl NativeFiles {
         retained: &mut RetainedSend,
         recovery: SendRecovery,
     ) -> Result<(), FileError> {
+        #[cfg(feature = "nat-lab-test-hooks")]
+        {
+            self.journal.probe().source_opens += 1;
+        }
         let recovery = match recovery {
             SendRecovery::Original if retained.source.is_none() => {
                 let path = retained
@@ -2846,8 +2880,8 @@ impl NativeFiles {
                     )
                     .await;
                 let keep = match outcome {
-                    file_transfer::ContinueFrom::Settled(result) => {
-                        let result = service.journal.remove(&id).and(result);
+                    file_transfer::ContinueFrom::Finish(result) => {
+                        let result = service.settle_send(retained, true, result).await;
                         if let Some(status) =
                             service
                                 .tasks

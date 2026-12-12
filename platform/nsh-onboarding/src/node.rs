@@ -222,62 +222,30 @@ impl PartialEq for OneShotSecret {
     }
 }
 
-#[cfg(target_os = "android")]
-pub(crate) use crate::android_bridge::{
-    AndroidHostState, DownloadExportStage, DownloadExportState,
-};
-
-// The bridge types are Android-only; these fixtures exercise the same UI matches on host.
-#[cfg(all(test, not(target_os = "android")))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AndroidHostState {
-    Running,
-    Starting,
-    Stopping,
-    Stopped,
-    Failed(String),
-}
+#[cfg(any(test, all(target_os = "android", feature = "host-runtime")))]
+use crate::android_bridge::AndroidHostSnapshot;
 #[cfg(any(target_os = "android", test))]
-impl Default for AndroidHostState {
-    fn default() -> Self {
-        Self::Stopped
-    }
-}
+pub(crate) use crate::android_bridge::AndroidHostState;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use crate::android_bridge::downloads::{DownloadExportStage, DownloadExportState};
 
-#[cfg(all(test, not(target_os = "android")))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DownloadExportStage {
-    ReadSource,
-    Reserve,
-    Copy,
-    Publish,
-    Journal,
-}
+// lib.rs only mounts the Android bridge on Android and in tests. Type-check
+// the same worker in desktop library builds, without linking JNI.
+#[cfg(not(any(target_os = "android", test)))]
+#[path = "android_bridge/downloads.rs"]
+#[allow(dead_code)]
+mod downloads;
 
-#[cfg(all(test, not(target_os = "android")))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum DownloadExportState {
-    PrivateReceived,
-    Reserved {
-        pending_uri: String,
-        candidate_name: String,
-    },
-    Copied {
-        pending_uri: String,
-        candidate_name: String,
-        bytes: u64,
-    },
-    Published {
-        uri: String,
-        display_name: String,
-        relative_path: String,
-    },
-    Failed {
-        stage: DownloadExportStage,
-        error: String,
-        pending_uri: Option<String>,
-        cleanup_attempted: bool,
-    },
+// A slow preference read must neither block lease observation nor overwrite
+// a setting the user has since changed.
+#[cfg(any(test, all(target_os = "android", feature = "host-runtime")))]
+pub(crate) async fn read_android_boot(
+    state: Arc<Mutex<Snapshot>>,
+    read: impl Future<Output = Result<bool, String>>,
+) {
+    let boot = read.await;
+    let mut state = state.lock().expect("onboarding view state");
+    state.auto_start_on_boot.get_or_insert(boot);
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -289,7 +257,9 @@ pub struct Snapshot {
     pub(crate) android_host_state: AndroidHostState,
     #[cfg(any(target_os = "android", test))]
     pub(crate) android_host_attached: bool,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) android_host_generation: i64,
+    #[cfg(any(target_os = "android", test))]
     pub(crate) android_has_identity: bool,
     #[cfg(any(target_os = "android", test))]
     pub(crate) auto_start_on_boot: Option<Result<bool, String>>,
@@ -337,6 +307,38 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(any(test, all(target_os = "android", feature = "host-runtime")))]
+    pub(crate) fn apply_android_host<C>(
+        &mut self,
+        host: &AndroidHostSnapshot<C>,
+        has_identity: bool,
+        pairing: bool,
+    ) {
+        if self.android_host_attached && self.android_host_generation != host.generation {
+            *self = Self {
+                auto_start_on_boot: self.auto_start_on_boot.take(),
+                auto_start_write_error: self.auto_start_write_error.take(),
+                ..Self::default()
+            };
+        }
+        self.android_host_generation = host.generation;
+        self.android_host_state = host.phase.clone();
+        self.android_has_identity = has_identity;
+        self.android_host_attached = host.client.is_some();
+        if pairing || self.android_host_attached {
+            return;
+        }
+        self.network_paused = host.phase == AndroidHostState::Stopped && has_identity;
+        self.stage = match host.phase {
+            AndroidHostState::Starting => Stage::Starting,
+            AndroidHostState::Stopped if !has_identity => Stage::New,
+            AndroidHostState::Stopped
+            | AndroidHostState::Stopping
+            | AndroidHostState::Failed(_) => Stage::Down,
+            AndroidHostState::Running => unreachable!("running lease without client"),
+        };
+    }
+
     pub(crate) fn desktop_exit_blocker(&self) -> Option<&'static str> {
         if !self.runtime_mode.is_service_attached() {
             return None;

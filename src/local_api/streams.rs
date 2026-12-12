@@ -347,8 +347,9 @@ enum Resource {
     Upload(Upload),
     SendingFile {
         owner: NativeStream,
-        total: u64,
+        offer: file_transfer::FileOffer,
         reported: Option<u64>,
+        outcome: Option<LocalApiUploadOutcome>,
         _host_file: Option<HostFile>,
     },
     Download(Download),
@@ -358,6 +359,51 @@ enum Output {
     Bytes(Vec<u8>),
     Progress { completed: u64, total: u64 },
     Complete(Option<i32>),
+}
+
+fn upload_outcome(
+    task: file_transfer::FileTaskStatus,
+    offer: &file_transfer::FileOffer,
+) -> LocalApiUploadOutcome {
+    use LocalApiUploadOutcome as Outcome;
+
+    match (task.state, task.error) {
+        (FileState::Complete, _) => match task
+            .receipt
+            .and_then(|receipt| file_transfer::SendError::receipt(offer, receipt).ok())
+        {
+            Some(receipt) => Outcome::Completed { receipt },
+            _ => Outcome::Unconfirmed {
+                detail: "No matching save receipt for this upload.".into(),
+            },
+        },
+        (FileState::Paused, reason) => Outcome::Paused {
+            detail: reason.map_or_else(
+                || "Transfer paused. Resume the original task.".into(),
+                |error| error.to_string(),
+            ),
+        },
+        (FileState::Cancelled, _) => Outcome::Cancelled {
+            detail: "Transfer cancelled.".into(),
+        },
+        (FileState::NotSent, reason) => {
+            let code = reason.unwrap_or(FileError::NotSent);
+            Outcome::NotSent {
+                code,
+                detail: code.to_string(),
+            }
+        }
+        (FileState::Failed, Some(code)) => Outcome::Failed {
+            code,
+            detail: code.to_string(),
+        },
+        (FileState::ResultUnconfirmed, _) => Outcome::Unconfirmed {
+            detail: "Save not confirmed. Check the original task before sending again.".into(),
+        },
+        _ => Outcome::Unconfirmed {
+            detail: "No definitive transfer result available.".into(),
+        },
+    }
 }
 
 impl Resource {
@@ -401,31 +447,27 @@ impl Resource {
             }
             Self::SendingFile {
                 owner,
-                total,
+                offer,
                 reported,
+                outcome,
                 ..
             } => loop {
                 let runtime = owner.client.runtime();
-                let task = runtime
-                    .files
-                    .tasks
-                    .status_for(owner.id())
-                    .ok_or_else(|| error(Code::NotFound, "file transfer task disappeared"))?;
-                if task.state == FileState::Complete {
-                    owner.disarm();
+                let Some(task) = runtime.files.tasks.status_for(owner.id()) else {
+                    *outcome = Some(LocalApiUploadOutcome::Unconfirmed {
+                        detail: "File transfer task disappeared.".into(),
+                    });
                     return Ok(Output::Complete(None));
-                }
+                };
                 if !task.state.active() {
-                    return Err(error(
-                        Code::Conflict,
-                        "the receiver did not complete the file transfer",
-                    ));
+                    *outcome = Some(upload_outcome(task, offer));
+                    return Ok(Output::Complete(None));
                 }
                 if *reported != Some(task.bytes) {
                     *reported = Some(task.bytes);
                     return Ok(Output::Progress {
                         completed: task.bytes,
-                        total: *total,
+                        total: offer.size,
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -529,9 +571,17 @@ impl Resource {
             (id, None)
         };
         *self = Self::SendingFile {
-            owner: NativeStream::new(client.clone(), id, NativeKind::File),
-            total: upload.size,
+            owner: NativeStream::new(client.clone(), id.clone(), NativeKind::File),
+            offer: file_transfer::FileOffer {
+                id,
+                name: std::mem::take(&mut upload.name),
+                size: upload.size,
+                sha256: std::mem::take(&mut upload.expected),
+                selected_destination: false,
+                tree_entries: None,
+            },
             reported: None,
+            outcome: None,
             _host_file: host_file,
         };
         Ok(())
@@ -974,7 +1024,19 @@ impl LocalApiServer {
                 }
                 _ => None,
             };
+            let mut announced = false;
             loop {
+                if !announced && let Resource::SendingFile { owner, .. } = &resource {
+                    send_event(
+                        stream,
+                        LocalApiEvent::FileUploadStarted {
+                            stream_id,
+                            task_id: owner.id().to_owned(),
+                        },
+                    )
+                    .await?;
+                    announced = true;
+                }
                 tokio::select! {
                     biased;
                     _ = active.cancel.cancelled() => return Ok(StreamEnd::error(Code::Cancelled)),
@@ -1086,12 +1148,34 @@ impl LocalApiServer {
             result = pump => result,
         };
         let graceful = matches!(&result, Ok(StreamEnd::Closed { error: None, .. }));
+        let upload = match &mut resource {
+            Resource::SendingFile { owner, outcome, .. } => {
+                let task_id = owner.id().to_owned();
+                // Do not cancel a paused task or discard its retained source.
+                if outcome.is_some() {
+                    owner.disarm();
+                }
+                Some(LocalApiEvent::FileUploadOutcome {
+                    stream_id,
+                    task_id,
+                    outcome: outcome
+                        .take()
+                        .unwrap_or_else(|| LocalApiUploadOutcome::Unconfirmed {
+                            detail: "Stream stopped before the transfer result was known.".into(),
+                        }),
+                })
+            }
+            _ => None,
+        };
         resource.stop(graceful).await;
         drop(resource);
         drop(lease);
         match result? {
             StreamEnd::Disconnect => Ok(()),
             StreamEnd::Closed { error, exit_code } => {
+                if let Some(event) = upload {
+                    send_event(stream, event).await?;
+                }
                 send_event(
                     stream,
                     LocalApiEvent::StreamClosed {

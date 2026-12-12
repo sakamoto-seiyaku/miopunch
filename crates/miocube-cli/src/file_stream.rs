@@ -6,21 +6,21 @@ use std::{
 };
 
 use miocube_core::file_transfer::{
-    FileFuture, FileSource, MAX_BASENAME, is_basename, source_digest,
+    FileFuture, FileOffer, FileSource, MAX_BASENAME, SendError, is_basename, source_digest,
 };
 use miocube_native::local_frame::MAX_FRAME_BYTES;
 use miocube_types::{
     files::{FileError, FileReceipt},
     host_ipc::{
-        LocalApiAdminResult, LocalApiResponse, LocalApiStreamSpec, RecoveryExportOrigin,
-        RecoveryPassphrase,
+        LocalApiAdminResult, LocalApiEvent, LocalApiResponse, LocalApiStreamSpec,
+        LocalApiUploadOutcome, RecoveryExportOrigin, RecoveryPassphrase,
     },
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::{
-    output::{CliError, Output, Result},
+    output::{CliError, Output, Result, UploadReport, UploadResult},
     transport::{StreamFrame, StreamReader, open_stream},
     tty::read_passphrase_masked,
 };
@@ -436,6 +436,7 @@ impl Upload {
         connection: impl AsyncRead + AsyncWrite + Unpin,
         peer: &str,
         output: &mut Output<'_>,
+        report: &mut UploadReport<'_>,
     ) -> Result<()> {
         let sha256_hex = source_digest(&mut self.file, self.size)
             .await
@@ -445,10 +446,20 @@ impl Upload {
             peer: peer.to_owned(),
             relative_name: self.name.clone(),
             total_bytes: self.size,
-            sha256_hex,
+            sha256_hex: sha256_hex.clone(),
         };
-        let (mut reader, mut writer, _) =
-            open_stream(connection, spec, |event| output.event(event)).await?;
+        // Opening can immediately start an empty file. Record uncertainty
+        // outside the cancellable future before sending the request.
+        report.result = UploadResult::Transfer(LocalApiUploadOutcome::Unconfirmed {
+            detail: "Upload interrupted. Check file ls before sending again.".into(),
+        });
+        let (mut reader, mut writer, receipt) =
+            open_stream(connection, spec, |event| output.event(event))
+                .await
+                .inspect_err(|error| report.open_error(error))?;
+        if receipt.is_some() {
+            return Err(CliError::failed("unexpected receipt before upload"));
+        }
         let upload = async {
             let mut remaining = self.size;
             let mut buffer = vec![0; CHUNK_BYTES];
@@ -467,8 +478,43 @@ impl Upload {
         let completion = async {
             loop {
                 match reader.next().await? {
+                    StreamFrame::Event(LocalApiEvent::FileUploadStarted { task_id, .. }) => {
+                        if task_id.is_empty() || report.task_id.is_some() {
+                            return Err(CliError::failed("invalid upload task identity"));
+                        }
+                        report.task_id = Some(task_id);
+                    }
+                    StreamFrame::Event(LocalApiEvent::FileUploadOutcome {
+                        task_id,
+                        outcome,
+                        ..
+                    }) => {
+                        if report.task_id.as_ref() != Some(&task_id) {
+                            return Err(CliError::failed("upload task ID does not match"));
+                        }
+                        if let LocalApiUploadOutcome::Completed { receipt } = &outcome {
+                            let offer = FileOffer {
+                                id: task_id,
+                                name: self.name.clone(),
+                                size: self.size,
+                                sha256: sha256_hex,
+                                selected_destination: false,
+                                tree_entries: None,
+                            };
+                            SendError::receipt(&offer, receipt.clone()).map_err(|_| {
+                                CliError::failed("save receipt does not match upload")
+                            })?;
+                        }
+                        report.result = UploadResult::Transfer(outcome);
+                        // Drain the lifecycle close without letting a lost close
+                        // erase a result the host has already confirmed.
+                        let _ = reader.next().await;
+                        return Ok(());
+                    }
                     StreamFrame::Event(event) => output.event(&event)?,
-                    StreamFrame::Closed { .. } => return Ok(()),
+                    StreamFrame::Closed { .. } => {
+                        return Err(CliError::failed("stream closed without an upload outcome"));
+                    }
                     StreamFrame::Data(_) => {
                         return Err(CliError::failed("unexpected data on file upload"));
                     }

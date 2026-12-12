@@ -859,6 +859,108 @@ async fn staged_reselection_recovers_saved_receipt_without_reading_replacement()
 }
 
 #[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test]
+async fn first_reply_survives_sender_checkpoint_prune_failure() {
+    settle_first_reply("prune checkpoint").await;
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test]
+async fn failed_receipt_write_reopens_for_explicit_check_only() {
+    settle_first_reply("persist receipt").await;
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn settle_first_reply(fault: &'static str) {
+    let relay = spawn_relay().await;
+    let proxy = SwitchableRelay::start(relay.http_addr().unwrap(), 0).await;
+    let mut pair = FilePair::start(proxy.url.clone(), 1_200).await;
+    let source = pair.root.path().join("first-reply.txt");
+    std::fs::write(&source, b"saved once").unwrap();
+    pair.consumer().test_fail_file_settlement(fault);
+    let id = pair
+        .consumer()
+        .send_file(pair.target.clone(), &source)
+        .await
+        .unwrap();
+    assert_settlement(&mut pair, &id, &source, fault).await;
+    pair.close().await;
+    proxy.shutdown();
+    relay.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn assert_settlement(pair: &mut FilePair, id: &str, source: &Path, fault: &'static str) {
+    wait_for(
+        Duration::from_secs(20),
+        "verified save survives sender journal failure",
+        || task_for(pair.consumer(), id).is_some_and(|t| t.state == FileState::Complete),
+        || format!("{:?}", task_for(pair.consumer(), id)),
+    )
+    .await;
+    let receipt = task_for(pair.provider(), id).unwrap().receipt.unwrap();
+    let live = task_for(pair.consumer(), id).unwrap();
+    assert_eq!(live.receipt.as_ref(), Some(&receipt));
+    assert!(live.error.is_none() && !live.can_check_saved);
+    assert_eq!(
+        pair.consumer().test_file_settlement(),
+        (Some((id.to_owned(), fault)), 0)
+    );
+
+    let journal = pair.root.path().join("consumer/file-tasks-v1");
+    let checkpoint = journal.join(format!("{id}.json"));
+    let terminal = journal.join(format!("{id}.sent"));
+    assert!(checkpoint.is_file());
+    assert_eq!(terminal.is_file(), fault == "prune checkpoint");
+    pair.consumer.take().unwrap().close().await.unwrap();
+    if source.exists() {
+        std::fs::remove_file(source).unwrap();
+    }
+    pair.restart_consumer().await;
+    if fault == "persist receipt" {
+        pair.consumer()
+            .sync_services(pair.target.clone())
+            .await
+            .unwrap();
+        let pending = task_for(pair.consumer(), id).unwrap();
+        assert_eq!(pending.state, FileState::ResultUnconfirmed);
+        assert!(pending.can_check_saved && pending.receipt.is_none());
+        assert_eq!(pending.attempts, live.attempts);
+        assert_eq!(pair.consumer().test_file_settlement(), (None, 0));
+        pair.consumer().check_file_result(id).await.unwrap();
+        wait_for(
+            Duration::from_secs(20),
+            "explicit check recovers the original receipt",
+            || task_for(pair.consumer(), id).is_some_and(|t| t.state == FileState::Complete),
+            || format!("{:?}", task_for(pair.consumer(), id)),
+        )
+        .await;
+        assert_eq!(
+            task_for(pair.consumer(), id).unwrap().receipt.as_ref(),
+            Some(&receipt)
+        );
+        assert_eq!(pair.consumer().test_file_settlement(), (None, 0));
+        pair.restart_consumer().await;
+    }
+    let restored = task_for(pair.consumer(), id).unwrap();
+    assert_eq!(restored.state, FileState::Complete);
+    assert_eq!(restored.receipt.as_ref(), Some(&receipt));
+    assert!(!restored.can_check_saved && restored.error.is_none());
+    assert_eq!(restored.attempts, live.attempts);
+    assert_eq!(pair.consumer().test_file_settlement(), (None, 0));
+    assert!(!checkpoint.try_exists().unwrap());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(terminal).unwrap()).unwrap();
+    assert_eq!(record["state"], "sent");
+    assert_eq!(record["receipt"], serde_json::to_value(&receipt).unwrap());
+    assert_eq!(std::fs::read_dir(&pair.inbox).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(pair.inbox.join(&receipt.saved_name)).unwrap(),
+        b"saved once"
+    );
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
 async fn recover_saved_receipt(reselect: bool) {
     use miocube_native::file_transfer::TestReply;
 
@@ -920,8 +1022,11 @@ async fn recover_saved_receipt(reselect: bool) {
     assert!(stopped.can_check_saved && stopped.receipt.is_none());
     assert_eq!(std::fs::read(&record).unwrap(), checkpoint);
 
+    pair.consumer.take().unwrap().close().await.unwrap();
+    std::fs::remove_file(&source).unwrap();
     pair.restart_consumer().await;
-    std::fs::remove_file(source).unwrap();
+    pair.consumer()
+        .test_fail_file_settlement("prune checkpoint");
     proxy.restore();
     pair.consumer()
         .sync_services(pair.target.clone())
@@ -944,23 +1049,15 @@ async fn recover_saved_receipt(reselect: bool) {
         pair.consumer().check_file_result(&id).await.unwrap();
         None
     };
-    wait_for(
-        Duration::from_secs(20),
-        "manual check recovered original receipt",
-        || task_for(pair.consumer(), &id).is_some_and(|t| t.state == FileState::Complete),
-        || format!("{:?}", task_for(pair.consumer(), &id)),
-    )
-    .await;
+    assert_settlement(&mut pair, &id, &source, "prune checkpoint").await;
     assert_eq!(
         task_for(pair.consumer(), &id).unwrap().receipt,
         Some(receipt)
     );
-    assert!(!record.try_exists().unwrap());
     if let Some((path, read)) = probe {
         assert!(!read.load(Ordering::Acquire));
         assert!(!path.exists());
     }
-    assert_eq!(std::fs::read_dir(&pair.inbox).unwrap().count(), 1);
 
     pair.close().await;
     proxy.shutdown();

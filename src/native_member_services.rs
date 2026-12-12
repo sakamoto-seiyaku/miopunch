@@ -343,6 +343,42 @@ pub(crate) enum ServiceTransport {
     Member(Arc<ServiceStream>),
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+#[derive(Default)]
+pub(crate) struct ReadyHook {
+    paused: std::sync::atomic::AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+impl ReadyHook {
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused
+            .store(paused, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    // The provider calls this hook with a fresh borrow for each carrier.
+    // Own both handles so the Send future is independent of that borrow.
+    pub(crate) async fn wait(
+        self: Arc<Self>,
+        transport: ServiceTransport,
+    ) -> Result<(), crate::business_channel::ChannelError> {
+        loop {
+            let changed = self.changed.notified();
+            if !self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = changed => {},
+                end = transport.flow_end() => {
+                    return Err(crate::business_channel::carrier_end(&transport, end));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum PeerStreamEnd {
     ReleasedReader,
@@ -572,11 +608,6 @@ impl ServiceTransport {
                 ServiceKind::Paired { handle, .. } => handle.end().await,
             },
         }
-    }
-
-    #[cfg(feature = "nat-lab-test-hooks")]
-    pub(crate) async fn carrier_ended(&self) -> crate::business_channel::ChannelError {
-        crate::business_channel::carrier_end(self, self.flow_end().await)
     }
 
     pub(crate) async fn peer_end(&self) -> PeerStreamEnd {

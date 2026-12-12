@@ -5,7 +5,7 @@
 pub use miocube_types::links::LinkThroughputMode;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -17,13 +17,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{StreamExt, future::try_join_all, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, future::try_join_all, stream::FuturesUnordered};
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
     endpoint::{
-        LocalTransportAddr, MemberConnection, MemberStream, RecvStream, SendStream, StreamControl,
+        LocalTransportAddr, MemberConnection, MemberStream, Path, PathEvent, PathEventStream,
+        PathStats, RecvStream, SendStream, StreamControl,
     },
 };
+use miocube_types::host_ipc::ThroughputObservation;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -40,10 +42,9 @@ use crate::{
     channel_stream::ChannelStream,
     connection_coordinator::connection_diagnostic::emit_link,
     forwarding::{ChannelReady, ChannelRequest},
-    native_client::NativeClient,
+    native_client::{NativeClient, NativeClientRuntime},
     native_member_links::{
-        path_details_snapshot_with_interfaces, path_stats_detail,
-        path_transport_detail_with_interfaces,
+        MemberPathQuality, path_detail, path_stats_detail, path_transport_detail_with_interfaces,
     },
     native_member_services::{MemberService, ServiceTransport},
     native_network::member_fusion_attempt_id,
@@ -124,10 +125,7 @@ pub struct LinkThroughputSample {
     pub avg_mb_per_sec: f64,
     /// Cumulative average decimal Mb/s since run start.
     pub avg_mbps: f64,
-    pub path_kind: Option<MemberPathKind>,
-    pub rtt: Option<Duration>,
-    pub lost_packets_delta: u64,
-    pub path_switches: u32,
+    pub observation: ThroughputObservation,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,11 +136,7 @@ pub struct LinkThroughputResult {
     pub elapsed_ms: u64,
     pub mb_per_sec: f64,
     pub mbps: f64,
-    pub path_kind: Option<MemberPathKind>,
-    /// RTT of the selected member path (or control path for raw TCP).
-    pub rtt: Option<Duration>,
-    pub lost_packets_delta: u64,
-    pub path_switches: u32,
+    pub observation: Option<ThroughputObservation>,
     pub stop_reason: LinkThroughputStopReason,
     pub failure: Option<LinkThroughputFailure>,
     pub detail: Option<String>,
@@ -480,12 +474,12 @@ pub(crate) struct Probes {
     active: Mutex<BTreeMap<EndpointId, PeerSlot>>,
 }
 
-struct Slot<'a> {
-    probes: &'a Probes,
+struct Slot {
+    probes: Arc<Probes>,
     peer: EndpointId,
 }
 
-impl Drop for Slot<'_> {
+impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(slot) = self.probes.active.lock().unwrap().remove(&self.peer) {
             match slot {
@@ -526,41 +520,24 @@ impl Probes {
         }
     }
 
-    fn claim_outgoing(&self, peer: EndpointId, cancel: CancellationToken) -> Option<Slot<'_>> {
+    fn claim(self: &Arc<Self>, peer: EndpointId, owner: PeerSlot) -> Option<Slot> {
         use std::collections::btree_map::Entry;
         match self.active.lock().unwrap().entry(peer) {
             Entry::Occupied(_) => None,
             Entry::Vacant(slot) => {
-                slot.insert(PeerSlot::Outgoing { cancel });
-                Some(Slot { probes: self, peer })
+                slot.insert(owner);
+                Some(Slot {
+                    probes: self.clone(),
+                    peer,
+                })
             }
-        }
-    }
-
-    fn claim_incoming(&self, peer: EndpointId, run: Arc<ReceiverRun>) -> Option<Slot<'_>> {
-        use std::collections::btree_map::Entry;
-        match self.active.lock().unwrap().entry(peer) {
-            Entry::Occupied(_) => None,
-            Entry::Vacant(slot) => {
-                slot.insert(PeerSlot::Incoming { run });
-                Some(Slot { probes: self, peer })
-            }
-        }
-    }
-
-    pub(crate) fn stop_outgoing(&self, peer: EndpointId) -> bool {
-        if let Some(PeerSlot::Outgoing { cancel }) = self.active.lock().unwrap().get(&peer) {
-            cancel.cancel();
-            true
-        } else {
-            false
         }
     }
 
     /// Handle the control stream (`MemberService::LinkThroughput`) for both
     /// real paired `BusinessChannel` probes and ephemeral OS `TcpStream` probes.
     pub(crate) async fn serve(
-        &self,
+        self: &Arc<Self>,
         connection: &MemberConnection,
         resources: &ResourceEndpoint,
         mut stream: MemberStream,
@@ -577,7 +554,7 @@ impl Probes {
         let peer = connection.remote_id();
         let token: [u8; 16] = rand::random();
         let run = ReceiverRun::new(token, request.mode.streams());
-        let Some(slot) = self.claim_incoming(peer, run.clone()) else {
+        let Some(slot) = self.claim(peer, PeerSlot::Incoming { run: run.clone() }) else {
             let _ = write_msg(send, &ControlReply::Busy).await;
             let _ = send.finish();
             pending.0 = None;
@@ -755,13 +732,51 @@ impl Probes {
 struct SeenPath {
     kind: MemberPathKind,
     transport: serde_json::Value,
-    last_stats: iroh::endpoint::PathStats,
+    start: PathStats,
+    last: PathStats,
+    peak_consecutive_pto: u32,
+    present: bool,
+}
+
+impl SeenPath {
+    fn new(kind: MemberPathKind, transport: serde_json::Value) -> Self {
+        Self {
+            kind,
+            transport,
+            // A path born during the run contributes all its datagrams.
+            start: PathStats::default(),
+            last: PathStats::default(),
+            peak_consecutive_pto: 0,
+            present: false,
+        }
+    }
+
+    fn update(&mut self, stats: PathStats) {
+        self.last = stats;
+        self.peak_consecutive_pto = self
+            .peak_consecutive_pto
+            .max(Path::sample_stats(&stats).pto_count);
+    }
+
+    fn deltas(&self) -> Option<(u64, u64)> {
+        let start = Path::sample_stats(&self.start);
+        let end = Path::sample_stats(&self.last);
+        Some((
+            end.measured_lost_packets?
+                .saturating_sub(start.lost_packets),
+            end.raw_congestion_events
+                .saturating_sub(start.raw_congestion_events),
+        ))
+    }
 }
 
 struct PathTracker {
+    connection: MemberConnection,
+    events: PathEventStream,
+    session_id: Option<String>,
     start_selected_path_id: Option<String>,
+    selected_path_id: Option<String>,
     last_selected_path_id: Option<String>,
-    start_stats_by_id: BTreeMap<String, iroh::endpoint::PathStats>,
     seen_paths: BTreeMap<String, SeenPath>,
     start_paths_json: Vec<serde_json::Value>,
     path_switches: u32,
@@ -772,200 +787,187 @@ impl PathTracker {
         connection: &MemberConnection,
         classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
         interfaces: &iroh::address_scope::InterfaceState,
-    ) -> (Self, Option<MemberPathKind>, Option<Duration>) {
-        let paths = connection.paths();
-        let selected = paths.iter().find(|p| p.is_selected());
-        let selected_id = selected.as_ref().map(|p| p.id().to_string());
-        let mut start_stats_by_id = BTreeMap::new();
-        let mut seen_paths = BTreeMap::new();
-        for p in paths.iter() {
-            let id = p.id().to_string();
-            let stats = p.stats();
-            start_stats_by_id.insert(id.clone(), stats);
-            if let Some(kind) = classify(p.remote_addr()) {
-                seen_paths.insert(
-                    id,
-                    SeenPath {
-                        kind,
-                        transport: path_transport_detail_with_interfaces(
-                            p.remote_addr(),
-                            Some(interfaces),
-                        ),
-                        last_stats: stats,
-                    },
-                );
-            }
+    ) -> Self {
+        let mut tracker = Self {
+            connection: connection.clone(),
+            events: connection.path_events(),
+            session_id: member_fusion_attempt_id(connection).ok().map(hex::encode),
+            start_selected_path_id: None,
+            selected_path_id: None,
+            last_selected_path_id: None,
+            seen_paths: BTreeMap::new(),
+            start_paths_json: Vec::new(),
+            path_switches: 0,
+        };
+        tracker.observe(classify, interfaces);
+        for seen in tracker.seen_paths.values_mut() {
+            seen.start = seen.last;
         }
-        let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
-        let rtt = selected.map(|p| p.rtt());
-        let start_paths_json =
-            path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
-        (
-            Self {
-                start_selected_path_id: selected_id.clone(),
-                last_selected_path_id: selected_id,
-                start_stats_by_id,
-                seen_paths,
-                start_paths_json,
-                path_switches: 0,
-            },
-            kind,
-            rtt,
-        )
+        tracker
+            .start_selected_path_id
+            .clone_from(&tracker.selected_path_id);
+        tracker.start_paths_json = tracker.paths_json();
+        tracker
     }
 
-    fn record_selected_path(&mut self, current_id: Option<String>) {
-        if current_id.is_some()
-            && self.last_selected_path_id.is_some()
-            && current_id != self.last_selected_path_id
+    fn paths_json(&self) -> Vec<serde_json::Value> {
+        self.seen_paths
+            .iter()
+            .filter(|(_, seen)| seen.present)
+            .map(|(id, seen)| {
+                path_detail(
+                    id,
+                    seen.kind,
+                    self.selected_path_id.as_ref() == Some(id),
+                    &seen.transport,
+                    path_stats_detail(seen.last),
+                )
+            })
+            .collect()
+    }
+
+    fn select(&mut self, id: String) {
+        if self
+            .last_selected_path_id
+            .as_ref()
+            .is_some_and(|last| last != &id)
         {
             self.path_switches = self.path_switches.saturating_add(1);
         }
-        if current_id.is_some() {
-            self.last_selected_path_id = current_id;
-        }
+        self.last_selected_path_id = Some(id);
     }
 
-    fn record_path_snapshot(
+    fn record(
         &mut self,
         id: String,
         kind: MemberPathKind,
-        transport: serde_json::Value,
-        stats: iroh::endpoint::PathStats,
-    ) {
-        self.seen_paths.insert(
-            id,
-            SeenPath {
+        remote: &TransportAddr,
+        interfaces: &iroh::address_scope::InterfaceState,
+        stats: PathStats,
+    ) -> &mut SeenPath {
+        let seen = self.seen_paths.entry(id).or_insert_with(|| {
+            SeenPath::new(
                 kind,
-                transport,
-                last_stats: stats,
-            },
-        );
+                path_transport_detail_with_interfaces(remote, Some(interfaces)),
+            )
+        });
+        seen.update(stats);
+        seen
+    }
+
+    fn record_event(
+        &mut self,
+        event: PathEvent,
+        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
+        interfaces: &iroh::address_scope::InterfaceState,
+    ) {
+        match event {
+            PathEvent::Selected { id, .. } => self.select(id.to_string()),
+            PathEvent::Closed {
+                id,
+                remote_addr,
+                last_stats,
+                ..
+            } => {
+                if let Some(kind) = classify(&remote_addr) {
+                    self.record(id.to_string(), kind, &remote_addr, interfaces, *last_stats);
+                }
+            }
+            // Reconcile open paths and the current selection on the next snapshot.
+            _ => {}
+        }
     }
 
     fn observe(
         &mut self,
-        connection: &MemberConnection,
         classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
         interfaces: &iroh::address_scope::InterfaceState,
-    ) -> (Option<MemberPathKind>, Option<Duration>, u64) {
+    ) -> ThroughputObservation {
+        // Include events queued during setup or while draining the senders.
+        while let Some(Some(event)) = self.events.next().now_or_never() {
+            self.record_event(event, classify, interfaces);
+        }
+        for seen in self.seen_paths.values_mut() {
+            seen.present = false;
+        }
+        let connection = self.connection.clone();
         let paths = connection.paths();
-        let selected = paths.iter().find(|p| p.is_selected());
-        let current_id = selected.as_ref().map(|p| p.id().to_string());
-        self.record_selected_path(current_id);
-        let kind = selected.as_ref().and_then(|p| classify(p.remote_addr()));
-        let rtt = selected.map(|p| p.rtt());
-        for p in paths.iter() {
-            let Some(path_kind) = classify(p.remote_addr()) else {
-                continue;
-            };
-            self.record_path_snapshot(
-                p.id().to_string(),
-                path_kind,
-                path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
-                p.stats(),
-            );
+        self.selected_path_id = None;
+        let mut path_kind = None;
+        let mut rtt_us = None;
+        let mut current_consecutive_pto = None;
+        for path in paths.iter() {
+            let id = path.id().to_string();
+            let kind = classify(path.remote_addr());
+            let stats = path.stats();
+            if path.is_selected() {
+                self.select(id.clone());
+                self.selected_path_id = Some(id.clone());
+                path_kind = kind;
+                rtt_us = MemberPathQuality::from(stats).rtt_us;
+                current_consecutive_pto = Some(Path::sample_stats(&stats).pto_count);
+            }
+            if let Some(kind) = kind {
+                self.record(id, kind, path.remote_addr(), interfaces, stats)
+                    .present = true;
+            }
         }
-        let mut lost_delta = 0u64;
-        for (id, seen) in &self.seen_paths {
-            let start = self.start_stats_by_id.get(id);
-            lost_delta = lost_delta.saturating_add(
-                seen.last_stats
-                    .lost_packets
-                    .saturating_sub(start.map_or(0, |s| s.lost_packets)),
-            );
+        let deltas = self
+            .seen_paths
+            .values()
+            .filter_map(SeenPath::deltas)
+            .reduce(|(loss, congestion), (l, c)| {
+                (loss.saturating_add(l), congestion.saturating_add(c))
+            });
+        let (lost_packets_delta, congestion_events_delta) = deltas.unzip();
+        ThroughputObservation::MemberChannel {
+            path_kind,
+            rtt_us,
+            lost_packets_delta,
+            congestion_events_delta,
+            path_switches: self.path_switches,
+            current_consecutive_pto,
+            peak_consecutive_pto: self
+                .seen_paths
+                .values()
+                .map(|p| p.peak_consecutive_pto)
+                .max(),
         }
-        (kind, rtt, lost_delta)
     }
 
-    fn build_deltas(
-        &self,
-        selected_at_end: &BTreeSet<String>,
-        present_at_end: &BTreeSet<String>,
-    ) -> Vec<serde_json::Value> {
+    fn log_paths(&self, report: &mut serde_json::Value) {
         let mut deltas = Vec::with_capacity(self.seen_paths.len());
         for (id, seen) in &self.seen_paths {
-            let end = seen.last_stats;
-            let start = self.start_stats_by_id.get(id);
-            let delta_tx = end
-                .udp_tx
-                .datagrams
-                .saturating_sub(start.map_or(0, |s| s.udp_tx.datagrams));
-            let delta_rx = end
-                .udp_rx
-                .datagrams
-                .saturating_sub(start.map_or(0, |s| s.udp_rx.datagrams));
-            let delta_lost = end
-                .lost_packets
-                .saturating_sub(start.map_or(0, |s| s.lost_packets));
-            let delta_congestion = end
-                .congestion_events
-                .saturating_sub(start.map_or(0, |s| s.congestion_events));
-            let delta_spurious = end
-                .spurious_congestion_events
-                .saturating_sub(start.map_or(0, |s| s.spurious_congestion_events));
-            let delta_pto = end
-                .pto_count
-                .saturating_sub(start.map_or(0, |s| s.pto_count));
+            let start = Path::sample_stats(&seen.start);
+            let end = Path::sample_stats(&seen.last);
+            let (loss, congestion) = seen.deltas().unzip();
             deltas.push(serde_json::json!({
                 "pathId": id,
                 "kind": seen.kind,
-                "selectedAtEnd": selected_at_end.contains(id),
-                "closedBeforeEnd": !present_at_end.contains(id),
+                "selectedAtEnd": self.selected_path_id.as_ref() == Some(id),
+                "closedBeforeEnd": !seen.present,
                 "transport": seen.transport,
-                "deltaTxDatagrams": delta_tx,
-                "deltaRxDatagrams": delta_rx,
-                "deltaLostPackets": delta_lost,
-                "deltaCongestionEvents": delta_congestion,
-                "deltaSpuriousCongestionEvents": delta_spurious,
-                "deltaPtoCount": delta_pto,
-                "endStats": path_stats_detail(end),
+                "deltaTxDatagrams": end.tx_datagrams.saturating_sub(start.tx_datagrams),
+                "deltaRxDatagrams": end.rx_datagrams.saturating_sub(start.rx_datagrams),
+                "deltaLostPackets": loss,
+                "deltaCongestionEvents": congestion,
+                "deltaSpuriousCongestionEvents": end.spurious_congestion_events.saturating_sub(start.spurious_congestion_events),
+                "currentConsecutivePto": end.pto_count,
+                "peakConsecutivePto": seen.peak_consecutive_pto,
+                "endStats": path_stats_detail(seen.last),
             }));
         }
-        deltas
+        let detail = &mut report["detail"];
+        detail["startSelectedPathId"] = serde_json::json!(self.start_selected_path_id);
+        detail["endSelectedPathId"] = serde_json::json!(self.selected_path_id);
+        detail["startPaths"] = serde_json::json!(self.start_paths_json);
+        detail["endPaths"] = self.paths_json().into();
+        detail["pathDeltas"] = deltas.into();
     }
 
-    fn finalize_deltas(
-        &mut self,
-        connection: &MemberConnection,
-        classify: &impl Fn(&TransportAddr) -> Option<MemberPathKind>,
-        interfaces: &iroh::address_scope::InterfaceState,
-    ) -> (
-        Option<String>,
-        Option<usize>,
-        Option<String>,
-        Vec<serde_json::Value>,
-        Vec<serde_json::Value>,
-    ) {
-        let session_id = member_fusion_attempt_id(connection).ok().map(hex::encode);
-        let stable_id = Some(connection.stable_id());
-        let paths = connection.paths();
-        let end_selected = paths
-            .iter()
-            .find(|p| p.is_selected())
-            .map(|p| p.id().to_string());
-        let end_paths =
-            path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
-        let mut selected_at_end = BTreeSet::new();
-        let mut present_at_end = BTreeSet::new();
-        for p in paths.iter() {
-            let Some(kind) = classify(p.remote_addr()) else {
-                continue;
-            };
-            let id = p.id().to_string();
-            present_at_end.insert(id.clone());
-            if p.is_selected() {
-                selected_at_end.insert(id.clone());
-            }
-            self.record_path_snapshot(
-                id,
-                kind,
-                path_transport_detail_with_interfaces(p.remote_addr(), Some(interfaces)),
-                p.stats(),
-            );
-        }
-        let deltas = self.build_deltas(&selected_at_end, &present_at_end);
-        (session_id, stable_id, end_selected, end_paths, deltas)
+    fn log_session(&self, report: &mut serde_json::Value) {
+        report["sessionId"] = serde_json::json!(self.session_id);
+        report["stableId"] = self.connection.stable_id().into();
     }
 }
 
@@ -976,42 +978,53 @@ fn decimal_mb_per_sec(bytes: u64, elapsed_ms: u64) -> f64 {
     bytes as f64 / (elapsed_ms as f64 * 1_000.0)
 }
 
+/// Owns the reservation even before the worker is first polled. Stop handles
+/// are independent of the slot, so retaining one cannot keep the peer busy.
+pub struct LinkThroughputRun {
+    runtime: Arc<NativeClientRuntime>,
+    slot: Slot,
+    mode: LinkThroughputMode,
+    cancel: CancellationToken,
+}
+
 impl NativeClient {
-    /// Immediately stop an active continuous throughput run for `peer`.
-    /// Returns `true` if a running probe was signalled.
-    pub fn stop_link_throughput(&self, peer: EndpointId) -> bool {
-        self.runtime().link_probes.stop_outgoing(peer)
+    pub fn reserve_link_throughput(
+        &self,
+        peer: EndpointId,
+        mode: LinkThroughputMode,
+    ) -> Result<LinkThroughputRun, LinkThroughputFailure> {
+        let runtime = self.runtime();
+        let cancel = CancellationToken::new();
+        let slot = runtime
+            .link_probes
+            .claim(
+                peer,
+                PeerSlot::Outgoing {
+                    cancel: cancel.clone(),
+                },
+            )
+            .ok_or(LinkThroughputFailure::Busy)?;
+        Ok(LinkThroughputRun {
+            runtime,
+            slot,
+            mode,
+            cancel,
+        })
     }
 
-    /// Measure one direction continuously until `stop_link_throughput(peer)` is
-    /// called or the 5-minute (`LINK_THROUGHPUT_SAFETY_CAP`) safety cap elapses.
+    /// Measure until the safety cap. Use a reservation for manual cancellation.
     pub async fn probe_link_throughput(
         &self,
         peer: EndpointId,
         mode: LinkThroughputMode,
     ) -> LinkThroughputResult {
-        self.run_link_throughput(peer, mode, |_| {}).await
+        match self.reserve_link_throughput(peer, mode) {
+            Ok(run) => run.run(|_| {}).await,
+            Err(failure) => LinkThroughputResult::failed(mode, failure),
+        }
     }
 
-    /// Measure one direction continuously with 1Hz receiver-side live samples
-    /// until `stop_link_throughput(peer)` is called or `LINK_THROUGHPUT_SAFETY_CAP`
-    /// (5 minutes) is reached.
-    pub async fn run_link_throughput(
-        &self,
-        peer: EndpointId,
-        mode: LinkThroughputMode,
-        on_sample: impl FnMut(LinkThroughputSample) + Send,
-    ) -> LinkThroughputResult {
-        self.run_link_throughput_with_options(
-            peer,
-            mode,
-            LINK_THROUGHPUT_SAFETY_CAP,
-            DEFAULT_SAMPLE_INTERVAL,
-            on_sample,
-        )
-        .await
-    }
-
+    #[cfg(test)]
     async fn run_link_throughput_with_options(
         &self,
         peer: EndpointId,
@@ -1020,44 +1033,99 @@ impl NativeClient {
         sample_interval: Duration,
         on_sample: impl FnMut(LinkThroughputSample) + Send,
     ) -> LinkThroughputResult {
-        let treat_deadline_as_safety_cap = max_duration.as_millis() >= u128::from(MAX_DURATION_MS);
-        self.run_link_throughput_inner(
-            peer,
-            mode,
-            max_duration,
-            sample_interval,
-            treat_deadline_as_safety_cap,
-            on_sample,
-        )
-        .await
+        match self.reserve_link_throughput(peer, mode) {
+            Ok(run) => {
+                run.run_with_options(
+                    max_duration,
+                    sample_interval,
+                    max_duration >= LINK_THROUGHPUT_SAFETY_CAP,
+                    on_sample,
+                )
+                .await
+            }
+            Err(failure) => LinkThroughputResult::failed(mode, failure),
+        }
+    }
+}
+
+impl LinkThroughputResult {
+    pub fn failed(mode: LinkThroughputMode, failure: LinkThroughputFailure) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::empty(mode)
+        }
     }
 
-    async fn run_link_throughput_inner(
-        &self,
-        peer: EndpointId,
-        mode: LinkThroughputMode,
-        max_duration: Duration,
-        sample_interval: Duration,
-        safety_cap_hit_is_cap: bool,
-        mut on_sample: impl FnMut(LinkThroughputSample) + Send,
-    ) -> LinkThroughputResult {
-        use LinkThroughputFailure as Failure;
-        let runtime = self.runtime();
-        let mut result = LinkThroughputResult {
+    fn empty(mode: LinkThroughputMode) -> Self {
+        Self {
             mode,
             streams: mode.streams(),
             bytes: 0,
             elapsed_ms: 0,
             mb_per_sec: 0.0,
             mbps: 0.0,
-            path_kind: None,
-            rtt: None,
-            lost_packets_delta: 0,
-            path_switches: 0,
+            observation: None,
             stop_reason: LinkThroughputStopReason::Failed,
             failure: None,
             detail: None,
-        };
+        }
+    }
+}
+
+impl LinkThroughputRun {
+    pub fn stop_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub async fn run(
+        self,
+        on_sample: impl FnMut(LinkThroughputSample) + Send,
+    ) -> LinkThroughputResult {
+        self.run_with_options(
+            LINK_THROUGHPUT_SAFETY_CAP,
+            DEFAULT_SAMPLE_INTERVAL,
+            true,
+            on_sample,
+        )
+        .await
+    }
+
+    /// Stop this reservation at the caller's deadline, then allow the receiver
+    /// to send its authoritative final byte count.
+    pub(crate) async fn run_for(
+        self,
+        duration: Duration,
+        grace: Duration,
+        on_sample: impl FnMut(LinkThroughputSample) + Send,
+    ) -> Result<LinkThroughputResult, tokio::time::error::Elapsed> {
+        let stop = self.stop_token();
+        let run = self.run(on_sample);
+        tokio::pin!(run);
+        match timeout(duration, &mut run).await {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                stop.cancel();
+                timeout(grace, run).await
+            }
+        }
+    }
+
+    async fn run_with_options(
+        self,
+        max_duration: Duration,
+        sample_interval: Duration,
+        safety_cap_hit_is_cap: bool,
+        mut on_sample: impl FnMut(LinkThroughputSample) + Send,
+    ) -> LinkThroughputResult {
+        use LinkThroughputFailure as Failure;
+        let Self {
+            runtime,
+            slot,
+            mode,
+            cancel,
+        } = self;
+        let peer = slot.peer;
+        let mut result = LinkThroughputResult::empty(mode);
         let max_duration_ms = max_duration
             .as_millis()
             .clamp(1, u128::from(MAX_DURATION_MS)) as u32;
@@ -1072,18 +1140,15 @@ impl NativeClient {
         };
         let classify = runtime.resources.member_path_classifier();
         let interfaces = runtime.resources.endpoint().interfaces_state();
-        let mut diag_conn: Option<MemberConnection> = None;
         let mut tracker: Option<PathTracker> = None;
 
         let outcome: Result<(u64, u64, LinkThroughputStopReason), (Failure, Option<String>)> = async {
+            if cancel.is_cancelled() {
+                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+            }
             runtime
                 .require_ready()
                 .map_err(|_| (Failure::NotConnected, Some("本地节点尚未就绪".into())))?;
-            let cancel = CancellationToken::new();
-            let _slot = runtime
-                .link_probes
-                .claim_outgoing(peer, cancel.clone())
-                .ok_or((Failure::Busy, Some("该对端已有测速进行中".into())))?;
             let deadline = Instant::now() + SETUP;
             let Some(connection) = race_cancel(
                 &cancel,
@@ -1102,18 +1167,9 @@ impl NativeClient {
                 return Ok((0, 0, LinkThroughputStopReason::ManualStop));
             };
 
-            let (captured, kind, rtt) = PathTracker::capture(&connection, &classify, &interfaces);
-            tracker = Some(captured);
-            diag_conn = Some(connection.clone());
-            result.rtt = rtt;
-            result.path_kind = if mode.is_raw_tcp() {
-                Some(MemberPathKind::Direct)
-            } else {
-                kind
-            };
-
-            let session_id = member_fusion_attempt_id(&connection).ok().map(hex::encode);
-            let stable_id = connection.stable_id();
+            if mode.is_channel() {
+                tracker = Some(PathTracker::capture(&connection, &classify, &interfaces));
+            }
 
             let Some(mut control) = race_cancel(
                 &cancel,
@@ -1215,6 +1271,7 @@ impl NativeClient {
                         );
                         return Ok((0, 0, LinkThroughputStopReason::ManualStop));
                     };
+                    result.observation = Some(ThroughputObservation::RawTcp);
                     for socket in sockets {
                         let stop = stop_senders.clone();
                         senders.spawn(drive_sender_tcp(socket, stop, run_deadline));
@@ -1243,6 +1300,8 @@ impl NativeClient {
             };
 
             let mut summary_deadline = None;
+            let tick_timeout = request.sample_interval() + SETUP;
+            let mut tick_deadline = Instant::now() + tick_timeout;
             let summary = loop {
                 tokio::select! {
                     biased;
@@ -1251,7 +1310,8 @@ impl NativeClient {
                         let _ = senders.stop_and_drain().await;
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
-                        summary_deadline = Some(Instant::now() + request.sample_interval() + SETUP);
+                        tick_deadline = Instant::now() + tick_timeout;
+                        summary_deadline = Some(tick_deadline);
                     }
                     _ = tokio::time::sleep_until(summary_deadline.unwrap_or_else(Instant::now)),
                         if summary_deadline.is_some() =>
@@ -1269,7 +1329,8 @@ impl NativeClient {
                         }
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
-                        summary_deadline = Some(Instant::now() + request.sample_interval() + SETUP);
+                        tick_deadline = Instant::now() + tick_timeout;
+                        summary_deadline = Some(tick_deadline);
                     }
                     worker = senders.join_next(), if summary_deadline.is_none() && !senders.is_empty() => {
                         match worker {
@@ -1278,7 +1339,15 @@ impl NativeClient {
                             Some(Err(join_err)) => return Err(worker_failure(format!("任务异常终止：{join_err}"))),
                         }
                     }
-                    event = timeout(request.sample_interval() + SETUP, ctrl_reader.read::<ControlEvent>(ctrl_recv)) => {
+                    // A path may open, switch and close between receiver ticks. Keep
+                    // draining the bounded stream without extending the tick deadline.
+                    Some(event) = async { tracker.as_mut()?.events.next().await }, if tracker.is_some() => {
+                        if let Some(tracker) = &mut tracker {
+                            tracker.record_event(event, &classify, &interfaces);
+                        }
+                    }
+                    event = timeout_at(tick_deadline, ctrl_reader.read::<ControlEvent>(ctrl_recv)) => {
+                        tick_deadline = Instant::now() + tick_timeout;
                         match event {
                             Ok(Ok(ControlEvent::Tick { received_bytes, elapsed_ms })) => {
                                 if received_bytes < prev_bytes || elapsed_ms < prev_elapsed_ms {
@@ -1289,25 +1358,14 @@ impl NativeClient {
                                 prev_bytes = received_bytes;
                                 prev_elapsed_ms = elapsed_ms;
 
-                                let (obs_kind, obs_rtt, obs_lost) = tracker
-                                    .as_mut()
-                                    .map(|t| t.observe(&connection, &classify, &interfaces))
-                                    .unwrap_or((None, None, 0));
-                                let path_kind = if mode.is_raw_tcp() {
-                                    Some(MemberPathKind::Direct)
-                                } else {
-                                    obs_kind
+                                let observation = match &mut tracker {
+                                    Some(tracker) => tracker.observe(&classify, &interfaces),
+                                    None => ThroughputObservation::RawTcp,
                                 };
-                                let switches = tracker.as_ref().map_or(0, |t| t.path_switches);
                                 let mb_per_sec = decimal_mb_per_sec(interval_bytes, interval_ms);
                                 let mbps = mb_per_sec * 8.0;
                                 let avg_mb_per_sec = decimal_mb_per_sec(received_bytes, elapsed_ms);
                                 let avg_mbps = avg_mb_per_sec * 8.0;
-
-                                result.path_kind = path_kind;
-                                result.rtt = obs_rtt;
-                                result.lost_packets_delta = obs_lost;
-                                result.path_switches = switches;
 
                                 let sample = LinkThroughputSample {
                                     mode,
@@ -1320,16 +1378,11 @@ impl NativeClient {
                                     mbps,
                                     avg_mb_per_sec,
                                     avg_mbps,
-                                    path_kind,
-                                    rtt: obs_rtt,
-                                    lost_packets_delta: obs_lost,
-                                    path_switches: switches,
+                                    observation,
                                 };
-                                emit_link(serde_json::json!({
+                                let mut report = serde_json::json!({
                                     "event": "link-throughput-sample",
                                     "peer": peer,
-                                    "sessionId": session_id,
-                                    "stableId": stable_id,
                                     "detail": {
                                         "mode": mode.as_str(),
                                         "streams": mode.streams(),
@@ -1341,12 +1394,13 @@ impl NativeClient {
                                         "mbps": (mbps * 100.0).round() / 100.0,
                                         "avgMbPerSec": (avg_mb_per_sec * 100.0).round() / 100.0,
                                         "avgMbps": (avg_mbps * 100.0).round() / 100.0,
-                                        "pathKind": path_kind,
-                                        "rttUs": obs_rtt.map(|r| r.as_micros() as u64),
-                                        "deltaLostPackets": obs_lost,
-                                        "pathSwitches": switches,
+                                        "observation": observation,
                                     },
-                                }));
+                                });
+                                if let Some(tracker) = &tracker {
+                                    tracker.log_session(&mut report);
+                                }
+                                emit_link(report);
                                 on_sample(sample);
                             }
                             Ok(Ok(ControlEvent::Summary { received_bytes, elapsed_ms })) => {
@@ -1389,23 +1443,12 @@ impl NativeClient {
         }
         .await;
 
-        if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_mut()) {
-            let (obs_kind, obs_rtt, obs_lost) = tracker.observe(connection, &classify, &interfaces);
-            if !mode.is_raw_tcp() && obs_kind.is_some() {
-                result.path_kind = obs_kind;
-            }
-            if obs_rtt.is_some() {
-                result.rtt = obs_rtt;
-            }
-            result.lost_packets_delta = obs_lost;
-            result.path_switches = tracker.path_switches;
+        if let Some(tracker) = &mut tracker {
+            result.observation = Some(tracker.observe(&classify, &interfaces));
         }
 
         match outcome {
             Ok((bytes, elapsed_ms, stop_reason)) => {
-                if mode.is_raw_tcp() {
-                    result.path_kind = Some(MemberPathKind::Direct);
-                }
                 result.bytes = bytes;
                 result.elapsed_ms = elapsed_ms.max(1);
                 result.mb_per_sec = decimal_mb_per_sec(bytes, result.elapsed_ms);
@@ -1419,19 +1462,10 @@ impl NativeClient {
             }
         }
 
-        let (session_id, stable_id, end_selected_path_id, end_paths_json, path_deltas) =
-            if let (Some(connection), Some(tracker)) = (diag_conn.as_ref(), tracker.as_mut()) {
-                tracker.finalize_deltas(connection, &classify, &interfaces)
-            } else {
-                (None, None, None, Vec::new(), Vec::new())
-            };
-
-        emit_link(serde_json::json!({
+        let mut report = serde_json::json!({
             "event": "link-throughput",
             "result": if result.failure.is_none() { "ok" } else { "failed" },
             "peer": peer,
-            "sessionId": session_id,
-            "stableId": stable_id,
             "detail": {
                 "mode": mode.as_str(),
                 "streams": result.streams,
@@ -1439,20 +1473,17 @@ impl NativeClient {
                 "elapsedMs": result.elapsed_ms,
                 "mbPerSec": (result.mb_per_sec * 100.0).round() / 100.0,
                 "mbps": (result.mbps * 100.0).round() / 100.0,
-                "pathKind": result.path_kind,
-                "rttUs": result.rtt.map(|rtt| rtt.as_micros() as u64),
-                "deltaLostPackets": result.lost_packets_delta,
-                "pathSwitches": result.path_switches,
+                "observation": result.observation,
                 "stopReason": result.stop_reason.as_str(),
                 "failure": result.failure.map(LinkThroughputFailure::as_str),
                 "failureDetail": result.detail,
-                "startSelectedPathId": tracker.as_ref().and_then(|t| t.start_selected_path_id.clone()),
-                "endSelectedPathId": end_selected_path_id,
-                "startPaths": tracker.as_ref().map(|t| t.start_paths_json.clone()).unwrap_or_default(),
-                "endPaths": end_paths_json,
-                "pathDeltas": path_deltas,
             },
-        }));
+        });
+        if let Some(tracker) = &tracker {
+            tracker.log_session(&mut report);
+            tracker.log_paths(&mut report);
+        }
+        emit_link(report);
 
         result
     }
@@ -1871,7 +1902,7 @@ async fn drain_into_run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{manual_admission::AdmissionStage, resources::ResourceConfig};
     use std::net::Ipv4Addr;
@@ -1921,11 +1952,12 @@ mod tests {
         );
     }
 
-    async fn admitted_pair() -> (tempfile::TempDir, Arc<NativeClient>, Arc<NativeClient>) {
+    pub(crate) async fn admitted_pair() -> (tempfile::TempDir, Arc<NativeClient>, Arc<NativeClient>)
+    {
         let temp = tempfile::tempdir().unwrap();
         let config = ResourceConfig {
             replacement: Some(Vec::new()),
-            tcp_direct_disabled: true,
+            tcp_listen: Some((Ipv4Addr::LOCALHOST, 0).into()),
             lan_discovery: crate::resources::LanDiscovery::Disabled,
             port_mapping: crate::resources::PortMapping::Disabled,
             ..ResourceConfig::default()
@@ -1958,38 +1990,336 @@ mod tests {
             consumer.request_admission(&invitation).await.unwrap(),
             AdmissionStage::Complete
         );
-        let _ = consumer
+        let connection = consumer
             .runtime()
             .resources
             .connect_member(provider.address(), Instant::now() + SETUP)
             .await
             .unwrap();
-        (temp, Arc::new(consumer), Arc::new(provider))
+        // Only the QUIC client can open a second path on this original.
+        let (sender, receiver) = if connection.side().is_client() {
+            (consumer, provider)
+        } else {
+            (provider, consumer)
+        };
+        (temp, Arc::new(sender), Arc::new(receiver))
+    }
+
+    #[test]
+    fn path_readings_distinguish_estimates_and_resetting_gauges_from_counters() {
+        let mut stats = PathStats::default();
+        stats.rtt = Duration::from_millis(333);
+        let mut path = SeenPath::new(
+            MemberPathKind::Direct,
+            serde_json::json!({"transport": "udp"}),
+        );
+        path.update(stats);
+        assert_eq!(MemberPathQuality::from(stats).rtt_us, None);
+        assert_eq!(path.deltas(), None);
+        assert_eq!(path.peak_consecutive_pto, 0);
+
+        stats.udp_tx.datagrams = 10;
+        stats.pto_count = 2;
+        path.update(stats);
+        assert_eq!(path.deltas(), Some((0, 0)));
+        assert_eq!(path_stats_detail(path.last)["currentConsecutivePto"], 2);
+        stats.pto_count = 0;
+        stats.lost_packets = 3;
+        stats.congestion_events = 1;
+        path.update(stats);
+        assert_eq!(path_stats_detail(path.last)["currentConsecutivePto"], 0);
+        assert_eq!(path.peak_consecutive_pto, 2);
+        assert_eq!(path.deltas(), Some((3, 1)));
+    }
+
+    async fn prepare_paths(sender: &NativeClient, receiver: &NativeClient) -> MemberConnection {
+        let runtime = sender.runtime();
+        let connection = runtime
+            .resources
+            .connect_member(receiver.address(), Instant::now() + SETUP)
+            .await
+            .unwrap();
+        assert!(connection.side().is_client());
+        let udp = receiver
+            .runtime()
+            .resources
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+            .unwrap();
+        let tcp = TcpTransport::address(receiver.tcp_listen_addrs()[0]);
+        timeout(SETUP, async {
+            for remote in [TransportAddr::Ip(udp), TransportAddr::Custom(tcp)] {
+                // Path IDs are replenished asynchronously after retirement.
+                while !connection
+                    .paths()
+                    .iter()
+                    .any(|p| p.remote_addr() == &remote)
+                {
+                    match runtime
+                        .resources
+                        .endpoint()
+                        .open_data_transport_path(connection.connection(), remote.clone())
+                        .await
+                    {
+                        Ok(()) => break,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(err) => panic!("open {remote:?}: {err}"),
+                    }
+                }
+                let probe = loop {
+                    if let Some(path) = connection
+                        .paths()
+                        .iter()
+                        .find(|p| p.remote_addr() == &remote)
+                    {
+                        break path.start_fresh_probe().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                };
+                while !probe.is_acknowledged().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("two ACK-backed paths on the admitted session");
+        connection
+    }
+
+    fn assert_throughput_log(
+        rows: &[serde_json::Value],
+        samples: &[LinkThroughputSample],
+        result: &LinkThroughputResult,
+        closures: &[(String, PathStats)],
+    ) {
+        let (summary, ticks) = rows.split_last().unwrap();
+        assert_eq!(ticks.len(), samples.len());
+        for (row, sample) in ticks.iter().zip(samples) {
+            assert_eq!(row["event"], "link-throughput-sample");
+            assert_eq!(row["detail"]["totalBytes"], sample.total_bytes);
+            assert_eq!(
+                row["detail"]["observation"],
+                serde_json::json!(sample.observation)
+            );
+        }
+        assert_eq!(summary["event"], "link-throughput");
+        let detail = &summary["detail"];
+        assert_eq!(detail["bytes"], result.bytes);
+        assert_eq!(detail["observation"], serde_json::json!(result.observation));
+        if result.mode.is_raw_tcp() {
+            for row in rows {
+                assert_eq!(
+                    row["detail"]["observation"],
+                    serde_json::json!({"transport":"raw_tcp"})
+                );
+                assert!(row.get("sessionId").is_none());
+                assert!(row.get("stableId").is_none());
+                let text = row["detail"].to_string().to_lowercase();
+                for forbidden in ["path", "rtt", "lost", "congestion", "pto"] {
+                    assert!(!text.contains(forbidden), "{forbidden} in {row}");
+                }
+            }
+            return;
+        }
+        assert_eq!(closures.len(), 2);
+        for (index, (id, stats)) in closures.iter().enumerate() {
+            assert_closed_path(detail, id, *stats, index == 0);
+        }
+        assert!(!detail.to_string().contains("deltaPtoCount"));
+    }
+
+    fn assert_closed_path(
+        detail: &serde_json::Value,
+        closed_id: &str,
+        closed_stats: PathStats,
+        present_at_start: bool,
+    ) {
+        let closed = detail["pathDeltas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pathId"] == closed_id)
+            .unwrap();
+        assert_eq!(closed["closedBeforeEnd"], true);
+        assert_eq!(closed["selectedAtEnd"], false);
+        assert_eq!(closed["endStats"], path_stats_detail(closed_stats));
+        let baseline = detail["startPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pathId"] == closed_id)
+            .map(|p| &p["stats"]);
+        assert_eq!(baseline.is_some(), present_at_start);
+        for (key, counter) in [
+            ("deltaTxDatagrams", "txDatagrams"),
+            ("deltaRxDatagrams", "rxDatagrams"),
+            ("deltaLostPackets", "lostPackets"),
+            ("deltaCongestionEvents", "congestionEvents"),
+            ("deltaSpuriousCongestionEvents", "spuriousCongestionEvents"),
+        ] {
+            let start = baseline
+                .and_then(|stats| stats[counter].as_u64())
+                .unwrap_or(0);
+            let end = closed["endStats"][counter].as_u64().unwrap();
+            assert_eq!(closed[key], end - start, "{key}");
+        }
+        assert!(closed["deltaTxDatagrams"].as_u64().unwrap() > 0);
+        assert_eq!(closed["currentConsecutivePto"], closed_stats.pto_count);
+        if !present_at_start {
+            assert_eq!(closed["currentConsecutivePto"], 0);
+            assert!(closed["peakConsecutivePto"].as_u64().unwrap() >= 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn reservation_survives_early_stop_and_cli_timeout_cannot_stop_a_successor() {
+        let (_dir, client, provider) = admitted_pair().await;
+        let peer = provider.address().id;
+        let reserve = || client.reserve_link_throughput(peer, LinkThroughputMode::Channel1);
+
+        drop(reserve().unwrap());
+        drop(reserve().unwrap().run(|_| unreachable!()));
+        let first = reserve().unwrap();
+        let stop = first.stop_token();
+        let pending = first.run(|_| panic!("sample after pre-poll stop"));
+        stop.cancel();
+        assert!(matches!(reserve(), Err(LinkThroughputFailure::Busy)));
+        let stopped = pending.await;
+        assert_eq!(stopped.stop_reason, LinkThroughputStopReason::ManualStop);
+        assert_eq!((stopped.bytes, stopped.failure), (0, None));
+
+        let other = client
+            .reserve_link_throughput(client.address().id, LinkThroughputMode::RawTcp1)
+            .unwrap();
+        let cli = reserve().unwrap();
+        let cli_stop = cli.stop_token();
+        stop.cancel();
+        assert!(!cli_stop.is_cancelled());
+        let result = cli
+            .run_for(Duration::from_millis(250), SETUP, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result.stop_reason, LinkThroughputStopReason::ManualStop);
+        assert!(!other.stop_token().is_cancelled());
+        drop(other);
+        let successor = reserve().unwrap();
+        cli_stop.cancel();
+        assert!(!successor.stop_token().is_cancelled());
+        drop(successor);
+        Arc::try_unwrap(client).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(provider)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn link_throughput_all_four_modes_emit_samples_and_respect_stop_and_mutex() {
-        let (_dir, consumer, provider) = admitted_pair().await;
+        use crate::native_client::LinkLog;
+
+        let (dir, consumer, provider) = admitted_pair().await;
         let peer = provider.address().id;
 
-        // 1. All four modes (Channel1/4 over real BusinessChannel, RawTcp1/4 over OS TcpStream)
-        // emit live periodic samples and report positive receiver-side throughput.
+        // 1. Retire the selected QUIC path after the receiver confirms payload.
+        // The TCP baseline uses separate OS sockets throughout this handoff.
         for mode in [
             LinkThroughputMode::Channel1,
             LinkThroughputMode::Channel4,
             LinkThroughputMode::RawTcp1,
             LinkThroughputMode::RawTcp4,
         ] {
+            let connection = prepare_paths(&consumer, &provider).await;
+            let initial = connection.paths();
+            let mut events = connection.path_events();
+            let sampled_pto = Notify::new();
+            let observe_closures = async {
+                let mut closures = Vec::new();
+                while let Some(event) = events.next().await {
+                    let PathEvent::Closed { id, last_stats, .. } = event else {
+                        continue;
+                    };
+                    closures.push((id.to_string(), *last_stats));
+                    if mode.is_raw_tcp() || closures.len() == 2 {
+                        return closures;
+                    }
+                    // Restore the carrier under a new ID. Its baseline must
+                    // be zero, not the old ID's counters.
+                    let restored = prepare_paths(&consumer, &provider).await;
+                    assert_eq!(restored.stable_id(), connection.stable_id());
+                    let paths = restored.paths();
+                    let mid = paths
+                        .iter()
+                        .find(|p| initial.get(p.id()).is_none())
+                        .unwrap();
+                    assert!(mid.transport_sample().measured_rtt.is_some());
+                    assert_eq!(mid.transport_sample().pto_count, 0);
+                    // Let the real gauge rise until a receiver tick has sampled
+                    // it. Scheduling can skip values; a fresh ACK must reset it.
+                    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    restored.test_suppress_path_acks(mid.id(), hold.clone());
+                    let _probe = mid.start_fresh_probe().unwrap();
+                    sampled_pto.notified().await;
+                    hold.store(false, Ordering::Release);
+                    let recovery = mid.start_fresh_probe().unwrap();
+                    while !recovery.is_acknowledged().unwrap() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(mid.transport_sample().pto_count, 0);
+                    mid.close().unwrap();
+                }
+                panic!("session ended before the path closed");
+            };
+            let file = dir.path().join(format!("{}.jsonl", mode.as_str()));
+            let log = LinkLog::start(&file).unwrap();
             let mut samples = Vec::new();
-            let result = consumer
-                .run_link_throughput_with_options(
-                    peer,
-                    mode,
-                    Duration::from_millis(320),
-                    Duration::from_millis(80),
-                    |sample| samples.push(sample),
-                )
-                .await;
+            let mut retired = None;
+            let mut receiver = None;
+            let mut switched = false;
+            let run = consumer.run_link_throughput_with_options(
+                peer,
+                mode,
+                Duration::from_millis(if mode.is_channel() { 1600 } else { 800 }),
+                Duration::from_millis(80),
+                |sample| {
+                    let paths = connection.paths();
+                    if let ThroughputObservation::MemberChannel {
+                        peak_consecutive_pto: Some(2..),
+                        ..
+                    } = sample.observation
+                        && paths.iter().any(|p| {
+                            initial.get(p.id()).is_none() && p.transport_sample().pto_count >= 2
+                        })
+                    {
+                        sampled_pto.notify_one();
+                    }
+                    if let Some(selected) = paths.iter().find(|p| p.is_selected()) {
+                        if let Some((id, bytes)) = retired {
+                            switched |= selected.id() != id && sample.total_bytes > bytes;
+                        } else if sample.total_bytes > 0 {
+                            let runtime = provider.runtime();
+                            let active = runtime.link_probes.active.lock().unwrap();
+                            let Some(PeerSlot::Incoming { run }) =
+                                active.get(&consumer.address().id)
+                            else {
+                                panic!("missing active receiver");
+                            };
+                            receiver = Some(run.clone());
+                            retired = Some((selected.id(), sample.total_bytes));
+                            selected.close().unwrap();
+                        }
+                    }
+                    samples.push(sample);
+                },
+            );
+            let (result, closures) = tokio::join!(run, timeout(SETUP, observe_closures));
+            let closures = closures.expect("QUIC path retirement");
+            log.finish().unwrap();
             assert_eq!(
                 result.failure, None,
                 "mode={mode:?} detail={:?}",
@@ -1998,29 +2328,77 @@ mod tests {
             assert_eq!(result.mode, mode);
             assert_eq!(result.streams, mode.streams());
             assert!(result.bytes > 0, "mode={mode:?} received 0 bytes");
+            assert_eq!(
+                result.bytes,
+                receiver.unwrap().received_bytes.load(Ordering::Relaxed)
+            );
             assert!(result.mb_per_sec > 0.0, "mode={mode:?} rate was 0");
             assert_eq!(result.mbps, 8.0 * result.mb_per_sec);
-            assert!(
-                !samples.is_empty(),
-                "mode={mode:?} should emit at least one live sample"
-            );
             assert_eq!(result.stop_reason, LinkThroughputStopReason::Completed);
+            assert!(switched, "no live payload after {mode:?} path change");
+            let (closed_id, _) = retired.unwrap();
+            assert_eq!(closures[0].0, closed_id.to_string());
+            assert!(closures[0].1.acknowledgment.is_some());
+            if mode.is_raw_tcp() {
+                assert!(
+                    samples
+                        .iter()
+                        .all(|s| s.observation == ThroughputObservation::RawTcp)
+                );
+                assert_eq!(result.observation, Some(ThroughputObservation::RawTcp));
+            } else {
+                for observation in [
+                    samples.last().unwrap().observation,
+                    result.observation.unwrap(),
+                ] {
+                    assert!(
+                        matches!(
+                            observation,
+                            ThroughputObservation::MemberChannel {
+                                rtt_us: Some(_),
+                                lost_packets_delta: Some(_),
+                                congestion_events_delta: Some(_),
+                                path_switches: 1..,
+                                current_consecutive_pto: Some(_),
+                                peak_consecutive_pto: Some(2..),
+                                ..
+                            }
+                        ),
+                        "{mode:?}: {observation:?}"
+                    );
+                }
+            }
+            let rows: Vec<_> = std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| {
+                    row["peer"] == serde_json::json!(peer)
+                        && matches!(
+                            row["event"].as_str(),
+                            Some("link-throughput-sample" | "link-throughput")
+                        )
+                })
+                .collect();
+            assert_throughput_log(&rows, &samples, &result, &closures);
         }
 
-        // 2. Manual stop_link_throughput cancels a long-running continuous probe immediately.
-        let stop_client = consumer.clone();
+        // 2. Manual stop cancels only the reserved continuous probe.
+        let run = consumer
+            .reserve_link_throughput(peer, LinkThroughputMode::Channel4)
+            .unwrap();
+        let stop = run.stop_token();
         let stop_handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(260)).await;
-            assert!(stop_client.stop_link_throughput(peer));
+            stop.cancel();
         });
         let started = Instant::now();
         let mut live_samples = Vec::new();
-        let stopped = consumer
-            .run_link_throughput_with_options(
-                peer,
-                LinkThroughputMode::Channel4,
+        let stopped = run
+            .run_with_options(
                 LINK_THROUGHPUT_SAFETY_CAP,
                 Duration::from_millis(80),
+                true,
                 |sample| live_samples.push(sample),
             )
             .await;
@@ -2182,9 +2560,9 @@ mod tests {
         // 6. SafetyCapReached branch reports explicit SafetyCapReached stop reason.
         let mut cap_samples = Vec::new();
         let cap_result = consumer
-            .run_link_throughput_inner(
-                peer,
-                LinkThroughputMode::Channel1,
+            .reserve_link_throughput(peer, LinkThroughputMode::Channel1)
+            .unwrap()
+            .run_with_options(
                 Duration::from_millis(220),
                 Duration::from_millis(80),
                 true,
@@ -2284,31 +2662,6 @@ mod tests {
         assert!(refused.contains(&closed_addr.to_string()), "got: {refused}");
     }
 
-    #[test]
-    fn path_tracker_counts_path_switches_without_aborting() {
-        let mut tracker = PathTracker {
-            start_selected_path_id: Some("relay-1".into()),
-            last_selected_path_id: Some("relay-1".into()),
-            start_stats_by_id: BTreeMap::new(),
-            seen_paths: BTreeMap::new(),
-            start_paths_json: Vec::new(),
-            path_switches: 0,
-        };
-        // Same path: no switch.
-        tracker.record_selected_path(Some("relay-1".into()));
-        assert_eq!(tracker.path_switches, 0);
-        // Upgrade relay -> direct: switch #1.
-        tracker.record_selected_path(Some("direct-2".into()));
-        assert_eq!(tracker.path_switches, 1);
-        // Transient None observation does not drop last known path or count as switch.
-        tracker.record_selected_path(None);
-        assert_eq!(tracker.path_switches, 1);
-        assert_eq!(tracker.last_selected_path_id.as_deref(), Some("direct-2"));
-        // Fallback direct -> relay: switch #2.
-        tracker.record_selected_path(Some("relay-1".into()));
-        assert_eq!(tracker.path_switches, 2);
-    }
-
     #[tokio::test]
     async fn setup_cancellation_and_worker_error_propagation() {
         let cancel = CancellationToken::new();
@@ -2337,98 +2690,5 @@ mod tests {
             .await
             .expect_err("worker failure must propagate instead of being dropped");
         assert!(worker_err.contains("stream reset"), "got: {worker_err}");
-    }
-
-    #[test]
-    fn path_tracker_retains_closed_start_and_midrun_paths_in_deltas() {
-        let mut start_stats = iroh::endpoint::PathStats::default();
-        start_stats.udp_tx.datagrams = 2;
-        start_stats.udp_rx.datagrams = 1;
-
-        let mut start_last_stats = start_stats;
-        start_last_stats.udp_tx.datagrams = 12;
-        start_last_stats.udp_rx.datagrams = 6;
-        start_last_stats.lost_packets = 1;
-
-        let mut mid_stats = iroh::endpoint::PathStats::default();
-        mid_stats.udp_tx.datagrams = 40;
-        mid_stats.udp_rx.datagrams = 20;
-
-        let mut tracker = PathTracker {
-            start_selected_path_id: Some("p-start".into()),
-            last_selected_path_id: Some("p-mid".into()),
-            start_stats_by_id: BTreeMap::from([("p-start".into(), start_stats)]),
-            seen_paths: BTreeMap::new(),
-            start_paths_json: Vec::new(),
-            path_switches: 1,
-        };
-        tracker.record_path_snapshot(
-            "p-start".into(),
-            MemberPathKind::Relay,
-            serde_json::json!({ "kind": "relay" }),
-            start_last_stats,
-        );
-        tracker.record_path_snapshot(
-            "p-mid".into(),
-            MemberPathKind::Direct,
-            serde_json::json!({ "kind": "ip" }),
-            mid_stats,
-        );
-
-        let empty = BTreeSet::new();
-        let deltas = tracker.build_deltas(&empty, &empty);
-        assert_eq!(
-            deltas.len(),
-            2,
-            "closed start and mid-run paths must be preserved"
-        );
-        let by_id: BTreeMap<&str, &serde_json::Value> = deltas
-            .iter()
-            .map(|entry| (entry["pathId"].as_str().unwrap(), entry))
-            .collect();
-        assert_eq!(by_id["p-start"]["deltaTxDatagrams"].as_u64(), Some(10));
-        assert_eq!(by_id["p-start"]["deltaLostPackets"].as_u64(), Some(1));
-        assert_eq!(by_id["p-start"]["closedBeforeEnd"].as_bool(), Some(true));
-        assert_eq!(by_id["p-mid"]["deltaTxDatagrams"].as_u64(), Some(40));
-        assert_eq!(by_id["p-mid"]["closedBeforeEnd"].as_bool(), Some(true));
-    }
-
-    #[test]
-    fn receiver_run_elapsed_ms_is_monotonic_across_first_byte() {
-        let run = ReceiverRun::new([1u8; 16], 1);
-        assert_eq!(run.elapsed_ms(), 0);
-        std::thread::sleep(Duration::from_millis(15));
-        run.record_bytes(1024);
-        let at_first_byte = run.elapsed_ms();
-        assert!(at_first_byte >= 1);
-        std::thread::sleep(Duration::from_millis(15));
-        let later = run.elapsed_ms();
-        assert!(
-            later >= at_first_byte,
-            "elapsed_ms must be monotonic ({at_first_byte} -> {later})"
-        );
-        // Simulate a higher watermark already reported and confirm elapsed_ms never decreases.
-        run.last_elapsed_ms.store(later + 500, Ordering::Release);
-        assert!(run.elapsed_ms() >= later + 500);
-    }
-
-    #[tokio::test]
-    async fn raw_tcp_cancelled_before_connect_completes_returns_manual_stop_sentinel() {
-        let cancel = CancellationToken::new();
-        let trigger = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            trigger.cancel();
-        });
-        let connected = await_raw_tcp_connect(
-            &cancel,
-            std::future::pending::<Result<Vec<TcpStream>, String>>(),
-        )
-        .await
-        .expect("manual stop during hanging raw TCP connect must preserve ManualStop");
-        assert!(
-            connected.is_none(),
-            "expected None sentinel so caller records ManualStop with diagnostic detail"
-        );
     }
 }

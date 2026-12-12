@@ -7,15 +7,18 @@ mod tty;
 #[cfg(test)]
 mod tests;
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
 use miocube_core::virtual_network::ip_pool::Ipv4Cidr;
 use miocube_types::{
     DigestId, VerifyingKeyId,
     host_ipc::{
-        LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent, LocalApiRequest, LocalApiResponse,
-        LocalApiStreamSpec,
+        ConfigEdit, LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent, LocalApiRequest,
+        LocalApiResponse, LocalApiStreamSpec,
     },
     virtual_network::{
         PeerVirtualIpDto, SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
@@ -34,7 +37,7 @@ use file_stream::{
     Credential, MAX_CREDENTIAL_BYTES, Upload, encode_base64, export_credential, passphrase,
     read_credential_text, read_secret_file,
 };
-use output::{CliError, Exit, Output, Result};
+use output::{CliError, Exit, Output, Result, UploadReport, UploadResult};
 use transport::{StreamFrame, call, open_stream};
 use tty::{Interrupt, interrupted};
 
@@ -201,25 +204,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             FileCommand::Resume { task_id } => Request::FileResume { task_id },
             FileCommand::Send { peer, paths } => {
                 let mut interrupt = Interrupt::new()?;
-                let send = async {
-                    // Validate all paths before offering any files.
-                    let uploads = paths
-                        .iter()
-                        .map(|path| Upload::open(path))
-                        .collect::<Result<Vec<_>>>()?;
-                    for upload in uploads {
-                        upload.send(endpoint.connect().await?, &peer, out).await?;
-                    }
-                    out.success(
-                        &json!({"status":"ok", "sent":paths.len()}),
-                        format_args!("Sent {} file(s).", paths.len()),
-                    )?;
-                    Ok(Exit::Ok)
-                };
-                return tokio::select! {
-                    result = send => result.map(|exit| exit as i32),
-                    _ = interrupt.wait() => Err(interrupted()),
-                };
+                return send_files(&endpoint, &peer, &paths, out, interrupt.wait()).await;
             }
             FileCommand::Recv { task_id, directory } => {
                 let mut interrupt = Interrupt::new()?;
@@ -455,6 +440,58 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
     }
 }
 
+async fn send_files(
+    endpoint: &Endpoint,
+    peer: &str,
+    paths: &[PathBuf],
+    out: &mut Output<'_>,
+    interrupt: impl Future<Output = ()>,
+) -> Result<i32> {
+    let mut reports: Vec<_> = paths
+        .iter()
+        .map(|path| UploadReport {
+            path: path.to_string_lossy(),
+            task_id: None,
+            result: UploadResult::NotAttempted,
+        })
+        .collect();
+    // Keep the validated handles open. No connection is made until all pass.
+    let mut uploads = Vec::with_capacity(paths.len());
+    for (path, report) in paths.iter().zip(&mut reports) {
+        match Upload::open(path) {
+            Ok(upload) => uploads.push(upload),
+            Err(error) => {
+                let exit = report.fail(error);
+                return out.uploads(&reports, exit);
+            }
+        }
+    }
+
+    tokio::pin!(interrupt);
+    let mut exit = Exit::Ok;
+    for (upload, report) in uploads.into_iter().zip(&mut reports) {
+        let result = tokio::select! {
+            biased;
+            _ = &mut interrupt => {
+                exit = Exit::Failed;
+                break;
+            }
+            result = async {
+                upload.send(endpoint.connect().await?, peer, out, report).await
+            } => result,
+        };
+        if let Err(error) = result {
+            exit = report.fail(error);
+            break;
+        }
+        if !report.completed() {
+            exit = Exit::Failed;
+            break;
+        }
+    }
+    out.uploads(&reports, exit)
+}
+
 async fn dispatch_request(
     connection: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: LocalApiRequest,
@@ -530,11 +567,13 @@ fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
             ipv6_salt: args.vnet_claim_ipv6_salt,
         });
     }
-    Ok(LocalApiRequest::SetConfig {
-        alias: args.alias,
-        operator: args.operator,
-        clear_operator: args.clear_operator,
-    })
+    let edit = match (args.alias, args.operator, args.clear_operator) {
+        (Some(alias), None, false) => ConfigEdit::SetAlias { alias },
+        (None, Some(operator), false) => ConfigEdit::SetOperator { operator },
+        (None, None, true) => ConfigEdit::ClearOperator {},
+        _ => return Err(CliError::usage("specify exactly one setting to change")),
+    };
+    Ok(LocalApiRequest::SetConfig(edit))
 }
 
 async fn route_offer_id(

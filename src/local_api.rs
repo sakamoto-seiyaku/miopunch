@@ -488,11 +488,7 @@ impl LocalControl {
             Request::Up
             | Request::Down
             | Request::PairCancel
-            | Request::SetConfig {
-                operator: None,
-                clear_operator: false,
-                ..
-            }
+            | Request::SetConfig(ConfigEdit::SetAlias { .. })
             | Request::InviteOneTime
             | Request::InvitePrecode { .. }
             | Request::InviteGuest { .. }
@@ -525,7 +521,7 @@ impl LocalControl {
             | Request::AcknowledgeRecoverySaved
             | Request::PairStart { .. }
             | Request::Join { .. }
-            | Request::SetConfig { .. }
+            | Request::SetConfig(ConfigEdit::SetOperator { .. } | ConfigEdit::ClearOperator {})
             | Request::BackupExport { .. }
             | Request::BackupImport { .. }
             | Request::RecoveryCardExport { .. }
@@ -1086,7 +1082,7 @@ impl LocalApiServer {
         operator_epoch: Option<CancellationToken>,
     ) -> ApiResult {
         let request = &grant.request;
-        let tracked = matches!(request, Request::SetConfig { .. })
+        let tracked = matches!(request, Request::SetConfig(_))
             || self.host_hooks.is_none()
                 && matches!(
                     request,
@@ -1324,70 +1320,59 @@ impl LocalApiServer {
         Ok(Response::Ok)
     }
 
-    async fn set_config(
-        &self,
-        alias: &Option<String>,
-        operator: &Option<String>,
-        clear: bool,
-    ) -> ApiResult {
-        if clear && operator.is_some() {
-            return Err(invalid("operator cannot be set and cleared together"));
-        }
+    async fn set_alias(&self, alias: &str) -> ApiResult {
+        crate::native_client::DeviceAlias::new(alias)
+            .map_err(|_| invalid("invalid device alias"))?;
+        let active = self.active().await?;
+        let alias = alias.to_owned();
+        let handle = tokio::runtime::Handle::current();
+        // The lifecycle task retains the transition guard until the write
+        // settles, even when the requesting connection goes away.
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(active.client.set_device_display_name(&alias))
+        })
+        .await
+        .map_err(|_| error(Code::Internal, "device alias worker stopped"))?
+        .map_err(failed("could not save the device alias"))?;
+        Ok(Response::Ok)
+    }
+
+    async fn set_operator(&self, operator: Option<&str>) -> ApiResult {
         let operator_update = operator
-            .as_deref()
             .map(|value| parse_operator(self.host_mode, value))
             .transpose()?;
         #[cfg(unix)]
-        if let Some(transport) = &self.operator_transport
-            && (clear || operator_update.is_some())
-        {
+        if let Some(transport) = &self.operator_transport {
             transport
                 .validate_operator(operator_uid(operator_update.as_deref()))
                 .map_err(|message| error(Code::InvalidArgument, message))?;
         }
-        if let Some(alias) = alias {
-            crate::native_client::DeviceAlias::new(alias)
-                .map_err(|_| invalid("invalid device alias"))?;
-            let active = self.active().await?;
-            let alias = alias.clone();
-            let handle = tokio::runtime::Handle::current();
-            // The lifecycle task retains the transition guard until the write
-            // settles, even when the requesting connection goes away.
-            tokio::task::spawn_blocking(move || {
-                handle.block_on(active.client.set_device_display_name(&alias))
-            })
-            .await
-            .map_err(|_| error(Code::Internal, "device alias worker stopped"))?
-            .map_err(failed("could not save the device alias"))?;
-        }
-        if clear || operator_update.is_some() {
-            let dir = self.data_dir.clone();
-            let saved = operator_update.clone();
-            tokio::task::spawn_blocking(move || -> io::Result<()> {
-                std::fs::create_dir_all(&dir)?;
-                let encoded = serde_json::to_vec(&saved).map_err(io::Error::other)?;
-                crate::native_files::write_private_atomic(&dir.join(OPERATOR_SETTINGS), &encoded)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| error(Code::Internal, "could not save the LocalAPI operator"))?;
-            let mut state = self.state.write().await;
-            state.operator_epoch.cancel();
-            state.operator_epoch = CancellationToken::new();
-            state.operator = operator_update;
-            state.operator_is_configured = true;
-            #[cfg(unix)]
-            if let Some(transport) = &self.operator_transport {
-                transport
-                    .update_permissions(operator_uid(state.operator.as_deref()))
-                    .map_err(|_| {
-                        error(
-                            Code::Internal,
-                            "operator saved, but socket permissions could not be updated",
-                        )
-                    })?;
-            }
+        let dir = self.data_dir.clone();
+        let saved = operator_update.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            let encoded = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+            crate::native_files::write_private_atomic(&dir.join(OPERATOR_SETTINGS), &encoded)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| error(Code::Internal, "could not save the LocalAPI operator"))?;
+        let mut state = self.state.write().await;
+        state.operator_epoch.cancel();
+        state.operator_epoch = CancellationToken::new();
+        state.operator = operator_update;
+        state.operator_is_configured = true;
+        #[cfg(unix)]
+        if let Some(transport) = &self.operator_transport {
+            transport
+                .update_permissions(operator_uid(state.operator.as_deref()))
+                .map_err(|_| {
+                    error(
+                        Code::Internal,
+                        "operator saved, but socket permissions could not be updated",
+                    )
+                })?;
         }
         Ok(Response::Ok)
     }

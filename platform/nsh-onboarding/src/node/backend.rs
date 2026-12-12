@@ -17,10 +17,6 @@ use crate::shares;
 
 #[cfg(test)]
 use miocube_native::native_client::ClientStatus;
-#[cfg(any(windows, test))]
-use miocube_native::native_client::{
-    LinkThroughputFailure, LinkThroughputResult, LinkThroughputStopReason,
-};
 use miocube_native::{
     client_host::HostLease,
     invitation_pairing::PairingInfo,
@@ -39,6 +35,11 @@ use miocube_native::{
 use miocube_native::{
     management_auth::NetworkAnchor,
     native_client::{EndpointId, MemberLinks, MemberPing, MemberPingStage},
+};
+#[cfg(any(windows, test))]
+use miocube_native::{
+    native_client::{LinkThroughputFailure, LinkThroughputResult},
+    windows_service::user_bridge::UserBridgeCancellationToken as StopToken,
 };
 #[cfg(any(windows, test))]
 use miocube_types::links::LinkThroughputMode;
@@ -828,59 +829,88 @@ fn start_native_ping(
 }
 
 #[cfg(any(windows, test))]
+pub(crate) fn start_ipc_throughput(
+    links: &mut links::Controller,
+    control: Arc<UserControlClient>,
+    view: Arc<Mutex<Snapshot>>,
+    network: NetworkAnchor,
+    peer: EndpointId,
+    mode: LinkThroughputMode,
+) {
+    links.start_throughput(view, network, peer, mode, move |token, reporter| {
+        let stop = StopToken::new();
+        let run = run_ipc_throughput(control, peer, token, mode, reporter, stop.clone());
+        Ok((stop, run))
+    });
+}
+
+#[cfg(any(windows, test))]
 async fn run_ipc_throughput(
     control: Arc<UserControlClient>,
     peer: EndpointId,
     token: u64,
     mode: LinkThroughputMode,
     reporter: links::ThroughputReporter,
+    stop: StopToken,
 ) -> Option<LinkThroughputResult> {
     use miocube_types::host_ipc::UserControlEvent;
-    let mut events = control.subscribe_events();
-    let started = control
+    let peer = peer.to_string();
+    let mut events = control.subscribe_throughput(&peer, token).ok()?;
+    match control
         .call(UserControlRequest::StartLinkThroughput {
             token,
-            peer: peer.to_string(),
+            peer: peer.clone(),
             mode,
         })
-        .await;
-    if !matches!(started, Ok(UserControlResponse::Ok)) {
-        return Some(LinkThroughputResult {
-            mode,
-            streams: 0,
-            bytes: 0,
-            elapsed_ms: 0,
-            mb_per_sec: 0.0,
-            mbps: 0.0,
-            path_kind: None,
-            rtt: None,
-            lost_packets_delta: 0,
-            path_switches: 0,
-            stop_reason: LinkThroughputStopReason::Failed,
-            failure: Some(LinkThroughputFailure::NotConnected),
-            detail: None,
-        });
+        .await
+    {
+        Ok(UserControlResponse::Ok) => {}
+        Ok(UserControlResponse::CodedError { code, .. }) if code == "busy" => {
+            return Some(LinkThroughputResult::failed(
+                mode,
+                LinkThroughputFailure::Busy,
+            ));
+        }
+        Ok(_) => {
+            return Some(LinkThroughputResult::failed(
+                mode,
+                LinkThroughputFailure::NotConnected,
+            ));
+        }
+        Err(_) => {
+            // Admission is uncertain after a lost reply. Close the owner so
+            // an admitted worker cannot continue without its waiter.
+            control.disconnect();
+            return None;
+        }
     }
+
+    // Latch even a Stop requested before the first poll, but never let its
+    // RPC overtake Start. The terminal event can precede either RPC reply.
+    let send_stop = async {
+        stop.cancelled().await;
+        control
+            .call(UserControlRequest::StopLinkThroughput { token, peer })
+            .await
+    };
+    tokio::pin!(send_stop);
+    let mut sent = false;
     loop {
-        match events.recv().await {
-            Ok(UserControlEvent::ThroughputSample {
-                token: current,
-                sample,
-                ..
-            }) if current == token => {
-                if !reporter.sample(sample.into()) {
-                    return None;
+        tokio::select! {
+            result = &mut send_stop, if !sent => {
+                sent = true;
+                if !matches!(result, Ok(UserControlResponse::Ok)) {
+                    control.disconnect();
                 }
             }
-            Ok(UserControlEvent::ThroughputFinished {
-                token: current,
-                result,
-                ..
-            }) if current == token => {
-                return Some(result.into());
+            event = events.recv() => match event? {
+                UserControlEvent::ThroughputSample { sample, .. } => {
+                    if !reporter.sample(sample.into()) {
+                        stop.cancel();
+                    }
+                }
+                UserControlEvent::ThroughputFinished { result, .. } => return Some(result.into()),
             }
-            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
@@ -1624,6 +1654,12 @@ impl Controller {
     }
 
     pub(super) async fn open(&mut self) -> Result<(), ClientError> {
+        #[cfg(target_os = "android")]
+        tokio::spawn(super::read_android_boot(self.state.clone(), async {
+            tokio::task::spawn_blocking(crate::android_bridge::auto_start_on_boot)
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+        }));
         #[cfg(windows)]
         if !self.options.standalone_only {
             use miocube_native::windows_service::scm::{
@@ -1723,93 +1759,67 @@ impl Controller {
 
     #[cfg(target_os = "android")]
     pub(super) async fn refresh_android_attachment(&mut self) {
-        use crate::android_bridge::{AndroidHostState, android_host_state};
+        use crate::android_bridge::android_host_snapshot;
 
         if self.is_service_attached() {
             return;
         }
-        let running = crate::android_bridge::running_client();
-        let same = matches!((&self.client, &running), (Some(current), Some(next)) if Arc::ptr_eq(current, next));
-        if !same {
-            if self.take_standalone_client().is_some() {
+        let mut host = android_host_snapshot();
+        if let Some(current) = &self.client
+            && !host
+                .client
+                .as_ref()
+                .is_some_and(|next| Arc::ptr_eq(current, next))
+        {
+            drop(self.take_standalone_client());
+            self.invitation = None;
+            self.android_files = Default::default();
+            if host.client.is_none() {
+                // Publish detachment before waiting for old session jobs.
+                self.publish_android_host(&host);
                 self.stop_session_work().await;
-                self.invitation = None;
-                self.android_files = Default::default();
-                self.change(|state| {
-                    let boot = state.auto_start_on_boot.take();
-                    let write_error = state.auto_start_write_error.take();
-                    *state = Snapshot::default();
-                    state.auto_start_on_boot = boot;
-                    state.auto_start_write_error = write_error;
-                });
-            }
-            if let Some(client) = running {
-                self.invitation = std::fs::read(self.path.join("client.invitation"))
-                    .ok()
-                    .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
-                self.attach_client(client);
-            }
-        }
-
-        let needs_boot_read = self.state.lock().unwrap().auto_start_on_boot.is_none();
-        let boot = if needs_boot_read {
-            Some(
-                tokio::task::spawn_blocking(crate::android_bridge::auto_start_on_boot)
-                    .await
-                    .unwrap_or_else(|error| Err(error.to_string())),
-            )
-        } else {
-            None
-        };
-        let has_identity = self.path.join("node.key").is_file();
-        let host_state = android_host_state();
-        let pairing = self.pairing.is_some();
-        let attached = self.client.is_some();
-        self.change(|state| {
-            if let Some(boot) = boot {
-                state.auto_start_on_boot = Some(boot);
-            }
-            state.android_host_state = host_state.clone();
-            state.android_has_identity = has_identity;
-            state.android_host_attached = attached;
-            if pairing || attached {
                 return;
             }
-            state.network_paused = matches!(&host_state, AndroidHostState::Stopped) && has_identity;
-            state.stage = match host_state {
-                AndroidHostState::Starting => Stage::Starting,
-                AndroidHostState::Stopped if !has_identity => Stage::New,
-                AndroidHostState::Stopped
-                | AndroidHostState::Stopping
-                | AndroidHostState::Failed(_) => Stage::Down,
-                AndroidHostState::Running => state.stage.clone(),
-            };
-        });
+            // A restart overtook the last poll. Don't keep its client across cleanup.
+            drop(host);
+            self.stop_session_work().await;
+            host = android_host_snapshot();
+        }
+        if self.client.is_none()
+            && let Some(client) = &host.client
+        {
+            self.invitation = std::fs::read(self.path.join("client.invitation"))
+                .ok()
+                .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+            self.attach_client(client.clone());
+        }
+        self.publish_android_host(&host);
+    }
+
+    #[cfg(target_os = "android")]
+    fn publish_android_host(
+        &self,
+        host: &crate::android_bridge::AndroidHostSnapshot<Arc<NativeClient>>,
+    ) {
+        let has_identity = self.path.join("node.key").is_file();
+        let pairing = self.pairing.is_some();
+        self.change(|state| state.apply_android_host(host, has_identity, pairing));
     }
 
     #[cfg(target_os = "android")]
     async fn request_android_host(&mut self, start: bool) -> Result<ApiResponse, ApiResponse> {
-        use crate::android_bridge::{
-            AndroidHostState, android_host_state, request_host_start, request_host_stop,
-        };
+        use crate::android_bridge::{AndroidHostState, request_host_start, request_host_stop};
 
         let result = tokio::task::spawn_blocking(move || {
-            let current = android_host_state();
-            match (&current, start) {
-                (
-                    AndroidHostState::Starting
-                    | AndroidHostState::Running
-                    | AndroidHostState::Stopping,
-                    true,
-                )
-                | (AndroidHostState::Stopping | AndroidHostState::Stopped, false) => current,
-                (_, true) => request_host_start(),
-                (_, false) => request_host_stop(),
+            if start {
+                request_host_start()
+            } else {
+                request_host_stop()
             }
         })
         .await
         .unwrap_or_else(|error| AndroidHostState::Failed(error.to_string()));
-        self.change(|state| state.android_host_state = result.clone());
+        self.refresh_android_attachment().await;
         match result {
             AndroidHostState::Failed(message) => Err(ApiResponse::Error {
                 code: Code::NotRunning,
@@ -2504,54 +2514,18 @@ impl Controller {
                 match &self.backend {
                     ClientBackend::Standalone => {
                         let client = self.client.clone().ok_or("节点尚未打开")?;
-                        let stop_client = client.clone();
-                        self.links.start_throughput(
-                            view,
-                            network,
-                            peer,
-                            mode,
-                            move |_, reporter| async move {
-                                Some(
-                                    client
-                                        .run_link_throughput(peer, mode, move |sample| {
-                                            reporter.sample(sample);
-                                        })
-                                        .await,
-                                )
-                            },
-                            Some(Box::new(move || {
-                                stop_client.stop_link_throughput(peer);
-                            })),
-                        );
+                        self.links
+                            .start_native_throughput(view, network, peer, mode, &client);
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?.clone();
-                        self.links.start_throughput(
-                            view,
-                            network,
-                            peer,
-                            mode,
-                            move |token, reporter| {
-                                run_ipc_throughput(control, peer, token, mode, reporter)
-                            },
-                            None,
-                        );
+                        start_ipc_throughput(&mut self.links, control, view, network, peer, mode);
                     }
                 }
             }
             #[cfg(any(windows, test))]
             Action::StopThroughput(network, peer) => {
-                if self.links.stop_throughput(&self.state, network, peer)
-                    && let Some(control) = self.service_control()
-                {
-                    let _ = rpc_ok(
-                        control.as_ref(),
-                        UserControlRequest::StopLinkThroughput {
-                            peer: peer.to_string(),
-                        },
-                    )
-                    .await;
-                }
+                self.links.stop_throughput(&self.state, network, peer);
             }
             Action::PrepareRecoveryFile {
                 passphrase,
@@ -3561,7 +3535,8 @@ impl Controller {
             (self.links.next_seq().await, None)
         };
         #[cfg(target_os = "android")]
-        if !crate::android_bridge::running_client()
+        if !crate::android_bridge::android_host_snapshot()
+            .client
             .is_some_and(|current| Arc::ptr_eq(&client, &current))
         {
             self.refresh_android_attachment().await;

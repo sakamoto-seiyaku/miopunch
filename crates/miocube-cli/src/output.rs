@@ -13,7 +13,7 @@ use miocube_types::{
     NetworkId, NodeId,
     host_ipc::{
         LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiGuestOutcome,
-        LocalApiResponse, LocalApiStage, MemberPingDto,
+        LocalApiResponse, LocalApiStage, LocalApiUploadOutcome, MemberPingDto,
     },
     virtual_network::{
         OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
@@ -50,6 +50,63 @@ impl From<LocalApiErrorCode> for Exit {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, CliError>;
+
+#[derive(Serialize)]
+pub(crate) struct UploadReport<'a> {
+    pub path: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(flatten)]
+    pub result: UploadResult,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum UploadResult {
+    NotAttempted,
+    Failed {
+        code: String,
+        detail: String,
+    },
+    #[serde(untagged)]
+    Transfer(LocalApiUploadOutcome),
+}
+
+impl UploadReport<'_> {
+    pub fn open_error(&mut self, error: &CliError) {
+        // An explicit rejection means the host did not accept the stream.
+        // A transport failure while awaiting the response does not.
+        if let Some(code) = error.code {
+            self.result = UploadResult::Failed {
+                code: label(code),
+                detail: error.message.clone(),
+            };
+        }
+    }
+
+    pub fn fail(&mut self, error: CliError) -> Exit {
+        match &mut self.result {
+            UploadResult::NotAttempted => {
+                self.result = UploadResult::Failed {
+                    code: label(error.exit),
+                    detail: error.message,
+                };
+            }
+            UploadResult::Transfer(LocalApiUploadOutcome::Unconfirmed { detail }) => {
+                *detail = format!("{error}. Check file ls before sending again.");
+            }
+            _ => {}
+        }
+        error.exit
+    }
+
+    pub fn completed(&self) -> bool {
+        matches!(
+            self.result,
+            UploadResult::Transfer(LocalApiUploadOutcome::Completed { .. })
+        )
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct CliError {
@@ -148,6 +205,61 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
+    pub fn uploads(&mut self, outcomes: &[UploadReport<'_>], exit: Exit) -> Result<i32> {
+        use LocalApiUploadOutcome as Outcome;
+        use UploadResult::Transfer;
+
+        if self.json {
+            write_json_line(
+                self.stdout,
+                &json!({"status": "file_send", "outcomes": outcomes}),
+            )?;
+        } else {
+            for item in outcomes {
+                write!(self.stdout, "{}", terminal_text(&item.path))?;
+                if let Some(id) = &item.task_id {
+                    write!(self.stdout, " [task {}]", terminal_text(id))?;
+                }
+                match &item.result {
+                    UploadResult::NotAttempted => writeln!(self.stdout, ": not_attempted")?,
+                    UploadResult::Failed { code, detail } => {
+                        writeln!(self.stdout, ": failed ({code}): {}", terminal_text(detail))?
+                    }
+                    Transfer(Outcome::Completed { receipt }) => writeln!(
+                        self.stdout,
+                        ": completed; saved as {} ({} bytes, SHA-256 {})",
+                        terminal_text(&receipt.saved_name),
+                        receipt.size,
+                        receipt.sha256
+                    )?,
+                    Transfer(Outcome::Paused { detail }) => {
+                        writeln!(self.stdout, ": paused: {}", terminal_text(detail))?
+                    }
+                    Transfer(Outcome::Unconfirmed { detail }) => {
+                        writeln!(self.stdout, ": unconfirmed: {}", terminal_text(detail))?
+                    }
+                    Transfer(Outcome::Cancelled { detail }) => {
+                        writeln!(self.stdout, ": cancelled: {}", terminal_text(detail))?
+                    }
+                    Transfer(Outcome::NotSent { code, detail }) => writeln!(
+                        self.stdout,
+                        ": not_sent ({}): {}",
+                        label(code),
+                        terminal_text(detail)
+                    )?,
+                    Transfer(Outcome::Failed { code, detail }) => writeln!(
+                        self.stdout,
+                        ": failed ({}): {}",
+                        label(code),
+                        terminal_text(detail)
+                    )?,
+                }
+            }
+            self.stdout.flush()?;
+        }
+        Ok(exit as i32)
+    }
+
     pub fn response(&mut self, response: &LocalApiResponse, live_ping: bool) -> Result<Exit> {
         if let LocalApiResponse::Error { code, message } = response {
             return Err(CliError::remote(*code, message.clone()));
@@ -243,7 +355,10 @@ impl<'a> Output<'a> {
                     Some(total) => writeln!(self.stderr, "{message}: {completed}/{total}")?,
                     None => writeln!(self.stderr, "{message}: {completed}")?,
                 },
-                LocalApiEvent::StreamOpened { .. } | LocalApiEvent::StreamClosed { .. } => {}
+                LocalApiEvent::StreamOpened { .. }
+                | LocalApiEvent::FileUploadStarted { .. }
+                | LocalApiEvent::FileUploadOutcome { .. }
+                | LocalApiEvent::StreamClosed { .. } => {}
             }
             self.stderr.flush()?;
         }

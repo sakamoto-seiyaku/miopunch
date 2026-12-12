@@ -204,8 +204,8 @@ impl BrowserNetwork {
         &mut self,
         incoming: &ServiceBundle,
     ) -> Result<(), JsValue> {
+        let files = self.files.current();
         self.refresh_service_snapshot().await?;
-        let files = self.files.clone();
         apply_exchange_history(
             incoming,
             async |history| {
@@ -224,6 +224,7 @@ impl BrowserGate {
         incoming: &ServiceBundle,
         files: &Rc<files::BrowserFiles>,
     ) -> Result<(), JsValue> {
+        let files = files.current();
         apply_exchange_history(
             incoming,
             async |history| {
@@ -279,7 +280,7 @@ impl MemberSyncAdmission {
 
 async fn retain_member_page(
     gate: &BrowserGate,
-    files: &Rc<files::BrowserFiles>,
+    files: &Rc<files::NetworkFiles>,
     admitted: &MemberSyncAdmission,
     connection: &Connection,
     cancel: &tokio_util::sync::CancellationToken,
@@ -640,6 +641,7 @@ impl BrowserServices {
         files: &Rc<files::BrowserFiles>,
         deadline: n0_future::time::Instant,
     ) -> Result<bool, JsValue> {
+        let files = files.current();
         use crate::device_protocol::RemovalNotice;
         use iroh::endpoint::{ConnectWithOptsError, ConnectingError};
         use n0_future::time::{Instant, timeout};
@@ -712,7 +714,7 @@ impl BrowserServices {
     async fn refresh_local_declarations(
         &self,
         gate: &BrowserGate,
-        files: &Rc<files::BrowserFiles>,
+        files: &files::NetworkFiles,
     ) -> Result<bool, JsValue> {
         if !gate
             .service_snapshot()?
@@ -722,15 +724,18 @@ impl BrowserServices {
             return Ok(false);
         }
         let files_capable = files::capable();
-        let declarations = [
-            (
-                Service::Files,
-                files_capable,
-                files_capable && files.enabled.get(),
-            ),
-            (Service::Clipboard, false, false),
-        ];
         gate.update_saved(|saved| {
+            if files.retired() {
+                return Err(rejected());
+            }
+            let declarations = [
+                (
+                    Service::Files,
+                    files_capable,
+                    files_capable && files.enabled(),
+                ),
+                (Service::Clipboard, false, false),
+            ];
             let mut refreshed = false;
             if saved.stage() == "Complete" {
                 let access = saved.service_access()?;
@@ -753,6 +758,7 @@ impl BrowserServices {
         files: &Rc<files::BrowserFiles>,
         deadline: n0_future::time::Instant,
     ) -> Result<(), JsValue> {
+        let scope = files.current();
         let admitted = {
             let saved = gate.qualified_snapshot(connection).await?;
             let auth = saved.management_view()?.ok_or_else(rejected)?;
@@ -775,7 +781,7 @@ impl BrowserServices {
                 anchor,
                 local,
                 known.as_ref().clone(),
-                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page),
+                |page| retain_member_page(gate, &scope, &admitted, connection, &self.cancel, page),
             )
             .await
             .map_err(error)?;
@@ -794,11 +800,11 @@ impl BrowserServices {
                 Ok((response, policy_error))
             })
             .await?;
-        files.enforce_access();
+        scope.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
-        if mode == MemberSyncMode::Full && self.refresh_local_declarations(gate, files).await? {
+        if mode == MemberSyncMode::Full && self.refresh_local_declarations(gate, &scope).await? {
             let saved = gate.qualified_snapshot(connection).await?;
             let auth = saved.management_view()?.ok_or_else(rejected)?;
             response = saved.member_sync(&auth.nodes(), mode);
@@ -820,8 +826,9 @@ impl BrowserServices {
         mode: MemberSyncMode,
         deadline: n0_future::time::Instant,
     ) -> Result<(), JsValue> {
+        let scope = files.current();
         if mode == MemberSyncMode::Full {
-            self.refresh_local_declarations(gate, files).await?;
+            self.refresh_local_declarations(gate, &scope).await?;
         }
         let (snapshot, admitted, known) = {
             let saved = gate.qualified_snapshot(connection).await?;
@@ -836,7 +843,7 @@ impl BrowserServices {
         let transfer = member_sync_wire(deadline, async {
             snapshot
                 .exchange_resuming(connection, anchor, known.as_ref().clone(), |page| {
-                    retain_member_page(gate, files, &admitted, connection, &self.cancel, page)
+                    retain_member_page(gate, &scope, &admitted, connection, &self.cancel, page)
                 })
                 .await
                 .map_err(error)
@@ -856,7 +863,7 @@ impl BrowserServices {
                 Ok(policy_error)
             })
             .await?;
-        files.enforce_access();
+        scope.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
@@ -869,6 +876,7 @@ impl BrowserServices {
         files: &Rc<files::BrowserFiles>,
         deadline: n0_future::time::Instant,
     ) -> Result<(), JsValue> {
+        let files = files.current();
         let remaining = || deadline.saturating_duration_since(n0_future::time::Instant::now());
         let (exchange, request): (_, GuestRequest) = n0_future::time::timeout(remaining(), async {
             let exchange = connection.accept_control_exchange().await.map_err(error)?;
@@ -1012,7 +1020,7 @@ impl BrowserNetwork {
                 } else if clipboard_guest {
                     false
                 } else {
-                    self.files.enabled.get()
+                    self.files.current().enabled()
                 },
             )
             .map_err(error)?;
@@ -1054,6 +1062,7 @@ impl BrowserNetwork {
         previous: Option<String>,
         rule: String,
     ) -> Result<String, JsValue> {
+        let files = self.files.current();
         self.require_device_ready()?;
         let action = ServiceAction::SetRule {
             provider: provider.parse().map_err(error)?,
@@ -1069,7 +1078,7 @@ impl BrowserNetwork {
                 Ok(record)
             })
             .await?;
-        self.files.enforce_access();
+        files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }
     pub async fn sync_services(&mut self, target: String) -> Result<String, JsValue> {
@@ -1163,6 +1172,7 @@ impl BrowserNetwork {
             .await
     }
     pub async fn redeem_guest(&mut self) -> Result<String, JsValue> {
+        let files = self.files.current();
         let deadline = n0_future::time::Instant::now() + self.caller_budget;
         self.refresh_service_snapshot().await?;
         let invitation = self.saved.guest.clone().ok_or_else(rejected)?;
@@ -1225,7 +1235,7 @@ impl BrowserNetwork {
             })
             .await?;
         self.refresh_service_snapshot().await?;
-        self.files.enforce_access();
+        files.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
         }
@@ -1242,6 +1252,7 @@ impl BrowserNetwork {
         self.guest_status()
     }
     pub async fn revoke_guest(&mut self, invitation: String) -> Result<String, JsValue> {
+        let files = self.files.current();
         self.require_device_ready()?;
         let invitation = invitation.parse().map_err(error)?;
         let record = self
@@ -1253,10 +1264,11 @@ impl BrowserNetwork {
                 Ok(record)
             })
             .await?;
-        self.files.enforce_access();
+        files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }
     pub async fn end_guest(&mut self) -> Result<String, JsValue> {
+        let files = self.files.current();
         self.refresh_service_snapshot().await?;
         let invitation = self.saved.guest.clone().ok_or_else(rejected)?;
         let ended = self
@@ -1275,7 +1287,7 @@ impl BrowserNetwork {
                 })?
                 .0;
             self.commit(next).await?;
-            self.files.enforce_access();
+            files.enforce_access();
         }
         let record = self
             .saved

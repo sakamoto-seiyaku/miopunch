@@ -208,10 +208,7 @@ impl From<&LinkThroughputSample> for ThroughputSampleDto {
             mbps: s.mbps,
             avg_mb_per_sec: s.avg_mb_per_sec,
             avg_mbps: s.avg_mbps,
-            path_kind: s.path_kind,
-            rtt_us: s.rtt.map(|d| d.as_micros() as u64),
-            lost_packets_delta: s.lost_packets_delta,
-            path_switches: s.path_switches,
+            observation: s.observation,
         }
     }
 }
@@ -225,10 +222,7 @@ impl From<&LinkThroughputResult> for ThroughputResultDto {
             elapsed_ms: r.elapsed_ms,
             mb_per_sec: r.mb_per_sec,
             mbps: r.mbps,
-            path_kind: r.path_kind,
-            rtt_us: r.rtt.map(|d| d.as_micros() as u64),
-            lost_packets_delta: r.lost_packets_delta,
-            path_switches: r.path_switches,
+            observation: r.observation,
             stop_reason: r.stop_reason.into(),
             failure: r.failure.map(Into::into),
             detail: r.detail.clone(),

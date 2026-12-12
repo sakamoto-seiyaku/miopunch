@@ -388,7 +388,9 @@ fn event_request_id(event: &LocalApiEvent) -> Option<u64> {
         | LocalApiEvent::ThroughputFinished { request_id, .. }
         | LocalApiEvent::StreamOpened { request_id, .. }
         | LocalApiEvent::Progress { request_id, .. } => Some(*request_id),
-        LocalApiEvent::StreamClosed { .. } => None,
+        LocalApiEvent::FileUploadStarted { .. }
+        | LocalApiEvent::FileUploadOutcome { .. }
+        | LocalApiEvent::StreamClosed { .. } => None,
     }
 }
 
@@ -520,6 +522,13 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                                 Err(CliError::remote(code, format!("stream closed: {code:?}")))
                             }
                         };
+                    }
+                    LocalApiServerMessage::Event {
+                        event:
+                            LocalApiEvent::FileUploadStarted { stream_id, .. }
+                            | LocalApiEvent::FileUploadOutcome { stream_id, .. },
+                    } if stream_id != self.stream_id => {
+                        return Err(CliError::failed("upload event for an unexpected stream ID"));
                     }
                     LocalApiServerMessage::Event { event } => return Ok(StreamFrame::Event(event)),
                 },

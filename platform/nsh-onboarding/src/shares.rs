@@ -556,12 +556,51 @@ pub fn peer_files_view(ui: Ui, peer_node_id: impl Into<String>) -> AnyElement {
 }
 
 #[cfg(any(target_os = "android", test))]
-pub(super) fn download_export_text(state: &crate::node::DownloadExportState) -> String {
+pub(super) fn android_download_text(
+    task: &FileTaskStatus,
+    state: &crate::node::Snapshot,
+) -> Option<String> {
+    if task.direction != "receive" {
+        return None;
+    }
+    let export = download_export_text(state.downloads_export.get(&task.id)?);
+    Some(match task.saved_receive_path() {
+        Some(path) => format!("{export}\n应用私有收件 · {}", path.display()),
+        None => export,
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+fn download_export_text(state: &crate::node::DownloadExportState) -> String {
     use crate::node::{DownloadExportStage as Stage, DownloadExportState as State};
     match state {
-        State::PrivateReceived => "已私有接收 · 等待导出到系统下载".into(),
-        State::Reserved { .. } => "已预留导出位置".into(),
-        State::Copied { bytes, .. } => format!("已复制 {bytes} 字节 · 等待发布"),
+        State::PrivateReceived { retry: None } => "已私有接收 · 等待导出到系统下载".into(),
+        State::Reserved { retry: None, .. } => "已预留导出位置".into(),
+        State::PrivateReceived { retry: Some(retry) } => {
+            format!("等待重试导出 · {}", sanitize_diagnostic_text(&retry.reason))
+        }
+        State::Reserved {
+            retry: Some(retry), ..
+        } => {
+            format!(
+                "已预留导出位置 · 等待重试复制 · {}",
+                sanitize_diagnostic_text(&retry.reason)
+            )
+        }
+        State::Copied {
+            bytes,
+            confirmation,
+            ..
+        } => {
+            let copied = bytes.map_or_else(|| "已复制".to_owned(), |n| format!("已复制 {n} 字节"));
+            match confirmation {
+                None => format!("{copied} · 等待发布"),
+                Some(retry) => format!(
+                    "{copied} · 等待确认下载发布结果，将自动重试 · {}",
+                    sanitize_diagnostic_text(&retry.reason)
+                ),
+            }
+        }
         State::Published {
             uri,
             display_name,
@@ -1162,16 +1201,8 @@ fn task_row(
             {
                 dynamic(move || {
                     task.with(|task| {
-                        (task.direction == "receive")
-                            .then(|| {
-                                ui.state.with(|state| {
-                                    state
-                                        .downloads_export
-                                        .get(&task.id)
-                                        .map(download_export_text)
-                                })
-                            })
-                            .flatten()
+                        ui.state
+                            .with(|state| android_download_text(task, state))
                             .map(text)
                     })
                 })

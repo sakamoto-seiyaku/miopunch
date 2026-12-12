@@ -648,7 +648,7 @@ mod tests {
         tests::{DAMAGED_FLAT_STATE, assert_damaged_state_unchanged, onboarding_requests},
     };
     use miocube_types::host_ipc::{
-        LocalApiErrorCode, LocalApiRequest, LocalApiResponse, LocalApiStage,
+        ConfigEdit, LocalApiErrorCode, LocalApiRequest, LocalApiResponse, LocalApiStage,
     };
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use tokio::io::AsyncReadExt as _;
@@ -873,16 +873,18 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(pong, LocalApiResponse::Pong { seq: 1 }));
-        let set_operator = |uid: Option<u32>| LocalApiRequest::SetConfig {
-            alias: None,
-            operator: uid.map(|uid| uid.to_string()),
-            clear_operator: uid.is_none(),
+        let set_operator = |uid: u32| {
+            LocalApiRequest::SetConfig(ConfigEdit::SetOperator {
+                operator: uid.to_string(),
+            })
         };
-        for requested in [None, Some(new)] {
+        let clear_operator = LocalApiRequest::SetConfig(ConfigEdit::ClearOperator {});
+        for (request, requested) in [
+            (clear_operator.clone(), None),
+            (set_operator(new), Some(new)),
+        ] {
             assert!(matches!(
-                server
-                    .handle_request(&context, set_operator(requested))
-                    .await,
+                server.handle_request(&context, request).await,
                 LocalApiResponse::Ok
             ));
             assert!(epoch.is_cancelled());
@@ -941,9 +943,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            private
-                .handle_request(&context, set_operator(Some(old)))
-                .await,
+            private.handle_request(&context, set_operator(old)).await,
             LocalApiResponse::Error {
                 code: LocalApiErrorCode::InvalidArgument,
                 ..
@@ -953,7 +953,19 @@ mod tests {
             LocalApiServer::load_operator(&data).unwrap(),
             Some(Some(new.to_string()))
         );
-        assert_eq!(fs::metadata(private_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&private_path).unwrap().mode() & 0o777, 0o600);
+
+        // Validation succeeds, but the socket vanishes before chmod.
+        fs::remove_file(private_path).unwrap();
+        assert!(matches!(
+            private.handle_request(&context, clear_operator).await,
+            LocalApiResponse::Error {
+                code: LocalApiErrorCode::Internal,
+                message,
+            } if message == "operator saved, but socket permissions could not be updated"
+        ));
+        assert_eq!(LocalApiServer::load_operator(&data).unwrap(), Some(None));
+        assert_eq!(private.unix_operator().await.0, None);
     }
 
     #[cfg(target_os = "linux")]
