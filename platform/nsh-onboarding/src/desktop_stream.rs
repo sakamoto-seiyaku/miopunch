@@ -1140,6 +1140,7 @@ mod windows {
             recover_host_audio_mute, stream_issue_from_error,
         },
         native_client::{ClientError, NativeClient},
+        windows_service::user_bridge::UserControlClient,
     };
     use miocube_types::desktop_stream::IssueTime;
     use tokio::{
@@ -1153,7 +1154,7 @@ mod windows {
         Native(Arc<NativeClient>),
         Pipe {
             pipe_name: String,
-            service_name: String,
+            control: Arc<UserControlClient>,
         },
     }
 
@@ -1295,8 +1296,6 @@ mod windows {
             let playback = self.playback.clone();
             let prefs_store = self.prefs.clone();
             let task = tokio::spawn(async move {
-                // In service mode the viewer uses its own authenticated pipe
-                // (Conn #2), independent of the control and event pipe.
                 // Keep the deep viewer futures out of the spawned task's layout.
                 let viewer: Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + '_>> =
                     match &route {
@@ -1308,18 +1307,17 @@ mod windows {
                             playback,
                             commands_rx,
                         )),
-                        ViewerRoute::Pipe {
-                            pipe_name,
-                            service_name,
-                        } => Box::pin(media.run_viewer_via_service_pipe_with_commands(
-                            pipe_name,
-                            service_name,
-                            member,
-                            prefs_store,
-                            stop_rx,
-                            playback,
-                            commands_rx,
-                        )),
+                        ViewerRoute::Pipe { pipe_name, control } => {
+                            Box::pin(media.run_viewer_via_service_pipe_with_commands(
+                                pipe_name,
+                                control,
+                                member,
+                                prefs_store,
+                                stop_rx,
+                                playback,
+                                commands_rx,
+                            ))
+                        }
                     };
                 if let Err(error) = viewer.await {
                     eprintln!(

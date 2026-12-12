@@ -1,13 +1,17 @@
 //! Local member session snapshots and the diagnostic receipt for a product Ping.
 
-use std::{error::Error, net::IpAddr, time::Duration};
+use std::{
+    error::Error,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
     endpoint::{
-        ConnectionError, MemberAcquisition, MemberConnection, Path, PathEvent, PathEventStream,
-        PathStats,
+        ConnectionError, LocalTransportAddr, MemberAcquisition, MemberConnection, Path, PathEvent,
+        PathEventStream, PathStats,
     },
 };
 use p2panda_core::VerifyingKey;
@@ -388,12 +392,13 @@ fn data_paths(
         .filter_map(|path| {
             let remote = path.remote_addr();
             let kind = classify(remote)?;
+            let address = observe_transport(remote, path.local_addr(), interfaces);
             let (quality, stats) = observed_stats(path.stats(), details.is_some());
             let link = MemberLinkPath {
                 id: path.id().to_string(),
                 kind,
                 selected: path.is_selected(),
-                address_scope: transport_address_scope(remote, interfaces),
+                address_scope: address.and_then(|(_, scope)| scope),
                 relay_via: match remote {
                     TransportAddr::Custom(address) => {
                         crate::shared_member_relay::relay_via(address)
@@ -407,7 +412,7 @@ fn data_paths(
                     &link.id,
                     kind,
                     link.selected,
-                    &path_transport_detail_with_interfaces(remote, interfaces),
+                    &transport_detail(remote, address),
                     stats,
                 ));
             }
@@ -454,10 +459,8 @@ pub(crate) async fn observe_session(
         "established",
         json!({
             "initialPathKind": classify(connection.initial_data_path()),
-            "initialPathTransport": path_transport_detail_with_interfaces(
-                connection.initial_data_path(),
-                Some(&interfaces),
-            ),
+            // The handoff retains only a remote address, not a path ID.
+            "initialPathTransport": path_transport_detail(connection.initial_data_path(), Some(&interfaces)),
             "paths": paths,
             "pathDetails": path_details,
         }),
@@ -467,7 +470,10 @@ pub(crate) async fn observe_session(
         let interfaces = resources.endpoint().interfaces_state();
         match event {
             PathEvent::Opened {
-                id, remote_addr, ..
+                id,
+                remote_addr,
+                local_addr,
+                ..
             } => {
                 if let Some(kind) = classify(&remote_addr) {
                     let stats = connection.paths().get(id).map(|path| path.stats());
@@ -476,8 +482,7 @@ pub(crate) async fn observe_session(
                         "opened",
                         id.to_string(),
                         kind,
-                        &remote_addr,
-                        Some(&interfaces),
+                        bound_transport_detail(&remote_addr, &local_addr, &interfaces),
                         stats,
                     );
                 }
@@ -485,6 +490,7 @@ pub(crate) async fn observe_session(
             PathEvent::Closed {
                 id,
                 remote_addr,
+                local_addr,
                 last_stats,
                 ..
             } => {
@@ -495,8 +501,7 @@ pub(crate) async fn observe_session(
                         "closed",
                         path.clone(),
                         kind,
-                        &remote_addr,
-                        Some(&interfaces),
+                        bound_transport_detail(&remote_addr, &local_addr, &interfaces),
                         Some(*last_stats),
                     );
                     if selected.as_ref() == Some(&path) {
@@ -509,7 +514,10 @@ pub(crate) async fn observe_session(
                 }
             }
             PathEvent::Selected {
-                id, remote_addr, ..
+                id,
+                remote_addr,
+                local_addr,
+                ..
             } => {
                 if let Some(kind) = classify(&remote_addr) {
                     let paths = connection.paths();
@@ -517,6 +525,7 @@ pub(crate) async fn observe_session(
                         .get(id)
                         .map(|path| observed_stats(path.stats(), true))
                         .unzip();
+                    let transport = bound_transport_detail(&remote_addr, &local_addr, &interfaces);
                     let path = id.to_string();
                     report(
                         "member-path",
@@ -525,12 +534,8 @@ pub(crate) async fn observe_session(
                             "fromPathId": selected.replace(path.clone()),
                             "pathId": path,
                             "kind": kind,
-                            "addressScope": transport_address_scope(&remote_addr, Some(&interfaces))
-                                .map(iroh::AddressScope::as_str),
-                            "transport": path_transport_detail_with_interfaces(
-                                &remote_addr,
-                                Some(&interfaces),
-                            ),
+                            "addressScope": transport["addressScope"],
+                            "transport": transport,
                             "quality": quality,
                             "stats": stats,
                         }),
@@ -574,8 +579,7 @@ fn report_path(
     result: &str,
     id: String,
     kind: MemberPathKind,
-    remote_addr: &TransportAddr,
-    interfaces: Option<&iroh::address_scope::InterfaceState>,
+    transport: Value,
     stats: Option<PathStats>,
 ) {
     let (quality, stats) = stats.map(|stats| observed_stats(stats, true)).unzip();
@@ -585,9 +589,8 @@ fn report_path(
         json!({
             "pathId": id,
             "kind": kind,
-            "addressScope": transport_address_scope(remote_addr, interfaces)
-                .map(iroh::AddressScope::as_str),
-            "transport": path_transport_detail_with_interfaces(remote_addr, interfaces),
+            "addressScope": transport["addressScope"],
+            "transport": transport,
             "quality": quality,
             "stats": stats,
         }),
@@ -601,12 +604,27 @@ fn ip_family(ip: IpAddr) -> &'static str {
     }
 }
 
-pub(crate) fn transport_address_scope(
+pub(crate) fn path_local_ip(local: &LocalTransportAddr) -> Option<IpAddr> {
+    match local {
+        LocalTransportAddr::Ip(ip) => *ip,
+        LocalTransportAddr::Custom(Some(addr)) => {
+            crate::path_selection::tcp_socket(addr).map(|socket| socket.ip())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn observe_transport(
     address: &TransportAddr,
+    local: &LocalTransportAddr,
     interfaces: Option<&iroh::address_scope::InterfaceState>,
-) -> Option<iroh::AddressScope> {
-    Path::observe_address(address, interfaces, crate::path_selection::tcp_socket)
-        .and_then(|(_, scope)| scope)
+) -> Option<(SocketAddr, Option<iroh::AddressScope>)> {
+    Path::observe_bound_address(
+        address,
+        path_local_ip(local),
+        interfaces,
+        crate::path_selection::tcp_socket,
+    )
 }
 
 fn diagnostic_ip_scope_label(ip: IpAddr, scope: Option<iroh::AddressScope>) -> &'static str {
@@ -622,17 +640,29 @@ fn diagnostic_ip_scope_label(ip: IpAddr, scope: Option<iroh::AddressScope>) -> &
     }
 }
 
-pub(crate) fn path_transport_detail(address: &TransportAddr) -> Value {
-    path_transport_detail_with_interfaces(address, None)
+pub(crate) fn bound_transport_detail(
+    address: &TransportAddr,
+    local: &LocalTransportAddr,
+    interfaces: &iroh::address_scope::InterfaceState,
+) -> Value {
+    transport_detail(address, observe_transport(address, local, Some(interfaces)))
 }
 
-pub(crate) fn path_transport_detail_with_interfaces(
+fn path_transport_detail(
     address: &TransportAddr,
     interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Value {
-    if let Some((socket, scope)) =
-        Path::observe_address(address, interfaces, crate::path_selection::tcp_socket)
-    {
+    transport_detail(
+        address,
+        Path::observe_address(address, interfaces, crate::path_selection::tcp_socket),
+    )
+}
+
+fn transport_detail(
+    address: &TransportAddr,
+    observed: Option<(SocketAddr, Option<iroh::AddressScope>)>,
+) -> Value {
+    if let Some((socket, scope)) = observed {
         let transport = if matches!(address, TransportAddr::Ip(_)) {
             "udp"
         } else {
@@ -741,45 +771,57 @@ mod tests {
             4433,
         ));
 
-        assert_eq!(path_transport_detail(&lan)["addressScope"], "private-lan");
-        assert_eq!(path_transport_detail(&lan)["ipScope"], "private-lan");
-        assert_eq!(path_transport_detail(&ula)["addressScope"], "private-lan");
-        assert_eq!(path_transport_detail(&public)["addressScope"], "public");
-        assert_eq!(path_transport_detail(&overlay)["addressScope"], "overlay");
-        assert_eq!(path_transport_detail(&overlay)["ipScope"], "overlay");
+        let unbound = |address| path_transport_detail(address, None);
+        assert_eq!(unbound(&lan)["addressScope"], "private-lan");
+        assert_eq!(unbound(&lan)["ipScope"], "private-lan");
+        assert_eq!(unbound(&ula)["addressScope"], "private-lan");
+        assert_eq!(unbound(&public)["addressScope"], "public");
+        assert_eq!(unbound(&overlay)["addressScope"], "overlay");
+        assert_eq!(unbound(&overlay)["ipScope"], "overlay");
+    }
 
-        // RFC 1918 address belonging to a local WireGuard tunnel interface must be classified as overlay.
-        let wg_state = netwatch::interfaces::State::from_interfaces(
-            vec![netwatch::interfaces::Interface::from_spec(
-                netwatch::interfaces::InterfaceSpec {
-                    name: "wg0".to_string(),
-                    index: 9,
-                    is_up: true,
-                    addrs: vec![netwatch::interfaces::IpNet::V4(
-                        netwatch::interfaces::Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24).unwrap(),
-                    )],
-                    kind: netwatch::interfaces::InterfaceKind::Tunnel,
-                    ..Default::default()
-                },
-            )],
+    #[test]
+    fn udp_and_tcp_details_follow_the_binding_even_after_close() {
+        use miocube_core::transport_ids::tcp_address;
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State,
+        };
+
+        let iface = |name: &str, kind, ip, prefix| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.into(),
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(ip, prefix).unwrap())],
+                kind,
+                ..Default::default()
+            })
+        };
+        let eth = Ipv4Addr::new(10, 1, 1, 2);
+        let wg = Ipv4Addr::new(10, 8, 0, 1);
+        let interfaces = State::from_interfaces(
+            vec![
+                iface("eth0", InterfaceKind::Regular, eth, 24),
+                iface("wg0", InterfaceKind::Tunnel, wg, 8),
+            ],
             None,
         );
-        let wg_peer = TransportAddr::Ip(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)),
-            4433,
-        ));
-        let detail = path_transport_detail_with_interfaces(&wg_peer, Some(&wg_state));
-        assert_eq!(detail["addressScope"], "overlay");
-        assert_eq!(detail["ipScope"], "overlay");
-        let tcp = TransportAddr::Custom(miocube_core::transport_ids::tcp_address(
-            "10.9.0.2:4433".parse().unwrap(),
-        ));
-        let detail = path_transport_detail_with_interfaces(&tcp, Some(&wg_state));
-        assert_eq!(detail["transport"], "tcp");
-        assert_eq!(detail["addressScope"], "overlay");
-        assert_eq!(
-            transport_address_scope(&tcp, Some(&wg_state)),
-            transport_address_scope(&wg_peer, Some(&wg_state))
-        );
+        let peer = "10.1.1.3:4433".parse().unwrap();
+        let udp = TransportAddr::Ip(peer);
+        let tcp = TransportAddr::Custom(tcp_address(peer));
+        for remote in [&udp, &tcp] {
+            let hint = path_transport_detail(remote, Some(&interfaces));
+            assert_eq!(hint["addressScope"], "overlay");
+            assert_eq!(hint["ipScope"], "overlay");
+        }
+        for (ip, expected) in [(eth, "private-lan"), (wg, "overlay")] {
+            let local_udp = LocalTransportAddr::Ip(Some(ip.into()));
+            let local_tcp = LocalTransportAddr::Custom(Some(tcp_address((ip, 5000).into())));
+            for (remote, local, kind) in [(&udp, local_udp, "udp"), (&tcp, local_tcp, "tcp")] {
+                let detail = bound_transport_detail(remote, &local, &interfaces);
+                assert_eq!(detail["transport"], kind);
+                assert_eq!(detail["addressScope"], expected);
+                assert_eq!(detail["ipScope"], expected);
+            }
+        }
     }
 }

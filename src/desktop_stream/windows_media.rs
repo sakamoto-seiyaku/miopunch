@@ -7,7 +7,10 @@ use miocube_windows_media::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::native_client::{ClientError, NativeClient};
+use crate::{
+    native_client::{ClientError, NativeClient},
+    windows_service::user_bridge::UserControlClient,
+};
 
 use super::{
     Codec, DesktopStreamHost, Frame, PlaybackStatus, PresentedPicture, SasDispatcher, StreamIssue,
@@ -126,7 +129,7 @@ impl WindowsMedia {
     pub async fn run_viewer_via_service_pipe_with_commands(
         &self,
         pipe_name: &str,
-        service_name: &str,
+        control: &UserControlClient,
         peer: iroh::EndpointId,
         prefs_store: ViewerPrefsStore,
         stop: watch::Receiver<bool>,
@@ -137,7 +140,7 @@ impl WindowsMedia {
         let audio_backend = self.0.clone();
         play_product_via_service_pipe(
             pipe_name,
-            service_name,
+            control,
             EndpointAddr::new(peer),
             prefs_store,
             stop,

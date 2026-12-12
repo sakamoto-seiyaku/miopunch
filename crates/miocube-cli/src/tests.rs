@@ -21,7 +21,7 @@ use miocube_types::{
     host_ipc::{
         FileStateDto, FileTaskStatusDto, LocalApiAccessTier, LocalApiEnvelope, LocalApiErrorCode,
         LocalApiEvent, LocalApiHostMode, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
-        LocalApiStreamSpec, MemberPingDto,
+        LocalApiStreamSpec, MemberPingDto, StreamOpenMeta,
     },
     virtual_network::{
         OverlayProbeState, PeerVirtualIpDto, SubnetAcceptMode, SubnetOfferApproval, SubnetOfferDto,
@@ -1420,11 +1420,15 @@ async fn download_requires_a_matching_receipt_and_a_complete_verified_stream() {
                     request_id: envelope.request_id,
                     result: LocalApiResponse::StreamOpened {
                         stream_id: 18,
-                        receipt: receipt_id.map(|id| FileReceipt {
-                            id: id.into(),
-                            size: 5,
-                            sha256: digest.into(),
-                            saved_name: "hello.txt".into(),
+                        meta: receipt_id.map_or(StreamOpenMeta::Upload, |id| {
+                            StreamOpenMeta::Download {
+                                receipt: FileReceipt {
+                                    id: id.into(),
+                                    size: 5,
+                                    sha256: digest.into(),
+                                    saved_name: "hello.txt".into(),
+                                },
+                            }
                         }),
                     },
                 },
@@ -1538,6 +1542,25 @@ async fn set_reports_permission_denied_before_applying_an_edit() {
     assert_eq!(LocalApiServer::load_operator(dir.path()).unwrap(), None);
 }
 
+async fn render_status(pipe: &mut DuplexStream) -> (String, serde_json::Value) {
+    async fn render(pipe: &mut DuplexStream, json: bool) -> String {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(json, &mut stdout, &mut stderr);
+        assert_eq!(
+            dispatch_request(pipe, LocalApiRequest::Status, &mut out)
+                .await
+                .unwrap(),
+            Exit::Ok
+        );
+        assert!(stderr.is_empty());
+        String::from_utf8(stdout).unwrap()
+    }
+
+    let text = render(pipe, false).await;
+    let json = serde_json::from_str(&render(pipe, true).await).unwrap();
+    (text, json)
+}
+
 #[tokio::test]
 async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
     use std::{net::Ipv4Addr, sync::Arc};
@@ -1548,7 +1571,7 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
             LocalApiLiveClient,
         },
-        native_client::NativeClient,
+        native_client::{MembershipStage, NativeClient},
         resources::{ResourceConfig, ResourceTable},
         service_policy::{Service, ServiceRule, now},
     };
@@ -1574,20 +1597,7 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
         }
     }
 
-    async fn render(pipe: &mut DuplexStream, json: bool) -> String {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut out = Output::new(json, &mut stdout, &mut stderr);
-        assert_eq!(
-            dispatch_request(pipe, LocalApiRequest::Status, &mut out)
-                .await
-                .unwrap(),
-            Exit::Ok
-        );
-        assert!(stderr.is_empty());
-        String::from_utf8(stdout).unwrap()
-    }
-
-    async fn check(path: &Path, client: &Arc<NativeClient>, expected: Option<GuestPhase>) {
+    async fn check(path: &Path, client: &Arc<NativeClient>, expected: MembershipStage) {
         let server = LocalApiServer::new_unconfigured(
             path.to_owned(),
             LocalApiHostMode::Standalone,
@@ -1609,17 +1619,15 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             let response = crate::transport::call(&mut pipe, LocalApiRequest::Status, |_| Ok(()))
                 .await
                 .unwrap();
-            let text = render(&mut pipe, false).await;
-            let json: serde_json::Value =
-                serde_json::from_str(&render(&mut pipe, true).await).unwrap();
+            let (text, json) = render_status(&mut pipe).await;
             assert_eq!(json, serde_json::to_value(&response).unwrap());
             let LocalApiResponse::Status { snapshot } = response else {
                 panic!("expected LocalAPI status");
             };
             assert_eq!(json["snapshot"]["node_id"], status["node"]);
             assert!(text.contains(&format!("Node:      {}", snapshot.node_id.unwrap())));
-            assert_eq!(snapshot.guest_phase, expected);
-            if let Some(phase) = expected {
+            if let MembershipStage::Guest(phase) = expected {
+                assert_eq!(snapshot.guest_phase, Some(phase));
                 let label = format!("{phase:?}").to_lowercase();
                 assert_eq!(snapshot.stage, LocalApiStage::Running);
                 assert!(snapshot.pending_actions.is_empty());
@@ -1630,7 +1638,19 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
                 assert_eq!(status["stage"], format!("Guest{phase:?}"));
                 assert_eq!(status["guest"]["stage"], status["stage"]);
                 assert_eq!(status["guest"]["scope"]["service"], "files");
+            } else if expected == MembershipStage::Contacting {
+                assert_eq!(status["admission_attempt"]["progress"], "Created");
+                assert_eq!(snapshot.guest_phase, None);
+                assert_eq!(snapshot.stage, LocalApiStage::Contacting);
+                assert!(snapshot.pending_actions.is_empty());
+                assert_eq!(json["snapshot"]["stage"], "contacting");
+                assert_eq!(json["snapshot"]["pending_actions"], serde_json::json!([]));
+                assert!(text.contains("State:     contacting"));
+                assert!(!text.contains("Pending:"));
             } else {
+                assert_eq!(expected, MembershipStage::AwaitingApproval);
+                assert_eq!(status["admission_attempt"]["progress"], "Delivered");
+                assert_eq!(snapshot.guest_phase, None);
                 assert_eq!(snapshot.stage, LocalApiStage::WaitingApproval);
                 assert_eq!(
                     snapshot.pending_actions,
@@ -1693,9 +1713,9 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             .await
             .unwrap(),
         );
-        check(&path, &guest, Some(GuestPhase::Pending)).await;
+        check(&path, &guest, MembershipStage::Guest(GuestPhase::Pending)).await;
         guest.redeem_guest().await.unwrap();
-        check(&path, &guest, Some(GuestPhase::Active)).await;
+        check(&path, &guest, MembershipStage::Guest(GuestPhase::Active)).await;
         if terminal == GuestPhase::Ended {
             guest.end_guest().await.unwrap();
         } else {
@@ -1707,14 +1727,14 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             )
             .await;
         }
-        check(&path, &guest, Some(terminal)).await;
+        check(&path, &guest, MembershipStage::Guest(terminal)).await;
         Arc::into_inner(guest).unwrap().close().await.unwrap();
         let reopened = Arc::new(
             NativeClient::open(&path, Ipv4Addr::LOCALHOST)
                 .await
                 .unwrap(),
         );
-        check(&path, &reopened, Some(terminal)).await;
+        check(&path, &reopened, MembershipStage::Guest(terminal)).await;
         Arc::into_inner(reopened).unwrap().close().await.unwrap();
     }
     let path = dir.path().join("applicant");
@@ -1724,8 +1744,9 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             .await
             .unwrap(),
     );
+    check(&path, &applicant, MembershipStage::Contacting).await;
     applicant.request_admission(&invitation).await.unwrap();
-    check(&path, &applicant, None).await;
+    check(&path, &applicant, MembershipStage::AwaitingApproval).await;
     Arc::into_inner(applicant).unwrap().close().await.unwrap();
     issuer.close().await.unwrap();
 }
@@ -1750,8 +1771,7 @@ async fn export_card(
 #[tokio::test]
 async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
     use miocube_types::host_ipc::{
-        LocalApiPendingAction, LocalApiRequest as Request, LocalApiResponse as Response,
-        LocalApiStage,
+        LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
     };
 
     async fn ok(client: &mut DuplexStream, request: Request) {
@@ -1761,21 +1781,26 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
         assert!(matches!(response, Response::Ok), "{response:?}");
     }
 
-    async fn reopen(client: &mut DuplexStream, pending: bool) -> NetworkId {
+    async fn reopen(client: &mut DuplexStream, pending: Option<&str>) -> NetworkId {
         ok(client, Request::Down).await;
         ok(client, Request::Up).await;
-        let Response::Status { snapshot } =
-            crate::transport::call(client, Request::Status, |_| Ok(()))
-                .await
-                .unwrap()
-        else {
+        let response = crate::transport::call(client, Request::Status, |_| Ok(()))
+            .await
+            .unwrap();
+        let (text, json) = render_status(client).await;
+        assert_eq!(json, serde_json::to_value(&response).unwrap());
+        let Response::Status { snapshot } = response else {
             panic!("expected reopened node status")
         };
         assert_eq!(snapshot.stage, LocalApiStage::Running);
         assert_eq!(
-            snapshot
-                .pending_actions
-                .contains(&LocalApiPendingAction::RecoveryCardExport),
+            json["snapshot"]["pending_actions"],
+            serde_json::json!(pending.as_slice())
+        );
+        assert!(text.contains("State:     running"));
+        assert_eq!(
+            text.lines()
+                .find_map(|line| line.strip_prefix("Pending:   ")),
             pending
         );
         snapshot.network_id.unwrap()
@@ -1807,7 +1832,7 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("export the recovery card first"));
-            let network = reopen(&mut client, true).await;
+            let network = reopen(&mut client, Some("recovery_card_export")).await;
 
             let path = dir.path().join("card");
             let passphrase = encrypted.then(|| "encrypted-test-passphrase".to_owned().into());
@@ -1835,14 +1860,17 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
                 Response::RecoveryCardVerified { network_id } if network_id == network
             ));
             // The delivery record is durable, but only a separate Admin ack unlocks use.
-            assert_eq!(reopen(&mut client, true).await, network);
+            assert_eq!(
+                reopen(&mut client, Some("confirm_recovery_card")).await,
+                network
+            );
             assert_eq!(
                 dispatch_request(&mut client, Request::AcknowledgeRecoverySaved, &mut out)
                     .await
                     .unwrap(),
                 Exit::Ok
             );
-            assert_eq!(reopen(&mut client, false).await, network);
+            assert_eq!(reopen(&mut client, None).await, network);
         })
         .await;
         server.shutdown().await;
@@ -2692,7 +2720,7 @@ mod upload_batch {
                             request_id,
                             result: LocalApiResponse::StreamOpened {
                                 stream_id,
-                                receipt: None,
+                                meta: StreamOpenMeta::Upload,
                             },
                         },
                     )

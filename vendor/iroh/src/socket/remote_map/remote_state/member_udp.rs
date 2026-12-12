@@ -58,34 +58,51 @@ pub(super) struct PrivateLanRoundInput<'a> {
 }
 
 impl ProbeConditions<'_> {
-    pub(super) fn scope_of(&self, ip: IpAddr) -> Option<AddressScope> {
-        scope_with_state(ip, self.interfaces)
+    fn is_private_local(&self, addr: &SocketAddr) -> bool {
+        scope_with_state(Some(addr.ip()), addr.ip(), self.interfaces)
+            == Some(AddressScope::PrivateLan)
     }
 
-    pub(super) fn is_private_lan(&self, addr: &SocketAddr) -> bool {
-        self.scope_of(addr.ip()) == Some(AddressScope::PrivateLan)
+    fn is_private_lan(&self, addr: &SocketAddr) -> bool {
+        private_lan_target(addr.ip(), self.interfaces)
     }
 
     pub(super) fn can_probe(&self, addr: &SocketAddr) -> bool {
+        self.allowed(addr, self.is_private_lan(addr))
+    }
+
+    pub(super) fn can_advertise(&self, addr: &SocketAddr) -> bool {
+        self.allowed(addr, self.is_private_local(addr))
+    }
+
+    fn allowed(&self, addr: &SocketAddr, private_lan: bool) -> bool {
         let canonical_v6 = usize::from(addr.ip().to_canonical().is_ipv6());
         if self.paused[canonical_v6] {
             return false;
         }
         // Anti-starvation: never block same-round PrivateLan native UDP probing merely
         // because an Overlay UDP path or direct TCP path became healthy first.
-        if self.is_private_lan(addr) && !self.direct.good_private_lan_udp {
+        if private_lan && !self.direct.good_private_lan_udp {
             return true;
         }
         self.adding_direct || !self.direct.healthy_tcp || self.refresh[usize::from(addr.is_ipv6())]
     }
 }
 
+pub(super) fn private_lan_target(ip: IpAddr, interfaces: Option<&InterfaceState>) -> bool {
+    match interfaces {
+        Some(state) => state.is_private_lan_probe_target(ip),
+        None => classify_ip_scope(ip) == Some(AddressScope::PrivateLan),
+    }
+}
+
 pub(super) fn scope_with_state(
+    local_ip: Option<IpAddr>,
     ip: IpAddr,
     interfaces: Option<&InterfaceState>,
 ) -> Option<AddressScope> {
     match interfaces {
-        Some(state) => state.classify_remote_ip_scope(ip),
+        Some(state) => state.classify_path_scope(local_ip, ip),
         None => classify_ip_scope(ip),
     }
 }
@@ -137,7 +154,7 @@ impl MemberUdpProbes {
         let mut pending = [false, false];
         for addr in input.known_unverified {
             if update.is_private_lan(addr)
-                && update.can_probe(addr)
+                && update.allowed(addr, true)
                 && !self.known_probes.contains_key(addr)
             {
                 pending[usize::from(addr.is_ipv6())] = true;
@@ -147,8 +164,8 @@ impl MemberUdpProbes {
             // Server must still advertise its PrivateLan local candidates even if
             // Overlay UDP or direct TCP came up first.
             for addr in input.local_all {
-                if update.is_private_lan(addr)
-                    && update.can_probe(addr)
+                if update.is_private_local(addr)
+                    && update.allowed(addr, true)
                     && !input.announced.contains(addr)
                     && !self.recently_probed(addr.is_ipv6(), update.now, |_| true)
                 {
@@ -170,7 +187,9 @@ impl MemberUdpProbes {
                 .iter()
                 .copied()
                 .filter(|addr| {
-                    addr.is_ipv6() == ipv6 && update.is_private_lan(addr) && update.can_probe(addr)
+                    addr.is_ipv6() == ipv6
+                        && update.is_private_local(addr)
+                        && update.allowed(addr, true)
                 })
                 .collect();
             if local_private.is_empty() {
@@ -290,13 +309,23 @@ impl MemberUdpProbes {
         {
             self.additional_direct = None;
         }
+        let probe_rank = |addr: &SocketAddr| {
+            if let Some(state) = update.interfaces
+                && state.is_private_lan_probe_target(addr.ip())
+            {
+                state.socket_addr_priority_for_scope(
+                    *addr,
+                    update.peer_ip,
+                    Some(AddressScope::PrivateLan),
+                )
+            } else {
+                socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip)
+            }
+        };
         let mut ordered_known: Vec<SocketAddr> = known.iter().copied().collect();
-        ordered_known
-            .sort_by_key(|addr| socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip));
-
+        ordered_known.sort_by_cached_key(probe_rank);
         let mut ordered_explicit: Vec<SocketAddr> = explicit.iter().copied().collect();
-        ordered_explicit
-            .sort_by_key(|addr| socket_addr_scope_rank(*addr, update.interfaces, update.peer_ip));
+        ordered_explicit.sort_by_cached_key(probe_rank);
 
         let additional = if balancing {
             self.additional_direct.or_else(|| {
@@ -347,7 +376,7 @@ impl MemberUdpProbes {
                     may_retry
                 };
                 wanted
-                    && update.can_probe(addr)
+                    && update.allowed(addr, is_private_lan)
                     && self.known_probes.get(addr).is_none_or(|last| {
                         allow_retry_for_addr && update.now - *last >= HOLEPUNCH_ATTEMPTS_INTERVAL
                     })
@@ -396,11 +425,11 @@ impl MemberUdpProbes {
         local
             .into_iter()
             .filter(|addr| {
-                let private_lan_needed =
-                    update.is_private_lan(addr) && !update.direct.good_private_lan_udp;
+                let private = update.is_private_local(addr);
+                let private_lan_needed = private && !update.direct.good_private_lan_udp;
                 announced.contains(addr)
                     || (!self.recently_probed(addr.is_ipv6(), update.now, |_| true)
-                        && update.can_probe(addr)
+                        && update.allowed(addr, private)
                         && (verified.is_empty()
                             || update.refresh[usize::from(addr.is_ipv6())]
                             || private_lan_needed
@@ -431,9 +460,10 @@ impl MemberUdpProbes {
             .iter()
             .copied()
             .filter(|addr| {
+                let private = update.is_private_local(addr);
                 addr.is_ipv6() == ipv6
-                    && update.can_probe(addr)
-                    && (!only_private_lan || update.is_private_lan(addr))
+                    && update.allowed(addr, private)
+                    && (!only_private_lan || private)
             })
             .collect();
         if local_candidates.is_empty() {
@@ -457,7 +487,8 @@ impl MemberUdpProbes {
                         .is_none_or(|last| !local_candidates.is_subset(&last.local_candidates))));
 
         if self.recently_probed(ipv6, update.now, |addr| {
-            update.can_probe(addr) && (!only_private_lan || update.is_private_lan(addr))
+            let private = update.is_private_lan(addr);
+            update.allowed(addr, private) && (!only_private_lan || private)
         }) || (!verified.is_empty()
             && !needs_private_lan_exchange
             && remote_candidates.is_subset(verified)
@@ -573,7 +604,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
                 index: 9,
                 is_up: true,
                 addrs: vec![IpNet::V4(
-                    Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 1), 24).unwrap(),
+                    Ipv4Net::new(Ipv4Addr::new(10, 8, 0, 1), 8).unwrap(),
                 )],
                 kind: InterfaceKind::Tunnel,
                 ..Default::default()
@@ -592,9 +623,10 @@ pub fn verify_private_lan_anti_starvation_invariants() {
                 name: "eth0".to_string(),
                 index: 2,
                 is_up: true,
-                addrs: vec![IpNet::V4(
-                    Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap(),
-                )],
+                addrs: vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 1, 1, 2), 24).unwrap()),
+                ],
                 kind: InterfaceKind::Regular,
                 is_default_route: true,
                 ..Default::default()
@@ -679,6 +711,34 @@ pub fn verify_private_lan_anti_starvation_invariants() {
     );
     let tcp_targets = probes_tcp.known_targets(&known_lan, &BTreeSet::new(), false, &cond_tcp);
     assert_eq!(tcp_targets, vec![private_lan]);
+
+    // The /8 is only a hint: the Ethernet /24 still qualifies for the
+    // private-only exchange, without admitting the tunnel-only peer.
+    let eth = v4(10, 1, 1, 2, 5000);
+    let wg = v4(10, 8, 0, 1, 5000);
+    let peer = v4(10, 1, 1, 3, 4000);
+    let locals = BTreeSet::from([eth, wg]);
+    let remotes = BTreeSet::from([peer, wg_overlay]);
+    let attempt = probes_tcp
+        .next_exchange(
+            false,
+            &locals,
+            &[peer, wg_overlay],
+            &remotes,
+            &policy,
+            &cond_tcp,
+        )
+        .expect("overlapping LAN should still be probed");
+    assert_eq!(attempt.local_candidates, BTreeSet::from([eth]));
+    assert_eq!(attempt.remote_candidates, BTreeSet::from([peer]));
+    assert_eq!(
+        probes_tcp.server_advertisements(locals, &[], &cond_tcp),
+        BTreeSet::from([eth])
+    );
+    assert_eq!(
+        probes_tcp.known_targets(&remotes, &BTreeSet::new(), false, &cond_tcp),
+        vec![peer]
+    );
 
     // 3. Overlay UDP (100.64.x.x or wg0) verified & healthy first: PrivateLan UDP MUST NOT starve.
     for verified_overlay in [overlay, wg_overlay] {

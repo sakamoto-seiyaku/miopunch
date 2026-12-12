@@ -2236,8 +2236,12 @@ pub(crate) async fn run_stream_suspension_coordinator(
         let desired = leases.suspended_peers();
 
         // Process removals IMMEDIATELY and independently of any slow acquisitions
-        // for other peers so a peer's EOF restoration is never blocked.
+        // for other peers so a window close is never blocked.
         active_guards.retain(|peer, _| desired.contains(peer));
+        // A registered lease is only intent: suspend_for_stream may still be
+        // waiting for an input handoff. Also acknowledge overlapping windows
+        // for peers whose guard was already installed.
+        leases.confirm_viewer_inputs(|peer| active_guards.contains_key(peer));
         pending_tasks.retain(|peer, handle| {
             if desired.contains(peer) {
                 true

@@ -9,12 +9,12 @@
 //!    and serves request/response RPCs (`UserControlEnvelope` ->
 //!    `UserControlServerMessage::Response`) plus asynchronous streaming events
 //!    (`UserControlServerMessage::Event`, e.g. live 4-mode `LinkThroughput`
-//!    samples and completion).
+//!    samples and completion). Owns each viewer window's same-peer input
+//!    suspension across all of its media attempts.
 //! 2. **Conn #2 (`PipeRole::UserViewer`) — Dedicated Viewer Media Proxy**:
-//!    Opened per remote watching session so 60–120 FPS encoded video never
-//!    head-of-line blocks Control RPCs. Acquires a connection-owned
-//!    `LeaseKind::StreamInputSuspension { peer }` lease in `LeaseRegistry` and
-//!    uses the shared 64 KiB fragmented binary codecs from `agent_protocol`
+//!    Opened per media attempt so 60–120 FPS encoded video never
+//!    head-of-line blocks Control RPCs. Releases held input on teardown.
+//!    Uses the shared 64 KiB fragmented binary codecs from `agent_protocol`
 //!    for video (`VideoFrame`), Opus audio (`AudioFrame`), and hardware cursor
 //!    updates (`CursorUpdate`).
 //! 3. **Conn #3 (`PipeRole::UserCollab`) — Collaboration Bridge**.
@@ -379,6 +379,16 @@ pub enum UserControlRequest {
         version: Option<(u64, String)>,
     },
 
+    /// A fresh token per window on this connection. Ok means edge crossing is paused.
+    AcquireViewerInput {
+        peer: NodeId,
+        token: u64,
+    },
+    /// Retire only this window, including a cancelled or failed open.
+    ReleaseViewerInput {
+        token: u64,
+    },
+
     // Desktop Stream host controls (master toggle, allowlist, persisted host auto-mute)
     SetDesktopStreamHostEnabled {
         enabled: bool,
@@ -398,8 +408,9 @@ pub enum UserControlRequest {
         ttl_secs: u64,
     },
     ListGuests,
+    /// End only the invitation identified by `GuestSummary::id`.
     RevokeGuest {
-        node: String,
+        id: DigestId,
     },
     GetRemoteProviderPolicies,
     SetRemoteProviderPolicy {
@@ -547,7 +558,7 @@ pub enum UserControlResponse {
         expires_at_unix_ms: u64,
     },
     Guests {
-        guests: Vec<GuestInfoDto>,
+        guests: Vec<GuestSummary>,
     },
     RemoteProviderPolicies {
         policies: Vec<RemoteProviderPolicyDto>,
@@ -732,7 +743,9 @@ pub struct PrecodeSummary {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GuestSummary {
+    /// Stable invitation ID, also used to revoke this grant after binding.
     pub id: DigestId,
+    /// Device bound on first redemption. One device can hold several grants.
     pub node: Option<NodeId>,
     pub alias: Option<String>,
     pub provider: NodeId,
@@ -919,16 +932,6 @@ pub struct DesktopStreamHostStatusDto {
     pub last_issue: Option<StreamIssue>,
 }
 
-/// Timed guest grant for a bound guest node.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct GuestInfoDto {
-    pub node: String,
-    pub alias: Option<String>,
-    pub services: Vec<String>,
-    pub expires_at_unix_ms: u64,
-    pub active: bool,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteProviderPolicyDto {
     pub provider: String,
@@ -1081,25 +1084,52 @@ mod tests {
     }
 
     #[test]
-    fn file_receive_open_response_carries_the_typed_receipt() {
-        let mut opened = serde_json::json!({"status": "stream_opened", "stream_id": 8});
-        let response: LocalApiResponse = serde_json::from_value(opened.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&response).unwrap(), opened);
-
-        let expected = FileReceipt {
+    fn stream_open_response_confirms_the_resource_by_kind() {
+        let receipt = FileReceipt {
             id: "task-1".into(),
             size: 5,
             sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
             saved_name: "hello.txt".into(),
         };
-        opened["receipt"] = serde_json::to_value(&expected).unwrap();
-        let response: LocalApiResponse = serde_json::from_value(opened.clone()).unwrap();
-        assert!(matches!(
-            &response,
-            LocalApiResponse::StreamOpened { stream_id: 8, receipt: Some(receipt) }
-                if receipt == &expected
-        ));
-        assert_eq!(serde_json::to_value(&response).unwrap(), opened);
+        let entry = LocalApiForwardEntryDto {
+            id: "7".into(),
+            peer: NodeId::from_bytes([1; 32]),
+            bind_addr: "127.0.0.1:49152".into(),
+            target: "127.0.0.1:8080".into(),
+            protocol: "tcp".into(),
+        };
+        for meta in [
+            StreamOpenMeta::Terminal,
+            StreamOpenMeta::Upload,
+            StreamOpenMeta::Download { receipt },
+            StreamOpenMeta::Forward { entry },
+        ] {
+            let response = LocalApiResponse::StreamOpened {
+                stream_id: 8,
+                meta: meta.clone(),
+            };
+            let wire = serde_json::to_value(response).unwrap();
+            assert_eq!(wire["status"], "stream_opened");
+            assert_eq!(
+                wire.get("receipt").is_some(),
+                matches!(meta, StreamOpenMeta::Download { .. })
+            );
+            assert_eq!(
+                wire.get("entry").is_some(),
+                matches!(meta, StreamOpenMeta::Forward { .. })
+            );
+            let decoded: LocalApiResponse = serde_json::from_value(wire).unwrap();
+            assert!(matches!(
+                decoded,
+                LocalApiResponse::StreamOpened { stream_id: 8, meta: actual } if actual == meta
+            ));
+        }
+        for kind in ["forward", "download"] {
+            let missing = serde_json::json!({
+                "status": "stream_opened", "stream_id": 8, "stream_kind": kind
+            });
+            assert!(serde_json::from_value::<LocalApiResponse>(missing).is_err());
+        }
     }
 
     #[test]

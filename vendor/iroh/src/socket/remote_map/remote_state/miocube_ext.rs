@@ -941,10 +941,7 @@ impl RemoteStateActor {
             .iter()
             .chain(verified.iter())
             .map(SocketAddr::ip)
-            .find(|ip| {
-                member_udp::scope_with_state(*ip, interfaces.as_ref())
-                    == Some(netwatch::AddressScope::PrivateLan)
-            })
+            .find(|ip| member_udp::private_lan_target(*ip, interfaces.as_ref()))
             .or_else(|| {
                 known
                     .iter()
@@ -1071,7 +1068,7 @@ impl RemoteStateActor {
             // different binding through the client's reciprocal challenge.
             let advertise = local_candidates
                 .into_iter()
-                .filter(|addr| update.can_probe(addr))
+                .filter(|addr| update.can_advertise(addr))
                 .collect();
             update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
             return;
@@ -1138,7 +1135,7 @@ impl RemoteStateActor {
         let advertise = local_candidates
             .iter()
             .copied()
-            .filter(|address| update.can_probe(address) || announced.contains(address))
+            .filter(|address| update.can_advertise(address) || announced.contains(address))
             .collect();
         update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
         let mut started = [false; 2];
@@ -1556,10 +1553,10 @@ impl ConnectionState {
         let mut verified = BTreeSet::new();
         let mut healthy_tcp = false;
         for (path_id, binding) in &self.paths {
-            let ip = match binding.remote() {
-                transports::Addr::Ip(remote) => Some(remote),
-                transports::Addr::Custom(addr)
-                    if member.policy.acked_custom_transports[0] == Some(addr.id()) =>
+            let udp = match &binding.address {
+                transports::FourTuple::Ip { local, remote } => Some((*local, *remote)),
+                transports::FourTuple::Custom { remote, .. }
+                    if member.policy.acked_custom_transports[0] == Some(remote.id()) =>
                 {
                     None
                 }
@@ -1575,11 +1572,11 @@ impl ConnectionState {
                 continue;
             }
             let healthy = !self.suspect_paths.contains_key(path_id);
-            if let Some(remote) = ip {
+            if let Some((local, remote)) = udp {
                 verified.insert(remote);
                 let is_good = healthy && stats.rtt <= GOOD_ENOUGH_LATENCY;
                 good_direct |= is_good;
-                if member_udp::scope_with_state(remote.ip(), interfaces)
+                if member_udp::scope_with_state(local, remote.ip(), interfaces)
                     == Some(netwatch::AddressScope::PrivateLan)
                 {
                     good_private_lan_udp |= is_good;

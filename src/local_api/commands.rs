@@ -24,7 +24,7 @@ use crate::{
         self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
         ObservedEndpoint, ProbeFuture,
     },
-    protocol_types::{format_admission_request_id, join_request_dto, member_role},
+    protocol_types::{digest, format_admission_request_id, join_request_dto, member_role},
     service_policy::{self, PolicyError, Service},
     virtual_network::VirtualNetworkError,
 };
@@ -680,14 +680,10 @@ async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
         .map(|link| NodeId::from_bytes(*link.peer.as_bytes()))
         .collect();
     let runtime = client.runtime();
-    let declarations = {
+    let access = {
         let node = runtime.node.lock().await;
         let services = runtime.services.lock().await;
-        services
-            .access_shared(&node)
-            .ok()
-            .map(|access| access.ledger.declarations())
-            .unwrap_or_default()
+        services.access_shared(&node).ok()
     };
     Ok(snapshot
         .view
@@ -701,10 +697,12 @@ async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
                 role: member_role(&member),
                 alias: member.display_name,
                 online: online.contains(&node_id),
-                active_services: declarations
-                    .iter()
-                    .filter(|d| d.provider == member.id && d.capable && d.enabled)
-                    .map(|d| service_name(d.service).to_owned())
+                active_services: ACL_SERVICES
+                    .into_iter()
+                    .filter_map(|(wire, service)| {
+                        let d = access.as_ref()?.current_declaration(member.id, service)?;
+                        (d.capable && d.enabled).then(|| wire.as_str().to_owned())
+                    })
                     .collect(),
             }
         })
@@ -1365,24 +1363,16 @@ async fn local_acl(
 }
 
 fn remote_acl(access: &service_policy::ServiceAccess) -> RemoteAclSnapshot {
-    let policies = access.ledger.policies();
-    let declarations = access.ledger.declarations();
-    let pairs: BTreeSet<_> = policies
-        .iter()
-        .map(|p| (p.provider, p.service))
-        .chain(declarations.iter().map(|d| (d.provider, d.service)))
-        .filter(|(provider, _)| *provider != access.local && access.member(*provider))
-        .collect();
-    let services = pairs
+    let services = access
+        .ledger
+        .policies()
         .into_iter()
-        .map(|(provider, service)| {
-            let declaration = declarations
-                .iter()
-                .find(|d| d.provider == provider && d.service == service);
-            let policy = access.ledger.rule(provider, service);
+        .filter(|p| p.provider != access.local && access.member(p.provider))
+        .map(|policy| {
+            let declaration = access.current_declaration(policy.provider, policy.service);
             RemoteAclServiceSummary {
-                provider: NodeId::from_bytes(*provider.as_bytes()),
-                service: acl_service(service),
+                provider: NodeId::from_bytes(*policy.provider.as_bytes()),
+                service: acl_service(policy.service),
                 supported: declaration.map(|d| d.capable),
                 enabled: declaration.map(|d| d.enabled),
                 allowed: policy.rule.allows_member(access.local),
@@ -1540,7 +1530,7 @@ fn list_forwards(client: &NativeClient) -> ApiResult<Vec<ForwardRuleSummary>> {
         .collect()
 }
 
-async fn prepare_host_forward(
+pub(super) async fn prepare_host_forward(
     client: Arc<NativeClient>,
     peer: NodeId,
     bind: &str,
@@ -1919,19 +1909,8 @@ async fn guest_inventory(
     access: &service_policy::ServiceAccess,
     node_dir: &Path,
 ) -> ApiResult<Vec<GuestSummary>> {
-    let now = service_policy::now();
     let mut guests = Vec::new();
-    for grant in access.ledger.guests() {
-        if grant.issuer != access.local && grant.provider != access.local {
-            continue;
-        }
-        let active = !grant.ended
-            && grant.expires > now
-            && grant.guest.is_some_and(|node| {
-                access
-                    .ledger
-                    .guest_access(grant.provider, grant.service, node, &access.auth, now)
-            });
+    for (grant, active) in access.managed_guests() {
         guests.push(GuestSummary {
             id: DigestId::from_bytes(*grant.invitation.as_bytes()),
             node: grant.guest.map(|node| NodeId::from_bytes(*node.as_bytes())),
@@ -1953,25 +1932,16 @@ pub(crate) async fn list_host_guests(
     guest_inventory(&*host_access(client).await?, node_dir).await
 }
 
-pub(super) async fn revoke_host_guest(client: &NativeClient, id: &str) -> ApiResult<()> {
+pub(super) async fn revoke_host_guest(client: &NativeClient, id: DigestId) -> ApiResult<()> {
     let access = host_access(client).await?;
-    let mut found = false;
-    for grant in access.ledger.guests() {
-        if (grant.issuer == access.local || grant.provider == access.local)
-            && (grant.invitation.to_string() == id
-                || grant.guest.is_some_and(|node| node.to_string() == id))
-        {
-            found = true;
-            if !grant.ended {
-                client
-                    .revoke_guest(grant.invitation)
-                    .await
-                    .map_err(failed("could not revoke the guest"))?;
-            }
-        }
-    }
-    if !found {
-        return Err(error(Code::NotFound, "guest does not exist"));
+    let grant = access
+        .managed_guest(digest(id))
+        .ok_or_else(|| error(Code::NotFound, "guest does not exist"))?;
+    if !grant.ended {
+        client
+            .revoke_guest(grant.invitation)
+            .await
+            .map_err(failed("could not revoke the guest"))?;
     }
     Ok(())
 }
@@ -2017,7 +1987,7 @@ fn serve_entries(whitelist: &ServeWhitelist) -> Vec<LocalApiServeEntryDto> {
         .collect()
 }
 
-pub(super) fn forward_args(
+fn forward_args(
     bind: &str,
     target: &str,
     protocol: &str,
@@ -2041,7 +2011,7 @@ pub(super) fn forward_args(
     Ok((bind, target, protocol))
 }
 
-pub(super) async fn start_forward(
+async fn start_forward(
     client: &NativeClient,
     peer: NodeId,
     bind: SocketAddr,

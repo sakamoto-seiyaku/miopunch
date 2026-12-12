@@ -343,7 +343,10 @@ struct Download {
 
 enum Resource {
     Terminal(TerminalSession),
-    Forward(NativeStream),
+    Forward {
+        owner: NativeStream,
+        entry: ForwardRuleSummary,
+    },
     Upload(Upload),
     SendingFile {
         owner: NativeStream,
@@ -410,15 +413,23 @@ impl Resource {
     async fn stop(&mut self, graceful: bool) {
         match self {
             Self::Terminal(session) => session.stop(graceful).await,
-            Self::Forward(owner) | Self::SendingFile { owner, .. } => owner.stop(graceful).await,
+            Self::Forward { owner, .. } | Self::SendingFile { owner, .. } => {
+                owner.stop(graceful).await
+            }
             Self::Upload(_) | Self::Download(_) => {}
         }
     }
 
-    fn receipt(&self) -> Option<FileReceipt> {
+    fn open_meta(&self) -> StreamOpenMeta {
         match self {
-            Self::Download(download) => Some(download.receipt.clone()),
-            _ => None,
+            Self::Terminal(_) => StreamOpenMeta::Terminal,
+            Self::Forward { entry, .. } => StreamOpenMeta::Forward {
+                entry: entry.clone(),
+            },
+            Self::Upload(_) | Self::SendingFile { .. } => StreamOpenMeta::Upload,
+            Self::Download(download) => StreamOpenMeta::Download {
+                receipt: download.receipt.clone(),
+            },
         }
     }
 
@@ -472,7 +483,7 @@ impl Resource {
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             },
-            Self::Forward(owner) => loop {
+            Self::Forward { owner, .. } => loop {
                 let status = owner.client.forwarding_status();
                 let running =
                     status["listeners"]
@@ -1000,7 +1011,7 @@ impl LocalApiServer {
                 request_id,
                 Response::StreamOpened {
                     stream_id,
-                    receipt: resource.receipt(),
+                    meta: resource.open_meta(),
                 },
             )
             .await?;
@@ -1210,12 +1221,10 @@ impl LocalApiServer {
                 protocol,
             } => {
                 let id = commands::resolve(client, peer).await?;
-                let (bind, target, protocol) = commands::forward_args(bind_addr, target, protocol)?;
-                let status = commands::start_forward(client, id, bind, target, protocol).await?;
-                Ok(Resource::Forward(NativeStream::forward(
-                    client.clone(),
-                    commands::native_id(&status)?,
-                )))
+                let (entry, owner) =
+                    commands::prepare_host_forward(client.clone(), id, bind_addr, target, protocol)
+                        .await?;
+                Ok(Resource::Forward { owner, entry })
             }
             LocalApiStreamSpec::Terminal {
                 peer,

@@ -44,13 +44,13 @@ use crate::{
     forwarding::{ChannelReady, ChannelRequest},
     native_client::{NativeClient, NativeClientRuntime},
     native_member_links::{
-        MemberPathQuality, path_detail, path_stats_detail, path_transport_detail_with_interfaces,
+        MemberPathQuality, bound_transport_detail, observe_transport, path_detail, path_local_ip,
+        path_stats_detail,
     },
     native_member_services::{MemberService, ServiceTransport},
     native_network::member_fusion_attempt_id,
     path_selection::MemberPathKind,
     resources::ResourceEndpoint,
-    tcp_transport::TcpTransport,
 };
 
 /// Safety cap for continuous throughput runs (5 minutes) so a forgotten run
@@ -842,15 +842,24 @@ impl PathTracker {
         id: String,
         kind: MemberPathKind,
         remote: &TransportAddr,
+        local: &LocalTransportAddr,
         interfaces: &iroh::address_scope::InterfaceState,
         stats: PathStats,
     ) -> &mut SeenPath {
-        let seen = self.seen_paths.entry(id).or_insert_with(|| {
-            SeenPath::new(
-                kind,
-                path_transport_detail_with_interfaces(remote, Some(interfaces)),
-            )
-        });
+        use std::collections::btree_map::Entry;
+
+        // A binding can change under the same path ID. Retain the counters,
+        // but report the latest binding, including the final one on close.
+        let transport = bound_transport_detail(remote, local, interfaces);
+        let seen = match self.seen_paths.entry(id) {
+            Entry::Vacant(entry) => entry.insert(SeenPath::new(kind, transport)),
+            Entry::Occupied(entry) => {
+                let seen = entry.into_mut();
+                seen.kind = kind;
+                seen.transport = transport;
+                seen
+            }
+        };
         seen.update(stats);
         seen
     }
@@ -866,11 +875,19 @@ impl PathTracker {
             PathEvent::Closed {
                 id,
                 remote_addr,
+                local_addr,
                 last_stats,
                 ..
             } => {
                 if let Some(kind) = classify(&remote_addr) {
-                    self.record(id.to_string(), kind, &remote_addr, interfaces, *last_stats);
+                    self.record(
+                        id.to_string(),
+                        kind,
+                        &remote_addr,
+                        &local_addr,
+                        interfaces,
+                        *last_stats,
+                    );
                 }
             }
             // Reconcile open paths and the current selection on the next snapshot.
@@ -908,8 +925,15 @@ impl PathTracker {
                 current_consecutive_pto = Some(Path::sample_stats(&stats).pto_count);
             }
             if let Some(kind) = kind {
-                self.record(id, kind, path.remote_addr(), interfaces, stats)
-                    .present = true;
+                self.record(
+                    id,
+                    kind,
+                    path.remote_addr(),
+                    path.local_addr(),
+                    interfaces,
+                    stats,
+                )
+                .present = true;
             }
         }
         let deltas = self
@@ -1759,13 +1783,9 @@ fn tcp_listener() -> io::Result<TcpListener> {
 fn local_ips(connection: &MemberConnection, resources: &ResourceEndpoint) -> Vec<IpAddr> {
     let interfaces = resources.endpoint().interfaces_state();
     let path_ips = connection.paths();
-    let paths = path_ips.iter().filter_map(|path| match path.local_addr() {
-        LocalTransportAddr::Ip(ip) => *ip,
-        LocalTransportAddr::Custom(Some(addr)) => {
-            TcpTransport::socket_addr(addr).ok().map(|a| a.ip())
-        }
-        _ => None,
-    });
+    let paths = path_ips
+        .iter()
+        .filter_map(|path| path_local_ip(path.local_addr()));
     let endpoint = resources.endpoint().addr();
     let mut ordered = Vec::new();
     for ip in interfaces
@@ -1796,34 +1816,37 @@ fn tcp_candidates(
     // use only physical addresses observed on this authenticated member session.
     let mut candidates = Vec::new();
     for path in connection.paths().iter() {
-        let remote = match path.remote_addr() {
-            TransportAddr::Ip(addr) => *addr,
-            TransportAddr::Custom(addr) => match TcpTransport::socket_addr(addr) {
-                Ok(addr) => addr,
-                Err(_) => continue,
-            },
-            _ => continue,
+        let Some((remote, scope)) =
+            observe_transport(path.remote_addr(), path.local_addr(), interfaces)
+        else {
+            continue;
         };
         let ip = remote.ip().to_canonical();
         let address = SocketAddr::new(ip, port);
-        if (iroh::address_scope::is_advertisable_ip(ip) || ip.is_loopback())
-            && !candidates.iter().any(|&(addr, _, _)| addr == address)
-        {
-            candidates.push((address, path.is_selected(), local_direct_ips.contains(&ip)));
+        if iroh::address_scope::is_advertisable_ip(ip) || ip.is_loopback() {
+            let priority = match interfaces {
+                Some(state) => state.socket_addr_priority_for_scope(address, None, scope),
+                None => iroh::address_scope::socket_addr_scope_rank(address, None, None),
+            };
+            candidates.push((
+                !path.is_selected(),
+                !local_direct_ips.contains(&ip),
+                priority,
+            ));
         }
     }
-    candidates.sort_by_key(|&(addr, selected, advertised)| {
-        (
-            !selected,
-            !advertised,
-            iroh::address_scope::socket_addr_scope_rank(addr, interfaces, None),
-        )
-    });
-    candidates
-        .into_iter()
-        .take(MAX_IPS)
-        .map(|(addr, _, _)| addr)
-        .collect()
+    // Rank before deduplicating: the same peer may have multiple local bindings.
+    candidates.sort_unstable();
+    let mut ordered = Vec::new();
+    for (_, _, (_, _, _, address)) in candidates {
+        if !ordered.contains(&address) {
+            ordered.push(address);
+            if ordered.len() == MAX_IPS {
+                break;
+            }
+        }
+    }
+    ordered
 }
 
 async fn authenticate(socket: &mut TcpStream, token: [u8; 16]) -> io::Result<()> {
@@ -1904,7 +1927,9 @@ async fn drain_into_run(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{manual_admission::AdmissionStage, resources::ResourceConfig};
+    use crate::{
+        manual_admission::AdmissionStage, resources::ResourceConfig, tcp_transport::TcpTransport,
+    };
     use std::net::Ipv4Addr;
 
     #[test]

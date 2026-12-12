@@ -21,6 +21,8 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         Ping { .. }
         | GetUiSnapshot
         | GetDiagnosticsSnapshot
+        // A demoted caller must still be able to retire its own window.
+        | ReleaseViewerInput { .. }
         | ExportRedactedServiceLog { .. }
         | RunNetcheck
         | VerifyRecoveryCard { .. }
@@ -70,6 +72,7 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | SetDesktopInputPermission { .. }
         | RefreshDesktopInputDisplay { .. }
         | SaveDesktopInputLayout { .. }
+        | AcquireViewerInput { .. }
         | SetDesktopStreamHostEnabled { .. }
         | SetDesktopStreamAccess { .. }
         | SetDesktopStreamHostMuteEnabled { .. }

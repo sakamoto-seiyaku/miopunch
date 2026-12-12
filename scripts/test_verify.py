@@ -15,8 +15,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_browser_client as builder
 import cargo_cache as cache
 import verify
+from test_browser_delivery import browser_workspace, digest, generate, stamp_package
 from test_cargo_cache import write_node_fixture
 from verify import ProcessPipe
 
@@ -228,8 +230,7 @@ class VerificationTests(unittest.TestCase):
             return result
 
         self.enterContext(patch.object(cache, "pin_artifact", pin_under_lock))
-        script(self.root / "scripts/build_browser_client.py",
-               'import sys; assert sys.argv[1] in ("--if-needed", "--check-stamp")')
+        script(self.root / "scripts/build_browser_client.py", 'import sys; assert sys.argv[1] == "--if-needed"')
         script(self.fixtures / "unrelated", "raise SystemExit(90)")
         for graph in ("regular", "rtc"):
             script(self.fixtures / graph / "miocube-native", f"print({graph!r})")
@@ -312,12 +313,17 @@ class VerificationTests(unittest.TestCase):
                 self.run_layer("l2", *(["--jobs", str(jobs)] if jobs else []))
                 pool.assert_called_once_with(max_workers=expected)
 
-    def prepare_l3(self):
+    def prepare_l3(self, *, after_js=None):
         drivers = {name: self.root / path.relative_to(PROJECT) for name, path in verify.L3_DRIVERS.items()}
         for driver in drivers.values():
             driver.parent.mkdir(parents=True, exist_ok=True)
             driver.touch()
         self.enterContext(patch.object(verify, "L3_DRIVERS", drivers))
+        self.bindgen = browser_workspace(self, self.root)
+        self.pkg = self.root / "browser-probe/pkg"
+        generate(self.pkg, builder.WASM_STEM)
+        self.stamp = stamp_package(self.pkg, self.bindgen)
+        self.stamp_sha = digest((self.pkg / ".stamp.json").read_bytes())
         script(self.root / "docker", DOCKER)
         for suite in ("management_it", "services_it"):
             script(self.fixtures / suite, f"""
@@ -342,17 +348,43 @@ sys.stdin.read()
 """)
         script(self.root / "node", """
 import os, sys
-assert sys.argv[1].endswith("client-onboarding.mjs")
-os.execv(sys.argv[3], sys.argv[3:])
+driver, package, chromium, profile = sys.argv[1:]
+assert driver.endswith("client-onboarding.mjs")
+os.execv(chromium, [chromium, package, profile])
 """)
-        chromium = script(self.root / "chromium", 'import sys; print(sys.argv[0], flush=True)')
+        chromium = script(self.root / "chromium", """
+import json, sys
+from pathlib import Path
+executable, package, profile = sys.argv
+pkg = Path(package)
+entry = (pkg / "miocube_browser.js").read_text()
+print(json.dumps(dict(executable=executable, package=package, profile=profile, entry=entry)), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    assert request["op"] == "load"
+    files = {name: (pkg / name).read_bytes().hex() for name in request["files"]}
+    print(json.dumps(dict(id=request["id"], ok=True, result=files)), flush=True)
+""")
         os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"] = str(chromium)
 
         def admission(native, browser, directory, relay_url):
             self.assertEqual(relay_url, "http://127.0.0.1:1234/")
-            self.assertEqual(browser.receive("startup").decode(), str(chromium))
+            startup = browser.json_message("startup")
+            self.assertEqual(startup["executable"], str(chromium))
+            self.assertEqual(Path(startup["profile"]), directory / "profiles")
+            self.browser_pin = Path(startup["package"])
+            self.assertTrue(self.browser_pin.is_relative_to(self.output))
+            self.assertNotEqual(self.browser_pin.resolve(), self.pkg.resolve())
+            self.assertEqual(digest((self.browser_pin / ".stamp.json").read_bytes()), self.stamp_sha)
+            self.assertEqual(digest(startup["entry"].encode()), self.stamp["artifacts"]["miocube_browser.js"])
             self.assertIn(Path(native.receive("startup").decode()), self.pinned)
             self.assertIn(Path((self.root / "relay.ran").read_text()), self.pinned)
+            if after_js:
+                after_js()
+            files = ["miocube_browser_bg.wasm", "snippets/sdk/src/storage.js"]
+            loaded = browser.call("load", files=files)
+            for name in files:
+                self.assertEqual(digest(bytes.fromhex(loaded[name])), self.stamp["artifacts"][name])
             return "fixture"
 
         self.enterContext(patch.object(verify, "browser_admission", admission))
@@ -364,6 +396,45 @@ os.execv(sys.argv[3], sys.argv[3:])
             return result
 
         self.enterContext(patch.object(verify, "run_cargo", remove_after_build))
+
+    def assert_browser_receipt(self, step):
+        self.assertFalse(self.browser_pin.exists())
+        self.assertEqual(step["stampSHA256"], self.stamp_sha)
+        for key in ("packageSHA256", "inputDigest", "profile", "features"):
+            self.assertEqual(step[key], self.stamp[key])
+
+    def test_l3_republish_between_js_and_wasm_keeps_original_package_and_receipt(self):
+        def republish():
+            with (self.target / ".miocube-build.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                staged = self.root / "staged"
+                generate(staged, builder.WASM_STEM)
+                (staged / "miocube_browser_bg.wasm").write_bytes(b"build B")
+                (staged / "snippets/sdk/src/storage.js").write_bytes(b"// build B")
+                stamp_package(staged, self.bindgen)
+                builder.publish_package(staged, self.pkg)
+
+        self.prepare_l3(after_js=republish)
+        step, = self.run_layer("l3", "--only", "browser")
+        self.assertEqual((self.pkg / "miocube_browser_bg.wasm").read_bytes(), b"build B")
+        self.assert_browser_receipt(step)
+
+    def test_l3_missing_stamped_snippet_prevents_launch(self):
+        self.prepare_l3()
+        (self.pkg / "snippets/sdk/src/storage.js").unlink()
+        with patch.object(verify, "owned_process") as launch:
+            step, = self.run_layer("l3", "--only", "browser", expected=1)
+            launch.assert_not_called()
+        self.assertIn("missing file: snippets/sdk/src/storage.js", step["error"])
+
+    def test_l3_failed_browser_retires_pin_and_keeps_identity(self):
+        def fail():
+            raise RuntimeError("browser admission failed")
+
+        self.prepare_l3(after_js=fail)
+        step, = self.run_layer("l3", "--only", "browser", expected=1)
+        self.assertEqual(step["error"], "browser admission failed")
+        self.assert_browser_receipt(step)
 
     def test_l3_runs_selected_drivers_with_pinned_launch_and_mount_paths(self):
         self.prepare_l3()
@@ -377,6 +448,7 @@ os.execv(sys.argv[3], sys.argv[3:])
                 names = []
                 if "browser" in expected:
                     names.extend(["miocube-client", "browser-probe-native"])
+                    self.assert_browser_receipt(steps[0])
                     self.assertFalse(list(self.output.glob("browser/browser-state-*")))
                 if "nat" in expected:
                     names.extend(["management_it", "services_it"])

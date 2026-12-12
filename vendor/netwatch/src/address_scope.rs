@@ -693,23 +693,76 @@ impl State {
     /// Classifies a remote (or local) IP address using this snapshot's tunnel interfaces
     /// so peers reachable inside a local virtual tunnel subnet are classified as [`AddressScope::Overlay`].
     pub fn classify_remote_ip_scope(&self, ip: IpAddr) -> Option<AddressScope> {
-        let ip = ip.to_canonical();
-        if !is_advertisable_ip(ip) {
-            return None;
+        self.classify_path_scope(None, ip)
+    }
+
+    /// Classifies an observed path. Only an exact source on one active interface
+    /// can override the remote subnet hint. A default gateway alone does not
+    /// establish that an off-link peer is routed outside a covering VPN.
+    pub fn classify_path_scope(
+        &self,
+        local_ip: Option<IpAddr>,
+        remote_ip: IpAddr,
+    ) -> Option<AddressScope> {
+        let remote = remote_ip.to_canonical();
+        let scope = classify_ip_scope(remote)?;
+        if scope == AddressScope::Overlay {
+            return Some(scope);
         }
-        if is_cgnat_overlay_ip(ip) {
-            return Some(AddressScope::Overlay);
-        }
-        for iface in self
-            .interfaces
-            .values()
-            .filter(|i| i.is_up() && i.is_tunnel() && !is_excluded_virtual_interface(i))
+        if let Some(local) = local_ip
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| ip.is_ipv4() == remote.is_ipv4() && is_advertisable_ip(*ip))
         {
-            if iface.addrs().any(|net| ip_net_contains(&net, ip)) {
+            if is_cgnat_overlay_ip(local) {
                 return Some(AddressScope::Overlay);
             }
+            let mut owners = self.interfaces.values().filter(|iface| {
+                iface.is_up() && iface.addrs().any(|net| net.addr().to_canonical() == local)
+            });
+            if let Some(iface) = owners.next()
+                && owners.next().is_none()
+                && !is_excluded_virtual_interface(iface)
+            {
+                if iface.is_tunnel() {
+                    return Some(AddressScope::Overlay);
+                }
+                if iface.addrs().any(|net| ip_net_contains(&net, remote)) {
+                    return Some(scope);
+                }
+            }
         }
-        classify_ip_scope(ip)
+
+        // Missing or ambiguous source: keep the conservative remote-only hint.
+        if self.interfaces.values().any(|iface| {
+            iface.is_up()
+                && iface.is_tunnel()
+                && !is_excluded_virtual_interface(iface)
+                && iface.addrs().any(|net| ip_net_contains(&net, remote))
+        }) {
+            return Some(AddressScope::Overlay);
+        }
+        Some(scope)
+    }
+
+    /// An on-link private peer merits a probe even under a broader tunnel
+    /// prefix. This is not evidence that a validated path used that interface.
+    pub fn is_private_lan_probe_target(&self, remote: IpAddr) -> bool {
+        match self.classify_remote_ip_scope(remote) {
+            Some(AddressScope::PrivateLan) => true,
+            Some(AddressScope::Overlay) if is_private_lan_ip(remote) => {
+                self.interfaces.values().any(|iface| {
+                    iface.is_up()
+                        && !iface.is_tunnel()
+                        && !is_excluded_virtual_interface(iface)
+                        && iface.addrs().any(|net| {
+                            ip_net_contains(&net, remote)
+                                && self.classify_path_scope(Some(net.addr()), remote)
+                                    == Some(AddressScope::PrivateLan)
+                        })
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Returns all advertisable local IP candidates ordered deterministically:
@@ -750,7 +803,6 @@ impl State {
         peer_ip: Option<IpAddr>,
     ) -> (u8, u8, u8, SocketAddr) {
         let ip = addr.ip().to_canonical();
-        let peer_ip = peer_ip.map(|ip| ip.to_canonical());
         // Prefer exact local interface classification when `ip` belongs to a local interface,
         // otherwise classify as a remote address (which also catches local tunnel subnets).
         let scope = self
@@ -761,6 +813,19 @@ impl State {
             .then(|| self.classify_local_ip_scope(ip))
             .flatten()
             .or_else(|| self.classify_remote_ip_scope(ip));
+        self.socket_addr_priority_for_scope(addr, peer_ip, scope)
+    }
+
+    /// Apply interface and subnet tie-breakers without replacing an observed
+    /// path scope or a probe priority with a remote-only guess.
+    pub fn socket_addr_priority_for_scope(
+        &self,
+        addr: SocketAddr,
+        peer_ip: Option<IpAddr>,
+        scope: Option<AddressScope>,
+    ) -> (u8, u8, u8, SocketAddr) {
+        let ip = addr.ip().to_canonical();
+        let peer_ip = peer_ip.map(|ip| ip.to_canonical());
         let scope_rank = AddressScope::option_rank(scope);
         if scope != Some(AddressScope::PrivateLan) {
             let tier = self.best_interface_tier_for_ip(ip).unwrap_or(1);

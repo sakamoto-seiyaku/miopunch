@@ -64,6 +64,7 @@ pub struct DisplayModeRecord {
 #[derive(Debug, Serialize, Deserialize)]
 struct RestoreFile {
     version: u32,
+    // Only unfinished restores. An empty list is a durable cleanup-only journal.
     records: Vec<DisplayModeRecord>,
 }
 
@@ -132,11 +133,21 @@ pub fn display_id_from_device_name(device_name: &str) -> u32 {
 #[derive(Clone, Debug)]
 pub struct DisplayRestoreStore {
     path: PathBuf,
+    #[cfg(test)]
+    fail_save: bool,
+    #[cfg(test)]
+    fail_clear: bool,
 }
 
 impl DisplayRestoreStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            #[cfg(test)]
+            fail_save: false,
+            #[cfg(test)]
+            fail_clear: false,
+        }
     }
 
     pub fn in_dir(dir: impl AsRef<Path>) -> Self {
@@ -148,18 +159,25 @@ impl DisplayRestoreStore {
     }
 
     pub fn load(&self) -> Result<Vec<DisplayModeRecord>, DisplayModeError> {
+        Ok(self.load_file()?.map_or_else(Vec::new, |file| file.records))
+    }
+
+    fn load_file(&self) -> Result<Option<RestoreFile>, DisplayModeError> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let file: RestoreFile = serde_json::from_slice(&bytes)?;
-        Ok(file.records)
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     /// Writes `records` via temp file + fsync + rename so a crash never leaves
     /// a truncated record.
     pub fn save(&self, records: &[DisplayModeRecord]) -> Result<(), DisplayModeError> {
+        #[cfg(test)]
+        if self.fail_save {
+            return Err(io::Error::other("forced journal write failure").into());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -172,7 +190,10 @@ impl DisplayRestoreStore {
         temp.push(format!(".tmp.{}.{seq}", std::process::id()));
         let temp = PathBuf::from(temp);
         let written = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -186,6 +207,10 @@ impl DisplayRestoreStore {
     }
 
     pub fn clear(&self) -> Result<(), DisplayModeError> {
+        #[cfg(test)]
+        if self.fail_clear {
+            return Err(io::Error::other("forced journal removal failure").into());
+        }
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -217,7 +242,15 @@ pub struct DisplayModeController<B: DisplayModeBackend> {
     backend: B,
     store: DisplayRestoreStore,
     saved: Vec<DisplayModeRecord>,
-    cleanup_pending: bool,
+    retirement: Retirement,
+}
+
+// Keep the exact remaining work if publication fails. Reloading the old file
+// at that point would re-arm a display we already released to the user.
+enum Retirement {
+    Idle,
+    WritePending(Vec<DisplayModeRecord>),
+    CleanupPending,
 }
 
 impl<B: DisplayModeBackend> DisplayModeController<B> {
@@ -226,7 +259,7 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
             backend,
             store,
             saved: Vec::new(),
-            cleanup_pending: false,
+            retirement: Retirement::Idle,
         }
     }
 
@@ -235,36 +268,72 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
         self.saved.last().map(|record| record.device_name.as_str())
     }
 
+    fn retire(&mut self, remaining: Vec<DisplayModeRecord>) -> Result<(), DisplayModeError> {
+        self.retirement = Retirement::WritePending(remaining);
+        self.finish_retirement()
+    }
+
+    fn finish_retirement(&mut self) -> Result<(), DisplayModeError> {
+        if let Retirement::WritePending(records) = &self.retirement {
+            self.store.save(records)?;
+            self.retirement = if records.is_empty() {
+                Retirement::CleanupPending
+            } else {
+                Retirement::Idle
+            };
+        }
+        if matches!(self.retirement, Retirement::CleanupPending) {
+            self.store.clear()?;
+            self.retirement = Retirement::Idle;
+        }
+        Ok(())
+    }
+
+    fn load_pending(&mut self) -> Result<Vec<DisplayModeRecord>, DisplayModeError> {
+        let Some(file) = self.store.load_file()? else {
+            return Ok(Vec::new());
+        };
+        if file.records.is_empty() {
+            self.retirement = Retirement::CleanupPending;
+            self.finish_retirement()?;
+        }
+        Ok(file.records)
+    }
+
     /// Startup recovery: restores whatever a previous (crashed) run left in the
     /// restore file, then clears the file. Records for displays that no longer
     /// exist are dropped. Returns the restored records.
     pub fn recover(&mut self) -> Result<Vec<DisplayModeRecord>, DisplayModeError> {
-        let records = self.store.load()?;
+        self.finish_retirement()?;
+        let mut records = self.load_pending()?;
         let mut restored = Vec::new();
         let mut first_error = None;
-        let mut pending = Vec::new();
-        for record in records.into_iter().rev() {
-            match self.backend.restore(&record) {
-                Ok(()) => restored.push(record),
-                Err(DisplayModeError::DeviceGone(_)) => {}
+        for index in (0..records.len()).rev() {
+            let success = match self.backend.restore(&records[index]) {
+                Ok(()) => true,
+                Err(DisplayModeError::DeviceGone(_)) => false,
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    pending.push(record);
+                    continue;
                 }
+            };
+            let record = records.remove(index);
+            self.saved
+                .retain(|saved| saved.device_name != record.device_name);
+            if success {
+                restored.push(record);
             }
+            self.retire(records.clone())?;
         }
-        if let Some(error) = first_error {
-            pending.reverse();
-            self.store.save(&pending)?;
-            return Err(error);
-        }
-        self.store.clear()?;
-        Ok(restored)
+        first_error.map_or(Ok(restored), Err)
     }
 
     /// Applies the closest host mode that fits the viewer's physical monitor.
     /// Any previously changed other display is restored FIRST.
     pub fn apply_client_size(&mut self, device_name: &str, client: (u32, u32)) -> ModeOutcome {
+        if let Err(error) = self.finish_retirement() {
+            return retirement_notice(error);
+        }
         if self
             .changed_device()
             .is_some_and(|device| device != device_name)
@@ -288,8 +357,13 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
         match select_closest_mode(&supported, current.mode, client) {
             ModeChoice::AlreadyMatches => ModeOutcome::default(),
             ModeChoice::NoMatch => {
-                let had_change = !self.saved.is_empty();
-                let undone = had_change && self.restore().is_ok();
+                let undone = !self.saved.is_empty();
+                if undone && let Err(error) = self.restore() {
+                    return ModeOutcome {
+                        changed: self.changed_device() != Some(device_name),
+                        notice: Some(format!("没有匹配的分辨率，主机分辨率还原未完成：{error}")),
+                    };
+                }
                 // Report the mode the display actually has after the undo.
                 let shown = if undone {
                     self.backend
@@ -312,8 +386,11 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                 if newly_saved {
                     // Seed from the restore store so an unrecovered original
                     // mode left by a failed `recover()` is never overwritten.
-                    preexisting = match self.store.load() {
+                    preexisting = match self.load_pending() {
                         Ok(records) => records,
+                        Err(error) if matches!(self.retirement, Retirement::CleanupPending) => {
+                            return retirement_notice(error);
+                        }
                         Err(error) => {
                             return ModeOutcome {
                                 changed: false,
@@ -324,11 +401,15 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                         }
                     };
                     let mut records = preexisting.clone();
-                    if !records
+                    if let Some(index) = records
                         .iter()
-                        .any(|record| record.device_name == current.device_name)
+                        .position(|record| record.device_name == current.device_name)
                     {
-                        records.push(current.clone());
+                        // Keep the true original, but restore the active display first.
+                        let original = records.remove(index);
+                        records.push(original);
+                    } else {
+                        records.push(current);
                     }
                     // Persist the original BEFORE touching the display.
                     if let Err(error) = self.store.save(&records) {
@@ -340,7 +421,6 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                         };
                     }
                     self.saved = records;
-                    self.cleanup_pending = false;
                 }
                 match self.backend.apply(device_name, mode) {
                     Ok(()) => ModeOutcome {
@@ -353,10 +433,13 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                     Err(error) => {
                         if newly_saved {
                             self.saved.clear();
-                            if preexisting.is_empty() {
-                                let _ = self.store.clear();
-                            } else {
-                                let _ = self.store.save(&preexisting);
+                            if let Err(rollback) = self.retire(preexisting) {
+                                return ModeOutcome {
+                                    changed: false,
+                                    notice: Some(format!(
+                                        "无法切换主机分辨率：{error}；还原记录回滚失败：{rollback}"
+                                    )),
+                                };
                             }
                         }
                         failed_notice(error)
@@ -368,39 +451,17 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
 
     /// Restores every display this controller changed, then clears the record.
     pub fn restore(&mut self) -> Result<(), DisplayModeError> {
-        if self.saved.is_empty() {
-            if self.cleanup_pending {
-                self.store.clear()?;
-                self.cleanup_pending = false;
+        self.finish_retirement()?;
+        // A crash record not adopted by this session belongs to `recover`.
+        while let Some(record) = self.saved.last() {
+            match self.backend.restore(record) {
+                Ok(()) | Err(DisplayModeError::DeviceGone(_)) => {}
+                Err(error) => return Err(error),
             }
-            // Nothing of ours to undo; a crash record is owned by `recover`.
-            return Ok(());
+            self.saved.pop();
+            self.retire(self.saved.clone())?;
         }
-        let mut popped = false;
-        while let Some(record) = self.saved.last().cloned() {
-            match self.backend.restore(&record) {
-                Ok(()) | Err(DisplayModeError::DeviceGone(_)) => {
-                    self.saved.pop();
-                    popped = true;
-                }
-                Err(error) => {
-                    if popped {
-                        let _ = self.store.save(&self.saved);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        match self.store.clear() {
-            Ok(()) => {
-                self.cleanup_pending = false;
-                Ok(())
-            }
-            Err(error) => {
-                self.cleanup_pending = true;
-                Err(error)
-            }
-        }
+        Ok(())
     }
 }
 
@@ -414,6 +475,15 @@ fn failed_notice(error: DisplayModeError) -> ModeOutcome {
     ModeOutcome {
         changed: false,
         notice: Some(format!("无法切换主机分辨率，保持主机分辨率：{error}")),
+    }
+}
+
+fn retirement_notice(error: DisplayModeError) -> ModeOutcome {
+    ModeOutcome {
+        changed: false,
+        notice: Some(format!(
+            "上次显示模式还原记录尚未清理，保持主机分辨率：{error}"
+        )),
     }
 }
 
@@ -612,6 +682,7 @@ mod tests {
         current: BTreeMap<String, DisplayModeRecord>,
         supported: Vec<DisplayMode>,
         fail_apply: bool,
+        fail_restore: Option<String>,
         log: Vec<String>,
     }
 
@@ -643,6 +714,10 @@ mod tests {
         fn mode_of(&self, name: &str) -> DisplayMode {
             self.0.borrow().current[name].mode
         }
+
+        fn user_sets_mode(&self, name: &str, mode: DisplayMode) {
+            self.0.borrow_mut().current.get_mut(name).unwrap().mode = mode;
+        }
     }
 
     impl DisplayModeBackend for Fake {
@@ -673,6 +748,9 @@ mod tests {
 
         fn restore(&mut self, record: &DisplayModeRecord) -> Result<(), DisplayModeError> {
             let mut state = self.0.borrow_mut();
+            if state.fail_restore.as_ref() == Some(&record.device_name) {
+                return Err(DisplayModeError::Apply("forced restore failure".into()));
+            }
             if !state.current.contains_key(&record.device_name) {
                 return Err(DisplayModeError::DeviceGone(record.device_name.clone()));
             }
@@ -774,6 +852,146 @@ mod tests {
         fs::write(store.path(), b"{broken").unwrap();
         assert!(matches!(store.load(), Err(DisplayModeError::Corrupt(_))));
         store.clear().unwrap();
+    }
+
+    #[test]
+    fn reuse_after_failed_removal_restores_the_users_new_mode() {
+        let fake = Fake::with(&[("D1", mode(3840, 2160, 60))], modes());
+        let store = temp_store("reuse");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+        assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
+
+        // KeepHost succeeded physically; only the final unlink failed.
+        controller.store.fail_clear = true;
+        assert!(matches!(
+            controller.restore(),
+            Err(DisplayModeError::Store(_))
+        ));
+        assert_eq!(controller.changed_device(), None);
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert!(store.path().exists());
+        assert!(store.load().unwrap().is_empty());
+
+        let user_mode = mode(2560, 1440, 60);
+        fake.user_sets_mode("D1", user_mode);
+        let blocked = controller.apply_client_size("D1", (1920, 1080));
+        assert!(!blocked.changed);
+        let notice = blocked.notice.unwrap();
+        assert!(
+            notice.contains("forced journal removal failure"),
+            "{notice}"
+        );
+        assert_eq!(fake.mode_of("D1"), user_mode);
+
+        controller.store.fail_clear = false;
+        assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
+        assert_eq!(store.load().unwrap()[0].mode, user_mode);
+        drop(controller);
+        assert_eq!(fake.mode_of("D1"), user_mode);
+        assert_eq!(
+            fake.0.borrow().log,
+            [
+                "apply D1 1920x1080",
+                "restore D1 3840x2160",
+                "apply D1 1920x1080",
+                "restore D1 2560x1440",
+            ]
+        );
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn startup_completion_survives_failed_removal_and_restart() {
+        let mut fake = Fake::with(&[("D1", mode(3840, 2160, 60))], modes());
+        let store = temp_store("restart-cleanup");
+        store.save(&[fake.current("D1").unwrap()]).unwrap();
+        fake.user_sets_mode("D1", mode(1920, 1080, 60));
+        {
+            let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+            controller.store.fail_clear = true;
+            assert!(controller.recover().is_err());
+            assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+            fake.user_sets_mode("D1", mode(2560, 1440, 60));
+        }
+        assert!(store.path().exists());
+        assert!(store.load().unwrap().is_empty());
+
+        // A new worker can also arrive before startup recovery runs.
+        {
+            let mut worker = DisplayModeController::new(fake.clone(), store.clone());
+            worker.store.fail_clear = true;
+            let blocked = worker.apply_client_size("D1", (1920, 1080));
+            assert!(!blocked.changed);
+            assert!(blocked.notice.unwrap().contains("尚未清理"));
+        }
+        let mut restarted = DisplayModeController::new(fake.clone(), store.clone());
+        assert!(restarted.recover().unwrap().is_empty());
+        assert!(!store.path().exists());
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 60));
+        assert_eq!(fake.0.borrow().log, ["restore D1 3840x2160"]);
+    }
+
+    #[test]
+    fn failed_retirement_write_blocks_reuse_until_it_can_be_published() {
+        let fake = Fake::with(&[("D1", mode(3840, 2160, 60))], modes());
+        let store = temp_store("retirement-write");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+        assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
+        controller.store.fail_save = true;
+        assert!(controller.restore().is_err());
+        assert_eq!(controller.changed_device(), None);
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert_eq!(store.load().unwrap()[0].mode, mode(3840, 2160, 60));
+
+        fake.user_sets_mode("D1", mode(2560, 1440, 60));
+        let blocked = controller.apply_client_size("D1", (1920, 1080));
+        assert!(!blocked.changed);
+        let notice = blocked.notice.unwrap();
+        assert!(notice.contains("尚未清理"), "{notice}");
+        assert!(notice.contains("forced journal write failure"), "{notice}");
+        assert!(controller.recover().is_err());
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 60));
+        assert_eq!(fake.0.borrow().log.len(), 2);
+
+        controller.store.fail_save = false;
+        assert!(controller.apply_client_size("D1", (1920, 1080)).changed);
+        controller.restore().unwrap();
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 60));
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn restart_retries_only_the_physically_unfinished_display() {
+        let mut fake = Fake::with(
+            &[("D1", mode(3840, 2160, 60)), ("D2", mode(2560, 1440, 60))],
+            modes(),
+        );
+        let store = temp_store("restart-partial");
+        let d1 = fake.current("D1").unwrap();
+        let d2 = fake.current("D2").unwrap();
+        store.save(&[d1, d2.clone()]).unwrap();
+        fake.user_sets_mode("D1", mode(1920, 1080, 60));
+        fake.user_sets_mode("D2", mode(1920, 1080, 60));
+        fake.0.borrow_mut().fail_restore = Some("D2".into());
+        {
+            let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+            assert!(matches!(
+                controller.recover(),
+                Err(DisplayModeError::Apply(_))
+            ));
+            assert_eq!(store.load().unwrap(), vec![d2.clone()]);
+        }
+        fake.user_sets_mode("D1", mode(2560, 1440, 60));
+        fake.0.borrow_mut().fail_restore = None;
+        let mut restarted = DisplayModeController::new(fake.clone(), store.clone());
+        assert_eq!(restarted.recover().unwrap(), vec![d2]);
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 60));
+        assert_eq!(fake.mode_of("D2"), mode(2560, 1440, 60));
+        assert_eq!(
+            fake.0.borrow().log,
+            ["restore D1 3840x2160", "restore D2 2560x1440"]
+        );
+        assert!(!store.path().exists());
     }
 
     #[test]
@@ -959,28 +1177,6 @@ mod tests {
 
     #[test]
     fn restore_persists_remaining_records_on_partial_failure() {
-        struct FailDeviceRestore {
-            inner: Fake,
-            fail_device: String,
-        }
-        impl DisplayModeBackend for FailDeviceRestore {
-            fn current(&mut self, device_name: &str) -> Result<DisplayModeRecord, DisplayModeError> {
-                self.inner.current(device_name)
-            }
-            fn supported(&mut self, device_name: &str) -> Result<Vec<DisplayMode>, DisplayModeError> {
-                self.inner.supported(device_name)
-            }
-            fn apply(&mut self, device_name: &str, mode: DisplayMode) -> Result<(), DisplayModeError> {
-                self.inner.apply(device_name, mode)
-            }
-            fn restore(&mut self, record: &DisplayModeRecord) -> Result<(), DisplayModeError> {
-                if record.device_name == self.fail_device {
-                    return Err(DisplayModeError::Apply("forced restore failure".into()));
-                }
-                self.inner.restore(record)
-            }
-        }
-
         let store = temp_store("partial-restore");
         let original_d1 = DisplayModeRecord {
             device_name: "D1".into(),
@@ -995,11 +1191,8 @@ mod tests {
             &[("D1", mode(2560, 1440, 60)), ("D2", mode(3840, 2160, 60))],
             modes(),
         );
-        let backend = FailDeviceRestore {
-            inner: fake.clone(),
-            fail_device: "D1".into(),
-        };
-        let mut controller = DisplayModeController::new(backend, store.clone());
+        fake.0.borrow_mut().fail_restore = Some("D1".into());
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
         assert!(controller.apply_client_size("D2", (1920, 1080)).changed);
         assert_eq!(store.load().unwrap().len(), 2);
 
@@ -1009,7 +1202,7 @@ mod tests {
         assert_eq!(store.load().unwrap(), vec![original_d1]);
 
         // Clearing failure allows the remaining D1 restore to succeed and clear the store.
-        controller.backend.fail_device.clear();
+        fake.0.borrow_mut().fail_restore = None;
         controller.restore().unwrap();
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
         assert!(store.load().unwrap().is_empty());

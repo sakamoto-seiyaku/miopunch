@@ -15,8 +15,9 @@ use miocube_native::management_auth::{ServiceFrontierCutoff, fixtures};
 use miocube_native::manual_admission::ManualExchange;
 use miocube_native::native_network::NativeNetwork;
 use miocube_native::offline_replica::REPLICA_ALPN;
+use miocube_native::service_policy::{Service::DesktopInput, ServiceAccess, ServiceLedger};
 use p2panda_auth::Access;
-use p2panda_core::Hash;
+use p2panda_core::{Hash, SigningKey};
 
 fn credential(path: &Path) -> GenesisCredential {
     let saved = std::fs::read(path.join("genesis.credential")).unwrap();
@@ -192,6 +193,32 @@ async fn fresh_manual_approval_rejoins_stable_identity_but_old_request_cannot() 
     let mut c = NativeNetwork::create(&cp).await.unwrap();
     let mut t = join(&mut c, &tp).await;
     let id = t.status().node_id;
+    let anchor = t.status().anchor;
+    let signer = SigningKey::from_bytes(
+        &std::fs::read(tp.join("node.key"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let mut access = ServiceAccess {
+        local: id,
+        auth: fixtures::replay(anchor, &t.management_history().await.unwrap()),
+        ledger: ServiceLedger::for_network(anchor),
+    };
+    let enabled = access.declaration_change(DesktopInput, true, true).unwrap();
+    let signed = access
+        .ledger
+        .author(anchor, &access.auth, &signer, enabled)
+        .unwrap();
+    access.ledger = access
+        .ledger
+        .merge(anchor, &access.auth, &[signed])
+        .unwrap();
+    let original_revision = access
+        .current_declaration(id, DesktopInput)
+        .unwrap()
+        .revision;
+
     let old = c.manual_requests().await.unwrap().pop().unwrap();
     let old_result = c.approved_admission(&old).await.unwrap().unwrap();
     let saved = std::fs::read(tp.join("admission.material")).unwrap();
@@ -247,6 +274,27 @@ async fn fresh_manual_approval_rejoins_stable_identity_but_old_request_cannot() 
         .unwrap();
     let approved = c.approve_manual_admission(&fresh).await.unwrap();
     assert_ne!(approved.authorization, old_result.authorization);
+    // The observer knows the new grant but still has only the old signed declaration.
+    let auth = fixtures::replay(anchor, &c.management_history().await.unwrap());
+    let mut observer = ServiceAccess {
+        local: c.status().node_id,
+        ledger: ServiceLedger::replay(anchor, &auth, access.ledger.records()).unwrap(),
+        auth,
+    };
+    assert!(observer.member(id));
+    assert_eq!(
+        observer
+            .ledger
+            .declaration(id, DesktopInput)
+            .unwrap()
+            .revision,
+        original_revision
+    );
+    assert!(observer.current_declaration(id, DesktopInput).is_none());
+    assert_eq!(
+        observer.status(None, false, false).unwrap()["declarations"],
+        serde_json::json!([])
+    );
     let receiver = async {
         let ManualExchange::Materials(material) =
             t.request_manual_admission(&client).await.unwrap()
@@ -260,6 +308,23 @@ async fn fresh_manual_approval_rejoins_stable_identity_but_old_request_cannot() 
     assert!(c.approved_admission(&old).await.is_err());
     assert_eq!(std::fs::read(tp.join("admission.material")).unwrap(), saved);
     assert_eq!(t.status().node_id, id);
+    access.auth = fixtures::replay(anchor, &t.management_history().await.unwrap());
+    let refresh = access
+        .refresh_declaration(DesktopInput, true, true)
+        .unwrap();
+    let signed = access
+        .ledger
+        .author(anchor, &access.auth, &signer, refresh)
+        .unwrap();
+    observer.ledger = observer
+        .ledger
+        .merge(anchor, &observer.auth, &[signed])
+        .unwrap();
+    let current = observer.current_declaration(id, DesktopInput).unwrap();
+    assert!(current.enabled);
+    assert_ne!(current.revision, original_revision);
+    assert_eq!(observer.ledger.signed_record_count(), 2);
+    assert_eq!(observer.ledger.rule(id, DesktopInput).revision, None);
     let (client, server) = connect(&te, &ce, BUSINESS).await;
     assert!(c.admission_gate().allows(&server, ProtocolScope::Member));
     client.close(0u32.into(), b"complete");

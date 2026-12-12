@@ -879,19 +879,31 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
     let mut pair = Pair::new(true).await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
+    wait_paths(&client, |c| {
+        c.paths().iter().any(|path| {
+            path.is_selected() && matches!(path.remote_addr(), TransportAddr::Custom(_))
+        })
+    })
+    .await;
     let (mut send, _) = client.open_bi().await.unwrap();
-    send.write_all(b"before").await.unwrap();
+    send.write_all(&0u32.to_be_bytes()).await.unwrap();
     let (_, mut receive) = server.accept_bi().await.unwrap();
-    let mut before = [0; 6];
+    let mut before = [0; 4];
     receive.read_exact(&mut before).await.unwrap();
-    assert_eq!(&before, b"before");
+    assert_eq!(u32::from_be_bytes(before), 0);
     let udp = pair.server.endpoint().bound_sockets()[0];
     pair.client
         .endpoint()
         .open_data_path(&client, udp)
         .await
         .unwrap();
-    wait_paths(&client, |c| c.paths().iter().any(|p| p.is_ip())).await;
+    wait_paths(&client, |c| {
+        c.paths()
+            .iter()
+            .any(|p| p.is_ip() && p.stats().acknowledgment.is_some())
+    })
+    .await;
+    chunk(&mut send, &mut receive, &1u32.to_be_bytes()).await;
     assert!(
         client
             .paths()
@@ -909,12 +921,29 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
         c.paths().iter().any(|p| p.is_ip() && p.is_selected())
     })
     .await;
-    chunk(
-        &mut send,
-        &mut receive,
-        b"same stream after TCP to UDP switch",
-    )
-    .await;
+    let selected = client
+        .paths()
+        .iter()
+        .find(|p| p.is_ip() && p.is_selected())
+        .unwrap()
+        .id();
+    let received = || {
+        server
+            .paths()
+            .get(selected)
+            .unwrap()
+            .stats()
+            .frame_rx
+            .stream
+    };
+    let frames = received();
+    for sequence in 2u32..10 {
+        chunk(&mut send, &mut receive, &sequence.to_be_bytes()).await;
+    }
+    assert!(
+        received() > frames,
+        "original stream must reach the UDP path"
+    );
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     eprintln!(
         "MIO47_FIRST stable_ids={ids:?} same_stream=true content_complete=true paths={:?}",

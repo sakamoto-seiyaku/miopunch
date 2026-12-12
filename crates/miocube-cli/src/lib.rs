@@ -18,7 +18,7 @@ use miocube_types::{
     DigestId, VerifyingKeyId,
     host_ipc::{
         ConfigEdit, LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent, LocalApiRequest,
-        LocalApiResponse, LocalApiStreamSpec,
+        LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
     },
     virtual_network::{
         PeerVirtualIpDto, SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
@@ -859,19 +859,27 @@ async fn foreground_forward(
     protocol: String,
 ) -> Result<Exit> {
     let mut interrupt = Interrupt::new()?;
-    let message =
-        format!("Forwarding {protocol} {bind_addr} to {peer} {target}. Press Ctrl+C to stop.");
     let spec = LocalApiStreamSpec::ForwardForeground {
         peer,
         bind_addr,
         target,
         protocol,
     };
-    let (mut reader, mut writer, _) = tokio::select! {
-        result = async { open_stream(endpoint.connect().await?, spec, |event| out.event(event)).await } => result?,
+    let (mut reader, mut writer, meta) = tokio::select! {
+        result = async {
+            open_stream(endpoint.connect().await?, spec, |event| match event {
+                LocalApiEvent::StreamOpened { .. } => Ok(()),
+                _ => out.event(event),
+            }).await
+        } => result?,
         _ = interrupt.wait() => return Err(interrupted()),
     };
-    out.notice(&message)?;
+    let StreamOpenMeta::Forward { entry } = meta else {
+        return Err(CliError::failed(
+            "daemon did not confirm a forward listener",
+        ));
+    };
+    out.forward_notice(&entry)?;
     loop {
         tokio::select! {
             _ = interrupt.wait() => {

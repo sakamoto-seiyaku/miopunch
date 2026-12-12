@@ -13,7 +13,7 @@ use miocube_types::{
     files::{FileError, FileReceipt},
     host_ipc::{
         LocalApiAdminResult, LocalApiEvent, LocalApiResponse, LocalApiStreamSpec,
-        LocalApiUploadOutcome, RecoveryExportOrigin, RecoveryPassphrase,
+        LocalApiUploadOutcome, RecoveryExportOrigin, RecoveryPassphrase, StreamOpenMeta,
     },
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
@@ -453,12 +453,12 @@ impl Upload {
         report.result = UploadResult::Transfer(LocalApiUploadOutcome::Unconfirmed {
             detail: "Upload interrupted. Check file ls before sending again.".into(),
         });
-        let (mut reader, mut writer, receipt) =
+        let (mut reader, mut writer, meta) =
             open_stream(connection, spec, |event| output.event(event))
                 .await
                 .inspect_err(|error| report.open_error(error))?;
-        if receipt.is_some() {
-            return Err(CliError::failed("unexpected receipt before upload"));
+        if !matches!(meta, StreamOpenMeta::Upload) {
+            return Err(CliError::failed("daemon did not confirm a file upload"));
         }
         let upload = async {
             let mut remaining = self.size;
@@ -540,13 +540,16 @@ pub(crate) async fn receive(
     let spec = LocalApiStreamSpec::FileRecv {
         task_id: task.id.clone(),
     };
-    let (reader, _writer, receipt) =
+    let (reader, _writer, meta) =
         open_stream(connection, spec, |event| output.event(event)).await?;
-    let receipt = receipt
-        .filter(|receipt| receipt.id == task.id)
-        .ok_or_else(|| {
-            CliError::failed("file stream did not return a receipt for the requested task")
-        })?;
+    let receipt = match meta {
+        StreamOpenMeta::Download { receipt } if receipt.id == task.id => receipt,
+        _ => {
+            return Err(CliError::failed(
+                "file stream did not return a receipt for the requested task",
+            ));
+        }
+    };
     if !safe_name(&receipt.saved_name) {
         return Err(CliError::failed(
             "file receipt does not contain a safe basename",

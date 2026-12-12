@@ -3,10 +3,9 @@ use std::io;
 use miocube_native::local_frame::{
     FrameReader, write_binary_frame_with_timeout, write_json_frame_with_timeout,
 };
-use miocube_types::files::FileReceipt;
 use miocube_types::host_ipc::{
     LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
-    LocalApiStreamSpec,
+    LocalApiStreamSpec, StreamOpenMeta,
     frame::{BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, WRITE_TIMEOUT},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
@@ -436,7 +435,7 @@ pub(crate) async fn open_stream<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(
     StreamReader<ReadHalf<S>>,
     StreamWriter<WriteHalf<S>>,
-    Option<FileReceipt>,
+    StreamOpenMeta,
 )> {
     let response = call(
         &mut connection,
@@ -444,7 +443,7 @@ pub(crate) async fn open_stream<S: AsyncRead + AsyncWrite + Unpin>(
         on_event,
     )
     .await?;
-    let LocalApiResponse::StreamOpened { stream_id, receipt } = response else {
+    let LocalApiResponse::StreamOpened { stream_id, meta } = response else {
         return Err(CliError::failed("daemon did not return a stream ID"));
     };
     let (reader, writer) = tokio::io::split(connection);
@@ -459,7 +458,7 @@ pub(crate) async fn open_stream<S: AsyncRead + AsyncWrite + Unpin>(
             stream_id,
             next_request: 2,
         },
-        receipt,
+        meta,
     ))
 }
 

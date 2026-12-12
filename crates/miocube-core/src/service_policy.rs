@@ -444,6 +444,10 @@ struct Guest {
 }
 
 impl Guest {
+    fn issued_or_provided_by(&self, node: VerifyingKey) -> bool {
+        self.status.issuer == node || self.status.provider == node
+    }
+
     fn end_predecessor(&self) -> Hash {
         self.binding.unwrap_or(self.status.invitation)
     }
@@ -1213,6 +1217,19 @@ impl ServiceAccess {
                     })
             })
     }
+    /// Only the provider's current membership can advertise a capability.
+    /// Absence is unknown, not disabled. Keep the signed head for refresh and replay.
+    pub fn current_declaration(
+        &self,
+        provider: VerifyingKey,
+        service: Service,
+    ) -> Option<&ServiceDeclaration> {
+        self.ledger
+            .declarations
+            .get(&(provider, service))
+            .filter(|declaration| self.declaration_is_current(declaration))
+    }
+
     pub fn local_service_status(
         &self,
         service: Service,
@@ -1228,7 +1245,6 @@ impl ServiceAccess {
         capable: bool,
         enabled: bool,
     ) -> Result<serde_json::Value, PolicyError> {
-        let mut declarations = self.ledger.declarations();
         let mut policies = self.ledger.policies();
         let mut guests = self.ledger.guests();
         let service = invitation
@@ -1238,18 +1254,44 @@ impl ServiceAccess {
         let provider = if let Some(invitation) = invitation {
             let scope = invitation.details()?;
             let provider = scope.provider;
-            declarations.retain(|d| d.provider == provider && d.service == scope.service);
             policies.retain(|p| p.provider == provider && p.service == scope.service);
             guests.retain(|g| g.invitation == invitation.id());
             provider
         } else {
             self.local
         };
+        let declarations: Vec<_> = policies
+            .iter()
+            .filter_map(|p| self.current_declaration(p.provider, p.service))
+            .collect();
         Ok(
             serde_json::json!({"node":self.local,"services":[{"service":service,"capable":capable,"enabled":enabled,
             "policy":self.ledger.rule(provider, service)}],"declarations":declarations,"policies":policies,"guests":guests}),
         )
     }
+    /// Host inventory includes unbound and ended invitations. Activity belongs
+    /// to the signed grant, even when another issuer authorized the same peer.
+    pub fn managed_guests(&self) -> impl Iterator<Item = (&GuestStatus, bool)> {
+        let current = now();
+        self.ledger
+            .guests
+            .values()
+            .filter(move |entry| entry.issued_or_provided_by(self.local))
+            .map(move |entry| {
+                let active = entry.status.guest.is_some()
+                    && self.ledger.invitation_live(entry, &self.auth, current);
+                (&entry.status, active)
+            })
+    }
+
+    pub fn managed_guest(&self, invitation: Hash) -> Option<&GuestStatus> {
+        self.ledger
+            .guests
+            .get(&invitation)
+            .filter(|entry| entry.issued_or_provided_by(self.local))
+            .map(|entry| &entry.status)
+    }
+
     pub fn guest_status(
         &self,
         invitation: &GuestInvitation,
@@ -1721,6 +1763,7 @@ impl ServiceLedger {
     pub fn declarations(&self) -> Vec<ServiceDeclaration> {
         self.declarations.values().cloned().collect()
     }
+    /// One row per known provider/service pair, including declarations without a saved rule.
     pub fn policies(&self) -> Vec<RuleStatus> {
         let keys: BTreeSet<_> = self
             .declarations

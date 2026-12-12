@@ -20,7 +20,8 @@ use iroh::{
     },
     endpoint::{
         AdmissionOutcome, ControlConfirmation, ControlConnection, EndpointAdmission,
-        MemberFusionAdmission, PortmapperConfig, presets,
+        LocalTransportAddr, MemberDirectPaths, MemberFusionAdmission, Path, PortmapperConfig,
+        presets,
     },
 };
 use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
@@ -52,20 +53,92 @@ fn make_iface(
 }
 
 #[test]
+fn overlapping_tunnel_is_only_a_hint_until_the_source_is_known() {
+    let ethernet = Ipv4Addr::new(10, 1, 1, 2);
+    let tunnel = Ipv4Addr::new(10, 8, 0, 1);
+    let peer = IpAddr::from([10, 1, 1, 3]);
+    let snapshot = |wg_ip| {
+        InterfaceState::from_interfaces(
+            vec![
+                make_iface(
+                    "eth0",
+                    None,
+                    None,
+                    InterfaceKind::Regular,
+                    true,
+                    2,
+                    vec![IpNet::V4(Ipv4Net::new(ethernet, 24).unwrap())],
+                ),
+                make_iface(
+                    "wg0",
+                    None,
+                    None,
+                    InterfaceKind::Tunnel,
+                    false,
+                    9,
+                    vec![IpNet::V4(Ipv4Net::new(wg_ip, 8).unwrap())],
+                ),
+            ],
+            Some("eth0".into()),
+        )
+    };
+    let state = snapshot(tunnel);
+    let lan = Some(AddressScope::PrivateLan);
+    let overlay = Some(AddressScope::Overlay);
+    let eth = Some(ethernet.into());
+    assert_eq!(state.classify_remote_ip_scope(peer), overlay);
+    assert!(state.is_private_lan_probe_target(peer));
+    assert_eq!(state.classify_path_scope(eth, peer), lan);
+    assert_eq!(
+        state.classify_path_scope(Some(ethernet.to_ipv6_mapped().into()), peer),
+        lan
+    );
+    for source in [
+        Some(tunnel.into()),
+        Some(Ipv4Addr::UNSPECIFIED.into()),
+        Some(Ipv6Addr::UNSPECIFIED.into()),
+        Some(IpAddr::from([10, 1, 1, 99])),
+        None,
+    ] {
+        assert_eq!(
+            state.classify_path_scope(source, peer),
+            overlay,
+            "{source:?}"
+        );
+    }
+    let ambiguous = snapshot(ethernet);
+    assert_eq!(ambiguous.classify_path_scope(eth, peer), overlay);
+    assert!(!ambiguous.is_private_lan_probe_target(peer));
+    assert_eq!(
+        state.classify_path_scope(
+            Some(IpAddr::from([100, 64, 0, 1])),
+            IpAddr::from([192, 168, 1, 3])
+        ),
+        overlay
+    );
+    assert_eq!(
+        state.classify_path_scope(Some(tunnel.into()), IpAddr::from([192, 168, 1, 3])),
+        overlay
+    );
+    for remote in [IpAddr::from([10, 8, 0, 2]), IpAddr::from([100, 64, 0, 2])] {
+        assert_eq!(state.classify_path_scope(eth, remote), overlay);
+        assert!(!state.is_private_lan_probe_target(remote));
+    }
+    assert_eq!(
+        state.classify_path_scope(eth, Ipv4Addr::LOCALHOST.into()),
+        None
+    );
+}
+
+#[test]
 fn unified_address_scope_classifies_tunnels_bridges_and_forbids_non_advertisable_ips() {
     // 1. Unified type re-exported from root crate matches iroh::AddressScope.
     assert_eq!(
         miocube_native::AddressScope::PrivateLan.as_str(),
         "private-lan"
     );
-    assert_eq!(
-        miocube_native::AddressScope::Public.as_str(),
-        "public"
-    );
-    assert_eq!(
-        miocube_native::AddressScope::Overlay.as_str(),
-        "overlay"
-    );
+    assert_eq!(miocube_native::AddressScope::Public.as_str(), "public");
+    assert_eq!(miocube_native::AddressScope::Overlay.as_str(), "overlay");
 
     // 2. Early-fail filter rejects unspecified/this-network, loopback, IPv4/IPv6 link-local,
     //    benchmark 198.18.0.0/15, documentation, multicast, reserved/broadcast, site-local,
@@ -428,6 +501,20 @@ impl MemberFusionAdmission for AllowBothUdpAndTcp {
     fn custom_data_transports(&self) -> Vec<u64> {
         vec![DATA_TRANSPORT_ID]
     }
+
+    fn member_direct(&self) -> Option<&dyn MemberDirectPaths> {
+        Some(self)
+    }
+}
+
+impl MemberDirectPaths for AllowBothUdpAndTcp {
+    fn transport_id(&self) -> u64 {
+        DATA_TRANSPORT_ID
+    }
+
+    fn permits_candidate(&self, address: &iroh_base::CustomAddr) -> bool {
+        address.id() == DATA_TRANSPORT_ID
+    }
 }
 
 #[derive(Debug)]
@@ -446,8 +533,13 @@ impl EndpointAdmission for DedicatedAllow {
 }
 
 fn dual_transport_builder(identity: SecretKey, bind_ip: Ipv4Addr) -> iroh::endpoint::Builder {
+    let policy = miocube_core::path_selection::PathSelectionPolicy {
+        reevaluation_interval_ms: 250,
+        ..Default::default()
+    };
     Endpoint::builder(presets::Minimal)
         .secret_key(identity)
+        .connection_path_selector(policy.native_selector().unwrap())
         .portmapper_config(PortmapperConfig::Disabled)
         .clear_ip_transports()
         .bind_addr(SocketAddr::from((bind_ip, 0)))
@@ -460,13 +552,14 @@ fn dual_transport_builder(identity: SecretKey, bind_ip: Ipv4Addr) -> iroh::endpo
         .restricted_data_custom_transports(vec![DATA_TRANSPORT_ID])
 }
 
-fn preferred_local_test_ipv4() -> Ipv4Addr {
+async fn preferred_local_test_ipv4() -> Ipv4Addr {
     // Prefer a real host PrivateLan IPv4 so the live test exercises `is_private_lan == true`
     // end-to-end when the environment has a LAN interface; fall back to loopback in isolated
     // sandboxes where only `lo` exists.
-    for ip in netwatch::ip::LocalAddresses::new().regular {
+    let state = InterfaceState::new().await;
+    for ip in state.ordered_local_ips() {
         if let IpAddr::V4(v4) = ip
-            && classify_ip_scope(ip) == Some(AddressScope::PrivateLan)
+            && state.classify_local_ip_scope(ip) == Some(AddressScope::PrivateLan)
             && std::net::UdpSocket::bind(SocketAddr::from((v4, 0))).is_ok()
         {
             return v4;
@@ -477,8 +570,8 @@ fn preferred_local_test_ipv4() -> Ipv4Addr {
 
 #[tokio::test]
 async fn real_endpoints_probe_native_udp_after_direct_tcp_connects_first() {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let bind_ip = preferred_local_test_ipv4();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let bind_ip = preferred_local_test_ipv4().await;
         let [left_key, right_key] = std::array::from_fn(|_| SecretKey::generate());
         let left_id = left_key.public();
         let right_id = right_key.public();
@@ -517,26 +610,25 @@ async fn real_endpoints_probe_native_udp_after_direct_tcp_connects_first() {
             .await
             .expect("accept member")
             .expect("member connection");
+        let ids = (client_conn.stable_id(), server_conn.stable_id());
+        assert!(matches!(
+            client_conn.initial_data_path(),
+            TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID
+        ));
 
         // Exchange concurrent business streams over the direct TCP path so direct TCP is healthy
         // and multi-path probing exercises the live UDP candidate exchange end-to-end.
         let mut s1 = client_conn.open_bi().await.expect("open stream 1");
+        let mut incoming = server_conn.accept_bi().await.expect("accept bi 1");
         let mut s2 = client_conn.open_bi().await.expect("open stream 2");
-        let server_echo = tokio::spawn(async move {
-            let mut a = server_conn.accept_bi().await.expect("accept bi 1");
-            let mut b = server_conn.accept_bi().await.expect("accept bi 2");
-            for stream in [&mut a, &mut b] {
-                let (send, recv) = stream.streams();
-                let mut buf = [0u8; 4];
-                recv.read_exact(&mut buf).await.expect("read ping");
-                assert_eq!(&buf, b"ping");
-                send.write_all(b"pong").await.expect("write pong");
-            }
-            (server_conn, a, b)
-        });
-        for stream in [&mut s1, &mut s2] {
+        let mut second = server_conn.accept_bi().await.expect("accept bi 2");
+        for (stream, peer) in [(&mut s1, &mut incoming), (&mut s2, &mut second)] {
             let (send, recv) = stream.streams();
             send.write_all(b"ping").await.expect("send ping");
+            let mut ping = [0; 4];
+            peer.streams().1.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            peer.streams().0.write_all(b"pong").await.unwrap();
             let mut reply = [0u8; 4];
             recv.read_exact(&mut reply).await.expect("read pong");
             assert_eq!(&reply, b"pong");
@@ -550,26 +642,65 @@ async fn real_endpoints_probe_native_udp_after_direct_tcp_connects_first() {
             "direct TCP path should be established first"
         );
 
-        // Verify native UDP candidate probing runs and establishes a live native UDP path
-        // on the same member session while direct TCP is already healthy.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // Keep the original stream active across the lossless takeover window.
+        // Count STREAM frames on the receiving side, not probes or ACKs.
+        let received_on_udp = |id| {
+            server_conn
+                .paths()
+                .get(id)
+                .filter(|path| path.is_ip())
+                .map(|path| path.stats().frame_rx.stream)
+        };
+        let udp_id = tokio::time::timeout(Duration::from_secs(9), async {
+            let mut sequence = 0u32;
             loop {
-                if client_conn
+                let selected_udp = client_conn
                     .paths()
                     .iter()
-                    .any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
-                {
-                    break;
+                    .find(|path| {
+                        path.is_selected() && path.is_ip() && path.stats().acknowledgment.is_some()
+                    })
+                    .and_then(|path| received_on_udp(path.id()).map(|before| (path.id(), before)));
+                let bytes = sequence.to_be_bytes();
+                s1.streams().0.write_all(&bytes).await.unwrap();
+                let mut received = [0; 4];
+                incoming.streams().1.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, bytes);
+                sequence += 1;
+                if let Some((id, before)) = selected_udp {
+                    assert!(received_on_udp(id).expect("selected UDP still open") > before);
+                    break id;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("native UDP path must open even though direct TCP is already healthy");
+        .expect("validated native UDP must take over without closing TCP");
+        if !bind_ip.is_loopback() {
+            let paths = client_conn.paths();
+            let udp = paths.get(udp_id).unwrap();
+            let LocalTransportAddr::Ip(local) = udp.local_addr() else {
+                panic!("expected native UDP binding");
+            };
+            let (remote, scope) = Path::observe_bound_address(
+                udp.remote_addr(),
+                *local,
+                Some(&client.interfaces_state()),
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(remote.ip().to_canonical(), IpAddr::V4(bind_ip));
+            assert_eq!(scope, Some(AddressScope::PrivateLan));
+        }
+        assert_eq!((client_conn.stable_id(), server_conn.stable_id()), ids);
+        assert!(client_conn.paths().iter().any(|path| {
+            matches!(path.remote_addr(), TransportAddr::Custom(c) if c.id() == DATA_TRANSPORT_ID)
+        }));
 
         drop(s1);
         drop(s2);
-        let _ = server_echo.await;
+        drop(incoming);
+        drop(second);
 
         client.close().await;
         server.close().await;

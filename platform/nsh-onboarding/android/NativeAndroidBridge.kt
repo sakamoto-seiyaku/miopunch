@@ -106,7 +106,7 @@ object NativeAndroidBridge {
     // Init takes the Android files directory. Start takes the selected profile (parent of node/).
     @JvmStatic external fun nativeInitAppContext(application: Context, dataDir: String)
     @JvmStatic external fun nativeHostCommand(expected: Long, stop: Boolean): Long
-    @JvmStatic private external fun nativeHostState(generation: Long): String?
+    @JvmStatic external fun nativeHostState(generation: Long): String?
     @JvmStatic external fun nativeStartHost(generation: Long, dataDir: String): Boolean
     @JvmStatic external fun nativeStopHost(generation: Long, byUser: Boolean): Boolean
     @JvmStatic external fun nativeHostStoppedByUser(generation: Long)
@@ -114,26 +114,6 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeIsHostRunning(): Boolean
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
-
-    // An Activity's binding can fail independently of the service's lease.
-    fun nativeReportHostFailure(detail: String) {
-        android.util.Log.e("MioCubeHost", detail)
-    }
-
-    internal fun hostState(generation: Long): HostService.State? {
-        val reply = nativeHostState(generation) ?: return null
-        return when (reply) {
-            "starting" -> HostService.State.Starting
-            "running" -> HostService.State.Running
-            "missingIdentity" -> HostService.State.NeedsIdentity
-            "stopping" -> HostService.State.Stopping
-            "stopped" -> HostService.State.Stopped
-            else -> {
-                check(reply.startsWith("failed:")) { "Invalid host state" }
-                HostService.State.Failed(reply.substringAfter(':'))
-            }
-        }
-    }
 
     @JvmStatic external fun nativeIsVpnMember(): Boolean
     @JvmStatic external fun nativeOnVpnRevoked(leaseGeneration: Long)
@@ -199,12 +179,8 @@ object NativeAndroidBridge {
     @JvmStatic fun writeSecretClipboardText(text: String): Boolean =
         onMain(false) { AndroidClipboardBridge.writeSecretText(text) }
 
-    @JvmStatic fun ensureHostStarted(generation: Long): Boolean = onMain(false, finishIfStarted = true) {
-        val context = appContext ?: return@onMain false
-        if (!HostService.start(context, generation)) return@onMain false
-        workbenches.forEach { it.bindToHost() }
-        true
-    }
+    @JvmStatic fun ensureHostStarted(generation: Long): Boolean =
+        appContext?.let { HostService.start(it, generation) } ?: false
     @JvmStatic fun requestHostStop(generation: Long): Boolean =
         appContext?.let { HostService.stop(it, generation) } ?: false
     @JvmStatic fun autoStartOnBoot(): Boolean = BootReceiver.autoStart(checkNotNull(appContext))

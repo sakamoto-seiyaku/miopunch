@@ -246,6 +246,8 @@ def build(args, tools, out):
         package.append("--release")
     elif build_modes(args)["debuggable"]:
         package.append("--debug-mode")
+    if args.host_lifecycle_test:
+        package.append("--host-lifecycle-test")
     if args.kotlin_only:
         run(*package, "--kotlin-only")
     else:
@@ -275,6 +277,8 @@ def main():
     profile.add_argument("--release", action="store_true",
                          help="Rust release optimizations and D8 release mode; APK remains debug-signed")
     parser.add_argument("--kotlin-only", action="store_true", help="compile and dex without Rust, aapt2 or signing")
+    parser.add_argument("--host-lifecycle-test", action="store_true",
+                        help="also run the JVM host lifecycle test; combine with --kotlin-only to skip Rust")
     parser.add_argument("--install", action="store_true", help="adb install -r after signature and alignment checks")
     args = parser.parse_args()
     if args.kotlin_only and args.install:

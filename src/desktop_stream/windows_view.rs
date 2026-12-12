@@ -60,7 +60,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{native_desktop_input::StreamInputSuspension, windows_desktop_input::keymap::ScanCode};
+use crate::{
+    native_desktop_input::StreamInputSuspension, windows_desktop_input::keymap::ScanCode,
+    windows_service::user_bridge::ViewerInputLease,
+};
 
 use super::{
     Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent,
@@ -215,10 +218,16 @@ fn monitor_size_of(window: HWND) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Dropped after the window thread joins, or on any failure to spawn it.
+pub(super) enum ViewerInputSuspension {
+    Direct { _guard: StreamInputSuspension },
+    Service { _lease: ViewerInputLease },
+}
+
 pub(super) struct ViewerWindow {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<io::Result<()>>>,
-    _input_suspension: Option<StreamInputSuspension>,
+    _input_suspension: Option<ViewerInputSuspension>,
 }
 
 #[derive(Clone)]
@@ -299,7 +308,7 @@ impl ViewerWindow {
         playback: PlaybackStatus,
         initial_prefs: ViewerPrefs,
         show_overlay: bool,
-        input_suspension: Option<StreamInputSuspension>,
+        input_suspension: Option<ViewerInputSuspension>,
     ) -> io::Result<(Self, Receiver<WindowSignal>)> {
         let shared = Arc::new(Shared {
             state: Mutex::new(PresentationSlot {

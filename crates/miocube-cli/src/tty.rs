@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use miocube_types::host_ipc::{LocalApiErrorCode, LocalApiStreamSpec};
+use miocube_types::host_ipc::{LocalApiErrorCode, LocalApiStreamSpec, StreamOpenMeta};
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -129,7 +129,7 @@ pub(crate) async fn ssh(
         rows,
     };
     let (cancel_output, sender, mut written) = TerminalOutput::start(output.is_json())?;
-    let (mut reader, mut writer, _) = tokio::select! {
+    let (mut reader, mut writer, meta) = tokio::select! {
         biased;
         _ = interrupt.wait() => return Err(interrupted()),
         result = async {
@@ -140,6 +140,9 @@ pub(crate) async fn ssh(
         } => result?,
     };
 
+    if !matches!(meta, StreamOpenMeta::Terminal) {
+        return Err(CliError::failed("daemon did not confirm a terminal"));
+    }
     let mut mode = Some(platform::RawMode::new(
         !one_shot && tty_input,
         !one_shot && tty_output,
@@ -459,7 +462,7 @@ mod platform {
     use zeroize::Zeroizing;
 
     use tokio::{
-        signal::windows::{CtrlC, ctrl_c},
+        signal::windows::{CtrlBreak, CtrlC, ctrl_break, ctrl_c},
         time::{Interval, MissedTickBehavior},
     };
     use windows_sys::Win32::{
@@ -661,15 +664,24 @@ mod platform {
         }
     }
 
-    pub(crate) struct Interrupt(CtrlC);
+    pub(crate) struct Interrupt {
+        ctrl_c: CtrlC,
+        ctrl_break: CtrlBreak,
+    }
 
     impl Interrupt {
         pub fn new() -> io::Result<Self> {
-            Ok(Self(ctrl_c()?))
+            Ok(Self {
+                ctrl_c: ctrl_c()?,
+                ctrl_break: ctrl_break()?,
+            })
         }
 
         pub async fn wait(&mut self) {
-            self.0.recv().await;
+            tokio::select! {
+                _ = self.ctrl_c.recv() => {}
+                _ = self.ctrl_break.recv() => {}
+            }
         }
     }
 }

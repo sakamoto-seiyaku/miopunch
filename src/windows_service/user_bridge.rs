@@ -3,10 +3,9 @@
 //!
 //! - **Conn #1 (`PipeRole::UserCompanion`)**: Control RPC & streaming events
 //!   (`LinkThroughput` samples/results) holding the single-per-console-session
-//!   `LeaseKind::UserCompanion` lease.
-//! - **Conn #2 (`PipeRole::UserViewer`)**: Dedicated per-session Viewer Media
-//!   Proxy holding a connection-owned `LeaseKind::StreamInputSuspension { peer }`
-//!   lease in `LeaseRegistry`, forwarding 64 KiB fragmented video, Opus audio,
+//!   `LeaseKind::UserCompanion` lease and per-window input suspensions.
+//! - **Conn #2 (`PipeRole::UserViewer`)**: Dedicated per-attempt Viewer Media
+//!   Proxy forwarding 64 KiB fragmented video, Opus audio,
 //!   hardware cursor updates, display topology, route telemetry, and
 //!   `ViewerEvent` / `SendCtrlAltDel`, with shadow `HeldControls` cleanup on
 //!   abrupt companion disconnect.
@@ -105,13 +104,14 @@ use miocube_types::host_ipc::{
 };
 
 use miocube_types::host_ipc::{
-    AclService, GuestInfoDto, LocalApiAccessTier, LocalApiErrorCode, RemoteProviderPolicyDto,
+    AclService, LocalApiAccessTier, LocalApiErrorCode, RemoteProviderPolicyDto,
 };
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_EXPORT_UPGRADE_REQUIRED: &str =
     "upgrade_required: 请更新 MioCube 用户界面和后台服务以导出加密恢复卡。";
 const VIEWER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const VIEWER_SUSPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const VIEWER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const VIEWER_CLOSE_ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2096,25 +2096,6 @@ impl ServiceNodeHost {
             .await
     }
 
-    async fn list_guests(&self) -> Result<UserControlResponse, ClientError> {
-        let client = self.require_client()?;
-        let node_dir = client.runtime().node.lock().await.directory.clone();
-        let guests = host_features::list_host_guests(&client, &node_dir)
-            .await?
-            .into_iter()
-            .map(|guest| GuestInfoDto {
-                node: guest
-                    .node
-                    .map_or_else(|| guest.id.to_string(), |node| node.to_string()),
-                alias: guest.alias,
-                services: vec![guest.service.as_str().to_owned()],
-                expires_at_unix_ms: guest.expires_at_unix_ms,
-                active: guest.active,
-            })
-            .collect();
-        Ok(UserControlResponse::Guests { guests })
-    }
-
     async fn remote_provider_policies(&self) -> Result<UserControlResponse, ClientError> {
         let client = self.require_client()?;
         let access = service_access(&client).await?;
@@ -2839,6 +2820,10 @@ impl UserControlBackend for ServiceNodeHost {
             }
             match request {
                 UserControlRequest::Ping { seq } => UserControlResponse::Pong { seq },
+                UserControlRequest::AcquireViewerInput { .. }
+                | UserControlRequest::ReleaseViewerInput { .. } => UserControlResponse::Error {
+                    message: "viewer input requires a companion connection".into(),
+                },
                 request @ (UserControlRequest::VirtualNetworkStatus
                 | UserControlRequest::VirtualNetworkAcl { .. }
                 | UserControlRequest::SetVirtualNetworkEnabled { .. }
@@ -3624,7 +3609,6 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
-                UserControlRequest::ListGuests => rpc_response(self.list_guests().await),
                 UserControlRequest::GetRemoteProviderPolicies => {
                     rpc_response(self.remote_provider_policies().await)
                 }
@@ -3722,6 +3706,7 @@ impl UserControlBackend for ServiceNodeHost {
                         .await,
                 ),
                 request @ (UserControlRequest::CreateGuestInvitation { .. }
+                | UserControlRequest::ListGuests
                 | UserControlRequest::RevokeGuest { .. }
                 | UserControlRequest::SetRemoteProviderPolicy { .. }) => {
                     // Preserve the error shape used by existing companions.
@@ -4534,15 +4519,25 @@ impl UserBridgeHub {
                 continue;
             }
 
-            // Authoritative runtime/lease diagnostics come directly from UserBridgeHub
-            // without ever blocking the reader loop, while charging any queued fallback
-            // against the same bounded RPC permit budget so diagnostics cannot pile up
-            // unbounded tasks when the output queue is saturated.
-            if matches!(envelope.request, UserControlRequest::GetDiagnosticsSnapshot) {
-                let snapshot = self.diagnostics_snapshot();
+            // Retire windows in wire order, even at the RPC limit. Only the
+            // reply, never the release itself, can be delayed by backpressure.
+            let immediate = match &envelope.request {
+                UserControlRequest::ReleaseViewerInput { token } => {
+                    self.leases
+                        .release_viewer_input(lease_guard.connection_id(), *token);
+                    Some(UserControlResponse::Ok)
+                }
+                UserControlRequest::GetDiagnosticsSnapshot => {
+                    Some(UserControlResponse::DiagnosticsSnapshot {
+                        snapshot: self.diagnostics_snapshot(),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(result) = immediate {
                 let msg = UserControlServerMessage::Response {
                     request_id: envelope.request_id,
-                    result: UserControlResponse::DiagnosticsSnapshot { snapshot },
+                    result,
                 };
                 if let Err(mpsc::error::TrySendError::Full(msg)) = out_tx.try_send(msg) {
                     let Ok(permit) = Arc::clone(&inflight_permits).try_acquire_owned() else {
@@ -4581,25 +4576,54 @@ impl UserBridgeHub {
             let hub = Arc::clone(self);
             let tx = out_tx.clone();
             let task_cancel = conn_cancel.clone();
+            // Register synchronously so a cancelled open's release or Conn #1
+            // EOF can never race ahead of acquisition. Only wait in the task.
+            let conn_id = lease_guard.connection_id();
+            let viewer = match &envelope.request {
+                UserControlRequest::AcquireViewerInput { peer, token } => Some((
+                    *token,
+                    lease_guard.acquire_viewer_input(*peer.as_bytes(), *token),
+                )),
+                _ => None,
+            };
             rpc_tasks.spawn(async move {
                 let _permit = permit;
                 if task_cancel.is_cancelled() {
                     return;
                 }
-                let mut runtime = hub.runtime_snapshot();
-                if matches!(envelope.request, UserControlRequest::GetUiSnapshot) {
-                    runtime.caller_access_tier = Some(tier);
-                }
-                let result = hub
-                    .control_backend
-                    .handle_request_at_tier(
-                        envelope.request,
-                        tier,
-                        runtime,
-                        tx.clone(),
-                        task_cancel.clone(),
-                    )
-                    .await;
+                let result = if let Some((token, ready)) = viewer {
+                    match ready {
+                        Err(error) => UserControlResponse::Error {
+                            message: error.description().into(),
+                        },
+                        Ok(rx) => match tokio::time::timeout(VIEWER_SUSPEND_TIMEOUT, rx).await {
+                            Ok(Ok(())) => UserControlResponse::Ok,
+                            Ok(Err(_)) => UserControlResponse::Error {
+                                message: "viewer window closed before suspension".into(),
+                            },
+                            Err(_) => {
+                                hub.leases.release_viewer_input(conn_id, token);
+                                UserControlResponse::Error {
+                                    message: "timed out suspending desktop input".into(),
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    let mut runtime = hub.runtime_snapshot();
+                    if matches!(envelope.request, UserControlRequest::GetUiSnapshot) {
+                        runtime.caller_access_tier = Some(tier);
+                    }
+                    hub.control_backend
+                        .handle_request_at_tier(
+                            envelope.request,
+                            tier,
+                            runtime,
+                            tx.clone(),
+                            task_cancel.clone(),
+                        )
+                        .await
+                };
                 if task_cancel.is_cancelled() {
                     return;
                 }
@@ -4677,7 +4701,6 @@ impl UserBridgeHub {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnMut() -> Option<u32>,
     {
-        let lease_guard = ConnectionLeaseGuard::allocate(self.leases.clone());
         let (mut read_half, mut write_half) = tokio::io::split(stream);
 
         // First message MUST be `UserViewerClientMessage::Open { peer, settings }`.
@@ -4737,27 +4760,8 @@ impl UserBridgeHub {
             }
         };
 
-        // Acquire connection-owned `StreamInputSuspension { peer }` lease BEFORE
-        // opening the remote stream so desktop-input stays suspended for the
-        // entire viewer lifecycle and auto-releases on any disconnect/EOF.
-        if let Err(err) = lease_guard.try_acquire(LeaseKind::StreamInputSuspension {
-            peer: *peer_vk.as_bytes(),
-        }) {
-            let _ = write_json_frame_with_timeout(
-                &mut write_half,
-                &UserViewerServerMessage::OpenFailed {
-                    issue: Some(StreamIssue::Busy),
-                    message: format!("failed to acquire stream suspension lease: {err:?}"),
-                    retryable: true,
-                },
-                WRITE_TIMEOUT,
-            )
-            .await;
-            return Ok(());
-        }
-
         // Keep local pipe EOF/Close and companion revocation observable WHILE
-        // awaiting the remote viewer opener so the suspension lease never sticks.
+        // awaiting the remote viewer opener.
         let session = {
             let open_fut = self.viewer_opener.open(peer_vk, settings);
             tokio::pin!(open_fut);
@@ -5303,13 +5307,11 @@ impl UserBridgeHub {
             let _ = tokio::time::timeout_at(close_deadline, read_half.read(&mut [0u8; 1])).await;
         }
 
-        // Release `StreamInputSuspension { peer }` lease deterministically.
-        drop(lease_guard);
         info!(
             pid = client.pid,
             session_id = client.session_id,
             peer = %peer_vk,
-            "User Companion Conn #2 (Viewer Media Proxy) closed and lease released"
+            "User Companion Conn #2 (Viewer Media Proxy) closed"
         );
         Ok(())
     }
@@ -5644,6 +5646,27 @@ impl ThroughputEvents {
 
     fn close(&self) {
         self.runs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Reserve a slot on the same FIFO as Acquire before sending it. Drop can then
+/// retire even an unacknowledged open without spawning a task, blocking the
+/// window thread, or letting Release overtake Acquire on the urgent lane.
+#[cfg(any(windows, test))]
+pub(crate) struct ViewerInputLease {
+    token: u64,
+    release: Option<mpsc::OwnedPermit<UserControlEnvelope>>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for ViewerInputLease {
+    fn drop(&mut self) {
+        if let Some(permit) = self.release.take() {
+            permit.send(UserControlEnvelope {
+                request_id: self.token,
+                request: UserControlRequest::ReleaseViewerInput { token: self.token },
+            });
+        }
     }
 }
 
@@ -6051,6 +6074,41 @@ impl UserControlClient {
                 "user control pipe disconnected before response",
             ))),
             Err(_) => Err(IpcError::Timeout("user control RPC response")),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) async fn acquire_viewer_input(
+        &self,
+        peer: [u8; 32],
+    ) -> Result<ViewerInputLease, IpcError> {
+        let release = self.tx.clone().reserve_owned().await.map_err(|_| {
+            IpcError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control pipe closed",
+            ))
+        })?;
+        // The reserved release request ID also identifies this window on Conn #1.
+        let token = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let lease = ViewerInputLease {
+            token,
+            release: Some(release),
+        };
+        match self
+            .call(UserControlRequest::AcquireViewerInput {
+                peer: miocube_types::NodeId::from_bytes(peer),
+                token,
+            })
+            .await?
+        {
+            UserControlResponse::Ok => Ok(lease),
+            UserControlResponse::Error { message }
+            | UserControlResponse::CodedError { message, .. } => {
+                Err(IpcError::ProtocolViolation(message))
+            }
+            _ => Err(IpcError::ProtocolViolation(
+                "expected viewer input suspension acknowledgement".into(),
+            )),
         }
     }
 

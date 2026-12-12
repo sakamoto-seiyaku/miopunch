@@ -24,7 +24,8 @@ use crate::{
     native_client::{ClientError, NativeClient},
     path_selection::MemberPathKind,
     windows_service::user_bridge::{
-        ProxyViewerInput, ProxyViewerVideo, UserViewerClient, UserViewerOpenFailure,
+        ProxyViewerInput, ProxyViewerVideo, UserControlClient, UserViewerClient,
+        UserViewerOpenFailure,
     },
 };
 
@@ -39,7 +40,7 @@ use super::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
     windows_media::stream_codec,
-    windows_view::{BgraFrame, ViewerWindow, WindowSignal},
+    windows_view::{BgraFrame, ViewerInputSuspension, ViewerWindow, WindowSignal},
 };
 
 #[derive(Clone, Copy)]
@@ -47,7 +48,7 @@ enum ViewerOpenSource<'a> {
     Direct(&'a NativeClient),
     ServicePipe {
         pipe_name: &'a str,
-        service_name: &'a str,
+        control: &'a UserControlClient,
     },
 }
 
@@ -382,7 +383,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn play_product_via_service_pipe<P: WindowsVideoPresenter>(
     pipe_name: &str,
-    service_name: &str,
+    control: &UserControlClient,
     target: EndpointAddr,
     prefs_store: ViewerPrefsStore,
     stop: watch::Receiver<bool>,
@@ -392,10 +393,7 @@ pub(super) async fn play_product_via_service_pipe<P: WindowsVideoPresenter>(
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
     play_product_with_source(
-        ViewerOpenSource::ServicePipe {
-            pipe_name,
-            service_name,
-        },
+        ViewerOpenSource::ServicePipe { pipe_name, control },
         target,
         prefs_store,
         stop,
@@ -418,7 +416,10 @@ async fn play_product_with_source<P: WindowsVideoPresenter>(
     commands: Option<mpsc::UnboundedReceiver<ViewerCommand>>,
     open_presenter: impl Fn(isize, u32, u32) -> io::Result<P> + Send + Sync + 'static,
 ) -> Result<(), ClientError> {
-    let stop_token = CancellationToken::new();
+    let stop_token = match source {
+        ViewerOpenSource::Direct(_) => CancellationToken::new(),
+        ViewerOpenSource::ServicePipe { control, .. } => control.session_cancellation(),
+    };
     let cancel_task = {
         let stop_token = stop_token.clone();
         tokio::spawn(async move {
@@ -481,13 +482,25 @@ async fn play<P: WindowsVideoPresenter>(
             tokio::select! {
                 biased;
                 _ = stop_viewer.cancelled() => return Ok(()),
-                suspension = runtime.desktop_input.suspend_for_stream(peer) => Some(suspension),
+                guard = runtime.desktop_input.suspend_for_stream(peer) => {
+                    Some(ViewerInputSuspension::Direct { _guard: guard })
+                }
             }
         }
-        // In ServicePipe mode, Session 0 Conn #2 owns the StreamInputSuspension
-        // lease in LeaseRegistry for this exact peer and auto-releases it on EOF.
-        _ => None,
+        ViewerOpenSource::ServicePipe { control, .. } => {
+            tokio::select! {
+                biased;
+                _ = stop_viewer.cancelled() => return Ok(()),
+                lease = control.acquire_viewer_input(*target.id.as_bytes()) => {
+                    Some(ViewerInputSuspension::Service { _lease: lease? })
+                }
+            }
+        }
+        ViewerOpenSource::Direct(_) => None,
     };
+    if stop_viewer.is_cancelled() {
+        return Ok(());
+    }
 
     let mut prefs_rx = prefs_store.subscribe();
     let (initial_rev, initial_prefs) = *prefs_rx.borrow_and_update();
@@ -564,13 +577,10 @@ async fn play<P: WindowsVideoPresenter>(
                     };
                     Ok::<ActiveViewer, ClientError>(ActiveViewer::Direct(viewer))
                 }
-                ViewerOpenSource::ServicePipe {
-                    pipe_name,
-                    service_name,
-                } => {
+                ViewerOpenSource::ServicePipe { pipe_name, control } => {
                     let proxy = UserViewerClient::open_named_pipe(
                         pipe_name,
-                        service_name,
+                        control.service_name(),
                         dial_target.id.to_string(),
                         dial_settings,
                     )

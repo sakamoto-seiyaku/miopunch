@@ -17,6 +17,7 @@ import threading
 import time
 import tomllib
 
+from build_browser_client import pin_verified_browser_package
 from cargo_cache import (
     ROOT,
     GIB,
@@ -623,6 +624,67 @@ def browser_file_migration(native, browser, directory, config, relay_url, peer, 
     check_target()
 
 
+def browser_migration_rename(native, browser, directory, config, peer):
+    def mover(op, *args):
+        return browser.call(op, actor="renamer", args=args)
+
+    def target(op, *args):
+        return browser.call(op, actor="target", args=args)
+
+    native.call("set_device_display_name", display_name="A-only peer")
+    invitation = directory / "renamer.txt"
+    native.call("issue_precode", path=str(invitation), seconds=300, max_uses=1)
+    mover("open")
+    source = mover("start", "join", config, invitation.read_text())
+    node = source["id"]
+    require(mover("request_join", False) == "Complete", "rename actor did not join A")
+    mover("sync_services", peer)
+    require(any(m["node"] == peer and m.get("display_name") == "A-only peer"
+                for m in mover("state_snapshot")["status"]["members"]), "missing named peer on A")
+
+    mover("set_device_display_name", "Laptop")
+    destination = target("status")["genesis"]
+    progress = mover("begin_network_migration", target("invitation"))
+    request = progress["admission"]["request_id"]
+    require(len(node) == 64 and len(request) == 32, "expected full node and request IDs")
+
+    def check_contact(name):
+        # Wait for a new exchange even after reopen, when B already has the name.
+        require(target("serve_admission", False) == "AwaitingApproval", "expected manual contact on B")
+        rows = target("state_snapshot")["pending_admissions"]
+        require(len(rows) == 1 and rows[0]["applicant"] == node and rows[0]["request_id"] == request
+                and rows[0].get("display_name") == name, f"expected one original request showing {name} on B")
+
+    check_contact("Laptop")
+    mover("set_device_display_name", "Studio")
+    check_contact("Studio")
+    mover("reload")
+    reopened = mover("start", "start", config)
+    progress = mover("migration_progress")
+    require(reopened["id"] == node and reopened["genesis"] == source["genesis"]
+            and reopened.get("display_name") == "Studio" and not progress["switched"]
+            and progress["admission"]["request_id"] == request, "reopen lost the renamed attempt on A")
+    check_contact("Studio")
+    target("approve_admission", node, request)
+    deadline = time.monotonic() + 30
+    while not mover("migration_progress")["switched"]:
+        require(time.monotonic() < deadline, "renamed browser did not switch to B")
+        time.sleep(0.05)
+    switched = mover("state_snapshot")["status"]
+    require(switched["id"] == node and switched["genesis"] == destination
+            and switched.get("display_name") == "Studio" and switched["admission_attempt"]["request_id"] == request,
+            "switch to B lost the renamed identity or request")
+    approvals = [row for row in target("admission_requests") if row["applicant"] == node]
+    require(len(approvals) == 1 and approvals[0]["request"] == request and approvals[0]["approved"],
+            "B did not approve exactly the original request")
+    for status in (switched, target("state_snapshot")["status"]):
+        members = status["members"]
+        require([m.get("display_name") for m in members if m["node"] == node] == ["Studio"],
+                "B did not retain the renamed member")
+        require(all(m["node"] != peer and m.get("display_name") != "A-only peer" for m in members),
+                "B exposed an A-only peer")
+
+
 def browser_admission(native, browser, directory, relay_url):
     ready = native.json_message("startup")
     require(ready.get("event") == "ready", "native client did not report readiness")
@@ -665,6 +727,7 @@ def browser_admission(native, browser, directory, relay_url):
 
     revision = browser_file_receipts(native, joiner, directory, config, peer, browser_id)
     browser_file_migration(native, browser, directory, config, relay_url, peer, browser_id, revision)
+    browser_migration_rename(native, browser, directory, config, peer)
 
     member = joiner("state_snapshot")
     removal = native.call("genesis_propose", action="remove-member", target=browser_id)
@@ -711,16 +774,13 @@ def browser_admission(native, browser, directory, relay_url):
             and reopened["status"]["id"] == active["status"]["id"],
             "reopened guest did not start a fresh observation lease with current expiry")
     cleanup = browser.call("close", actor="runner")["cleanup"]
-    require(cleanup == [{"actor": name, "closed": True} for name in ("joiner", "mover", "target", "guest")],
+    require(cleanup == [{"actor": name, "closed": True} for name in ("joiner", "mover", "target", "renamer", "guest")],
             "Chromium did not close all browser profiles")
     native.call("stop")
     return opened["browserVersion"]
 
 
-def browser_e2e(args, driver, output, pins):
-    wasm = browser_package(args, "--check-stamp")
-    if wasm:
-        raise RuntimeError("refresh the WASM package with scripts/build_browser_client.py --if-needed before L3")
+def browser_e2e(args, driver, output, pins, package):
     chromium = chromium_path()
     binaries = build_executables(
         args, output / "browser-build", "build",
@@ -744,7 +804,7 @@ def browser_e2e(args, driver, output, pins):
                 "replacement": None, "disabled": [], "disabled_uses": [], "lan_discovery": "Disabled",
             }))
             native_argv = [binaries["miocube-client"], "create", directory / "native", resources]
-            browser_argv = ["node", driver, ROOT / "browser-probe/pkg", chromium, profile]
+            browser_argv = ["node", driver, package, chromium, profile]
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
                 version = browser_admission(native, browser, directory, relay_url)
@@ -858,19 +918,26 @@ def l3(args):
         build_cache = (threading.Lock(), {})
 
         def run_driver(name, driver):
-            require(driver.is_file(), f"missing L3 {name} driver: {driver}")
             driver_output = output / name
-            driver_output.mkdir(exist_ok=True)
-            if name == "browser":
-                return browser_e2e(args, driver, driver_output, pins / name)
-            return container_smoke(args, name, driver, driver_output, pins / name, build_cache=build_cache)
+            details = {}
+
+            def run():
+                require(driver.is_file(), f"missing L3 {name} driver: {driver}")
+                driver_output.mkdir(exist_ok=True)
+                if name == "browser":
+                    max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
+                    package, identity = active.enter_context(pin_verified_browser_package(
+                        ROOT / "browser-probe/pkg", pins, max_cache=max_cache))
+                    details.update(identity)
+                    return browser_e2e(args, driver, driver_output, pins / name, package)
+                return container_smoke(args, name, driver, driver_output, pins / name, build_cache=build_cache)
+
+            return timed(name, run) | details | step_evidence_metadata(name, driver_output)
 
         selected = [(name, driver) for name, driver in L3_DRIVERS.items() if args.only in (None, name)]
         with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
-            futures = [(name, pool.submit(timed, name, lambda n=name, d=driver: run_driver(n, d)))
-                       for name, driver in selected]
-            steps = [future.result() | step_evidence_metadata(name, output / name)
-                     for name, future in futures]
+            futures = [pool.submit(run_driver, name, driver) for name, driver in selected]
+            steps = [future.result() for future in futures]
         code = next((step["exit"] for step in steps if not step["passed"]), 0)
         receipt = output / "receipt.json"
         report = {"layer": "l3", "exit": code, "seconds": round(time.monotonic() - started, 3),

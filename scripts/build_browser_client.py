@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refresh the development WASM package, or use --inputs to freeze and pin a build."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
@@ -294,6 +294,31 @@ def check_stamp(pkg, bindgen, expected_sha, profile, features=DELIVERY_FEATURES)
         "artifacts": artifacts,
         "packageSHA256": stamp["packageSHA256"],
     }
+
+
+@contextmanager
+def pin_verified_browser_package(pkg, pins, *, max_cache=None):
+    """Snapshot one publication under the builder's lease; release it before use."""
+    with tempfile.TemporaryDirectory(prefix="wasm-", dir=pins) as directory:
+        snapshot = Path(directory)
+        with cache_lease((ROOT / "target").resolve(), max_cache=max_cache):
+            status = check_stamp(pkg, Path(default_bindgen()).resolve(), None, None)
+            if not status["fresh"]:
+                raise RuntimeError(f"WASM package is not fresh ({status['reason']}); "
+                                   "refresh with scripts/build_browser_client.py --if-needed before L3")
+            for name in (*status["artifacts"], ".stamp.json"):
+                destination = snapshot / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(pkg / name, destination)
+                destination.chmod(0o444)
+
+            # Check against the original identity, not a possibly different copied stamp.
+            verify_package(snapshot, status, WASM_STEM)
+            if sha(snapshot / ".stamp.json") != status["stampSHA256"]:
+                raise RuntimeError("WASM stamp changed during package pinning")
+        identity = {key: status[key] for key in
+                    ("packageSHA256", "inputDigest", "stampSHA256", "profile", "features")}
+        yield snapshot, identity
 
 
 def write_stamp(path, stamp):

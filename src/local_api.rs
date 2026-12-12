@@ -34,7 +34,7 @@ use crate::{
         MAX_FRAME_BYTES, WRITE_TIMEOUT, is_clean_eof, write_json_frame_with_timeout,
     },
     manual_admission::AdmissionStage,
-    native_client::{ClientError, ClientStatus, NativeClient},
+    native_client::{ClientError, ClientStatus, MembershipStage, NativeClient, ViewScope},
     native_pairing::NativePairing,
     resources::ContactClass,
 };
@@ -138,7 +138,12 @@ pub mod host_features {
             } => {
                 return create_host_guest(&client, node_dir, alias, services, ttl_secs).await;
             }
-            UserRequest::RevokeGuest { node } => revoke_host_guest(&client, &node).await?,
+            UserRequest::ListGuests => {
+                return Ok(UserResponse::Guests {
+                    guests: list_host_guests(&client, node_dir).await?,
+                });
+            }
+            UserRequest::RevokeGuest { id } => revoke_host_guest(&client, id).await?,
             _ => {
                 return Err(error(
                     Code::Unsupported,
@@ -959,52 +964,51 @@ impl LocalApiServer {
         };
         drop(state);
         if let Some(active) = active {
-            let (status, guest) = match active.client.membership_status().await {
+            let membership = match active.client.membership_view(ViewScope::Members).await {
                 Ok(read) => read,
                 Err(err) => return failed("could not read membership status")(err).into(),
             };
-            set_identity(&mut snapshot, Identity::from(&status));
-            snapshot.guest_phase = guest.map(|guest| guest.phase);
-            snapshot.stage = if active.cancel.is_cancelled() {
-                Stage::Down
-            } else if let Some(phase) = snapshot.guest_phase {
-                if !status.replacement_ready {
-                    Stage::RecoveryRequired
-                } else {
-                    if phase == GuestPhase::Active {
-                        snapshot.active_services = commands::active_services(&active.client).await;
-                    }
+            snapshot.node_id = Some(NodeId::from_bytes(*membership.node_id.as_bytes()));
+            snapshot.network_id = Some(network_id(membership.anchor));
+            snapshot.alias = membership.display_name;
+            if let MembershipStage::Guest(phase) = membership.view.stage {
+                snapshot.guest_phase = Some(phase);
+            }
+            snapshot.stage = match membership.view.stage {
+                _ if active.cancel.is_cancelled() => Stage::Down,
+                MembershipStage::Removed => {
+                    snapshot
+                        .pending_actions
+                        .push(LocalApiPendingAction::ReapplyAfterRemoval);
+                    Stage::Removed
+                }
+                MembershipStage::Rejected => Stage::Rejected,
+                _ if !membership.replacement_ready => Stage::RecoveryRequired,
+                MembershipStage::Contacting => Stage::Contacting,
+                MembershipStage::AwaitingApproval => {
+                    snapshot
+                        .pending_actions
+                        .push(LocalApiPendingAction::AdmissionApproval);
+                    Stage::WaitingApproval
+                }
+                MembershipStage::Joining => Stage::Joining,
+                MembershipStage::RecoveryRequired => {
+                    // The creator is running; card custody is a separate pending action.
+                    let action = if membership.recovery_exported == Some(true) {
+                        LocalApiPendingAction::ConfirmRecoveryCard
+                    } else {
+                        LocalApiPendingAction::RecoveryCardExport
+                    };
+                    snapshot.pending_actions.push(action);
                     Stage::Running
                 }
-            } else if status.membership_ended {
-                snapshot
-                    .pending_actions
-                    .push(LocalApiPendingAction::ReapplyAfterRemoval);
-                Stage::Removed
-            } else if status.manual_rejected {
-                Stage::Rejected
-            } else if !status.replacement_ready {
-                Stage::RecoveryRequired
-            } else {
-                match status.admission {
-                    AdmissionStage::Complete => {
-                        if !status.recovery_saved {
-                            snapshot
-                                .pending_actions
-                                .push(LocalApiPendingAction::RecoveryCardExport);
-                        }
-                        snapshot.active_services = commands::active_services(&active.client).await;
-                        Stage::Running
-                    }
-                    AdmissionStage::AwaitingApproval => {
-                        snapshot
-                            .pending_actions
-                            .push(LocalApiPendingAction::AdmissionApproval);
-                        Stage::WaitingApproval
-                    }
-                    AdmissionStage::Approved | AdmissionStage::PendingMaterials => Stage::Joining,
-                }
+                MembershipStage::Guest(_) | MembershipStage::Ready => Stage::Running,
             };
+            if snapshot.stage == Stage::Running
+                && matches!(snapshot.guest_phase, None | Some(GuestPhase::Active))
+            {
+                snapshot.active_services = commands::active_services(&active.client).await;
+            }
         }
         Response::Status { snapshot }
     }

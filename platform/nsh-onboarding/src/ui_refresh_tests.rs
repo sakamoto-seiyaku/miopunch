@@ -6364,30 +6364,63 @@ fn android_via6_install_badges_do_not_gate_acceptance() {
 }
 
 #[test]
-fn android_host_controls_keep_stopping_and_failed_distinct() {
+fn android_saved_identity_can_retry_a_failed_cold_start_in_place() {
+    use crate::android_bridge::AndroidHostSnapshot;
     use node::AndroidHostState::*;
-    use settings_v3::{ANDROID_BACKGROUND_DETAIL, android_boot_control, android_host_controls};
+    use settings_v3::android_host_controls;
 
-    for (state, label, action) in [
-        (Starting, "正在启动", None),
-        (Running, "运行中", Some(false)),
-        (Stopping, "正在停止", None),
-        (Stopped, "已停止", Some(true)),
-        (Failed("停止清理失败".into()), "停止清理失败", Some(true)),
+    let mut snapshot = Snapshot::default();
+    for (generation, phase, client, label, action) in [
+        (1, Starting, None, "正在启动", None),
+        (
+            1,
+            Failed("节点打开失败".into()),
+            None,
+            "节点打开失败",
+            Some(true),
+        ),
+        (2, Starting, None, "正在启动", None),
+        (2, Running, Some(()), "运行中", Some(false)),
+        (3, Stopping, None, "正在停止", None),
+        (3, Stopped, None, "已停止", Some(true)),
     ] {
-        let snapshot = Snapshot {
-            android_host_state: state,
-            ..Default::default()
-        };
+        snapshot.apply_android_host(
+            &AndroidHostSnapshot {
+                generation,
+                phase: phase.clone(),
+                client,
+            },
+            true,
+            false,
+        );
+        assert!(snapshot.android_has_identity);
+        assert_eq!(snapshot.android_host_generation, generation);
+        assert_eq!(snapshot.android_host_attached, client.is_some());
+        assert_eq!(snapshot.android_host_state, phase);
+        match phase {
+            Starting => assert_eq!(snapshot.stage, Stage::Starting),
+            Failed(_) | Stopping | Stopped => assert_eq!(snapshot.stage, Stage::Down),
+            Running => assert!(snapshot.android_host_attached),
+        }
+        assert_eq!(snapshot.network_paused, phase == Stopped);
         let (detail, control) =
             android_host_controls(&snapshot.android_host_state, snapshot.android_host_attached);
         assert!(detail.contains(label), "{detail}");
         assert_eq!(control, action);
     }
+    let (detail, control) = android_host_controls(&Failed("停止清理失败".into()), false);
+    assert!(detail.contains("停止清理失败"));
+    assert_eq!(control, Some(true));
     assert_eq!(
         android_host_controls(&Failed("未能停止".into()), true).1,
         Some(false)
     );
+}
+
+#[test]
+fn android_background_and_boot_controls_report_preference_failures() {
+    use settings_v3::{ANDROID_BACKGROUND_DETAIL, android_boot_control};
+
     assert!(ANDROID_BACKGROUND_DETAIL.contains("关闭界面不会停止节点"));
     assert_eq!(
         android_boot_control(Some(&Ok(true)), None),

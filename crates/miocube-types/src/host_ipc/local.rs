@@ -489,6 +489,23 @@ pub enum LocalApiGuestOutcome {
     },
 }
 
+/// The open response, not the lifecycle event, confirms the acquired resource.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stream_kind", rename_all = "snake_case")]
+pub enum StreamOpenMeta {
+    Terminal,
+    /// The live listener, including the port allocated for a port-zero bind.
+    Forward {
+        entry: LocalApiForwardEntryDto,
+    },
+    Upload,
+    /// The host verifies the snapshot before opening. The client must check
+    /// the task ID, clean close, exact size and lowercase SHA-256 before publish.
+    Download {
+        receipt: FileReceipt,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LocalApiResponse {
@@ -557,13 +574,8 @@ pub enum LocalApiResponse {
     },
     StreamOpened {
         stream_id: u64,
-        /// Required for `FileRecv` and omitted for other streams. The daemon
-        /// must verify the snapshot against this receipt before opening the
-        /// stream. The client must require the requested task ID in `id`,
-        /// a clean close, exactly `size` bytes and a matching lowercase hex
-        /// SHA-256 digest in `sha256` before publishing the file.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        receipt: Option<FileReceipt>,
+        #[serde(flatten)]
+        meta: StreamOpenMeta,
     },
     Error {
         code: LocalApiErrorCode,
@@ -619,7 +631,7 @@ pub enum LocalApiEvent {
         peer: NodeId,
         reply: MemberPingDto,
     },
-    /// The open response carries the receipt for downloads only.
+    /// The matching response carries the stream-specific metadata.
     StreamOpened { request_id: u64, stream_id: u64 },
     /// Sent after staging, once the host has registered the outgoing task.
     FileUploadStarted { stream_id: u64, task_id: String },
@@ -674,6 +686,8 @@ pub enum LocalApiStage {
     Unconfigured,
     Starting,
     Pairing,
+    /// The issuer has not yet confirmed durable receipt of the request.
+    Contacting,
     WaitingApproval,
     Joining,
     Rejected,
@@ -696,6 +710,8 @@ pub enum LocalApiHostMode {
 pub enum LocalApiPendingAction {
     AdmissionApproval,
     RecoveryCardExport,
+    /// Delivery was recorded; the creator still needs to acknowledge saving the card.
+    ConfirmRecoveryCard,
     ReapplyAfterRemoval,
 }
 

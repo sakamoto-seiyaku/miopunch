@@ -2,16 +2,12 @@ package org.miocube.onboarding
 
 import android.Manifest
 import android.app.Activity
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -24,66 +20,28 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
 
+// A rejected service intent leaves the stopped lease actionable in the mounted UI.
+internal fun openWorkbench(
+    mount: () -> Unit,
+    hasIdentity: () -> Boolean,
+    blocksAutoStart: () -> Boolean,
+    isRunning: () -> Boolean,
+    requestStart: () -> Unit,
+) {
+    mount()
+    if (hasIdentity() && !blocksAutoStart() && !isRunning()) requestStart()
+}
+
 @Suppress("DEPRECATION")
 class MioCubeAppActivity : Activity() {
     private var nshView: NshView? = null
     private var backHost: BackHost? = null
-    private var host: HostService.LocalBinder? = null
-    private var bridgesReady = false
     private var workbenchResumed = false
     private var clipboardListenerGeneration = 0L
-    private var bound: ServiceConnection? = null
     private var pendingPick: Long? = null
     private var pendingConsent = false
     private var deliveryInProgress = false
     private val pendingIntents = ArrayDeque<Pair<Intent, Boolean>>()
-
-    private val hostState: (HostService.State) -> Unit = { state ->
-        when (state) {
-            HostService.State.Stopping -> if (nshView == null) showStatus("正在停止 MioCube 节点…")
-            HostService.State.Starting -> if (nshView == null) showStatus("正在连接 MioCube…")
-            HostService.State.Running, HostService.State.NeedsIdentity -> if (nshView == null) mount()
-            is HostService.State.Failed -> if (nshView == null) {
-                val err = state.detail
-                showStatus(if (err.isNullOrBlank()) "无法启动 MioCube 节点。" else "无法启动 MioCube 节点：$err")
-            }
-            HostService.State.Stopped -> {
-                unbindHost()
-                if (nshView == null) window.decorView.post {
-                    if (nshView == null && !isFinishing && !isDestroyed) mount()
-                }
-            }
-        }
-    }
-
-    private inner class HostConnection : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            if (bound !== this) return
-            val binder = service as HostService.LocalBinder
-            // observe() calls back immediately and can clear the binding.
-            host = binder
-            binder.observe(hostState)
-        }
-
-        override fun onServiceDisconnected(name: ComponentName) {
-            if (bound !== this) return
-            host?.remove(hostState)
-            host = null
-            reportBindingFailure("节点连接已中断。")
-        }
-
-        override fun onBindingDied(name: ComponentName) {
-            if (bound !== this) return
-            unbindHost()
-            reportBindingFailure("节点服务绑定已失效。")
-        }
-
-        override fun onNullBinding(name: ComponentName) {
-            if (bound !== this) return
-            unbindHost()
-            reportBindingFailure("节点服务未提供绑定。")
-        }
-    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -100,59 +58,22 @@ class MioCubeAppActivity : Activity() {
 
         try {
             NshShell.edgeToEdge(this)
-            NativeAndroidBridge.initAppContext(this)
-            bridgesReady = true
-            NativeAndroidBridge.registerWorkbench(this)
-            openWorkbench()
-        } catch (failure: LinkageError) {
-            Log.e("MioCube", "Android host JNI unavailable", failure)
-            showStatus("MioCube 的 Android 节点组件不可用。")
-        } catch (failure: RuntimeException) {
-            Log.e("MioCube", "Android shell startup failed", failure)
-            showStatus("无法启动 MioCube。")
-        }
-    }
-
-    private fun openWorkbench() {
-        if (!HostService.hasIdentity(this) || NativeAndroidBridge.nativeIsHostStopRequested()) {
-            mount()
-        } else if (bound == null) {
-            if (HostService.start(this)) bindToHost()
-            else showStatus("无法启动 MioCube 节点。")
-        }
-    }
-
-    internal fun bindToHost() {
-        if (bound != null || isFinishing || isDestroyed) return
-        val service = Intent(this, HostService::class.java).setAction(HostService.ACTION_START_HOST)
-        val connection = HostConnection()
-        bound = connection
-        try {
-            if (bindService(service, connection, Context.BIND_AUTO_CREATE)) {
-                if (nshView == null) showStatus("正在连接 MioCube…")
-                return
+            try {
+                NativeAndroidBridge.initAppContext(this)
+            } catch (failure: RuntimeException) {
+                return showFatalBridgeError(failure)
             }
-        } catch (failure: RuntimeException) {
-            Log.e("MioCube", "Cannot bind host service", failure)
+            NativeAndroidBridge.registerWorkbench(this)
+            openWorkbench(
+                mount = ::mount,
+                hasIdentity = { HostService.hasIdentity(this) },
+                blocksAutoStart = { NativeAndroidBridge.nativeIsHostStopRequested() },
+                isRunning = { NativeAndroidBridge.nativeIsHostRunning() },
+                requestStart = { HostService.start(this) },
+            )
+        } catch (failure: LinkageError) {
+            showFatalBridgeError(failure)
         }
-        unbindHost()
-        reportBindingFailure("无法连接 MioCube 节点。")
-    }
-
-    private fun unbindHost() {
-        val connection = bound
-        host?.remove(hostState)
-        host = null
-        bound = null
-        if (connection != null) {
-            try { unbindService(connection) } catch (_: IllegalArgumentException) {}
-        }
-    }
-
-    private fun reportBindingFailure(detail: String) {
-        if (bridgesReady && NativeAndroidBridge.nativeIsHostStopRequested()) return
-        if (bridgesReady) NativeAndroidBridge.nativeReportHostFailure(detail)
-        if (nshView == null) showStatus(detail)
     }
 
     private fun mount() {
@@ -189,12 +110,13 @@ class MioCubeAppActivity : Activity() {
         nshView = null
     }
 
-    private fun showStatus(message: String) {
+    private fun showFatalBridgeError(failure: Throwable) {
+        Log.e("MioCube", "Android JNI unavailable", failure)
         destroyWorkbench()
         setContentView(TextView(this).apply {
             gravity = Gravity.CENTER
             textSize = 17f
-            text = message
+            text = "MioCube 的 Android 节点组件不可用。"
         })
     }
 
@@ -215,7 +137,7 @@ class MioCubeAppActivity : Activity() {
 
     internal fun updateClipboardListener() {
         val active = NativeAndroidBridge.clipboardSessionGeneration
-        val desired = if (bridgesReady && workbenchResumed && hasWindowFocus() &&
+        val desired = if (nshView != null && workbenchResumed && hasWindowFocus() &&
             NativeAndroidBridge.canUseClipboard(active)) active else 0L
         if (desired == clipboardListenerGeneration) return
         detachClipboardListener()
@@ -249,7 +171,6 @@ class MioCubeAppActivity : Activity() {
         val view = nshView
         if (view == null) {
             pendingIntents.add(intent to true)
-            if (bridgesReady) openWorkbench()
         } else {
             view.handleNotificationIntent(intent)
             view.handleUrlSchemeIntent(intent)
@@ -404,7 +325,6 @@ class MioCubeAppActivity : Activity() {
         NativeAndroidBridge.detachResumed(this)
         NativeAndroidBridge.detach(this)
         NativeAndroidBridge.unregisterWorkbench(this)
-        unbindHost()
         destroyWorkbench()
         if (!isChangingConfigurations && pendingConsent) NativeAndroidBridge.deliverVpnConsent(false)
         if (!isChangingConfigurations) pendingPick?.let { id ->

@@ -2438,10 +2438,8 @@ impl Controller {
                 .await?;
             }
             Action::RevokeGuest { id } => {
-                self.perform_live_feature(UserControlRequest::RevokeGuest {
-                    node: id.to_string(),
-                })
-                .await?;
+                self.perform_live_feature(UserControlRequest::RevokeGuest { id })
+                    .await?;
                 self.change(|state| {
                     if state
                         .one_shot_secret
@@ -3019,13 +3017,9 @@ impl Controller {
                         ClientBackend::Standalone => {
                             ViewerRoute::Native(self.client.as_ref().expect("checked node").clone())
                         }
-                        ClientBackend::ServiceAttached {
-                            pipe_name,
-                            service_name,
-                            ..
-                        } => ViewerRoute::Pipe {
+                        ClientBackend::ServiceAttached { pipe_name, .. } => ViewerRoute::Pipe {
                             pipe_name: pipe_name.clone(),
-                            service_name: service_name.clone(),
+                            control: Arc::clone(self.backend.require_control()?),
                         },
                     };
                     stream.open(route, peer)?;

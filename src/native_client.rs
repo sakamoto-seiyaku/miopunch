@@ -183,6 +183,7 @@ pub struct NativeMembershipSnapshot {
     pub has_device_alias: bool,
     pub holds_genesis: bool,
     pub recovery_exported: Option<bool>,
+    pub(crate) replacement_ready: bool,
     pub(crate) directory: PathBuf,
 }
 
@@ -538,6 +539,7 @@ impl NativeClient {
             has_device_alias: status.has_device_alias,
             holds_genesis,
             recovery_exported: status.recovery_exported,
+            replacement_ready: status.replacement_ready,
             directory: node.directory.clone(),
         })
     }

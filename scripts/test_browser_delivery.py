@@ -1,5 +1,6 @@
 """Exercise the actual stamp, browser host and harness entry points without building Rust."""
 from contextlib import redirect_stderr
+import fcntl
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import build_browser_client as builder
+import cargo_cache as cache
 import package_browser_host as host
 
 
@@ -49,6 +51,27 @@ def generate(pkg, stem):
     write(pkg / "snippets/sdk/src/storage.js", b"export function storage() {}\n")
 
 
+def browser_workspace(test, root):
+    for name in (".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml",
+                 "src/lib.rs", "browser-probe/src/lib.rs", "vendor/sdk/Cargo.toml"):
+        write(root / name, b"# fixture\n")
+    bindgen = root / builder.WASM_BINDGEN.relative_to(ROOT)
+    write(bindgen, (f"#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ['--version']\n"
+                    f"print('wasm-bindgen {builder.WASM_BINDGEN_VERSION}')\n").encode())
+    bindgen.chmod(0o755)
+    test.enterContext(patch.object(builder, "ROOT", root))
+    test.enterContext(patch.object(builder, "WASM_BINDGEN", bindgen))
+    return bindgen
+
+
+def stamp_package(pkg, bindgen, features=builder.DELIVERY_FEATURES):
+    source, version, _ = builder.build_identity(bindgen, None, features)
+    stamp = dict(inputDigest=source, bindgen=version, profile="release", features=list(features),
+                 **builder.package_checksums(pkg))
+    builder.write_stamp(pkg / ".stamp.json", stamp)
+    return stamp
+
+
 class BrowserDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -58,24 +81,13 @@ class BrowserDeliveryTests(unittest.TestCase):
                      "browser-probe/harness/wasm-package.mjs"):
             write(self.root / name, (ROOT / name).read_bytes())
         shutil.copytree(ROOT / "platform/browser", self.root / "platform/browser")
-        for name in (".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml",
-                     "src/lib.rs", "browser-probe/src/lib.rs", "vendor/sdk/Cargo.toml"):
-            write(self.root / name, b"# fixture\n")
-        self.bindgen = self.root / builder.WASM_BINDGEN.relative_to(ROOT)
-        write(self.bindgen, (f"#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ['--version']\n"
-                             f"print('wasm-bindgen {builder.WASM_BINDGEN_VERSION}')\n").encode())
-        self.bindgen.chmod(0o755)
-        self.enterContext(patch.object(builder, "ROOT", self.root))
+        self.bindgen = browser_workspace(self, self.root)
         self.pkg = self.root / "incremental"
         self.output = self.root / ".artifacts/runs/host"
         generate(self.pkg, "miocube_browser")
 
     def stamp(self, features=builder.DELIVERY_FEATURES):
-        source, version, _ = builder.build_identity(self.bindgen, None, features)
-        stamp = dict(inputDigest=source, bindgen=version, profile="release", features=list(features),
-                     **builder.package_checksums(self.pkg))
-        builder.write_stamp(self.pkg / ".stamp.json", stamp)
-        return stamp
+        return stamp_package(self.pkg, self.bindgen, features)
 
     def frozen(self, features=("rtc-probe",)):
         receipt = self.root / "frozen/build.json"
@@ -110,6 +122,47 @@ class BrowserDeliveryTests(unittest.TestCase):
             self.assertFalse((self.output / "miocube-browser.tar.gz").exists())
             self.assertFalse((self.output / "site").exists())
         return result
+
+    def test_snapshot_releases_publication_lease_before_use_and_retires_on_exit(self):
+        stamp = self.stamp()
+        original = inventory(self.pkg)
+        lock_path = self.root / "target/.miocube-build.lock"
+        copy = shutil.copyfile
+
+        def copy_under_lease(source, destination):
+            with lock_path.open() as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return copy(source, destination)
+
+        with patch.object(cache, "fast_disk_state", return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}), \
+                patch.object(shutil, "copyfile", copy_under_lease):
+            with builder.pin_verified_browser_package(self.pkg, self.root) as (snapshot, identity):
+                with lock_path.open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    (self.pkg / "miocube_browser_bg.wasm").write_bytes(b"changed")
+                self.assertEqual(inventory(snapshot), original)
+                self.assertEqual(identity["packageSHA256"], stamp["packageSHA256"])
+                self.assertEqual(identity["stampSHA256"], original[".stamp.json"])
+            self.assertFalse(snapshot.exists())
+
+    def test_snapshot_rejects_corruption_during_copy_and_removes_partial_pin(self):
+        self.stamp()
+        copy = shutil.copyfile
+
+        def corrupt(source, destination):
+            copy(source, destination)
+            if source == self.pkg / name:
+                destination.write_bytes(b"changed")
+
+        pins = self.root / "pins"
+        pins.mkdir()
+        for name, error in (("snippets/sdk/src/storage.js", "checksum mismatch"), (".stamp.json", "stamp changed")):
+            with self.subTest(name=name), patch.object(shutil, "copyfile", corrupt), \
+                    patch.object(cache, "fast_disk_state", return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    with builder.pin_verified_browser_package(self.pkg, pins):
+                        self.fail("corrupt snapshot reached consumer")
+                self.assertEqual(list(pins.iterdir()), [])
 
     def test_incremental_rejects_changes_before_pinning(self):
         self.stamp()

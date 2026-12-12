@@ -16,7 +16,7 @@ use std::{
 
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// Monotonic identifier assigned to each accepted local IPC connection.
 pub type ConnectionId = u64;
@@ -70,7 +70,7 @@ pub fn is_valid_peer_key(peer: &[u8; 32]) -> bool {
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LeaseKind {
-    /// Suspends same-peer edge-crossing DesktopInput while a viewer stream is open.
+    /// Suspends same-peer edge-crossing DesktopInput while a viewer window is open.
     StreamInputSuspension { peer: [u8; 32] },
     /// Identifies the active interactive Session N User companion process.
     UserCompanion { pid: u32, session_id: u32 },
@@ -80,9 +80,21 @@ pub enum LeaseKind {
     LocalApiStream { stream_id: u64 },
 }
 
+struct ViewerWindow {
+    token: u64,
+    // Only Windows and duplex tests run the native input coordinator.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    ready: Option<oneshot::Sender<()>>,
+}
+
+struct RegisteredLease {
+    kind: LeaseKind,
+    window: Option<ViewerWindow>,
+}
+
 #[derive(Default)]
 struct LeaseRegistryInner {
-    by_connection: HashMap<ConnectionId, Vec<LeaseKind>>,
+    by_connection: HashMap<ConnectionId, Vec<RegisteredLease>>,
 }
 
 /// Thread-safe, cheaply cloneable registry of connection-scoped leases.
@@ -123,7 +135,8 @@ impl LeaseRegistry {
     }
 
     fn notify_change(&self) {
-        self.changes_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.changes_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// Subscribes to monotonic revision ticks emitted whenever any lease is
@@ -145,6 +158,15 @@ impl LeaseRegistry {
         conn_id: ConnectionId,
         lease: LeaseKind,
     ) -> Result<(), LeaseAcquireError> {
+        self.register(conn_id, lease, None)
+    }
+
+    fn register(
+        &self,
+        conn_id: ConnectionId,
+        lease: LeaseKind,
+        window: Option<ViewerWindow>,
+    ) -> Result<(), LeaseAcquireError> {
         if let LeaseKind::StreamInputSuspension { peer } = &lease
             && !is_valid_peer_key(peer)
         {
@@ -154,7 +176,11 @@ impl LeaseRegistry {
         {
             let mut guard = self.inner.lock().expect("lease registry lock poisoned");
             if let Some(existing) = guard.by_connection.get(&conn_id)
-                && existing.contains(&lease)
+                && existing.iter().any(|entry| match (&entry.window, &window) {
+                    (Some(held), Some(new)) => held.token == new.token,
+                    (None, None) => entry.kind == lease,
+                    _ => false,
+                })
             {
                 return Err(LeaseAcquireError::Duplicate);
             }
@@ -163,7 +189,7 @@ impl LeaseRegistry {
                     other_conn != conn_id
                         && leases.iter().any(|item| {
                             matches!(
-                                item,
+                                &item.kind,
                                 LeaseKind::UserCompanion {
                                     session_id: other_sid,
                                     ..
@@ -179,15 +205,11 @@ impl LeaseRegistry {
                 && guard
                     .by_connection
                     .values()
-                    .any(|leases| leases.contains(&lease))
+                    .any(|leases| leases.iter().any(|entry| entry.kind == lease))
             {
                 return Err(LeaseAcquireError::FileDataAlreadyRegistered);
             }
-            let per_conn_len = guard
-                .by_connection
-                .get(&conn_id)
-                .map(Vec::len)
-                .unwrap_or(0);
+            let per_conn_len = guard.by_connection.get(&conn_id).map(Vec::len).unwrap_or(0);
             if per_conn_len >= MAX_LEASES_PER_CONNECTION {
                 return Err(LeaseAcquireError::PerConnectionLimitExceeded);
             }
@@ -195,7 +217,14 @@ impl LeaseRegistry {
             if total_len >= MAX_TOTAL_LEASES {
                 return Err(LeaseAcquireError::GlobalLimitExceeded);
             }
-            guard.by_connection.entry(conn_id).or_default().push(lease);
+            guard
+                .by_connection
+                .entry(conn_id)
+                .or_default()
+                .push(RegisteredLease {
+                    kind: lease,
+                    window,
+                });
         }
 
         self.notify_change();
@@ -210,12 +239,31 @@ impl LeaseRegistry {
 
     /// Releases a single `lease` owned by `conn_id`. Returns `true` if present.
     pub fn release(&self, conn_id: ConnectionId, lease: &LeaseKind) -> bool {
+        self.release_matching(conn_id, |entry| {
+            entry.window.is_none() && &entry.kind == lease
+        })
+    }
+
+    pub(super) fn release_viewer_input(&self, conn_id: ConnectionId, token: u64) -> bool {
+        self.release_matching(conn_id, |entry| {
+            entry
+                .window
+                .as_ref()
+                .is_some_and(|window| window.token == token)
+        })
+    }
+
+    fn release_matching(
+        &self,
+        conn_id: ConnectionId,
+        matches: impl Fn(&RegisteredLease) -> bool,
+    ) -> bool {
         let removed = {
             let mut guard = self.inner.lock().expect("lease registry lock poisoned");
             let Some(leases) = guard.by_connection.get_mut(&conn_id) else {
                 return false;
             };
-            let Some(pos) = leases.iter().position(|item| item == lease) else {
+            let Some(pos) = leases.iter().position(matches) else {
                 return false;
             };
             leases.remove(pos);
@@ -240,7 +288,9 @@ impl LeaseRegistry {
                 return false;
             };
             let before = leases.len();
-            leases.retain(|item| !matches!(item, LeaseKind::UserCompanion { .. }));
+            leases.retain(|entry| {
+                entry.window.is_none() && !matches!(entry.kind, LeaseKind::UserCompanion { .. })
+            });
             let changed = leases.len() != before;
             if leases.is_empty() {
                 guard.by_connection.remove(&conn_id);
@@ -263,7 +313,7 @@ impl LeaseRegistry {
         if !released.is_empty() {
             self.notify_change();
         }
-        released
+        released.into_iter().map(|entry| entry.kind).collect()
     }
 
     /// Returns a snapshot of leases currently held by `conn_id`.
@@ -272,8 +322,10 @@ impl LeaseRegistry {
         guard
             .by_connection
             .get(&conn_id)
-            .cloned()
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.kind.clone())
+            .collect()
     }
 
     /// Returns `true` if any active connection holds a
@@ -283,7 +335,7 @@ impl LeaseRegistry {
         guard.by_connection.values().any(|leases| {
             leases.iter().any(|lease| {
                 matches!(
-                    lease,
+                    &lease.kind,
                     LeaseKind::StreamInputSuspension { peer: held } if held == peer
                 )
             })
@@ -297,12 +349,28 @@ impl LeaseRegistry {
         let mut peers = BTreeSet::new();
         for leases in guard.by_connection.values() {
             for lease in leases {
-                if let LeaseKind::StreamInputSuspension { peer } = *lease {
+                if let LeaseKind::StreamInputSuspension { peer } = lease.kind {
                     peers.insert(peer);
                 }
             }
         }
         peers
+    }
+
+    /// Only the coordinator holding the native guards can acknowledge a window.
+    /// A removed window drops its sender, even if a handoff is still in progress.
+    #[cfg(any(windows, test))]
+    pub(super) fn confirm_viewer_inputs(&self, active: impl Fn(&[u8; 32]) -> bool) {
+        let mut guard = self.inner.lock().expect("lease registry lock poisoned");
+        for entry in guard.by_connection.values_mut().flatten() {
+            if let LeaseKind::StreamInputSuspension { peer } = &entry.kind
+                && let Some(window) = &mut entry.window
+                && active(peer)
+                && let Some(ready) = window.ready.take()
+            {
+                let _ = ready.send(());
+            }
+        }
     }
 
     /// Returns `(pid, session_id)` if an active User companion holds a lease.
@@ -311,7 +379,7 @@ impl LeaseRegistry {
         let mut best: Option<(ConnectionId, u32, u32)> = None;
         for (&conn_id, leases) in &guard.by_connection {
             for lease in leases {
-                if let LeaseKind::UserCompanion { pid, session_id } = *lease {
+                if let LeaseKind::UserCompanion { pid, session_id } = lease.kind {
                     match best {
                         Some((best_id, _, _)) if best_id >= conn_id => {}
                         _ => best = Some((conn_id, pid, session_id)),
@@ -359,6 +427,23 @@ impl ConnectionLeaseGuard {
         self.registry.try_acquire(self.conn_id, lease)
     }
 
+    pub(super) fn acquire_viewer_input(
+        &self,
+        peer: [u8; 32],
+        token: u64,
+    ) -> Result<oneshot::Receiver<()>, LeaseAcquireError> {
+        let (ready, rx) = oneshot::channel();
+        self.registry.register(
+            self.conn_id,
+            LeaseKind::StreamInputSuspension { peer },
+            Some(ViewerWindow {
+                token,
+                ready: Some(ready),
+            }),
+        )?;
+        Ok(rx)
+    }
+
     pub fn acquire(&self, lease: LeaseKind) -> bool {
         self.registry.acquire(self.conn_id, lease)
     }
@@ -398,7 +483,9 @@ mod tests {
     use super::*;
 
     fn test_peer(seed: u8) -> [u8; 32] {
-        *SigningKey::from_bytes(&[seed; 32]).verifying_key().as_bytes()
+        *SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .as_bytes()
     }
 
     #[test]
@@ -545,7 +632,12 @@ mod tests {
         }
         let overflow_peer = test_peer(0xFE);
         assert_eq!(
-            registry.try_acquire(conn1, LeaseKind::StreamInputSuspension { peer: overflow_peer }),
+            registry.try_acquire(
+                conn1,
+                LeaseKind::StreamInputSuspension {
+                    peer: overflow_peer
+                }
+            ),
             Err(LeaseAcquireError::PerConnectionLimitExceeded)
         );
 
@@ -571,7 +663,9 @@ mod tests {
         assert_eq!(
             registry.try_acquire(
                 global_overflow_conn,
-                LeaseKind::StreamInputSuspension { peer: overflow_peer }
+                LeaseKind::StreamInputSuspension {
+                    peer: overflow_peer
+                }
             ),
             Err(LeaseAcquireError::GlobalLimitExceeded)
         );

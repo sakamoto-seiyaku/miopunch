@@ -12,8 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 use miocube_types::{
     NetworkId, NodeId,
     host_ipc::{
-        LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiGuestOutcome,
-        LocalApiResponse, LocalApiStage, LocalApiUploadOutcome, MemberPingDto,
+        LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiForwardEntryDto,
+        LocalApiGuestOutcome, LocalApiResponse, LocalApiStage, LocalApiUploadOutcome,
+        MemberPingDto,
     },
     virtual_network::{
         OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
@@ -373,6 +374,22 @@ impl<'a> Output<'a> {
             self.stderr.flush()?;
         }
         Ok(())
+    }
+
+    pub fn forward_notice(&mut self, entry: &LocalApiForwardEntryDto) -> Result<()> {
+        let message = format!(
+            "Forwarding {} {} to {} {}. Press Ctrl+C to stop.",
+            entry.protocol, entry.bind_addr, entry.peer, entry.target
+        );
+        if self.json {
+            write_json_line(
+                self.stderr,
+                &json!({"event": "notice", "message": message, "entry": entry}),
+            )?;
+            Ok(())
+        } else {
+            self.notice(&message)
+        }
     }
 
     pub fn terminal_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1220,7 +1237,7 @@ fn render_response(
                     entry.target.clone(),
                 ]
             }),
-            "No background forwards.",
+            "No active forwards.",
         ),
         LocalApiResponse::ForwardAdded { entry } => writeln!(
             out,

@@ -2,6 +2,7 @@
 //! (Control RPC) and Conn #2 (Viewer Media Proxy) — MIOPUNCH-292 (T4).
 
 use std::{
+    collections::BTreeSet,
     future::Future,
     io,
     path::PathBuf,
@@ -14,8 +15,9 @@ use std::{
 };
 
 use miocube_types::{
+    DigestId, NodeId,
     device::DeviceAction,
-    host_ipc::{AclService, LocalApiAccessTier, ThroughputObservation},
+    host_ipc::{AclService, GuestSummary, LocalApiAccessTier, ThroughputObservation},
 };
 use p2panda_core::{Hash, SigningKey};
 use tokio::sync::mpsc;
@@ -32,15 +34,17 @@ use crate::{
     },
     management_auth::NetworkAnchor,
     native_client::{
-        LinkThroughputMode, LinkThroughputResult, LinkThroughputSample, MemberPathKind,
+        ClientError, LinkThroughputMode, LinkThroughputResult, LinkThroughputSample,
+        MemberPathKind, NativeClient,
     },
+    native_desktop_input::NativeDesktopInput,
     windows_service::{
-        agent_bridge::{AgentBridgeHub, ServiceSasDispatcher},
+        agent_bridge::{AgentBridgeHub, ServiceSasDispatcher, run_stream_suspension_coordinator},
         config::ServiceConfig,
         ipc::{
             AuthenticatedCompanion, CliPrivilegeTier, ValidatedPipeClient, classify_cli_privilege,
         },
-        leases::{LeaseKind, LeaseRegistry},
+        leases::LeaseRegistry,
         user_bridge::{
             ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession, ProxiedViewerVideo,
             RouteSampler, UserBridgeHub, UserControlBackend, UserControlClient, UserViewerClient,
@@ -359,6 +363,18 @@ impl MockViewerOpener {
     fn with_session(
         route: Option<(MemberPathKind, Option<u64>)>,
     ) -> (Arc<Self>, MockViewerHarness) {
+        let (session, harness) = Self::session(route);
+        (
+            Arc::new(Self {
+                pending: Mutex::new(Some(session)),
+            }),
+            harness,
+        )
+    }
+
+    fn session(
+        route: Option<(MemberPathKind, Option<u64>)>,
+    ) -> (ProxiedViewerSession, MockViewerHarness) {
         let (video_tx, video_rx) = mpsc::channel(32);
         let (audio_tx, audio_rx) = mpsc::channel(32);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -402,9 +418,7 @@ impl MockViewerOpener {
             route_sampler,
         };
         (
-            Arc::new(Self {
-                pending: Mutex::new(Some(session)),
-            }),
+            session,
             MockViewerHarness {
                 video_tx,
                 audio_tx,
@@ -1389,6 +1403,103 @@ async fn conn1_finish_survives_a_full_mailbox_and_later_sample_flood() {
     assert!(!client.is_closed());
 }
 
+fn start_viewer_input(hub: &UserBridgeHub, cancel: &CancellationToken) -> Arc<NativeDesktopInput> {
+    let input = NativeDesktopInput::open(hub.config().data_dir.join("desktop-input.json")).unwrap();
+    tokio::spawn(run_stream_suspension_coordinator(
+        hub.leases().clone(),
+        input.clone(),
+        cancel.child_token(),
+    ));
+    input
+}
+
+async fn expect_viewer_input_restored(leases: &LeaseRegistry, input: &NativeDesktopInput) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !leases.suspended_peers().is_empty()
+            || !input.status().suspended_for_stream.is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("window teardown must restore native edge crossing");
+}
+
+#[tokio::test]
+async fn viewer_window_cancellation_failed_open_and_late_close_are_generation_scoped() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let hub = UserBridgeHub::new(
+        ServiceConfig::new(Some("MioCubeWindowTest".into()), Some(temp.path().into())).unwrap(),
+        agent.clone(),
+        leases.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+        MockControlBackend::new(agent, temp.path().into()),
+        Arc::new(MockViewerOpener {
+            pending: Mutex::new(None),
+        }),
+    );
+    let cancel = CancellationToken::new();
+    let (io, task) = spawn_hub_connection(&hub, 5100, 1, cancel.clone());
+    let ctrl = UserControlClient::connect_stream(io, 5100, 1)
+        .await
+        .unwrap();
+    let peer = SigningKey::generate().verifying_key();
+    let other = SigningKey::generate().verifying_key();
+
+    // Without a native coordinator, registration alone must not open the window.
+    let mut changes = leases.subscribe();
+    let pending = {
+        let ctrl = ctrl.clone();
+        tokio::spawn(async move { ctrl.acquire_viewer_input(*peer.as_bytes()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !leases.is_input_suspended_for(peer.as_bytes()) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ctrl.call(UserControlRequest::GetDiagnosticsSnapshot)
+            .await
+            .unwrap(),
+        UserControlResponse::DiagnosticsSnapshot { snapshot }
+            if snapshot.suspended_peers == vec![peer.to_string()]
+    ));
+    assert!(!pending.is_finished());
+    pending.abort();
+    assert!(pending.await.is_err());
+    let native = start_viewer_input(&hub, &cancel);
+    expect_viewer_input_restored(&leases, &native).await;
+
+    // Failed window creation: the guard goes out of scope before any media dial.
+    {
+        let _window = ctrl.acquire_viewer_input(*peer.as_bytes()).await.unwrap();
+        assert_eq!(native.status().suspended_for_stream, BTreeSet::from([peer]));
+    }
+    expect_viewer_input_restored(&leases, &native).await;
+
+    let older = ctrl.acquire_viewer_input(*peer.as_bytes()).await.unwrap();
+    let newer = ctrl.acquire_viewer_input(*peer.as_bytes()).await.unwrap();
+    drop(older);
+    // A subsequent Conn #1 request is a FIFO barrier for the old close.
+    ctrl.call(UserControlRequest::GetDiagnosticsSnapshot)
+        .await
+        .unwrap();
+    assert_eq!(leases.total_lease_count(), 2);
+    assert!(leases.is_input_suspended_for(peer.as_bytes()));
+    assert!(!leases.is_input_suspended_for(other.as_bytes()));
+    assert_eq!(native.status().suspended_for_stream, BTreeSet::from([peer]));
+    drop(newer);
+    expect_viewer_input_restored(&leases, &native).await;
+    ctrl.disconnect();
+    task.await.unwrap();
+    cancel.cancel();
+}
+
 #[tokio::test]
 async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_ctrl_alt_del() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1419,6 +1530,12 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
     assert_eq!(leases.active_user_companion(), Some((5101, 1)));
 
     let peer_vk = SigningKey::generate().verifying_key();
+    let native = start_viewer_input(&hub, &cancel);
+    let window = ctrl_client
+        .acquire_viewer_input(*peer_vk.as_bytes())
+        .await
+        .unwrap();
+    assert!(native.status().suspended_for_stream.contains(&peer_vk));
     let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 5101, 1, cancel.clone());
     let viewer = UserViewerClient::open_stream(
         viewer_io,
@@ -1430,11 +1547,7 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
     .await
     .expect("Conn #2 open_stream must coexist with Conn #1");
 
-    // Conn #2 must automatically acquire a real StreamInputSuspension lease for this peer.
-    assert!(
-        leases.is_input_suspended_for(peer_vk.as_bytes()),
-        "StreamInputSuspension lease must be active while Conn #2 is open"
-    );
+    assert_eq!(leases.total_lease_count(), 2, "Conn #2 owns no leases");
     assert_eq!(viewer.info().codec, Codec::H264);
     assert_eq!(viewer.info().frame_size, (1920, 1080));
 
@@ -1639,7 +1752,7 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         ]
     );
 
-    // Clean close releases StreamInputSuspension lease while Conn #1 stays connected.
+    // Clean media shutdown releases remote input, not the window suspension.
     let held = HeldControls::default();
     input
         .release_and_finish(&held)
@@ -1652,10 +1765,10 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         .await
         .expect("viewer_task timed out")
         .expect("viewer_task panicked");
-    assert!(
-        !leases.is_input_suspended_for(peer_vk.as_bytes()),
-        "StreamInputSuspension lease must be released on Conn #2 close"
-    );
+    assert!(leases.is_input_suspended_for(peer_vk.as_bytes()));
+    assert!(native.status().suspended_for_stream.contains(&peer_vk));
+    drop(window);
+    expect_viewer_input_restored(&leases, &native).await;
     assert_eq!(leases.active_user_companion(), Some((5101, 1)));
 
     ctrl_client.disconnect();
@@ -1667,7 +1780,7 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
 }
 
 #[tokio::test]
-async fn abrupt_viewer_pipe_eof_releases_held_input_and_stream_suspension_lease() {
+async fn abrupt_viewer_pipe_eof_releases_held_input_but_keeps_suspension_across_reconnect() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().to_path_buf();
     let config = ServiceConfig::new(Some("MioCubeCrashSvc".to_owned()), Some(data_dir.clone()))
@@ -1683,15 +1796,21 @@ async fn abrupt_viewer_pipe_eof_releases_held_input_and_stream_suspension_lease(
         None,
         Arc::new(Mutex::new(None)),
         backend as Arc<dyn UserControlBackend>,
-        opener as Arc<dyn UserViewerSessionOpener>,
+        opener.clone(),
     );
 
     let cancel = CancellationToken::new();
     let peer_vk = SigningKey::generate().verifying_key();
     let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
-    let _ctrl = UserControlClient::connect_stream(ctrl_io, 6101, 1)
+    let ctrl = UserControlClient::connect_stream(ctrl_io, 6101, 1)
         .await
         .expect("Conn #1 must be active before opening Conn #2");
+    let native = start_viewer_input(&hub, &cancel);
+    let window = ctrl
+        .acquire_viewer_input(*peer_vk.as_bytes())
+        .await
+        .unwrap();
+    let changes = leases.subscribe();
     let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
     let viewer = UserViewerClient::open_stream(
         viewer_io,
@@ -1745,7 +1864,7 @@ async fn abrupt_viewer_pipe_eof_releases_held_input_and_stream_suspension_lease(
         })
     );
 
-    // Simulate an abrupt User Companion crash: abort transport & drop without Close or ReleaseInput!
+    // Lose only the media transport without Close or ReleaseInput.
     input.abort_transport();
     drop(video);
     drop(audio);
@@ -1772,28 +1891,58 @@ async fn abrupt_viewer_pipe_eof_releases_held_input_and_stream_suspension_lease(
         }
     );
 
-    // ...and release the StreamInputSuspension lease automatically on pipe teardown!
+    // The old pipe is gone. The window stays open during backoff and redial.
     tokio::time::timeout(Duration::from_secs(3), viewer_task)
         .await
         .expect("viewer_task timed out on abrupt EOF")
         .expect("viewer_task panicked on abrupt EOF");
+    assert!(leases.is_input_suspended_for(peer_vk.as_bytes()));
+    assert!(native.status().suspended_for_stream.contains(&peer_vk));
+    // A failed media open during recovery also leaves the window's lease alone.
+    let (failed_io, failed_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
+    let failure = UserViewerClient::open_stream(
+        failed_io,
+        6101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .err()
+    .expect("no replacement session available yet");
+    assert_eq!(failure.message, "mock session already consumed");
+    failed_task.await.unwrap();
+    assert!(native.status().suspended_for_stream.contains(&peer_vk));
+    let (session, _retry_harness) = MockViewerOpener::session(None);
+    *opener.pending.lock().unwrap() = Some(session);
+    let (retry_io, retry_task) = spawn_hub_connection(&hub, 6101, 1, cancel.clone());
+    let retry = UserViewerClient::open_stream(
+        retry_io,
+        6101,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("reconnect Conn #2 under the same viewing lease");
+    assert_eq!(leases.total_lease_count(), 2);
+    assert!(native.status().suspended_for_stream.contains(&peer_vk));
+    let (_video, mut input, _audio, _route) = retry.into_parts();
+    input
+        .release_and_finish(&HeldControls::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), retry_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(leases.is_input_suspended_for(peer_vk.as_bytes()));
     assert!(
-        !leases.is_input_suspended_for(peer_vk.as_bytes()),
-        "StreamInputSuspension lease must be auto-released on abrupt viewer EOF"
+        !changes.has_changed().unwrap(),
+        "media attempts must not churn leases"
     );
-
-    // Explicitly double-check LeaseRegistry has zero lingering leases.
-    assert!(leases.suspended_peers().is_empty());
-    assert!(
-        leases
-            .try_acquire(
-                999,
-                LeaseKind::StreamInputSuspension {
-                    peer: *peer_vk.as_bytes(),
-                }
-            )
-            .is_ok()
-    );
+    drop(window);
+    expect_viewer_input_restored(&leases, &native).await;
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(2), ctrl_task)
         .await
@@ -1868,6 +2017,11 @@ async fn viewer_conn2_requires_matching_conn1_and_cancels_when_conn1_closes() {
     let _ = tokio::time::timeout(Duration::from_secs(2), rogue_task).await;
 
     // 4. Matching PID 7101 succeeds, holds a key, and is torn down when Conn #1 disconnects!
+    let native = start_viewer_input(&hub, &cancel);
+    let _window = ctrl
+        .acquire_viewer_input(*peer_vk.as_bytes())
+        .await
+        .unwrap();
     let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 7101, 1, cancel.clone());
     let viewer = UserViewerClient::open_stream(
         viewer_io,
@@ -1895,7 +2049,11 @@ async fn viewer_conn2_requires_matching_conn1_and_cancels_when_conn1_closes() {
 
     // Disconnect Conn #1 — child token must cancel Conn #2, release held input, and clear lease!
     ctrl.disconnect();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ctrl_task).await;
+    tokio::time::timeout(Duration::from_secs(3), ctrl_task)
+        .await
+        .unwrap()
+        .unwrap();
+    expect_viewer_input_restored(&leases, &native).await;
     let release_call = tokio::time::timeout(Duration::from_secs(3), harness.input_rx.recv())
         .await
         .expect("Conn #1 close must release Conn #2 held input")
@@ -2810,58 +2968,287 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     Ok(())
 }
 
-#[tokio::test]
-async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
--> Result<(), crate::native_client::ClientError> {
+async fn guest_provider_and_member(
+    root: &std::path::Path,
+) -> Result<(Arc<NativeClient>, NativeClient), ClientError> {
     use std::net::Ipv4Addr;
 
     use crate::{
         manual_admission::AdmissionStage,
-        native_client::NativeClient,
         resources::ResourceConfig,
-        service_policy::{GuestInvitation, GuestPhase, Service, ServiceRule, now},
+        service_policy::{Service, ServiceRule, now},
     };
 
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().join("service");
-    let node_dir = base.join("node");
     let resources = ResourceConfig {
         replacement: Some(Vec::new()),
         ..Default::default()
     };
-    let client = Arc::new(
-        NativeClient::create_with_resources(&node_dir, Ipv4Addr::LOCALHOST, resources.clone())
-            .await?,
-    );
+    let client = NativeClient::create_with_resources(
+        root.join("service/node"),
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await?;
     client
         .export_recovery_card(Some("test recovery passphrase"))
         .await?;
     client.acknowledge_recovery_saved().await?;
-    client
-        .set_service_rule(
-            client.status().await.node.node_id,
-            Service::Files,
-            None,
-            ServiceRule {
-                guests: true,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let provider = client.status().await.node.node_id;
+    for service in [Service::Files, Service::Clipboard] {
+        client
+            .set_service_rule(
+                provider,
+                service,
+                None,
+                ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
     let member_invitation = client.issue_precode(now() + 300, Some(1)).await?;
     let member = NativeClient::join_with_resources(
-        temp.path().join("member"),
+        root.join("member"),
         &member_invitation,
         Ipv4Addr::LOCALHOST,
-        resources.clone(),
+        resources,
     )
     .await?;
     assert_eq!(
         member.request_admission(&member_invitation).await?,
         AdmissionStage::Complete
     );
+    Ok((Arc::new(client), member))
+}
+
+async fn conn1_guest_rows(control: &UserControlClient) -> Result<Vec<GuestSummary>, ClientError> {
+    let UserControlResponse::Guests { guests } =
+        control.call(UserControlRequest::ListGuests).await?
+    else {
+        panic!("expected guest inventory");
+    };
+    let UserControlResponse::UiSnapshot { snapshot } =
+        control.call(UserControlRequest::GetUiSnapshot).await?
+    else {
+        panic!("expected UI snapshot");
+    };
+    assert_eq!(
+        snapshot.runtime.features.as_ref().unwrap().guests.as_ref(),
+        Some(&guests)
+    );
+    Ok(guests)
+}
+
+#[tokio::test]
+async fn conn1_demoting_a_guest_issuer_only_deactivates_its_own_grant() -> Result<(), ClientError> {
+    use crate::service_policy::{ServiceAction, now};
+
+    let temp = tempfile::tempdir()?;
+    let (provider, member) = guest_provider_and_member(temp.path()).await?;
+    let target = member.status().await.node.node_id;
+    let change_role = async |action| -> Result<(), ClientError> {
+        let proposal = provider.propose_device_operation(action, target).await?;
+        let id = serde_json::from_value(proposal["operation"]["id"].clone())?;
+        provider.confirm_device_operation(id).await?;
+        Ok(())
+    };
+    change_role(DeviceAction::AppointAdministrator).await?;
+    member.sync_services(provider.address()).await?;
+
+    let guest = SigningKey::generate().verifying_key();
+    let expires = now() + 300;
+    let bind = async |issuer: &NativeClient| -> Result<DigestId, ClientError> {
+        let invitation = issuer.issue_guest(provider.address(), expires).await?.id();
+        issuer
+            .runtime()
+            .policy
+            .apply(ServiceAction::BindGuest { invitation, guest })
+            .await?;
+        Ok(DigestId::from_bytes(*invitation.as_bytes()))
+    };
+    let own = bind(&provider).await?;
+    let delegated = bind(&member).await?;
+    provider.sync_services(member.address()).await?;
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(
+            Some("MioCubeIssuersTest".into()),
+            Some(temp.path().join("service")),
+        )?,
+        new_test_agent_hub(),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(provider.clone())).await;
+    let (io, conn1) = spawn_hub_connection_with_identity(&hub, 5059, 1, shutdown.clone(), || {
+        AuthenticatedCompanion::for_duplex("S-1-5-21-1-2-3-1000", CliPrivilegeTier::ReadOnlyUser)
+    });
+    let control = UserControlClient::connect_stream(io, 5059, 1).await?;
+    let mut expected = conn1_guest_rows(&control).await?;
+    assert_eq!(expected.len(), 2);
+    assert_ne!(own, delegated);
+    for id in [own, delegated] {
+        let row = expected.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.node, Some(NodeId::from_bytes(*guest.as_bytes())));
+        assert_eq!(row.service, AclService::Files);
+        assert!(row.active && !row.ended);
+    }
+    assert!(matches!(
+        control.call(UserControlRequest::RevokeGuest { id: own }).await?,
+        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
+    ));
+    change_role(DeviceAction::DemoteAdministrator).await?;
+    let row = expected.iter_mut().find(|row| row.id == delegated).unwrap();
+    row.active = false;
+    assert_eq!(conn1_guest_rows(&control).await?, expected);
+    control.disconnect();
+    shutdown.cancel();
+    conn1.await?;
+    drop(provider);
+    host.shutdown().await;
+    member.close().await?;
+    Ok(())
+}
+
+async fn revoke_during_guest_transfer(
+    hub: &Arc<UserBridgeHub>,
+    control: &UserControlClient,
+    provider: &NativeClient,
+    guest: &NativeClient,
+    id: DigestId,
+) -> Result<(), ClientError> {
+    use crate::{
+        data_stream::DataStream,
+        file_transfer::{self, FileError, FileOffer, FileScope, FileState, FileTaskStatus, Reply},
+        windows_service::{
+            collab_files::{CompanionFileDataClient, LocalFsFileStorageBackend},
+            ipc::{
+                ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
+                write_control_with_timeout,
+            },
+        },
+    };
+    use tokio::time::{sleep, timeout};
+
+    // Use the provider's actual companion storage so the receive is already
+    // writing bytes when the operator ends the grant on Conn #1.
+    let wait = Duration::from_secs(10);
+    let inbox = tempfile::tempdir()?;
+    let cancel = CancellationToken::new();
+    let (mut pipe, conn4) = spawn_hub_connection(hub, 5056, 1, cancel.clone());
+    write_control_with_timeout(
+        &mut pipe,
+        &ControlMessage::Hello {
+            role: PipeRole::UserFileData,
+            pid: 5056,
+            session_id: 1,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await?;
+    assert!(matches!(
+        timeout(wait, FrameReader::new().read_control(&mut pipe)).await??,
+        ControlMessage::Welcome { .. }
+    ));
+    let storage = LocalFsFileStorageBackend::new(Some(inbox.path().to_owned()));
+    let companion = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            CompanionFileDataClient::new(Arc::new(storage))
+                .run(pipe, cancel)
+                .await
+        }
+    });
+    timeout(wait, async {
+        while !hub.file_data_hub().is_attached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(matches!(
+        control
+            .call(UserControlRequest::SetFilesEnabled { enabled: true })
+            .await?,
+        UserControlResponse::Ok
+    ));
+    let connection = guest
+        .runtime()
+        .resources
+        .connect(provider.address(), file_transfer::FILE_ALPN)
+        .await?;
+    let mut stream = DataStream::open(&connection).await?;
+    let grant = crate::protocol_types::digest(id);
+    file_transfer::open_guest_files(
+        &mut stream,
+        Some(grant),
+        FileScope::Original(Some(grant)),
+        |candidate| candidate == grant,
+    )
+    .await?;
+    let offer = FileOffer {
+        id: "ab".repeat(16),
+        name: "guest.txt".into(),
+        size: 3,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        tree_entries: None,
+        selected_destination: false,
+    };
+    let wait_for = async |matches: fn(&FileTaskStatus) -> bool| {
+        timeout(wait, async {
+            loop {
+                if let Some(task) = provider
+                    .file_tasks()
+                    .into_iter()
+                    .find(|task| task.id == offer.id && matches(task))
+                {
+                    return task;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    };
+    stream.write_control(&offer).await?;
+    wait_for(|t| t.state == FileState::AwaitingApproval).await?;
+    assert!(provider.approve_file(&offer.id)?);
+    assert!(matches!(
+        stream.read_control().await?,
+        Reply::Ready { offset: 0 }
+    ));
+    stream.write_chunk(b"a").await?;
+    wait_for(|t| t.state == FileState::Transferring && t.bytes == 1).await?;
+    assert!(matches!(
+        control.call(UserControlRequest::RevokeGuest { id }).await?,
+        UserControlResponse::Ok
+    ));
+    timeout(wait, connection.closed()).await?;
+    let stopped = wait_for(|t| t.state.terminal()).await?;
+    assert_eq!(stopped.error, Some(FileError::AccessRevoked));
+    assert!(stopped.receipt.is_none());
+    assert!(!inbox.path().join(&offer.name).exists());
+    cancel.cancel();
+    conn4.await?;
+    let _ = companion.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
+-> Result<(), ClientError> {
+    use crate::service_policy::{GuestInvitation, GuestPhase, Service, ServiceAction, now};
+    use std::net::Ipv4Addr;
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("service");
+    let node_dir = base.join("node");
+    let (client, member) = guest_provider_and_member(temp.path()).await?;
     let member_key = member.status().await.node.node_id;
-    let member_id = miocube_types::NodeId::from_bytes(*member_key.as_bytes());
+    let member_id = NodeId::from_bytes(*member_key.as_bytes());
     let provider = member_key.to_string();
     let setup = |shutdown: CancellationToken| {
         UserBridgeHub::with_service_node_host(
@@ -2876,10 +3263,14 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     let shutdown = CancellationToken::new();
     let hub = setup(shutdown.clone());
     let host = hub.service_node_host().unwrap();
-    host.set_external_client(Some(client)).await;
-    let (control, conn1) = hub
-        .connect_control_duplex(5056, 1, shutdown.clone())
-        .await?;
+    host.set_external_client(Some(client.clone())).await;
+    let (io, conn1) = spawn_hub_connection_with_identity(&hub, 5056, 1, shutdown.clone(), || {
+        AuthenticatedCompanion::for_duplex(
+            "S-1-5-21-1-2-3-1000",
+            CliPrivilegeTier::AuthorizedOperator,
+        )
+    });
+    let control = UserControlClient::connect_stream(io, 5056, 1).await?;
 
     for (services, ttl_secs) in [
         (vec![], 60),
@@ -2919,6 +3310,11 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     assert_eq!(invitation.details()?.service, Service::Files);
     assert_eq!(invitation.details()?.expires * 1000, expires_at_unix_ms);
     assert!(((before + 300) * 1000..=(now() + 300) * 1000).contains(&expires_at_unix_ms));
+    let files_id = guest_id.parse::<DigestId>()?;
+    let pending = conn1_guest_rows(&control).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, files_id);
+    assert!(pending[0].node.is_none() && !pending[0].active && !pending[0].ended);
 
     let guest_shutdown = CancellationToken::new();
     let guest_hub = UserBridgeHub::with_service_node_host(
@@ -2984,27 +3380,62 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         }
     })
     .await??;
-    let guest_node = guest.status().await.node.node_id.to_string();
-    let listed = control.call(UserControlRequest::ListGuests).await?;
-    assert!(
-        matches!(listed, UserControlResponse::Guests { guests } if guests.len() == 1
-        && guests[0].node == guest_node
-        && guests[0].alias.as_deref() == Some("Visiting laptop")
-        && guests[0].active
-        && guests[0].expires_at_unix_ms == expires_at_unix_ms)
-    );
+    let guest_key = guest.status().await.node.node_id;
+    let guest_node = NodeId::from_bytes(*guest_key.as_bytes());
+    let UserControlResponse::GuestInvitationCreated {
+        guest_id: clipboard_id,
+        ..
+    } = control
+        .call(UserControlRequest::CreateGuestInvitation {
+            alias: Some("Clipboard only".into()),
+            services: vec!["clipboard".into()],
+            ttl_secs: 300,
+        })
+        .await?
+    else {
+        panic!("expected a second invitation");
+    };
+    // The guest profile keeps Files selected. Sign the second binding on
+    // the issuer without replacing the guest's active Files profile.
+    let clipboard_id = clipboard_id.parse::<DigestId>()?;
+    client
+        .runtime()
+        .policy
+        .apply(ServiceAction::BindGuest {
+            invitation: crate::protocol_types::digest(clipboard_id),
+            guest: guest_key,
+        })
+        .await?;
+    let mut expected = conn1_guest_rows(&control).await?;
+    assert_eq!(expected.len(), 2);
+    assert_ne!(files_id, clipboard_id);
+    for (id, service, alias) in [
+        (files_id, AclService::Files, "Visiting laptop"),
+        (clipboard_id, AclService::Clipboard, "Clipboard only"),
+    ] {
+        let row = expected.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.node, Some(guest_node));
+        assert_eq!(row.service, service);
+        assert_eq!(row.alias.as_deref(), Some(alias));
+        assert!(row.active && !row.ended);
+    }
+
+    // A device ID has the same wire length as a digest, but selects no grant.
     assert!(matches!(
         control
             .call(UserControlRequest::RevokeGuest {
-                node: guest_node.clone()
+                id: DigestId::from_bytes(*guest_node.as_bytes()),
             })
             .await?,
-        UserControlResponse::Ok
+        UserControlResponse::Error { .. }
     ));
-    assert!(
-        matches!(control.call(UserControlRequest::ListGuests).await?,
-        UserControlResponse::Guests { guests } if guests.len() == 1 && !guests[0].active)
-    );
+    assert_eq!(conn1_guest_rows(&control).await?, expected);
+    let files = expected.iter_mut().find(|row| row.id == files_id).unwrap();
+    assert_eq!(files.expires_at_unix_ms, expires_at_unix_ms);
+    revoke_during_guest_transfer(&hub, &control, &client, &guest, files.id).await?;
+    files.active = false;
+    files.ended = true;
+    assert_eq!(conn1_guest_rows(&control).await?, expected);
 
     assert!(matches!(
         control
@@ -3082,9 +3513,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         .find(|row| row.service == AclService::Files)
         .unwrap();
     assert_eq!(files.peer_rules.get(&member_id), Some(&true));
-    let guests = features.guests.as_ref().unwrap();
-    assert_eq!(guests[0].id.to_string(), guest_id);
-    assert!(guests[0].ended);
+    assert_eq!(features.guests.as_ref(), Some(&expected));
     assert!(!serde_json::to_string(features)?.contains(invitation_text.as_str()));
 
     let id = features.serve_rules[0].id.clone();
@@ -3137,9 +3566,10 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     guest_conn.await??;
     guest_host.shutdown().await;
     member.close().await?;
+    drop(client);
     control.disconnect();
     shutdown.cancel();
-    conn1.await??;
+    conn1.await?;
     host.shutdown().await;
 
     let shutdown = CancellationToken::new();
@@ -3157,13 +3587,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         UserControlResponse::RemoteProviderPolicies { policies } if policies.iter().any(|entry|
             entry.provider == provider && entry.scope == "files" && !entry.allowed))
     );
-    assert!(
-        matches!(control.call(UserControlRequest::ListGuests).await?,
-        UserControlResponse::Guests { guests } if guests.len() == 1
-            && guests[0].node == guest_node
-            && guests[0].alias.as_deref() == Some("Visiting laptop")
-            && !guests[0].active)
-    );
+    assert_eq!(conn1_guest_rows(&control).await?, expected);
     control.disconnect();
     shutdown.cancel();
     conn1.await??;

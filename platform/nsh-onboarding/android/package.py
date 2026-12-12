@@ -151,6 +151,22 @@ def jar_classes(directory, jar):
             archive.write(path, path.relative_to(directory).as_posix())
 
 
+def compile_kotlin(args, destination, classpath, sources, *options):
+    cp = os.pathsep.join(map(str, (*classpath, args.kotlin_stdlib)))
+    run(args.kotlinc, "-language-version", "2.1", "-api-version", "2.1", "-jvm-target", "1.8",
+        "-no-stdlib", "-no-reflect", "-classpath", cp, "-d", destination, *options, *sources)
+
+
+def run_host_lifecycle_test(args, work):
+    # Compile against the app's internal Kotlin declarations, never into its DEX inputs.
+    app = work / "kt-classes"
+    tests = work / "test-classes"
+    source = SOURCE.parent / "android-tests/HostLifecycleTest.kt"
+    compile_kotlin(args, tests, [app], [source], f"-Xfriend-paths={app}")
+    cp = os.pathsep.join(map(str, (tests, app, args.kotlin_stdlib)))
+    run(jdk_tool("java"), "-cp", cp, "org.miocube.onboarding.HostLifecycleTestKt")
+
+
 def compile_dex(args, work):
     nsh_java = validate_nsh_checkout(args.nsh_java)
     java = jdk_tool("java")
@@ -168,9 +184,7 @@ def compile_dex(args, work):
 
     kt_classes = work / "kt-classes"
     kt_classes.mkdir()
-    cp = os.pathsep.join(map(str, (args.android_jar, nsh_classes, args.kotlin_stdlib)))
-    run(args.kotlinc, "-language-version", "2.1", "-api-version", "2.1", "-jvm-target", "1.8",
-        "-no-stdlib", "-no-reflect", "-classpath", cp, "-d", kt_classes, *sorted(SOURCE.glob("*.kt")))
+    compile_kotlin(args, kt_classes, [args.android_jar, nsh_classes], sorted(SOURCE.glob("*.kt")))
     kt_jar = work / "kt-classes.jar"
     jar_classes(kt_classes, kt_jar)
     app = dex(java, d8, args.android_jar, work / "app-dex", [kt_jar, args.kotlin_stdlib],
@@ -306,6 +320,8 @@ def main():
     parser.add_argument("--keystore", type=Path, default=Path.home() / ".android/debug.keystore",
                         help="debug keystore path (androiddebugkey alias and Android debug passwords only)")
     parser.add_argument("--kotlin-only", action="store_true", help="emit DEX only; no APK or signing")
+    parser.add_argument("--host-lifecycle-test", action="store_true",
+                        help="run the JVM host lifecycle test alongside the Kotlin build")
     parser.add_argument("--release", action="store_true", help="use D8 release mode; APK remains debug-signed")
     parser.add_argument("--debug-mode", action="store_true", help="mark the linked APK debuggable")
     args = parser.parse_args()
@@ -319,6 +335,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as temporary:
             work = Path(temporary)
             dex_files = compile_dex(args, work)
+            if args.host_lifecycle_test:
+                run_host_lifecycle_test(args, work)
             if args.kotlin_only:
                 output = out / "dex"
                 output.mkdir()

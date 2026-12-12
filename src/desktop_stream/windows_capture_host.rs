@@ -384,19 +384,18 @@ impl DisplayHost {
                 }
                 outcome.changed
             }
-            (HostDisplayMode::UseClient, None) => {
-                let changed = controller.changed_device().is_some();
-                let _ = controller.restore();
-                self.notice = Some("观看端未提供显示器分辨率，保持主机分辨率".to_owned());
-                changed
-            }
-            (HostDisplayMode::KeepHost, _) => {
-                let changed = controller.changed_device().is_some();
+            (HostDisplayMode::UseClient, None) | (HostDisplayMode::KeepHost, _) => {
+                let previous = controller.changed_device().map(str::to_owned);
                 self.notice = match controller.restore() {
-                    Ok(()) => None,
-                    Err(error) => Some(format!("无法还原主机分辨率：{error}")),
+                    Ok(()) => (settings.host_display_mode == HostDisplayMode::UseClient)
+                        .then(|| "观看端未提供显示器分辨率，保持主机分辨率".to_owned()),
+                    Err(error) => {
+                        eprintln!("MioCube host display mode restoration incomplete: {error}");
+                        Some(format!("主机分辨率还原未完成：{error}"))
+                    }
                 };
-                changed
+                // Reopen capture even if only journal cleanup failed after the change.
+                previous.as_deref() != controller.changed_device()
             }
         }
     }

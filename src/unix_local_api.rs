@@ -648,7 +648,8 @@ mod tests {
         tests::{DAMAGED_FLAT_STATE, assert_damaged_state_unchanged, onboarding_requests},
     };
     use miocube_types::host_ipc::{
-        ConfigEdit, LocalApiErrorCode, LocalApiRequest, LocalApiResponse, LocalApiStage,
+        ConfigEdit, LocalApiErrorCode, LocalApiPendingAction, LocalApiRequest, LocalApiResponse,
+        LocalApiStage,
     };
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use tokio::io::AsyncReadExt as _;
@@ -1522,9 +1523,12 @@ mod tests {
             let shutdown = CancellationToken::new();
             let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
             let mut stream = wait_for_socket(&config.socket_path).await;
-            let expected = match &request {
-                LocalApiRequest::Init { .. } => LocalApiStage::Running,
-                LocalApiRequest::Join { .. } => LocalApiStage::WaitingApproval,
+            let (expected, actions) = match &request {
+                LocalApiRequest::Init { .. } => (
+                    LocalApiStage::Running,
+                    vec![LocalApiPendingAction::RecoveryCardExport],
+                ),
+                LocalApiRequest::Join { .. } => (LocalApiStage::Contacting, vec![]),
                 _ => unreachable!(),
             };
             let initialized = timeout(
@@ -1544,6 +1548,7 @@ mod tests {
             };
             assert!(created.node_id.is_some());
             assert_eq!(created.stage, expected);
+            assert_eq!(created.pending_actions, actions);
             assert_eq!(
                 fs::metadata(&config.data_dir).unwrap().mode() & 0o777,
                 0o700
@@ -1557,7 +1562,7 @@ mod tests {
             assert!(!config.socket_path.exists());
 
             // A damaged flat remnant must not override a real nested identity.
-            if expected == LocalApiStage::WaitingApproval {
+            if expected == LocalApiStage::Contacting {
                 fs::write(config.data_dir.join("network.anchor"), b"flat").unwrap();
             }
             let shutdown = CancellationToken::new();
@@ -1571,6 +1576,7 @@ mod tests {
                 panic!("expected reopened node status")
             };
             assert_eq!(reopened.stage, expected);
+            assert_eq!(reopened.pending_actions, actions);
             assert_eq!(reopened.node_id, created.node_id);
             assert_eq!(reopened.alias.as_deref(), Some("daemon"));
             drop(stream);

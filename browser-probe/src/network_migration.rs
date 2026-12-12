@@ -430,11 +430,11 @@ impl Worker {
     async fn step(&self, last_peer: &mut Option<iroh_base::EndpointId>) -> Result<bool, JsValue> {
         let (saved, version) = self.gate.snapshot().await?;
         let lease = version.lease;
-        let Some(migration) = saved.migration else {
+        let Some(mut migration) = saved.migration else {
             return Ok(false);
         };
-        let other = &migration.inactive;
         if migration.switched() {
+            let other = &migration.inactive;
             match other.migration_source_exit()? {
                 SourceExit::NotStarted => {
                     self.update_inactive(|source| {
@@ -448,10 +448,10 @@ impl Worker {
                 _ => return Ok(false),
             }
         } else {
-            match other.stage() {
+            match migration.inactive.stage() {
                 "Rejected" | "Removed" => return Ok(false),
                 "Complete" => {
-                    let mut other = other.as_ref().clone();
+                    let mut other = migration.inactive.as_ref().clone();
                     if migration.receipt_pending && self.retry_receipt(&other, lease).await.is_ok()
                     {
                         other = self.mark_receipt_done().await?;
@@ -460,7 +460,7 @@ impl Worker {
                         *last_peer = None;
                     }
                 }
-                _ => self.fetch_admission(other, lease).await?,
+                _ => self.fetch_admission(&mut migration.inactive, lease).await?,
             }
         }
         Ok(true)
@@ -602,7 +602,7 @@ impl Worker {
         Ok(Arc::new(connection).retain_control())
     }
 
-    async fn fetch_admission(&self, saved: &SavedNode, lease: u32) -> Result<(), JsValue> {
+    async fn fetch_admission(&self, saved: &mut SavedNode, lease: u32) -> Result<(), JsValue> {
         let deadline = Instant::now() + self.budget;
         let peer = saved.invitation()?.contact;
         let connection = self
@@ -612,12 +612,21 @@ impl Worker {
         let (exchange, status) = self
             .network_until(deadline, async {
                 let exchange = connection.open_control_exchange().await.map_err(error)?;
+                // Dial against the persisted migration scope, then refresh only
+                // this device's name in the outgoing request view.
+                let active = self.gate.service_snapshot()?;
+                saved
+                    .device_naming
+                    .copy_local_from(active.identity(), &active.device_naming);
                 let status = saved.write_admission_request(&exchange).await?;
                 Ok((exchange, status))
             })
             .await?;
         if matches!(status, 0 | 1 | 3) {
             self.update_inactive(|target| {
+                target
+                    .device_naming
+                    .copy_local_from(saved.identity(), &saved.device_naming);
                 target.record_admission_progress(ApplicationProgress::Delivered);
                 Ok(())
             })

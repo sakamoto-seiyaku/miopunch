@@ -36,10 +36,20 @@ pub struct TransportSample {
 }
 
 impl Path<'_> {
-    /// Decode an IP-bearing carrier against the same interface view for live
-    /// selection and for diagnostics (including paths that just closed).
+    /// Decode a remote carrier without evidence of a local binding.
     pub fn observe_address(
         address: &TransportAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+        custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
+    ) -> Option<(SocketAddr, Option<netwatch::AddressScope>)> {
+        Self::observe_bound_address(address, None, interfaces, custom_socket)
+    }
+
+    /// Decode an IP-bearing carrier using the source of this particular path,
+    /// including the binding retained by a closed-path event.
+    pub fn observe_bound_address(
+        address: &TransportAddr,
+        local_ip: Option<IpAddr>,
         interfaces: Option<&netwatch::interfaces::State>,
         custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
     ) -> Option<(SocketAddr, Option<netwatch::AddressScope>)> {
@@ -48,10 +58,7 @@ impl Path<'_> {
             TransportAddr::Custom(addr) => custom_socket(addr)?,
             _ => return None,
         };
-        let scope = match interfaces {
-            Some(state) => state.classify_remote_ip_scope(socket.ip()),
-            None => netwatch::interfaces::classify_ip_scope(socket.ip()),
-        };
+        let scope = member_udp::scope_with_state(local_ip, socket.ip(), interfaces);
         Some((socket, scope))
     }
 
@@ -217,14 +224,17 @@ impl<'a> PathSelectionContext<'a> {
                     local.as_ref().and_then(&custom_socket).map(|sa| sa.ip())
                 }
                 transports::FourTuple::Relay { .. } => None,
-            };
+            }
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_unspecified());
             let remote = path.network_path().remote().into();
-            let address = Path::observe_address(&remote, self.interfaces, &custom_socket);
+            let address =
+                Path::observe_bound_address(&remote, local_ip, self.interfaces, &custom_socket);
             let remote_ip = address.map(|(socket, _)| socket.ip());
             let observation = PathObservation {
                 path_id,
                 remote,
-                local_ip: local_ip.map(|ip| ip.to_canonical()),
+                local_ip,
                 remote_ip,
                 scope: address.and_then(|(_, scope)| scope),
                 hairpin: remote_ip.is_some_and(|ip| self.is_local_reflexive_ip(ip)),
@@ -775,6 +785,52 @@ impl RoutingDecision {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+
+    #[test]
+    fn qualified_round_distinguishes_bindings_to_the_same_peer() {
+        use netwatch::{
+            AddressScope::{Overlay, PrivateLan},
+            interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State},
+        };
+
+        let ethernet = std::net::Ipv4Addr::new(10, 1, 1, 2);
+        let tunnel = std::net::Ipv4Addr::new(10, 8, 0, 1);
+        let interfaces = State::from_interfaces(
+            [
+                ("eth0", InterfaceKind::Regular, ethernet, 24),
+                ("wg0", InterfaceKind::Tunnel, tunnel, 8),
+            ]
+            .into_iter()
+            .map(|(name, kind, ip, prefix)| {
+                Interface::from_spec(InterfaceSpec {
+                    name: name.into(),
+                    kind,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(ip, prefix).unwrap())],
+                    ..Default::default()
+                })
+            })
+            .collect(),
+            None,
+        );
+        let bindings = [Some(ethernet.into()), Some(tunnel.into()), None].map(|local| {
+            transports::FourTuple::Ip {
+                local,
+                remote: "10.1.1.3:4433".parse().unwrap(),
+            }
+        });
+        let paths = bindings
+            .iter()
+            .map(|binding| PathSelectionData::for_test(binding, Some(PathStats::default())))
+            .collect();
+        let mut context = PathSelectionContext::for_test(None, paths);
+        context.interfaces = Some(&interfaces);
+        let round = context.qualified_round(|_| None).unwrap();
+        assert_eq!(
+            round.observations().map(|p| p.scope).collect::<Vec<_>>(),
+            [Some(PrivateLan), Some(Overlay), Some(Overlay)]
+        );
+    }
 
     #[test]
     fn qualified_indices_are_local_to_one_invocation_even_with_identical_paths() {
