@@ -13,7 +13,7 @@ use std::{
 };
 
 use p2panda_core::SigningKey;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -45,8 +45,9 @@ use super::{
     },
     agent_worker::{
         AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot,
-        AgentStreamHandle, AgentStreamStartRequest, MAX_QUEUED_DESKTOP_P1_OPS,
-        run_agent_bridge_session,
+        AgentStreamHandle, AgentStreamStartRequest, CaptureDone, CaptureLease,
+        MAX_QUEUED_DESKTOP_P1_OPS, await_capture_ready, run_agent_bridge_session,
+        wait_for_capture_retirement, wait_for_capture_worker,
     },
     ipc::{
         BinaryChannelKind, ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
@@ -125,8 +126,9 @@ struct MockStreamState {
     stopped: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct MockStreamHandle {
+    done: Option<CaptureDone>,
     watching_capture: Arc<AtomicBool>,
     received_viewer_events: Arc<Mutex<Vec<ViewerEvent>>>,
     release_count: Arc<AtomicUsize>,
@@ -148,13 +150,20 @@ impl AgentStreamHandle for MockStreamHandle {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         self.watching_capture.store(true, Ordering::Release);
-        Box::pin(std::future::pending())
+        if self.done.is_some() {
+            Box::pin(wait_for_capture_worker(&mut self.done))
+        } else {
+            Box::pin(std::future::pending())
+        }
     }
 
-    fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let stopped = Arc::clone(&self.stopped);
+    fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
         Box::pin(async move {
-            stopped.store(true, Ordering::Release);
+            if let Some(done) = self.done {
+                wait_for_capture_retirement(done).await?;
+            }
+            self.stopped.store(true, Ordering::Release);
+            Ok(())
         })
     }
 }
@@ -260,6 +269,7 @@ impl AgentBackend for MockAgentBackend {
             *self.active_stream.lock().unwrap() = Some(state);
 
             Ok(Box::new(MockStreamHandle {
+                done: None,
                 watching_capture: Arc::default(),
                 received_viewer_events,
                 release_count,
@@ -1745,7 +1755,7 @@ async fn priority_scheduler_preempts_fragmented_large_video_with_p0_release() {
 }
 
 async fn connect_raw_desktop_agent(
-    backend: Arc<MockAgentBackend>,
+    backend: Arc<impl AgentBackend>,
 ) -> (
     tokio::io::DuplexStream,
     FrameReader,
@@ -2544,14 +2554,92 @@ async fn user_companion_single_active_and_lease_bounds_enforced() {
     let _ = tokio::time::timeout(Duration::from_secs(2), srv1_task).await;
 }
 
-// The adapter returns a handle only when the test releases it, even after cancellation.
-struct PendingStart {
-    req: AgentStreamStartRequest,
-    finish: tokio::sync::oneshot::Sender<()>,
-    handle: MockStreamHandle,
+// The encoder and restoration gates belong to a real OS thread, not to
+// start_stream. Dropping every async observer must not pass either gate.
+struct HeldCapture {
+    open: std::sync::mpsc::Sender<bool>,
+    restoring: oneshot::Receiver<()>,
+    restore: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+    changed: Arc<AtomicBool>,
 }
 
-struct SlowStartBackend(mpsc::UnboundedSender<PendingStart>);
+impl HeldCapture {
+    fn spawn(
+        slot: &Arc<Semaphore>,
+        changed: Arc<AtomicBool>,
+    ) -> io::Result<(Self, oneshot::Receiver<()>, CaptureDone)> {
+        let (lease, done) = CaptureLease::acquire(slot)?;
+        let (open, encoder) = std::sync::mpsc::channel();
+        let (restore, resume) = std::sync::mpsc::channel();
+        let (restoring_tx, restoring) = oneshot::channel();
+        let (opened, ready) = oneshot::channel();
+        let mode = changed.clone();
+        let thread = std::thread::spawn(move || {
+            lease.run(|| {
+                assert!(
+                    !mode.swap(true, Ordering::AcqRel),
+                    "overlapping display owners"
+                );
+                let success = matches!(encoder.recv(), Ok(true));
+                if success {
+                    let _ = opened.send(());
+                } else {
+                    drop(opened);
+                }
+                let _ = restoring_tx.send(());
+                let _ = resume.recv();
+                assert!(mode.swap(false, Ordering::AcqRel));
+                if success {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("encoder open failed"))
+                }
+            });
+        });
+        Ok((
+            Self {
+                open,
+                restoring,
+                restore,
+                thread,
+                changed,
+            },
+            ready,
+            done,
+        ))
+    }
+
+    fn finish(self) {
+        self.restore.send(()).unwrap();
+        self.thread.join().unwrap();
+        assert!(!self.changed.load(Ordering::Acquire));
+    }
+}
+
+struct PendingStart {
+    req: AgentStreamStartRequest,
+    worker: HeldCapture,
+    cancel: CancellationToken,
+    watching_capture: Arc<AtomicBool>,
+    release_count: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RetirementCase {
+    CancelStartup,
+    AbortStartup,
+    FailedReady,
+    StopActive,
+}
+
+struct SlowStartBackend {
+    starts: mpsc::UnboundedSender<PendingStart>,
+    slot: Arc<Semaphore>,
+    changed: Arc<AtomicBool>,
+    case: RetirementCase,
+}
 
 impl AgentBackend for SlowStartBackend {
     fn snapshot(&self) -> AgentDesktopSnapshot {
@@ -2567,18 +2655,33 @@ impl AgentBackend for SlowStartBackend {
         req: AgentStreamStartRequest,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>> {
         Box::pin(async move {
-            let (finish, ready) = tokio::sync::oneshot::channel();
-            let handle = MockStreamHandle::default();
-            self.0
+            let (worker, ready, done) = HeldCapture::spawn(&self.slot, self.changed.clone())?;
+            let stream_id = req.stream_id;
+            let codec = req.settings.codec;
+            let events = AgentDesktopEvents::new(req.egress.clone());
+            let cancel = req.cancel.child_token();
+            let mut handle = MockStreamHandle::default();
+            self.starts
                 .send(PendingStart {
                     req,
-                    finish,
-                    handle: handle.clone(),
+                    worker,
+                    cancel: cancel.clone(),
+                    watching_capture: handle.watching_capture.clone(),
+                    release_count: handle.release_count.clone(),
+                    stopped: handle.stopped.clone(),
                 })
                 .map_err(|_| io::Error::other("test peer closed"))?;
-            ready
-                .await
-                .map_err(|_| io::Error::other("test abandoned startup"))?;
+            if stream_id == 41 && self.case == RetirementCase::AbortStartup {
+                // A stuck adapter forces the outer five-second task abort.
+                std::future::pending::<()>().await;
+            }
+            let ((), done) = await_capture_ready(&cancel, ready, done).await?;
+            handle.done = Some(done);
+            events.send_stream_ready(
+                stream_id,
+                VerifiedCapture::fixture(codec, 1920, 1080, Some("mediacodec-h264")),
+                sample_topology(),
+            );
             Ok(Box::new(handle) as Box<dyn AgentStreamHandle>)
         })
     }
@@ -2616,45 +2719,62 @@ impl AgentBackend for SlowStartBackend {
 
 struct SlowStartPeer {
     io: tokio::io::DuplexStream,
+    reader: FrameReader,
     starts: mpsc::UnboundedReceiver<PendingStart>,
     agent: tokio::task::JoinHandle<io::Result<()>>,
 }
 
 impl SlowStartPeer {
-    async fn connect() -> Self {
+    async fn connect(case: RetirementCase) -> Self {
         let (starts_tx, starts) = mpsc::unbounded_channel();
-        let (mut svc_io, ag_io) = tokio::io::duplex(64 * 1024);
-        let ag_task = tokio::spawn(run_agent_bridge_session(
-            ag_io,
-            AgentBridgeConfig {
-                session_id: 1,
-                pid: 3001,
-            },
-            Arc::new(SlowStartBackend(starts_tx)),
-            None,
-            CancellationToken::new(),
-        ));
-
-        let mut reader = FrameReader::new();
-        let _ = reader.read_frame(&mut svc_io).await.unwrap();
-        write_control_with_timeout(
-            &mut svc_io,
-            &ControlMessage::Welcome {
-                service_name: "MioCubeHostTest".to_owned(),
-                service_pid: std::process::id(),
-                active_console_session: Some(1),
-                protocol_version: IPC_VERSION,
-            },
-            WRITE_TIMEOUT,
-        )
-        .await
-        .unwrap();
-
+        let (io, reader, agent) = connect_raw_desktop_agent(Arc::new(SlowStartBackend {
+            starts: starts_tx,
+            slot: Arc::new(Semaphore::new(1)),
+            changed: Arc::default(),
+            case,
+        }))
+        .await;
         Self {
-            io: svc_io,
+            io,
+            reader,
             starts,
-            agent: ag_task,
+            agent,
         }
+    }
+
+    async fn expect_retiring(&mut self, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                match self.reader.read_frame(&mut self.io).await.unwrap() {
+                    IpcFrame::Control(ControlMessage::StreamFailed { stream_id, message }) => {
+                        assert_eq!(stream_id, expected);
+                        assert!(message.contains("still retiring"), "{message}");
+                        if stream_id == 41 {
+                            assert!(message.contains("timed out"), "{message}");
+                        }
+                        break;
+                    }
+                    IpcFrame::Control(ControlMessage::StreamReady { stream_id, .. }) => {
+                        panic!("stream {stream_id} became ready before restoration");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("retirement must not stall IPC");
+    }
+
+    async fn expect_ready(&mut self, expected: u64) {
+        wait_for_agent_frame(&mut self.reader, &mut self.io, |frame| match frame {
+            IpcFrame::Control(ControlMessage::StreamReady { stream_id, .. }) => {
+                assert_eq!(stream_id, expected);
+                true
+            }
+            IpcFrame::Control(ControlMessage::StreamFailed { message, .. }) => panic!("{message}"),
+            _ => false,
+        })
+        .await;
     }
 
     async fn send(&mut self, msg: ControlMessage) {
@@ -2695,54 +2815,121 @@ fn accepts_test_video(req: &AgentStreamStartRequest) -> bool {
 }
 
 #[tokio::test]
-async fn stream_start_cancel_joins_and_cleans_up_inflight_startup() {
-    let mut peer = SlowStartPeer::connect().await;
-    peer.request_start(42).await;
-    let late = peer.next_start().await;
-    assert!(accepts_test_video(&late.req));
-    peer.send(ControlMessage::Shutdown {
-        reason: Some("test_cancel_during_startup".to_owned()),
-    })
-    .await;
-
-    tokio::time::timeout(Duration::from_secs(2), late.req.cancel.cancelled())
-        .await
-        .expect("agent cancelled the startup");
-    assert!(!accepts_test_video(&late.req));
-    late.finish.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(3), peer.agent)
-        .await
-        .expect("agent task exited")
-        .unwrap()
-        .expect("clean agent exit");
-
+async fn standalone_stop_keeps_the_display_until_worker_restoration() {
+    let slot = Arc::new(Semaphore::new(1));
+    let (worker, ready, done) = HeldCapture::spawn(&slot, Arc::default()).unwrap();
+    let cancel = CancellationToken::new();
+    worker.open.send(true).unwrap();
+    let ((), done) = await_capture_ready(&cancel, ready, done).await.unwrap();
+    cancel.cancel();
+    tokio::time::pause();
+    let error = wait_for_capture_retirement(done).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("still retiring"));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert!(worker.changed.load(Ordering::Acquire));
     assert!(
-        late.handle.stopped.load(Ordering::Acquire),
-        "in-flight startup stream handle must be cleanly shut down before exit"
+        matches!(CaptureLease::acquire(&slot), Err(err) if err.kind() == io::ErrorKind::WouldBlock)
     );
-    assert!(
-        late.handle.release_count.load(Ordering::Acquire) >= 1,
-        "in-flight startup stream handle must release inputs before exit"
-    );
+    let changed = worker.changed.clone();
+    worker.finish();
+    let (next, ready, done) = HeldCapture::spawn(&slot, changed).unwrap();
+    next.open.send(true).unwrap();
+    let ((), done) = await_capture_ready(&CancellationToken::new(), ready, done)
+        .await
+        .unwrap();
+    next.finish();
+    wait_for_capture_retirement(done).await.unwrap();
 }
 
 #[tokio::test]
-async fn replacement_fences_late_start_and_keeps_controls_through_promotion() {
-    let mut peer = SlowStartPeer::connect().await;
+async fn cancelled_encoder_open_fences_replacement() {
+    check_delayed_retirement(RetirementCase::CancelStartup).await;
+}
+
+#[tokio::test]
+async fn aborted_start_task_cannot_release_capture() {
+    check_delayed_retirement(RetirementCase::AbortStartup).await;
+}
+
+#[tokio::test]
+async fn failed_readiness_fences_replacement_during_restore() {
+    check_delayed_retirement(RetirementCase::FailedReady).await;
+}
+
+#[tokio::test]
+async fn active_stop_releases_input_before_delayed_capture_retirement() {
+    check_delayed_retirement(RetirementCase::StopActive).await;
+}
+
+async fn check_delayed_retirement(case: RetirementCase) {
+    let mut peer = SlowStartPeer::connect(case).await;
     peer.request_start(41).await;
-    let old = peer.next_start().await;
+    let mut old = peer.next_start().await;
+    wait_until(Duration::from_secs(2), || {
+        old.worker.changed.load(Ordering::Acquire)
+    })
+    .await;
+    match case {
+        RetirementCase::FailedReady => {
+            old.worker.open.send(false).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), old.cancel.cancelled())
+                .await
+                .expect("failed readiness started retirement");
+        }
+        RetirementCase::StopActive => {
+            old.worker.open.send(true).unwrap();
+            peer.expect_ready(41).await;
+            wait_until(Duration::from_secs(2), || {
+                old.watching_capture.load(Ordering::Acquire)
+            })
+            .await;
+        }
+        _ => {}
+    }
+
+    // Only advance the async deadlines. The OS worker is still blocked in
+    // encoder open or restore even after the startup task has disappeared.
+    tokio::time::pause();
+    if case == RetirementCase::FailedReady {
+        peer.expect_retiring(41).await;
+    } else {
+        peer.send(ControlMessage::StreamStop { stream_id: 41 })
+            .await;
+    }
     peer.request_start(42).await;
-    tokio::time::timeout(Duration::from_secs(2), old.req.cancel.cancelled())
+    if case != RetirementCase::FailedReady {
+        peer.expect_retiring(41).await;
+    }
+    peer.expect_retiring(42).await;
+    assert!(old.req.cancel.is_cancelled());
+    assert!(!accepts_test_video(&old.req));
+    if case == RetirementCase::StopActive {
+        assert_eq!(old.release_count.load(Ordering::Acquire), 1);
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+
+    if matches!(
+        case,
+        RetirementCase::CancelStartup | RetirementCase::AbortStartup
+    ) {
+        old.worker.open.send(true).unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), &mut old.worker.restoring)
         .await
-        .expect("replacement cancelled the old startup");
-    old.finish.send(()).unwrap();
+        .expect("encoder returned, restoration pending")
+        .unwrap();
+    peer.request_start(42).await;
+    peer.expect_retiring(42).await;
+    assert!(peer.starts.try_recv().is_err(), "B acquired the display");
+    assert!(old.worker.changed.load(Ordering::Acquire));
+    old.worker.finish();
+    peer.request_start(42).await;
     let new = peer.next_start().await;
     assert_eq!(new.req.stream_id, 42);
-    assert!(old.handle.stopped.load(Ordering::Acquire));
-    assert!(!old.handle.watching_capture.load(Ordering::Acquire));
-    assert_eq!(old.handle.release_count.load(Ordering::Acquire), 1);
     assert!(!accepts_test_video(&old.req));
-    assert!(accepts_test_video(&new.req));
 
     let settings = StreamSettings {
         target_fps: TargetFps::Fps120,
@@ -2785,9 +2972,24 @@ async fn replacement_fences_late_start_and_keeps_controls_through_promotion() {
         !new.req.audio_enabled.load(Ordering::Acquire)
     })
     .await;
-    new.finish.send(()).unwrap();
+    new.worker.open.send(true).unwrap();
+    peer.expect_ready(42).await;
     wait_until(Duration::from_secs(2), || {
-        new.handle.watching_capture.load(Ordering::Acquire)
+        new.watching_capture.load(Ordering::Acquire)
+    })
+    .await;
+    assert!(accepts_test_video(&new.req));
+    wait_for_agent_frame(&mut peer.reader, &mut peer.io, |frame| {
+        let IpcFrame::Binary(bin) = frame else {
+            return false;
+        };
+        if bin.channel != BinaryChannelKind::VideoFrame {
+            return false;
+        }
+        let video = decode_video_frame(&bin.payload).unwrap();
+        assert_eq!(video.stream_id, 42);
+        assert_eq!(video.frame.data, vec![1]);
+        true
     })
     .await;
     // Stale control must not overwrite the audio setting after promotion.
@@ -2802,7 +3004,7 @@ async fn replacement_fences_late_start_and_keeps_controls_through_promotion() {
     })
     .await;
     wait_until(Duration::from_secs(2), || {
-        new.handle.release_count.load(Ordering::Acquire) == 1
+        new.release_count.load(Ordering::Acquire) == 1
     })
     .await;
     assert_eq!(*new.req.settings_rx.borrow(), settings);
@@ -2811,24 +3013,20 @@ async fn replacement_fences_late_start_and_keeps_controls_through_promotion() {
     assert_eq!(new.req.media_backlog_resets.load(Ordering::Acquire), 3);
     assert!(!new.req.audio_enabled.load(Ordering::Acquire));
 
-    peer.request_start(43).await;
-    let last = peer.next_start().await;
-    assert!(new.handle.stopped.load(Ordering::Acquire));
-    assert_eq!(new.handle.release_count.load(Ordering::Acquire), 2);
     tokio::io::AsyncWriteExt::shutdown(&mut peer.io)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), last.req.cancel.cancelled())
+    tokio::time::timeout(Duration::from_secs(2), new.cancel.cancelled())
         .await
-        .expect("disconnect cancelled startup");
-    last.finish.send(()).unwrap();
+        .expect("disconnect cancelled capture");
+    new.worker.finish();
     tokio::time::timeout(Duration::from_secs(2), peer.agent)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(last.handle.stopped.load(Ordering::Acquire));
-    assert_eq!(last.handle.release_count.load(Ordering::Acquire), 1);
+    assert!(new.stopped.load(Ordering::Acquire));
+    assert_eq!(new.release_count.load(Ordering::Acquire), 2);
 }
 
 #[tokio::test]
@@ -2910,8 +3108,8 @@ async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_
             Ok(())
         }
 
-        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-            Box::pin(async {})
+        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
+            Box::pin(async { Ok(()) })
         }
     }
 

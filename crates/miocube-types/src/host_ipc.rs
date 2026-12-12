@@ -224,11 +224,6 @@ pub enum UserControlRequest {
     StopForward {
         id: String,
     },
-    VerifyRecoveryCard {
-        // Only card content crosses IPC. A user path is resolved by the companion.
-        payload: LocalApiSecret,
-        passphrase: Option<RecoveryPassphrase>,
-    },
     PrepareEncryptedBackup {
         passphrase: RecoveryPassphrase,
     },
@@ -570,7 +565,6 @@ pub enum UserControlResponse {
     ForwardStarted {
         entry: ForwardRuleSummary,
     },
-    RecoveryVerified(VerifyRecoveryOutcome),
     EncryptedBackup {
         /// The encrypted envelope's exact UTF-8 bytes, with wiping ownership.
         envelope: LocalApiSecret,
@@ -832,7 +826,8 @@ pub enum ServiceNodeStage {
     WaitingApproval,
     Joining,
     Rejected,
-    Left,
+    Removed,
+    RestoringAuthorization,
     RecoveryRequired,
     Ready,
     Paused,

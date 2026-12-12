@@ -861,11 +861,6 @@ mod host {
         HOST.lock().unwrap().blocks_auto_start()
     }
 
-    pub(super) fn record_failure(generation: i64, message: &str) {
-        let detail = crate::sanitize_diagnostic_text(message);
-        HOST.lock().unwrap().fail(generation, detail);
-    }
-
     pub(super) fn observer(generation: i64) -> Option<String> {
         HOST.lock().unwrap().observer(generation)
     }
@@ -893,10 +888,13 @@ mod host {
     pub(crate) fn request_host_start() -> AndroidHostState {
         let generation = HOST.lock().unwrap().start(true);
         if let Some(generation) = generation {
-            match submit("ensureHostStarted", generation) {
-                Ok(true) => {}
-                Ok(false) => record_failure(generation, "Android 未能启动后台节点服务。"),
-                Err(error) => record_failure(generation, &error),
+            let failure = match submit("ensureHostStarted", generation) {
+                Ok(true) => None,
+                Ok(false) => Some("Android 未能启动后台节点服务。".into()),
+                Err(error) => Some(crate::sanitize_diagnostic_text(&error)),
+            };
+            if let Some(detail) = failure {
+                HOST.lock().unwrap().dispatch_failed(generation, detail);
             }
         }
         android_host_state()
@@ -934,13 +932,15 @@ mod host {
         })
     }
 
-    pub(super) fn start(generation: i64, profile: Option<&Path>) {
+    pub(super) fn prepare(generation: i64, profile: Option<&Path>) {
         let plan = HOST.lock().unwrap().begin_open(generation);
         if plan == lease::Open::Stale {
             return;
         }
         let Some(profile) = profile.filter(|path| path.is_absolute()) else {
-            record_failure(generation, "节点目录无效。");
+            HOST.lock()
+                .unwrap()
+                .opened(generation, Err("节点目录无效。".into()));
             return;
         };
         let directory = profile.join("node");
@@ -951,15 +951,25 @@ mod host {
             }
             return;
         }
+        // Even a panicking open must hand control back to a racing stop before
+        // its executor task runs; the looper may already discard this reply.
         let result = identity.and_then(|present| {
-            present
-                .then(|| open(generation, profile, &directory))
-                .transpose()
+            if !present {
+                return Ok(None);
+            }
+            catch_unwind(|| open(generation, profile, &directory))
+                .unwrap_or_else(|_| Err("节点服务启动失败。".into()))
+                .map(Some)
         });
-        let published = HOST.lock().unwrap().opened(generation, result);
-        if let Some(client) = published {
-            client.android_vpn_host_ready();
-        }
+        HOST.lock().unwrap().opened(generation, result);
+    }
+
+    pub(super) fn commit(generation: i64) -> bool {
+        let Some(client) = HOST.lock().unwrap().commit(generation) else {
+            return false;
+        };
+        client.android_vpn_host_ready();
+        true
     }
 
     fn open(generation: i64, profile_dir: &Path, directory: &Path) -> Result<Host, String> {
@@ -1043,12 +1053,27 @@ mod host {
         };
         let host = HOST.lock().unwrap().begin_retirement(generation);
         if let Some(host) = host {
-            let result = retire(host);
-            HOST.lock().unwrap().retired(generation, result);
+            finish_retirement(generation, host);
         }
         if !by_user {
             HOST.lock().unwrap().complete_stop(generation, false);
         }
+    }
+
+    pub(super) fn abort(generation: i64, message: &str) {
+        let detail = crate::sanitize_diagnostic_text(message);
+        let host = HOST.lock().unwrap().begin_abort(generation, detail);
+        if let Some(host) = host {
+            EXPORT_SHUTDOWN.store(true, Ordering::Release);
+            finish_retirement(generation, host);
+        }
+    }
+
+    fn finish_retirement(generation: i64, host: Host) {
+        // VPN teardown can wait for the main looper. Never hold HOST while retiring.
+        let result = catch_unwind(AssertUnwindSafe(|| retire(host)))
+            .unwrap_or_else(|_| Err("节点服务停止失败。".into()));
+        HOST.lock().unwrap().retired(generation, result);
     }
 
     fn retire(host: Host) -> Result<(), String> {
@@ -1240,7 +1265,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeStartHost(
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativePrepareHost(
     mut env: JNIEnv,
     _: JClass,
     generation: jlong,
@@ -1249,10 +1274,27 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
     jni_boundary(&mut env, JNI_FALSE, |env| {
         let profile = nullable_string(env, &data_dir)?;
         #[cfg(feature = "host-runtime")]
-        host::start(generation, profile.as_deref().map(Path::new));
+        host::prepare(generation, profile.as_deref().map(Path::new));
         #[cfg(not(feature = "host-runtime"))]
         let _ = (generation, profile);
         Ok(JNI_TRUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeCommitHost(
+    mut env: JNIEnv,
+    _: JClass,
+    generation: jlong,
+) -> jboolean {
+    jni_boundary(&mut env, JNI_FALSE, |_| {
+        #[cfg(feature = "host-runtime")]
+        return Ok(java_bool(host::commit(generation)));
+        #[cfg(not(feature = "host-runtime"))]
+        {
+            let _ = generation;
+            Ok(JNI_FALSE)
+        }
     })
 }
 
@@ -1301,7 +1343,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeFailHostCommand(
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeAbortHost(
     mut env: JNIEnv,
     _: JClass,
     generation: jlong,
@@ -1312,7 +1354,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = (env, generation, detail);
         #[cfg(feature = "host-runtime")]
         if let Some(detail) = nullable_string(env, &detail)? {
-            host::record_failure(generation, &detail);
+            host::abort(generation, &detail);
         }
         Ok(())
     });

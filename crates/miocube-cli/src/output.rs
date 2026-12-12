@@ -163,6 +163,12 @@ impl From<io::Error> for CliError {
     }
 }
 
+impl From<miocube_native::local_api::LocalApiError> for CliError {
+    fn from(error: miocube_native::local_api::LocalApiError) -> Self {
+        Self::remote(error.code(), error.to_string())
+    }
+}
+
 pub(crate) struct Output<'a> {
     json: bool,
     stdout: &'a mut dyn Write,
@@ -204,6 +210,13 @@ impl<'a> Output<'a> {
             self.stdout.flush()?;
         }
         Ok(())
+    }
+
+    pub fn verified_recovery_card(&mut self, network_id: NetworkId) -> Result<()> {
+        self.success(
+            &json!({"status": "recovery_card_verified", "network_id": network_id}),
+            format_args!("Verified recovery card for {}", network(&network_id)),
+        )
     }
 
     pub fn uploads(&mut self, outcomes: &[UploadReport<'_>], exit: Exit) -> Result<i32> {
@@ -1259,9 +1272,6 @@ fn render_response(
             }),
             "No file tasks.",
         ),
-        LocalApiResponse::RecoveryCardVerified { network_id } => {
-            writeln!(out, "Verified recovery card for {}", network(network_id))
-        }
         LocalApiResponse::AdminAction { result } => match result {
             LocalApiAdminResult::CustodyStatus {
                 holder,

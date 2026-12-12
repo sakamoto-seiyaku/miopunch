@@ -14,6 +14,7 @@ use std::{
 
 use clap::Parser;
 use miocube_core::virtual_network::ip_pool::Ipv4Cidr;
+use miocube_native::local_api::{read_recovery_card_file, verify_recovery_card};
 use miocube_types::{
     DigestId, VerifyingKeyId,
     host_ipc::{
@@ -35,7 +36,7 @@ use cli::{
 };
 use file_stream::{
     Credential, MAX_CREDENTIAL_BYTES, Upload, encode_base64, export_credential, passphrase,
-    read_credential_text, read_secret_file,
+    read_secret_file,
 };
 use output::{CliError, Exit, Output, Result, UploadReport, UploadResult};
 use transport::{StreamFrame, call, open_stream};
@@ -129,8 +130,14 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
         },
         Command::Invite(_) => Request::InviteOneTime,
         Command::Requests => Request::ListRequests,
-        Command::Approve { request_id } => Request::ApproveRequest { request_id },
-        Command::Reject { request_id } => Request::RejectRequest { request_id },
+        Command::Approve(args) => Request::ApproveRequest {
+            applicant: args.applicant.to_string(),
+            request_id: args.request_id,
+        },
+        Command::Reject(args) => Request::RejectRequest {
+            applicant: args.applicant.to_string(),
+            request_id: args.request_id,
+        },
         Command::Leave { yes } => Request::LeaveNetwork { confirm: yes },
         Command::Reapply => Request::ReapplyAfterRemoval,
         Command::Status => Request::Status,
@@ -373,7 +380,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 in_file,
                 passphrase_file,
             } => {
-                let mut text = read_credential_text(&in_file)?;
+                let text = read_recovery_card_file(in_file).await?;
                 let passphrase = if passphrase_file.is_none()
                     && text.trim_start().starts_with("miocube-recovery:1:")
                 {
@@ -381,10 +388,9 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 } else {
                     Some(passphrase(passphrase_file.as_deref(), out).await?)
                 };
-                Request::RecoveryCardVerify {
-                    card_text: std::mem::take(&mut *text),
-                    passphrase,
-                }
+                let network_id = verify_recovery_card(text, passphrase).await?;
+                out.verified_recovery_card(network_id)?;
+                return Ok(Exit::Ok as i32);
             }
         },
         Command::Admin(action) => {

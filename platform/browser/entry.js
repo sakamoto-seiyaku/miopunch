@@ -1,7 +1,6 @@
 import initialize, { BrowserNetwork } from './pkg/compiled.js';
 
-let node;
-let lifecycle = Promise.resolve();
+let current;
 const status = document.querySelector('#status');
 const fileTasks = document.querySelector('#file-tasks');
 const fileList = document.querySelector('#file-list');
@@ -12,16 +11,73 @@ let lastFileSnapshot;
 let lastState = { active: false };
 let lastStatusText;
 
-// Only lifecycle and enable_files take a mutable WASM borrow. Shared file
-// calls can run together, but must release their borrows before close/free.
-const fileCalls = new Set();
-function exclusive(operation) {
-  const result = lifecycle.then(async () => {
-    await Promise.allSettled(fileCalls);
-    return operation();
-  });
-  lifecycle = result.catch(() => {});
-  return result;
+class Generation {
+  #node;
+  calls = new Set();
+  barrier = Promise.resolve();
+
+  get active() {
+    return current === this && !!this.#node && !this.closing;
+  }
+
+  async start(create, configuration = {}, invitation) {
+    await ready;
+    if (this.closing) return snapshot();
+    this.#node = await create(JSON.stringify(configuration), invitation);
+    if (!this.closing) {
+      this.observe(JSON.parse(this.#node.state_snapshot()));
+      this.displayFiles();
+    }
+    return snapshot();
+  }
+
+  displayFiles() {
+    if (this.active) displayFiles(this, this.#node.file_status());
+  }
+
+  // Shared calls can overlap. A mutable WASM borrow waits for both kinds
+  // and blocks later borrows, but never waits for a subscription to fire.
+  run(action, mutable = false) {
+    if (!this.active) return Promise.reject(new Error('Node is closing.'));
+    const previous = mutable ? Promise.allSettled(this.calls) : this.barrier;
+    const call = previous.then(() => {
+      if (!this.active) throw new Error('Node is closing.');
+      return action(this.#node);
+    }).finally(() => this.calls.delete(call));
+    this.calls.add(call);
+    // Keep only completion, not the result (which may be a recovery card).
+    if (mutable) this.barrier = call.then(() => {}, () => {});
+    return call;
+  }
+
+  observe(projection) {
+    renderSnapshot(projection);
+    // Rust owns the subscription until SDK close. End the page wait first
+    // so an idle cursor cannot deadlock the drain.
+    const update = this.#node.observe_state(projection.cursor);
+    const stopped = new Promise(resolve => { this.stopObservation = resolve; });
+    this.observation = Promise.race([update, stopped]).then(next => {
+      if (this.active) return this.run(() => this.observe(JSON.parse(next)));
+    }).catch(error => { if (this.active) failure(error); });
+  }
+
+  async release() {
+    clearTimeout(fileRefresh);
+    this.stopObservation?.();
+    await Promise.allSettled([this.starting, ...this.calls, this.observation]);
+    if (this.#node) {
+      await this.#node.close();
+      this.#node.free();
+      this.#node = undefined;
+    }
+    current = undefined;
+    renderSnapshot();
+    fileTasks.hidden = true;
+    fileList.replaceChildren();
+    lastFileSnapshot = undefined;
+    fileMessage.textContent = '';
+    return snapshot();
+  }
 }
 
 function cloneState(state) {
@@ -36,23 +92,12 @@ function snapshot() {
 
 function renderSnapshot(projection) {
   lastState = projection
-    ? { active: true, id: node.id(), status: projection.status }
+    ? { active: true, id: projection.status.id, status: projection.status }
     : { active: false };
   const text = JSON.stringify(lastState, null, 2);
   if (text !== lastStatusText) {
     lastStatusText = text;
     status.textContent = text;
-  }
-}
-
-async function observe(owner, cursor) {
-  while (owner === node) {
-    // The Rust promise owns the subscription, not a borrow of BrowserNetwork.
-    const update = JSON.parse(await owner.observe_state(cursor));
-    await lifecycle;
-    if (owner !== node) return;
-    cursor = update.cursor;
-    renderSnapshot(update);
   }
 }
 
@@ -74,22 +119,17 @@ const taskErrors = {
   result_unconfirmed: 'The receiver may already have saved this file.',
 };
 
-function displayFiles() {
+function displayFiles(generation, snapshot) {
   clearTimeout(fileRefresh);
-  fileTasks.hidden = !node;
-  if (!node) {
-    lastFileSnapshot = undefined;
-    fileList.replaceChildren();
-    return;
-  }
-  const snapshot = node.file_status();
+  fileTasks.hidden = false;
   const {enabled, tasks} = JSON.parse(snapshot);
   const needsFastRefresh = tasks.some(task => ['preparing', 'transferring', 'saving', 'checking_result', 'cancelling'].includes(task.state));
-  fileRefresh = setTimeout(() => lifecycle.then(displayFiles), needsFastRefresh ? 400 : 1500);
+  fileRefresh = setTimeout(() => refreshFiles(generation), needsFastRefresh ? 400 : 1500);
   if (snapshot === lastFileSnapshot) return;
   lastFileSnapshot = snapshot;
   fileList.replaceChildren();
   enableFiles.hidden = enabled || !tasks.some(task => task.direction === 'receive' && task.state === 'paused');
+  const fileAction = action => runFileAction(generation, action).catch(error => fileFailure(generation, error));
   for (const task of tasks.reverse()) {
     const row = document.createElement('li');
     row.dataset.task = task.id;
@@ -117,10 +157,12 @@ function displayFiles() {
         source.hidden = true;
         row.append(source);
         button.onclick = () => source.click();
-        source.onchange = () => { if (source.files[0]) continueFile(task.id, source.files[0]); };
+        source.onchange = () => {
+          if (source.files[0]) fileAction(network => network.continue_file(task.id, source.files[0]));
+        };
         appendFileAction(row, 'Check original task', () => fileAction(network => network.check_file_result(task.id)));
       } else {
-        button.onclick = () => continueFile(task.id);
+        button.onclick = () => fileAction(network => network.continue_file(task.id));
       }
     }
     if (task.direction === 'receive' && task.state === 'paused') {
@@ -141,25 +183,20 @@ function appendFileAction(row, label, action) {
   row.append(' ', button);
 }
 
-function fileAction(action, mutable = false) {
-  const owner = node;
-  fileMessage.textContent = '';
-  const run = async () => {
-    if (owner !== node || !owner) return;
-    try { await action(owner); }
-    catch (error) { fileMessage.textContent = taskErrors[String(error)] || String(error); }
-    displayFiles();
-  };
-  if (mutable) return exclusive(run);
-  return lifecycle.then(() => {
-    const call = run();
-    fileCalls.add(call);
-    return call.finally(() => fileCalls.delete(call));
-  });
+function fileFailure(generation, error) {
+  if (generation.active) fileMessage.textContent = taskErrors[String(error)] || String(error);
 }
 
-function continueFile(task, replacement) {
-  return fileAction(network => network.continue_file(task, replacement));
+function refreshFiles(generation) {
+  generation.run(() => generation.displayFiles()).catch(error => fileFailure(generation, error));
+}
+
+function runFileAction(generation, action, mutable = false) {
+  return generation.run(async node => {
+    fileMessage.textContent = '';
+    try { await action(node); }
+    finally { generation.displayFiles(); }
+  }, mutable);
 }
 
 const ready = (async () => {
@@ -168,65 +205,78 @@ const ready = (async () => {
   }
   await initialize();
   renderSnapshot();
-  displayFiles();
   return snapshot();
 })();
 
-function start(mode, configuration = {}, invitation) {
-  return exclusive(async () => {
-    await ready;
-    if (node) throw new Error('This page already owns a node.');
-    const config = JSON.stringify(configuration);
-    switch (mode) {
-      case 'create': node = await BrowserNetwork.create(config); break;
-      case 'open': node = await BrowserNetwork.start(config); break;
-      case 'join': node = await BrowserNetwork.join(config, invitation); break;
-      case 'guest': node = await BrowserNetwork.join_guest(config, invitation); break;
-      default: throw new Error('Unknown node start mode.');
-    }
-    const owner = node;
-    const initial = JSON.parse(owner.state_snapshot());
-    renderSnapshot(initial);
-    observe(owner, initial.cursor).catch(error => { if (node === owner) failure(error); });
-    displayFiles();
-    return snapshot();
-  });
+async function start(create, configuration, invitation) {
+  if (current) throw new Error('This page already owns a node.');
+  const generation = new Generation();
+  current = generation;
+  generation.starting = generation.start(create, configuration, invitation);
+  try {
+    return await generation.starting;
+  } catch (error) {
+    if (current === generation) await close();
+    throw error;
+  }
 }
 
 function close() {
-  return exclusive(async () => {
-    if (node) {
-      const closing = node;
-      node = undefined;
-      renderSnapshot();
-      displayFiles();
-      fileMessage.textContent = '';
-      try {
-        await closing.close();
-      } finally {
-        closing.free();
-      }
-    }
-    return snapshot();
-  });
+  if (!current) return Promise.resolve(snapshot());
+  current.closing ??= current.release();
+  return current.closing;
+}
+
+// Only named, value-returning operations cross the page boundary. Neither
+// a caller-provided callback nor an arbitrary SDK method can take ownership.
+function command(method) {
+  return async (...args) => {
+    if (!current) throw new Error('No active node.');
+    return current.run(node => node[method](...args), true);
+  };
+}
+
+async function enableReceiving() {
+  if (!current) throw new Error('No active node.');
+  return runFileAction(current, node => node.enable_files(), true);
 }
 
 // The SDK itself owns the actual Web Lock and transactional IndexedDB state.
 // The server receives static-asset requests only; there is no native proxy.
 Object.defineProperty(globalThis, 'miocube', { value: Object.freeze({
-  ready, create: configuration => start('create', configuration),
-  open: configuration => start('open', configuration),
-  join: (configuration, invitation) => start('join', configuration, invitation),
-  joinGuest: (configuration, invitation) => start('guest', configuration, invitation),
-  close, status: snapshot, get node() { return node; },
+  ready, create: configuration => start(BrowserNetwork.create, configuration),
+  open: configuration => start(BrowserNetwork.start, configuration),
+  join: (configuration, invitation) => start(BrowserNetwork.join, configuration, invitation),
+  joinGuest: (configuration, invitation) => start(BrowserNetwork.join_guest, configuration, invitation),
+  close, status: snapshot,
+  exportRecoveryCard: command('export_recovery_card'),
+  exportPaperRecoveryCard: command('export_paper_recovery_card'),
+  acknowledgeRecoverySaved: command('acknowledge_recovery_saved'),
+  invitation: command('invitation'),
+  requestJoin: command('request_join'),
+  redeemGuest: command('redeem_guest'),
+  admissionRequests: command('admission_requests'),
+  approveAdmission: command('approve_admission'),
+  rejectAdmission: command('reject_admission'),
+  beginManagementSession: command('begin_management_session'),
+  manage: command('manage'),
+  endManagementSession: command('end_management_session'),
+  setServiceRule: command('set_service_rule'),
+  setDeviceDisplayName: command('set_device_display_name'),
+  enableFiles: enableReceiving,
 }) });
 
 const failure = error => {
   lastStatusText = undefined;
   status.textContent = String(error);
 };
-document.querySelector('#open').onclick = () => start('open').catch(failure);
+document.querySelector('#open').onclick = () => {
+  if (!current) start(BrowserNetwork.start).catch(error => { if (!current) failure(error); });
+};
 document.querySelector('#close').onclick = () => close().catch(failure);
-document.querySelector('#refresh-files').onclick = () => lifecycle.then(displayFiles);
-enableFiles.onclick = () => fileAction(network => network.enable_files(), true);
+document.querySelector('#refresh-files').onclick = () => { if (current) refreshFiles(current); };
+enableFiles.onclick = () => {
+  const generation = current;
+  if (generation) enableReceiving().catch(error => fileFailure(generation, error));
+};
 ready.catch(failure);

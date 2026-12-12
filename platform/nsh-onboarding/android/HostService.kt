@@ -20,138 +20,233 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import java.io.File
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
-internal enum class HostCommand { Start, Stop }
+// Keep the service entry point independent of Android classes. Each successful
+// acquisition returns the release operation for that exact platform object.
+internal interface HostPlatform {
+    fun command(expected: Long, stop: Boolean): Long
+    fun state(token: Long): String?
+    fun showForeground(token: Long)
+    fun hasIdentity(): Boolean
+    fun prepare(token: Long): Boolean
+    fun acquireWakeLock(): () -> Unit
+    fun registerDefaultNetwork(): () -> Unit
+    fun registerNetwork(): () -> Unit
+    fun scheduleNetworkRefresh()
+    fun commit(token: Long): Boolean
+    fun abort(token: Long, detail: String)
+    fun stop(token: Long, byUser: Boolean): Boolean
+    fun completeStop(token: Long)
+    fun releaseService(id: Int)
+    fun log(failure: Throwable)
+}
 
-// Service lifetime only. NSH reads diagnostics and attachment from the Rust snapshot.
-internal fun deliverHostReply(
-    reply: String,
-    updateResources: (Boolean) -> Unit,
-    releaseService: () -> Unit,
-    completeStop: () -> Unit,
-): HostCommand? {
-    val command = when (reply) {
-        "starting", "running" -> HostCommand.Start
-        "stopping" -> HostCommand.Stop
-        "stopped", "missingIdentity" -> null
-        else -> {
-            check(reply.startsWith("failed:")) { "Invalid host state" }
-            null
+// Rust owns the lease. Only the main looper touches the delivery and release stack.
+internal class HostLifecycle(
+    private val platform: HostPlatform,
+    private val worker: Executor,
+    private val main: Executor,
+) {
+    private class Delivery(val token: Long, var id: Int) {
+        var sticky = false
+        var pending = true
+    }
+
+    private var current: Delivery? = null
+    private val releases = ArrayDeque<() -> Unit>()
+    val watchingNetwork: Boolean get() = releases.isNotEmpty()
+
+    fun command(id: Int, expected: Long, stop: Boolean): Boolean {
+        val token = try {
+            platform.command(expected, stop)
+        } catch (failure: Throwable) {
+            platform.log(failure)
+            if (current == null) cleanup { platform.releaseService(id) }
+            else current?.id = id
+            return false
+        }
+        val previous = current
+        val staleIntent = expected != 0L && expected != token
+        if (previous != null && previous.token == token && (previous.pending || staleIntent)) {
+            // A stale intent can update the Android start ID, not the current lease.
+            previous.id = id
+            return previous.sticky
+        }
+        if (previous?.token != token) unwind()
+        val delivery = Delivery(token, id)
+        current = delivery
+        try {
+            if (!stop && previous?.token != token) platform.showForeground(token)
+            val state = platform.state(token) ?: return false
+            when (state) {
+                "starting", "prepared", "running" -> delivery.sticky = platform.hasIdentity()
+                "stopping" -> unwind()
+                else -> {
+                    finish(delivery, state)
+                    return false
+                }
+            }
+            worker.execute {
+                val failure = runCatching {
+                    val ok = if (state == "stopping") {
+                        platform.stop(token, byUser = true)
+                    } else {
+                        platform.prepare(token)
+                    }
+                    check(ok) { "Host command failed" }
+                }.exceptionOrNull()
+                main.execute { deliver(delivery, failure) }
+            }
+            return delivery.sticky
+        } catch (failure: Throwable) {
+            abort(delivery, failure)
+            return false
         }
     }
-    try {
-        updateResources(reply == "running")
-    } finally {
-        if (command == null) releaseService()
-        // Keep the lease in Stopping until the started lifetime has been released.
-        if (reply == "stopped") completeStop()
+
+    private fun deliver(delivery: Delivery, failure: Throwable?) {
+        if (current !== delivery) return
+        val token = delivery.token
+        try {
+            if (failure != null) throw failure
+            when (val state = platform.state(token) ?: return) {
+                "prepared", "running" -> {
+                    if (releases.isEmpty()) {
+                        releases.addLast(platform.acquireWakeLock())
+                        releases.addLast(platform.registerDefaultNetwork())
+                        releases.addLast(platform.registerNetwork())
+                        platform.scheduleNetworkRefresh()
+                    }
+                    if (state == "prepared") {
+                        check(platform.commit(token)) { "Host commit rejected" }
+                    }
+                    delivery.pending = false
+                }
+                else -> finish(delivery, state)
+            }
+        } catch (error: Throwable) {
+            abort(delivery, error)
+        }
     }
-    return command
+
+    private fun finish(delivery: Delivery, state: String) {
+        check(state == "stopped" || state == "missingIdentity" || state.startsWith("failed:"))
+        unwind()
+        cleanup { platform.releaseService(delivery.id) }
+        // NSH must see Stopping until the started service lifetime has ended.
+        if (state == "stopped") cleanup { platform.completeStop(delivery.token) }
+        current = null
+    }
+
+    private fun abort(delivery: Delivery, failure: Throwable) {
+        platform.log(failure)
+        unwind()
+        delivery.sticky = false
+        val detail = "MioCube 节点服务失败：${failure.javaClass.simpleName}"
+        worker.execute {
+            cleanup { platform.abort(delivery.token, detail) }
+            main.execute {
+                if (current === delivery) {
+                    current = null
+                    cleanup { platform.releaseService(delivery.id) }
+                }
+            }
+        }
+    }
+
+    private fun cleanup(action: () -> Unit) {
+        runCatching(action).onFailure(platform::log)
+    }
+
+    private fun unwind() {
+        while (releases.isNotEmpty()) cleanup(releases.removeLast())
+    }
+
+    fun destroy() {
+        val token = current?.token ?: return
+        current = null
+        unwind()
+        worker.execute {
+            cleanup { platform.stop(token, byUser = false) }
+            // Destruction may precede delivery of a completed user stop.
+            cleanup { platform.completeStop(token) }
+        }
+    }
 }
 
 /** The started service owns the native lease independently of any Activity. */
 class HostService : Service() {
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var wakeLock: PowerManager.WakeLock
-    private lateinit var connectivity: ConnectivityManager
-    private var watchingNetwork = false
-    private var foreground = false
-    private var generation = 0L
-    private var startId = 0
     @Volatile private var destroyed = false
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = networkChanged()
-        override fun onLost(network: Network) = networkChanged()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = networkChanged()
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = networkChanged()
-    }
+    private val lifecycle: HostLifecycle = HostLifecycle(object : HostPlatform {
+        override fun command(expected: Long, stop: Boolean): Long {
+            NativeAndroidBridge.initAppContext(this@HostService)
+            return NativeAndroidBridge.nativeHostCommand(expected, stop)
+        }
 
-    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = networkChanged()
-        override fun onLost(network: Network) = networkChanged()
-    }
+        override fun state(token: Long) = NativeAndroidBridge.nativeHostState(token)
+        override fun showForeground(token: Long) = this@HostService.showForeground(token)
+        override fun hasIdentity() = HostService.hasIdentity(this@HostService)
+        override fun prepare(token: Long) =
+            NativeAndroidBridge.nativePrepareHost(token, profileDirectory(this@HostService).absolutePath)
+        override fun commit(token: Long) = NativeAndroidBridge.nativeCommitHost(token)
+        override fun abort(token: Long, detail: String) = NativeAndroidBridge.nativeAbortHost(token, detail)
+        override fun stop(token: Long, byUser: Boolean) = NativeAndroidBridge.nativeStopHost(token, byUser)
+        override fun completeStop(token: Long) = NativeAndroidBridge.nativeHostStoppedByUser(token)
+        override fun scheduleNetworkRefresh() = networkChanged()
 
-    override fun onCreate() {
-        super.onCreate()
-        connectivity = getSystemService(ConnectivityManager::class.java)!!
-        wakeLock = getSystemService(PowerManager::class.java)!!
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MioCube:host").apply { setReferenceCounted(false) }
-        getSystemService(NotificationManager::class.java)!!
-            .createNotificationChannel(NotificationChannel(CHANNEL, "设备连接", NotificationManager.IMPORTANCE_LOW))
-    }
+        override fun acquireWakeLock(): () -> Unit {
+            val lock = getSystemService(PowerManager::class.java)!!
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MioCube:host")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            return { lock.release() }
+        }
+
+        override fun registerDefaultNetwork(): () -> Unit {
+            val connectivity = getSystemService(ConnectivityManager::class.java)!!
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = networkChanged()
+                override fun onLost(network: Network) = networkChanged()
+            }
+            connectivity.registerDefaultNetworkCallback(callback, main)
+            return { connectivity.unregisterNetworkCallback(callback) }
+        }
+
+        override fun registerNetwork(): () -> Unit {
+            val connectivity = getSystemService(ConnectivityManager::class.java)!!
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = networkChanged()
+                override fun onLost(network: Network) = networkChanged()
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = networkChanged()
+                override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = networkChanged()
+            }
+            connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), callback, main)
+            return { connectivity.unregisterNetworkCallback(callback) }
+        }
+
+        override fun releaseService(id: Int) {
+            try {
+                removeForeground()
+            } finally {
+                stopSelfResult(id)
+            }
+        }
+
+        override fun log(failure: Throwable) {
+            Log.e(TAG, "Android host lifecycle failed", failure)
+        }
+    }, lease, Executor { main.post(it) })
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
-        startId = id
         val stop = intent?.action == ACTION_STOP_HOST
         val expected = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
-        try {
-            NativeAndroidBridge.initAppContext(this)
-            val token = NativeAndroidBridge.nativeHostCommand(expected, stop)
-            val needsForeground = !stop && (!foreground || generation != token)
-            generation = token
-            if (needsForeground) showForeground(token)
-            val command = deliver(id, token) ?: return START_NOT_STICKY
-            lease.execute {
-                runCommand(token, command)
-                main.post { deliver(id, token) }
-            }
-            return if (command == HostCommand.Start && hasIdentity(this)) START_STICKY else START_NOT_STICKY
-        } catch (failure: LinkageError) {
-            failStart(id, "Android 节点组件不可用：${failure.javaClass.simpleName}")
-        } catch (failure: RuntimeException) {
-            failStart(id, "无法启动节点前台服务：${failure.javaClass.simpleName}")
-        }
-        return START_NOT_STICKY
-    }
-
-    private fun deliver(id: Int, token: Long): HostCommand? {
-        if (startId != id) return null
-        val reply = NativeAndroidBridge.nativeHostState(token) ?: return null
-        return deliverHostReply(
-            reply,
-            updateResources = { if (!destroyed) updateResources(it) },
-            releaseService = {
-                if (!destroyed) {
-                    removeForeground()
-                    stopSelfResult(id)
-                }
-            },
-            completeStop = { NativeAndroidBridge.nativeHostStoppedByUser(token) },
-        )
-    }
-
-    private fun failStart(id: Int, detail: String) {
-        reportFailure(generation, detail)
-        updateResources(false)
-        stopSelfResult(id)
-    }
-
-    private fun reportFailure(token: Long, detail: String) {
-        Log.e(TAG, detail)
-        try {
-            NativeAndroidBridge.nativeFailHostCommand(token, detail)
-        } catch (failure: LinkageError) {
-            Log.e(TAG, "Cannot report host failure", failure)
-        }
-    }
-
-    private fun runCommand(token: Long, command: HostCommand) {
-        try {
-            val completed = if (command == HostCommand.Stop) {
-                NativeAndroidBridge.nativeStopHost(token, byUser = true)
-            } else {
-                NativeAndroidBridge.nativeStartHost(token, profileDirectory(this).absolutePath)
-            }
-            if (!completed) reportFailure(token, "MioCube 节点服务失败。")
-        } catch (failure: LinkageError) {
-            reportFailure(token, "Android 节点组件不可用：${failure.javaClass.simpleName}")
-        } catch (failure: RuntimeException) {
-            reportFailure(token, "MioCube 节点服务失败：${failure.javaClass.simpleName}")
-        }
+        return if (lifecycle.command(id, expected, stop)) START_STICKY else START_NOT_STICKY
     }
 
     private fun networkChanged() {
@@ -161,7 +256,7 @@ class HostService : Service() {
     }
 
     private val deliverNetworkChange = Runnable {
-        if (watchingNetwork) lease.execute {
+        if (lifecycle.watchingNetwork) lease.execute {
             if (!destroyed) {
                 try {
                     if (!NativeAndroidBridge.nativeIsHostRunning()) return@execute
@@ -180,26 +275,9 @@ class HostService : Service() {
         }
     }
 
-    private fun updateResources(running: Boolean) {
-        if (running) {
-            if (!wakeLock.isHeld) wakeLock.acquire()
-            if (!watchingNetwork) {
-                connectivity.registerDefaultNetworkCallback(defaultNetworkCallback, main)
-                connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), networkCallback, main)
-                watchingNetwork = true
-                networkChanged()
-            }
-        } else {
-            if (watchingNetwork) {
-                connectivity.unregisterNetworkCallback(defaultNetworkCallback)
-                connectivity.unregisterNetworkCallback(networkCallback)
-                watchingNetwork = false
-            }
-            if (wakeLock.isHeld) wakeLock.release()
-        }
-    }
-
     private fun showForeground(token: Long) {
+        getSystemService(NotificationManager::class.java)!!
+            .createNotificationChannel(NotificationChannel(CHANNEL, "设备连接", NotificationManager.IMPORTANCE_LOW))
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = PendingIntent.getActivity(this, 1, Intent(this, MioCubeAppActivity::class.java), flags)
         val stop = PendingIntent.getService(
@@ -219,27 +297,17 @@ class HostService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        foreground = true
     }
 
     private fun removeForeground() {
-        if (foreground) stopForeground(STOP_FOREGROUND_REMOVE)
-        foreground = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onDestroy() {
         destroyed = true
         main.removeCallbacks(deliverNetworkChange)
-        updateResources(false)
-        removeForeground()
-        val token = generation
-        if (token != 0L) lease.execute {
-            try {
-                NativeAndroidBridge.nativeStopHost(token, byUser = false)
-            } catch (failure: LinkageError) {
-                Log.e(TAG, "Cannot release Android host", failure)
-            }
-        }
+        lifecycle.destroy()
+        runCatching { removeForeground() }.onFailure { Log.e(TAG, "Cannot remove foreground", it) }
         super.onDestroy()
     }
 

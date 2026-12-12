@@ -37,19 +37,36 @@ Open `http://localhost:8080/`. The public entry is `window.miocube`:
 
 ```javascript
 await miocube.ready;
-await miocube.open();                     // existing or unadmitted node
-miocube.status();                         // public identity and current state
-await miocube.close();                    // wait for actual SDK/lease close
+const first = await miocube.open();       // existing or unadmitted node
+miocube.status();                         // a copy of the current public state
+await miocube.close();                    // now inactive; the SDK lease is released
+const next = await miocube.open();        // same page, same saved identity
+console.assert(next.id === first.id);
 ```
 
+The page owns the WASM handle. **Close node** and `miocube.close()` use the
+same path. Close stops accepting work, ends the page's observation and waits
+for in-flight calls. Status stays active until the SDK releases its Web Lock
+and the handle is freed. Concurrent closes share that work; closing an
+inactive page is harmless. Await close before starting again. Old updates
+and file controls cannot act on the reopened node.
+
 `create(configuration)`, `join(configuration, invitation)` and
-`joinGuest(configuration, invitation)` expose the corresponding normal SDK
-entry points. Configuration defaults to an empty override, retaining the SDK's
-defaults and saved choices. The active `miocube.node` exposes the current
-`BrowserNetwork` public API, including explicit recovery-card export/save
-acknowledgement, admission and business operations. A new network still stops
-at its recovery-save gate; the page does not acknowledge that action implicitly.
-Type signatures are shipped as `pkg/compiled.d.ts`.
+`joinGuest(configuration, invitation)` are alternatives to `open(configuration)`.
+Omitting configuration retains SDK defaults and saved choices. Use the same
+`miocube` object for actions and await their results:
+
+- After creation, use `exportRecoveryCard(passphrase)` or, for a paper copy,
+  `exportPaperRecoveryCard(true)`. Call `acknowledgeRecoverySaved()` only
+  after saving the card. The page never confirms this step automatically.
+- Use `invitation()`, `requestJoin(false)` or `redeemGuest()` for admission.
+  Administrators can use `admissionRequests()`, `approveAdmission(applicant, request)`
+  and `rejectAdmission(applicant, request)`.
+- For management, use `beginManagementSession()`, `manage(session, action, target)`
+  and `endManagementSession(session)`. The page also supports
+  `setServiceRule(provider, service, previous, ruleJson)`,
+  `setDeviceDisplayName(name)` and `enableFiles()`. The SDK checks permissions
+  against the saved identity, just as on other hosts.
 
 Configure the HTTP server to avoid caching `index.html`, `entry.js` and
 `release.json` across deployments, and publish each complete version together.

@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     ptr::null,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -22,7 +22,7 @@ use miocube_windows_media::{
     is_desktop_switch_error, is_device_lost, map_encoded_video, pulse_display_wake,
 };
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::Threading::{
@@ -34,6 +34,9 @@ use windows_sys::Win32::{
 use crate::{
     desktop_input::{Input, Point},
     windows_desktop_input::inject_event,
+    windows_service::agent_worker::{
+        CaptureDone, CaptureLease, await_capture_ready, wait_for_capture_retirement,
+    },
 };
 
 use super::{
@@ -770,6 +773,10 @@ impl CaptureTelemetry {
     }
 }
 
+// One physical display owner across all standalone hosts and Agent sessions
+// in this process, independent of the lifetime of a particular IPC connection.
+static CAPTURE_SLOT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
 /// Inputs required to spawn the dedicated OS-thread Windows capture + hardware
 /// encode pipeline (shared by standalone `WindowsCaptureHost` and Session N
 /// `DesktopAgent`).
@@ -784,7 +791,7 @@ pub(crate) struct CapturePipelineInputs {
     pub media_backlog_resets: Arc<AtomicU64>,
     pub settings_rx: watch::Receiver<StreamSettings>,
     pub telemetry: CaptureTelemetry,
-    pub lease: Option<Arc<SessionLease>>,
+    pub session_lease: Option<Arc<SessionLease>>,
 }
 
 /// Running Windows capture/encode pipeline handles returned by
@@ -794,7 +801,7 @@ pub(crate) struct SpawnedCapturePipeline {
     pub frames: mpsc::Receiver<io::Result<HostStreamItem>>,
     pub controls: mpsc::Receiver<HostControlItem>,
     pub active_monitor: ActiveMonitor,
-    pub worker_done: oneshot::Receiver<io::Result<()>>,
+    pub worker_done: CaptureDone,
 }
 
 /// Spawns the dedicated windowless, hookless OS thread running DXGI desktop
@@ -819,23 +826,22 @@ where
         media_backlog_resets,
         mut settings_rx,
         mut telemetry,
-        lease,
+        session_lease,
     } = inputs;
     let active_monitor = ActiveMonitor::default();
     let worker_monitor = active_monitor.clone();
-    let (opened, ready) = oneshot::channel();
+    let (ready_tx, ready) = oneshot::channel();
     let (frames, source) = mpsc::channel::<io::Result<HostStreamItem>>(VIDEO_HANDOFF_CAPACITY);
     let (controls_tx, controls_rx) = mpsc::channel::<HostControlItem>(CONTROL_HANDOFF_CAPACITY);
-    let (worker_done_tx, worker_done_rx) = oneshot::channel::<io::Result<()>>();
+    let (capture_lease, worker_done) = CaptureLease::acquire(&CAPTURE_SLOT)?;
     // Dedicated windowless, hookless OS thread: `SetThreadDesktop` MUST NOT
     // run on Tokio's shared blocking thread pool.
     let _worker_thread = thread::Builder::new()
         .name("miocube-desktop-capture".to_owned())
         .spawn(move || {
-            let result = (|| -> io::Result<()> {
-                // Keep the display occupied until capture, encoder, wake guard,
-                // and desktop binder have all been dropped cleanly.
-                let _lease = lease;
+            // Keep standalone provider admission closed through physical retirement too.
+            let _session_lease = session_lease;
+            capture_lease.run(move || {
                 if worker_cancel.is_cancelled() {
                     return Ok(());
                 }
@@ -850,6 +856,8 @@ where
                 let _ = desktop_binder.sync();
                 let pacer = FramePacer::new();
                 let mut displays = DisplayHost::new(display_restore.as_deref());
+                // Close readiness before potentially slow controller Drop on startup failure.
+                let opened = ready_tx;
                 let (first_desktop, first_topology) = match displays.open(
                     initial_settings.display_id,
                     &initial_settings,
@@ -967,7 +975,9 @@ where
                         }),
                     )?;
                 }
-                if opened.send((first_topology, initial_capture)).is_err() {
+                if worker_cancel.is_cancelled()
+                    || opened.send((first_topology, initial_capture)).is_err()
+                {
                     return Ok(());
                 }
                 let mut initial_frame = InitialFrameWaiter::new(clock);
@@ -1821,15 +1831,14 @@ where
                     return run.and(capture_written).and(queue_written);
                 }
                 run
-            })();
-            let _ = worker_done_tx.send(result);
+            });
         })?;
     Ok(SpawnedCapturePipeline {
         ready,
         frames: source,
         controls: controls_rx,
         active_monitor,
-        worker_done: worker_done_rx,
+        worker_done,
     })
 }
 
@@ -1868,7 +1877,7 @@ where
                 frames: source,
                 controls: controls_rx,
                 active_monitor,
-                worker_done: mut worker_done_rx,
+                worker_done,
             } = spawn_capture_pipeline(
                 open,
                 CapturePipelineInputs {
@@ -1882,14 +1891,11 @@ where
                     media_backlog_resets: session.media_backlog_resets(),
                     settings_rx: session.settings_updates(),
                     telemetry: CaptureTelemetry::Direct(session.telemetry()),
-                    lease: Some(session.lease.clone()),
+                    session_lease: Some(session.lease.clone()),
                 },
             )?;
-            let Ok((topology, capture)) = ready.await else {
-                return worker_done_rx
-                    .await
-                    .map_err(|_| io::Error::other("desktop capture thread panicked"))?;
-            };
+            let ((topology, capture), mut worker_done_rx) =
+                await_capture_ready(&cancel, ready, worker_done).await?;
             let mut session = session;
             session.set_displays(topology);
             // Never block video/input startup waiting for WASAPI initialization:
@@ -1947,10 +1953,11 @@ where
                 audio_worker.stop_async().await;
             }
             let worker = match worker_exit {
-                Some(result) => result,
-                None => worker_done_rx.await,
-            }
-            .map_err(|_| io::Error::other("desktop capture thread panicked"))?;
+                Some(result) => {
+                    result.map_err(|_| io::Error::other("desktop capture thread panicked"))?
+                }
+                None => wait_for_capture_retirement(worker_done_rx).await,
+            };
             worker.and(result).and(released)
         })
     }

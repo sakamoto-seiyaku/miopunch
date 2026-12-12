@@ -16,6 +16,7 @@ use iroh::endpoint::{
 };
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, endpoint::presets};
 use iroh_base::SecretKey;
+use miocube_core::membership_view::{ManualJoinPhase, MembershipStage, StageFacts};
 use p2panda_auth::Access;
 use p2panda_core::{Hash, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -631,57 +632,72 @@ impl SavedNode {
         }
         Ok(Some(auth.clone()))
     }
-    fn stage(&self) -> &'static str {
-        self.stage_with_guest(self.guest_phase())
+
+    fn replacement_pending(&self) -> bool {
+        self.restored.as_ref().is_some_and(|r| r.receipt.is_none())
     }
 
-    fn stage_with_guest(&self, guest: Option<GuestPhase>) -> &'static str {
-        if self.replacement_source.is_some() {
-            return "ReplacementPaused";
-        }
-        if self.restored.as_ref().is_some_and(|r| r.receipt.is_none()) {
-            return "RestoringAuthorization";
-        }
-        if self.recovery.as_ref().is_some_and(|r| !r.complete) {
-            return "AwaitingManagementRecovery";
-        }
-        if let Some(phase) = guest {
-            return match phase {
-                GuestPhase::Pending => "GuestPending",
-                GuestPhase::Active => "GuestActive",
-                GuestPhase::Ended => "GuestEnded",
-                GuestPhase::Expired => "GuestExpired",
-            };
-        }
-        if self.creator_seed.is_some() && !self.recovery_saved {
-            "AwaitingRecoverySave"
-        } else if self.authorization.is_none() && self.manual_retry_stopped() {
-            "Rejected"
-        } else if self.authorization.is_none() {
-            "AwaitingApproval"
-        } else if self.management_view().ok().flatten().is_some_and(|auth| {
-            !auth.membership_authorization_valid(self.authorization.unwrap(), self.identity())
-        }) {
-            "Removed"
+    fn stage_facts(&self, auth: Option<&ManagementAuth>, guest: Option<GuestPhase>) -> StageFacts {
+        let admission = if self.authorization.is_none() {
+            ManualJoinPhase::awaiting_delivery(self.admission_attempt())
         } else if self.secret.is_none() {
-            "PendingMaterials"
+            ManualJoinPhase::Joining
         } else {
-            "Complete"
+            ManualJoinPhase::Complete
+        };
+        StageFacts {
+            admission,
+            guest,
+            membership_ended: self.authorization.is_some_and(|id| {
+                auth.is_some_and(|auth| !auth.membership_authorization_valid(id, self.identity()))
+            }),
+            holds_genesis: self.creator_seed.is_some(),
+            recovery_saved: self.recovery_saved,
+            manual_rejected: self.authorization.is_none() && self.manual_retry_stopped(),
+            replacement_pending: self.replacement_pending(),
         }
+    }
+
+    // Only browser-owned transitions hide the membership view.
+    fn host_transition(&self, pairing: bool) -> Option<&'static str> {
+        if pairing && self.complete_invitation.is_none() {
+            Some("Pairing")
+        } else if self.replacement_source.is_some() {
+            Some("ReplacementPaused")
+        } else if self.recovery.as_ref().is_some_and(|r| !r.complete) {
+            Some("AwaitingManagementRecovery")
+        } else {
+            None
+        }
+    }
+
+    fn membership_stage(&self) -> MembershipStage {
+        let auth = self.management_view().ok().flatten();
+        self.stage_facts(auth.as_deref(), self.guest_phase())
+            .stage()
+    }
+
+    fn active_stage(&self) -> Option<MembershipStage> {
+        self.host_transition(false)
+            .is_none()
+            .then(|| self.membership_stage())
+    }
+
+    fn stage(&self) -> &'static str {
+        self.host_transition(false)
+            .unwrap_or_else(|| self.membership_stage().client_label())
     }
 
     fn public_status(
         &self,
         pairing: bool,
         running: bool,
-        guest: Option<GuestPhase>,
+        membership: MembershipStage,
     ) -> serde_json::Value {
         let anchor = self.invitation().ok().map(|i| i.anchor);
-        let stage = if pairing && self.complete_invitation.is_none() {
-            "Pairing"
-        } else {
-            self.stage_with_guest(guest)
-        };
+        let stage = self
+            .host_transition(pairing)
+            .unwrap_or_else(|| membership.client_label());
         with_display_name(
             serde_json::json!({
                 "id": self.identity().to_string(), "stage": stage,
@@ -694,7 +710,7 @@ impl SavedNode {
                     "generation":history.binding.generation, "authorization":history.authorization.to_string(),
                     "records":history.records.len(), "complete":history.complete,
                 })),
-                "automatic_retry": !self.manual_retry_stopped() && stage != "Removed", "authorization_saved": self.authorization.is_some(),
+                "automatic_retry": !self.manual_retry_stopped() && membership != MembershipStage::Removed, "authorization_saved": self.authorization.is_some(),
                 "secret_saved": self.secret.is_some(), "running": running
             }),
             self.device_naming.names.name(self.identity()),
@@ -1260,7 +1276,7 @@ impl BrowserNetwork {
             .public_status(
                 self.pairing.is_some(),
                 self.lease.is_some(),
-                saved.guest_phase(),
+                saved.membership_stage(),
             )
             .to_string()
     }
@@ -1344,7 +1360,7 @@ impl BrowserNetwork {
 
     pub async fn request_admission(&mut self, invitation: String) -> Result<String, JsValue> {
         self.refresh_service_snapshot().await?;
-        if self.saved.stage() == "Removed" {
+        if self.saved.active_stage() == Some(MembershipStage::Removed) {
             return Err(error("membership ended; start a new rejoin attempt"));
         }
         if self.saved.manual_rejected {
@@ -1419,7 +1435,7 @@ impl BrowserNetwork {
     /// namespace, preserving this device and original durable attempt.
     pub async fn request_precode(&mut self, code: String) -> Result<String, JsValue> {
         self.refresh_service_snapshot().await?;
-        if self.saved.stage() == "Removed" {
+        if self.saved.active_stage() == Some(MembershipStage::Removed) {
             return Err(error("membership ended; start a new rejoin attempt"));
         }
         let started = n0_future::time::Instant::now();
@@ -1511,7 +1527,7 @@ impl BrowserNetwork {
     /// Controlled member protocol, with a fresh native gate qualification.
     pub async fn exchange(&self, message: String) -> Result<String, JsValue> {
         let saved = self.gate.service_snapshot()?;
-        if message.len() > 65536 || saved.stage() != "Complete" {
+        if message.len() > 65536 || saved.active_stage() != Some(MembershipStage::Ready) {
             return Err(rejected());
         }
         self.check_store().await?;

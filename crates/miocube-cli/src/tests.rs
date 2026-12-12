@@ -102,8 +102,6 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "invite",
         "invite --precode --uses 3 --ttl 900",
         "requests",
-        "approve request",
-        "reject request",
         "leave --yes",
         "reapply",
         "status",
@@ -204,6 +202,62 @@ fn command_tree_accepts_all_commands_and_global_json() {
             PathBuf::from("/run/example.sock")
         );
         assert!(cli.json);
+    }
+}
+
+#[test]
+fn admission_decisions_require_both_ids() {
+    let applicant = "ab".repeat(32);
+    let request_id = "0a".repeat(16);
+    for command in ["approve", "reject"] {
+        assert!(parse(&format!("{command} {request_id}")).is_err());
+        assert!(parse(&format!("{command} {applicant}")).is_err());
+        assert!(parse(&format!("{command} Laptop {request_id}")).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admission_decisions_send_both_ids_in_one_local_api_request() {
+    let scratch = Scratch::new();
+    let socket = scratch.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let applicant = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    let request_id = "0a".repeat(16);
+    for command in ["approve", "reject"] {
+        let cli = parse(&format!(
+            "{command} {applicant} {request_id} --json --socket {}",
+            socket.display()
+        ))
+        .unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let envelope = read_envelope(&mut stream).await;
+            assert_eq!(
+                serde_json::to_value(&envelope.request).unwrap(),
+                serde_json::json!({
+                    "op": format!("{command}_request"),
+                    "applicant": applicant,
+                    "request_id": request_id,
+                })
+            );
+            message(
+                &mut stream,
+                LocalApiServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: LocalApiResponse::Ok,
+                },
+            )
+            .await;
+        };
+        let (exit, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(super::dispatch(cli, &mut out), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(exit.unwrap(), 0);
     }
 }
 
@@ -1781,8 +1835,38 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
         assert!(matches!(response, Response::Ok), "{response:?}");
     }
 
+    async fn verify(path: &Path, passphrase: Option<&Path>, json: bool) -> (i32, String, String) {
+        let mut args = vec![
+            "miocube".into(),
+            "--socket".into(),
+            path.with_extension("missing.sock").into_os_string(),
+            "recovery-card".into(),
+            "verify".into(),
+            path.as_os_str().to_owned(),
+        ];
+        if let Some(file) = passphrase {
+            args.extend(["--passphrase-file".into(), file.as_os_str().to_owned()]);
+        }
+        if json {
+            args.push("--json".into());
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
+        let exit = super::dispatch(cli, &mut out)
+            .await
+            .unwrap_or_else(|error| {
+                out.error(&error);
+                error.exit as i32
+            });
+        (
+            exit,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
     async fn reopen(client: &mut DuplexStream, pending: Option<&str>) -> NetworkId {
-        ok(client, Request::Down).await;
         ok(client, Request::Up).await;
         let response = crate::transport::call(client, Request::Status, |_| Ok(()))
             .await
@@ -1819,7 +1903,10 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut out = Output::new(true, &mut stdout, &mut stderr);
-        with_local_api(&server, async |mut client| {
+        let path = dir.path().join("card");
+        let password = dir.path().join("password");
+        const PASSPHRASE: &str = "encrypted-test-passphrase";
+        let rendered = with_local_api(&server, async |mut client| {
             ok(&mut client, Request::Init { alias: None }).await;
             let occupied = dir.path().join("existing");
             fs::write(&occupied, b"keep").unwrap();
@@ -1832,13 +1919,48 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("export the recovery card first"));
-            let network = reopen(&mut client, Some("recovery_card_export")).await;
+            let Response::RecoveryCard { card_text, .. } =
+                crate::transport::call(&mut client, paper(), |_| Ok(()))
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected paper card")
+            };
+            ok(&mut client, Request::Down).await;
+            card_text
+        })
+        .await;
 
-            let path = dir.path().join("card");
-            let passphrase = encrypted.then(|| "encrypted-test-passphrase".to_owned().into());
-            let request = match passphrase.clone() {
-                Some(passphrase) => Request::RecoveryCardExport { passphrase },
-                None => paper(),
+        // A rendered card is not a recorded delivery. Even a successful verification
+        // at the exact input limit must leave the export action pending on reopen.
+        let padded = dir.path().join("padded");
+        let mut bytes = zeroize::Zeroizing::new(vec![b' '; 16 * 1024 + 1]);
+        bytes[..rendered.len()].copy_from_slice(rendered.as_bytes());
+        fs::write(&padded, &bytes[..16 * 1024]).unwrap();
+        let (exit, verified, stderr) = verify(&padded, None, false).await;
+        assert_eq!(exit, 0);
+        assert!(stderr.is_empty());
+        fs::write(&padded, &bytes[..]).unwrap();
+        let (exit, stdout, stderr) = verify(&padded, None, false).await;
+        assert_eq!(exit, Exit::Usage as i32);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, "miocube: recovery card input is too large\n");
+
+        let network = with_local_api(&server, async |mut client| {
+            let network = reopen(&mut client, Some("recovery_card_export")).await;
+            assert_eq!(
+                verified,
+                format!(
+                    "Verified recovery card for {}/{}\n",
+                    network.root, network.genesis
+                )
+            );
+            let request = if encrypted {
+                Request::RecoveryCardExport {
+                    passphrase: PASSPHRASE.to_owned().into(),
+                }
+            } else {
+                paper()
             };
             assert_eq!(
                 export_card(&mut client, request, &path, &mut out)
@@ -1846,19 +1968,41 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
                     .unwrap(),
                 Exit::Ok
             );
-            let card_text = fs::read_to_string(path).unwrap();
-            assert_eq!(card_text.starts_with("miocube-recovery:1:"), !encrypted);
-            let verify = Request::RecoveryCardVerify {
-                card_text,
-                passphrase,
-            };
-            let verified = crate::transport::call(&mut client, verify, |_| Ok(()))
-                .await
-                .unwrap();
-            assert!(matches!(
-                verified,
-                Response::RecoveryCardVerified { network_id } if network_id == network
-            ));
+            ok(&mut client, Request::Down).await;
+            network
+        })
+        .await;
+
+        // No listener or open node: exercise the command parser and the real offline dispatch.
+        let card = zeroize::Zeroizing::new(fs::read_to_string(&path).unwrap());
+        assert_eq!(card.starts_with("miocube-recovery:1:"), !encrypted);
+        if encrypted {
+            fs::write(&password, PASSPHRASE).unwrap();
+        }
+        let passphrase_file = encrypted.then_some(password.as_path());
+        let (exit, stdout, stderr) = verify(&path, passphrase_file, true).await;
+        assert_eq!(exit, 0);
+        assert!(stderr.is_empty());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+            serde_json::json!({"status":"recovery_card_verified", "network_id":network})
+        );
+        if encrypted {
+            fs::write(&password, "wrong passphrase").unwrap();
+            let (exit, stdout, stderr) = verify(&path, passphrase_file, true).await;
+            assert_eq!(exit, Exit::Usage as i32);
+            assert!(stdout.is_empty());
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+                serde_json::json!({
+                    "status": "error",
+                    "code": "invalid_argument",
+                    "message": "invalid recovery card or passphrase",
+                })
+            );
+        }
+
+        with_local_api(&server, async |mut client| {
             // The delivery record is durable, but only a separate Admin ack unlocks use.
             assert_eq!(
                 reopen(&mut client, Some("confirm_recovery_card")).await,
@@ -1870,6 +2014,7 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
                     .unwrap(),
                 Exit::Ok
             );
+            ok(&mut client, Request::Down).await;
             assert_eq!(reopen(&mut client, None).await, network);
         })
         .await;

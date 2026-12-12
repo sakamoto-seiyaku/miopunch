@@ -5,7 +5,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use miocube_core::virtual_network::ip_pool::{Ipv4Cidr, Ipv6Cidr};
-use miocube_types::{DigestId, host_ipc::MemberRoleDto};
+use miocube_types::{DigestId, VerifyingKeyId, host_ipc::MemberRoleDto};
 
 #[derive(Parser)]
 #[command(name = "miocube", version, about = "Manage and use a MioCube node")]
@@ -76,9 +76,9 @@ pub(crate) enum Command {
     /// List pending join requests.
     Requests,
     /// Approve a join request.
-    Approve { request_id: String },
+    Approve(AdmissionArgs),
     /// Reject a join request.
-    Reject { request_id: String },
+    Reject(AdmissionArgs),
     /// Leave the current network.
     Leave {
         /// Confirm leaving the network.
@@ -144,6 +144,14 @@ pub(crate) enum Command {
     /// Manage network roles, custody, rotation, migration and replacement.
     #[command(subcommand)]
     Admin(Admin),
+}
+
+#[derive(Args)]
+pub(crate) struct AdmissionArgs {
+    /// Full node ID in the APPLICANT column of `miocube requests`.
+    pub applicant: VerifyingKeyId,
+    /// Original ID in the REQUEST column of the same row.
+    pub request_id: String,
 }
 
 fn pool_ula(value: &str) -> Result<String, String> {

@@ -102,9 +102,11 @@ pub enum LocalApiRequest {
     },
     ListRequests,
     ApproveRequest {
+        applicant: String,
         request_id: String,
     },
     RejectRequest {
+        applicant: String,
         request_id: String,
     },
     AclGet,
@@ -168,10 +170,6 @@ pub enum LocalApiRequest {
     },
     /// Admin only. Confirm a previously recorded delivery to unlock the creator.
     AcknowledgeRecoverySaved,
-    RecoveryCardVerify {
-        card_text: String,
-        passphrase: Option<RecoveryPassphrase>,
-    },
     LeaveNetwork {
         confirm: bool,
     },
@@ -319,7 +317,6 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::RecoveryCardExportPaper { .. } => "RecoveryCardExportPaper",
             Self::RecordRecoveryCardDelivery { .. } => "RecordRecoveryCardDelivery",
             Self::AcknowledgeRecoverySaved => "AcknowledgeRecoverySaved",
-            Self::RecoveryCardVerify { .. } => "RecoveryCardVerify",
             Self::LeaveNetwork { .. } => "LeaveNetwork",
             Self::ReapplyAfterRemoval => "ReapplyAfterRemoval",
             Self::AdminAction { .. } => "AdminAction",
@@ -345,10 +342,8 @@ impl std::fmt::Debug for LocalApiRequest {
 
 impl Drop for LocalApiRequest {
     fn drop(&mut self) {
-        match self {
-            Self::BackupImport { bytes_b64, .. } => wipe_rpc_secret(bytes_b64),
-            Self::RecoveryCardVerify { card_text, .. } => wipe_rpc_secret(card_text),
-            _ => {}
+        if let Self::BackupImport { bytes_b64, .. } = self {
+            wipe_rpc_secret(bytes_b64);
         }
     }
 }
@@ -563,9 +558,6 @@ pub enum LocalApiResponse {
         card_text: LocalApiSecret,
         origin: RecoveryExportOrigin,
     },
-    RecoveryCardVerified {
-        network_id: NetworkId,
-    },
     AdminAction {
         result: LocalApiAdminResult,
     },
@@ -694,7 +686,7 @@ pub enum LocalApiStage {
     Running,
     Down,
     Removed,
-    RecoveryRequired,
+    RestoringAuthorization,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

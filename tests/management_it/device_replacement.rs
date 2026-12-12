@@ -8,11 +8,13 @@ use std::{
 
 use miocube_native::{
     genesis_recovery::GenesisCredential,
-    native_client::NativeClient,
+    manual_admission::{AdmissionRequest, AdmissionStage},
+    native_client::{MembershipStage, NativeClient},
     native_network::NativeNetwork,
     node_backup::{NodeBackup, ReplacementPackage, ReplacementReceipt},
     service_policy::{Service, ServiceRule},
 };
+use miocube_types::host_ipc::{LocalApiPendingAction, LocalApiStage};
 use p2panda_core::{Hash, SigningKey};
 
 const BACKUP_PASSPHRASE: &str = "portable-capsule-test-passphrase";
@@ -242,6 +244,119 @@ async fn legacy_backup_activation_does_not_trust_inherited_precode_counts() {
     }
 }
 
+async fn pending_applicant(
+    owner: &NativeClient,
+    path: PathBuf,
+    resources: miocube_native::resources::ResourceConfig,
+) -> AdmissionRequest {
+    let invitation = owner.invitation().await.unwrap();
+    let applicant =
+        NativeClient::join_with_resources(path, &invitation, Ipv4Addr::LOCALHOST, resources)
+            .await
+            .unwrap();
+    assert_eq!(
+        applicant.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::AwaitingApproval
+    );
+    let request = owner.requests().await.unwrap().pop().unwrap();
+    assert_eq!(request.applicant, applicant.status().await.node.node_id);
+    applicant.close().await.unwrap();
+    request
+}
+
+async fn assert_sdk_snapshot(
+    client: &NativeClient,
+    stage: MembershipStage,
+    request: &AdmissionRequest,
+) {
+    use miocube_native::client_commands::{Command, dispatch};
+    let snapshot = client.state_snapshot().await.unwrap();
+    assert_eq!(snapshot.stage, stage);
+    assert!(snapshot.status.recovery_saved);
+    assert!(snapshot.admission_history.iter().any(
+        |entry| entry.applicant == request.applicant && entry.request_id == request.request_id
+    ));
+    let expected = if stage == MembershipStage::Ready {
+        std::slice::from_ref(request)
+    } else {
+        &[]
+    };
+    assert_eq!(snapshot.pending_admissions, expected);
+    assert_eq!(client.requests().await.unwrap(), expected);
+    let wire = Box::pin(dispatch(client, Command::StateSnapshot))
+        .await
+        .unwrap();
+    let status = Box::pin(dispatch(client, Command::Status)).await.unwrap();
+    assert_eq!(wire["status"], status);
+    let label = match stage {
+        MembershipStage::RestoringAuthorization => "RestoringAuthorization",
+        MembershipStage::Ready => "Complete",
+        MembershipStage::Removed => "Removed",
+        _ => panic!("unexpected replacement stage: {stage:?}"),
+    };
+    assert_eq!(status["stage"], label);
+    assert_eq!(
+        wire["pending_admissions"].as_array().unwrap().len(),
+        expected.len()
+    );
+}
+
+async fn assert_local_api(
+    client: NativeClient,
+    path: PathBuf,
+    stage: LocalApiStage,
+    request: &AdmissionRequest,
+) {
+    use miocube_native::{
+        local_api::{LocalApiConnectionContext, LocalApiServer},
+        local_frame::LeaseRegistry,
+    };
+    use miocube_types::host_ipc::{
+        LocalApiAccessTier, LocalApiHostMode, LocalApiRequest as Request,
+        LocalApiResponse as Response,
+    };
+
+    let server = LocalApiServer::with_client(
+        std::sync::Arc::new(client),
+        path,
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let context = LocalApiConnectionContext {
+        tier: LocalApiAccessTier::Admin,
+        caller_id: "owner".into(),
+        transport_label: "replacement-test".into(),
+    };
+    let Response::Status { snapshot } = server.handle_request(&context, Request::Status).await
+    else {
+        panic!("missing replacement status")
+    };
+    assert_eq!(snapshot.stage, stage);
+    if stage == LocalApiStage::Removed {
+        assert_eq!(
+            snapshot.pending_actions,
+            [LocalApiPendingAction::ReapplyAfterRemoval]
+        );
+    } else {
+        assert!(snapshot.pending_actions.is_empty());
+    }
+    let Response::Requests { requests } =
+        server.handle_request(&context, Request::ListRequests).await
+    else {
+        panic!("missing pending requests")
+    };
+    if stage == LocalApiStage::Running {
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].applicant, request.applicant.to_string());
+        assert_eq!(requests[0].id, hex::encode(request.request_id));
+    } else {
+        assert!(snapshot.active_services.is_empty());
+        assert!(requests.is_empty());
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
     let owned = owned_directory();
@@ -276,6 +391,7 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
         peer.request_admission(&peer_invitation).await.unwrap(),
         miocube_native::manual_admission::AdmissionStage::Complete
     ));
+    let request = pending_applicant(&source, owned.join("pending"), resources.clone()).await;
     let inherited = source.issue_precode(expiry, Some(1)).await.unwrap();
     assert_eq!(source.precode_uses(&inherited).await.unwrap(), 0);
     source.close().await.unwrap();
@@ -289,6 +405,8 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
         .await
         .unwrap();
     assert!(!copy.status().await.replacement_ready);
+    assert_sdk_snapshot(&copy, MembershipStage::RestoringAuthorization, &request).await;
+    assert!(copy.approve(&request).await.is_err());
     assert!(copy.precode_uses(&inherited).await.is_err());
     let contact = peer.address().with_relay_url(relay_url.parse().unwrap());
     assert!(
@@ -297,9 +415,16 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
             .unwrap()
     );
     assert!(copy.precode_uses(&inherited).await.is_err());
+    assert_sdk_snapshot(&copy, MembershipStage::Ready, &request).await;
     let fresh = copy.issue_precode(expiry, Some(1)).await.unwrap();
     assert_eq!(copy.precode_uses(&fresh).await.unwrap(), 0);
-    copy.close().await.unwrap();
+    assert_local_api(
+        copy,
+        owned.join("qualified-copy"),
+        LocalApiStage::Running,
+        &request,
+    )
+    .await;
     let copy = NativeClient::open(owned.join("qualified-copy"), Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
@@ -348,6 +473,12 @@ async fn complete_node_backup_retains_effective_service_policy() {
     assert!(!card.is_empty());
     client.acknowledge_recovery_saved().await.unwrap();
     let identity = client.status().await.node.node_id;
+    let request = pending_applicant(
+        &client,
+        owned.join("pending"),
+        local_direct_resource_config(),
+    )
+    .await;
     let rule = ServiceRule {
         members: false,
         guests: false,
@@ -381,7 +512,42 @@ async fn complete_node_backup_retains_effective_service_policy() {
         .find(|p| p["provider"] == identity.to_string())
         .cloned();
     let recovery_saved = restored.status().await.recovery_saved;
-    restored.close().await.unwrap();
+    assert_sdk_snapshot(&restored, MembershipStage::RestoringAuthorization, &request).await;
+    // No current peer exists here, so the real LocalAPI worker cannot race the read.
+    assert_local_api(
+        restored,
+        owned.join("restored"),
+        LocalApiStage::RestoringAuthorization,
+        &request,
+    )
+    .await;
+
+    // A new backup of a departed administrator has no receipt either.
+    let original = NativeClient::open(&source, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let leave = original
+        .propose_device_operation(miocube_types::device::DeviceAction::Leave, identity)
+        .await
+        .unwrap();
+    original
+        .confirm_device_operation(serde_json::from_value(leave["operation"]["id"].clone()).unwrap())
+        .await
+        .unwrap();
+    original.close().await.unwrap();
+    let path = owned.join("removed");
+    NativeNetwork::open(&source)
+        .await
+        .unwrap()
+        .create_backup(&path)
+        .await
+        .unwrap();
+    let removed = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert!(!removed.status().await.replacement_ready);
+    assert_sdk_snapshot(&removed, MembershipStage::Removed, &request).await;
+    assert_local_api(removed, path, LocalApiStage::Removed, &request).await;
     std::fs::remove_dir_all(owned).unwrap();
     let policy = actual.expect("complete node backup dropped the effective service policy");
     assert_eq!(policy["revision"], revision.to_string());

@@ -492,10 +492,7 @@ fn apply_error(state: &mut Snapshot, error: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{
-        AclService, Action, BackupExportState, NetcheckState, RecoveryCardSource,
-        VerifyRecoveryOutcome,
-    };
+    use crate::node::{AclService, Action, BackupExportState, NetcheckState, RecoveryCardSource};
     use miocube_native::{
         desktop_stream::SasDispatcher,
         windows_service::{
@@ -526,7 +523,6 @@ mod tests {
     enum Feature {
         Netcheck,
         Backup,
-        Verification,
     }
 
     struct PendingFeature {
@@ -574,13 +570,6 @@ mod tests {
                 }),
                 // Distinct RPC errors exercise publication without writing a backup.
                 Feature::Backup => UserControlResponse::Error { message },
-                Feature::Verification => {
-                    UserControlResponse::RecoveryVerified(VerifyRecoveryOutcome {
-                        ok: true,
-                        network_id: None,
-                        message,
-                    })
-                }
             };
             let (release, wait) = oneshot::channel();
             let (done, returned) = oneshot::channel();
@@ -652,9 +641,6 @@ mod tests {
                     UserControlRequest::RunNetcheck => self.delay(Feature::Netcheck).await,
                     UserControlRequest::PrepareEncryptedBackup { .. } => {
                         self.delay(Feature::Backup).await
-                    }
-                    UserControlRequest::VerifyRecoveryCard { .. } => {
-                        self.delay(Feature::Verification).await
                     }
                     UserControlRequest::SuspendDesktopAppsForTrayExit => UserControlResponse::Ok,
                     _ => UserControlResponse::Error {
@@ -801,10 +787,6 @@ mod tests {
                 path: PathBuf::from("unused.backup"),
                 passphrase: String::from("test passphrase").into(),
             },
-            Feature::Verification => Action::VerifyRecoveryCard {
-                source: RecoveryCardSource::Pasted(String::from("test card").into()),
-                passphrase: None,
-            },
         };
         worker.sender.send(action).unwrap();
         let request = started.recv().await.unwrap();
@@ -875,28 +857,25 @@ mod tests {
                 );
             }
 
-            let old_verify = start_feature(&worker, &mut started, Feature::Verification).await;
-            assert!(worker.state.lock().unwrap().recovery_verification_running);
-            host.generation.store(4, Ordering::Release);
-            wait_for_snapshot(&worker, "4").await;
-            assert_idle(&worker);
-            let verify = start_feature(&worker, &mut started, Feature::Verification).await;
-            old_verify.respond().await;
-            host.generation.store(5, Ordering::Release);
-            wait_for_snapshot(&worker, "5").await;
-            {
-                let state = worker.state.lock().unwrap();
-                assert!(state.recovery_verification_running);
-                assert!(state.recovery_verification.is_none());
-            }
-            verify.respond().await;
-            wait_for_view(&worker, |state| !state.recovery_verification_running).await;
+            // Verification publishes a local result, independent of the control backend.
+            worker
+                .sender
+                .send(Action::VerifyRecoveryCard {
+                    source: RecoveryCardSource::Pasted(String::from("invalid card").into()),
+                    passphrase: None,
+                })
+                .unwrap();
+            wait_for_view(&worker, |state| state.recovery_verification.is_some()).await;
             {
                 let state = worker.state.lock().unwrap();
                 let outcome = state.recovery_verification.as_ref().unwrap();
-                assert!(outcome.ok);
-                assert_eq!(outcome.message, "Verification on 4");
+                assert!(!state.recovery_verification_running);
+                assert!(!outcome.ok);
+                assert_eq!(outcome.message, "invalid recovery card or passphrase");
             }
+            host.generation.store(4, Ordering::Release);
+            wait_for_snapshot(&worker, "4").await;
+            assert_idle(&worker);
 
             let _held = start_feature(&worker, &mut started, Feature::Backup).await;
             let (done, closed) = oneshot::channel();

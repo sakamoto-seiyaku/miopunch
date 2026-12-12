@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify MioCube manifests, local tests, and cross-environment scenarios."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import json
@@ -34,6 +35,7 @@ NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
 NATIVE_MANIFEST = "tools/native/Cargo.toml"
 DEFAULT_RUST_TEST_STACK = "16777216"
 INTEGRATION_TIMEOUT = 600
+REPLICA_TARGETS = {"admission_it", "management_it", "transport_it"}
 NAT_LAB_TIMEOUT = 300
 DEFAULT_LAB_IMAGE = "miopunch-nat61-lab:bookworm"
 L3_NAT_CASES = ("nat3-auto", "fixed-auto", "fixed-blocked", "standby-retry", "random-auto",
@@ -186,10 +188,16 @@ def integration_suites(all_targets):
     if not all_targets:
         tests = [path for path in tests if path.name.endswith("_it.rs")] or tests
     rtc_targets = set(discover_rtc_probe_tests(ROOT))
-    regular, rtc = [], []
+    groups = {}
     for path in tests:
-        (rtc if path.stem in rtc_targets else regular).extend(["--test", path.stem])
-    return regular, rtc
+        # The default dev-dependency hooks do not include replica fault injection.
+        features = []
+        if path.stem in rtc_targets:
+            features.append("rtc-probe")
+        if path.stem in REPLICA_TARGETS:
+            features.append("replica-test-hooks")
+        groups.setdefault(tuple(features), []).append(path.stem)
+    return groups
 
 
 def integration_shards(suite, binary, output, cli):
@@ -229,10 +237,29 @@ def run_shard(name, binary, tests, logs, cli):
     if step["exit"] == 124:
         step["timeoutSeconds"] = INTEGRATION_TIMEOUT
     lines = stdout.read_text(errors="replace").splitlines() if stdout.is_file() else []
-    failed = [line.removeprefix("test ").removesuffix(" ... FAILED") for line in lines
-              if line.startswith("test ") and line.endswith(" ... FAILED")]
+    # A successful process and aggregate summary cannot account for individual tests.
+    reported = Counter()
+    failed, ignored = [], []
+    for line in lines:
+        if not line.startswith("test "):
+            continue
+        test, _, status = line[5:].partition(" ... ")
+        if status == "FAILED":
+            failed.append(test)
+        elif status == "ignored" or status.startswith("ignored, "):
+            ignored.append(test)
+        elif status != "ok":
+            continue
+        reported[test] += 1
+    expected = Counter(tests)
+    missing = list((expected - reported).elements())
+    unexpected = list((reported - expected).elements())
+    if failed or missing or unexpected:
+        step.update(passed=False, exit=step["exit"] or 1)
     summary = next((line for line in reversed(lines) if line.startswith("test result: ")), "")
-    return step | {"summary": summary, "failedTests": failed, "stdout": str(stdout), "stderr": str(stderr)}
+    return step | {"summary": summary, "failedTests": failed, "ignoredTests": ignored,
+                   "missingTests": missing, "unexpectedTests": unexpected,
+                   "stdout": str(stdout), "stderr": str(stderr)}
 
 
 def l2(args):
@@ -240,8 +267,8 @@ def l2(args):
     if not check_manifests()[0]:
         return 1
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
-    regular, rtc = integration_suites(args.all_targets)
-    require(regular or rtc, "No integration suites found in tests/")
+    groups = integration_suites(args.all_targets)
+    require(groups, "No integration suites found in tests/")
     with ExitStack() as active:
         output = allocate_receipt_directory(label="verify-l2", active=active)
         output.mkdir(exist_ok=True)
@@ -250,20 +277,23 @@ def l2(args):
         steps = [timed("browser-wasm", lambda: browser_package(args, "--if-needed", output / "browser-wasm"))]
         binaries = []
 
-        def build(label, selection, features):
+        def build(label, suites, features):
             # Each feature graph emits its own CLI at the same mutable Cargo path.
             cli = pins / label / "miocube"
-            workers = build_executables(args, output / label, "test",
-                                        ["--no-run", *features, *selection],
-                                        "test", selection[1::2], pins / label, cli=cli)
+            selection = ["--no-run"]
+            if features:
+                selection.extend(["--features", ",".join(features)])
+            for suite in suites:
+                selection.extend(["--test", suite])
+            workers = build_executables(args, output / label, "test", selection,
+                                        "test", suites, pins / label, cli=cli)
             binaries.extend((suite, binary, cli) for suite, binary in workers.items())
             return 0
 
-        # Integration fixtures enable scoped fault hooks via dev-dependencies; RTC adds its own feature.
-        for label, selection, features in (("regular", regular, ()),
-                                           ("rtc", rtc, ("--features", "rtc-probe"))):
-            if selection:
-                steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
+        labels = {"rtc-probe": "rtc", "replica-test-hooks": "replica"}
+        for features, suites in groups.items():
+            label = "-".join(labels[feature] for feature in features) or "regular"
+            steps.append(timed(f"build-{label}", lambda: build(label, suites, features)))
 
         shards = []
         for suite, binary, cli in binaries:
@@ -283,23 +313,19 @@ def l2(args):
             futures = [pool.submit(run_shard, *shard) for shard in sorted(shards, key=lambda shard: -len(shard[2]))]
             for future in as_completed(futures):
                 step = future.result()
-                status = step["summary"] or f"exit {step['exit']}"
+                status = step["summary"] if step["passed"] and step["summary"] else f"exit {step['exit']}"
                 print(f"{step['name']}: {status} ({step['seconds']:.1f}s)", flush=True)
                 if not step["passed"]:
                     for name in step["failedTests"]:
                         print(f"  FAILED: {name}")
+                    for name in step["missingTests"]:
+                        print(f"  MISSING: {name}")
+                    for name in step["unexpectedTests"]:
+                        print(f"  UNEXPECTED: {name}")
                     print(f"  Logs: {step['stdout']}, {step['stderr']}", flush=True)
             steps.extend(future.result() for future in futures)
         sweep_seconds = round(time.monotonic() - sweep_started, 3)
 
-        offline = timed("offline-replica", lambda: cargo_run(
-            args, "test", ["--features", "replica-test-hooks", "--test", "management_it"],
-            label="verify-l2-offline-replica", output=output / "offline-replica",
-            test_args=["offline_replica", "--test-threads=6"], timeout=INTEGRATION_TIMEOUT,
-        ))
-        if offline["exit"] == 124:
-            offline["timeoutSeconds"] = INTEGRATION_TIMEOUT
-        steps.append(offline)
         code = next((step["exit"] for step in steps if not step["passed"]), 0)
         receipt = output / "receipt.json"
         receipt.write_text(json.dumps({
@@ -773,8 +799,17 @@ def browser_admission(native, browser, directory, relay_url):
     require(reopened["cursor"] != expired["cursor"] and reopened["status"]["stage"] == "GuestExpired"
             and reopened["status"]["id"] == active["status"]["id"],
             "reopened guest did not start a fresh observation lease with current expiry")
+
+    browser.call("open_file_host", actor="page")
+    lifecycle = browser.call("page_lifecycle", actor="page", args=[json.loads(config)])
+    require(lifecycle["id"] and lifecycle["id"] == lifecycle["acquired"] == lifecycle["reopened"],
+            "second tab or same-page reopen changed the saved identity")
+    # Lose the live page without explicit close, independently of the close test.
+    require(browser.call("reopen_file_task_view", actor="page") == lifecycle["id"],
+            "page loss did not release and restore the saved identity")
     cleanup = browser.call("close", actor="runner")["cleanup"]
-    require(cleanup == [{"actor": name, "closed": True} for name in ("joiner", "mover", "target", "renamer", "guest")],
+    profiles = ("joiner", "mover", "target", "renamer", "guest", "page")
+    require(cleanup == [{"actor": name, "closed": True} for name in profiles],
             "Chromium did not close all browser profiles")
     native.call("stop")
     return opened["browserVersion"]
@@ -808,8 +843,8 @@ def browser_e2e(args, driver, output, pins, package):
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
                 version = browser_admission(native, browser, directory, relay_url)
-    print(f"Chromium {version}: native admission, management/service sync, PONG, file receipts, file migration, revocation "
-          "and guest expiry observation passed",
+    print(f"Chromium {version}: native admission, management/service sync, PONG, file receipts, file migration, revocation, "
+          "guest expiry, same-page close/reopen and page loss passed",
           file=sys.stderr)
     return 0
 

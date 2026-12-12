@@ -249,6 +249,7 @@ fn confirms_entry(stage: &Stage) -> bool {
         stage,
         Stage::New
             | Stage::Recovery
+            | Stage::RestoringAuthorization
             | Stage::Pairing
             | Stage::Contacting
             | Stage::AwaitingApproval

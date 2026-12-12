@@ -25,67 +25,65 @@ fn reserve_worker() -> ApiResult<tokio::sync::SemaphorePermit<'static>> {
     })
 }
 
-pub(super) async fn verify_card(
-    card_text: &str,
-    passphrase: Option<RecoveryPassphrase>,
-) -> ApiResult {
-    let network_id = verified_card_network(card_text.to_owned().into(), passphrase).await?;
-    Ok(Response::RecoveryCardVerified { network_id })
+const RECOVERY_CARD_INPUT_LIMIT: usize = 16 * 1024;
+
+fn check_card_size(bytes: usize) -> ApiResult<()> {
+    if bytes > RECOVERY_CARD_INPUT_LIMIT {
+        return Err(invalid("recovery card input is too large"));
+    }
+    Ok(())
 }
 
-async fn verified_card_network(
+/// Verify caller-owned text offline. Only the public identity leaves the worker.
+/// A missing passphrase explicitly selects a paper card, never a fallback.
+pub async fn verify_recovery_card(
     text: LocalApiSecret,
     passphrase: Option<RecoveryPassphrase>,
 ) -> ApiResult<NetworkId> {
+    check_card_size(text.len())?;
     let worker = passphrase.as_ref().map(|_| reserve_worker()).transpose()?;
-    let card = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _worker = worker;
-        match passphrase {
+        let card = match passphrase {
             Some(passphrase) => RecoveryCard::import_encrypted(&text, &passphrase),
             None => RecoveryCard::import_paper(&text, PlaintextPaperConfirmation::Confirmed),
         }
+        .map_err(|_| invalid("invalid recovery card or passphrase"))?;
+        Ok(network_id(card.anchor()))
     })
     .await
     .map_err(|_| error(Code::Internal, "recovery card verification worker stopped"))?
-    .map_err(|_| invalid("invalid recovery card or passphrase"))?;
-    Ok(network_id(card.anchor()))
 }
 
-pub async fn verify_host_recovery_card(
-    payload: LocalApiSecret,
-    passphrase: Option<RecoveryPassphrase>,
-) -> VerifyRecoveryOutcome {
-    let result = if payload.len() <= RECOVERY_CARD_INPUT_LIMIT {
-        verified_card_network(payload, passphrase).await
-    } else {
-        Err(invalid("recovery card input is too large"))
-    };
-    match result {
-        Ok(network_id) => VerifyRecoveryOutcome {
-            ok: true,
-            network_id: Some(network_id),
-            message: "恢复卡验证通过。".into(),
-        },
-        Err(Failure(_, message)) => VerifyRecoveryOutcome {
-            ok: false,
-            network_id: None,
-            message,
-        },
-    }
-}
-
-const RECOVERY_CARD_INPUT_LIMIT: usize = 16 * 1024;
-
-/// Resolve a path only in the user process, never in the service RPC handler.
-pub async fn read_recovery_card_input(input: LocalApiSecret) -> ApiResult<LocalApiSecret> {
-    let text = input.trim();
-    if text.starts_with('{') || text.starts_with("miocube-recovery") {
-        return Ok(input);
-    }
+/// Read only an explicitly selected file. Pasted input is never a path.
+pub async fn read_recovery_card_file(path: PathBuf) -> ApiResult<LocalApiSecret> {
     tokio::task::spawn_blocking(move || {
         use io::Read as _;
         let unavailable = || invalid("could not read the selected recovery card");
-        let file = std::fs::File::open(input.trim()).map_err(|_| unavailable())?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Opening a FIFO must not block the reader before the handle check.
+            options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+        }
+        #[cfg(windows)]
+        if !fs::metadata(&path).map_err(|_| unavailable())?.is_file() {
+            return Err(unavailable());
+        }
+        let file = options.open(path).map_err(|_| unavailable())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+
+            // SAFETY: the file owns the live handle for this call.
+            if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+                return Err(unavailable());
+            }
+        }
         if !file.metadata().map_err(|_| unavailable())?.is_file() {
             return Err(unavailable());
         }
@@ -93,9 +91,7 @@ pub async fn read_recovery_card_input(input: LocalApiSecret) -> ApiResult<LocalA
         file.take((RECOVERY_CARD_INPUT_LIMIT + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| unavailable())?;
-        if bytes.len() > RECOVERY_CARD_INPUT_LIMIT {
-            return Err(invalid("recovery card input is too large"));
-        }
+        check_card_size(bytes.len())?;
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid("invalid recovery card text"))?;
         Ok(text.to_owned().into())

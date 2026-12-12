@@ -28,12 +28,13 @@ use tokio_util::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+use crate::manual_admission::AdmissionStage;
 use crate::{
     local_frame::{
         self, ConnectionLeaseGuard, FrameFault as IpcError, FrameKind, FrameLimit, FrameReader,
         MAX_FRAME_BYTES, WRITE_TIMEOUT, is_clean_eof, write_json_frame_with_timeout,
     },
-    manual_admission::AdmissionStage,
     native_client::{ClientError, ClientStatus, MembershipStage, NativeClient, ViewScope},
     native_pairing::NativePairing,
     resources::ContactClass,
@@ -42,6 +43,7 @@ use crate::{
 mod commands;
 pub(crate) use commands::call_virtual_network;
 mod secrets;
+pub use secrets::{read_recovery_card_file, verify_recovery_card};
 mod streams;
 #[cfg(windows)]
 pub(crate) use streams::sweep_file_staging;
@@ -58,10 +60,7 @@ pub mod host_features {
         start_host_forward, stop_host_forward,
     };
     pub use super::commands::{read_host_features, run_host_netcheck};
-    pub use super::secrets::{
-        export_host_backup, prepare_host_backup, read_recovery_card_input, save_host_backup,
-        verify_host_recovery_card,
-    };
+    pub use super::secrets::{export_host_backup, prepare_host_backup, save_host_backup};
 
     use super::*;
     use miocube_types::host_ipc::{
@@ -371,6 +370,10 @@ pub struct LocalApiError(Code, String);
 pub(crate) use LocalApiError as Failure;
 
 impl LocalApiError {
+    pub fn code(&self) -> LocalApiErrorCode {
+        self.0
+    }
+
     pub fn new(code: LocalApiErrorCode, message: impl Into<String>) -> Self {
         Self(code, message.into())
     }
@@ -531,7 +534,6 @@ impl LocalControl {
             | Request::BackupImport { .. }
             | Request::RecoveryCardExport { .. }
             | Request::RecoveryCardExportPaper { .. }
-            | Request::RecoveryCardVerify { .. }
             | Request::LeaveNetwork { .. }
             | Request::ReapplyAfterRemoval
             | Request::AdminAction { .. }
@@ -983,7 +985,7 @@ impl LocalApiServer {
                     Stage::Removed
                 }
                 MembershipStage::Rejected => Stage::Rejected,
-                _ if !membership.replacement_ready => Stage::RecoveryRequired,
+                MembershipStage::RestoringAuthorization => Stage::RestoringAuthorization,
                 MembershipStage::Contacting => Stage::Contacting,
                 MembershipStage::AwaitingApproval => {
                     snapshot
@@ -1004,9 +1006,7 @@ impl LocalApiServer {
                 }
                 MembershipStage::Guest(_) | MembershipStage::Ready => Stage::Running,
             };
-            if snapshot.stage == Stage::Running
-                && matches!(snapshot.guest_phase, None | Some(GuestPhase::Active))
-            {
+            if snapshot.stage == Stage::Running && membership.view.stage.is_ready() {
                 snapshot.active_services = commands::active_services(&active.client).await;
             }
         }
@@ -1700,16 +1700,7 @@ pub(crate) async fn start_node_work(active: LocalApiLiveClient) {
 }
 
 async fn generation_work(active: Active) {
-    let status = tokio::select! {
-        biased;
-        _ = active.cancel.cancelled() => return,
-        status = active.client.status() => status,
-    };
-    if !status.replacement_ready {
-        secrets::qualify_restored(active.clone()).await;
-    } else {
-        drive_admission(&active).await;
-    }
+    drive_admission(&active).await;
     sync_member_services(active).await;
 }
 
@@ -1725,10 +1716,7 @@ async fn sync_member_services(Active { client, cancel }: Active) {
         }
 
         let notify = client.runtime().service_sync_notify();
-        if status.admission == AdmissionStage::Complete
-            && status.recovery_saved
-            && status.replacement_ready
-        {
+        if status.member_ready() {
             let runtime = client.runtime();
             let prepare = async {
                 if runtime.files.has_external_backend()
@@ -1849,7 +1837,8 @@ async fn member_sync_runs_later_peers_while_one_peer_is_stalled() {
     .unwrap();
 }
 
-async fn drive_admission(Active { client, cancel }: &Active) {
+async fn drive_admission(active: &Active) {
+    let Active { client, cancel } = active;
     // The host can stay up through an approval round. Retrying waits between
     // attempts and stops at terminal admission state or runtime retirement.
     loop {
@@ -1858,30 +1847,33 @@ async fn drive_admission(Active { client, cancel }: &Active) {
             _ = cancel.cancelled() => break,
             state = client.membership_status() => state,
         };
-        let Ok((status, guest)) = read else {
+        let Ok((status, _, stage)) = read else {
             break;
         };
-        if let Some(guest) = guest {
-            if guest.phase != GuestPhase::Pending {
+        match stage {
+            MembershipStage::RestoringAuthorization => {
+                secrets::qualify_restored(active.clone()).await;
                 break;
             }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                result = client.redeem_guest() => if result.is_ok() { break; },
+            MembershipStage::Guest(GuestPhase::Pending) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    result = client.redeem_guest() => if result.is_ok() { break; },
+                }
             }
-        } else if status.admission_attempt.is_none()
-            || status.manual_rejected
-            || status.membership_ended
-            || status.admission == AdmissionStage::Complete
-        {
-            break;
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = client.continue_admission(false) => {},
+            MembershipStage::Contacting
+            | MembershipStage::AwaitingApproval
+            | MembershipStage::Joining
+                if status.admission_attempt.is_some() =>
+            {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = client.continue_admission(false) => {},
+                }
             }
+            _ => break,
         }
         tokio::select! {
             biased;

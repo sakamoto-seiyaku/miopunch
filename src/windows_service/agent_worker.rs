@@ -13,9 +13,9 @@
 //!   subsystems (`spawn_capture_pipeline`, `start_host_audio_with_sink`,
 //!   `InputDesktopBinder`, `WindowsInput`) with `DesktopSwitchPolicy::service_agent()`
 //!   so UAC/Winlogon/lockscreen transitions keep capturing and injecting.
-//! - On exit (Service `Shutdown`, pipe EOF, error, or cancellation), always
-//!   stops the active stream, restores display mode & host audio mute, and
-//!   releases all held `DesktopInput` / `DesktopStream` keys and buttons.
+//! - On exit, releases held input and restores host audio mute. The physical
+//!   worker retains exclusive capture through display restoration, even if the
+//!   IPC wait times out.
 
 use std::{
     collections::VecDeque,
@@ -31,7 +31,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::watch,
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,7 @@ use super::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const CAPTURE_RETIRE_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_START_CANCEL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_DESKTOP_P0_OPS: usize = 128;
 const MAX_QUEUED_DESKTOP_RELEASE_OPS: usize = 32;
@@ -114,8 +115,8 @@ pub trait AgentStreamHandle: Send + 'static {
         Box::pin(std::future::pending())
     }
 
-    /// Cancels and awaits full teardown (restoring display mode & host audio mute).
-    fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Releases input and audio, reporting capture that is still retiring.
+    fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 }
 
 /// Cloneable helper passed into [`AgentBackend`] implementations so they can
@@ -331,9 +332,73 @@ pub trait AgentBackend: Send + Sync + 'static {
     fn on_exclude_pid_changed(&self, _pid: Option<u32>) {}
 }
 
-#[cfg(any(windows, test))]
-async fn wait_for_capture_worker(
-    worker_done: &mut Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+pub(crate) type CaptureDone = oneshot::Receiver<io::Result<()>>;
+
+/// Only the physical worker owns the permit. Neither dropping its observer
+/// nor aborting the task waiting for readiness can release the display.
+pub(crate) struct CaptureLease {
+    permit: OwnedSemaphorePermit,
+    done: oneshot::Sender<io::Result<()>>,
+}
+
+impl CaptureLease {
+    pub(crate) fn acquire(slot: &Arc<Semaphore>) -> io::Result<(Self, CaptureDone)> {
+        let permit = slot.clone().try_acquire_owned().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "desktop capture is active or still retiring; retry later",
+            )
+        })?;
+        let (done, receiver) = oneshot::channel();
+        Ok((Self { permit, done }, receiver))
+    }
+
+    pub(crate) fn run(self, worker: impl FnOnce() -> io::Result<()>) {
+        // All worker locals (including the display controller on early
+        // returns/unwind) must be gone before anyone can observe completion.
+        let result = worker();
+        drop(self.permit);
+        let _ = self.done.send(result);
+    }
+}
+
+fn retirement_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "desktop capture shutdown timed out; worker is still retiring",
+    )
+}
+
+pub(crate) async fn wait_for_capture_retirement(done: CaptureDone) -> io::Result<()> {
+    timeout(CAPTURE_RETIRE_TIMEOUT, done)
+        .await
+        .map_err(|_| retirement_timeout())?
+        .map_err(|_| io::Error::other("desktop capture worker panicked"))?
+}
+
+pub(crate) async fn await_capture_ready<T>(
+    cancel: &CancellationToken,
+    ready: oneshot::Receiver<T>,
+    done: CaptureDone,
+) -> io::Result<(T, CaptureDone)> {
+    let error = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => io::Error::new(
+            io::ErrorKind::Interrupted,
+            "desktop stream startup cancelled",
+        ),
+        result = ready => match result {
+            Ok(info) => return Ok((info, done)),
+            Err(_) => io::Error::other("desktop capture worker exited before ready"),
+        },
+    };
+    cancel.cancel();
+    wait_for_capture_retirement(done).await?;
+    Err(error)
+}
+
+pub(super) async fn wait_for_capture_worker(
+    worker_done: &mut Option<CaptureDone>,
 ) -> io::Result<()> {
     let result = worker_done
         .as_mut()
@@ -390,7 +455,12 @@ impl RetiredCapture {
                 result: Err(InputFailure::new("schedule stream input release", error)),
             });
         }
-        self.handle.shutdown().await;
+        if let Err(error) = self.handle.shutdown().await {
+            self.egress.send_p0_control(ControlMessage::StreamFailed {
+                stream_id,
+                message: error.to_string(),
+            });
+        }
     }
 }
 
@@ -619,6 +689,16 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
                 };
                 match result {
                     Ok(Ok(handle)) => handle,
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::TimedOut => {
+                        self.events
+                            .send_stream_failed(stream.stream_id, err.to_string());
+                        return;
+                    }
+                    Err(err) if err.is_cancelled() => {
+                        self.events
+                            .send_stream_failed(stream.stream_id, retirement_timeout().to_string());
+                        return;
+                    }
                     _ => return,
                 }
             }
@@ -1539,10 +1619,8 @@ where
         }
     }
 
-    // Unconditional cleanup on every exit path: await any in-flight startup
-    // task so it cannot orphan DXGI/display/audio state, stop active stream
-    // (restoring display mode + host audio mute), release all held DesktopInput
-    // keys and buttons, and finish the single-writer egress task cleanly.
+    // Stop input and audio even when capture outlives the bounded IPC wait.
+    // The capture thread retains exclusive ownership through restoration.
     stream.stop().await;
     desktop_ops.shutdown().await;
     session_cancel.cancel();
@@ -1572,7 +1650,6 @@ mod windows_backend {
         DesktopCapture,
         desktop_switch::{DesktopSwitchPolicy, InputDesktopBinder},
     };
-    use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
     use crate::{
@@ -1595,8 +1672,8 @@ mod windows_backend {
 
     use super::{
         AgentBackend, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
-        AgentStreamStartRequest, InputFailure, desktop_changed, held_input_eq, input_status,
-        wait_for_capture_worker,
+        AgentStreamStartRequest, CaptureDone, InputFailure, await_capture_ready, desktop_changed,
+        held_input_eq, input_status, wait_for_capture_retirement, wait_for_capture_worker,
     };
 
     const MAX_QUEUED_STREAM_INPUTS: usize = 512;
@@ -1995,7 +2072,7 @@ mod windows_backend {
         input_thread: Option<JoinHandle<()>>,
         audio_worker: Option<HostAudioWorker>,
         forward_task: Option<tokio::task::JoinHandle<()>>,
-        worker_done: Option<oneshot::Receiver<io::Result<()>>>,
+        worker_done: Option<CaptureDone>,
     }
 
     impl AgentStreamHandle for WindowsAgentStreamHandle {
@@ -2045,7 +2122,7 @@ mod windows_backend {
             Box::pin(wait_for_capture_worker(&mut self.worker_done))
         }
 
-        fn shutdown(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        fn shutdown(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
             Box::pin(async move {
                 self.cancel.cancel();
                 self.stop_input_worker();
@@ -2056,15 +2133,16 @@ mod windows_backend {
                 if let Some(task) = self.forward_task.take() {
                     let _ = task.await;
                 }
-                if let Some(worker_done) = self.worker_done.take() {
-                    let _ = worker_done.await;
-                }
                 if let Some(handle) = self.input_thread.take() {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = handle.join();
                     })
                     .await;
                 }
+                if let Some(done) = self.worker_done.take() {
+                    wait_for_capture_retirement(done).await?;
+                }
+                Ok(())
             })
         }
     }
@@ -2083,6 +2161,7 @@ mod windows_backend {
 
     impl Drop for WindowsAgentStreamHandle {
         fn drop(&mut self) {
+            self.cancel.cancel();
             self.stop_input_worker();
         }
     }
@@ -2108,6 +2187,7 @@ mod windows_backend {
                 let open_backend = Arc::clone(&backend);
                 let desktop_policy = self.desktop_policy;
                 let stream_cancel = req.cancel.child_token();
+                let stop_on_abort = stream_cancel.clone().drop_guard();
 
                 let SpawnedCapturePipeline {
                     ready,
@@ -2130,44 +2210,12 @@ mod windows_backend {
                         media_backlog_resets: Arc::clone(&req.media_backlog_resets),
                         settings_rx: req.settings_rx,
                         telemetry: CaptureTelemetry::Remote(req.telemetry_rx),
-                        lease: None,
+                        session_lease: None,
                     },
                 )?;
 
-                let (topology, capture) = tokio::select! {
-                    _ = stream_cancel.cancelled() => {
-                        stream_cancel.cancel();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            worker_done,
-                        )
-                        .await;
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "desktop stream startup cancelled",
-                        ));
-                    }
-                    ready_res = ready => {
-                        match ready_res {
-                            Ok(info) => info,
-                            Err(_) => {
-                                stream_cancel.cancel();
-                                let err = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
-                                    worker_done,
-                                )
-                                .await
-                                {
-                                    Ok(Ok(Err(err))) => err,
-                                    _ => io::Error::other(
-                                        "desktop capture worker exited before ready",
-                                    ),
-                                };
-                                return Err(err);
-                            }
-                        }
-                    }
-                };
+                let ((topology, capture), worker_done) =
+                    await_capture_ready(&stream_cancel, ready, worker_done).await?;
 
                 let events = AgentDesktopEvents::new(req.egress.clone());
                 let audio_sink = AgentAudioSink {
@@ -2256,9 +2304,7 @@ mod windows_backend {
                         stream_cancel.cancel();
                         audio_worker.cancel_now();
                         audio_worker.stop_async().await;
-                        let _ =
-                            tokio::time::timeout(std::time::Duration::from_secs(3), worker_done)
-                                .await;
+                        wait_for_capture_retirement(worker_done).await?;
                         return Err(err);
                     }
                 };
@@ -2339,7 +2385,7 @@ mod windows_backend {
                 });
 
                 Ok(Box::new(WindowsAgentStreamHandle {
-                    cancel: stream_cancel,
+                    cancel: stop_on_abort.disarm(),
                     input_fence,
                     input_queue,
                     input_thread: Some(input_thread),
@@ -2616,8 +2662,11 @@ mod capture_exit_tests {
             Box::pin(wait_for_capture_worker(&mut self.done))
         }
 
-        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-            Box::pin(async move { self.stopped.store(true, Ordering::Release) })
+        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
+            Box::pin(async move {
+                self.stopped.store(true, Ordering::Release);
+                Ok(())
+            })
         }
     }
 

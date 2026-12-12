@@ -1,8 +1,8 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     future::poll_fn,
     hash::Hash,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker, ready},
 };
@@ -40,6 +40,7 @@ use super::{
         AddrMap, CustomMappedAddr, EndpointIdMappedAddr, MappedAddr, MultipathMappedAddr,
         RelayMappedAddr,
     },
+    network::NetworkChange,
     transports::{self, custom::CustomPathQualification},
 };
 use crate::{
@@ -98,6 +99,7 @@ pub(crate) struct MappedAddrs {
 }
 
 impl MappedAddrs {
+    #[cfg(not(wasm_browser))]
     pub(crate) fn custom_network_path_is_current(
         &self,
         address: &CustomAddr,
@@ -266,34 +268,6 @@ fn to_transport_addr(
             }
         }
         MultipathMappedAddr::Ip(addr) => Some(transports::Addr::from(addr)),
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct NetworkChange {
-    is_major: bool,
-    families: [bool; 2],
-    unaffected_ips: Option<Arc<HashSet<IpAddr>>>,
-}
-
-impl NetworkChange {
-    fn merge(&mut self, newer: Self) {
-        self.is_major |= newer.is_major;
-        for (pending, new) in self.families.iter_mut().zip(newer.families) {
-            *pending |= new;
-        }
-        // An IP is unaffected only if every coalesced change kept it intact.
-        // None means there is no reliable per-IP exemption.
-        self.unaffected_ips =
-            self.unaffected_ips
-                .take()
-                .zip(newer.unaffected_ips)
-                .map(|(mut old, new)| {
-                    if !Arc::ptr_eq(&old, &new) {
-                        Arc::make_mut(&mut old).retain(|ip| new.contains(ip));
-                    }
-                    old
-                });
     }
 }
 
@@ -475,17 +449,7 @@ impl RemoteMap {
         }
     }
 
-    pub(super) fn on_network_change(
-        &mut self,
-        is_major: bool,
-        families: [bool; 2],
-        unaffected_ips: Option<Arc<std::collections::HashSet<std::net::IpAddr>>>,
-    ) {
-        let change = NetworkChange {
-            is_major,
-            families,
-            unaffected_ips,
-        };
+    pub(super) fn on_network_change(&self, change: &NetworkChange) {
         for pending in self.tasks.network_changes.values() {
             pending.publish(change.clone());
         }
@@ -616,7 +580,12 @@ pub(crate) enum Source {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, pin::Pin, time::Duration};
+    use std::{
+        collections::HashSet,
+        net::{IpAddr, SocketAddr},
+        pin::Pin,
+        time::Duration,
+    };
 
     use bytes::Bytes;
     use futures_util::StreamExt;

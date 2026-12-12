@@ -34,12 +34,15 @@ pub struct StageFacts {
     pub holds_genesis: bool,
     pub recovery_saved: bool,
     pub manual_rejected: bool,
+    /// The restored identity has no committed current-peer receipt yet.
+    pub replacement_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MembershipStage {
     Guest(GuestPhase),
     Removed,
+    RestoringAuthorization,
     RecoveryRequired,
     Rejected,
     Contacting,
@@ -48,27 +51,54 @@ pub enum MembershipStage {
     Ready,
 }
 
+impl MembershipStage {
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready | Self::Guest(GuestPhase::Active))
+    }
+
+    /// The SDK and browser expose delivery details separately in admission_attempt.
+    pub fn client_label(self) -> &'static str {
+        match self {
+            Self::Guest(GuestPhase::Pending) => "GuestPending",
+            Self::Guest(GuestPhase::Active) => "GuestActive",
+            Self::Guest(GuestPhase::Ended) => "GuestEnded",
+            Self::Guest(GuestPhase::Expired) => "GuestExpired",
+            Self::Removed => "Removed",
+            Self::Rejected => "Rejected",
+            Self::RestoringAuthorization => "RestoringAuthorization",
+            Self::RecoveryRequired => "AwaitingRecoverySave",
+            Self::Contacting | Self::AwaitingApproval => "AwaitingApproval",
+            Self::Joining => "PendingMaterials",
+            Self::Ready => "Complete",
+        }
+    }
+}
+
 impl StageFacts {
     pub fn stage(self) -> MembershipStage {
         use MembershipStage::*;
-        // A scoped guest has its own lifecycle, including after expiry.
-        if let Some(guest) = self.guest {
+        if let Some(guest @ (GuestPhase::Ended | GuestPhase::Expired)) = self.guest {
             return Guest(guest);
         }
         if self.membership_ended {
             return Removed;
         }
-        if self.admission == ManualJoinPhase::Complete && self.holds_genesis && !self.recovery_saved
-        {
-            return RecoveryRequired;
-        }
         if self.manual_rejected {
             return Rejected;
+        }
+        if self.replacement_pending {
+            return RestoringAuthorization;
+        }
+        if let Some(guest) = self.guest {
+            return Guest(guest);
         }
         match self.admission {
             ManualJoinPhase::Contacting => Contacting,
             ManualJoinPhase::AwaitingApproval => AwaitingApproval,
             ManualJoinPhase::Joining => Joining,
+            ManualJoinPhase::Complete if self.holds_genesis && !self.recovery_saved => {
+                RecoveryRequired
+            }
             ManualJoinPhase::Complete => Ready,
         }
     }
@@ -186,39 +216,119 @@ mod tests {
         holds_genesis: false,
         recovery_saved: true,
         manual_rejected: false,
+        replacement_pending: false,
     };
 
     #[test]
-    fn terminal_states_win_over_recovery_and_stale_attempts() {
-        let recovery = StageFacts {
+    fn only_a_ready_administrator_sees_the_saved_request() {
+        use MembershipStage::*;
+        let local = SigningKey::generate().verifying_key();
+        let applicant = SigningKey::generate().verifying_key();
+        let restoring = StageFacts {
             holds_genesis: true,
-            recovery_saved: false,
-            manual_rejected: true,
+            replacement_pending: true,
             ..READY
         };
-        assert_eq!(recovery.stage(), MembershipStage::RecoveryRequired);
-        let removed = StageFacts {
-            membership_ended: true,
-            ..recovery
-        };
-        assert_eq!(removed.stage(), MembershipStage::Removed);
-        let non_creator = StageFacts {
+        let unsaved = StageFacts {
             recovery_saved: false,
-            ..READY
+            ..restoring
         };
-        assert_eq!(non_creator.stage(), MembershipStage::Ready);
-        for guest in [GuestPhase::Ended, GuestPhase::Expired] {
-            let facts = StageFacts {
-                guest: Some(guest),
-                ..removed
+        let check = |stage: StageFacts, expected| {
+            for scope in [
+                ViewScope::Host,
+                ViewScope::PendingAdmissions,
+                ViewScope::Members,
+            ] {
+                let view = MembershipView::project(
+                    MembershipFacts {
+                        cursor: 7,
+                        local,
+                        stage,
+                        members: &[(local, Access::manage())],
+                        pending_admissions: [(applicant, [1; 16])],
+                        admission_display_names: &DeviceNames::default(),
+                    },
+                    scope,
+                );
+                assert_eq!(view.stage, expected, "{stage:?}");
+                assert!(view.administrator);
+                if expected == Ready && scope != ViewScope::Members {
+                    assert_eq!(view.pending_admissions.len(), 1);
+                    assert_eq!(view.pending_admissions[0].applicant, applicant);
+                    assert_eq!(view.pending_admissions[0].request_id, [1; 16]);
+                } else {
+                    assert!(view.pending_admissions.is_empty());
+                }
+            }
+        };
+        check(restoring, RestoringAuthorization);
+        check(unsaved, RestoringAuthorization);
+        check(
+            StageFacts {
+                holds_genesis: true,
+                ..READY
+            },
+            Ready,
+        );
+        check(
+            StageFacts {
+                replacement_pending: false,
+                ..unsaved
+            },
+            RecoveryRequired,
+        );
+        check(
+            StageFacts {
+                recovery_saved: false,
+                ..READY
+            },
+            Ready,
+        );
+        for replacement_pending in [false, true] {
+            let rejected = StageFacts {
+                replacement_pending,
+                manual_rejected: true,
+                ..unsaved
             };
-            assert_eq!(facts.stage(), MembershipStage::Guest(guest));
+            check(rejected, Rejected);
+            check(
+                StageFacts {
+                    admission: ManualJoinPhase::AwaitingApproval,
+                    ..rejected
+                },
+                Rejected,
+            );
+            let removed = StageFacts {
+                membership_ended: true,
+                ..rejected
+            };
+            check(removed, Removed);
+            for phase in [GuestPhase::Ended, GuestPhase::Expired] {
+                check(
+                    StageFacts {
+                        guest: Some(phase),
+                        ..removed
+                    },
+                    Guest(phase),
+                );
+            }
         }
-        let rejected = StageFacts {
-            admission: ManualJoinPhase::AwaitingApproval,
-            ..recovery
-        };
-        assert_eq!(rejected.stage(), MembershipStage::Rejected);
+        for phase in [GuestPhase::Pending, GuestPhase::Active] {
+            check(
+                StageFacts {
+                    guest: Some(phase),
+                    ..restoring
+                },
+                RestoringAuthorization,
+            );
+            check(
+                StageFacts {
+                    guest: Some(phase),
+                    ..READY
+                },
+                Guest(phase),
+            );
+        }
     }
 
     #[test]

@@ -3022,6 +3022,111 @@ async fn guest_provider_and_member(
     Ok((Arc::new(client), member))
 }
 
+#[tokio::test]
+async fn companion_only_shows_pending_applicants_after_replacement_qualification()
+-> Result<(), ClientError> {
+    use crate::{
+        manual_admission::AdmissionStage, native_network::NativeNetwork, resources::ResourceConfig,
+    };
+    use std::net::Ipv4Addr;
+
+    async fn snapshot(control: &UserControlClient, stage: ServiceNodeStage) -> ServiceUiSnapshot {
+        let UserControlResponse::UiSnapshot { snapshot } = control
+            .call(UserControlRequest::GetUiSnapshot)
+            .await
+            .unwrap()
+        else {
+            panic!("expected UI snapshot");
+        };
+        assert_eq!(snapshot.stage, stage);
+        if stage != ServiceNodeStage::Ready {
+            assert!(snapshot.requests.is_empty());
+            assert!(snapshot.runtime.features.is_none());
+        }
+        *snapshot
+    }
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path();
+    let (source, peer) = guest_provider_and_member(base).await?;
+    let invitation = source.invitation().await?;
+    let applicant = NativeClient::join_with_resources(
+        base.join("applicant"),
+        &invitation,
+        Ipv4Addr::LOCALHOST,
+        ResourceConfig {
+            replacement: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        applicant.request_admission(&invitation).await?,
+        AdmissionStage::AwaitingApproval
+    );
+    let request = source.requests().await?.pop().unwrap();
+    assert_eq!(request.applicant, applicant.status().await.node.node_id);
+    applicant.close().await?;
+    Arc::into_inner(source).unwrap().close().await?;
+    let original = base.join("service/node");
+    let restored = base.join("restored");
+    NativeNetwork::open(&original)
+        .await?
+        .create_backup(&restored)
+        .await?;
+
+    // Drive peer contact explicitly between two reads of the same installed client.
+    let work = CancellationToken::new();
+    work.cancel();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(
+            Some("MioCubeReplacementTest".into()),
+            Some(base.join("host")),
+        )?,
+        new_test_agent_hub(),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        work,
+    );
+    let host = hub.service_node_host().unwrap();
+    let client = Arc::new(NativeClient::open(&restored, Ipv4Addr::LOCALHOST).await?);
+    host.set_external_client(Some(client.clone())).await;
+    let conn = CancellationToken::new();
+    let (control, server) = hub.connect_control_duplex(5061, 1, conn.clone()).await?;
+    let waiting = snapshot(&control, ServiceNodeStage::RestoringAuthorization).await;
+    assert!(waiting.administrator && waiting.holds_genesis);
+    client.complete_node_replacement(peer.address()).await?;
+    let ready = snapshot(&control, ServiceNodeStage::Ready).await;
+    assert_eq!(ready.requests.len(), 1);
+    assert_eq!(ready.requests[0].applicant, request.applicant.to_string());
+    assert_eq!(ready.requests[0].id, hex::encode(request.request_id));
+
+    let local = client.status().await.node.node_id;
+    let leave = client
+        .propose_device_operation(DeviceAction::Leave, local)
+        .await?;
+    client
+        .confirm_device_operation(serde_json::from_value(leave["operation"]["id"].clone())?)
+        .await?;
+    host.set_external_client(None).await;
+    Arc::into_inner(client).unwrap().close().await?;
+    let removed = base.join("removed");
+    NativeNetwork::open(restored)
+        .await?
+        .create_backup(&removed)
+        .await?;
+    let client = NativeClient::open(removed, Ipv4Addr::LOCALHOST).await?;
+    assert!(!client.status().await.replacement_ready);
+    host.set_external_client(Some(Arc::new(client))).await;
+    snapshot(&control, ServiceNodeStage::Removed).await;
+    conn.cancel();
+    server.await??;
+    host.shutdown().await;
+    peer.close().await?;
+    Ok(())
+}
+
 async fn conn1_guest_rows(control: &UserControlClient) -> Result<Vec<GuestSummary>, ClientError> {
     let UserControlResponse::Guests { guests } =
         control.call(UserControlRequest::ListGuests).await?
@@ -3720,15 +3825,13 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         UserControlResponse::Ok
     ));
 
-    let verify = UserControlRequest::VerifyRecoveryCard {
-        payload: card.to_string().into(),
-        passphrase: None,
-    };
-    assert!(!format!("{verify:?}").contains(card.as_str()));
-    assert!(matches!(
-        control.call(verify).await?,
-        UserControlResponse::RecoveryVerified(outcome) if outcome.ok && outcome.network_id == Some(expected_network)
-    ));
+    assert_eq!(snapshot.network_anchor, Some(expected_network));
+    assert!(
+        serde_json::from_str::<UserControlRequest>(
+            r#"{"op":"verify_recovery_card","payload":"test","passphrase":null}"#
+        )
+        .is_err()
+    );
 
     let user_path = temp.path().join("user-chosen-backup.miocube");
     let passphrase = "Stage 0B backup fixture phrase";

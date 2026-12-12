@@ -132,6 +132,57 @@ impl PendingCandidates {
     }
 }
 
+#[cfg(feature = "miocube-test-hooks")]
+#[derive(Debug)]
+struct ValidationHold {
+    entered: tokio::sync::oneshot::Sender<super::PathId>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+    retained: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(feature = "miocube-test-hooks")]
+impl super::MemberConnection {
+    /// Pause a single real candidate after starting its fresh probe. Cancellation
+    /// drops the receipt; a replacement attempt cannot satisfy this hold.
+    #[doc(hidden)]
+    pub fn test_hold_validation(
+        &self,
+        remote: TransportAddr,
+    ) -> (
+        tokio::sync::oneshot::Receiver<super::PathId>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::sync::oneshot;
+        let (entered, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let (retained, receipt) = oneshot::channel();
+        let paths = self.0.path_candidates.as_ref().expect("member candidates");
+        let previous = paths.holds.lock().expect("validation holds").insert(
+            remote,
+            ValidationHold {
+                entered,
+                resume,
+                retained,
+            },
+        );
+        assert!(previous.is_none());
+        (reached, release, receipt)
+    }
+
+    /// Observe the socket actor's processing of a real interface notification.
+    #[doc(hidden)]
+    pub fn test_family_generation(&self, ipv6: bool) -> ObservationValidity {
+        self.0
+            .path_candidates
+            .as_ref()
+            .expect("member candidates")
+            .endpoint
+            .inner
+            .family_network_generation(ipv6)
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::endpoint) struct PathCandidates {
     endpoint: Endpoint,
@@ -153,6 +204,8 @@ pub(in crate::endpoint) struct PathCandidates {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    #[cfg(feature = "miocube-test-hooks")]
+    holds: Mutex<HashMap<TransportAddr, ValidationHold>>,
     #[cfg(feature = "miocube-test-hooks")]
     pub(super) relay_failures: std::sync::atomic::AtomicUsize,
 }
@@ -630,6 +683,7 @@ impl VerifiedDirect {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 exchange.finish_send().await?;
+                self.check(control)?;
                 (self.prepared.retain)()?;
                 Ok(self.remote)
             },
@@ -660,7 +714,7 @@ pub(super) async fn verify_direct(
     let generation = prepared
         .network_validity
         .clone()
-        .unwrap_or_else(|| control.udp_network_generation());
+        .unwrap_or_else(|| control.endpoint.inner.direct_validation(&prepared.remote));
     let probe = control
         .paths()
         .iter()
@@ -721,6 +775,8 @@ pub(in crate::endpoint) fn watch_path_candidates(
         traversal_priority: TraversalPriority::default(),
         #[cfg(feature = "miocube-test-hooks")]
         delay_ready: Mutex::default(),
+        #[cfg(feature = "miocube-test-hooks")]
+        holds: Mutex::default(),
         #[cfg(feature = "miocube-test-hooks")]
         relay_failures: std::sync::atomic::AtomicUsize::default(),
     });
@@ -870,13 +926,11 @@ async fn watch(
             if generation != current {
                 generation = current;
                 attempted = AddressHistory::default();
-                in_flight.clear();
-                in_flight_addrs.clear();
-                traversal_running = false;
+                // Rediscover hints, but let each running attempt keep its slot,
+                // deadline and physical reservation until its own scope ends.
                 verified_direct_hints.clear();
                 redial_queue.clear();
                 redial_backoff.clear();
-                relay_retries.clear();
                 traversal_failures = 0;
                 next_traversal = traversal_interval.map(|_| now);
             }
@@ -1125,6 +1179,7 @@ async fn watch(
                 }
             };
             if !in_flight_addrs.contains(&address)
+                && !relay_retries.contains_key(&address)
                 && candidates.permits(&address)
                 && attempted.insert(address.clone())
             {
@@ -1165,7 +1220,18 @@ async fn process_candidate(
             .as_ref()
             .and_then(|policy| policy.member_fusion())
             .expect("member fusion");
-        let generation = candidates.endpoint.udp_network_generation();
+        let endpoint = &candidates.endpoint.inner;
+        let validity = endpoint.validation_scope(&address, candidates.direct);
+        let invalidated = async {
+            if let Some(scope) = &validity {
+                endpoint.wait_for_binding_loss(scope).await;
+            } else if let TransportAddr::Custom(relay) = &address {
+                endpoint.custom_bootstrap_unavailable(relay).await;
+            } else {
+                // Native relay failures participate in the bounded retry below.
+                std::future::pending::<()>().await;
+            }
+        };
         let mut activity = candidates.activity.path_activity();
         let validate_known = async {
             let mut retrying = false;
@@ -1195,14 +1261,14 @@ async fn process_candidate(
                             }
                         };
                         tokio::select! { biased;
-                            result = time::timeout_at(deadline, validate(candidates, connection, address.clone())) => {
+                            _ = relay_unavailable => Some(CandidateResult::RelayUnavailable(deadline)),
+                            result = time::timeout_at(deadline, validate(candidates, connection, address.clone(), validity.as_ref())) => {
                                 match result {
                                     Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => None,
                                     Ok(Ok(true)) => Some(CandidateResult::Verified),
                                     _ => Some(CandidateResult::Failed),
                                 }
                             }
-                            _ = relay_unavailable => Some(CandidateResult::RelayUnavailable(deadline)),
                         }
                     } => result,
                 };
@@ -1218,7 +1284,7 @@ async fn process_candidate(
         };
         tokio::select! { biased;
             _ = fusion.shutdown.cancelled() => CandidateResult::Failed,
-            _ = candidates.endpoint.inner.wait_network_generation_change(&generation) => CandidateResult::Failed,
+            _ = invalidated => CandidateResult::Failed,
             result = validate_known => result,
             _ = async { time::sleep_until(retry_deadline.expect("relay retry deadline")).await }, if retry_deadline.is_some() => CandidateResult::Failed,
         }
@@ -1309,6 +1375,7 @@ async fn validate(
     candidates: &PathCandidates,
     connection: &Connection,
     remote: TransportAddr,
+    validity: Option<&ObservationValidity>,
 ) -> io::Result<bool> {
     let endpoint = &candidates.endpoint;
     let Some(candidate) = endpoint
@@ -1321,10 +1388,10 @@ async fn validate(
         )
         .await?
     else {
-        return Ok(connection
-            .paths()
-            .iter()
-            .any(|path| path.remote_addr() == &remote && path.stats().acknowledgment.is_some()));
+        return Ok(validity.is_none_or(ObservationValidity::is_current)
+            && connection.paths().iter().any(|path| {
+                path.remote_addr() == &remote && path.stats().acknowledgment.is_some()
+            }));
     };
     let mut paths = connection.paths_stream();
     let probe = loop {
@@ -1334,6 +1401,21 @@ async fn validate(
             .find(|path| path.id() == candidate.id() && path.remote_addr() == &remote)
         {
             break path.start_fresh_probe()?;
+        }
+    };
+    #[cfg(feature = "miocube-test-hooks")]
+    let receipt = {
+        let hold = candidates
+            .holds
+            .lock()
+            .expect("validation holds")
+            .remove(&remote);
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(candidate.id());
+            let _ = hold.resume.await;
+            Some(hold.retained)
+        } else {
+            None
         }
     };
     while !probe.is_acknowledged().map_err(io::Error::other)? {
@@ -1353,8 +1435,13 @@ async fn validate(
                 custom.as_slice(),
             )
             .await
+        && validity.is_none_or(ObservationValidity::is_current)
     {
         candidate.retain();
+        #[cfg(feature = "miocube-test-hooks")]
+        if let Some(retained) = receipt {
+            let _ = retained.send(());
+        }
         return Ok(true);
     }
     Ok(false)

@@ -93,22 +93,21 @@ async fn original_application_members_retry_a_failed_tcp_observation_after_netwo
 }
 
 #[cfg(target_os = "linux")]
+fn add_ipv6_source(address: &str) {
+    assert!(
+        std::process::Command::new("ip")
+            .args(["-6", "addr", "add", address, "dev", "lo", "nodad"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a disposable network namespace to remove the TCP observation source"]
 async fn losing_the_tcp_source_releases_a_round_waiting_for_peer_ready() {
-    assert!(std::process::Command::new("ip")
-        .args([
-            "-6",
-            "addr",
-            "add",
-            "2001:db8:205::7/128",
-            "dev",
-            "lo",
-            "nodad"
-        ])
-        .status()
-        .unwrap()
-        .success());
+    add_ipv6_source("2001:db8:205::7/128");
     observed_tcp_on_application_members_family(TcpRound::LoseSourceBeforeReady, true).await;
 }
 
@@ -134,7 +133,7 @@ async fn application_standby_tcp_retry_is_independent_of_sync() {
 
 #[tokio::test]
 async fn same_identity_candidate_cannot_replace_a_responsive_member_session() {
-    use iroh::{endpoint::presets, Endpoint};
+    use iroh::{Endpoint, endpoint::presets};
 
     let directory = tempfile::tempdir().unwrap();
     let mut left = NativeNetwork::create(directory.path().join("left"))
@@ -285,9 +284,11 @@ async fn live_member_repairs_over_its_original_control_and_keeps_the_stream() {
         while stream.recv_message(format).await.is_ok() {}
     }).await.expect("the responder must release the original repair after the advertised 120ms while the requester keeps its stream");
     assert!(started.elapsed() < Duration::from_millis(600));
-    assert!(originals
-        .iter()
-        .all(|original| original.close_reason().is_none()));
+    assert!(
+        originals
+            .iter()
+            .all(|original| original.close_reason().is_none())
+    );
     let cancelled = tokio_util::sync::CancellationToken::new();
     cancelled.cancel();
     let failure = originals[0]
@@ -363,6 +364,156 @@ async fn live_member_repairs_over_its_original_control_and_keeps_the_stream() {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+struct Dials(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(target_os = "linux")]
+impl iroh::endpoint::EndpointHooks for Dials {
+    async fn before_connect(
+        &self,
+        _: &iroh::EndpointAddr,
+        alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        use miocube_native::{
+            connection_coordinator::ACTIVE_IMPROVEMENT_ALPN, native_network::FUSED_MEMBER_ALPN,
+        };
+        if matches!(alpn, FUSED_MEMBER_ALPN | ACTIVE_IMPROVEMENT_ALPN) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        iroh::endpoint::BeforeConnectOutcome::Accept
+    }
+}
+#[cfg(target_os = "linux")]
+async fn echo(
+    a: &mut iroh::endpoint::MemberStream,
+    b: &mut iroh::endpoint::MemberStream,
+    sequence: u64,
+) {
+    let bytes = sequence.to_be_bytes();
+    let (send, recv) = a.streams();
+    let (send_back, recv_at_peer) = b.streams();
+    let mut read = [0; 8];
+    send.write_all(&bytes).await.unwrap();
+    recv_at_peer.read_exact(&mut read).await.unwrap();
+    assert_eq!(read, bytes);
+    send_back.write_all(&read).await.unwrap();
+    recv.read_exact(&mut read).await.unwrap();
+    assert_eq!(read, bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a disposable network namespace for an IPv6-only address change"]
+async fn ipv6_addition_keeps_ipv4_and_relay_validations_on_the_original_member() {
+    use iroh::{
+        Endpoint, EndpointAddr, TransportAddr,
+        endpoint::{MemberConnection, presets},
+    };
+    use miocube_native::tcp_transport::TcpTransport;
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::time::{sleep, timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub = NativeNetwork::create(dir.path().join("hub")).await.unwrap();
+    let peer = join(&mut hub, &dir.path().join("peer")).await;
+    let (relay, _, mut config) = spawn_local_relay_config(true).await;
+    config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+    let dials = Dials::default();
+    for node in [&hub, &peer] {
+        node.save_resource_configuration(&config).unwrap();
+    }
+    let builder = || {
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .hooks(dials.clone())
+            .test_suppress_member_direct_announcements()
+    };
+    let setup = Duration::from_secs(15);
+    let client = hub
+        .bind_member_fusion_endpoint_with(builder(), setup)
+        .await
+        .unwrap();
+    let listener = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::default());
+    let server = peer
+        .bind_member_fusion_endpoint_with(
+            builder().add_custom_transport(Arc::new(listener.clone())),
+            setup,
+        )
+        .await
+        .unwrap();
+    client.test_disable_background_udp();
+    server.test_disable_background_udp();
+    timeout(setup, async {
+        tokio::join!(client.online(), server.online())
+    })
+    .await
+    .unwrap();
+    let udp = *server.addr().ip_addrs().find(|ip| ip.is_ipv4()).unwrap();
+    let (out, incoming) = tokio::join!(
+        client.connect(EndpointAddr::new(server.id()).with_ip_addr(udp)),
+        server.accept()
+    );
+    let originals = [out.unwrap(), incoming.unwrap().unwrap()];
+    let ids = originals.each_ref().map(MemberConnection::stable_id);
+    let original = &originals[0];
+    assert_eq!(original.initial_data_path(), &TransportAddr::Ip(udp));
+    assert_eq!(dials.0.load(Relaxed), 1);
+    let mut a = original.open_bi().await.unwrap();
+    a.streams().0.write_all(b"m").await.unwrap();
+    let mut b = originals[1].accept_bi().await.unwrap();
+    let mut first = [0];
+    b.streams().1.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"m");
+    echo(&mut a, &mut b, 1).await;
+
+    let tcp = TransportAddr::Custom(TcpTransport::address(listener.bound_socket_addr().unwrap()));
+    let backup = TransportAddr::Relay(relay.http_url().unwrap());
+    let (direct_started, resume_direct, direct_retained) =
+        original.test_hold_validation(tcp.clone());
+    let (relay_started, resume_relay, relay_retained) =
+        original.test_hold_validation(backup.clone());
+    client
+        .learn_path_candidates(
+            EndpointAddr::new(server.id()).with_addrs([tcp.clone(), backup.clone()]),
+        )
+        .await;
+    timeout(Duration::from_secs(5), async {
+        let (direct_id, relay_id) = tokio::try_join!(direct_started, relay_started).unwrap();
+        assert_ne!(direct_id, relay_id);
+        let v4 = originals
+            .each_ref()
+            .map(|m| m.test_family_generation(false));
+        let v6 = originals.each_ref().map(|m| m.test_family_generation(true));
+        add_ipv6_source("2001:db8:205::8/128");
+        while v6.iter().any(|token| token.is_current()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(v4.iter().all(|token| token.is_current()));
+        echo(&mut a, &mut b, 2).await;
+        resume_direct.send(()).unwrap();
+        resume_relay.send(()).unwrap();
+        tokio::try_join!(direct_retained, relay_retained)
+            .expect("both original validations retained");
+        for (id, address) in [(direct_id, tcp), (relay_id, backup)] {
+            let paths = original.paths();
+            let path = paths.get(id).unwrap();
+            assert_eq!(path.remote_addr(), &address);
+            assert!(path.stats().acknowledgment.is_some());
+        }
+        echo(&mut a, &mut b, 3).await;
+    })
+    .await
+    .expect("IPv6-only update must not restart either validation");
+    assert_eq!(ids, originals.each_ref().map(MemberConnection::stable_id));
+    assert_eq!(dials.0.load(Relaxed), 1);
+    drop((a, b));
+    tokio::join!(client.close(), server.close());
+    tokio::join!(hub.close(), peer.close());
+    relay.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
 enum TcpRound {
     LoseSourceBeforeReady,
     Commit,
@@ -380,41 +531,13 @@ async fn observed_tcp_on_application_members(scenario: TcpRound) {
 
 #[cfg(target_os = "linux")]
 async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bool) {
-    use iroh::{
-        endpoint::{BeforeConnectOutcome, EndpointHooks, MemberConnection, MemberStream},
-        EndpointAddr, TransportAddr,
-    };
+    use iroh::{EndpointAddr, TransportAddr, endpoint::MemberConnection};
     use miocube_native::{
-        connection_coordinator::ACTIVE_IMPROVEMENT_ALPN,
-        native_network::{member_fusion_attempt_id, FUSED_MEMBER_ALPN},
-        path_selection::PathPreference,
+        native_network::member_fusion_attempt_id, path_selection::PathPreference,
         tcp_transport::TcpTransport,
     };
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    use tokio::time::{timeout, Instant};
-
-    #[derive(Clone, Debug, Default)]
-    struct Dials(Arc<AtomicUsize>);
-    impl EndpointHooks for Dials {
-        async fn before_connect(&self, _: &EndpointAddr, alpn: &[u8]) -> BeforeConnectOutcome {
-            if matches!(alpn, FUSED_MEMBER_ALPN | ACTIVE_IMPROVEMENT_ALPN) {
-                self.0.fetch_add(1, Relaxed);
-            }
-            BeforeConnectOutcome::Accept
-        }
-    }
-    async fn echo(a: &mut MemberStream, b: &mut MemberStream, sequence: u64) {
-        let bytes = sequence.to_be_bytes();
-        let (send, recv) = a.streams();
-        let (send_back, recv_at_peer) = b.streams();
-        let mut read = [0; 8];
-        send.write_all(&bytes).await.unwrap();
-        recv_at_peer.read_exact(&mut read).await.unwrap();
-        assert_eq!(read, bytes);
-        send_back.write_all(&read).await.unwrap();
-        recv.read_exact(&mut read).await.unwrap();
-        assert_eq!(read, bytes);
-    }
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use tokio::time::{Instant, timeout};
 
     let dir = tempfile::tempdir().unwrap();
     let mut provider = NativeNetwork::create(dir.path().join("provider"))
@@ -490,7 +613,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         );
         config.path_selection.preference = PathPreference::PreferDirect;
         config.maintenance.quality_interval_ms = 250;
-        if cooldown_retry || requalify {
+        if cooldown_retry || requalify || matches!(scenario, TcpRound::LoseSourceBeforeReady) {
             config.maintenance.exploration_interval_ms = match scenario {
                 TcpRound::StandbyRetry(interval) => interval,
                 _ => 30_000,
@@ -552,9 +675,11 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         member_fusion_attempt_id(&originals[0]).unwrap(),
         member_fusion_attempt_id(&originals[1]).unwrap()
     );
-    assert!(originals
-        .iter()
-        .all(|m| m.initial_data_path() == &relay_path));
+    assert!(
+        originals
+            .iter()
+            .all(|m| m.initial_data_path() == &relay_path)
+    );
     if let TcpRound::StandbyRetry(_) = scenario {
         timeout(Duration::from_secs(6), async {
             for _ in 0..2 { assert!(observed.contains(&sources.recv().await.unwrap())); }
@@ -606,23 +731,55 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             .unwrap();
         let dialer = &originals[client_side];
         assert!(dialer.test_tcp_reservation_held(ipv6));
-        assert!(std::process::Command::new("ip")
-            .args(["-6", "addr", "del", "2001:db8:205::7/128", "dev", "lo"])
-            .status()
-            .unwrap()
-            .success());
+        let old_routes = [0, 1].map(|side| {
+            endpoints[side]
+                .binding_route_generation(observed[side], observer)
+                .unwrap()
+        });
+        let v4 = originals
+            .each_ref()
+            .map(|member| member.test_family_generation(false));
+        assert!(
+            std::process::Command::new("ip")
+                .args(["-6", "addr", "del", "2001:db8:205::7/128", "dev", "lo"])
+                .status()
+                .unwrap()
+                .success()
+        );
         timeout(Duration::from_secs(2), async {
             while dialer.test_tcp_reservation_held(ipv6) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("the missing source releases TCP before the peer replies or the eight-second deadline expires");
-        drop(hold_reply);
         echo(&mut a, &mut b, 2).await;
         assert_eq!(ids, originals.each_ref().map(MemberConnection::stable_id));
-        tokio::join!(consumer.close(), provider.close());
-        listener.abort();
-        relay.shutdown().await.unwrap();
-        return;
+        assert!(
+            sources.try_recv().is_err(),
+            "retired round must not observe"
+        );
+        timeout(Duration::from_secs(2), async {
+            while old_routes.iter().any(|token| token.is_current()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both owners process the loss before restoration");
+        drop(hold_reply);
+        let removed = originals
+            .each_ref()
+            .map(|member| member.test_family_generation(true));
+        add_ipv6_source("2001:db8:205::7/128");
+        timeout(Duration::from_secs(2), async {
+            while removed.iter().any(|token| token.is_current()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both owners process the restored binding");
+        assert!(v4.iter().all(|token| token.is_current()));
+        assert!(old_routes.iter().all(|token| !token.is_current()));
+        // Fall through to the same two fresh listener observations, path ACK
+        // and original stream checks as the normal successful round.
     }
     let mut cooldown_source = None;
     if retry {
@@ -633,14 +790,13 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         .expect("the original member connection must perform both initial TCP observations");
         assert_ne!(first[0], first[1]);
         assert!(first.into_iter().all(|source| observed.contains(&source)));
-        assert!(originals
-            .iter()
-            .enumerate()
-            .all(|(side, member)| !member
+        assert!(
+            originals.iter().enumerate().all(|(side, member)| !member
                 .paths()
                 .iter()
                 .any(|path| path.remote_addr()
-                    == &TransportAddr::Custom(peer_routes[1 - side].clone()))));
+                    == &TransportAddr::Custom(peer_routes[1 - side].clone())))
+        );
         echo(&mut a, &mut b, 10).await;
         if cooldown_retry {
             let first_round = Instant::now();
@@ -715,17 +871,19 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     .await
     .expect("configured enhanced TCP must observe and prime the original QUIC connection");
     for m in &originals {
-        assert!(m
-            .paths()
-            .iter()
-            .any(|p| p.is_selected() && p.remote_addr() == &relay_path));
-        assert!(m
-            .paths()
-            .get(path_id)
-            .unwrap()
-            .stats()
-            .acknowledgment
-            .is_none());
+        assert!(
+            m.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr() == &relay_path)
+        );
+        assert!(
+            m.paths()
+                .get(path_id)
+                .unwrap()
+                .stats()
+                .acknowledgment
+                .is_none()
+        );
     }
     echo(&mut a, &mut b, 2).await;
     if matches!(scenario, TcpRound::Cancel) {
@@ -749,10 +907,11 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         .await
         .expect("last business release drops both uncommitted TCP candidates");
         for m in &originals {
-            assert!(m
-                .paths()
-                .iter()
-                .any(|p| p.is_selected() && p.remote_addr() == &relay_path));
+            assert!(
+                m.paths()
+                    .iter()
+                    .any(|p| p.is_selected() && p.remote_addr() == &relay_path)
+            );
         }
         echo(&mut maintenance, &mut peer, 3).await;
         eprintln!("MIO155 TCP cancelled originals={ids:?} relayMaintenanceReply=3");
@@ -887,8 +1046,8 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
 #[tokio::test]
 async fn member_business_reaches_relay_missing_from_the_saved_contact() {
     use iroh::{
-        protocol::{AcceptError, ProtocolHandler},
         EndpointAddr, TransportAddr,
+        protocol::{AcceptError, ProtocolHandler},
     };
     use miocube_native::connection_coordinator::MEMBER_ALPN;
 
@@ -962,10 +1121,12 @@ async fn member_business_reaches_relay_missing_from_the_saved_contact() {
         .await
         .expect("a stale relay must leave time to reach the configured relay serving the peer");
     assert_eq!(connection.remote_id(), peer);
-    assert!(connection
-        .paths()
-        .iter()
-        .any(|path| path.remote_addr() == &TransportAddr::Relay(healthy.clone())));
+    assert!(
+        connection
+            .paths()
+            .iter()
+            .any(|path| path.remote_addr() == &TransportAddr::Relay(healthy.clone()))
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         send.write_all(&42u64.to_be_bytes()).await.unwrap();
@@ -981,7 +1142,7 @@ async fn member_business_reaches_relay_missing_from_the_saved_contact() {
 #[tokio::test]
 async fn failed_shared_repair_leaves_the_original_stream_to_transport_timeout() {
     use iroh::EndpointAddr;
-    use tokio::time::{timeout, Instant};
+    use tokio::time::{Instant, timeout};
     use tokio_util::sync::CancellationToken;
 
     let dir = tempfile::tempdir().unwrap();

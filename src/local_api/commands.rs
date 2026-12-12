@@ -17,6 +17,7 @@ use crate::{
     daily_management::ManagementAction,
     device_operation::DeviceAction,
     forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
+    manual_admission::{AdmissionRequest, ManualAdmissionError},
     native_client::{DeviceAlias, ViewScope},
     native_forwarding::ServeEdit,
     native_link_throughput::{LinkThroughputMode, LinkThroughputResult, LinkThroughputSample},
@@ -24,7 +25,7 @@ use crate::{
         self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
         ObservedEndpoint, ProbeFuture,
     },
-    protocol_types::{digest, format_admission_request_id, join_request_dto, member_role},
+    protocol_types::{digest, join_request_dto, member_role},
     service_policy::{self, PolicyError, Service},
     virtual_network::VirtualNetworkError,
 };
@@ -135,12 +136,6 @@ impl LocalApiServer {
                 return Err(invalid(
                     "stream operations require their dedicated LocalAPI connection",
                 ));
-            }
-            Request::RecoveryCardVerify {
-                card_text,
-                passphrase,
-            } => {
-                return secrets::verify_card(card_text, passphrase.clone()).await;
             }
             Request::Init { .. }
             | Request::Join { .. }
@@ -323,28 +318,29 @@ impl LocalApiServer {
                         .collect(),
                 })
             }
-            Request::ApproveRequest { request_id } | Request::RejectRequest { request_id } => {
-                let pending = client
-                    .requests()
+            Request::ApproveRequest {
+                applicant,
+                request_id,
+            }
+            | Request::RejectRequest {
+                applicant,
+                request_id,
+            } => {
+                let entry = AdmissionRequest::from_ids(applicant, request_id).map_err(invalid)?;
+                let approve = matches!(request, Request::ApproveRequest { .. });
+                client
+                    .decide_admission(&entry, approve)
                     .await
-                    .map_err(failed("could not read pending requests"))?;
-                let entry = pending
-                    .iter()
-                    .find(|entry| format_admission_request_id(entry) == *request_id)
-                    .ok_or_else(|| {
-                        error(Code::NotFound, "no pending admission request with that ID")
+                    .map_err(|err| match err.downcast_ref::<ManualAdmissionError>() {
+                        Some(ManualAdmissionError::NotPending) => error(
+                            Code::NotFound,
+                            "no pending admission request for this applicant and request ID",
+                        ),
+                        Some(ManualAdmissionError::Rejected) => {
+                            error(Code::PermissionDenied, "admission decision not permitted")
+                        }
+                        _ => failed("could not decide the admission request")(err),
                     })?;
-                if matches!(request, Request::ApproveRequest { .. }) {
-                    client
-                        .approve(entry)
-                        .await
-                        .map_err(failed("could not approve the request"))?;
-                } else {
-                    client
-                        .reject(entry)
-                        .await
-                        .map_err(failed("could not reject the request"))?;
-                }
                 Ok(Response::Ok)
             }
             Request::AclGet => acl_get(client).await,
@@ -468,7 +464,6 @@ impl LocalApiServer {
             | Request::OpenStream { .. }
             | Request::StreamResize { .. }
             | Request::StreamClose { .. }
-            | Request::RecoveryCardVerify { .. }
             | Request::RecordRecoveryCardDelivery { .. }
             | Request::AcknowledgeRecoverySaved
             | Request::Init { .. }
@@ -2275,14 +2270,31 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
 
 #[cfg(test)]
 #[tokio::test]
-async fn list_requests_reads_names_without_applying_staged_management_records() {
-    use crate::{management_auth::ManagementRecord, manual_admission::AdmissionRequest};
+async fn admission_decisions_use_the_listed_pair_in_either_ledger_order() {
+    for b_first in [false, true] {
+        check_admission_decisions(b_first).await;
+    }
+}
+
+#[cfg(test)]
+async fn check_admission_decisions(b_first: bool) {
+    use crate::management_auth::ManagementRecord;
     use p2panda_core::SigningKey;
 
+    async fn call(
+        server: &LocalApiServer,
+        tier: LocalApiAccessTier,
+        request: Request,
+    ) -> ApiResult {
+        let grant = server.control().authorize(tier, request)?;
+        server.dispatch(grant, 1, None).await
+    }
+
     let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
     let client = Arc::new(
         NativeClient::create_with_resources(
-            dir.path().join("node"),
+            &path,
             Ipv4Addr::LOCALHOST,
             crate::resources::ResourceConfig {
                 replacement: Some(Vec::new()),
@@ -2302,19 +2314,29 @@ async fn list_requests_reads_names_without_applying_staged_management_records() 
         None,
         local_frame::LeaseRegistry::new(),
     );
-    let applicant = SigningKey::generate();
+    let key_a = SigningKey::generate();
+    let key_b = SigningKey::generate();
+    let attempt = |key: &SigningKey| AdmissionRequest {
+        applicant: key.verifying_key(),
+        request_id: [0x0a; 16],
+    };
+    let (a, b) = (attempt(&key_a), attempt(&key_b));
+    let pending = if b_first {
+        [b.clone(), a.clone()]
+    } else {
+        [a.clone(), b.clone()]
+    };
     let (cursor, applied) = {
         let runtime = client.runtime();
         let mut node = runtime.node.lock().await;
-        node.update_device_names(|names| names.set_local(&applicant, "Laptop"))
-            .unwrap();
-        node.store
-            .record_admission_request(&AdmissionRequest {
-                applicant: applicant.verifying_key(),
-                request_id: [0x0a; 16],
-            })
-            .await
-            .unwrap();
+        node.update_device_names(|names| {
+            names.set_local(&key_a, "Laptop")?;
+            names.set_local(&key_b, "Laptop")
+        })
+        .unwrap();
+        for request in &pending {
+            node.store.record_admission_request(request).await.unwrap();
+        }
         let next = ManagementRecord::author(
             &node.store.authorization(),
             &node.node_key,
@@ -2326,22 +2348,44 @@ async fn list_requests_reads_names_without_applying_staged_management_records() 
         (node.store.changes.cursor(), node.status().applied_count)
     };
 
-    let grant = server
-        .control()
-        .authorize(ReadOnly, Request::ListRequests)
-        .unwrap();
-    let Response::Requests { requests } = server.dispatch(grant, 1, None).await.unwrap() else {
+    let Response::Requests { requests } = call(&server, ReadOnly, Request::ListRequests)
+        .await
+        .unwrap()
+    else {
         panic!("expected the pending ledger");
     };
     assert_eq!(
         requests,
-        vec![ServiceJoinRequestDto {
+        pending.each_ref().map(|request| ServiceJoinRequestDto {
             id: "0a".repeat(16),
-            applicant: applicant.verifying_key().to_string(),
+            applicant: request.applicant.to_string(),
             name: Some("Laptop".into()),
-        }]
+        })
     );
+    let (row_a, row_b) = if b_first {
+        (&requests[1], &requests[0])
+    } else {
+        (&requests[0], &requests[1])
+    };
+    let approve_b = Request::ApproveRequest {
+        applicant: row_b.applicant.clone(),
+        request_id: row_b.id.clone(),
+    };
+    let reject_a = Request::RejectRequest {
+        applicant: row_a.applicant.clone(),
+        request_id: row_a.id.clone(),
+    };
+    for decision in [&approve_b, &reject_a] {
+        let denied = call(&server, ReadOnly, decision.clone()).await.unwrap_err();
+        assert_eq!(denied.0, Code::PermissionDenied);
+        for field in ["applicant", "request_id"] {
+            let mut missing = serde_json::to_value(decision).unwrap();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Request>(missing).is_err());
+        }
+    }
     let snapshot = client.state_snapshot().await.unwrap();
+    assert_eq!(snapshot.pending_admissions, pending);
     assert_eq!(snapshot.cursor, cursor);
     assert_eq!(snapshot.status.node.applied_count, applied);
     // The record is ready: a recovering read would already have consumed it.
@@ -2357,6 +2401,64 @@ async fn list_requests_reads_names_without_applying_staged_management_records() 
             .unwrap(),
         1
     );
+
+    let unknown = SigningKey::generate().verifying_key().to_string();
+    let other_id = "0b".repeat(16);
+    for decision in [&approve_b, &reject_a] {
+        for (applicant, id, expected) in [
+            ("Laptop", row_a.id.as_str(), Code::InvalidArgument),
+            (row_a.applicant.as_str(), "0a", Code::InvalidArgument),
+            (unknown.as_str(), row_a.id.as_str(), Code::NotFound),
+            (row_a.applicant.as_str(), other_id.as_str(), Code::NotFound),
+        ] {
+            let mut wire = serde_json::to_value(decision).unwrap();
+            wire["applicant"] = applicant.into();
+            wire["request_id"] = id.into();
+            let request = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                call(&server, Operator, request).await.unwrap_err().0,
+                expected
+            );
+            assert_eq!(client.requests().await.unwrap(), pending);
+        }
+    }
+
+    assert!(matches!(
+        call(&server, Operator, approve_b.clone()).await,
+        Ok(Response::Ok)
+    ));
+    assert_eq!(client.requests().await.unwrap(), [a.clone()]);
+    // A stale decision must not replay B's grant or fall through to A.
+    assert_eq!(
+        call(&server, Operator, approve_b).await.unwrap_err().0,
+        Code::NotFound
+    );
+    assert!(matches!(
+        call(&server, Operator, reject_a.clone()).await,
+        Ok(Response::Ok)
+    ));
+    assert_eq!(
+        call(&server, Operator, reject_a).await.unwrap_err().0,
+        Code::NotFound
+    );
     drop(client);
     server.shutdown().await;
+
+    let reopened = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert!(reopened.requests().await.unwrap().is_empty());
+    {
+        let runtime = reopened.runtime();
+        let mut node = runtime.node.lock().await;
+        assert!(node.store.admission_rejected(&a).await.unwrap());
+        assert!(node.approved_admission(&a).await.unwrap().is_none());
+        assert!(!node.is_member(a.applicant));
+        assert!(!node.store.admission_rejected(&b).await.unwrap());
+        let grant = node.approved_admission(&b).await.unwrap().unwrap();
+        assert_eq!(grant.stage, AdmissionStage::Approved);
+        assert!(node.is_member(b.applicant));
+        assert_eq!(node.approve_manual_admission(&b).await.unwrap(), grant);
+    }
+    reopened.close().await.unwrap();
 }

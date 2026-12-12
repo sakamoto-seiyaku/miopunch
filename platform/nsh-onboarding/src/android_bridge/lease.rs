@@ -24,11 +24,14 @@ enum Phase<H> {
     Idle,
     Starting,
     Opening,
+    // Native open succeeded, but Android has not acquired its resources yet.
+    Prepared(H),
     Running(H),
     // A racing open hands its resource to the stop, never to observers.
     CancellingOpen(i64),
     Stopping(Option<H>),
-    Retiring,
+    // An abort carries its diagnostic until the native resource is gone.
+    Retiring(Option<String>),
     // Wait for the foreground service to release its started lifetime.
     Retired,
     StoppedByUser,
@@ -78,9 +81,9 @@ impl<H: Host> Lease<H> {
     pub(super) fn snapshot(&self) -> AndroidHostSnapshot<H::Client> {
         let phase = match &self.phase {
             Phase::Idle | Phase::StoppedByUser => AndroidHostState::Stopped,
-            Phase::Starting | Phase::Opening => AndroidHostState::Starting,
+            Phase::Starting | Phase::Opening | Phase::Prepared(_) => AndroidHostState::Starting,
             Phase::Running(_) => AndroidHostState::Running,
-            Phase::CancellingOpen(_) | Phase::Stopping(_) | Phase::Retiring | Phase::Retired => {
+            Phase::CancellingOpen(_) | Phase::Stopping(_) | Phase::Retiring(_) | Phase::Retired => {
                 AndroidHostState::Stopping
             }
             Phase::Failed(detail) => AndroidHostState::Failed(detail.clone()),
@@ -95,7 +98,7 @@ impl<H: Host> Lease<H> {
     pub(super) fn blocks_auto_start(&self) -> bool {
         !matches!(
             self.phase,
-            Phase::Idle | Phase::Starting | Phase::Opening | Phase::Running(_)
+            Phase::Idle | Phase::Starting | Phase::Opening | Phase::Prepared(_) | Phase::Running(_)
         )
     }
 
@@ -103,7 +106,9 @@ impl<H: Host> Lease<H> {
         match self.phase {
             Phase::Idle => {}
             Phase::Failed(_) | Phase::StoppedByUser if explicit => {}
-            Phase::Starting | Phase::Opening | Phase::Running(_) if !explicit => {
+            Phase::Starting | Phase::Opening | Phase::Prepared(_) | Phase::Running(_)
+                if !explicit =>
+            {
                 return Some(self.generation);
             }
             _ => return None,
@@ -127,43 +132,59 @@ impl<H: Host> Lease<H> {
         }
     }
 
-    pub(super) fn opened(
-        &mut self,
-        generation: i64,
-        result: Result<Option<H>, String>,
-    ) -> Option<H::Client> {
+    pub(super) fn opened(&mut self, generation: i64, result: Result<Option<H>, String>) {
         if generation == self.generation && matches!(self.phase, Phase::Opening) {
             self.phase = match result {
-                Ok(Some(host)) => Phase::Running(host),
+                Ok(Some(host)) => Phase::Prepared(host),
                 Ok(None) => Phase::Idle,
                 Err(detail) => Phase::Failed(detail),
             };
-            return self.running().map(Host::client);
-        }
-        if matches!(self.phase, Phase::CancellingOpen(previous) if generation == previous) {
+        } else if matches!(self.phase, Phase::CancellingOpen(previous) if generation == previous) {
             self.phase = Phase::Stopping(result.ok().flatten());
         }
-        None
     }
 
-    pub(super) fn fail(&mut self, generation: i64, detail: String) {
-        if matches!(self.phase, Phase::CancellingOpen(previous) if generation == previous) {
-            self.phase = Phase::Stopping(None);
-        } else if generation == self.generation
-            && matches!(
-                self.phase,
-                Phase::Starting | Phase::Opening | Phase::Retiring
-            )
-        {
+    pub(super) fn commit(&mut self, generation: i64) -> Option<H::Client> {
+        if generation != self.generation {
+            return None;
+        }
+        let previous = std::mem::replace(&mut self.phase, Phase::Idle);
+        let Phase::Prepared(host) = previous else {
+            self.phase = previous;
+            return None;
+        };
+        let client = host.client();
+        self.phase = Phase::Running(host);
+        Some(client)
+    }
+
+    pub(super) fn dispatch_failed(&mut self, generation: i64, detail: String) {
+        if generation == self.generation && matches!(self.phase, Phase::Starting) {
             self.phase = Phase::Failed(detail);
         }
+    }
+
+    // Called on the serial executor, never concurrently with open or retire.
+    pub(super) fn begin_abort(&mut self, generation: i64, detail: String) -> Option<H> {
+        if generation != self.generation {
+            return None;
+        }
+        self.phase = match std::mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Prepared(host) | Phase::Running(host) | Phase::Stopping(Some(host)) => {
+                self.phase = Phase::Retiring(Some(detail));
+                return Some(host);
+            }
+            Phase::Starting | Phase::Opening | Phase::Stopping(None) => Phase::Failed(detail),
+            other => other,
+        };
+        None
     }
 
     pub(super) fn stop(&mut self, expected: i64) -> Option<i64> {
         if self.generation != expected
             || !matches!(
                 self.phase,
-                Phase::Starting | Phase::Opening | Phase::Running(_)
+                Phase::Starting | Phase::Opening | Phase::Prepared(_) | Phase::Running(_)
             )
         {
             return None;
@@ -171,7 +192,9 @@ impl<H: Host> Lease<H> {
         self.generation = self.generation.checked_add(1)?;
         match std::mem::replace(&mut self.phase, Phase::Stopping(None)) {
             Phase::Opening => self.phase = Phase::CancellingOpen(expected),
-            Phase::Running(host) => self.phase = Phase::Stopping(Some(host)),
+            Phase::Prepared(host) | Phase::Running(host) => {
+                self.phase = Phase::Stopping(Some(host))
+            }
             _ => {}
         }
         Some(self.generation)
@@ -197,7 +220,7 @@ impl<H: Host> Lease<H> {
         };
         let host = host.take();
         self.phase = if host.is_some() {
-            Phase::Retiring
+            Phase::Retiring(None)
         } else {
             Phase::Retired
         };
@@ -205,10 +228,14 @@ impl<H: Host> Lease<H> {
     }
 
     pub(super) fn retired(&mut self, generation: i64, result: Result<(), String>) {
-        if self.generation == generation && matches!(self.phase, Phase::Retiring) {
-            self.phase = match result {
-                Ok(()) => Phase::Retired,
-                Err(detail) => Phase::Failed(detail),
+        if self.generation != generation {
+            return;
+        }
+        if let Phase::Retiring(failure) = &mut self.phase {
+            self.phase = match (failure.take(), result) {
+                (None, Ok(())) => Phase::Retired,
+                (Some(detail), Ok(())) | (None, Err(detail)) => Phase::Failed(detail),
+                (Some(detail), Err(error)) => Phase::Failed(format!("{detail}；{error}")),
             };
         }
     }
@@ -231,8 +258,9 @@ impl<H: Host> Lease<H> {
         Some(match &self.phase {
             Phase::Idle => "missingIdentity".into(),
             Phase::Starting | Phase::Opening => "starting".into(),
+            Phase::Prepared(_) => "prepared".into(),
             Phase::Running(_) => "running".into(),
-            Phase::CancellingOpen(_) | Phase::Stopping(_) | Phase::Retiring => "stopping".into(),
+            Phase::CancellingOpen(_) | Phase::Stopping(_) | Phase::Retiring(_) => "stopping".into(),
             Phase::Retired | Phase::StoppedByUser => "stopped".into(),
             Phase::Failed(detail) => format!("failed:{detail}"),
         })
@@ -284,7 +312,7 @@ mod tests {
         let plan = lease.begin_open(start);
         assert_eq!(plan, Open::New);
         assert!(!plan.check_directory(&dir).unwrap());
-        assert!(lease.opened(start, Ok(None)).is_none());
+        lease.opened(start, Ok(None));
         let mut view = Snapshot::default();
         view.apply_android_host(&lease.snapshot(), false, false);
         assert_eq!(view.android_host_state, AndroidHostState::Stopped);
@@ -295,7 +323,7 @@ mod tests {
         fs::write(dir.join("node.key"), b"test identity").unwrap();
         let start = lease.start(true).unwrap();
         assert!(lease.begin_open(start).check_directory(&dir).unwrap());
-        assert!(lease.opened(start, Err("open failed".into())).is_none());
+        lease.opened(start, Err("open failed".into()));
         assert_eq!(
             observe(&lease).android_host_state,
             AndroidHostState::Failed("open failed".into())
@@ -308,7 +336,26 @@ mod tests {
             ..Default::default()
         };
         let client = host.client();
-        assert!(lease.opened(start, Ok(Some(host))).is_some());
+        lease.opened(start, Ok(Some(host)));
+        assert_eq!(lease.observer(start).as_deref(), Some("prepared"));
+        assert_eq!(
+            observe(&lease).android_host_state,
+            AndroidHostState::Starting
+        );
+        assert!(!observe(&lease).android_host_attached);
+        assert!(lease.snapshot().client.is_none());
+        assert!(lease.running().is_none());
+        assert!(!lease.blocks_auto_start());
+        assert_eq!(lease.service_command(0, false), start);
+        assert_eq!(lease.begin_open(start), Open::Stale);
+        assert!(lease.commit(start - 1).is_none());
+        let published = lease.commit(start).unwrap();
+        assert!(Arc::ptr_eq(&published, &client));
+        assert!(lease.commit(start).is_none());
+        assert_eq!(
+            observe(&lease).android_host_state,
+            AndroidHostState::Running
+        );
         assert_eq!(lease.service_command(0, false), start);
         let plan = lease.begin_open(start);
         assert!(matches!(plan, Open::Reuse(_)));
@@ -316,6 +363,78 @@ mod tests {
         assert!(plan.check_directory(dir.parent().unwrap()).is_err());
         assert!(Arc::ptr_eq(&lease.snapshot().client.unwrap(), &client));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn abort_reports_failure_only_after_the_matching_host_is_retired() {
+        for committed in [false, true] {
+            let mut lease = Lease::<TestHost>::new();
+            let start = lease.start(true).unwrap();
+            assert!(lease.commit(start).is_none());
+            assert_eq!(lease.begin_open(start), Open::New);
+            assert!(lease.commit(start).is_none());
+            let host = TestHost::default();
+            let weak = Arc::downgrade(&host.client);
+            lease.opened(start, Ok(Some(host)));
+            if committed {
+                assert!(lease.commit(start).is_some());
+            }
+            let retiring = lease
+                .begin_abort(start, "registration failed".into())
+                .unwrap();
+            assert_eq!(lease.snapshot().generation, start);
+            assert_eq!(lease.snapshot().phase, AndroidHostState::Stopping);
+            assert!(lease.snapshot().client.is_none());
+            assert!(lease.commit(start).is_none());
+            assert!(lease.begin_abort(start, "duplicate".into()).is_none());
+            assert!(lease.begin_retirement(start).is_none());
+            assert!(lease.start(true).is_none());
+            assert!(lease.stop(start).is_none());
+            lease.retired(start - 1, Ok(()));
+            assert_eq!(lease.observer(start).as_deref(), Some("stopping"));
+            drop(retiring);
+            assert!(weak.upgrade().is_none());
+            lease.retired(start, Ok(()));
+            lease.complete_stop(start, true);
+            assert_eq!(
+                observe(&lease).android_host_state,
+                AndroidHostState::Failed("registration failed".into())
+            );
+            assert!(!observe(&lease).android_host_attached);
+            assert!(lease.start(false).is_none());
+            assert!(lease.start(true).unwrap() > start);
+        }
+    }
+
+    #[test]
+    fn stop_owns_a_prepared_host_even_if_delivery_arrives_late() {
+        let mut lease = Lease::<TestHost>::new();
+        let start = lease.start(true).unwrap();
+        assert_eq!(lease.begin_open(start), Open::New);
+        lease.opened(start, Ok(Some(TestHost::default())));
+        let stop = lease.stop(start).unwrap();
+        assert!(lease.stop(start).is_none());
+        assert!(lease.stop(stop).is_none());
+        assert!(lease.commit(start).is_none());
+        assert!(lease.begin_abort(start, "late failure".into()).is_none());
+        assert!(lease.begin_retirement(start).is_none());
+        drop(lease.begin_retirement(stop).unwrap());
+        assert!(lease.begin_retirement(stop).is_none());
+        lease.retired(stop, Ok(()));
+        lease.complete_stop(stop, true);
+        assert_eq!(lease.snapshot().phase, AndroidHostState::Stopped);
+    }
+
+    #[test]
+    fn failed_dispatch_and_abort_before_open_need_no_retirement() {
+        let mut lease = Lease::<TestHost>::new();
+        let first = lease.start(true).unwrap();
+        lease.dispatch_failed(first, "dispatch".into());
+        assert_eq!(lease.observer(first).as_deref(), Some("failed:dispatch"));
+        let next = lease.start(true).unwrap();
+        assert!(lease.begin_abort(next, "foreground".into()).is_none());
+        assert_eq!(lease.begin_open(next), Open::Stale);
+        assert_eq!(lease.observer(next).as_deref(), Some("failed:foreground"));
     }
 
     #[test]
@@ -372,7 +491,8 @@ mod tests {
 
             let host = TestHost::default();
             let weak = Arc::downgrade(&host.client);
-            assert!(lease.opened(start, Ok(Some(host))).is_none());
+            lease.opened(start, Ok(Some(host)));
+            assert!(lease.commit(start).is_none());
             assert_eq!(refresh(&lease), AndroidHostState::Stopping);
             let retiring = lease.begin_retirement(stop).unwrap();
             assert!(lease.begin_retirement(stop).is_none());
@@ -406,7 +526,8 @@ mod tests {
         let mut lease = Lease::<TestHost>::new();
         let start = lease.start(true).unwrap();
         assert_eq!(lease.begin_open(start), Open::New);
-        assert!(lease.opened(start, Ok(Some(TestHost::default()))).is_some());
+        lease.opened(start, Ok(Some(TestHost::default())));
+        assert!(lease.commit(start).is_some());
         let mut view = observe(&lease);
         assert!(view.android_host_attached);
         view.stage = Stage::Ready;
@@ -448,7 +569,8 @@ mod tests {
         let mut lease = Lease::<TestHost>::new();
         let start = lease.start(true).unwrap();
         assert_eq!(lease.begin_open(start), Open::New);
-        assert!(lease.opened(start, Ok(Some(TestHost::default()))).is_some());
+        lease.opened(start, Ok(Some(TestHost::default())));
+        assert!(lease.commit(start).is_some());
         let stop = lease.stop(start).unwrap();
         drop(lease.begin_retirement(stop).unwrap());
         lease.retired(stop, Ok(()));
@@ -459,13 +581,20 @@ mod tests {
         assert_eq!(lease.begin_open(restart), Open::New);
         let live = TestHost::default();
         let client = live.client();
-        assert!(lease.opened(restart, Ok(Some(live))).is_some());
-        assert!(lease.opened(start, Ok(Some(TestHost::default()))).is_none());
+        lease.opened(restart, Ok(Some(live)));
+        assert!(lease.commit(start).is_none());
+        assert!(lease.begin_abort(start, "late abort".into()).is_none());
+        assert!(lease.commit(restart).is_some());
+        lease.opened(start, Ok(Some(TestHost::default())));
         assert_eq!(lease.service_command(start, true), restart);
         assert!(lease.begin_retirement(stop).is_none());
         lease.retired(stop, Err("late failure".into()));
         lease.complete_stop(stop, true);
-        lease.fail(start, "late start failure".into());
+        assert!(
+            lease
+                .begin_abort(start, "late start failure".into())
+                .is_none()
+        );
         assert!(lease.observer(stop).is_none());
         let view = observe(&lease);
         assert_eq!(view.android_host_generation, restart);

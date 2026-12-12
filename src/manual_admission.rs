@@ -18,7 +18,7 @@ use crate::admission_progress::{
 };
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor};
-use crate::management_store::{ManagementRecord, StoreError};
+use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::native_network::{NativeNetwork, NodeError};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -100,6 +100,42 @@ pub struct AdmissionRequest {
     pub request_id: [u8; 16],
 }
 
+impl AdmissionRequest {
+    /// Decode the two identifiers shown together in a pending-request row.
+    pub fn from_ids(applicant: &str, request_id: &str) -> Result<Self, &'static str> {
+        let applicant = applicant.parse().map_err(|_| "invalid applicant ID")?;
+        let mut bytes = [0; 16];
+        hex::decode_to_slice(request_id, &mut bytes).map_err(|_| "invalid admission request ID")?;
+        Ok(Self {
+            applicant,
+            request_id: bytes,
+        })
+    }
+}
+
+impl ManagementStore {
+    async fn admission_pending(&self, request: &AdmissionRequest) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM admission_deliveries
+                WHERE applicant = ?1 AND request_id = ?2 AND authorization IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM admission_rejections WHERE applicant = ?1 AND request_id = ?2
+                )
+            )",
+        )
+        .bind(request.applicant.as_bytes().as_slice())
+        .bind(request.request_id.as_slice())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+}
+
+pub(crate) enum ApprovalMode {
+    PendingOnly,
+    AllowReplay,
+}
+
 /// Shared durable result for approved membership and resumable delivery.
 /// `Complete` here records the applicant's durable-save acknowledgement; its
 /// own local state remains the authoritative admission-success observation.
@@ -131,6 +167,8 @@ pub struct AdmissionDelivery {
 
 #[derive(Debug, Error)]
 pub enum ManualAdmissionError {
+    #[error("no pending admission request for this applicant and request ID")]
+    NotPending,
     #[error("this manual request was declined; submit a new request explicitly")]
     RequestDeclined,
     #[error("manual admission rejected")]
@@ -546,20 +584,35 @@ impl NativeNetwork {
         Ok(self.store.admission_requests().await?)
     }
 
+    async fn prepare_manual_decision(&mut self) -> Result<(), ManualAdmissionError> {
+        // A cancelled approval may already have committed a grant. Recover
+        // before checking roles or deciding whether to reuse that grant.
+        self.recover_admission_state().await?;
+        self.store.ensure_admissions_open().await?;
+        if !self.is_admin(self.node_key.verifying_key()) {
+            return Err(ManualAdmissionError::Rejected);
+        }
+        Ok(())
+    }
+
+    async fn require_pending_admission(
+        &self,
+        request: &AdmissionRequest,
+    ) -> Result<(), ManualAdmissionError> {
+        if !self.store.admission_pending(request).await? {
+            return Err(ManualAdmissionError::NotPending);
+        }
+        Ok(())
+    }
+
     /// A rejection ends this authenticated attempt, not the device identity.
     /// Already granted membership cannot be undone through this operation.
     pub async fn reject_manual_admission(
         &mut self,
         request: &AdmissionRequest,
     ) -> Result<(), ManualAdmissionError> {
-        self.recover_admission_state().await?;
-        self.store.ensure_admissions_open().await?;
-        if !self.is_admin(self.node_key.verifying_key())
-            || !self.store.admission_requests().await?.contains(request)
-            || self.store.approved_admission(request).await?.is_some()
-        {
-            return Err(ManualAdmissionError::Rejected);
-        }
+        self.prepare_manual_decision().await?;
+        self.require_pending_admission(request).await?;
         self.store.save_admission_rejection(request).await?;
         Ok(())
     }
@@ -599,22 +652,29 @@ impl NativeNetwork {
         &mut self,
         request: &AdmissionRequest,
     ) -> Result<ApprovedAdmission, ManualAdmissionError> {
-        // A cancelled approval for another request of this identity may have
-        // already committed its grant. Recover it before role/member/dedup
-        // decisions, not only after looking up this exact request ID.
-        self.recover_admission_state().await?;
-        self.store.ensure_admissions_open().await?;
-        if !self.is_admin(self.node_key.verifying_key())
-            || !self.store.admission_requests().await?.contains(request)
-            || self.store.admission_rejected(request).await?
-            || request.applicant == self.anchor.root
-        {
+        self.approve_admission(request, ApprovalMode::AllowReplay)
+            .await
+    }
+
+    pub(crate) async fn approve_admission(
+        &mut self,
+        request: &AdmissionRequest,
+        mode: ApprovalMode,
+    ) -> Result<ApprovedAdmission, ManualAdmissionError> {
+        self.prepare_manual_decision().await?;
+        if request.applicant == self.anchor.root {
             return Err(ManualAdmissionError::Rejected);
         }
-        if let Some(approved) = self.store.approved_admission(request).await? {
+        if let ApprovalMode::AllowReplay = mode
+            && let Some(approved) = self.store.approved_admission(request).await?
+        {
+            if self.store.admission_rejected(request).await? {
+                return Err(ManualAdmissionError::Rejected);
+            }
             self.valid_approval(&approved)?;
             return Ok(approved);
         }
+        self.require_pending_admission(request).await?;
         let record = self.admission_record(request).await?;
         self.store.save_admission_approval(request, &record).await?;
         self.store.apply_ready().await?;

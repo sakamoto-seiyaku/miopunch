@@ -127,6 +127,13 @@ pub(super) fn onboarding_view(
                                         welcome(state, alias, ui.delivered_join_link, send, qr, p)
                                     }
                                     Stage::Recovery => recovery_required(state, send, p),
+                                    Stage::RestoringAuthorization => gallery_header(
+                                        UiIcon::Shield,
+                                        "正在核对换机授权",
+                                        Some("请让网络中的另一台成员设备保持在线。核对完成前，暂时无法使用服务或审批加入申请。"),
+                                        p,
+                                    )
+                                    .into_element(),
                                     Stage::Pairing => pairing(state, send, qr, p),
                                     Stage::Contacting | Stage::AwaitingApproval | Stage::Saving => {
                                         joining(state, stage, send, p)

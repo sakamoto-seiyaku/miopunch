@@ -65,8 +65,8 @@ use super::{
         USER_CONTROL_EVENT_CAPACITY, USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY,
         USER_VIEWER_VIDEO_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
         UserControlResponse, UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
-        UserViewerServerMessage, format_admission_request_id, join_request_dto, member_role,
-        membership_stage, required_control_tier,
+        UserViewerServerMessage, join_request_dto, member_role, membership_stage,
+        required_control_tier,
     },
 };
 #[cfg(windows)]
@@ -86,7 +86,7 @@ use crate::{
     file_transfer::{FileError, FileFuture, FileSource, FileState},
     invitation_pairing::PairingInfo,
     local_api::{self, LocalApiLiveClient, host_features},
-    manual_admission::AdmissionStage,
+    manual_admission::AdmissionRequest,
     native_client::{
         ClientError, ClientInvitation, DeviceAlias, NativeClient, NativeClientRuntime,
         NativeHostCapabilities, RecoveryExportOrigin, RecoverySaveConflict, ViewScope,
@@ -94,7 +94,7 @@ use crate::{
     native_clipboard::ClipboardCapabilityProbe,
     native_pairing::NativePairing,
     path_selection::MemberPathKind,
-    service_policy::{GuestInvitation, GuestPhase, RuleStatus, Service, ServiceAccess},
+    service_policy::{GuestInvitation, RuleStatus, Service, ServiceAccess},
     system_clipboard::ClipboardHost,
 };
 #[cfg(windows)]
@@ -1442,13 +1442,7 @@ impl ServiceNodeHost {
             runtime.desktop_stream.set_suspended(true).await?;
             return Ok(());
         }
-        let status = client.status().await;
-        if status.admission != AdmissionStage::Complete
-            || !status.recovery_saved
-            || !status.replacement_ready
-            || status.membership_ended
-            || status.manual_rejected
-        {
+        if !client.status().await.member_ready() {
             return Ok(());
         }
         runtime.desktop_input.set_suspended(false);
@@ -1743,10 +1737,7 @@ impl ServiceNodeHost {
         let self_id = snapshot.node_id;
         let administrator = view.administrator;
         let stage = membership_stage(view.stage);
-        let ready = matches!(
-            stage,
-            ServiceNodeStage::Ready | ServiceNodeStage::Guest(GuestPhase::Active)
-        );
+        let ready = view.stage.is_ready();
 
         let requests = view
             .pending_admissions
@@ -3060,28 +3051,12 @@ impl UserControlBackend for ServiceNodeHost {
                             message: "节点尚未打开".to_owned(),
                         };
                     };
-                    let requests = match client.requests().await {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return UserControlResponse::Error {
-                                message: err.to_string(),
-                            };
-                        }
-                    };
-                    let Some(req) = requests.into_iter().find(|req| {
-                        req.applicant.to_string() == applicant
-                            && format_admission_request_id(req) == request_id
-                    }) else {
+                    let Ok(request) = AdmissionRequest::from_ids(&applicant, &request_id) else {
                         return UserControlResponse::Error {
-                            message: "这条加入申请已处理".to_owned(),
+                            message: "申请人节点 ID 或申请 ID 无效".to_owned(),
                         };
                     };
-                    let res = if approve {
-                        client.approve(&req).await.map(|_| ())
-                    } else {
-                        client.reject(&req).await
-                    };
-                    match res {
+                    match client.decide_admission(&request, approve).await {
                         Ok(()) => UserControlResponse::Message {
                             message: if approve {
                                 "已批准。等待对方保存入网资料。".to_owned()
@@ -3638,12 +3613,6 @@ impl UserControlBackend for ServiceNodeHost {
                     };
                     UserControlResponse::Netcheck(report)
                 }
-                UserControlRequest::VerifyRecoveryCard {
-                    payload,
-                    passphrase,
-                } => UserControlResponse::RecoveryVerified(
-                    host_features::verify_host_recovery_card(payload, passphrase).await,
-                ),
                 UserControlRequest::PrepareEncryptedBackup { passphrase } => {
                     let Some(client) = self.active_client() else {
                         return local_api::error(

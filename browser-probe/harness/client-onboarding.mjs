@@ -82,6 +82,144 @@ async function openProfile(name) {
   return { context, page: context.pages()[0] ?? await context.newPage() };
 }
 
+async function loadFileHost(page) {
+  await page.goto(address + 'file-host/');
+  await page.evaluate(() => window.miocube.ready);
+}
+
+async function closeOwner(page) {
+  return page.evaluate(async () => {
+    if (window.miocube) return window.miocube.close();
+    await window.node?.close();
+    return null;
+  });
+}
+
+async function trySecondTab(page) {
+  return page.evaluate(async () => {
+    try {
+      const state = await miocube.open();
+      await miocube.close();
+      return state.id;
+    } catch (error) {
+      if (String(error).includes('identity already active in another page')) return null;
+      throw error;
+    }
+  });
+}
+
+async function pageLifecycle({context, page}, configuration) {
+  const other = await context.newPage();
+  try {
+    await loadFileHost(other);
+    const id = await page.evaluate(async configuration => {
+      if ('node' in miocube) throw new Error('page exposes the SDK owner');
+      const { BrowserNetwork } = await import('./pkg/compiled.js');
+      const prototype = BrowserNetwork.prototype;
+      const { observe_state, enable_files, close, free } = prototype;
+      const leased = async () => (await navigator.locks.query()).held
+        .some(lock => lock.name === 'miocube-browser-network-v1');
+      const status = document.querySelector('#status');
+      const rendered = () => JSON.parse(status.textContent);
+
+      // Delay delivery of a real pre-acknowledgement projection until the
+      // new generation is visible. Never retain or export the SDK instance.
+      const observed = Promise.withResolvers();
+      const deliver = Promise.withResolvers();
+      prototype.observe_state = function (cursor) {
+        prototype.observe_state = observe_state;
+        const next = observe_state.call(this, cursor);
+        observed.resolve(next);
+        return next.then(async value => { await deliver.promise; return value; });
+      };
+      const initial = await miocube.create(configuration);
+      await miocube.exportPaperRecoveryCard(true);
+      const delayed = JSON.parse(await observed.promise);
+      if (delayed.status.recovery_saved) throw new Error('missing old recovery projection');
+      await miocube.acknowledgeRecoverySaved();
+
+      const entered = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      const events = [];
+      prototype.enable_files = async function () {
+        prototype.enable_files = enable_files;
+        const action = enable_files.call(this);
+        entered.resolve();
+        await Promise.all([action, resume.promise]);
+        events.push('file');
+      };
+      prototype.close = async function () {
+        events.push('close');
+        if (!miocube.status().active || !rendered().active || !await leased())
+          throw new Error('page retired before SDK close');
+        await close.call(this);
+        if (await leased() || !miocube.status().active || !rendered().active)
+          throw new Error('incorrect lease release boundary');
+        events.push('released');
+      };
+      prototype.free = function () {
+        if (!miocube.status().active || !rendered().active) throw new Error('inactive before free');
+        free.call(this);
+        events.push('free');
+      };
+      const fresh = Promise.withResolvers();
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            const state = JSON.parse(node.textContent);
+            if (!state.active) events.push('inactive');
+            else if (state.id !== initial.id || !state.status.recovery_saved) events.push('stale');
+            else if (state.status.display_name === 'Reopened') fresh.resolve();
+            else events.push('active');
+          }
+        }
+      });
+      observer.observe(status, {childList: true});
+      const file = miocube.enableFiles();
+      await entered.promise;
+      const first = miocube.close();
+      const second = miocube.close();
+      const [write, restart] = await Promise.allSettled([miocube.beginManagementSession(), miocube.open()]);
+      if (write.status !== 'rejected' || restart.status !== 'rejected' || !miocube.status().active)
+        throw new Error('closing page still accepts operations or published inactive early');
+
+      window.finishPageClose = async () => {
+        if (events.length || !await leased()) throw new Error('close overtook the file action');
+        resume.resolve();
+        const [, a, b] = await Promise.all([file, first, second]);
+        const again = await miocube.close();
+        if ([a, b, again, miocube.status(), rendered()].some(state => state.active !== false) ||
+            events.join() !== 'file,close,released,free,inactive' || !document.querySelector('#file-tasks').hidden)
+          throw new Error('page did not publish inactive once after SDK release and free');
+        events.length = 0;
+        prototype.close = close;
+        prototype.free = free;
+      };
+      window.reopenSamePage = async () => {
+        const reopened = await miocube.open();
+        deliver.resolve();
+        // A fresh update must still reach the page after the delayed one.
+        await miocube.setDeviceDisplayName('Reopened');
+        await fresh.promise;
+        observer.disconnect();
+        if (![reopened, miocube.status(), rendered()].every(state =>
+          state.active && state.id === initial.id && state.status.recovery_saved) ||
+            events.join() !== 'active' || miocube.status().status.display_name !== 'Reopened' ||
+            !await leased() || document.querySelector('#file-tasks').hidden)
+          throw new Error('same-page reopen lost the identity or rendered a stale projection');
+        return reopened.id;
+      };
+      return initial.id;
+    }, configuration);
+    if (await trySecondTab(other) !== null) throw new Error('second tab opened during drain');
+    await page.evaluate(() => window.finishPageClose());
+    const acquired = await trySecondTab(other);
+    const reopened = await page.evaluate(() => window.reopenSamePage());
+    if (await trySecondTab(other) !== null) throw new Error('second tab opened during renewed lease');
+    return { id, acquired, reopened };
+  } finally { await other.close(); }
+}
+
 async function dispatch(command) {
   const { actor: name, op, args = [] } = command;
   if (op === 'close' && name === 'runner') {
@@ -89,7 +227,7 @@ async function dispatch(command) {
     for (const [name, actor] of actors) {
       try {
         try {
-          if (!actor.page.isClosed()) await actor.page.evaluate(async () => { await window.node?.close(); });
+          if (!actor.page.isClosed()) await closeOwner(actor.page);
         } finally {
           await actor.context.close();
         }
@@ -100,15 +238,18 @@ async function dispatch(command) {
     await new Promise(resolve => server.close(resolve));
     return { cleanup };
   }
-  if (op === 'open') {
+  if (op === 'open' || op === 'open_file_host') {
     if (actors.has(name)) throw new Error('actor already exists');
     const actor = await openProfile(name);
     actors.set(name, actor);
-    await load(actor);
+    if (op === 'open_file_host') await loadFileHost(actor.page);
+    else await load(actor);
     return { browserVersion: actor.context.browser().version(), normalPublicTrust: true };
   }
   const actor = actors.get(name);
   if (!actor) throw new Error('unknown actor');
+  if (op === 'close') return closeOwner(actor.page);
+  if (op === 'page_lifecycle') return pageLifecycle(actor, args[0]);
   // Allow this origin on the local provider, then pass its peer ID to each case.
   if (op === 'web_socket_close_target') return address;
   // args: a second admitted member to stall, then the local Web provider.
@@ -208,15 +349,12 @@ async function dispatch(command) {
   if (op === 'duplicate_start') {
     const page = await actor.context.newPage();
     try {
-      await load({ page });
-      return await page.evaluate(async () => {
-        try { const node = await window.api.BrowserNetwork.start('{}'); await node.close(); return { rejected: false }; }
-        catch { return { rejected: true }; }
-      });
+      await loadFileHost(page);
+      return { rejected: await trySecondTab(page) === null };
     } finally { await page.close(); }
   }
   if (op === 'reload') {
-    await actor.page.evaluate(async () => { await window.node?.close(); });
+    await closeOwner(actor.page);
     await load(actor);
     return true;
   }
@@ -240,15 +378,11 @@ async function dispatch(command) {
       await actor.page.close();
       actor.page = reopened;
     }
-    await actor.page.goto(address + 'file-host/');
-    await actor.page.evaluate(() => window.miocube.ready);
+    await loadFileHost(actor.page);
     await actor.page.getByRole('button', {name: 'Start / reopen node'}).click();
     await actor.page.locator('#file-tasks').waitFor();
     if (args[0]) await actor.page.locator(`[data-task="${args[0]}"]`).waitFor();
-    return actor.page.evaluate(() => {
-      window.node = window.miocube.node;
-      return window.miocube.status().id;
-    });
+    return actor.page.evaluate(() => window.miocube.status().id);
   }
   if (op === 'file_task_view_text') return actor.page.locator(`[data-task="${args[0]}"]`).innerText();
   if (op === 'file_task_view_wait_text') {

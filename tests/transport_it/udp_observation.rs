@@ -236,7 +236,12 @@ async fn relay_disabled_observes_the_real_quic_socket_through_a_controlled_nat()
     assert!(nat.packets.load(Ordering::Relaxed) > 0);
     // The controlled NAT is on loopback. Observation can report its mapping,
     // but that mapping is not eligible for automatic advertisement.
-    assert!(!endpoint.addr().ip_addrs().any(|addr| *addr == nat.mapped_addr));
+    assert!(
+        !endpoint
+            .addr()
+            .ip_addrs()
+            .any(|addr| *addr == nat.mapped_addr)
+    );
     assert!(endpoint.home_relay_status().get().is_empty());
     endpoint.close().await;
 }
@@ -570,6 +575,9 @@ async fn changed_nat_mapping_replaces_the_old_candidate_after_network_change() {
         .unwrap();
     let old_state = fresh(&endpoint).await;
     assert!(old_state.is_fresh());
+    let source = endpoint.bound_sockets()[0];
+    let binding = endpoint.binding_network_generation(source).unwrap();
+    let route = endpoint.binding_route_generation(source, ingress).unwrap();
     nat.task.abort();
     let _ = nat.task.await;
     let new_nat = NatProxy::start_on(observer_addr, ingress).await;
@@ -580,6 +588,13 @@ async fn changed_nat_mapping_replaces_the_old_candidate_after_network_change() {
     }).await;
     assert!(state.is_fresh());
     assert!(!old_state.is_fresh(), "old NAT mapping stayed valid");
+    assert!(!binding.is_current() && !route.is_current());
+    assert!(
+        endpoint
+            .binding_route_generation(source, ingress)
+            .unwrap()
+            .is_current()
+    );
     assert!(!endpoint.addr().ip_addrs().any(|addr| *addr == old_mapped));
     endpoint.close().await;
 }

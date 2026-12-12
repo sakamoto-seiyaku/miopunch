@@ -43,7 +43,9 @@ use crate::{
     connection_coordinator::ADMISSION_RECEIPT_ALPN,
     control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl},
     file_transfer::{FileSource, FileTaskStatus},
-    manual_admission::{AdmissionRequest, AdmissionStage, ManualExchange, ManualInvitation},
+    manual_admission::{
+        AdmissionRequest, AdmissionStage, ApprovalMode, ManualExchange, ManualInvitation,
+    },
     native_admission_rotation::{self, RotationConfirmation},
     native_file_transfer::SendRecovery,
     native_member_links,
@@ -133,6 +135,7 @@ pub struct ClientStatus {
     /// Recorded recovery-card export progress. `None` means the record could not be read or verified.
     pub recovery_exported: Option<bool>,
     pub recovery_saved: bool,
+    pub holds_genesis: bool,
     pub manual_rejected: bool,
     pub membership_ended: bool,
     pub replacement_ready: bool,
@@ -149,28 +152,29 @@ impl ClientStatus {
         }
     }
 
-    pub fn stage_facts(
-        &self,
-        holds_genesis: bool,
-        guest: Option<crate::service_policy::GuestPhase>,
-    ) -> StageFacts {
+    pub fn stage_facts(&self, guest: Option<crate::service_policy::GuestPhase>) -> StageFacts {
         StageFacts {
             admission: self.manual_join_phase(),
             guest,
             membership_ended: self.membership_ended,
-            holds_genesis,
+            holds_genesis: self.holds_genesis,
             recovery_saved: self.recovery_saved,
+            replacement_pending: !self.replacement_ready,
             manual_rejected: self.manual_rejected,
         }
+    }
+
+    /// Background member work must also respect the runtime's card-save gate.
+    pub fn member_ready(&self) -> bool {
+        self.stage_facts(None).stage() == MembershipStage::Ready && self.recovery_saved
     }
 }
 
 /// Common read of the applied revision for the SDK ledger and host projections.
 struct MembershipRead {
-    cursor: u64,
     status: ClientStatus,
     guest: Option<LocalGuestStatus>,
-    pending_admissions: Vec<AdmissionRequest>,
+    view: MembershipView,
 }
 
 /// Only host metadata accompanies the scoped rows; the ledger and name
@@ -183,7 +187,6 @@ pub struct NativeMembershipSnapshot {
     pub has_device_alias: bool,
     pub holds_genesis: bool,
     pub recovery_exported: Option<bool>,
-    pub(crate) replacement_ready: bool,
     pub(crate) directory: PathBuf,
 }
 
@@ -192,6 +195,7 @@ pub struct NativeMembershipSnapshot {
 pub struct ClientStateSnapshot {
     pub cursor: u64,
     pub status: ClientStatus,
+    pub stage: MembershipStage,
     pub guest: Option<LocalGuestStatus>,
     pub pending_admissions: Vec<AdmissionRequest>,
     pub admission_display_names: BTreeMap<VerifyingKey, String>,
@@ -495,12 +499,12 @@ impl NativeClient {
     /// Read the local role and admission together, without loading the provider ledger.
     pub(crate) async fn membership_status(
         &self,
-    ) -> Result<(ClientStatus, Option<LocalGuestStatus>), ClientError> {
+    ) -> Result<(ClientStatus, Option<LocalGuestStatus>, MembershipStage), ClientError> {
         let _transition = self.migration.transition.lock().await;
         let runtime = self.runtime();
         let node = runtime.node.lock().await;
         let read = runtime.read_membership(&node, ViewScope::Members).await?;
-        Ok((read.status, read.guest))
+        Ok((read.status, read.guest, read.view.stage))
     }
 
     /// Observe the installed node without advancing admission or mounting host services.
@@ -511,35 +515,15 @@ impl NativeClient {
         let _transition = self.migration.transition.lock().await;
         let runtime = self.runtime();
         let node = runtime.node.lock().await;
-        let MembershipRead {
-            cursor,
-            status,
-            guest,
-            pending_admissions,
-        } = runtime.read_membership(&node, scope).await?;
-        let holds_genesis = node.directory.join("genesis.credential").is_file();
-        let view = MembershipView::project(
-            MembershipFacts {
-                cursor,
-                local: status.node.node_id,
-                members: &status.node.members,
-                stage: status.stage_facts(holds_genesis, guest.map(|guest| guest.phase)),
-                pending_admissions: pending_admissions
-                    .into_iter()
-                    .map(|r| (r.applicant, r.request_id)),
-                admission_display_names: &node.device_naming.names,
-            },
-            scope,
-        );
+        let MembershipRead { status, view, .. } = runtime.read_membership(&node, scope).await?;
         Ok(NativeMembershipSnapshot {
             view,
             node_id: status.node.node_id,
             anchor: status.node.anchor,
             display_name: status.display_name,
             has_device_alias: status.has_device_alias,
-            holds_genesis,
+            holds_genesis: status.holds_genesis,
             recovery_exported: status.recovery_exported,
-            replacement_ready: status.replacement_ready,
             directory: node.directory.clone(),
         })
     }
@@ -1650,6 +1634,7 @@ impl NativeClientRuntime {
                 .map(|state| state.is_some_and(|state| state.exported))
                 .ok(),
             recovery_saved: self.recovery_saved.load(Ordering::Acquire),
+            holds_genesis: node.directory.join("genesis.credential").is_file(),
             manual_rejected,
             membership_ended,
             replacement_ready: self.replacement_ready.load(Ordering::Acquire),
@@ -1699,25 +1684,47 @@ impl NativeClientRuntime {
             let status = self.status_of(node).await;
             let services = self.services.lock().await;
             let guest = services.local_guest_status(node)?;
-            if cursor == node.store.changes.cursor() {
-                return Ok(MembershipRead {
-                    status,
-                    guest,
-                    pending_admissions,
-                    cursor,
-                });
+            if cursor != node.store.changes.cursor() {
+                continue;
             }
+            let view = MembershipView::project(
+                MembershipFacts {
+                    cursor,
+                    local: status.node.node_id,
+                    members: &status.node.members,
+                    stage: status.stage_facts(guest.as_ref().map(|guest| guest.phase)),
+                    pending_admissions: pending_admissions
+                        .into_iter()
+                        .map(|r| (r.applicant, r.request_id)),
+                    admission_display_names: &node.device_naming.names,
+                },
+                scope,
+            );
+            return Ok(MembershipRead {
+                status,
+                guest,
+                view,
+            });
         }
     }
 
     async fn runtime_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
         let node = self.node.lock().await;
         let MembershipRead {
-            cursor,
             status,
             guest,
-            pending_admissions,
-        } = self.read_membership(&node, ViewScope::Host).await?;
+            view,
+        } = self
+            .read_membership(&node, ViewScope::PendingAdmissions)
+            .await?;
+        let pending_admissions = view
+            .pending_admissions
+            .into_iter()
+            .map(|row| AdmissionRequest {
+                applicant: row.applicant,
+                request_id: row.request_id,
+            })
+            .collect::<Vec<_>>();
         let admission_history = node.store.admission_history().await?;
         let admission_display_names = node.device_naming.names.display_names(
             pending_admissions
@@ -1727,6 +1734,7 @@ impl NativeClientRuntime {
         );
         Ok(ClientStateSnapshot {
             status,
+            stage: view.stage,
             guest,
             pending_admissions,
             admission_display_names,
@@ -1734,7 +1742,7 @@ impl NativeClientRuntime {
             admission_rotation: node.rotation_progress().await?,
             network_migration: None,
             device_operations: crate::native_device_management::operation_state(&node)?,
-            cursor,
+            cursor: view.cursor,
         })
     }
 }
@@ -2251,10 +2259,12 @@ impl NativeClient {
             .ok_or_else(|| "precode count unavailable".into())
     }
     pub async fn requests(&self) -> Result<Vec<AdmissionRequest>, ClientError> {
-        let _transition = self.migration.transition.lock().await;
-        let runtime = self.runtime();
-        let node = runtime.node.lock().await;
-        Ok(node.store.pending_admissions().await?)
+        Ok(self
+            .requests_with_display_names()
+            .await?
+            .into_iter()
+            .map(|(request, _)| request)
+            .collect())
     }
 
     /// Pending requests paired with the latest authenticated display name.
@@ -2310,6 +2320,23 @@ impl NativeClient {
             })
             .collect())
     }
+
+    /// Host decisions apply only to a still-pending attempt, never to a
+    /// previously granted delivery that the applicant can resume.
+    pub async fn decide_admission(
+        &self,
+        request: &AdmissionRequest,
+        approve: bool,
+    ) -> Result<(), ClientError> {
+        if approve {
+            self.approve_with_mode(request, ApprovalMode::PendingOnly)
+                .await?;
+            Ok(())
+        } else {
+            self.reject(request).await
+        }
+    }
+
     pub async fn reject(&self, request: &AdmissionRequest) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
@@ -2414,11 +2441,20 @@ impl NativeClient {
             .await
     }
     pub async fn approve(&self, request: &AdmissionRequest) -> Result<AdmissionStage, ClientError> {
+        self.approve_with_mode(request, ApprovalMode::AllowReplay)
+            .await
+    }
+
+    async fn approve_with_mode(
+        &self,
+        request: &AdmissionRequest,
+        mode: ApprovalMode,
+    ) -> Result<AdmissionStage, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         client_runtime
             .policy
-            .update_membership(async |node| Ok(node.approve_manual_admission(request).await?.stage))
+            .update_membership(async |node| Ok(node.approve_admission(request, mode).await?.stage))
             .await
     }
     /// Resume the same durable SDK attempt. Complete is returned only after

@@ -25,7 +25,6 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | ReleaseViewerInput { .. }
         | ExportRedactedServiceLog { .. }
         | RunNetcheck
-        | VerifyRecoveryCard { .. }
         | PingMember { .. }
         | ListGuests
         | GetRemoteProviderPolicies
@@ -544,7 +543,8 @@ impl From<ThroughputResultDto> for LinkThroughputResult {
 pub fn membership_stage(stage: MembershipStage) -> ServiceNodeStage {
     match stage {
         MembershipStage::Guest(phase) => ServiceNodeStage::Guest(phase),
-        MembershipStage::Removed => ServiceNodeStage::Left,
+        MembershipStage::Removed => ServiceNodeStage::Removed,
+        MembershipStage::RestoringAuthorization => ServiceNodeStage::RestoringAuthorization,
         MembershipStage::RecoveryRequired => ServiceNodeStage::RecoveryRequired,
         MembershipStage::Rejected => ServiceNodeStage::Rejected,
         MembershipStage::Contacting => ServiceNodeStage::Contacting,

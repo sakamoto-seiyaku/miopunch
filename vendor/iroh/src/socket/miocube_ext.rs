@@ -470,6 +470,33 @@ impl EndpointInner {
             )
     }
 
+    /// Scope a newly learned hint. Physical work with a selected source instead
+    /// carries its binding_route_generation through validation and commit.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn validation_scope(
+        &self,
+        address: &TransportAddr,
+        direct: Option<u64>,
+    ) -> Option<ObservationValidity> {
+        match address {
+            TransportAddr::Ip(remote) => Some(self.family_network_generation(remote.is_ipv6())),
+            TransportAddr::Custom(remote) if Some(remote.id()) == direct => {
+                Some(self.direct_validation(remote))
+            }
+            // Relay availability is observed by the carrier, not the IP monitor.
+            _ => None,
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn direct_validation(&self, address: &iroh_base::CustomAddr) -> ObservationValidity {
+        self.sock
+            .network_bindings
+            .lock()
+            .expect("network bindings")
+            .direct_validation(address)
+    }
+
     #[cfg(not(wasm_browser))]
     pub(crate) fn family_network_generation(&self, ipv6: bool) -> ObservationValidity {
         self.sock
@@ -2133,43 +2160,36 @@ impl Actor {
     ///
     /// This is triggered when the netmon actor detects a change in the local network
     /// interfaces, assigned IP addresses and routes.
-    pub(super) fn handle_network_change(&mut self, is_major: bool, force_if_unchanged: bool) {
+    pub(super) fn handle_network_change(
+        &mut self,
+        is_major: bool,
+        #[cfg_attr(wasm_browser, allow(unused_variables))] force_if_unchanged: bool,
+    ) {
         #[cfg(not(wasm_browser))]
-        let (changed_families, forced, unaffected_ips) = {
-            let state = self.local_interfaces_watcher.get();
+        let change = {
             let mut bindings = self.sock.network_bindings.lock().expect("network bindings");
-            let mut unaffected = bindings.unchanged_ips(&state);
-            // IPv4 loopback aliases can be used as sources without an individual
-            // interface address entry. Compare their actual interface and prefix too.
-            for round in self
-                .sock
-                .udp_traversal
-                .lock()
-                .expect("traversal registry")
+            let rounds = self.sock.udp_traversal.lock().expect("traversal registry");
+            let sources = rounds
                 .values()
-            {
-                unaffected.extend(
-                    round
-                        .sources
-                        .lock()
-                        .expect("round sources")
-                        .iter()
-                        .filter(|ip| bindings.source_unchanged(**ip, &state))
-                        .copied(),
-                );
-            }
-            let (families, forced) = bindings.update(state.clone(), force_if_unchanged);
-            (families, forced, (!forced).then_some(unaffected))
+                .flat_map(|round| round.sources.lock().expect("round sources").clone());
+            bindings.update(
+                self.local_interfaces_watcher.get(),
+                is_major,
+                force_if_unchanged,
+                sources.chain(self.sock.ip_bind_addrs.iter().map(SocketAddr::ip)),
+                &self.sock.mapped_addrs,
+            )
         };
+        #[cfg(not(wasm_browser))]
+        let Some(change) = change else { return };
         #[cfg(wasm_browser)]
-        let (changed_families, forced, unaffected_ips) = (
-            [true, true],
-            true,
-            None::<std::collections::HashSet<IpAddr>>,
-        );
-        if !changed_families.iter().any(|changed| *changed) {
-            return;
-        }
+        let change = network::NetworkChange {
+            is_major,
+            families: [true, true],
+            unaffected_ips: None,
+        };
+        let forced = change.forced();
+        let changed_families = change.families;
         debug!(is_major, "link change detected");
         self.transports_network_change.refresh_custom_addresses();
         {
@@ -2187,19 +2207,7 @@ impl Actor {
                 .expect("traversal registry")
                 .extract_if(|_, round| {
                     let sources = round.sources.lock().expect("round sources");
-                    forced
-                        || if sources.is_empty() {
-                            self.sock
-                                .ip_bind_addrs
-                                .iter()
-                                .any(|addr| changed_families[usize::from(addr.is_ipv6())])
-                        } else {
-                            sources.iter().any(|ip| {
-                                !unaffected_ips
-                                    .as_ref()
-                                    .is_some_and(|unchanged| unchanged.contains(ip))
-                            })
-                        }
+                    change.affects_round(&sources, &self.sock.ip_bind_addrs)
                 })
                 .map(|(_, round)| round)
                 .collect::<Vec<_>>();
@@ -2248,31 +2256,16 @@ impl Actor {
         } else {
             self.re_stun(UpdateReason::LinkChangeMinor);
         }
-        self.remote_map.on_network_change(
-            is_major,
-            changed_families,
-            unaffected_ips.as_ref().map(|ips| Arc::new(ips.clone())),
-        );
-
-        // A path survives the batch only if it survived every event, including
-        // the one that makes the gateway usable again.
+        self.remote_map.on_network_change(&change);
         let pending = match self.call_notify_quic_network_change.take() {
             Some(mut pending) => {
-                pending.is_major |= is_major;
-                pending.unaffected_ips =
-                    pending
-                        .unaffected_ips
-                        .zip(unaffected_ips)
-                        .map(|(mut old, new)| {
-                            old.retain(|ip| new.contains(ip));
-                            old
-                        });
+                pending.change.merge(change);
                 pending
             }
-            None => PendingNetworkChangeNotify::new(is_major, unaffected_ips),
+            None => PendingNetworkChangeNotify::new(change),
         };
         if self.has_usable_network() {
-            self.notify_quic_network_change(pending.is_major, pending.unaffected_ips);
+            self.notify_quic_network_change(pending.change);
         } else {
             self.call_notify_quic_network_change = Some(pending);
         }
@@ -2282,14 +2275,12 @@ impl Actor {
     ///
     /// This is decoupled from receiving the network change, because we try to debounce
     /// network changes as they often arrive in groups.
-    pub(super) fn notify_quic_network_change(
-        &mut self,
-        _is_major: bool,
-        unaffected_ips: Option<std::collections::HashSet<IpAddr>>,
-    ) {
+    pub(super) fn notify_quic_network_change(&mut self, change: network::NetworkChange) {
         #[derive(Debug)]
         struct Hint {
-            unaffected_ips: Option<std::collections::HashSet<IpAddr>>,
+            #[cfg(not(wasm_browser))]
+            unaffected_ips: Option<Arc<std::collections::HashSet<IpAddr>>>,
+            #[cfg(not(wasm_browser))]
             mapped: MappedAddrs,
             local_addrs: FxHashSet<IpAddr>,
             #[cfg(not(wasm_browser))]
@@ -2303,7 +2294,7 @@ impl Actor {
                     network::path_is_affected(
                         &self.mapped,
                         network_path,
-                        self.unaffected_ips.as_ref(),
+                        self.unaffected_ips.as_deref(),
                     )
                 }
                 #[cfg(wasm_browser)]
@@ -2314,8 +2305,8 @@ impl Actor {
                     )
                 }
             }
+            #[cfg(not(wasm_browser))]
             fn local_ip_for_recovery(&self, network_path: noq_proto::FourTuple) -> Option<IpAddr> {
-                #[cfg(not(wasm_browser))]
                 if let Some(socket) = network_path.local_socket_id()
                     && let Some(ip) = self
                         .udp_socket_pool
@@ -2367,8 +2358,12 @@ impl Actor {
             }
         }
 
+        #[cfg(wasm_browser)]
+        let _ = change;
         let hint = Hint {
-            unaffected_ips,
+            #[cfg(not(wasm_browser))]
+            unaffected_ips: change.unaffected_ips,
+            #[cfg(not(wasm_browser))]
             mapped: self.sock.mapped_addrs.clone(),
             #[cfg(not(wasm_browser))]
             udp_socket_pool: self.sock.udp_socket_pool.clone(),

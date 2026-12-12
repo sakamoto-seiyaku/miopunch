@@ -103,14 +103,15 @@ object NativeAndroidBridge {
         it.hasWindowFocus() && !it.isFinishing && !it.isDestroyed
     }
 
-    // Init takes the Android files directory. Start takes the selected profile (parent of node/).
+    // Init takes the Android files directory. Prepare takes the selected profile (parent of node/).
     @JvmStatic external fun nativeInitAppContext(application: Context, dataDir: String)
     @JvmStatic external fun nativeHostCommand(expected: Long, stop: Boolean): Long
     @JvmStatic external fun nativeHostState(generation: Long): String?
-    @JvmStatic external fun nativeStartHost(generation: Long, dataDir: String): Boolean
+    @JvmStatic external fun nativePrepareHost(generation: Long, dataDir: String): Boolean
+    @JvmStatic external fun nativeCommitHost(generation: Long): Boolean
     @JvmStatic external fun nativeStopHost(generation: Long, byUser: Boolean): Boolean
     @JvmStatic external fun nativeHostStoppedByUser(generation: Long)
-    @JvmStatic external fun nativeFailHostCommand(generation: Long, detail: String)
+    @JvmStatic external fun nativeAbortHost(generation: Long, detail: String)
     @JvmStatic external fun nativeIsHostRunning(): Boolean
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)

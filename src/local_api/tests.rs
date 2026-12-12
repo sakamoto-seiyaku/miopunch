@@ -585,8 +585,8 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"invite_one_time"}"#,
         r#"{"op":"invite_precode","max_uses":1,"ttl_secs":60}"#,
         r#"{"op":"invite_guest","services":["files"],"ttl_secs":60}"#,
-        r#"{"op":"approve_request","request_id":"x"}"#,
-        r#"{"op":"reject_request","request_id":"x"}"#,
+        r#"{"op":"approve_request","applicant":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","request_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}"#,
+        r#"{"op":"reject_request","applicant":"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c","request_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"}"#,
         r#"{"op":"acl_set_service","service":"files","enabled":true}"#,
         r#"{"op":"acl_set_peer_rule","peer":"p","service":"files","allowed":true}"#,
         r#"{"op":"serve_add","target":"127.0.0.1:8080","allowed_peers":[]}"#,
@@ -611,7 +611,6 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"backup_import","bytes_b64":"no","passphrase":""}"#,
         r#"{"op":"recovery_card_export","passphrase":"redacted"}"#,
         r#"{"op":"recovery_card_export_paper","confirm_plaintext_paper":false}"#,
-        r#"{"op":"recovery_card_verify","card_text":"test"}"#,
         r#"{"op":"leave_network","confirm":false}"#,
         r#"{"op":"reapply_after_removal"}"#,
         r#"{"op":"admin_action","action":{"kind":"custody_status"}}"#,
@@ -871,23 +870,6 @@ async fn cold_start_down_up_and_recovery_persistence() {
             .unwrap(),
         Response::Ok
     ));
-    assert_eq!(
-        status(&mut client, Stage::Running).await.pending_actions,
-        [LocalApiPendingAction::ConfirmRecoveryCard]
-    );
-    let verified = connect_and_call(
-        &mut client,
-        Request::RecoveryCardVerify {
-            card_text: fs::read_to_string(path).unwrap(),
-            passphrase: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(verified, Response::RecoveryCardVerified { network_id } if Some(network_id) == running.network_id)
-    );
-
     assert_eq!(
         status(&mut client, Stage::Running).await.pending_actions,
         [LocalApiPendingAction::ConfirmRecoveryCard]
@@ -2040,9 +2022,8 @@ async fn secret_frames_wipe_and_rejected_credentials_do_not_enter_diagnostics() 
         LeaseRegistry::new(),
     ));
     let (mut pipe, task) = connect(server, |_| Ok(context(Admin)));
-    let request = Request::RecoveryCardVerify {
-        card_text: "unparseable".to_owned(),
-        passphrase: Some(SECRET.to_owned().into()),
+    let request = Request::RecoveryCardExport {
+        passphrase: SECRET.to_owned().into(),
     };
     assert!(!format!("{request:?}").contains(SECRET));
     assert!(!format!("{:?}", RecoveryPassphrase::from(SECRET.to_owned())).contains(SECRET));
@@ -2070,7 +2051,7 @@ async fn secret_frames_wipe_and_rejected_credentials_do_not_enter_diagnostics() 
     assert!(matches!(
         failure,
         Response::Error {
-            code: Code::InvalidArgument,
+            code: Code::Unconfigured,
             ..
         }
     ));
@@ -2082,7 +2063,7 @@ async fn secret_frames_wipe_and_rejected_credentials_do_not_enter_diagnostics() 
     else {
         panic!("expected safe diagnostics")
     };
-    assert!(text.contains("RecoveryCardVerify InvalidArgument"));
+    assert!(text.contains("RecoveryCardExport Unconfigured"));
     assert!(!text.contains(SECRET));
     drop(pipe);
     finish(task).await;
@@ -3213,13 +3194,16 @@ async fn recovery_verify_resolves_a_user_file_and_returns_only_its_network() {
     let text = card.export_paper(PlaintextPaperConfirmation::Confirmed);
     let path = profile.path().join("paper-card");
     std::fs::write(&path, text.as_bytes()).unwrap();
-    let payload = host_features::read_recovery_card_input(path.to_str().unwrap().to_owned().into())
-        .await
-        .unwrap();
-    let outcome = host_features::verify_host_recovery_card(payload, None).await;
-    assert!(outcome.ok);
-    assert_eq!(outcome.network_id, Some(network_id(card.anchor())));
-    let json = serde_json::to_string(&outcome).unwrap();
-    assert!(!json.contains(text.as_str()));
-    assert!(!json.contains(path.to_str().unwrap()));
+    let payload = read_recovery_card_file(path.clone()).await.unwrap();
+    let verified = verify_recovery_card(payload, None).await.unwrap();
+    assert_eq!(verified, network_id(card.anchor()));
+
+    // A pasted path must never be treated as permission to open a file.
+    let pasted = path.to_str().unwrap().to_owned().into();
+    let error = verify_recovery_card(pasted, None).await.unwrap_err();
+    assert_eq!(error.to_string(), "invalid recovery card or passphrase");
+    assert!(
+        serde_json::from_str::<Request>(r#"{"op":"recovery_card_verify","card_text":"test"}"#)
+            .is_err()
+    );
 }

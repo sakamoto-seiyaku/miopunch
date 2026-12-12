@@ -3,7 +3,8 @@ use crate::{
     admission_rotation::RotationProgress,
     manual_admission::AdmissionRequest,
     native_client::{
-        ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, NativeClient,
+        ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, MembershipStage,
+        NativeClient,
     },
     native_forwarding::ServeEdit,
     service_policy::{GuestPhase, LocalGuestStatus},
@@ -441,13 +442,18 @@ pub async fn status(client: &NativeClient) -> Value {
 }
 
 async fn try_status(client: &NativeClient) -> Result<Value, ClientError> {
-    let (status, guest) = client.membership_status().await?;
-    Ok(status_json(status, guest))
+    let (status, guest, stage) = client.membership_status().await?;
+    Ok(status_json(status, guest, stage))
 }
 
-fn status_json(status: ClientStatus, guest: Option<LocalGuestStatus>) -> Value {
+fn status_json(
+    status: ClientStatus,
+    guest: Option<LocalGuestStatus>,
+    stage: MembershipStage,
+) -> Value {
     let mut result = json!({
         "node": status.node.node_id.to_string(),
+        "stage": stage.client_label(),
         "network": status.node.anchor.root.to_string(),
         "genesis": status.node.anchor.genesis.to_string(),
         "recovery_exported": status.recovery_exported,
@@ -456,25 +462,15 @@ fn status_json(status: ClientStatus, guest: Option<LocalGuestStatus>) -> Value {
         "records": status.node.applied_count,
     });
     if let Some(guest) = guest {
-        result["automatic_retry"] = json!(guest.phase == GuestPhase::Pending);
-        let guest = guest.to_json();
-        result["stage"] = guest["stage"].clone();
-        result["guest"] = guest;
+        result["automatic_retry"] = json!(stage == MembershipStage::Guest(GuestPhase::Pending));
+        result["guest"] = guest.to_json();
         result["admission_attempt"] = Value::Null;
         result["members"] = json!([]);
     } else {
-        result["stage"] = if !status.recovery_saved {
-            json!("AwaitingRecoverySave")
-        } else if !status.replacement_ready {
-            json!("RestoringAuthorization")
-        } else if status.membership_ended {
-            json!("Removed")
-        } else if status.manual_rejected {
-            json!("Rejected")
-        } else {
-            json!(format!("{:?}", status.admission))
-        };
-        result["automatic_retry"] = json!(!status.manual_rejected && !status.membership_ended);
+        result["automatic_retry"] = json!(!matches!(
+            stage,
+            MembershipStage::Rejected | MembershipStage::Removed
+        ));
         result["admission_attempt"] = status
             .admission_attempt
             .map_or(Value::Null, |attempt| attempt.public_json());
@@ -501,7 +497,7 @@ fn status_json(status: ClientStatus, guest: Option<LocalGuestStatus>) -> Value {
 }
 
 fn state_snapshot_json(snapshot: ClientStateSnapshot) -> Value {
-    json!({"cursor":snapshot.cursor.to_string(),"status":status_json(snapshot.status, snapshot.guest),
+    json!({"cursor":snapshot.cursor.to_string(),"status":status_json(snapshot.status, snapshot.guest, snapshot.stage),
         "pending_admissions":snapshot.pending_admissions.iter().map(|request| admission_request_json(
             request, snapshot.admission_display_names.get(&request.applicant).map(String::as_str),
         )).collect::<Vec<_>>(),

@@ -474,6 +474,7 @@ pub enum Stage {
     Down,
     New,
     Recovery,
+    RestoringAuthorization,
     Pairing,
     Contacting,
     AwaitingApproval,

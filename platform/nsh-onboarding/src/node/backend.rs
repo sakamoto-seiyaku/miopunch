@@ -20,15 +20,13 @@ use miocube_native::native_client::ClientStatus;
 use miocube_native::{
     client_host::HostLease,
     invitation_pairing::PairingInfo,
-    local_api::host_features,
-    manual_admission::AdmissionStage,
+    local_api::{host_features, read_recovery_card_file, verify_recovery_card},
+    manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient, ViewScope},
     native_pairing::NativePairing,
     service_policy::{GuestPhase, RuleStatus, Service},
     windows_service::{
-        ipc::IpcError,
-        user_bridge::UserControlClient,
-        user_protocol::{format_admission_request_id, membership_stage},
+        ipc::IpcError, user_bridge::UserControlClient, user_protocol::membership_stage,
     },
 };
 #[cfg(any(windows, target_os = "android", test))]
@@ -976,36 +974,6 @@ impl SnapshotPoll {
         // Keep the single RPC in flight, but don't apply an older view after a command.
         self.stale = self.request.is_some();
     }
-}
-
-async fn read_recovery_file(path: PathBuf) -> Result<LocalApiSecret, ClientError> {
-    // Keep this aligned with the host's verification payload limit.
-    const LIMIT: usize = 16 * 1024;
-    tokio::task::spawn_blocking(move || -> Result<LocalApiSecret, ClientError> {
-        use std::io::{ErrorKind, Read as _};
-
-        let unavailable = "could not read the selected recovery card";
-        let file = std::fs::File::open(path).map_err(|_| unavailable)?;
-        if !file.metadata().map_err(|_| unavailable)?.is_file() {
-            return Err(unavailable.into());
-        }
-        let mut text = String::with_capacity(LIMIT + 1);
-        let read = file.take((LIMIT + 1) as u64).read_to_string(&mut text);
-        let text = LocalApiSecret::from(text);
-        read.map_err(|error| {
-            if error.kind() == ErrorKind::InvalidData {
-                "invalid recovery card text"
-            } else {
-                unavailable
-            }
-        })?;
-        if text.len() > LIMIT {
-            return Err("recovery card input is too large".into());
-        }
-        Ok(text)
-    })
-    .await
-    .map_err(|_| "recovery card reader stopped")?
 }
 
 enum FeatureResult {
@@ -2008,8 +1976,6 @@ impl Controller {
         if self.features.secret.is_some() {
             return Err("正在处理另一项备份或恢复操作。".into());
         }
-        let control = self.service_control();
-        let service_attached = self.is_service_attached();
         self.change(|state| {
             state.recovery_verification_running = true;
             state.recovery_verification = None;
@@ -2024,38 +1990,26 @@ impl Controller {
                 })
             },
             async move {
-                let result = async move {
+                let result = async {
                     let payload = match source {
-                        RecoveryCardSource::File(path) => read_recovery_file(path).await?,
+                        RecoveryCardSource::File(path) => read_recovery_card_file(path).await?,
                         RecoveryCardSource::Pasted(payload) => payload,
                     };
-                    if !service_attached {
-                        return Ok(
-                            host_features::verify_host_recovery_card(payload, passphrase).await,
-                        );
-                    }
-                    let control = control.ok_or("后台服务控制连接尚未就绪。")?;
-                    match rpc(
-                        control.as_ref(),
-                        UserControlRequest::VerifyRecoveryCard {
-                            payload,
-                            passphrase,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(UserControlResponse::RecoveryVerified(outcome)) => Ok(outcome),
-                        _ => Err("后台服务未返回恢复卡验证结果。".into()),
-                    }
+                    verify_recovery_card(payload, passphrase).await
                 }
                 .await;
-                FeatureResult::Verification(result.unwrap_or_else(|error: ClientError| {
-                    VerifyRecoveryOutcome {
+                FeatureResult::Verification(match result {
+                    Ok(network_id) => VerifyRecoveryOutcome {
+                        ok: true,
+                        network_id: Some(network_id),
+                        message: "恢复卡验证通过。".into(),
+                    },
+                    Err(error) => VerifyRecoveryOutcome {
                         ok: false,
                         network_id: None,
                         message: error.to_string(),
-                    }
-                }))
+                    },
+                })
             },
         ));
         Ok(())
@@ -2703,20 +2657,9 @@ impl Controller {
             Action::Decide(applicant, id, approve) => {
                 match self.node_backend()? {
                     NodeBackend::Standalone(client) => {
-                        let request = client
-                            .requests()
-                            .await?
-                            .into_iter()
-                            .find(|request| {
-                                request.applicant.to_string() == applicant
-                                    && format_admission_request_id(request) == id
-                            })
-                            .ok_or("这条加入申请已处理")?;
-                        if approve {
-                            client.approve(&request).await?;
-                        } else {
-                            client.reject(&request).await?;
-                        }
+                        let request = AdmissionRequest::from_ids(&applicant, &id)
+                            .map_err(|_| "申请人节点 ID 或申请 ID 无效")?;
+                        client.decide_admission(&request, approve).await?;
                     }
                     NodeBackend::Service(control) => {
                         rpc_ok(
@@ -3348,10 +3291,7 @@ impl Controller {
             return;
         }
         #[cfg(windows)]
-        if status.admission == AdmissionStage::Complete
-            && status.recovery_saved
-            && status.replacement_ready
-        {
+        if status.member_ready() {
             if !client.desktop_input_status().capable || self.desktop_input_error {
                 self.desktop_input_error = client.install_desktop_input().await.is_err();
             }
@@ -4022,7 +3962,8 @@ fn stage_from_service_dto(stage: ServiceNodeStage) -> Stage {
         ServiceNodeStage::WaitingApproval => Stage::AwaitingApproval,
         ServiceNodeStage::Joining => Stage::Saving,
         ServiceNodeStage::Rejected => Stage::Rejected,
-        ServiceNodeStage::Left => Stage::Removed,
+        ServiceNodeStage::Removed => Stage::Removed,
+        ServiceNodeStage::RestoringAuthorization => Stage::RestoringAuthorization,
         ServiceNodeStage::RecoveryRequired => Stage::Recovery,
         ServiceNodeStage::Ready => Stage::Ready,
         ServiceNodeStage::Paused => Stage::Down,
@@ -4031,7 +3972,7 @@ fn stage_from_service_dto(stage: ServiceNodeStage) -> Stage {
 
 #[cfg(test)]
 pub(crate) fn stage_from_status(status: &ClientStatus) -> Stage {
-    stage_from_service_dto(membership_stage(status.stage_facts(true, None).stage()))
+    stage_from_service_dto(membership_stage(status.stage_facts(None).stage()))
 }
 
 fn optional_alias(name: &str) -> Result<Option<DeviceAlias>, ClientError> {
@@ -4048,13 +3989,144 @@ fn alias_text(alias: Option<DeviceAlias>, name: String) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
+    use miocube_types::desktop_stream::CtrlAltDelOutcome;
+
+    #[cfg(not(target_os = "android"))]
+    struct NoopSas;
+
+    #[cfg(not(target_os = "android"))]
+    impl miocube_native::desktop_stream::SasDispatcher for NoopSas {
+        fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+            (CtrlAltDelOutcome::Unavailable, None)
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn standalone_restored_admin_projects_only_actionable_requests() -> Result<(), ClientError>
+    {
+        use miocube_native::{
+            native_network::NativeNetwork, resources::ResourceConfig, service_policy::now,
+        };
+        use miocube_types::device::DeviceAction;
+
+        let base =
+            std::env::temp_dir().join(format!("miocube-restored-admin-{}", std::process::id()));
+        std::fs::create_dir(&base)?;
+        let resources = ResourceConfig {
+            replacement: Some(Vec::new()),
+            ..Default::default()
+        };
+        let source = base.join("source");
+        let owner =
+            NativeClient::create_with_resources(&source, Ipv4Addr::LOCALHOST, resources.clone())
+                .await?;
+        owner.export_recovery_card(Some("test passphrase")).await?;
+        owner.acknowledge_recovery_saved().await?;
+        let precode = owner.issue_precode(now() + 300, Some(1)).await?;
+        let peer = NativeClient::join_with_resources(
+            base.join("peer"),
+            &precode,
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+        )
+        .await?;
+        assert_eq!(
+            peer.request_admission(&precode).await?,
+            AdmissionStage::Complete
+        );
+        let invitation = owner.invitation().await?;
+        let applicant = NativeClient::join_with_resources(
+            base.join("applicant"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            resources,
+        )
+        .await?;
+        assert_eq!(
+            applicant.request_admission(&invitation).await?,
+            AdmissionStage::AwaitingApproval
+        );
+        let request = owner.requests().await?.pop().unwrap();
+        assert_eq!(request.applicant, applicant.status().await.node.node_id);
+        applicant.close().await?;
+        owner.close().await?;
+
+        let path = base.join("node");
+        NativeNetwork::open(&source)
+            .await?
+            .create_backup(&path)
+            .await?;
+        let copy = Arc::new(NativeClient::open(&path, Ipv4Addr::LOCALHOST).await?);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let mut controller = Controller::new(
+            base.clone(),
+            WorkerOptions::default(),
+            state.clone(),
+            #[cfg(windows)]
+            ActiveClient::default(),
+            tx,
+        );
+        controller.attach_client(copy.clone());
+        controller.refresh().await;
+        {
+            let waiting = state.lock().unwrap();
+            assert_eq!(waiting.stage, Stage::RestoringAuthorization);
+            assert!(waiting.administrator && waiting.holds_genesis);
+            assert!(waiting.requests.is_empty());
+            assert!(waiting.host_features.is_none());
+        }
+        copy.complete_node_replacement(peer.address()).await?;
+        controller.refresh().await;
+        {
+            let ready = state.lock().unwrap();
+            assert_eq!(ready.stage, Stage::Ready);
+            assert_eq!(ready.requests.len(), 1);
+            assert_eq!(ready.requests[0].applicant, request.applicant.to_string());
+            assert_eq!(
+                ready.requests[0].id,
+                miocube_native::windows_service::user_protocol::format_admission_request_id(
+                    &request
+                )
+            );
+        }
+        let local = copy.status().await.node.node_id;
+        let leave = copy
+            .propose_device_operation(DeviceAction::Leave, local)
+            .await?;
+        copy.confirm_device_operation(serde_json::from_value(leave["operation"]["id"].clone())?)
+            .await?;
+        drop(copy);
+        let copy = controller.take_standalone_client().unwrap();
+        Arc::into_inner(copy).unwrap().close().await?;
+        let removed = base.join("removed");
+        NativeNetwork::open(path)
+            .await?
+            .create_backup(&removed)
+            .await?;
+        let client = NativeClient::open(removed, Ipv4Addr::LOCALHOST).await?;
+        assert!(!client.status().await.replacement_ready);
+        controller.attach_client(Arc::new(client));
+        controller.refresh().await;
+        {
+            let ended = state.lock().unwrap();
+            assert_eq!(ended.stage, Stage::Removed);
+            assert!(ended.requests.is_empty());
+        }
+        let client = controller.take_standalone_client().unwrap();
+        Arc::into_inner(client).unwrap().close().await?;
+        peer.close().await?;
+        std::fs::remove_dir_all(base)?;
+        Ok(())
+    }
 
     #[cfg(not(target_os = "android"))]
     #[tokio::test]
     async fn manual_join_snapshots_follow_delivery_of_the_same_request() {
         use miocube_native::{
             admission_progress::ApplicationProgress,
-            desktop_stream::SasDispatcher,
             resources::{ResourceConfig, ResourceTable},
             windows_service::{
                 AgentBridgeHub,
@@ -4063,14 +4135,6 @@ mod tests {
                 user_bridge::{UserBridgeCancellationToken as CancellationToken, UserBridgeHub},
             },
         };
-        use miocube_types::desktop_stream::CtrlAltDelOutcome;
-
-        struct NoopSas;
-        impl SasDispatcher for NoopSas {
-            fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
-                (CtrlAltDelOutcome::Unavailable, None)
-            }
-        }
 
         async fn assert_snapshots(
             standalone: &mut Controller,
@@ -4200,7 +4264,8 @@ mod tests {
             .await
             .unwrap();
         let applicant_id = applicant.status().await.node.node_id.to_string();
-        let original_id = format_admission_request_id(&request);
+        let original_id =
+            miocube_native::windows_service::user_protocol::format_admission_request_id(&request);
         for name in ["Laptop", "Laptop renamed"] {
             if name != "Laptop" {
                 applicant.set_device_display_name(name).await.unwrap();
@@ -4577,6 +4642,149 @@ mod tests {
             ActiveClient::default(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn recovery_verification_needs_neither_a_node_nor_a_companion_pipe() {
+        use miocube_native::{
+            recovery_card::PlaintextPaperConfirmation,
+            resources::ResourceConfig,
+            windows_service::{
+                AgentBridgeHub, config::ServiceConfig, leases::LeaseRegistry,
+                user_bridge::UserBridgeHub,
+            },
+        };
+
+        async fn verify(
+            node: &mut Controller,
+            source: RecoveryCardSource,
+            password: Option<&str>,
+        ) -> VerifyRecoveryOutcome {
+            node.perform(Action::VerifyRecoveryCard {
+                source,
+                passphrase: password.map(|p| p.to_owned().into()),
+            })
+            .await
+            .unwrap();
+            assert!(node.state.lock().unwrap().recovery_verification_running);
+            let result = node.features.wait().await;
+            node.finish_feature(result);
+            let state = node.state.lock().unwrap();
+            assert!(!state.recovery_verification_running);
+            state.recovery_verification.clone().unwrap()
+        }
+
+        let base = std::env::temp_dir().join(format!("miocube-verify-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let client = NativeClient::create_with_resources(
+            base.join("node"),
+            Ipv4Addr::LOCALHOST,
+            ResourceConfig {
+                replacement: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let network = miocube_types::NetworkId::from(client.status().await.node.anchor);
+        let paper = client
+            .render_recovery_paper(PlaintextPaperConfirmation::Confirmed)
+            .await
+            .unwrap();
+        let password = "offline card passphrase";
+        let encrypted = base.join("encrypted.card");
+        std::fs::write(
+            &encrypted,
+            client.render_recovery_card(Some(password)).await.unwrap(),
+        )
+        .unwrap();
+        let oversized = base.join("oversized.card");
+        std::fs::write(&oversized, vec![b' '; 16 * 1024 + 1]).unwrap();
+
+        let hub = UserBridgeHub::with_service_node_host(
+            ServiceConfig::new(Some("MioCubeVerifyTest".into()), Some(base.clone())).unwrap(),
+            AgentBridgeHub::new(Arc::new(NoopSas)),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            StopToken::new(),
+        );
+        let host = hub.service_node_host().unwrap();
+        host.set_external_client(Some(Arc::new(client))).await;
+        let mut node = unopened_controller();
+        for companion in [false, true] {
+            if companion {
+                let (control, conn) = hub
+                    .connect_control_duplex(5104, 1, StopToken::new())
+                    .await
+                    .unwrap();
+                node.attach_control(Arc::new(control));
+                node.mark_service_disconnected("control pipe disconnected");
+                conn.await.unwrap().unwrap();
+            }
+            assert_eq!(node.is_service_attached(), companion);
+            assert!(node.service_control().is_none());
+            assert!(node.client.is_none());
+
+            let pasted = RecoveryCardSource::Pasted(paper.to_string().into());
+            let file = || RecoveryCardSource::File(encrypted.clone());
+            for outcome in [
+                verify(&mut node, pasted, None).await,
+                verify(&mut node, file(), Some(password)).await,
+            ] {
+                assert!(outcome.ok);
+                assert_eq!(outcome.network_id, Some(network));
+            }
+            let bad = verify(&mut node, file(), Some("wrong passphrase")).await;
+            assert!(!bad.ok);
+            assert_eq!(bad.network_id, None);
+            assert_eq!(bad.message, "invalid recovery card or passphrase");
+            for source in [
+                RecoveryCardSource::File(oversized.clone()),
+                RecoveryCardSource::Pasted(format!("{:<16385}", paper.as_str()).into()),
+            ] {
+                let bad = verify(&mut node, source, None).await;
+                assert!(!bad.ok);
+                assert_eq!(bad.network_id, None);
+                assert_eq!(bad.message, "recovery card input is too large");
+            }
+        }
+
+        // A completion queued before reattachment must not enter the new session.
+        node.perform(Action::VerifyRecoveryCard {
+            source: RecoveryCardSource::Pasted(paper.to_string().into()),
+            passphrase: None,
+        })
+        .await
+        .unwrap();
+        let stale = node.features.wait().await;
+        let (control, conn) = hub
+            .connect_control_duplex(5104, 1, StopToken::new())
+            .await
+            .unwrap();
+        node.attach_control(Arc::new(control));
+        node.finish_feature(stale);
+        assert!(node.state.lock().unwrap().recovery_verification.is_none());
+        let response = node
+            .service_control()
+            .unwrap()
+            .call(UserControlRequest::GetUiSnapshot)
+            .await
+            .unwrap();
+        let UserControlResponse::UiSnapshot { snapshot } = response else {
+            panic!("expected reconnected host snapshot")
+        };
+        assert_eq!(snapshot.network_anchor, Some(network));
+        assert!(snapshot.holds_genesis);
+        assert_eq!(snapshot.stage, ServiceNodeStage::RecoveryRequired);
+        let status = host.active_client().unwrap().status().await;
+        assert_eq!(status.recovery_exported, Some(false));
+        assert!(!status.recovery_saved);
+        node.mark_service_disconnected("test finished");
+        conn.await.unwrap().unwrap();
+        host.shutdown().await;
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

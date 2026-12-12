@@ -107,7 +107,6 @@ pub use miocube_ext::{UdpObservation, UdpObservationFailure};
 pub(crate) mod biased_rtt_path_selector;
 pub(crate) mod concurrent_read_map;
 pub(crate) mod mapped_addrs;
-#[cfg(not(wasm_browser))]
 mod network;
 pub(crate) mod remote_map;
 #[cfg(not(wasm_browser))]
@@ -1537,9 +1536,7 @@ struct PendingNetworkChangeNotify {
     next_check: Instant,
     /// Current backoff interval.
     interval: Duration,
-    /// Whether this was a major change.
-    is_major: bool,
-    unaffected_ips: Option<std::collections::HashSet<IpAddr>>,
+    change: network::NetworkChange,
     /// When we started polling (to enforce a max wait).
     started: Instant,
 }
@@ -1549,12 +1546,11 @@ impl PendingNetworkChangeNotify {
     const MAX_INTERVAL: Duration = Duration::from_secs(1);
     const MAX_WAIT: Duration = Duration::from_secs(5);
 
-    fn new(is_major: bool, unaffected_ips: Option<std::collections::HashSet<IpAddr>>) -> Self {
+    fn new(change: network::NetworkChange) -> Self {
         Self {
             next_check: Instant::now() + Self::INITIAL_INTERVAL,
             interval: Self::INITIAL_INTERVAL,
-            is_major,
-            unaffected_ips,
+            change,
             started: Instant::now(),
         }
     }
@@ -1769,10 +1765,8 @@ impl Actor {
                     };
                     if has_network || pending.expired() {
                         // Gateway appeared or we've waited long enough, notify now.
-                        let is_major = pending.is_major;
-                        let unaffected_ips = pending.unaffected_ips.clone();
-                        self.call_notify_quic_network_change = None;
-                        self.notify_quic_network_change(is_major, unaffected_ips);
+                        let pending = self.call_notify_quic_network_change.take().expect("pending change");
+                        self.notify_quic_network_change(pending.change);
                     } else {
                         // No gateway yet, back off and try again.
                         trace!(

@@ -1,8 +1,6 @@
 //! Installed browser authorization, session qualification and commit publication.
 use super::*;
-use miocube_core::membership_view::{
-    ManualJoinPhase, MembershipFacts, MembershipStage, MembershipView, StageFacts, ViewScope,
-};
+use miocube_core::membership_view::{MembershipFacts, MembershipView, ViewScope};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -144,25 +142,8 @@ impl BrowserGate {
             (saved, state.changes.cursor(), guest)
         };
         let auth = saved.management_view()?;
-        let mut status = saved.public_status(pairing, running, guest);
         let members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
         let local = saved.identity();
-        // Keep the browser's pairing/replacement envelope.
-        let host_stage = status["stage"].as_str().unwrap_or_default();
-        let host_transition = matches!(
-            host_stage,
-            "Pairing"
-                | "ReplacementPaused"
-                | "RestoringAuthorization"
-                | "AwaitingManagementRecovery"
-        );
-        let admission = if saved.authorization.is_none() {
-            ManualJoinPhase::awaiting_delivery(saved.admission_attempt())
-        } else if saved.secret.is_none() {
-            ManualJoinPhase::Joining
-        } else {
-            ManualJoinPhase::Complete
-        };
         let pending_admissions = saved
             .approvals
             .iter()
@@ -175,42 +156,15 @@ impl BrowserGate {
                 members: &members,
                 pending_admissions,
                 admission_display_names: &saved.device_naming.names,
-                stage: StageFacts {
-                    admission,
-                    guest,
-                    membership_ended: saved.authorization.is_some_and(|id| {
-                        auth.as_ref()
-                            .is_some_and(|auth| !auth.membership_authorization_valid(id, local))
-                    }),
-                    holds_genesis: saved.creator_seed.is_some(),
-                    recovery_saved: saved.recovery_saved,
-                    manual_rejected: saved.authorization.is_none() && saved.manual_retry_stopped(),
-                },
+                stage: saved.stage_facts(auth.as_deref(), guest),
             },
-            if host_transition {
+            if saved.host_transition(pairing).is_some() {
                 ViewScope::Members
             } else {
                 ViewScope::Host
             },
         );
-        if !host_transition {
-            // The browser wire distinguishes delivery via admission_attempt.
-            let stage = match view.stage {
-                MembershipStage::Guest(_) => host_stage,
-                MembershipStage::Removed => "Removed",
-                MembershipStage::RecoveryRequired => "AwaitingRecoverySave",
-                MembershipStage::Rejected => "Rejected",
-                MembershipStage::Contacting | MembershipStage::AwaitingApproval => {
-                    "AwaitingApproval"
-                }
-                MembershipStage::Joining => "PendingMaterials",
-                MembershipStage::Ready => "Complete",
-            };
-            let automatic_retry =
-                !saved.manual_retry_stopped() && view.stage != MembershipStage::Removed;
-            status["stage"] = serde_json::json!(stage);
-            status["automatic_retry"] = serde_json::json!(automatic_retry);
-        }
+        let mut status = saved.public_status(pairing, running, view.stage);
         status["records"] = serde_json::json!(saved.records.len());
         status["members"] = serde_json::json!(view.members.iter().map(|member| with_display_name(
             serde_json::json!({"node":member.id.to_string(),"role":if member.administrator {"admin"} else {"member"}}),
@@ -494,10 +448,10 @@ impl BrowserGate {
             return Self::removal_contact_allowed(saved, peer, client);
         }
         if matches!(alpn, crate::service_policy::GUEST_ALPN | DEPARTURE_ALPN) && !client {
-            return saved.stage() == "Complete";
+            return saved.active_stage() == Some(MembershipStage::Ready);
         }
         if is_request_alpn(alpn) && !client {
-            return saved.stage() == "Complete"
+            return saved.active_stage() == Some(MembershipStage::Ready)
                 && saved.management_view().ok().flatten().is_some_and(|auth| {
                     auth.nodes().contains(&(saved.identity(), Access::manage()))
                 });
@@ -510,7 +464,7 @@ impl BrowserGate {
         peer: iroh_base::EndpointId,
         client: bool,
     ) -> bool {
-        saved.stage() == "Complete"
+        saved.active_stage() == Some(MembershipStage::Ready)
             && saved.management_view().ok().flatten().is_some_and(|auth| {
                 VerifyingKey::from_bytes(peer.as_bytes()).is_ok_and(|peer| {
                     if client {
@@ -532,7 +486,7 @@ impl BrowserGate {
         if saved.replacement_source.is_some() {
             return false;
         }
-        if saved.restored.as_ref().is_some_and(|r| r.receipt.is_none())
+        if saved.replacement_pending()
             && !matches!(
                 alpn,
                 crate::service_policy::POLICY_ALPN
@@ -546,7 +500,7 @@ impl BrowserGate {
             return true;
         }
         if alpn == DEPARTURE_ALPN {
-            return saved.stage() == "Removed"
+            return saved.active_stage() == Some(MembershipStage::Removed)
                 && saved.management_view().ok().flatten().is_some_and(|auth| {
                     auth.nodes()
                         .iter()
@@ -558,7 +512,7 @@ impl BrowserGate {
         }
         if alpn == device_recovery::RECOVERY_ALPN {
             return saved.recovery.as_ref().is_some_and(|r| r.contact == target)
-                || saved.stage() == "Complete"
+                || saved.active_stage() == Some(MembershipStage::Ready)
                     && saved.management_view().ok().flatten().is_some_and(|a| {
                         !a.known_removed(VerifyingKey::from_bytes(target.as_bytes()).unwrap())
                             && a.nodes().iter().any(|(id, _)| *id == saved.identity())
@@ -575,7 +529,7 @@ impl BrowserGate {
                 .guest
                 .as_ref()
                 .is_some_and(|guest| target == guest.issuer.id || target == guest.provider.id)
-                || saved.stage() == "Complete"
+                || saved.active_stage() == Some(MembershipStage::Ready)
                     && saved.management_view().ok().flatten().is_some_and(|auth| {
                         auth.nodes()
                             .iter()
@@ -590,7 +544,7 @@ impl BrowserGate {
             });
         }
         if alpn == crate::clipboard::CLIPBOARD_ALPN {
-            return matches!(saved.stage(), "Complete" | "GuestActive")
+            return saved.active_stage().is_some_and(MembershipStage::is_ready)
                 && saved.service_access().ok().is_some_and(|access| {
                     VerifyingKey::from_bytes(target.as_bytes())
                         .ok()
@@ -598,7 +552,7 @@ impl BrowserGate {
                 });
         }
         if let Some(protocol) = crate::forwarding::Protocol::from_alpn(alpn) {
-            return matches!(saved.stage(), "Complete" | "GuestActive")
+            return saved.active_stage().is_some_and(MembershipStage::is_ready)
                 && saved.service_access().ok().is_some_and(|access| {
                     VerifyingKey::from_bytes(target.as_bytes())
                         .ok()
@@ -608,7 +562,7 @@ impl BrowserGate {
                 });
         }
         if alpn == crate::web::WEB_ALPN {
-            return matches!(saved.stage(), "Complete" | "GuestActive")
+            return saved.active_stage().is_some_and(MembershipStage::is_ready)
                 && saved.service_access().ok().is_some_and(|access| {
                     VerifyingKey::from_bytes(target.as_bytes())
                         .ok()
@@ -616,13 +570,14 @@ impl BrowserGate {
                 });
         }
         if alpn == crate::terminal::TERMINAL_ALPN {
-            return matches!(saved.stage(), "Complete" | "GuestActive")
+            return saved.active_stage().is_some_and(MembershipStage::is_ready)
                 && saved.service_access().ok().is_some_and(|access| {
                     VerifyingKey::from_bytes(target.as_bytes())
                         .ok()
                         .is_some_and(|peer| crate::terminal::peer_permitted(&access, peer))
                 });
         }
+        let stage = saved.active_stage();
         if (alpn != member_services::FUSED_MEMBER_ALPN
             && alpn != BUSINESS_ALPN
             && alpn != crate::member_service::MEMBER_MESSAGE
@@ -632,9 +587,9 @@ impl BrowserGate {
             && alpn != REPLICA_ALPN
             && alpn != crate::connection_recovery_core::CONNECTION_RECOVERY_ALPN
             && alpn != crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN)
-            || saved.stage() != "Complete"
+            || stage != Some(MembershipStage::Ready)
                 && !(alpn == crate::service_policy::POLICY_ALPN
-                    && saved.stage() == "RestoringAuthorization")
+                    && stage == Some(MembershipStage::RestoringAuthorization))
         {
             return false;
         }
@@ -655,7 +610,7 @@ impl BrowserGate {
         let permitted = if connection.side().is_client() {
             Self::permits(&saved, connection.remote_id(), connection.alpn())
         } else {
-            saved.stage() == "Complete"
+            saved.active_stage() == Some(MembershipStage::Ready)
                 && auth.is_some_and(|auth| {
                     auth.nodes().contains(&(saved.identity(), Access::manage()))
                 })
@@ -2221,6 +2176,70 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn restored_admin_snapshot_requires_a_receipt_and_current_membership() {
+        use crate::{
+            management_action::ManagementAction,
+            management_auth::ManagementRecord,
+            node_backup::{ReplacementPackage, ReplacementReceipt, RestoredNode},
+        };
+
+        let key = SigningKey::generate();
+        let mut saved = SavedNode::fresh(*key.as_bytes());
+        saved.create().unwrap();
+        saved.recovery_exported = true;
+        saved.recovery_saved = true;
+        let applicant = SigningKey::generate().verifying_key();
+        saved.approvals.push(admission::Approval {
+            applicant,
+            request: [7; 16],
+            authorization: None,
+            complete: false,
+            code: None,
+            rejected: false,
+            delivery_phase: Some(0),
+        });
+        let auth = saved.verify().unwrap().unwrap();
+        let package = ReplacementPackage::new(saved.identity(), auth.anchor());
+        saved.restored = Some(RestoredNode::new(package.clone()));
+        let gate = BrowserGate::default();
+        let check = |node: &SavedNode, stage: &str| {
+            node.verify().unwrap();
+            assert_eq!(node.stage(), stage);
+            gate.install(node);
+            let wire = gate.state_snapshot(false, true).unwrap();
+            let snapshot: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(snapshot["status"]["stage"], stage);
+            assert_eq!(snapshot["status"]["recovery_saved"], true);
+            assert_eq!(snapshot["admission_history"], saved.admission_history());
+            let rows = snapshot["pending_admissions"].as_array().unwrap();
+            if stage == "Complete" {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["applicant"], applicant.to_string());
+                assert_eq!(rows[0]["request_id"], hex::encode([7; 16]));
+            } else {
+                assert!(rows.is_empty());
+            }
+        };
+        check(&saved, "RestoringAuthorization");
+        let mut qualified = saved.clone();
+        let state = qualified.restored.as_mut().unwrap();
+        state.receipt =
+            Some(ReplacementReceipt::sign(package, state.destination, auth.tips(), &key).unwrap());
+        check(&qualified, "Complete");
+
+        let root = SigningKey::from_bytes(&saved.creator_seed.unwrap());
+        let removal = ManagementRecord::author(
+            &auth,
+            &root,
+            ManagementAction::RemoveMember(saved.identity()),
+            None,
+        )
+        .unwrap();
+        let removed = saved.merge_records(vec![removal.into_parts()]).unwrap();
+        check(&removed, "Removed");
+    }
 
     #[test]
     fn expiry_publishes_once_without_a_saved_revision() {
