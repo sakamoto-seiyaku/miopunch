@@ -230,25 +230,39 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
     #[cfg(unix)]
-    {
-        mover.confirm_migration_source_exit(None).await.unwrap();
+    let delivery = {
+        use miocube_native::native_client::SourceExit;
+
+        let progress = mover.migration_progress().unwrap();
+        assert_eq!(progress.phase, MigrationPhase::Switched);
+        assert_eq!(
+            progress.source_exit,
+            SourceExit::GenesisConfirmationRequired
+        );
+        let recipient = source_peer.status().await.node.node_id;
+        let confirmed = mover.confirm_migration_source_exit(None).await.unwrap();
+        let SourceExit::PendingDelivery { record } = confirmed.source_exit else {
+            panic!("expected the signed departure record: {confirmed:?}");
+        };
+        let receipt = SourceExit::Delivered { record, recipient };
         tokio::time::timeout(Duration::from_secs(20), async {
-            while !mover
-                .migration_progress()
-                .is_some_and(|p| p.phase == MigrationPhase::SourceExited)
-            {
+            while mover.migration_progress().unwrap().source_exit != receipt {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
         .expect("old member did not acknowledge source exit");
         source_peer.close().await.unwrap();
-    }
+        miocube_types::host_ipc::LocalApiSourceExit::Delivered {
+            record: miocube_types::DigestId::from_bytes(*record.as_bytes()),
+            recipient: miocube_types::VerifyingKeyId::from_bytes(*recipient.as_bytes()),
+        }
+    };
     mover.close().await.unwrap();
     destination.close().await.unwrap();
     relay.shutdown().await.unwrap();
     #[cfg(unix)]
-    retry_migrated_export_over_uds(&source_path, id, status.node.anchor).await;
+    retry_migrated_export_over_uds(&source_path, id, status.node.anchor, delivery).await;
 }
 
 #[cfg(unix)]
@@ -256,6 +270,7 @@ async fn retry_migrated_export_over_uds(
     profile: &std::path::Path,
     id: p2panda_core::VerifyingKey,
     destination: miocube_native::management_auth::NetworkAnchor,
+    delivery: miocube_types::host_ipc::LocalApiSourceExit,
 ) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use miocube_native::{
@@ -270,7 +285,8 @@ async fn retry_migrated_export_over_uds(
     };
     use miocube_types::host_ipc::{
         LocalApiAccessTier, LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
-        LocalApiErrorCode, LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
+        LocalApiErrorCode, LocalApiMigrationPhase, LocalApiMigrationProgressDto,
+        LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
     };
     use std::{fs, io, net::TcpListener};
 
@@ -324,6 +340,28 @@ async fn retry_migrated_export_over_uds(
     assert_eq!(
         snapshot.node_id,
         Some(miocube_types::NodeId::from_bytes(*id.as_bytes()))
+    );
+    let response = connect_and_call(
+        &mut caller,
+        Request::AdminAction {
+            action: Action::MigrationStatus,
+        },
+    )
+    .await
+    .unwrap();
+    let Response::AdminAction {
+        result: ResultDto::MigrationStatus { progress },
+    } = response
+    else {
+        panic!("missing migration evidence after daemon restart: {response:?}");
+    };
+    assert_eq!(
+        progress,
+        Some(LocalApiMigrationProgressDto {
+            phase: LocalApiMigrationPhase::SourceExited,
+            destination: destination.into(),
+            source_exit: delivery,
+        })
     );
 
     let target = profile.join("migration-target");

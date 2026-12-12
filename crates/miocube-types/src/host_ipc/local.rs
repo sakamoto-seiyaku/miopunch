@@ -399,6 +399,9 @@ pub enum LocalApiStreamSpec {
         total_bytes: u64,
         sha256_hex: String,
     },
+    /// Supply bytes for an existing send. The original task owns the peer,
+    /// destination name and content digest, not the reselected file.
+    FileResume { task_id: String, total_bytes: u64 },
     /// Read a completed receive task from a private snapshot verified against
     /// the receipt returned in [`LocalApiResponse::StreamOpened`].
     FileRecv { task_id: String },
@@ -444,6 +447,14 @@ impl std::fmt::Debug for LocalApiStreamSpec {
                 .field("relative_name", relative_name)
                 .field("total_bytes", total_bytes)
                 .field("sha256_hex", sha256_hex)
+                .finish(),
+            Self::FileResume {
+                task_id,
+                total_bytes,
+            } => f
+                .debug_struct("FileResume")
+                .field("task_id", task_id)
+                .field("total_bytes", total_bytes)
                 .finish(),
             Self::FileRecv { task_id } => f
                 .debug_struct("FileRecv")
@@ -625,7 +636,7 @@ pub enum LocalApiEvent {
     },
     /// The matching response carries the stream-specific metadata.
     StreamOpened { request_id: u64, stream_id: u64 },
-    /// Sent after staging, once the host has registered the outgoing task.
+    /// Sent after staging, once the host has started or resumed the outgoing task.
     FileUploadStarted { stream_id: u64, task_id: String },
     /// Precedes StreamClosed. Closing the stream alone never confirms a save.
     FileUploadOutcome {
@@ -803,6 +814,42 @@ pub struct LocalApiForwardEntryDto {
     pub protocol: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiMigrationProgressDto {
+    pub phase: LocalApiMigrationPhase,
+    pub destination: NetworkId,
+    pub source_exit: LocalApiSourceExit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LocalApiMigrationPhase {
+    Cancelling,
+    Cancelled,
+    Preparing,
+    PendingMaterials,
+    MaterialsSaved,
+    Validated,
+    Switched,
+    SourceExited,
+}
+
+/// Only a delivery receipt identifies a recipient. Signed membership history
+/// can establish that the source membership ended without such a receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stage")]
+pub enum LocalApiSourceExit {
+    NotStarted,
+    GenesisConfirmationRequired,
+    PendingDelivery {
+        record: DigestId,
+    },
+    Delivered {
+        record: DigestId,
+        recipient: VerifyingKeyId,
+    },
+    MembershipAlreadyEnded,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalApiAdminResult {
@@ -815,8 +862,8 @@ pub enum LocalApiAdminResult {
         pending_peers: Vec<VerifyingKeyId>,
     },
     MigrationStatus {
-        stage: Option<String>,
-        destination: Option<NetworkId>,
+        /// None means no migration, not a migration whose exit has yet to start.
+        progress: Option<LocalApiMigrationProgressDto>,
     },
     ReplacementExport {
         bytes_b64: LocalApiSecret,

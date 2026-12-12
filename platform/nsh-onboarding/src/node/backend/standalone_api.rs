@@ -972,6 +972,67 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    async fn deliver_before_activation(base: &std::path::Path, node: &Controller) -> NativeClient {
+        let issuer = NativeClient::create_with_resources(
+            base.join("issuer"),
+            Ipv4Addr::UNSPECIFIED,
+            miocube_native::resources::ResourceConfig {
+                replacement: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        issuer.mark_recovery_exported().await.unwrap();
+        issuer.acknowledge_recovery_saved().await.unwrap();
+        let pairing = node.pairing.as_ref().unwrap();
+        let completion = pairing.completion();
+        issuer
+            .deliver_invitation(
+                &pairing.information_snapshot().unwrap(),
+                &issuer.invitation().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(completion.await.unwrap().matches(pairing));
+        issuer
+    }
+
+    #[tokio::test]
+    async fn standalone_pair_retirement_without_a_cli_listener_never_forgets_a_saved_node() {
+        for failed in [false, true] {
+            let (base, mut node) = fixture(if failed { "pair-open" } else { "pair-cancel" });
+            node.open().await.unwrap();
+            node.perform(Action::Pair(String::new())).await.unwrap();
+            let issuer = deliver_before_activation(&base, &node).await;
+            let id = node.pairing.as_ref().unwrap().information().receiver();
+            if failed {
+                let key = node.path.join("node.key");
+                let held = base.join("held-key");
+                std::fs::rename(&key, &held).unwrap();
+                Box::pin(node.advance()).await;
+                std::fs::rename(held, key).unwrap();
+            } else {
+                node.perform(Action::CancelPair).await.unwrap();
+            }
+            {
+                let state = node.state.lock().unwrap();
+                assert_eq!(state.stage, Stage::Down);
+                assert!(state.network_paused && state.code.is_empty());
+                assert_eq!(state.last_error.is_some(), failed);
+            }
+            node.perform(Action::ResumeNetwork).await.unwrap();
+            assert_eq!(node.client().unwrap().address().id, id);
+            Box::pin(node.advance()).await;
+            node.refresh().await;
+            assert_eq!(node.state.lock().unwrap().stage, Stage::AwaitingApproval);
+            node.close().await.unwrap();
+            issuer.close().await.unwrap();
+            drop(node);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn cli_pairing_and_nsh_cancel_use_the_same_state() {
         let (base, mut node) = fixture("cli-pairing");
@@ -1007,7 +1068,40 @@ mod tests {
             host.node(),
             LocalApiHostNode::Inactive(ApiStage::Unconfigured)
         ));
+        assert!(node.state.lock().unwrap().code.is_empty());
 
+        node.perform(Action::Pair(String::new())).await.unwrap();
+        let issuer = deliver_before_activation(&base, &node).await;
+        let id = node.pairing.as_ref().unwrap().information().receiver();
+        assert!(matches!(
+            dispatch(&mut node, &api, &mut calls, Request::PairCancel).await,
+            Response::Ok
+        ));
+        {
+            let view = node.state.lock().unwrap();
+            assert!(view.code.is_empty() && view.network_paused);
+            assert_eq!(view.stage, Stage::Down);
+        }
+        let Response::Status { snapshot } = api.handle_request(&admin(), Request::Status).await
+        else {
+            panic!("expected independent CLI status")
+        };
+        assert_eq!(snapshot.stage, ApiStage::Down);
+        assert!(matches!(
+            dispatch(&mut node, &api, &mut calls, Request::Up).await,
+            Response::Ok
+        ));
+        Box::pin(node.advance()).await;
+        node.refresh().await;
+        let Response::Status { snapshot } = api.handle_request(&admin(), Request::Status).await
+        else {
+            panic!("expected resumed CLI status")
+        };
+        assert_eq!(snapshot.node_id.unwrap().as_bytes(), id.as_bytes());
+        assert_eq!(snapshot.stage, ApiStage::WaitingApproval);
+        assert_eq!(node.state.lock().unwrap().stage, Stage::AwaitingApproval);
+        assert_eq!(issuer.requests().await.unwrap().len(), 1);
+        issuer.close().await.unwrap();
         node.close().await.unwrap();
         drop(node);
         std::fs::remove_dir_all(base).unwrap();

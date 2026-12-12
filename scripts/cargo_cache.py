@@ -26,22 +26,13 @@ from pin_artifact import (
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
+NODE_HARNESS = ROOT / "browser-probe/harness"
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
 MAX_CACHE = 200 * GIB
 LANES = ("nsh", "win", "wasm", "rtc")
 BUILD_TARGET = ContextVar("build_target", default=None)
 DEFAULT_KEEP_VERSIONS = 3
-MIOCUBE_FAST_TEST_PACKAGES = (
-    "miocube-native",
-    "miocube-core",
-    "miocube-types",
-    "miocube-cli",
-    "miocube-browser",
-    "miocube-mdns",
-    "miocube-share-ipc",
-    "miocube-native-tools",
-)
 
 
 class CacheError(RuntimeError):
@@ -762,13 +753,32 @@ def quick_arguments(args):
     return platform_check(quick_lane(args), extra, features=args.features, packages=args.package)
 
 
+def host_test_packages(root, *, libraries_only, manifest=None):
+    """Select product packages from the root workspace, excluding Windows-only media."""
+    if manifest is None:
+        manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    packages = []
+    for member in (".", *manifest["workspace"]["members"]):
+        if member.startswith("vendor/") or member == "platform/windows-media":
+            continue
+        directory = root / member
+        crate = manifest if directory == root else tomllib.loads((directory / "Cargo.toml").read_text())
+        package = crate["package"]
+        # Cargo discovers src/lib.rs even without a [lib] table. Binary-only
+        # packages still participate in the default fast-test --tests selection.
+        has_lib = "lib" in crate or (package.get("autolib", True) and (directory / "src/lib.rs").is_file())
+        if has_lib or not libraries_only:
+            packages.append(package["name"])
+    return packages
+
+
 def fast_test_commands(args, nextest):
     """Keep the build graph identical across the locked and unlocked phases."""
     workspace = []
     if args.include_vendor and not args.package:
         workspace.append("--workspace")
     else:
-        for package in args.package or MIOCUBE_FAST_TEST_PACKAGES:
+        for package in args.package or host_test_packages(ROOT, libraries_only=args.no_it):
             workspace.extend(["-p", package])
     for features in args.features:
         workspace.extend(["--features", features])
@@ -1063,7 +1073,7 @@ def run_fast_test(args, target):
             if fast and not args.rust_only:
                 python = [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]
                 pending["python"] = pool.submit(fast_test_step, output, "python", python, None, unittest_results)
-                pending["node"] = pool.submit(run_node_tests, ROOT / "browser-probe/harness", output)
+                pending["node"] = pool.submit(run_node_tests, NODE_HARNESS, output)
             builds_pending = [
                 rust.submit(build_test_lane, output, lane_target_directory(target, lane), commands,
                             nextest, jobs[lane], active.enter_context(ExitStack()))

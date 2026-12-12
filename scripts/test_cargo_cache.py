@@ -453,6 +453,21 @@ class CargoCacheTests(unittest.TestCase):
             self.assertEqual(third['cacheBytes'], first['cacheBytes'])
 
 
+def workspace_host_packages():
+    root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())
+    packages = {root["package"]["name"]}
+    for member in root["workspace"]["members"]:
+        if member.startswith("vendor/") or member == "platform/windows-media":
+            continue
+        manifest = tomllib.loads((cache.ROOT / member / "Cargo.toml").read_text())
+        packages.add(manifest["package"]["name"])
+    return packages
+
+
+def selected_packages(command):
+    return [command[i + 1] for i, flag in enumerate(command) if flag == "-p"]
+
+
 def write_node_fixture(harness, *, fail=False):
     harness.mkdir(parents=True)
     record = """import { appendFileSync } from 'node:fs';
@@ -486,7 +501,7 @@ class FastTestTests(unittest.TestCase):
                 patch("build_nsh_android.find_sdk_jar", side_effect=ValueError("android.jar missing")):
             self.assertEqual(cache.android_skip_reason(), "android.jar missing")
 
-    def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), barrier=None,
+    def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), fail_package=None, barrier=None,
                  action="fast-test", android_skip=None, cpus=12, environment=None, node_fixture="pass"):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -530,7 +545,8 @@ class FastTestTests(unittest.TestCase):
                     stderr.write(f"error: cannot compile {name}\n")
                     return subprocess.CompletedProcess(command, 101)
                 return subprocess.CompletedProcess(command, 0)
-            failed = name in test_errors
+            package_failed = "--lib" in command and fail_package in selected_packages(command)
+            failed = name in test_errors or package_failed
             if name == "python":
                 stderr.write("...\nRan 3 tests in 0.1s\n\nOK (skipped=1)\n")
             elif name == "node":
@@ -539,7 +555,9 @@ class FastTestTests(unittest.TestCase):
             elif nextest:
                 self.assertEqual(env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"], "1")
                 stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
-                if failed:
+                if package_failed:
+                    stdout.write(json.dumps({"type": "test", "event": "failed", "name": fail_package}) + "\n")
+                elif failed:
                     for test in ("first", "second"):
                         stdout.write(json.dumps({"type": "test", "event": "failed", "name": test,
                                                  "stdout": f"panic: {test}"}) + "\n")
@@ -552,7 +570,7 @@ class FastTestTests(unittest.TestCase):
         stderr = io.StringIO()
         with patch.object(sys, "argv", ["cargo_cache.py", action, *args]), \
                 patch.dict(os.environ, {"PATH": os.environ["PATH"], **(environment or {})}, clear=True), \
-                patch.object(os, "cpu_count", return_value=cpus), patch.object(cache, "ROOT", output), \
+                patch.object(os, "cpu_count", return_value=cpus), patch.object(cache, "NODE_HARNESS", self.harness), \
                 patch.object(cache, "allocate_receipt_directory", return_value=output), \
                 patch.object(cache, "target_directory", return_value=target), \
                 patch.object(cache, "android_skip_reason", return_value=android_skip), \
@@ -653,24 +671,25 @@ class FastTestTests(unittest.TestCase):
         for group in report["groups"].values():
             self.assertIn("--test-threads=20", group["command"])
 
-    def test_default_selects_only_miocube_host_packages(self):
-        root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())
-        packages = [root["package"]["name"]]
-        for member in root["workspace"]["members"]:
-            if member.startswith("vendor/") or member == "platform/windows-media":
-                continue
-            manifest = tomllib.loads((cache.ROOT / member / "Cargo.toml").read_text())
-            packages.append(manifest["package"]["name"])
-        self.assertCountEqual(cache.MIOCUBE_FAST_TEST_PACKAGES, packages)
-
-        report = self.run_fast("--rust-only", "--no-nsh")
-        self.assertEqual(self.build_jobs, {"workspace": None})
-        self.assertFalse(self.niced)
-        for phase in ("builds", "groups"):
-            command = report[phase]["workspace"]["command"]
-            self.assertNotIn("--workspace", command)
-            selected = [command[i + 1] for i, flag in enumerate(command) if flag == "-p"]
-            self.assertCountEqual(selected, packages)
+    def test_host_inventory_and_fast_test_propagate_browser_library_failure(self):
+        packages = workspace_host_packages()
+        self.assertIn("miocube-native-tools", packages)
+        for options in ((), ("--no-it",)):
+            with self.subTest(options=options):
+                expected = packages - {"miocube-native-tools"} if options else packages
+                self.assertCountEqual(cache.host_test_packages(cache.ROOT, libraries_only=bool(options)), expected)
+                report = self.run_fast("--rust-only", "--no-nsh", *options, fail_package="miocube-browser")
+                self.assertEqual(report["exit"], 1)
+                failure, = report["groups"]["workspace"]["failures"]
+                self.assertEqual(failure["name"], "miocube-browser")
+                self.assertEqual(self.build_jobs, {"workspace": None})
+                self.assertFalse(self.niced)
+                for phase in ("builds", "groups"):
+                    command = report[phase]["workspace"]["command"]
+                    self.assertNotIn("--workspace", command)
+                    self.assertIn("--lib", command)
+                    self.assertEqual("--tests" in command, not options)
+                    self.assertCountEqual(selected_packages(command), expected)
 
     def test_include_vendor_selects_the_full_workspace(self):
         report = self.run_fast("--include-vendor", "--rust-only", "--no-nsh")
@@ -681,12 +700,12 @@ class FastTestTests(unittest.TestCase):
 
     def test_explicit_packages_override_include_vendor(self):
         report = self.run_fast("--include-vendor", "-p", "miocube-core", "--package", "miocube-types",
-                               "--rust-only", "--no-nsh")
+                               "--rust-only", "--no-nsh", fail_package="miocube-browser")
+        self.assertEqual(report["exit"], 0)
         for phase in ("builds", "groups"):
             command = report[phase]["workspace"]["command"]
             self.assertNotIn("--workspace", command)
-            selected = [command[i + 1] for i, flag in enumerate(command) if flag == "-p"]
-            self.assertEqual(selected, ["miocube-core", "miocube-types"])
+            self.assertEqual(selected_packages(command), ["miocube-core", "miocube-types"])
 
     def test_both_build_errors_reported_and_independent_tests_still_run(self):
         report = self.run_fast(build_errors=("workspace", "nsh-onboarding"))

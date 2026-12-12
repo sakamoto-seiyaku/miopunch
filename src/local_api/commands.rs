@@ -2192,6 +2192,40 @@ async fn strong_remove(client: &NativeClient, peer: VerifyingKey) -> ApiResult {
     Ok(Response::Ok)
 }
 
+fn migration_progress(
+    progress: crate::native_client::NativeMigrationProgress,
+) -> LocalApiMigrationProgressDto {
+    use crate::{native_client::SourceExit, network_migration::MigrationPhase};
+
+    LocalApiMigrationProgressDto {
+        phase: match progress.phase {
+            MigrationPhase::Cancelling => LocalApiMigrationPhase::Cancelling,
+            MigrationPhase::Cancelled => LocalApiMigrationPhase::Cancelled,
+            MigrationPhase::Preparing => LocalApiMigrationPhase::Preparing,
+            MigrationPhase::PendingMaterials => LocalApiMigrationPhase::PendingMaterials,
+            MigrationPhase::MaterialsSaved => LocalApiMigrationPhase::MaterialsSaved,
+            MigrationPhase::Validated => LocalApiMigrationPhase::Validated,
+            MigrationPhase::Switched => LocalApiMigrationPhase::Switched,
+            MigrationPhase::SourceExited => LocalApiMigrationPhase::SourceExited,
+        },
+        destination: progress.destination.into(),
+        source_exit: match progress.source_exit {
+            SourceExit::NotStarted => LocalApiSourceExit::NotStarted,
+            SourceExit::GenesisConfirmationRequired => {
+                LocalApiSourceExit::GenesisConfirmationRequired
+            }
+            SourceExit::PendingDelivery { record } => LocalApiSourceExit::PendingDelivery {
+                record: DigestId::from_bytes(*record.as_bytes()),
+            },
+            SourceExit::Delivered { record, recipient } => LocalApiSourceExit::Delivered {
+                record: DigestId::from_bytes(*record.as_bytes()),
+                recipient: crate::protocol_types::verifying_key_id(recipient),
+            },
+            SourceExit::MembershipAlreadyEnded => LocalApiSourceExit::MembershipAlreadyEnded,
+        },
+    }
+}
+
 async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult {
     let result = match action {
         LocalApiAdminAction::RoleSet { peer, role } => {
@@ -2247,16 +2281,9 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
                 .map_err(failed("could not start admission-secret rotation"))?;
             return Ok(Response::Ok);
         }
-        LocalApiAdminAction::MigrationStatus => {
-            let migration = client.migration_progress();
-            LocalApiAdminResult::MigrationStatus {
-                stage: migration
-                    .as_ref()
-                    .and_then(|p| serde_json::to_value(p.phase).ok())
-                    .and_then(|v| v.as_str().map(str::to_owned)),
-                destination: migration.map(|p| network_id(p.destination)),
-            }
-        }
+        LocalApiAdminAction::MigrationStatus => LocalApiAdminResult::MigrationStatus {
+            progress: client.migration_progress().map(migration_progress),
+        },
         LocalApiAdminAction::ReplacementExport { .. }
         | LocalApiAdminAction::ReplacementImport { .. } => {
             unreachable!("replacement needs exclusive lifecycle ownership")

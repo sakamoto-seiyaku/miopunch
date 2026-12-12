@@ -1294,13 +1294,32 @@ fn render_response(
                     pending_peers.len()
                 )
             }
-            LocalApiAdminResult::MigrationStatus { stage, destination } => {
+            LocalApiAdminResult::MigrationStatus { progress } => {
+                use miocube_types::host_ipc::LocalApiSourceExit as SourceExit;
+
+                let Some(progress) = progress else {
+                    return writeln!(out, "No migration.");
+                };
                 writeln!(
                     out,
                     "Migration: {}\nDestination: {}",
-                    opt(stage.as_deref()),
-                    opt(destination.as_ref().map(network))
-                )
+                    label(progress.phase),
+                    network(&progress.destination)
+                )?;
+                write!(out, "Source exit: ")?;
+                match progress.source_exit {
+                    SourceExit::NotStarted => writeln!(out, "NotStarted"),
+                    SourceExit::GenesisConfirmationRequired => {
+                        writeln!(out, "GenesisConfirmationRequired")
+                    }
+                    SourceExit::PendingDelivery { record } => {
+                        writeln!(out, "PendingDelivery\nRecord: {record}")
+                    }
+                    SourceExit::Delivered { record, recipient } => {
+                        writeln!(out, "Delivered\nRecord: {record}\nRecipient: {recipient}")
+                    }
+                    SourceExit::MembershipAlreadyEnded => writeln!(out, "MembershipAlreadyEnded"),
+                }
             }
             LocalApiAdminResult::ReplacementExport { .. } => {
                 Err(io::Error::other("unexpected replacement payload"))

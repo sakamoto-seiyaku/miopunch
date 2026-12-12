@@ -25,6 +25,7 @@ from cargo_cache import (
     allocate_receipt_directory,
     discover_rtc_probe_tests,
     ensure_worktree_allowed,
+    host_test_packages,
     run_cargo,
     run_node_tests,
     temporary_pins,
@@ -33,6 +34,10 @@ from cargo_cache import (
 ROOT_MANIFEST = "Cargo.toml"
 NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
 NATIVE_MANIFEST = "tools/native/Cargo.toml"
+L1_VENDOR_PACKAGES = (
+    "iroh", "iroh-relay", "netwatch", "noq", "noq-proto", "portmapper",
+    "swarm-discovery", "p2panda-auth", "p2panda-net", "p2panda-sync",
+)
 DEFAULT_RUST_TEST_STACK = "16777216"
 INTEGRATION_TIMEOUT = 600
 REPLICA_TARGETS = {"admission_it", "management_it", "transport_it"}
@@ -148,10 +153,8 @@ def l1(args, *, details=None):
         return 1
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
     selection = ["--lib"]
-    for package in (root["package"]["name"], "miocube-types", "miocube-core", "miocube-cli",
-                    "miocube-mdns", "miocube-share-ipc", "iroh", "iroh-relay",
-                    "netwatch", "noq", "noq-proto", "portmapper", "swarm-discovery",
-                    "p2panda-auth", "p2panda-net", "p2panda-sync"):
+    libraries = host_test_packages(ROOT, libraries_only=True, manifest=root)
+    for package in (*libraries, *L1_VENDOR_PACKAGES):
         selection.extend(["-p", package])
     rust = cargo_test(args, selection, "verify-l1", threads=8)
     nsh = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib"], "verify-l1-nsh", threads=8)

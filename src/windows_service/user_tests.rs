@@ -3119,6 +3119,220 @@ async fn guest_provider_and_member(
     Ok((Arc::new(client), member))
 }
 
+async fn pairing_snapshot(control: &UserControlClient) -> Result<ServiceUiSnapshot, ClientError> {
+    let UserControlResponse::UiSnapshot { snapshot } =
+        control.call(UserControlRequest::GetUiSnapshot).await?
+    else {
+        panic!("expected companion snapshot")
+    };
+    Ok(*snapshot)
+}
+
+#[tokio::test]
+async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Result<(), ClientError>
+{
+    use crate::native_pairing::test_delivery::{BlockedDelivery, LocalReceiver, issuer};
+
+    let tmp = tempfile::tempdir()?;
+    let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
+    for fail_open in [false, true] {
+        let data = tmp
+            .path()
+            .canonicalize()?
+            .join(if fail_open { "failed" } else { "cancelled" });
+        let _receiver = LocalReceiver::new(data.join("node"));
+        let shutdown = CancellationToken::new();
+        let hub = UserBridgeHub::with_service_node_host(
+            ServiceConfig::new(None, Some(data.clone()))?,
+            new_test_agent_hub(),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            shutdown.clone(),
+        );
+        let host = hub.service_node_host().unwrap();
+        let (control, conn) = hub
+            .connect_control_duplex(5081, 1, shutdown.clone())
+            .await?;
+        let start = UserControlRequest::StartPairing { alias: None };
+        assert!(matches!(
+            control.call(start.clone()).await?,
+            UserControlResponse::Code { .. }
+        ));
+        assert!(matches!(
+            control.call(UserControlRequest::CancelPairing).await?,
+            UserControlResponse::Ok
+        ));
+        let fresh = pairing_snapshot(&control).await?;
+        assert_eq!(fresh.stage, ServiceNodeStage::New);
+        assert!(fresh.pairing_code.is_none());
+
+        let UserControlResponse::Code { code } = control.call(start).await? else {
+            panic!("expected successor pairing")
+        };
+        let delivery = BlockedDelivery::publish(&issuer, &code).await?;
+        let pairing = pairing_snapshot(&control).await?;
+        assert_eq!(pairing.stage, ServiceNodeStage::Pairing);
+        assert!(pairing.pairing_code.is_some());
+        if fail_open {
+            let key = data.join("node/node.key");
+            let held = data.join("held-key");
+            std::fs::rename(&key, &held)?;
+            delivery.acknowledge().await?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let snapshot = pairing_snapshot(&control).await.unwrap();
+                    match snapshot.stage {
+                        ServiceNodeStage::Paused => break,
+                        ServiceNodeStage::Pairing | ServiceNodeStage::Starting => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        stage => panic!("unexpected stage: {stage:?}"),
+                    }
+                }
+            })
+            .await?;
+            std::fs::rename(held, key)?;
+        } else {
+            assert!(matches!(
+                control.call(UserControlRequest::CancelPairing).await?,
+                UserControlResponse::Ok
+            ));
+            delivery.cancelled().await;
+        }
+        let paused = pairing_snapshot(&control).await?;
+        assert_eq!(paused.stage, ServiceNodeStage::Paused);
+        assert!(paused.pairing_code.is_none());
+        assert_eq!(paused.last_error.is_some(), fail_open);
+        assert!(crate::client_host::HostLease::acquire(data.join("node")).is_err());
+        control.disconnect();
+        shutdown.cancel();
+        conn.await??;
+        host.shutdown().await;
+    }
+    Arc::try_unwrap(issuer).ok().unwrap().close().await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cli_pipe_and_companion_agree_after_either_cancels_before_save_reply()
+-> Result<(), ClientError> {
+    use crate::{
+        local_api::{
+            LocalApiConnectionContext, LocalApiServer, connect_and_call,
+            tests::{assert_pairing_resumed, connect, context, status},
+        },
+        native_pairing::test_delivery::{BlockedDelivery, LocalReceiver, issuer},
+        windows_service::ipc::{
+            PipeRole, create_hardened_named_pipe_server, open_named_pipe_client,
+            validate_cli_pipe_client,
+        },
+    };
+    use miocube_types::host_ipc::{
+        LocalApiHostMode, LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
+    };
+
+    for cli_cancel in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
+        let data = tmp
+            .path()
+            .canonicalize()?
+            .join(if cli_cancel { "cli" } else { "nsh" });
+        let _receiver = LocalReceiver::new(data.join("node"));
+        let shutdown = CancellationToken::new();
+        let config = ServiceConfig::new(
+            Some(format!("MioCubePairTest{}", std::process::id())),
+            Some(data.clone()),
+        )?;
+        let name = config.cli_pipe_name();
+        let leases = LeaseRegistry::new();
+        let hub = UserBridgeHub::with_service_node_host(
+            config,
+            new_test_agent_hub(),
+            leases.clone(),
+            None,
+            Arc::new(Mutex::new(None)),
+            shutdown.clone(),
+        );
+        let host = hub.service_node_host().unwrap();
+        let (control, conn) = hub
+            .connect_control_duplex(5082, 1, shutdown.clone())
+            .await?;
+        let api =
+            LocalApiServer::new_unconfigured(data, LocalApiHostMode::WindowsService, None, leases)
+                .with_host_hooks(host.clone());
+
+        // The independent reader uses the real CLI pipe with per-message
+        // token validation. Drive writes on a separate owner MCIP stream.
+        let pipe = create_hardened_named_pipe_server(&name, PipeRole::Cli, true)?;
+        let mut reader = open_named_pipe_client(&name)?;
+        pipe.connect().await?;
+        let server = api.clone();
+        let stop = shutdown.child_token();
+        let task = tokio::spawn(async move {
+            server
+                .serve_stream(
+                    pipe,
+                    |pipe| {
+                        Ok(LocalApiConnectionContext {
+                            tier: validate_cli_pipe_client(pipe, None)?.into(),
+                            caller_id: "reader".into(),
+                            transport_label: "windows-service-pipe".into(),
+                        })
+                    },
+                    stop,
+                )
+                .await
+        });
+        let (mut cli, writer) = connect(Arc::new(api), |_| Ok(context(LocalApiAccessTier::Admin)));
+        let UserControlResponse::Code { code } = control
+            .call(UserControlRequest::StartPairing { alias: None })
+            .await?
+        else {
+            panic!("expected pairing")
+        };
+        let delivery = BlockedDelivery::publish(&issuer, &code).await?;
+        let node = delivery.node;
+        status(&mut reader, LocalApiStage::Pairing).await;
+        if cli_cancel {
+            assert!(matches!(
+                connect_and_call(&mut cli, Request::PairCancel).await?,
+                Response::Ok
+            ));
+        } else {
+            assert!(matches!(
+                control.call(UserControlRequest::CancelPairing).await?,
+                UserControlResponse::Ok
+            ));
+        }
+        delivery.cancelled().await;
+        status(&mut reader, LocalApiStage::Down).await;
+        let paused = pairing_snapshot(&control).await?;
+        assert_eq!(paused.stage, ServiceNodeStage::Paused);
+        assert!(paused.pairing_code.is_none());
+        assert!(matches!(
+            connect_and_call(&mut cli, Request::Up).await?,
+            Response::Ok
+        ));
+        assert_pairing_resumed(&mut reader, node, &issuer).await;
+        let pending = pairing_snapshot(&control).await?;
+        assert_eq!(pending.stage, ServiceNodeStage::WaitingApproval);
+        assert!(pending.pairing_code.is_none());
+        drop(cli);
+        writer.await??;
+        control.disconnect();
+        shutdown.cancel();
+        task.await??;
+        drop(reader);
+        conn.await??;
+        host.shutdown().await;
+        Arc::try_unwrap(issuer).ok().unwrap().close().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn companion_only_shows_pending_applicants_after_replacement_qualification()
 -> Result<(), ClientError> {

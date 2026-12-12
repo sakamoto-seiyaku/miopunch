@@ -40,7 +40,7 @@ use crate::{
         RouteMode, Switch,
     },
     dispatch_request,
-    file_stream::Upload,
+    file_stream::{Upload, UploadTarget},
     output::{CliError, Exit, Output},
     parse_virtual_acl_rule, select_route_offer, set_request, vnet_peer,
 };
@@ -125,6 +125,7 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "file reject task",
         "file cancel task",
         "file resume task",
+        "file resume task --source b.bin",
         "acl show",
         "acl service terminal on",
         "acl service terminal off",
@@ -161,7 +162,6 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "admin custody",
         "admin rotate",
         "admin rotate --trigger",
-        "admin migrate",
         "admin replace-export replacement --passphrase-file -",
         "admin replace-import replacement --passphrase-file pw",
     ];
@@ -2096,7 +2096,7 @@ async fn lost_delivery_reply_reports_saved_card_and_retry_never_replaces_it() {
 }
 
 #[cfg(unix)]
-async fn run_invite(server: &LocalApiServer, line: &str) -> (i32, String) {
+async fn run_over_uds(server: &LocalApiServer, line: &str) -> (i32, String) {
     let scratch = Scratch::new();
     let socket = scratch.path().join("control.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2112,7 +2112,7 @@ async fn run_invite(server: &LocalApiServer, line: &str) -> (i32, String) {
             |_| {
                 Ok(LocalApiConnectionContext {
                     tier: LocalApiAccessTier::Admin,
-                    caller_id: "guest-cli-test".into(),
+                    caller_id: "cli-test".into(),
                     transport_label: "unix".into(),
                 })
             },
@@ -2125,9 +2125,301 @@ async fn run_invite(server: &LocalApiServer, line: &str) -> (i32, String) {
         tokio::join!(super::dispatch(cli, &mut out), serve)
     })
     .await
-    .expect("guest invitation stalled");
+    .expect("CLI request stalled");
     assert!(stderr.is_empty());
     (exit.unwrap(), String::from_utf8(stdout).unwrap())
+}
+
+// A regular member's worker can advance this transient state before the next RPC.
+#[test]
+fn switched_before_departure_is_not_an_absent_migration() {
+    use miocube_types::host_ipc::{
+        LocalApiAdminResult, LocalApiMigrationPhase, LocalApiMigrationProgressDto,
+        LocalApiSourceExit,
+    };
+    use serde_json::json;
+
+    let destination = NetworkId {
+        root: VerifyingKeyId::from_bytes([1; 32]),
+        genesis: DigestId::from_bytes([2; 32]),
+    };
+    let response = LocalApiResponse::AdminAction {
+        result: LocalApiAdminResult::MigrationStatus {
+            progress: Some(LocalApiMigrationProgressDto {
+                phase: LocalApiMigrationPhase::Switched,
+                destination,
+                source_exit: LocalApiSourceExit::NotStarted,
+            }),
+        },
+    };
+    for line in ["admin migrate", "admin migrate --json"] {
+        let cli = parse(line).unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
+        assert_eq!(out.response(&response, false).unwrap(), Exit::Ok);
+        assert!(stderr.is_empty());
+        if cli.json {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+                json!({
+                    "status": "admin_action",
+                    "result": {
+                        "kind": "migration_status",
+                        "progress": {
+                            "phase": "Switched",
+                            "destination": destination,
+                            "source_exit": {"stage": "NotStarted"}
+                        }
+                    }
+                })
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!(
+                    "Migration: Switched\nDestination: {}/{}\nSource exit: NotStarted\n",
+                    destination.root, destination.genesis
+                )
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+mod migration {
+    use super::*;
+    use miocube_native::{
+        device_operation::DeviceAction,
+        manual_admission::{AdmissionRequest, AdmissionStage},
+        native_client::{NativeClient, SourceExit},
+        resources::{ResourceConfig, ResourceTable},
+        service_policy::now,
+    };
+    use serde_json::{Value, json};
+    use std::{net::Ipv4Addr, sync::Arc};
+    use tokio::time::{sleep, timeout};
+
+    const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+    fn resources() -> ResourceConfig {
+        let mut config = ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: vec![],
+        });
+        config.udp_direct_disabled = true;
+        config.tcp_listen = Some((LOCAL, 0).into());
+        config
+    }
+
+    async fn create(path: &Path) -> NativeClient {
+        let client = NativeClient::create_with_resources(path, LOCAL, resources())
+            .await
+            .unwrap();
+        client
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        client
+    }
+
+    fn host(path: &Path, client: Arc<NativeClient>) -> LocalApiServer {
+        LocalApiServer::new_with_client(
+            client,
+            path.to_owned(),
+            LocalApiHostMode::Standalone,
+            None,
+            Default::default(),
+        )
+    }
+
+    async fn check(server: &LocalApiServer, text: &str, progress: Value) {
+        assert_eq!(
+            run_over_uds(server, "admin migrate").await,
+            (0, text.to_owned())
+        );
+        let (exit, json) = run_over_uds(server, "admin migrate --json").await;
+        assert_eq!(exit, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&json).unwrap(),
+            json!({
+                "status": "admin_action",
+                "result": {"kind": "migration_status", "progress": progress}
+            })
+        );
+    }
+
+    async fn check_progress(
+        server: &LocalApiServer,
+        destination: NetworkId,
+        phase: &str,
+        exit_text: &str,
+        source_exit: Value,
+    ) {
+        check(
+            server,
+            &format!(
+                "Migration: {phase}\nDestination: {}/{}\nSource exit: {exit_text}\n",
+                destination.root, destination.genesis
+            ),
+            json!({"phase": phase, "destination": destination, "source_exit": source_exit}),
+        )
+        .await;
+    }
+
+    async fn request_migration(mover: &NativeClient, target: &NativeClient) -> AdmissionRequest {
+        mover
+            .begin_network_migration(&target.invitation().await.unwrap())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(request) = target.requests().await.unwrap().pop() {
+                    break request;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("destination did not receive the migration request")
+    }
+
+    async fn wait_for_exit(client: &NativeClient, expected: SourceExit) {
+        timeout(Duration::from_secs(30), async {
+            while client.migration_progress().unwrap().source_exit != expected {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {expected:?}, got {:?}",
+                client.migration_progress()
+            )
+        });
+    }
+
+    #[tokio::test]
+    async fn admin_migrate_tracks_confirmation_offline_delivery_and_reopened_receipt() {
+        let dir = Scratch::new();
+        let path = dir.path().join("source");
+        let peer_path = dir.path().join("peer");
+        let mover = Arc::new(create(&path).await);
+        let target = create(&dir.path().join("target")).await;
+        let destination = target.status().await.node.anchor.into();
+
+        // Keep the advertised listener stable across the old member's offline interval.
+        let code = mover.issue_precode(now() + 300, Some(1)).await.unwrap();
+        let mut config = resources();
+        let listener = std::net::TcpListener::bind((LOCAL, 0)).unwrap();
+        config.tcp_listen = Some(listener.local_addr().unwrap());
+        drop(listener);
+        let peer = NativeClient::join_with_resources(&peer_path, &code, LOCAL, config)
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.request_admission(&code).await.unwrap(),
+            AdmissionStage::Complete
+        );
+        let recipient = peer.status().await.node.node_id;
+        mover.ping(peer.address()).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !path.join("member.contacts.json").try_exists().unwrap() {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("source peer contact was not saved");
+
+        let server = host(&path, mover.clone());
+        let request = request_migration(&mover, &target).await;
+        target.approve(&request).await.unwrap();
+        wait_for_exit(&mover, SourceExit::GenesisConfirmationRequired).await;
+        check_progress(
+            &server,
+            destination,
+            "Switched",
+            "GenesisConfirmationRequired",
+            json!({"stage": "GenesisConfirmationRequired"}),
+        )
+        .await;
+        peer.close().await.unwrap();
+        let confirmed = mover.confirm_migration_source_exit(None).await.unwrap();
+        let SourceExit::PendingDelivery { record } = confirmed.source_exit else {
+            panic!("offline peer cannot have acknowledged departure: {confirmed:?}");
+        };
+        let digest = DigestId::from_bytes(*record.as_bytes());
+        check_progress(
+            &server,
+            destination,
+            "Switched",
+            &format!("PendingDelivery\nRecord: {digest}"),
+            json!({"stage": "PendingDelivery", "record": digest}),
+        )
+        .await;
+        let peer = NativeClient::open(&peer_path, LOCAL).await.unwrap();
+        wait_for_exit(&mover, SourceExit::Delivered { record, recipient }).await;
+        server.shutdown().await;
+        drop(mover);
+        peer.close().await.unwrap();
+        target.close().await.unwrap();
+
+        let server = host(
+            &path,
+            Arc::new(NativeClient::open(&path, LOCAL).await.unwrap()),
+        );
+        let recipient = VerifyingKeyId::from_bytes(*recipient.as_bytes());
+        check_progress(
+            &server,
+            destination,
+            "SourceExited",
+            &format!("Delivered\nRecord: {digest}\nRecipient: {recipient}"),
+            json!({"stage": "Delivered", "record": digest, "recipient": recipient}),
+        )
+        .await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admin_migrate_distinguishes_absence_preparation_and_removal_without_delivery() {
+        let dir = Scratch::new();
+        let path = dir.path().join("source");
+        let mover = Arc::new(create(&path).await);
+        let target = create(&dir.path().join("target")).await;
+        let destination = target.status().await.node.anchor.into();
+        let server = host(&path, mover.clone());
+        check(&server, "No migration.\n", Value::Null).await;
+        let request = request_migration(&mover, &target).await;
+        check_progress(
+            &server,
+            destination,
+            "Preparing",
+            "NotStarted",
+            json!({"stage": "NotStarted"}),
+        )
+        .await;
+
+        // A signed removal before the switch ends membership without a Leave receipt.
+        let local = mover.status().await.node.node_id;
+        let removal = mover
+            .propose_device_operation(DeviceAction::RemoveMember, local)
+            .await
+            .unwrap();
+        let id = serde_json::from_value(removal["operation"]["id"].clone()).unwrap();
+        mover.confirm_device_operation(id).await.unwrap();
+        target.approve(&request).await.unwrap();
+        wait_for_exit(&mover, SourceExit::MembershipAlreadyEnded).await;
+        check_progress(
+            &server,
+            destination,
+            "SourceExited",
+            "MembershipAlreadyEnded",
+            json!({"stage": "MembershipAlreadyEnded"}),
+        )
+        .await;
+        server.shutdown().await;
+        target.close().await.unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -2185,7 +2477,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     );
 
     let before = now();
-    let (exit, text) = run_invite(
+    let (exit, text) = run_over_uds(
         &server,
         "invite --guest --service files --ttl 300 --alias visitor",
     )
@@ -2209,7 +2501,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     assert_eq!(guests[0].alias.as_deref(), Some("visitor"));
     assert_eq!(guests[0].expires_at_unix_ms, details.expires * 1000);
 
-    let (exit, json) = run_invite(
+    let (exit, json) = run_over_uds(
         &server,
         "invite --guest --service terminal --service files --ttl 900 --alias guest --json",
     )
@@ -2231,7 +2523,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
         assert_eq!(item["expires_at_unix_ms"], details.expires * 1000);
     }
 
-    let (exit, json) = run_invite(
+    let (exit, json) = run_over_uds(
         &server,
         "invite --guest --service files --service clipboard --ttl 120 --json",
     )
@@ -2252,7 +2544,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
             "message": "guest sharing disabled by effective rule"
         })
     );
-    let (exit, text) = run_invite(
+    let (exit, text) = run_over_uds(
         &server,
         "invite --guest --service clipboard --service web --ttl 120",
     )
@@ -2485,9 +2777,9 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
                     );
                 };
                 let (result, (), copied) = tokio::join!(
-                    Upload::open(&source)
+                    Upload::open(&source, UploadTarget::Peer(&peer))
                         .unwrap()
-                        .send(client, &peer, &mut out, &mut report),
+                        .send(client, &mut out, &mut report),
                     forward,
                     tokio::io::copy(&mut from_host, &mut replies),
                 );
@@ -2568,8 +2860,12 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
 #[cfg(unix)]
 mod upload_batch {
     use super::*;
-    use miocube_native::file_transfer::FileState;
+    use miocube_native::{
+        file_transfer::{FileState, FileTaskStatus},
+        native_client::{FileReceiveFolder, NativeClient},
+    };
     use serde_json::{Value, json};
+    use std::{net::Ipv4Addr, sync::Arc};
     use tokio::net::UnixListener;
 
     async fn run(
@@ -2614,31 +2910,81 @@ mod upload_batch {
         Complete,
         Cancel,
         Cut,
+        CutRetained,
         LoseReceipt,
+    }
+
+    fn receiver(provider: &NativeClient, id: &str) -> FileTaskStatus {
+        let tasks = provider.file_tasks();
+        assert_eq!(tasks.len(), 2, "only A and B should be received");
+        let mut matches = tasks.into_iter().filter(|task| task.name == "b.bin");
+        let task = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(task.id, id);
+        assert_eq!(task.direction, "receive");
+        task
+    }
+
+    async fn listed(server: &LocalApiServer, id: &str) -> Value {
+        let (exit, list, _) = run(server, parse("file ls --json").unwrap(), 1).await;
+        assert_eq!(exit, 0);
+        let tasks = list["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2, "resume must not start another send");
+        let mut matches = tasks.iter().filter(|row| row["name"] == "b.bin");
+        let task = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(task["id"], id);
+        assert_eq!(task["direction"], "send");
+        task.clone()
+    }
+
+    async fn resume_source(server: &LocalApiServer, id: &str, path: &Path) -> (i32, Value) {
+        let cli = Cli::try_parse_from([
+            "miocube",
+            "file",
+            "resume",
+            id,
+            "--source",
+            path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let (exit, result, _) = run(server, cli, 1).await;
+        let [outcome] = result["outcomes"].as_array().unwrap().as_slice() else {
+            panic!("expected exactly one resume outcome: {result}");
+        };
+        assert_eq!(outcome["task_id"], id);
+        (exit, outcome.clone())
     }
 
     async fn batch(second: Second) {
         let dir = Scratch::new();
         let FilePair {
             provider,
-            sender,
+            mut sender,
             download_server,
-            upload_server,
+            mut upload_server,
             peer,
         } = file_pair(&dir).await;
         let paths = ["a.txt", "b.bin", "c.txt"].map(|name| dir.path().join(name));
         fs::write(&paths[0], b"hello").unwrap();
-        let body = if matches!(second, Second::Cut | Second::Cancel) {
+        let cut = matches!(second, Second::Cut | Second::CutRetained);
+        let mut body = if cut || second == Second::Cancel {
             vec![0x92; 8 << 20]
         } else {
             vec![0x92; 23]
         };
+        if cut {
+            for (index, chunk) in body.chunks_mut(4096).enumerate() {
+                chunk[..4].copy_from_slice(&(index as u32).to_le_bytes());
+            }
+        }
         fs::write(&paths[1], &body).unwrap();
         fs::write(&paths[2], b"never sent").unwrap();
 
         // The native test hooks belong to the dependency, not a CLI feature.
         let fault = match second {
-            Second::Cut => Some(json!({
+            Second::Cut | Second::CutRetained => Some(json!({
                 "op": "file_cut_after", "name": "b.bin", "after": 262144, "permanent": true
             })),
             Second::LoseReceipt => Some(json!({
@@ -2724,7 +3070,7 @@ mod upload_batch {
         let (status, state) = match second {
             Second::Complete => ("completed", "complete"),
             Second::Cancel => ("cancelled", "cancelled"),
-            Second::Cut => ("paused", "paused"),
+            Second::Cut | Second::CutRetained => ("paused", "paused"),
             Second::LoseReceipt => ("unconfirmed", "result_unconfirmed"),
         };
         assert_eq!(b["state"], state);
@@ -2745,10 +3091,143 @@ mod upload_batch {
             );
             assert!(!dir.path().join("inbox/c.txt").exists());
         }
-        if second == Second::Cut {
+        if cut {
             let bytes = b["bytes"].as_u64().unwrap();
             assert!(bytes > 0 && bytes < body.len() as u64);
             assert!(!dir.path().join("inbox/b.bin").exists());
+        }
+        if cut || second == Second::LoseReceipt {
+            let id = b["id"].as_str().unwrap();
+            let saved = dir.path().join("inbox/b.bin");
+            let before = loop {
+                let task = receiver(&provider, id);
+                if !task.state.active() {
+                    break task;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            if cut {
+                assert_eq!(before.state, FileState::Paused);
+                assert!(before.bytes > 0 && before.bytes < body.len() as u64);
+                let partial = before.local_path.as_ref().unwrap();
+                assert_eq!(fs::read(partial).unwrap(), &body[..before.bytes as usize]);
+            } else {
+                assert_eq!(before.state, FileState::Complete);
+                assert!(before.receipt.is_some());
+            }
+
+            let profile = dir.path().join("sender");
+            let record = profile.join("file-tasks-v1").join(format!("{id}.json"));
+            let journal: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            assert_eq!(journal["source"]["path"], Value::Null);
+            let offer = &journal["checkpoint"]["identity"]["offer"];
+            assert_eq!(offer["id"], id);
+            if second != Second::Cut {
+                // Neither the retained handle nor receipt lookup needs the caller's file.
+                fs::remove_file(&paths[1]).unwrap();
+            }
+            if second != Second::CutRetained {
+                upload_server.shutdown().await;
+                drop(upload_server);
+                drop(sender);
+                sender = Arc::new(
+                    NativeClient::open(&profile, Ipv4Addr::LOCALHOST)
+                        .await
+                        .unwrap(),
+                );
+                sender.sync_services(provider.address()).await.unwrap();
+                upload_server = LocalApiServer::new_with_client(
+                    sender.clone(),
+                    profile,
+                    LocalApiHostMode::Standalone,
+                    None,
+                    Default::default(),
+                );
+                let restored = listed(&upload_server, id).await;
+                assert_eq!(restored["state"], state);
+                assert_eq!(restored["peer"], b["peer"]);
+                assert_eq!(restored["bytes"], b["bytes"]);
+                assert_eq!(restored["attempts"], b["attempts"]);
+                assert!(restored["receipt"].is_null());
+                assert_eq!(receiver(&provider, id), before);
+                if cut {
+                    assert_eq!(restored["error"], "source_failed");
+                } else {
+                    assert_eq!(restored["can_check_saved"], true);
+                }
+            }
+
+            let resumed = if second == Second::Cut {
+                // Changing the default folder must not move this task's partial.
+                let other = dir.path().join("other");
+                fs::create_dir(&other).unwrap();
+                provider
+                    .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(other.clone()))
+                    .await
+                    .unwrap();
+                let wrong = dir.path().join("changed/b.bin");
+                fs::create_dir(wrong.parent().unwrap()).unwrap();
+                let mut changed = body.clone();
+                changed[0] ^= 1; // Only the already saved prefix differs.
+                fs::write(&wrong, changed).unwrap();
+                let (exit, rejected) = resume_source(&upload_server, id, &wrong).await;
+                assert_ne!(exit, 0);
+                assert_eq!(rejected["status"], "paused");
+                assert_eq!(rejected["detail"], "integrity_mismatch");
+                let paused = listed(&upload_server, id).await;
+                assert_eq!(paused["state"], "paused");
+                assert_eq!(paused["error"], "integrity_mismatch");
+                assert_eq!(paused["bytes"], b["bytes"]);
+                assert_eq!(paused["attempts"], b["attempts"]);
+                assert!(paused["receipt"].is_null());
+                assert_eq!(receiver(&provider, id), before);
+                assert!(!saved.exists());
+
+                let (exit, accepted) = resume_source(&upload_server, id, &paths[1]).await;
+                assert_eq!(exit, 0, "{accepted}");
+                assert_eq!(accepted["status"], "completed");
+                assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+                Some(accepted)
+            } else {
+                let cli = parse(&format!("file resume {id} --json")).unwrap();
+                let (exit, response, _) = run(&upload_server, cli, 1).await;
+                assert_eq!(exit, 0);
+                assert_eq!(response["status"], "ok");
+                // The ID-only RPC acknowledges scheduling, not completion.
+                while sender.file_tasks().iter().any(|task| task.state.active()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                None
+            };
+
+            let sent = listed(&upload_server, id).await;
+            let received = receiver(&provider, id);
+            assert_eq!(sent["state"], "complete", "{sent}");
+            assert_eq!(sent["peer"], b["peer"]);
+            assert_eq!(sent["bytes"], body.len());
+            assert_eq!(received.state, FileState::Complete);
+            assert_eq!(received.saved_receive_path(), Some(saved.as_path()));
+            assert_eq!(fs::read(saved).unwrap(), body);
+            assert_eq!(fs::read_dir(dir.path().join("inbox")).unwrap().count(), 2);
+            let receipt = received.receipt.as_ref().unwrap();
+            assert_eq!(receipt.id, id);
+            assert_eq!(receipt.size, body.len() as u64);
+            assert_eq!(receipt.saved_name, "b.bin");
+            assert_eq!(offer["sha256"], receipt.sha256);
+            assert_eq!(sent["receipt"], json!(receipt));
+            if let Some(outcome) = resumed {
+                assert_eq!(outcome["receipt"], sent["receipt"]);
+            }
+            if cut {
+                assert_eq!(sent["resumed_bytes"], before.bytes);
+                assert_eq!(received.resumed_bytes, before.bytes);
+                assert_eq!(sent["attempts"], b["attempts"].as_u64().unwrap() + 1);
+                assert_eq!(received.attempts, before.attempts + 1);
+            } else {
+                assert_eq!(received, before, "lookup must not reopen the receive");
+                assert_eq!(sent["attempts"], b["attempts"]);
+                assert_eq!(sent["resumed_bytes"], b["resumed_bytes"]);
+            }
         }
         drop(sender);
         drop(provider);
@@ -2768,7 +3247,7 @@ mod upload_batch {
     #[tokio::test]
     #[ignore = "requires miocube-native/nat-lab-test-hooks"]
     async fn accepted_transfer_pauses_on_recovery_expiry_and_lost_receipt_is_unconfirmed() {
-        for second in [Second::Cut, Second::LoseReceipt] {
+        for second in [Second::Cut, Second::CutRetained, Second::LoseReceipt] {
             tokio::time::timeout(Duration::from_secs(90), batch(second))
                 .await
                 .expect("batch recovery stalled");
@@ -2788,7 +3267,7 @@ mod upload_batch {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let exit = crate::send_files(
             &endpoint,
-            "office",
+            UploadTarget::Peer("office"),
             &paths,
             &mut Output::new(true, &mut stdout, &mut stderr),
             std::future::pending(),
@@ -2841,11 +3320,17 @@ mod upload_batch {
             let mut stdout = Vec::new();
             let mut stderr = Progress(Vec::new(), (!json).then_some(signal));
             let mut out = Output::new(json, &mut stdout, &mut stderr);
-            let send = crate::send_files(&endpoint, "office", &paths, &mut out, async {
-                if interrupted.await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            });
+            let send = crate::send_files(
+                &endpoint,
+                UploadTarget::Peer("office"),
+                &paths,
+                &mut out,
+                async {
+                    if interrupted.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                },
+            );
             let serve = async move {
                 for name in ["a", "b"] {
                     let (mut pipe, _) = listener.accept().await.unwrap();

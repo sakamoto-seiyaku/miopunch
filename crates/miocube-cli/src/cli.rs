@@ -305,8 +305,12 @@ pub(crate) enum FileCommand {
     Cancel {
         task_id: String,
     },
+    /// Resume the original upload or check its save receipt.
     Resume {
         task_id: String,
+        /// Reselect the same file after the sender restarts.
+        #[arg(long, value_name = "PATH")]
+        source: Option<PathBuf>,
     },
 }
 

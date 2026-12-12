@@ -19,7 +19,7 @@ import build_browser_client as builder
 import cargo_cache as cache
 import verify
 from test_browser_delivery import browser_workspace, digest, generate, stamp_package
-from test_cargo_cache import write_node_fixture
+from test_cargo_cache import selected_packages, workspace_host_packages, write_node_fixture
 from verify import ProcessPipe
 
 
@@ -46,19 +46,44 @@ class TestRunnerTests(unittest.TestCase):
         return SimpleNamespace(jobs=jobs, max_cache_gib=None, allow_worktree_build=False,
                                all_targets=False)
 
-    def run_l1(self, harness, expected):
-        manifest = {"package": {"name": "miocube-native"}}
-        with patch.object(sys, "argv", ["verify.py", "l1"]), \
-                patch.object(verify, "check_manifests", return_value=(True, manifest)), \
-                patch.object(verify, "ensure_worktree_allowed"), patch.object(verify, "cargo_test", return_value=0), \
+    def run_l1(self, harness, expected, *, fail_package=None):
+        selections = {}
+
+        def run_cargo(command, target, *, label, **kwargs):
+            self.assertEqual(command[:3], ["test", "--locked", "--offline"])
+            selection = command[3:command.index("--")]
+            self.assertNotIn(label, selections)
+            selections[label] = selection
+            return 101 if "--lib" in selection and fail_package in selected_packages(selection) else 0
+
+        with patch.object(sys, "argv", ["verify.py", "l1"]), patch.dict(os.environ), \
+                patch.object(verify, "ensure_worktree_allowed"), patch.object(verify, "run_cargo", run_cargo), \
                 patch.object(verify, "HARNESS", harness), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             self.assertEqual(verify.main(), expected, err.getvalue())
+        workspace = selections.pop("verify-l1")
+        vendors = {"iroh", "iroh-relay", "netwatch", "noq", "noq-proto", "portmapper",
+                   "swarm-discovery", "p2panda-auth", "p2panda-net", "p2panda-sync"}
+        libraries = workspace_host_packages() - {"miocube-native-tools"}
+        self.assertCountEqual(selected_packages(workspace), libraries | vendors)
+        self.assertIn("--lib", workspace)
+        self.assertNotIn("--workspace", workspace)
+        self.assertNotIn("--tests", workspace)
+        nsh = ["--manifest-path", "platform/nsh-onboarding/Cargo.toml", "--lib"]
+        self.assertEqual(selections, {"verify-l1-nsh": nsh, "verify-l1-nsh-ui-pure": [*nsh, "--no-default-features"]})
         report = json.loads(out.getvalue())
         self.assertEqual(report["passed"], expected == 0)
         layer, = report["layers"]
-        self.assertEqual((layer["passedSteps"], layer["totalSteps"]), (4 - expected, 4))
+        self.assertEqual(layer["exit"], expected)
+        self.assertEqual((layer["passedSteps"], layer["totalSteps"]), (3 if expected else 4, 4))
         return layer["node"]
+
+    def test_l1_propagates_browser_library_failure_with_passing_node_tests(self):
+        with TemporaryDirectory() as directory:
+            harness = Path(directory) / "browser-probe/harness"
+            write_node_fixture(harness)
+            node = self.run_l1(harness, expected=101, fail_package="miocube-browser")
+            self.assertEqual((node["exit"], node["passed"], node["failed"]), (0, 2, 0))
 
     def test_l1_runs_both_node_patterns_once_and_reports_per_file(self):
         for fail in (False, True):

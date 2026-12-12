@@ -324,14 +324,23 @@ fn is_plain_staging_object(metadata: &std::fs::Metadata, directory: bool) -> boo
     }
 }
 
+enum UploadTarget {
+    Send {
+        peer: NodeId,
+        name: String,
+        expected: String,
+        digest: Sha256,
+    },
+    Resume {
+        task_id: String,
+    },
+}
+
 struct Upload {
     source: Option<Staged>,
-    target: NodeId,
-    name: String,
+    target: UploadTarget,
     size: u64,
     received: u64,
-    digest: Sha256,
-    expected: String,
 }
 
 struct Download {
@@ -350,7 +359,7 @@ enum Resource {
     Upload(Upload),
     SendingFile {
         owner: NativeStream,
-        offer: file_transfer::FileOffer,
+        new_offer: Option<file_transfer::FileOffer>,
         reported: Option<u64>,
         outcome: Option<LocalApiUploadOutcome>,
         _host_file: Option<HostFile>,
@@ -366,15 +375,20 @@ enum Output {
 
 fn upload_outcome(
     task: file_transfer::FileTaskStatus,
-    offer: &file_transfer::FileOffer,
+    new_offer: Option<&file_transfer::FileOffer>,
 ) -> LocalApiUploadOutcome {
     use LocalApiUploadOutcome as Outcome;
 
     match (task.state, task.error) {
-        (FileState::Complete, _) => match task
-            .receipt
-            .and_then(|receipt| file_transfer::SendError::receipt(offer, receipt).ok())
-        {
+        (FileState::Complete, _) => match task.receipt.filter(|receipt| {
+            // Native settlement checks the original offer on resume, even if a
+            // saved receipt made the replacement source entirely unnecessary.
+            receipt.id == task.id
+                && receipt.size == task.size
+                && new_offer.is_none_or(|offer| {
+                    file_transfer::SendError::receipt(offer, receipt.clone()).is_ok()
+                })
+        }) {
             Some(receipt) => Outcome::Completed { receipt },
             _ => Outcome::Unconfirmed {
                 detail: "No matching save receipt for this upload.".into(),
@@ -458,7 +472,7 @@ impl Resource {
             }
             Self::SendingFile {
                 owner,
-                offer,
+                new_offer,
                 reported,
                 outcome,
                 ..
@@ -471,14 +485,14 @@ impl Resource {
                     return Ok(Output::Complete(None));
                 };
                 if !task.state.active() {
-                    *outcome = Some(upload_outcome(task, offer));
+                    *outcome = Some(upload_outcome(task, new_offer.as_ref()));
                     return Ok(Output::Complete(None));
                 }
                 if *reported != Some(task.bytes) {
                     *reported = Some(task.bytes);
                     return Ok(Output::Progress {
                         completed: task.bytes,
-                        total: offer.size,
+                        total: task.size,
                     });
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -520,7 +534,9 @@ impl Resource {
                     .checked_add(bytes.len() as u64)
                     .filter(|&received| received <= upload.size)
                     .ok_or_else(|| invalid("upload exceeded its declared size"))?;
-                upload.digest.update(&*bytes);
+                if let UploadTarget::Send { digest, .. } = &mut upload.target {
+                    digest.update(&*bytes);
+                }
                 upload
                     .source
                     .as_ref()
@@ -547,50 +563,44 @@ impl Resource {
         let Self::Upload(upload) = self else {
             return Err(invalid("stream is not accepting an upload"));
         };
-        if upload.received != upload.size
-            || hex::encode(upload.digest.clone().finalize()) != upload.expected
-        {
-            return Err(invalid(
-                "upload length or SHA-256 does not match the declared file",
-            ));
+        if upload.received != upload.size {
+            return Err(invalid("upload length does not match the declared file"));
         }
         let source = upload.source.take().expect("upload spool");
-        let (id, host_file) = if let Some(hooks) = server.managed_file_hooks() {
-            let staged = source
-                .into_host_path(&server.file_staging_directory()?)
-                .await?;
-            let id = hooks
-                .send_cli_staged_file(upload.target, &upload.name, &staged.path)
-                .ok_or_else(|| {
-                    error(
-                        Code::Unsupported,
-                        "the host does not support CLI file uploads",
-                    )
-                })?
-                .await?;
-            (id, Some(staged))
-        } else {
-            let id = client
-                .start_file(
-                    commands::endpoint(upload.target)?,
-                    upload.name.clone(),
-                    upload.size,
-                    source,
-                )
-                .await
-                .map_err(failed("could not start the peer file transfer"))?;
-            (id, None)
+        let (id, new_offer, host_file) = match &mut upload.target {
+            UploadTarget::Resume { task_id } => {
+                client
+                    .continue_file_from_source(task_id, upload.size, source)
+                    .await
+                    .map_err(failed("could not resume the file transfer"))?;
+                (std::mem::take(task_id), None, None)
+            }
+            UploadTarget::Send {
+                peer,
+                name,
+                expected,
+                digest,
+            } => {
+                if hex::encode(std::mem::take(digest).finalize()) != *expected {
+                    return Err(invalid("upload SHA-256 does not match the declared file"));
+                }
+                let (id, host_file) = server
+                    .start_new_upload(client, *peer, name, upload.size, source)
+                    .await?;
+                let offer = file_transfer::FileOffer {
+                    id: id.clone(),
+                    name: std::mem::take(name),
+                    size: upload.size,
+                    sha256: std::mem::take(expected),
+                    selected_destination: false,
+                    tree_entries: None,
+                };
+                (id, Some(offer), host_file)
+            }
         };
         *self = Self::SendingFile {
-            owner: NativeStream::new(client.clone(), id.clone(), NativeKind::File),
-            offer: file_transfer::FileOffer {
-                id,
-                name: std::mem::take(&mut upload.name),
-                size: upload.size,
-                sha256: std::mem::take(&mut upload.expected),
-                selected_destination: false,
-                tree_entries: None,
-            },
+            owner: NativeStream::new(client.clone(), id, NativeKind::File),
+            new_offer,
             reported: None,
             outcome: None,
             _host_file: host_file,
@@ -963,6 +973,7 @@ impl LocalApiServer {
                 command: Some(_),
                 ..
             } | LocalApiStreamSpec::FileSend { .. }
+                | LocalApiStreamSpec::FileResume { .. }
         );
         let mut transport_eof = false;
         let prepared = self.prepare_stream(&active, spec, &cancel);
@@ -1206,6 +1217,56 @@ impl LocalApiServer {
             .flatten()
     }
 
+    async fn start_new_upload(
+        &self,
+        client: &NativeClient,
+        peer: NodeId,
+        name: &str,
+        size: u64,
+        source: Staged,
+    ) -> ApiResult<(String, Option<HostFile>)> {
+        if let Some(hooks) = self.managed_file_hooks() {
+            let staged = source
+                .into_host_path(&self.file_staging_directory()?)
+                .await?;
+            let id = hooks
+                .send_cli_staged_file(peer, name, &staged.path)
+                .ok_or_else(|| {
+                    error(
+                        Code::Unsupported,
+                        "the host does not support CLI file uploads",
+                    )
+                })?
+                .await?;
+            Ok((id, Some(staged)))
+        } else {
+            let id = client
+                .start_file(commands::endpoint(peer)?, name.to_owned(), size, source)
+                .await
+                .map_err(failed("could not start the peer file transfer"))?;
+            Ok((id, None))
+        }
+    }
+
+    async fn prepare_upload(&self, target: UploadTarget, size: u64) -> ApiResult<Resource> {
+        let dir = self.file_staging_directory()?;
+        let permit = disk_permit().await;
+        let source = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Staged::create(&dir)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| error(Code::Internal, "could not allocate file staging"))?;
+        Ok(Resource::Upload(Upload {
+            source: Some(source),
+            target,
+            size,
+            received: 0,
+        }))
+    }
+
     async fn prepare_stream(
         &self,
         active: &Active,
@@ -1292,6 +1353,12 @@ impl LocalApiServer {
                 }
                 Ok(Resource::Terminal(session))
             }
+            LocalApiStreamSpec::FileSend { total_bytes, .. }
+            | LocalApiStreamSpec::FileResume { total_bytes, .. }
+                if *total_bytes > MAX_SPOOL_BYTES =>
+            {
+                Err(staging_limit(&SpoolLimit::PerFile))
+            }
             LocalApiStreamSpec::FileSend {
                 peer,
                 relative_name,
@@ -1301,30 +1368,47 @@ impl LocalApiServer {
                 if !file_transfer::is_basename(relative_name)
                     || relative_name.encode_utf16().count() > file_transfer::MAX_BASENAME
                     || !file_transfer::is_lowercase_hex(sha256_hex, 64)
-                    || *total_bytes > MAX_SPOOL_BYTES
                 {
-                    return Err(invalid("invalid file name, size, or SHA-256"));
+                    return Err(invalid("invalid file name or SHA-256"));
                 }
-                let target = commands::resolve(client, peer).await?;
-                let dir = self.file_staging_directory()?;
-                let permit = disk_permit().await;
-                let source = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    Staged::create(&dir)
-                })
+                self.prepare_upload(
+                    UploadTarget::Send {
+                        peer: commands::resolve(client, peer).await?,
+                        name: relative_name.clone(),
+                        expected: sha256_hex.clone(),
+                        digest: Sha256::new(),
+                    },
+                    *total_bytes,
+                )
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(|| error(Code::Internal, "could not allocate file staging"))?;
-                Ok(Resource::Upload(Upload {
-                    source: Some(source),
-                    target,
-                    name: relative_name.clone(),
-                    size: *total_bytes,
-                    received: 0,
-                    digest: Sha256::new(),
-                    expected: sha256_hex.clone(),
-                }))
+            }
+            LocalApiStreamSpec::FileResume {
+                task_id,
+                total_bytes,
+            } => {
+                if !file_transfer::is_lowercase_hex(task_id, 32) {
+                    return Err(invalid("invalid file task ID"));
+                }
+                let task = client
+                    .runtime()
+                    .files
+                    .tasks
+                    .status_for(task_id)
+                    .ok_or_else(|| error(Code::NotFound, "send task does not exist"))?;
+                if task.direction != "send"
+                    || task.directory
+                    || !matches!(task.state, FileState::Paused | FileState::ResultUnconfirmed)
+                    || task.error == Some(FileError::RestartRequired)
+                {
+                    return Err(error(Code::Conflict, "not a resumable single-file upload"));
+                }
+                self.prepare_upload(
+                    UploadTarget::Resume {
+                        task_id: task_id.clone(),
+                    },
+                    *total_bytes,
+                )
+                .await
             }
             LocalApiStreamSpec::FileRecv { task_id } => {
                 if !file_transfer::is_lowercase_hex(task_id, 32) {

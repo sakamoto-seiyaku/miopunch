@@ -23,7 +23,7 @@ use miocube_native::{
     local_api::{host_features, read_recovery_card_file, verify_recovery_card},
     manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient, ViewScope},
-    native_pairing::NativePairing,
+    native_pairing::{NativePairing, PairingProfile},
     service_policy::{GuestPhase, RuleStatus, Service},
     windows_service::{
         ipc::IpcError, user_bridge::UserControlClient, user_protocol::membership_stage,
@@ -1862,8 +1862,11 @@ impl Controller {
         }
         let previous = self.state.lock().unwrap().stage.clone();
         self.change(|state| state.stage = Stage::Starting);
-        if Box::pin(self.open_saved_standalone()).await.is_err() {
-            self.change(|state| state.stage = previous);
+        if let Err(error) = Box::pin(self.open_saved_standalone()).await {
+            self.change(|state| {
+                state.stage = previous;
+                state.last_error = diagnostics::record_error(error.to_string());
+            });
             return Err(lifecycle_error(
                 Code::Internal,
                 "could not reopen the saved node",
@@ -2632,10 +2635,13 @@ impl Controller {
                         .await?;
                     }
                 }
+                // The service may already have published the profile. Let
+                // its snapshot distinguish New, Paused and a completed join.
                 self.change(|state| {
                     state.code.clear();
-                    state.stage = Stage::New;
+                    state.stage = Stage::Starting;
                 });
+                self.start_poll().await;
             }
             Action::Retry => match &self.backend {
                 ClientBackend::Standalone => {
@@ -3211,20 +3217,29 @@ impl Controller {
         Ok(code)
     }
 
+    fn pairing_stopped(&self, saved: bool, error: Option<&ClientError>) {
+        self.change(|state| {
+            state.code.clear();
+            state.stage = if saved { Stage::Down } else { Stage::New };
+            state.network_paused = saved;
+            state.last_error = error.and_then(|error| diagnostics::record_error(error.to_string()));
+            state.message = state
+                .last_error
+                .as_ref()
+                .map(|entry| entry.text.clone())
+                .unwrap_or_default();
+        });
+    }
+
     async fn cancel_standalone_pair(&mut self) -> Result<(), ClientError> {
         if let Some(pairing) = self.pairing.take() {
             let result = pairing.close().await;
             #[cfg(target_os = "android")]
             drop(self.lease.take());
-            #[cfg(any(windows, test))]
-            let saved = self.standalone_host.is_some() && self.path.exists();
-            #[cfg(not(any(windows, test)))]
-            let saved = false;
-            self.change(|state| {
-                state.code.clear();
-                state.stage = if saved { Stage::Down } else { Stage::New };
-                state.network_paused = saved;
-            });
+            self.pairing_stopped(
+                !matches!(result, Ok(PairingProfile::Fresh)),
+                result.as_ref().err(),
+            );
             result?;
         }
         Ok(())
@@ -3277,21 +3292,26 @@ impl Controller {
         }
         #[cfg(target_os = "android")]
         self.refresh_android_attachment().await;
-        if let Some(pairing) = self.pairing.as_ref()
-            && pairing.received().await
-        {
-            let pairing = self.pairing.take().expect("pairing checked");
+        if let Some(pairing) = NativePairing::take_completed(&mut self.pairing) {
+            self.change(|state| {
+                state.code.clear();
+                state.stage = Stage::Starting;
+            });
             let result = async {
-                #[cfg(not(target_os = "android"))]
-                let invitation = pairing.invitation().await?;
-                let result = pairing.join(Ipv4Addr::UNSPECIFIED).await;
-                self.install(result).await?;
+                let (client, invitation) = pairing
+                    .activate(Ipv4Addr::UNSPECIFIED, Default::default())
+                    .await?;
                 #[cfg(target_os = "android")]
-                if let Some(lease) = self.lease.take() {
-                    self.start_android_after_onboarding(lease).await?;
+                {
+                    drop(invitation);
+                    Box::pin(client.close()).await?;
+                    if let Some(lease) = self.lease.take() {
+                        self.start_android_after_onboarding(lease).await?;
+                    }
                 }
                 #[cfg(not(target_os = "android"))]
                 {
+                    self.set_client(client);
                     self.invitation = Some(invitation);
                 }
                 Ok::<_, ClientError>(())
@@ -3299,26 +3319,14 @@ impl Controller {
             .await;
             #[cfg(target_os = "android")]
             drop(self.lease.take());
+            if let Err(error) = result {
+                self.pairing_stopped(true, Some(&error));
+                return;
+            }
             self.change(|state| {
-                state.code.clear();
-                state.stage = if result.is_ok() {
-                    Stage::Contacting
-                } else {
-                    Stage::New
-                };
-                match result {
-                    Ok(()) => {
-                        state.last_error = None;
-                    }
-                    Err(error) => {
-                        let recorded = diagnostics::record_error(error.to_string());
-                        state.message = recorded
-                            .as_ref()
-                            .map(|entry| entry.text.clone())
-                            .unwrap_or_default();
-                        state.last_error = recorded;
-                    }
-                }
+                state.stage = Stage::Contacting;
+                state.last_error = None;
+                state.network_paused = false;
             });
         }
         let Some(client) = &self.client else { return };

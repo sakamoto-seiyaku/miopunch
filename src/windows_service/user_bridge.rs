@@ -92,7 +92,7 @@ use crate::{
         NativeHostCapabilities, RecoveryExportOrigin, RecoverySaveConflict, ViewScope,
     },
     native_clipboard::ClipboardCapabilityProbe,
-    native_pairing::NativePairing,
+    native_pairing::{NativePairing, PairingProfile, PairingReceipt},
     path_selection::MemberPathKind,
     service_policy::{GuestInvitation, RuleStatus, Service, ServiceAccess},
     system_clipboard::ClipboardHost,
@@ -484,7 +484,7 @@ impl ControlThroughput {
 struct ServiceNodeState {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
-    pairing_session: Option<iroh::EndpointId>,
+    pairing_transition: bool,
     onboarding_busy: bool,
     onboarding_cancel: Option<CancellationToken>,
     shutting_down: bool,
@@ -570,6 +570,14 @@ impl ServiceNodeWork {
 struct OnboardingOpGuard<'a> {
     host: &'a ServiceNodeHost,
     _lease: Option<Arc<HostLease>>,
+    released: bool,
+}
+
+#[derive(PartialEq)]
+enum OnboardingKind {
+    StartPairing,
+    Initialize,
+    ReplacePairing,
 }
 
 enum ServiceInitialization {
@@ -652,14 +660,30 @@ impl InitializationFailure {
     }
 }
 
+impl<'a> OnboardingOpGuard<'a> {
+    fn new(host: &'a ServiceNodeHost, lease: Option<Arc<HostLease>>) -> Self {
+        Self {
+            host,
+            _lease: lease,
+            released: false,
+        }
+    }
+
+    fn release(&mut self, state: &mut ServiceNodeState) {
+        state.onboarding_busy = false;
+        state.onboarding_cancel = None;
+        state.pairing_transition = false;
+        self.released = true;
+        self.host.onboarding_done.notify_waiters();
+    }
+}
+
 impl Drop for OnboardingOpGuard<'_> {
     fn drop(&mut self) {
-        {
-            let mut state = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.onboarding_busy = false;
-            state.onboarding_cancel = None;
+        if !self.released {
+            let host = self.host;
+            self.release(&mut host.state.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        self.host.onboarding_done.notify_waiters();
     }
 }
 
@@ -943,7 +967,7 @@ impl ServiceNodeHost {
             state: Mutex::new(ServiceNodeState {
                 client: None,
                 pairing: None,
-                pairing_session: None,
+                pairing_transition: false,
                 onboarding_busy: false,
                 onboarding_cancel: None,
                 shutting_down: false,
@@ -976,7 +1000,10 @@ impl ServiceNodeHost {
             };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if client.is_some()
-                && (state.shutting_down || state.onboarding_busy || state.client.is_some())
+                && (state.shutting_down
+                    || state.onboarding_busy
+                    || state.pairing.is_some()
+                    || state.client.is_some())
             {
                 return;
             }
@@ -993,10 +1020,7 @@ impl ServiceNodeHost {
                 state.node_work = Some(ServiceNodeWork::start(client, self, None).0);
                 state.last_error = None;
                 state.opening_existing = false;
-                #[cfg(windows)]
-                {
-                    state.suspended = false;
-                }
+                state.suspended = false;
             }
             state.client = client.clone();
             *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = client;
@@ -1185,7 +1209,7 @@ impl ServiceNodeHost {
     fn begin_onboarding_op(
         &self,
         conn_cancel: &CancellationToken,
-        take_existing_pairing: bool,
+        operation: OnboardingKind,
     ) -> Result<
         (
             OnboardingOpGuard<'_>,
@@ -1207,7 +1231,6 @@ impl ServiceNodeHost {
         if state.client.is_some() {
             return Err(InitializationFailure::Conflict("节点已存在".to_owned()));
         }
-        #[cfg(windows)]
         if state.suspended {
             return Err(InitializationFailure::Conflict(
                 "节点已存在，请先恢复运行".to_owned(),
@@ -1222,6 +1245,9 @@ impl ServiceNodeHost {
             return Err(InitializationFailure::Conflict(
                 "另一个入网或建网操作正在进行中".to_owned(),
             ));
+        }
+        if state.pairing.is_some() && operation != OnboardingKind::ReplacePairing {
+            return Err(InitializationFailure::Conflict("正在配对".to_owned()));
         }
         let node_dir =
             match resolve_node_directory(&self.data_dir).map_err(InitializationFailure::Inspect)? {
@@ -1253,20 +1279,13 @@ impl ServiceNodeHost {
             .expect("onboarding owns its node lease")
             .directory()
             .to_owned();
-        let prev_pairing = if take_existing_pairing {
-            state.pairing_session = None;
-            state.pairing.take()
-        } else {
-            None
-        };
+        let prev_pairing = state.pairing.take();
         let op_cancel = self.shutdown.child_token();
         state.onboarding_busy = true;
         state.onboarding_cancel = Some(op_cancel.clone());
+        state.pairing_transition = operation == OnboardingKind::StartPairing;
         Ok((
-            OnboardingOpGuard {
-                host: self,
-                _lease: state.lease.clone(),
-            },
+            OnboardingOpGuard::new(self, state.lease.clone()),
             op_cancel,
             dir,
             prev_pairing,
@@ -1300,19 +1319,22 @@ impl ServiceNodeHost {
             if caller.is_cancelled() || host.shutdown.is_cancelled() {
                 return Err(InitializationFailure::Cancelled);
             }
-            let (_guard, cancel, dir, pairing) =
-                host.begin_onboarding_op(&caller, replace_pairing)?;
-            if let Some(pairing) = pairing {
-                pairing.close().await.map_err(InitializationFailure::Open)?;
-            }
-            if dir.try_exists().map_err(InitializationFailure::Inspect)?
-                || host
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pairing_session
-                    .is_some()
+            let kind = if replace_pairing {
+                OnboardingKind::ReplacePairing
+            } else {
+                OnboardingKind::Initialize
+            };
+            let (_guard, cancel, dir, pairing) = host.begin_onboarding_op(&caller, kind)?;
+            if let Some(pairing) = pairing
+                && host
+                    .stop_pairing(pairing)
+                    .await
+                    .map_err(InitializationFailure::Open)?
+                    == PairingProfile::Saved
             {
+                return Err(InitializationFailure::Existing(dir));
+            }
+            if dir.try_exists().map_err(InitializationFailure::Inspect)? {
                 return Err(InitializationFailure::Conflict(
                     "节点已存在或正在配对".to_owned(),
                 ));
@@ -1374,10 +1396,7 @@ impl ServiceNodeHost {
                 state.node_work = Some(work);
                 state.last_error = None;
                 state.opening_existing = false;
-                #[cfg(windows)]
-                {
-                    state.suspended = false;
-                }
+                state.suspended = false;
                 Some(initial_result)
             }
         };
@@ -1491,7 +1510,8 @@ impl ServiceNodeHost {
                     .map_err(|err| InitializationFailure::Open(err.into()));
             }
         }
-        let (_op_guard, op_cancel, dir, _) = self.begin_onboarding_op(conn_cancel, false)?;
+        let (mut guard, op_cancel, dir, _) =
+            self.begin_onboarding_op(conn_cancel, OnboardingKind::StartPairing)?;
         let started = tokio::select! {
             biased;
             _ = op_cancel.cancelled() => {
@@ -1507,156 +1527,122 @@ impl ServiceNodeHost {
                 alias,
             ) => res,
         };
-        match started {
-            Ok(pairing) => match pairing.information_snapshot().and_then(|info| info.text()) {
-                Ok(code) => {
-                    let cancelled = {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.shutting_down || op_cancel.is_cancelled() {
-                            true
-                        } else {
-                            let session = pairing.information().session_id();
-                            state.pairing_session = Some(session);
-                            state.pairing = Some(pairing);
-                            self.watch_pairing(session);
-                            return Ok(code);
-                        }
-                    };
-                    if cancelled {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
-                    }
-                    Err(InitializationFailure::Cancelled)
-                }
-                Err(err) => {
-                    let _ = pairing.close().await;
-                    Err(InitializationFailure::Open(err.into()))
-                }
-            },
-            Err(err) => Err(InitializationFailure::Open(err)),
-        }
-    }
-
-    async fn cancel_pairing(&self, conn_cancel: &CancellationToken) -> UserControlResponse {
-        let pairing = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if conn_cancel.is_cancelled() {
-                return UserControlResponse::Error {
-                    message: "会话已断开，已取消未提交操作".to_owned(),
-                };
+        let pairing = started.map_err(InitializationFailure::Open)?;
+        let code = match pairing.information_snapshot().and_then(|info| info.text()) {
+            Ok(code) => code,
+            Err(error) => {
+                self.stop_pairing(pairing)
+                    .await
+                    .map_err(InitializationFailure::Open)?;
+                return Err(InitializationFailure::Open(error.into()));
             }
-            if let Some(cancel) = state.onboarding_cancel.as_ref() {
-                cancel.cancel();
-            }
-            state.pairing_session = None;
-            state.pairing.take()
         };
-        if let Some(pairing) = pairing {
-            let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
-        }
-        UserControlResponse::Ok
-    }
-
-    // One watcher per installed session, whether started by LocalAPI or Conn #1.
-    fn watch_pairing(&self, session: iroh::EndpointId) {
-        let host = self.self_ref.clone();
-        let cancel = self.shutdown.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
-                }
-                let Some(host) = host.upgrade() else { break };
-                let current = {
-                    let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-                    !state.shutting_down && state.pairing_session == Some(session)
-                };
-                if !current {
-                    break;
-                }
-                host.finish_pairing_if_received(session, &cancel).await;
-            }
-        });
-    }
-
-    async fn finish_pairing_if_received(
-        &self,
-        session: iroh::EndpointId,
-        conn_cancel: &CancellationToken,
-    ) {
-        let (pairing, op_cancel, lease) = {
+        let completion = pairing.completion();
+        {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.shutting_down
-                || conn_cancel.is_cancelled()
-                || state.onboarding_busy
-                || state.pairing_session != Some(session)
-            {
+            if !state.shutting_down && !op_cancel.is_cancelled() && !conn_cancel.is_cancelled() {
+                state.pairing = Some(pairing);
+                state.last_error = None;
+                // Publish and release together: an immediate receipt or cancel
+                // must never see a live listener owned by a busy start.
+                guard.release(&mut state);
+                let host = self.self_ref.clone();
+                tokio::spawn(async move {
+                    if let Some(receipt) = completion.await
+                        && let Some(host) = host.upgrade()
+                    {
+                        host.finish_pairing(receipt).await;
+                    }
+                });
+                return Ok(code);
+            }
+        }
+        self.stop_pairing(pairing)
+            .await
+            .map_err(InitializationFailure::Open)?;
+        Err(InitializationFailure::Cancelled)
+    }
+
+    /// The caller owns onboarding_busy and the lease through this commit.
+    async fn stop_pairing(&self, pairing: NativePairing) -> Result<PairingProfile, ClientError> {
+        let result = pairing.close().await;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.suspended = !matches!(result, Ok(PairingProfile::Fresh));
+        state.last_error = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
+    async fn cancel_pairing(&self, caller: &CancellationToken) -> Result<(), ClientError> {
+        let done = self.onboarding_done.notified();
+        tokio::pin!(done);
+        let work = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if caller.is_cancelled() || state.shutting_down {
+                return Err("会话已断开，已取消未提交操作".into());
+            }
+            if state.pairing_transition {
+                // Wait only for this operation. Never retry cancellation
+                // against whatever session may have replaced it.
+                done.as_mut().enable();
+                if let Some(cancel) = &state.onboarding_cancel {
+                    cancel.cancel();
+                }
+                None
+            } else if let Some(pairing) = state.pairing.take() {
+                state.onboarding_busy = true;
+                state.pairing_transition = true;
+                let lease = state.lease.clone();
+                let host = self.self_ref.upgrade().expect("live service node host");
+                Some(tokio::spawn(async move {
+                    let _guard = OnboardingOpGuard::new(&host, lease);
+                    host.stop_pairing(pairing).await
+                }))
+            } else {
+                return Ok(());
+            }
+        };
+        if let Some(work) = work {
+            work.await??;
+        } else {
+            done.await;
+        }
+        Ok(())
+    }
+
+    async fn finish_pairing(&self, receipt: PairingReceipt) {
+        let (pairing, op_cancel, _guard) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down || self.shutdown.is_cancelled() || state.onboarding_busy {
                 return;
             }
-            let Some(pairing) = state.pairing.take() else {
+            let Some(pairing) = state.pairing.take_if(|pairing| receipt.matches(pairing)) else {
                 return;
             };
             let op_cancel = self.shutdown.child_token();
             state.onboarding_busy = true;
+            state.pairing_transition = true;
             state.onboarding_cancel = Some(op_cancel.clone());
-            (pairing, op_cancel, state.lease.clone())
+            // Only successful installation clears suspension, including
+            // when cancellation races open.
+            state.suspended = true;
+            (
+                pairing,
+                op_cancel,
+                OnboardingOpGuard::new(self, state.lease.clone()),
+            )
         };
-        let dir = lease
-            .as_ref()
-            .expect("pairing owns its node lease")
-            .directory()
-            .to_owned();
-        let _op_guard = OnboardingOpGuard {
-            host: self,
-            _lease: lease,
-        };
-
-        let received = tokio::select! {
-            biased;
-            _ = op_cancel.cancelled() => false,
-            _ = conn_cancel.cancelled() => false,
-            r = pairing.received() => r,
-        };
-        if !received {
-            {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.shutting_down
-                    && !op_cancel.is_cancelled()
-                    && state.pairing_session.is_some()
-                {
-                    state.pairing = Some(pairing);
-                    return;
-                }
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
-            return;
-        }
-
+        match pairing
+            .activate(Ipv4Addr::UNSPECIFIED, self.host_capabilities())
+            .await
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.pairing_session = None;
-        }
-
-        let join_res = async {
-            let invitation = pairing.invitation().await?;
-            pairing.close().await?;
-            let client = self
-                .host_capabilities()
-                .open(dir, Ipv4Addr::UNSPECIFIED)
-                .await?;
-            Ok::<_, ClientError>((invitation, client))
-        }
-        .await;
-        match join_res {
-            Ok((invitation, client)) => {
+            Ok((client, invitation)) => {
                 let error = match self
-                    .install_new_client(client, &op_cancel, conn_cancel, Some(invitation), None)
+                    .install_new_client(client, &op_cancel, &self.shutdown, Some(invitation), None)
                     .await
                 {
                     Ok(Some(initial_result)) => tokio::select! {
                         biased;
                         _ = op_cancel.cancelled() => None,
-                        _ = conn_cancel.cancelled() => None,
                         result = initial_result => result.ok().and_then(Result::err),
                     },
                     Ok(None) => unreachable!("a pairing supplies an invitation"),
@@ -1697,7 +1683,7 @@ impl ServiceNodeHost {
             };
             (
                 client,
-                guard.pairing_session.is_some(),
+                guard.pairing.is_some(),
                 code,
                 last_error,
                 starting,
@@ -2217,7 +2203,7 @@ impl ServiceNodeHost {
             if state.client.is_some() {
                 return Ok(());
             }
-            if state.onboarding_busy || state.pairing_session.is_some() || state.shutting_down {
+            if state.onboarding_busy || state.pairing.is_some() || state.shutting_down {
                 return Err(open_failed(
                     "another node transition is in progress".to_owned(),
                 ));
@@ -2255,10 +2241,7 @@ impl ServiceNodeHost {
             (op_cancel, lease, guard_lease)
         };
         let open_dir = guard_lease.directory().to_owned();
-        let _operation = OnboardingOpGuard {
-            host: self,
-            _lease: Some(guard_lease),
-        };
+        let _operation = OnboardingOpGuard::new(self, Some(guard_lease));
 
         if op_cancel.is_cancelled() || caller.is_cancelled() {
             return Err(open_failed("node open cancelled".to_owned()));
@@ -2269,6 +2252,10 @@ impl ServiceNodeHost {
             .await
             .map_err(|error| {
                 on_client_error(&error);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.suspended {
+                    state.last_error = Some(error.to_string());
+                }
                 open_failed(error.to_string())
             })?;
         if let Some(lease) = lease {
@@ -2407,7 +2394,9 @@ impl ServiceNodeHost {
                 })
             }
             ApiRequest::PairCancel => {
-                self.cancel_pairing(&self.shutdown).await;
+                self.cancel_pairing(&self.shutdown).await.map_err(
+                    self.local_api_client_failure("pair cancel", "could not stop pairing"),
+                )?;
                 Ok(ApiResponse::Ok)
             }
             ApiRequest::LeaveNetwork { confirm } => {
@@ -2423,7 +2412,7 @@ impl ServiceNodeHost {
     }
 
     async fn suspend_node(&self) -> ApiResult {
-        let (client, pairing, suspension, mut throughput, node_work) = {
+        let (client, pairing, suspension, mut throughput, node_work, _operation) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.onboarding_busy || state.opening_existing || state.shutting_down {
                 return Err(local_api::error(
@@ -2441,7 +2430,7 @@ impl ServiceNodeHost {
                 ));
             }
             state.onboarding_busy = true;
-            state.pairing_session = None;
+            state.pairing_transition = state.pairing.is_some();
             let node_work = state.node_work.take();
             if let Some(work) = &node_work {
                 work.cancel.cancel();
@@ -2453,14 +2442,11 @@ impl ServiceNodeHost {
                 state.suspension_task.take(),
                 std::mem::take(&mut state.throughput_tasks),
                 node_work,
+                OnboardingOpGuard::new(self, state.lease.clone()),
             )
         };
-        let _operation = OnboardingOpGuard {
-            host: self,
-            _lease: None,
-        };
         if let Some(pairing) = pairing {
-            pairing.close().await.map_err(
+            self.stop_pairing(pairing).await.map_err(
                 self.local_api_client_failure("down (close pairing)", "could not stop pairing"),
             )?;
             return Ok(ApiResponse::Ok);
@@ -2502,7 +2488,7 @@ impl LocalApiHostHooks for ServiceNodeHost {
         }
         LocalApiHostNode::Inactive(if state.opening_existing || state.onboarding_busy {
             ApiStage::Starting
-        } else if state.pairing_session.is_some() {
+        } else if state.pairing.is_some() {
             ApiStage::Pairing
         } else if state.suspended {
             ApiStage::Down
@@ -2997,7 +2983,14 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
-                UserControlRequest::CancelPairing => self.cancel_pairing(&conn_cancel).await,
+                UserControlRequest::CancelPairing => {
+                    match self.cancel_pairing(&conn_cancel).await {
+                        Ok(()) => UserControlResponse::Ok,
+                        Err(error) => UserControlResponse::Error {
+                            message: error.to_string(),
+                        },
+                    }
+                }
                 UserControlRequest::CreateInvitation => {
                     let Some(client) = self.active_client() else {
                         return UserControlResponse::Error {
@@ -6915,14 +6908,15 @@ mod node_directory_tests {
         let reopen = resolve_node_directory(data_dir).map_err(|error| error.kind());
         assert_eq!(reopen, expected);
         let host = node_host(data_dir);
-        let onboarding = match host.begin_onboarding_op(&CancellationToken::new(), false) {
-            Ok((_guard, _, node_dir, _)) => Ok(NodeDirectory::Fresh { node_dir }),
-            Err(InitializationFailure::Existing(node_dir)) => {
-                Ok(NodeDirectory::Existing { node_dir })
-            }
-            Err(InitializationFailure::Inspect(error)) => Err(error.kind()),
-            Err(other) => panic!("unexpected onboarding failure: {other:?}"),
-        };
+        let onboarding =
+            match host.begin_onboarding_op(&CancellationToken::new(), OnboardingKind::Initialize) {
+                Ok((_guard, _, node_dir, _)) => Ok(NodeDirectory::Fresh { node_dir }),
+                Err(InitializationFailure::Existing(node_dir)) => {
+                    Ok(NodeDirectory::Existing { node_dir })
+                }
+                Err(InitializationFailure::Inspect(error)) => Err(error.kind()),
+                Err(other) => panic!("unexpected onboarding failure: {other:?}"),
+            };
         assert_eq!(onboarding, reopen);
     }
 
@@ -7785,10 +7779,7 @@ mod viewer_lifetime_and_audio_tests {
             let host = Arc::clone(&host);
             let cancel = op_cancel.clone();
             async move {
-                let _guard = OnboardingOpGuard {
-                    host: &host,
-                    _lease: None,
-                };
+                let _guard = OnboardingOpGuard::new(&host, None);
                 cancel.cancelled().await;
             }
         });

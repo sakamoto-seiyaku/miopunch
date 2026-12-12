@@ -35,8 +35,8 @@ use cli::{
     RecoveryCard, Route, RouteMode, Rule, Serve, SetArgs, Switch, VirtualAclTarget,
 };
 use file_stream::{
-    Credential, MAX_CREDENTIAL_BYTES, Upload, encode_base64, export_credential, passphrase,
-    read_secret_file,
+    Credential, MAX_CREDENTIAL_BYTES, Upload, UploadTarget, encode_base64, export_credential,
+    passphrase, read_secret_file,
 };
 use output::{CliError, Exit, Output, Result, UploadReport, UploadResult};
 use transport::{StreamFrame, call, open_stream};
@@ -208,10 +208,34 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             FileCommand::Approve { task_id } => Request::FileApprove { task_id },
             FileCommand::Reject { task_id } => Request::FileReject { task_id },
             FileCommand::Cancel { task_id } => Request::FileCancel { task_id },
-            FileCommand::Resume { task_id } => Request::FileResume { task_id },
+            FileCommand::Resume {
+                task_id,
+                source: None,
+            } => Request::FileResume { task_id },
+            FileCommand::Resume {
+                task_id,
+                source: Some(path),
+            } => {
+                let mut interrupt = Interrupt::new()?;
+                return send_files(
+                    &endpoint,
+                    UploadTarget::Task(&task_id),
+                    &[path],
+                    out,
+                    interrupt.wait(),
+                )
+                .await;
+            }
             FileCommand::Send { peer, paths } => {
                 let mut interrupt = Interrupt::new()?;
-                return send_files(&endpoint, &peer, &paths, out, interrupt.wait()).await;
+                return send_files(
+                    &endpoint,
+                    UploadTarget::Peer(&peer),
+                    &paths,
+                    out,
+                    interrupt.wait(),
+                )
+                .await;
             }
             FileCommand::Recv { task_id, directory } => {
                 let mut interrupt = Interrupt::new()?;
@@ -448,7 +472,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
 
 async fn send_files(
     endpoint: &Endpoint,
-    peer: &str,
+    target: UploadTarget<'_>,
     paths: &[PathBuf],
     out: &mut Output<'_>,
     interrupt: impl Future<Output = ()>,
@@ -464,7 +488,7 @@ async fn send_files(
     // Keep the validated handles open. No connection is made until all pass.
     let mut uploads = Vec::with_capacity(paths.len());
     for (path, report) in paths.iter().zip(&mut reports) {
-        match Upload::open(path) {
+        match Upload::open(path, target) {
             Ok(upload) => uploads.push(upload),
             Err(error) => {
                 let exit = report.fail(error);
@@ -483,7 +507,7 @@ async fn send_files(
                 break;
             }
             result = async {
-                upload.send(endpoint.connect().await?, peer, out, report).await
+                upload.send(endpoint.connect().await?, out, report).await
             } => result,
         };
         if let Err(error) = result {

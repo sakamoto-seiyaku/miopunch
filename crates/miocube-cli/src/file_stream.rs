@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{self, Read, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -410,22 +411,35 @@ fn create_credential_staging_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) struct Upload {
-    name: String,
+#[derive(Clone, Copy)]
+pub(crate) enum UploadTarget<'a> {
+    Peer(&'a str),
+    Task(&'a str),
+}
+
+pub(crate) struct Upload<'a> {
+    target: UploadTarget<'a>,
+    name: Cow<'a, str>,
     size: u64,
     file: SeekSource<tokio::fs::File>,
 }
 
-impl Upload {
-    pub fn open(path: &Path) -> Result<Self> {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| safe_name(name))
-            .ok_or_else(|| CliError::usage(format!("invalid file name: {}", path.display())))?;
+impl<'a> Upload<'a> {
+    pub fn open(path: &'a Path, target: UploadTarget<'a>) -> Result<Self> {
+        let name = match target {
+            UploadTarget::Peer(_) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| safe_name(name))
+                .map(Cow::Borrowed)
+                .ok_or_else(|| CliError::usage(format!("invalid file name: {}", path.display())))?,
+            // Only used for local read errors; the original task owns the name.
+            UploadTarget::Task(_) => path.to_string_lossy(),
+        };
         let (file, size) = open_regular(path)?;
         Ok(Self {
-            name: name.to_owned(),
+            target,
+            name,
             size,
             file: SeekSource(tokio::fs::File::from_std(file)),
         })
@@ -434,19 +448,30 @@ impl Upload {
     pub async fn send(
         mut self,
         connection: impl AsyncRead + AsyncWrite + Unpin,
-        peer: &str,
         output: &mut Output<'_>,
         report: &mut UploadReport<'_>,
     ) -> Result<()> {
-        let sha256_hex = source_digest(&mut self.file, self.size)
-            .await
-            .map_err(|error| CliError::failed(format!("hash {}: {error}", self.name)))?;
-        self.file.0.seek(SeekFrom::Start(0)).await?;
-        let spec = LocalApiStreamSpec::FileSend {
-            peer: peer.to_owned(),
-            relative_name: self.name.clone(),
-            total_bytes: self.size,
-            sha256_hex: sha256_hex.clone(),
+        let (spec, declared_digest) = match self.target {
+            UploadTarget::Peer(peer) => {
+                let sha256_hex = source_digest(&mut self.file, self.size)
+                    .await
+                    .map_err(|error| CliError::failed(format!("hash {}: {error}", self.name)))?;
+                self.file.0.seek(SeekFrom::Start(0)).await?;
+                let spec = LocalApiStreamSpec::FileSend {
+                    peer: peer.to_owned(),
+                    relative_name: self.name.to_string(),
+                    total_bytes: self.size,
+                    sha256_hex: sha256_hex.clone(),
+                };
+                (spec, Some(sha256_hex))
+            }
+            UploadTarget::Task(task_id) => (
+                LocalApiStreamSpec::FileResume {
+                    task_id: task_id.to_owned(),
+                    total_bytes: self.size,
+                },
+                None,
+            ),
         };
         // Opening can immediately start an empty file. Record uncertainty
         // outside the cancellable future before sending the request.
@@ -479,7 +504,10 @@ impl Upload {
             loop {
                 match reader.next().await? {
                     StreamFrame::Event(LocalApiEvent::FileUploadStarted { task_id, .. }) => {
-                        if task_id.is_empty() || report.task_id.is_some() {
+                        if task_id.is_empty()
+                            || report.task_id.is_some()
+                            || matches!(self.target, UploadTarget::Task(id) if id != task_id)
+                        {
                             return Err(CliError::failed("invalid upload task identity"));
                         }
                         report.task_id = Some(task_id);
@@ -493,17 +521,21 @@ impl Upload {
                             return Err(CliError::failed("upload task ID does not match"));
                         }
                         if let LocalApiUploadOutcome::Completed { receipt } = &outcome {
-                            let offer = FileOffer {
-                                id: task_id,
-                                name: self.name.clone(),
-                                size: self.size,
-                                sha256: sha256_hex,
-                                selected_destination: false,
-                                tree_entries: None,
-                            };
-                            SendError::receipt(&offer, receipt.clone()).map_err(|_| {
-                                CliError::failed("save receipt does not match upload")
-                            })?;
+                            if let Some(sha256) = declared_digest {
+                                let offer = FileOffer {
+                                    id: task_id,
+                                    name: self.name.to_string(),
+                                    size: self.size,
+                                    sha256,
+                                    selected_destination: false,
+                                    tree_entries: None,
+                                };
+                                SendError::receipt(&offer, receipt.clone()).map_err(|_| {
+                                    CliError::failed("save receipt does not match upload")
+                                })?;
+                            } else if receipt.id != task_id {
+                                return Err(CliError::failed("save receipt task ID mismatch"));
+                            }
                         }
                         report.result = UploadResult::Transfer(outcome);
                         // Drain the lifecycle close without letting a lost close

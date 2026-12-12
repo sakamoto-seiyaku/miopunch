@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::{
     io::{DuplexStream, duplex},
@@ -122,7 +122,7 @@ async fn local_api_reports_node_inspection_errors() {
     server.shutdown().await;
 }
 
-fn context(tier: LocalApiAccessTier) -> LocalApiConnectionContext {
+pub(crate) fn context(tier: LocalApiAccessTier) -> LocalApiConnectionContext {
     LocalApiConnectionContext {
         tier,
         caller_id: "local-test-caller".to_owned(),
@@ -130,7 +130,7 @@ fn context(tier: LocalApiAccessTier) -> LocalApiConnectionContext {
     }
 }
 
-fn connect(
+pub(crate) fn connect(
     server: Arc<LocalApiServer>,
     authenticate: impl FnMut(&DuplexStream) -> Result<LocalApiConnectionContext, IpcError>
     + Send
@@ -742,13 +742,201 @@ async fn request_payload_cannot_elevate_identity_or_open_a_stream() {
     }
 }
 
-async fn status(pipe: &mut DuplexStream, expected: Stage) -> LocalApiStatusDto {
+pub(crate) async fn status(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    expected: Stage,
+) -> LocalApiStatusDto {
     let Response::Status { snapshot } = connect_and_call(pipe, Request::Status).await.unwrap()
     else {
         panic!("expected status")
     };
     assert_eq!(snapshot.stage, expected);
     snapshot
+}
+
+pub(crate) async fn assert_pairing_resumed(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    expected: NodeId,
+    issuer: &NativeClient,
+) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Response::Status { snapshot } =
+                connect_and_call(pipe, Request::Status).await.unwrap()
+            else {
+                panic!("expected resumed status")
+            };
+            assert_eq!(snapshot.node_id, Some(expected));
+            if snapshot.stage == Stage::WaitingApproval {
+                assert_eq!(
+                    snapshot.pending_actions,
+                    [LocalApiPendingAction::AdmissionApproval]
+                );
+                break;
+            }
+            assert_eq!(snapshot.stage, Stage::Contacting);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("resumed node must deliver its original application");
+    let requests = issuer.requests_with_display_names().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0.applicant.as_bytes(), expected.as_bytes());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_pair_cancel_distinguishes_unpublished_and_saved_before_ack() -> Result<(), ClientError>
+{
+    use crate::{
+        native_pairing::test_delivery::{BlockedDelivery, LocalReceiver, issuer},
+        unix_local_api::{UnixDaemonConfig, connect_unix_socket, run_unix_daemon},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
+    let config = UnixDaemonConfig {
+        data_dir: tmp.path().join("data"),
+        socket_path: tmp.path().join("run/api.sock"),
+        operator_uid: None,
+    };
+    let _receiver = LocalReceiver::new(config.data_dir.join("node"));
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+    let mut cli = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(stream) = connect_unix_socket(&config.socket_path).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let mut reader = connect_unix_socket(&config.socket_path).await?;
+    for saved in [false, true] {
+        let Response::PairingStarted { pairing_text } =
+            connect_and_call(&mut cli, Request::PairStart { alias: None }).await?
+        else {
+            panic!("expected pairing")
+        };
+        let delivery = if saved {
+            Some(BlockedDelivery::publish(&issuer, pairing_text.as_str()).await?)
+        } else {
+            None
+        };
+        status(&mut reader, Stage::Pairing).await;
+        assert!(matches!(
+            connect_and_call(&mut cli, Request::PairCancel).await?,
+            Response::Ok
+        ));
+        let Some(delivery) = delivery else {
+            status(&mut reader, Stage::Unconfigured).await;
+            continue;
+        };
+        let node = delivery.node;
+        delivery.cancelled().await;
+        status(&mut reader, Stage::Down).await;
+        assert!(matches!(
+            connect_and_call(&mut cli, Request::PairStart { alias: None }).await?,
+            Response::Error {
+                code: Code::Conflict,
+                ..
+            }
+        ));
+        assert!(matches!(
+            connect_and_call(&mut cli, Request::Up).await?,
+            Response::Ok
+        ));
+        assert_pairing_resumed(&mut reader, node, &issuer).await;
+    }
+    shutdown.cancel();
+    daemon.await??;
+    Arc::try_unwrap(issuer).ok().unwrap().close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_receipt_cannot_take_a_successor_and_failed_open_stays_down()
+-> Result<(), ClientError> {
+    use crate::native_pairing::test_delivery::{
+        BlockedDelivery, LocalReceiver, issuer, local_resources,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
+    let old = NativePairing::start(
+        tmp.path().join("old"),
+        Ipv4Addr::LOCALHOST,
+        local_resources(),
+    )
+    .await?;
+    let delayed = old.completion();
+    let invitation = issuer.invitation().await?;
+    issuer
+        .deliver_invitation(&old.information_snapshot()?, &invitation)
+        .await?;
+    assert_eq!(old.close().await?, PairingProfile::Saved);
+
+    let _receiver = LocalReceiver::new(tmp.path().join("node"));
+    let server = Arc::new(LocalApiServer::new_unconfigured(
+        tmp.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut cli, task) = connect(server.clone(), |_| Ok(context(Admin)));
+    let Response::PairingStarted { pairing_text } =
+        connect_and_call(&mut cli, Request::PairStart { alias: None }).await?
+    else {
+        panic!("expected a successor")
+    };
+    // Deliver the old event through the same transition worker as a live
+    // receipt. Await its exit rather than relying on a scheduling delay.
+    server
+        .watch_pairing(async move { Some(delayed.await.expect("late receipt")) })?
+        .await?;
+    status(&mut cli, Stage::Pairing).await;
+    let delivery = BlockedDelivery::publish(&issuer, pairing_text.as_str()).await?;
+    let node = delivery.node;
+    let key = tmp.path().join("node/node.key");
+    let held = tmp.path().join("held-key");
+    fs::rename(&key, &held)?;
+    delivery.acknowledge().await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Response::Status { snapshot } =
+                connect_and_call(&mut cli, Request::Status).await.unwrap()
+            else {
+                panic!("expected status")
+            };
+            match snapshot.stage {
+                Stage::Down => break,
+                Stage::Pairing | Stage::Starting => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                unexpected => panic!("unexpected stage: {unexpected:?}"),
+            }
+        }
+    })
+    .await?;
+    let Response::RedactedLog { text } =
+        connect_and_call(&mut cli, Request::ExportRedactedLog { max_bytes: None }).await?
+    else {
+        panic!("expected diagnostic")
+    };
+    assert!(text.contains("could not reopen saved node"));
+    fs::rename(held, key)?;
+    assert!(matches!(
+        connect_and_call(&mut cli, Request::Up).await?,
+        Response::Ok
+    ));
+    assert_pairing_resumed(&mut cli, node, &issuer).await;
+    drop(cli);
+    finish(task).await;
+    server.shutdown().await;
+    Arc::try_unwrap(issuer).ok().unwrap().close().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2716,7 +2904,7 @@ async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() 
     .await
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !server.transition.load(Ordering::Acquire) {
+        while server.transition.begin().is_ok() {
             tokio::task::yield_now().await;
         }
     })

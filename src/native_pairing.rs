@@ -3,7 +3,7 @@ use crate::{
     client_invitation::{BootstrapContact, ClientInvitation},
     control_protocol::{AuthenticatedControl, OwnedControl},
     invitation_pairing::{PAIRING_ALPN, PairingGate, PairingInfo},
-    native_client::{ClientError, DeviceAlias, NativeClient},
+    native_client::{ClientError, DeviceAlias, NativeClient, NativeHostCapabilities},
     native_network::{NativeNetwork, NodeError},
     resources::{ResourceConfig, ResourceUse},
     tcp_transport::TcpTransport,
@@ -16,11 +16,30 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PAIRING_HANDLERS: usize = 4;
 const CANCEL_DRAIN: Duration = Duration::from_millis(500);
+
+/// Only a confirmed absence after draining permits another pairing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairingProfile {
+    Fresh,
+    Saved,
+}
+
+/// A receipt belongs to one listener, even if a host reuses its directory.
+pub struct PairingReceipt(iroh::EndpointId);
+
+impl PairingReceipt {
+    pub fn matches(&self, pairing: &NativePairing) -> bool {
+        self.0 == pairing.info.session_id()
+    }
+}
 
 /// No member state is created until a capability-authorized, peer-bound full
 /// invitation is durably published. `join` then opens that independent node;
@@ -29,7 +48,7 @@ pub struct NativePairing {
     info: PairingInfo,
     endpoint: iroh::endpoint::RestrictedEndpoint,
     config: ResourceConfig,
-    acknowledged: Arc<Mutex<Option<Vec<u8>>>>,
+    acknowledged: watch::Receiver<Option<ClientInvitation>>,
     path: PathBuf,
     cancel: CancellationToken,
     _drop_cancel: tokio_util::sync::DropGuard,
@@ -53,6 +72,12 @@ impl NativePairing {
         if path.as_ref().exists() {
             return Err("pairing target already exists".into());
         }
+        #[cfg(test)]
+        let (bind, config) = if test_delivery::is_local_receiver(path.as_ref()) {
+            (Ipv4Addr::LOCALHOST, test_delivery::local_resources())
+        } else {
+            (bind, config)
+        };
         let key = iroh_base::SecretKey::generate();
         let builder = crate::endpoint_crypto::prefer_product_cipher(iroh::Endpoint::builder(
             presets::Minimal,
@@ -80,7 +105,7 @@ impl NativePairing {
         let info = PairingInfo::new(EndpointAddr::new(endpoint.id()), bootstrap);
         let info = info.with_ranked_routes(current_routes(&endpoint, &config))?;
         let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
-        let acknowledged = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let (acknowledge, acknowledged) = watch::channel(None);
         let cancel = CancellationToken::new();
         let path = path.as_ref().to_path_buf();
         let listener = {
@@ -88,7 +113,6 @@ impl NativePairing {
             let config = config.clone();
             let cancel = cancel.clone();
             let saved = saved.clone();
-            let acknowledged = acknowledged.clone();
             let info = info.clone();
             let path = path.clone();
             tokio::spawn(async move {
@@ -100,7 +124,7 @@ impl NativePairing {
                             let Some(incoming)=incoming else {break};
                             if handlers.len()>=MAX_PAIRING_HANDLERS {incoming.refuse();continue;}
                             let saved=saved.clone();
-                            let acknowledged=acknowledged.clone();
+                            let acknowledge=acknowledge.clone();
                             let info=info.clone();
                             let path=path.clone();
                             let key=key.clone();
@@ -112,7 +136,7 @@ impl NativePairing {
                                     let connection=Arc::new(incoming.accept()?.into_control().await?).retain_control();
                                     let result=async {
                                         let delivery=crate::invitation_pairing::receive(&connection,local,&info).await?;
-                                        let bytes = {
+                                        {
                                             // Serialize publication only. An abandoned TLS C or
                                             // a peer's delayed close must not block another retry.
                                             let mut saved=saved.lock().await;
@@ -122,15 +146,12 @@ impl NativePairing {
                                                 save_pending(&path,&delivery.invitation,&p2panda_core::SigningKey::from_bytes(&key.to_bytes()),&config,alias.as_ref()).await?;
                                                 *saved=Some(delivery.bytes.clone());
                                             }
-                                            delivery.bytes.clone()
-                                        };
-                                        delivery.acknowledge().await?;
-                                        {
-                                            let mut ack = acknowledged.lock().await;
-                                            if ack.is_none() {
-                                                *ack = Some(bytes);
-                                            }
                                         }
+                                        #[cfg(test)]
+                                        test_delivery::before_ack(local).await;
+                                        let invitation = delivery.invitation.clone();
+                                        delivery.acknowledge().await?;
+                                        acknowledge.send_replace(Some(invitation));
                                         connection.revocation_handle().closed().await;
                                         Ok::<_,ClientError>(())
                                     }.await;
@@ -173,30 +194,62 @@ impl NativePairing {
             .with_ranked_routes(current_routes(&self.endpoint, &self.config))
     }
 
-    pub async fn received(&self) -> bool {
-        self.acknowledged.lock().await.is_some()
-    }
-    pub async fn invitation(&self) -> Result<ClientInvitation, ClientError> {
-        Ok(ClientInvitation::decode(
-            self.acknowledged
-                .lock()
-                .await
-                .as_deref()
-                .ok_or("no invitation received")?,
-        )?)
-    }
-    pub async fn join(self, bind: Ipv4Addr) -> Result<NativeClient, ClientError> {
-        if !self.received().await {
-            return Err("no invitation received".into());
+    /// Register before handing the receiver to its host. The watch retains
+    /// an early receipt and closes without one when the listener is drained.
+    pub fn completion(&self) -> impl Future<Output = Option<PairingReceipt>> + use<> {
+        let session = self.info.session_id();
+        let mut ack = self.acknowledged.clone();
+        async move {
+            ack.wait_for(Option::is_some).await.ok()?;
+            Some(PairingReceipt(session))
         }
-        self.cancel.cancel();
-        self.listener.await?;
-        NativeClient::open(self.path, bind).await
     }
-    pub async fn close(self) -> Result<(), ClientError> {
+
+    /// The standalone controller consumes receipts on its own event loop.
+    pub fn take_completed(slot: &mut Option<Self>) -> Option<Self> {
+        slot.take_if(|pairing| pairing.acknowledged.borrow().is_some())
+    }
+
+    pub async fn received(&self) -> bool {
+        self.acknowledged.borrow().is_some()
+    }
+
+    pub async fn invitation(&self) -> Result<ClientInvitation, ClientError> {
+        self.acknowledged
+            .borrow()
+            .clone()
+            .ok_or_else(|| "no invitation received".into())
+    }
+
+    /// Only a receipt can request activation. A failed open still owns the
+    /// published profile; hosts must offer resume, never a new pairing.
+    pub async fn activate(
+        self,
+        bind: Ipv4Addr,
+        host: NativeHostCapabilities,
+    ) -> Result<(NativeClient, ClientInvitation), ClientError> {
+        let invitation = self.invitation().await;
+        let path = self.path.clone();
+        self.close().await?;
+        let invitation = invitation?;
+        Ok((host.open(path, bind).await?, invitation))
+    }
+
+    pub async fn join(self, bind: Ipv4Addr) -> Result<NativeClient, ClientError> {
+        Ok(self.activate(bind, Default::default()).await?.0)
+    }
+
+    /// Publication is an atomic rename, not the SAVE reply. Even a handler
+    /// aborted inside save_pending may have published. Never probe earlier,
+    /// or treat a failed drain/inspection as permission to initialize.
+    pub async fn close(self) -> Result<PairingProfile, ClientError> {
         self.cancel.cancel();
         self.listener.await?;
-        Ok(())
+        if self.acknowledged.borrow().is_some() || self.path.try_exists()? {
+            Ok(PairingProfile::Saved)
+        } else {
+            Ok(PairingProfile::Fresh)
+        }
     }
 }
 
@@ -290,6 +343,124 @@ async fn save_pending(
     };
     node.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_delivery {
+    use super::*;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Mutex,
+    };
+    use tokio::sync::oneshot;
+
+    // Both hosts start pairing with production defaults. Scope the override to
+    // the test's node so the listener and the published profile use the same policy.
+    static LOCAL_RECEIVERS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    pub(crate) struct LocalReceiver(PathBuf);
+
+    impl LocalReceiver {
+        pub(crate) fn new(path: PathBuf) -> Self {
+            assert!(LOCAL_RECEIVERS.lock().unwrap().insert(path.clone()));
+            Self(path)
+        }
+    }
+
+    impl Drop for LocalReceiver {
+        fn drop(&mut self) {
+            LOCAL_RECEIVERS.lock().unwrap().remove(&self.0);
+        }
+    }
+
+    pub(super) fn is_local_receiver(path: &Path) -> bool {
+        LOCAL_RECEIVERS.lock().unwrap().contains(path)
+    }
+
+    pub(crate) fn local_resources() -> ResourceConfig {
+        ResourceConfig {
+            replacement: Some(Vec::new()),
+            tcp_direct_disabled: true,
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            port_mapping: crate::resources::PortMapping::Disabled,
+            ..Default::default()
+        }
+    }
+
+    // Pause only the real delivery to the selected receiver, after SQLite
+    // has closed and before any SAVE bytes can be sent.
+    type Barrier = oneshot::Sender<oneshot::Sender<()>>;
+    static BARRIERS: Mutex<BTreeMap<iroh::EndpointId, Barrier>> = Mutex::new(BTreeMap::new());
+
+    pub(super) async fn before_ack(session: iroh::EndpointId) {
+        let barrier = BARRIERS.lock().unwrap().remove(&session);
+        if let Some(barrier) = barrier {
+            let (resume, wait) = oneshot::channel();
+            let _ = barrier.send(resume);
+            let _ = wait.await;
+        }
+    }
+
+    pub(crate) async fn issuer(path: &Path) -> Result<NativeClient, ClientError> {
+        let issuer =
+            NativeClient::create_with_resources(path, Ipv4Addr::LOCALHOST, local_resources())
+                .await?;
+        issuer.mark_recovery_exported().await?;
+        issuer.acknowledge_recovery_saved().await?;
+        Ok(issuer)
+    }
+
+    pub(crate) struct BlockedDelivery {
+        pub node: miocube_types::NodeId,
+        resume: oneshot::Sender<()>,
+        delivery: JoinHandle<Result<(), ClientError>>,
+    }
+
+    impl BlockedDelivery {
+        pub async fn publish(issuer: &Arc<NativeClient>, code: &str) -> Result<Self, ClientError> {
+            let info = PairingInfo::decode(code.as_bytes())?;
+            let node = miocube_types::NodeId::from_bytes(*info.receiver().as_bytes());
+            let invitation = issuer.invitation().await?;
+            for address in [info.address(), invitation.address()] {
+                assert!(address.ip_addrs().any(|addr| addr.ip().is_loopback()));
+                assert!(address.relay_urls().next().is_none());
+            }
+            let (notify, published) = oneshot::channel();
+            let session = info.session_id();
+            BARRIERS.lock().unwrap().insert(session, notify);
+            let issuer = issuer.clone();
+            let mut delivery =
+                tokio::spawn(async move { issuer.deliver_invitation(&info, &invitation).await });
+            let resume = tokio::select! {
+                resume = published => resume?,
+                result = &mut delivery => {
+                    BARRIERS.lock().unwrap().remove(&session);
+                    result??;
+                    panic!("SAVE bypassed the publication barrier")
+                }
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                    BARRIERS.lock().unwrap().remove(&session);
+                    delivery.abort();
+                    panic!("invitation was not published")
+                }
+            };
+            Ok(Self {
+                node,
+                resume,
+                delivery,
+            })
+        }
+
+        pub async fn cancelled(self) {
+            assert!(self.resume.send(()).is_err(), "handler was not drained");
+            assert!(self.delivery.await.unwrap().is_err(), "unexpected SAVE");
+        }
+
+        pub async fn acknowledge(self) -> Result<(), ClientError> {
+            self.resume.send(()).unwrap();
+            self.delivery.await?
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,19 +561,15 @@ mod tests {
     async fn pairing_not_received_before_acknowledgement_and_closes_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("paired-node");
-        let resources = ResourceConfig {
-            replacement: Some(Vec::new()),
-            tcp_direct_disabled: true,
-            lan_discovery: crate::resources::LanDiscovery::Disabled,
-            port_mapping: crate::resources::PortMapping::Disabled,
-            ..ResourceConfig::default()
-        };
+        let resources = test_delivery::local_resources();
         let pairing = NativePairing::start(&target, Ipv4Addr::LOCALHOST, resources)
             .await
             .unwrap();
         assert!(!pairing.received().await);
         assert!(pairing.invitation().await.is_err());
-        pairing.close().await.unwrap();
+        let completion = pairing.completion();
+        assert_eq!(pairing.close().await.unwrap(), PairingProfile::Fresh);
+        assert!(completion.await.is_none());
         assert!(!target.exists());
     }
 }

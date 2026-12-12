@@ -9,10 +9,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -36,7 +33,7 @@ use crate::{
         MAX_FRAME_BYTES, WRITE_TIMEOUT, is_clean_eof, write_json_frame_with_timeout,
     },
     native_client::{ClientError, ClientStatus, MembershipStage, NativeClient, ViewScope},
-    native_pairing::NativePairing,
+    native_pairing::{NativePairing, PairingProfile, PairingReceipt},
     resources::ContactClass,
 };
 
@@ -252,8 +249,8 @@ pub struct LocalApiServer {
     operator_transport: Option<Arc<dyn OperatorTransportPolicy>>,
     leases: local_frame::LeaseRegistry,
     state: Arc<RwLock<State>>,
-    transition: Arc<AtomicBool>,
-    serve_update: Arc<AtomicBool>,
+    transition: Arc<Exclusive>,
+    serve_update: Arc<Exclusive>,
     log: Arc<Mutex<VecDeque<String>>>,
     lifecycle: Arc<Lifecycle>,
 }
@@ -320,6 +317,21 @@ enum Node {
     Down(Option<Identity>),
 }
 
+impl Node {
+    fn take_pairing(&mut self, receipt: Option<&PairingReceipt>) -> Option<NativePairing> {
+        let Self::Pairing(pairing) = self else {
+            return None;
+        };
+        if receipt.is_some_and(|receipt| !receipt.matches(pairing)) {
+            return None;
+        }
+        let Self::Pairing(pairing) = std::mem::replace(self, Self::Starting) else {
+            unreachable!()
+        };
+        Some(pairing)
+    }
+}
+
 use LocalApiLiveClient as Active;
 
 #[derive(Clone)]
@@ -346,19 +358,16 @@ fn network_id(anchor: crate::management_auth::NetworkAnchor) -> NetworkId {
     }
 }
 
-struct Exclusive(Arc<AtomicBool>);
+/// Requests fail fast on contention. A receipt, unlike a request, cannot be
+/// retried by the caller and queues behind the current transition.
+#[derive(Default)]
+struct Exclusive(tokio::sync::Mutex<()>);
 
 impl Exclusive {
-    fn begin(flag: &Arc<AtomicBool>) -> ApiResult<Self> {
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|_| error(Code::Busy, "another LocalAPI update is in progress"))?;
-        Ok(Self(flag.clone()))
-    }
-}
-
-impl Drop for Exclusive {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+    fn begin(&self) -> ApiResult<tokio::sync::MutexGuard<'_, ()>> {
+        self.0
+            .try_lock()
+            .map_err(|_| error(Code::Busy, "another LocalAPI update is in progress"))
     }
 }
 
@@ -1231,8 +1240,9 @@ impl LocalApiServer {
         match NativePairing::start_named(&dir, BIND, Default::default(), alias).await {
             Ok(pairing) => {
                 let result = pairing_code(&pairing);
+                let completion = pairing.completion();
                 self.state.write().await.node = Node::Pairing(pairing);
-                self.watch_pairing();
+                drop(self.watch_pairing(completion)?);
                 result
             }
             Err(_) => {
@@ -1242,84 +1252,72 @@ impl LocalApiServer {
         }
     }
 
-    fn watch_pairing(&self) {
-        let lifecycle = self.lifecycle.clone();
-        let stop = lifecycle.stop.clone();
-        let generation_tasks = lifecycle.clone();
-        let data_dir = self.data_dir.clone();
-        let store = self.store.clone();
+    fn watch_pairing(
+        &self,
+        completion: impl Future<Output = Option<PairingReceipt>> + Send + 'static,
+    ) -> ApiResult<tokio::task::JoinHandle<()>> {
         let state = Arc::downgrade(&self.state);
         let transition = self.transition.clone();
+        let lifecycle = self.lifecycle.clone();
         let service_mode = self.host_mode == LocalApiHostMode::WindowsService;
-        // Shutdown closes registration under the same lock. If it wins the race,
-        // it will close the stored pairing itself.
-        let _ = lifecycle.spawn(async move {
-            loop {
-                // NativePairing exposes a receipt query, not a notification.
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => {},
+        let log = self.log.clone();
+        self.lifecycle.spawn(async move {
+            let Some(receipt) = (tokio::select! {
+                _ = lifecycle.stop.cancelled() => return,
+                receipt = completion => receipt,
+            }) else {
+                return;
+            };
+            let _exclusive = transition.0.lock().await;
+            let Some(state) = state.upgrade() else { return };
+            let pairing = {
+                let mut state = state.write().await;
+                if lifecycle.stop.is_cancelled() {
+                    return;
                 }
-                let Some(state) = state.upgrade() else { break };
-                let Ok(_exclusive) = Exclusive::begin(&transition) else {
-                    continue;
+                let Some(pairing) = state.node.take_pairing(Some(&receipt)) else {
+                    return;
                 };
-                let ready = {
-                    let state = state.read().await;
-                    let Node::Pairing(pairing) = &state.node else {
-                        break;
+                pairing
+            };
+            let host = crate::native_client::NativeHostCapabilities {
+                windows_service: service_mode,
+                ..Default::default()
+            };
+            match pairing.activate(BIND, host).await {
+                Ok((client, _)) => {
+                    let active = Active {
+                        client: Arc::new(client),
+                        cancel: lifecycle.stop.child_token(),
                     };
-                    pairing.received().await
-                };
-                if !ready || stop.is_cancelled() {
-                    continue;
+                    state.write().await.node = Node::Running(active.clone());
+                    let _ = lifecycle.spawn(generation_work(active));
                 }
-                let pairing = {
-                    let mut state = state.write().await;
-                    let Node::Pairing(pairing) = std::mem::replace(&mut state.node, Node::Starting)
-                    else {
-                        unreachable!()
-                    };
-                    pairing
-                };
-                let node = match pairing.join(BIND).await {
-                    Ok(client) => {
-                        client.set_virtual_network_service_mode(service_mode);
-                        let active = Active {
-                            client: Arc::new(client),
-                            cancel: stop.child_token(),
-                        };
-                        Node::Running(active)
-                    }
-                    Err(_) => idle_node(&local_node_directory(store.as_ref(), &data_dir)),
-                };
-                let active = match &node {
-                    Node::Running(active) => Some(active.clone()),
-                    _ => None,
-                };
-                state.write().await.node = node;
-                if let Some(active) = active {
-                    let _ = generation_tasks.spawn(generation_work(active));
+                Err(error) => {
+                    tracing::warn!(%error, "could not reopen paired node");
+                    append_log(
+                        &log,
+                        "Pairing: could not reopen saved node; retry Up\n".into(),
+                    );
+                    state.write().await.node = Node::Down(None);
                 }
-                break;
             }
-        });
+        })
     }
 
     async fn pair_cancel(&self) -> ApiResult {
         let pairing = {
             let mut state = self.state.write().await;
-            if !matches!(state.node, Node::Pairing(_)) {
+            let Some(pairing) = state.node.take_pairing(None) else {
                 return Ok(Response::Ok);
-            }
-            let Node::Pairing(pairing) = std::mem::replace(&mut state.node, Node::Starting) else {
-                unreachable!()
             };
             pairing
         };
         let stopped = pairing.close().await;
-        self.restore_idle().await?;
+        self.state.write().await.node = match stopped {
+            Ok(PairingProfile::Fresh) => Node::Unconfigured,
+            _ => Node::Down(None),
+        };
         stopped.map_err(failed("could not stop pairing"))?;
         Ok(Response::Ok)
     }
@@ -1574,15 +1572,18 @@ impl LocalApiServer {
         };
         // LocalApiRequest::Debug exposes only its static operation name.
         let line = format!("{tier:?} {operation} {outcome}\n");
-        let mut log = self
-            .log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if log.len() == 128 {
-            log.pop_front();
-        }
-        log.push_back(line);
+        append_log(&self.log, line);
     }
+}
+
+fn append_log(log: &Mutex<VecDeque<String>>, line: String) {
+    let mut log = log
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if log.len() == 128 {
+        log.pop_front();
+    }
+    log.push_back(line);
 }
 
 pub(crate) async fn retire(client: &NativeClient) -> Result<(), ClientError> {
