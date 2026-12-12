@@ -284,7 +284,7 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
         let token = parts[index];
         let lower = token.to_ascii_lowercase();
 
-        if lower.contains("miopunch://") || lower.contains("miocube-onboarding://") {
+        if lower.contains("miocube://") || lower.contains("miocube-onboarding://") {
             out.push("[已隐藏链接]".to_owned());
             index += 1;
             continue;
@@ -990,13 +990,13 @@ mod tests {
 
     #[test]
     fn sanitize_redacts_inline_and_whitespace_separated_secrets() {
-        let raw = "dial failed miopunch://invite/secretpayload123 token=abc12345 \
+        let raw = "dial failed miocube://invite/secretpayload123 token=abc12345 \
                    token: spacedtok secret = mypass Authorization: Bearer shorttok \
                    Bearer baretok recovery: my-seed \
                    0123456789abcdef0123456789abcdef0123456789abcdef peer=d75a980182b1";
         let clean = sanitize_diagnostic_text(raw);
         for forbidden in [
-            "miopunch://invite/",
+            "miocube://invite/",
             "secretpayload123",
             "abc12345",
             "spacedtok",
@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn summary_excludes_invitation_code_and_redacts_last_error() {
         let mut snapshot = node::Snapshot::default();
-        snapshot.code = "miopunch://invite/SUPER_SECRET_INVITE_CODE".into();
+        snapshot.code = "miocube://invite/SUPER_SECRET_INVITE_CODE".into();
         snapshot.last_error =
             record_error("failed using miocube-onboarding://invite/DO_NOT_LEAK secret = topsecret");
         let summary = Summary::from_snapshot(&snapshot);

@@ -195,7 +195,7 @@ function close() {
 
 // The SDK itself owns the actual Web Lock and transactional IndexedDB state.
 // The server receives static-asset requests only; there is no native proxy.
-Object.defineProperty(globalThis, 'miopunch', { value: Object.freeze({
+Object.defineProperty(globalThis, 'miocube', { value: Object.freeze({
   ready, create: configuration => start('create', configuration),
   open: configuration => start('open', configuration),
   join: (configuration, invitation) => start('join', configuration, invitation),

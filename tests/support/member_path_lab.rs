@@ -2,7 +2,7 @@
 #[path = "delayed_relay.rs"]
 pub(super) mod delayed_relay;
 
-use miopunch_native_probe::resources::{Resource, ResourceUse};
+use miocube_native::resources::{Resource, ResourceUse};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{

@@ -8,12 +8,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, endpoint::Connection};
-use miopunch_native_probe::admission_gate::{ADMISSION_REQUEST_ALPN, CONTROL_ALPN, ProtocolScope};
-use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
-use miopunch_native_probe::genesis_recovery::GenesisCredential;
-use miopunch_native_probe::manual_admission::ManualExchange;
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, CONTROL_ALPN, ProtocolScope};
+use miocube_native::daily_management::{ManagementAction, ManagementError};
+use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::manual_admission::ManualExchange;
+use miocube_native::native_network::NativeNetwork;
+use miocube_native::offline_replica::REPLICA_ALPN;
 use p2panda_auth::Access;
 use p2panda_core::Hash;
 
@@ -91,7 +91,7 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
     se.close().await;
 }
 
-const BUSINESS: &[u8] = b"miopunch/revocation-business/1";
+const BUSINESS: &[u8] = b"miocube/revocation-business/1";
 
 async fn business_endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
     node.admission_gate()
@@ -270,7 +270,7 @@ async fn fresh_manual_approval_rejoins_stable_identity_but_old_request_cannot() 
     assert_eq!(t.status().node_id, id);
     assert_eq!(
         t.admission_stage(),
-        miopunch_native_probe::manual_admission::AdmissionStage::Complete
+        miocube_native::manual_admission::AdmissionStage::Complete
     );
     t.close().await;
 }
@@ -495,7 +495,7 @@ async fn a_departed_creator_can_prepare_durable_rejoin_without_losing_recovery_m
     );
     assert_eq!(
         c.admission_stage(),
-        miopunch_native_probe::manual_admission::AdmissionStage::AwaitingApproval
+        miocube_native::manual_admission::AdmissionStage::AwaitingApproval
     );
     c.close().await;
 }

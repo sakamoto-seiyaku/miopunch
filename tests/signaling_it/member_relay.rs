@@ -15,7 +15,7 @@ use iroh::{
     Endpoint, EndpointAddr, TransportAddr,
     endpoint::{Connection, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     daily_management::ManagementAction,
     genesis_recovery::GenesisCredential,
@@ -25,7 +25,7 @@ use miopunch_native_probe::{
 };
 use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
-const BUSINESS: &[u8] = b"miopunch/member-forward-business/1";
+const BUSINESS: &[u8] = b"miocube/member-forward-business/1";
 const LEASE: Duration = Duration::from_secs(60);
 const LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -137,7 +137,7 @@ async fn endpoint(
 async fn endpoint_with_signal(
     node: &NativeNetwork,
     transport: Option<Arc<MemberDataTransport>>,
-    signal: Option<Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>>,
+    signal: Option<Arc<miocube_native::member_transport::MemberSignalingTransport>>,
 ) -> RestrictedEndpoint {
     let mut builder = Endpoint::builder(presets::Minimal)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
@@ -190,9 +190,9 @@ struct Topology {
     _leases: Vec<SignalingLease>,
     forwarder: MemberDataRelay,
     signal: Option<(
-        Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>,
-        Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>,
-        miopunch_native_probe::member_transport::MemberForwarder,
+        Arc<miocube_native::member_transport::MemberSignalingTransport>,
+        Arc<miocube_native::member_transport::MemberSignalingTransport>,
+        miocube_native::member_transport::MemberForwarder,
     )>,
 }
 impl Topology {
@@ -221,7 +221,7 @@ impl Topology {
                 config.udp_direct_disabled = !backup;
                 config.member_data_relay_disabled = consumer_disabled;
                 config.path_selection.preference =
-                    miopunch_native_probe::path_selection::PathPreference::PreferRelay;
+                    miocube_native::path_selection::PathPreference::PreferRelay;
                 node.save_resource_configuration(&config).unwrap();
             }
         }
@@ -231,18 +231,18 @@ impl Topology {
         let signal = signaling.then(|| {
             (
                 Arc::new(
-                    miopunch_native_probe::member_transport::MemberSignalingTransport::new(
+                    miocube_native::member_transport::MemberSignalingTransport::new(
                         be.id(),
                         a.admission_gate(),
                     ),
                 ),
                 Arc::new(
-                    miopunch_native_probe::member_transport::MemberSignalingTransport::new(
+                    miocube_native::member_transport::MemberSignalingTransport::new(
                         be.id(),
                         c.admission_gate(),
                     ),
                 ),
-                miopunch_native_probe::member_transport::MemberForwarder::new(b.admission_gate()),
+                miocube_native::member_transport::MemberForwarder::new(b.admission_gate()),
             )
         });
         let ae =
@@ -310,7 +310,7 @@ async fn explicitly_enabled_member_relay_carries_a_real_end_to_end_business_sess
     let server = server.unwrap();
     assert_eq!(client.remote_id(), topology.c.id());
     assert_eq!(server.remote_id(), topology.a.id());
-    assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID)));
+    assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miocube_native::member_transport::DATA_TRANSPORT_ID)));
     echo(&client, &server).await;
     println!("MEMBER_DATA_FIRST_PASS real_ac_tls=true ac_business_via_b=true");
     topology.close().await;
@@ -344,7 +344,7 @@ async fn disabling_data_relay_stops_new_forwarding_and_the_only_inner_path_fails
     let target = topology.target();
     let (client, server) = business(&topology).await;
     echo(&client, &server).await;
-    assert!(client.paths().iter().all(|p| matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID)));
+    assert!(client.paths().iter().all(|p| matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miocube_native::member_transport::DATA_TRANSPORT_ID)));
     topology.forwarder.set_enabled(false);
     routes_stopped(&topology).await;
     assert!(
@@ -428,7 +428,7 @@ async fn backup_survives(loss: RelayLoss) {
     })
     .await
     .unwrap();
-    assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID)));
+    assert!(client.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == miocube_native::member_transport::DATA_TRANSPORT_ID)));
     let mut path_events = client.path_events();
     let since = std::time::Instant::now();
     match loss {
@@ -451,7 +451,7 @@ async fn backup_survives(loss: RelayLoss) {
                 .0
                 .manage(
                     &mut session,
-                    miopunch_native_probe::daily_management::ManagementAction::RemoveMember(target),
+                    miocube_native::daily_management::ManagementAction::RemoveMember(target),
                 )
                 .await
                 .unwrap();
@@ -547,7 +547,7 @@ async fn interrupted_member_circuit_keeps_the_original_ac_stream_on_an_allowed_b
 
 #[tokio::test]
 async fn ordinary_member_data_service_is_disabled_by_default_and_bootstrap_is_insufficient() {
-    use miopunch_native_probe::admission_gate::CONTROL_ALPN;
+    use miocube_native::admission_gate::CONTROL_ALPN;
     let topology = Topology::new().await;
     let default = MemberDataRelay::new(topology._nodes.1.admission_gate());
     assert!(default.accept_link(&topology.ab.1, LEASE).await.is_err());
@@ -664,7 +664,7 @@ async fn expired_data_routes_cannot_revive_after_reenabling_the_service() {
 async fn an_inner_member_relay_connection_cannot_be_used_as_another_relay_outer_link() {
     let topology = Topology::with_options(LEASE, true).await;
     let (client, server) = business(&topology).await;
-    let transport = miopunch_native_probe::member_transport::DATA_TRANSPORT_ID;
+    let transport = miocube_native::member_transport::DATA_TRANSPORT_ID;
     assert!(client.has_open_custom_path(transport));
     assert!(!client.has_open_custom_path(transport ^ 1));
 

@@ -11,8 +11,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
-pub const TCP_ALPN: &[u8] = b"miopunch/tcp-forward/1";
-pub const UDP_ALPN: &[u8] = b"miopunch/udp-forward/1";
+pub const TCP_ALPN: &[u8] = b"miocube/tcp-forward/1";
+pub const UDP_ALPN: &[u8] = b"miocube/udp-forward/1";
 pub const MAX_DATAGRAM: usize = 65507;
 pub const MAX_EXCHANGE: usize = 60 * 1024;
 

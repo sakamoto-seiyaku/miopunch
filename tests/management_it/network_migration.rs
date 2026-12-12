@@ -1,7 +1,7 @@
 use super::{create_local_node, join_local_node};
 use crate::common::spawn_local_relay_config;
 use iroh::EndpointAddr;
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ProtocolScope,
     genesis_recovery::GenesisCredential,
     native_network::NativeNetwork,
@@ -23,10 +23,10 @@ fn expiry() -> u64 {
 }
 
 async fn assert_migration_host(
-    client: &miopunch_native_probe::native_client::NativeClient,
+    client: &miocube_native::native_client::NativeClient,
     attached: &std::sync::atomic::AtomicBool,
 ) {
-    use miopunch_native_probe::file_transfer::FileError;
+    use miocube_native::file_transfer::FileError;
     use std::sync::atomic::Ordering;
 
     // The companion storage adapter fails closed while Conn #4 is detached.
@@ -46,7 +46,7 @@ async fn assert_migration_host(
     // Only Windows distinguishes service mode when probing the platform TUN.
     #[cfg(windows)]
     {
-        let support = miopunch_native_probe::virtual_network::tun::platform_tun_support(true);
+        let support = miocube_native::virtual_network::tun::platform_tun_support(true);
         let status = client.virtual_network_status().await;
         assert_eq!(status.supported, support.supported);
         assert_eq!(status.unsupported_reason, support.reason);
@@ -55,7 +55,7 @@ async fn assert_migration_host(
 
 #[tokio::test]
 async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_device_name() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         clipboard::ClipboardCapability,
         native_client::{NativeClient, NativeHostCapabilities},
         resources::ResourceConfig,
@@ -203,7 +203,7 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
 
 #[tokio::test]
 async fn rejected_client_migration_releases_retry_and_replacement_after_reopen() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_progress::ApplicationProgress, native_client::NativeClient,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -228,7 +228,7 @@ async fn rejected_client_migration_releases_retry_and_replacement_after_reopen()
             .unwrap();
         node.acknowledge_recovery_saved().await.unwrap();
     }
-    let card = miopunch_native_probe::recovery_card::RecoveryCard::import_encrypted(
+    let card = miocube_native::recovery_card::RecoveryCard::import_encrypted(
         &std::fs::read_to_string(dir.path().join("source.card")).unwrap(),
         "test-passphrase",
     )
@@ -382,7 +382,7 @@ async fn server(node: &NativeNetwork) -> iroh::endpoint::RestrictedEndpoint {
     let e = node.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     e.set_alpns(vec![
         REPLICA_ALPN.to_vec(),
-        miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN.to_vec(),
+        miocube_native::admission_gate::ADMISSION_REQUEST_ALPN.to_vec(),
     ]);
     e
 }
@@ -478,7 +478,7 @@ async fn join(admin: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwor
     let (c, s) = tokio::join!(
         ne.connect_control(
             address(&ae),
-            miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN
+            miocube_native::admission_gate::ADMISSION_REQUEST_ALPN
         ),
         async { ae.accept().await.unwrap().accept_control().unwrap().await }
     );
@@ -486,7 +486,7 @@ async fn join(admin: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwor
     let s = std::sync::Arc::new(s.unwrap());
     let (r, t) = tokio::join!(
         async {
-            let miopunch_native_probe::manual_admission::ManualExchange::Materials(d) =
+            let miocube_native::manual_admission::ManualExchange::Materials(d) =
                 node.request_precode_admission(&c, &code).await.unwrap()
             else {
                 panic!("materials")
@@ -518,8 +518,8 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 
 #[tokio::test]
 async fn admission_only_target_cannot_switch_and_formal_exit_cannot_roll_back() {
-    use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
-    use miopunch_native_probe::network_migration::MigrationError;
+    use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
+    use miocube_native::network_migration::MigrationError;
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("source");
     let source = create_local_node(&p).await;
@@ -622,9 +622,9 @@ async fn admission_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
 
 #[tokio::test]
 async fn same_key_histories_and_permissions_remain_independent() {
-    use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
-    use miopunch_native_probe::management_auth::ManagementExtension;
-    use miopunch_native_probe::network_migration::MigrationError;
+    use miocube_native::daily_management::{ManagementAction, ManagementError};
+    use miocube_native::management_auth::ManagementExtension;
+    use miocube_native::network_migration::MigrationError;
     use p2panda_auth::Access;
     use p2panda_core::{Header, SigningKey};
     let dir = tempfile::tempdir().unwrap();
@@ -805,13 +805,13 @@ async fn same_key_histories_and_permissions_remain_independent() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn migration_crash_worker() {
-    use miopunch_native_probe::management_store::RecordCheckpoint;
+    use miocube_native::management_store::RecordCheckpoint;
     let Ok(path) = std::env::var("MIO54_WORKER_DIR") else {
         return;
     };
     let path = std::path::PathBuf::from(path);
     let mode = std::env::var("MIO54_WORKER_MODE").unwrap();
-    let code = miopunch_native_probe::precode::Precode::decode(
+    let code = miocube_native::precode::Precode::decode(
         &std::fs::read(path.parent().unwrap().join("code"))
             .unwrap()
             .try_into()
@@ -1101,8 +1101,8 @@ async fn cancelling_after_target_promotion_requires_target_genesis_only_once() {
 }
 
 async fn cancel_prepared_migration(promoted: bool) {
-    use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
-    use miopunch_native_probe::network_migration::MigrationError;
+    use miocube_native::daily_management::{ManagementAction, ManagementError};
+    use miocube_native::network_migration::MigrationError;
 
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("source");

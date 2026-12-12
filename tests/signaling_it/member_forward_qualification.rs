@@ -1,5 +1,5 @@
 //! A forwarding member qualifies the original connection without supplying business data.
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ProtocolScope,
     connection_coordinator::{AttemptContext, SessionPurpose},
     control_protocol::AuthenticatedControl,
@@ -88,11 +88,11 @@ async fn fused_member_forwarding(receiver_udp: bool) {
         Endpoint, EndpointAddr, TransportAddr,
         endpoint::{MemberDialOptions, presets},
     };
-    use miopunch_native_probe::native_network::member_fusion_attempt_id;
+    use miocube_native::native_network::member_fusion_attempt_id;
     use tokio::time::{Instant, timeout};
     use tokio_util::sync::CancellationToken;
 
-    const LINK: &[u8] = b"miopunch/contact-forward-link/1";
+    const LINK: &[u8] = b"miocube/contact-forward-link/1";
     const BUDGET: Duration = Duration::from_secs(8);
     let directory = tempfile::tempdir().unwrap();
     let mut forwarder = NativeNetwork::create(directory.path().join("forwarder"))

@@ -7,12 +7,12 @@ use iroh::endpoint::RestrictedEndpoint;
 use native_connections::{receive_field, send_field};
 
 use iroh::{EndpointAddr, endpoint::Connection};
-use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
-use miopunch_native_probe::admission_rotation::{ADMISSION_ROTATION_ALPN, RotationStage};
-use miopunch_native_probe::genesis_recovery::GenesisCredential;
-use miopunch_native_probe::manual_admission::ManualExchange;
-use miopunch_native_probe::native_client::NativeClient;
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
+use miocube_native::admission_rotation::{ADMISSION_ROTATION_ALPN, RotationStage};
+use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::manual_admission::ManualExchange;
+use miocube_native::native_client::NativeClient;
+use miocube_native::native_network::NativeNetwork;
 use p2panda_core::Hash;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -90,7 +90,7 @@ async fn distribute(initiator: &mut NativeNetwork, member: &mut NativeNetwork) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmation() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_rotation::RotationProgress, manual_admission::AdmissionStage,
     };
 
@@ -480,8 +480,8 @@ async fn new_manual_approval_waits_for_rotation_without_creating_membership() {
 
 #[tokio::test]
 async fn already_approved_member_without_old_secret_receives_only_rotation_replacement() {
-    use miopunch_native_probe::admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError};
-    use miopunch_native_probe::manual_admission::AdmissionStage;
+    use miocube_native::admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError};
+    use miocube_native::manual_admission::AdmissionStage;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let ap = dir.path().join("approved-member");
@@ -571,7 +571,7 @@ async fn pending_root_generation(
     NativeNetwork,
     NativeNetwork,
 ) {
-    use miopunch_native_probe::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
+    use miocube_native::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let rp = dir.path().join("recovering");
@@ -641,8 +641,8 @@ async fn pending_root() -> (
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn pending_root_recovery_delivery_pauses_but_fresh_root_proof_receives_replacement_once() {
-    use miopunch_native_probe::admission_rotation::ROTATION_DELIVERY_ALPN;
-    use miopunch_native_probe::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
+    use miocube_native::admission_rotation::ROTATION_DELIVERY_ALPN;
+    use miocube_native::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
     let (_dir, cp, rp, mut c, mut root) = pending_root().await;
     let id = root.status().node_id;
     let old = root.recovery_progress().await.unwrap();
@@ -707,7 +707,7 @@ async fn pending_root_recovery_delivery_pauses_but_fresh_root_proof_receives_rep
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn forged_ack_signature_is_rejected_without_counting_the_member() {
-    use miopunch_native_probe::admission_rotation::{RotationAckFault, RotationError};
+    use miocube_native::admission_rotation::{RotationAckFault, RotationError};
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -753,7 +753,7 @@ async fn forged_ack_signature_is_rejected_without_counting_the_member() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn ack_signed_by_another_retained_identity_cannot_count_on_this_tls_connection() {
-    use miopunch_native_probe::admission_rotation::{RotationAckFault, RotationError};
+    use miocube_native::admission_rotation::{RotationAckFault, RotationError};
     use p2panda_core::SigningKey;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
@@ -819,7 +819,7 @@ async fn ack_signed_by_another_retained_identity_cannot_count_on_this_tls_connec
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn actual_previous_rotation_signed_ack_is_rejected_in_the_next_generation() {
-    use miopunch_native_probe::admission_rotation::{RotationAckFault, RotationError};
+    use miocube_native::admission_rotation::{RotationAckFault, RotationError};
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -872,10 +872,10 @@ async fn actual_previous_rotation_signed_ack_is_rejected_in_the_next_generation(
 
 #[tokio::test]
 async fn explicit_removal_changes_retained_set_and_takes_effect_before_rotation_switch() {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::admission_rotation::RotationError;
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::admission_rotation::RotationError;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -952,8 +952,8 @@ async fn explicit_removal_changes_retained_set_and_takes_effect_before_rotation_
 }
 
 async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     for node in [source, &*receiver] {
         node.admission_gate()
             .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
@@ -975,9 +975,9 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 
 #[tokio::test]
 async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later_generation() {
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
-    use miopunch_native_probe::manual_admission::AdmissionStage;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage};
+    use miocube_native::manual_admission::AdmissionStage;
     use p2panda_auth::Access;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
@@ -1117,8 +1117,8 @@ async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later
 
 #[tokio::test]
 async fn rotation_confirmation_outlives_sixty_seconds_waiting_for_durable_ack() {
-    use miopunch_native_probe::admission_rotation::RotationError;
-    use miopunch_native_probe::daily_management::ManagementError;
+    use miocube_native::admission_rotation::RotationError;
+    use miocube_native::daily_management::ManagementError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -1170,8 +1170,8 @@ async fn rotation_confirmation_outlives_sixty_seconds_waiting_for_durable_ack() 
 
 #[tokio::test]
 async fn replacement_round_retires_old_confirmation_and_requires_new_acks() {
-    use miopunch_native_probe::admission_rotation::RotationError;
-    use miopunch_native_probe::daily_management::ManagementError;
+    use miocube_native::admission_rotation::RotationError;
+    use miocube_native::daily_management::ManagementError;
 
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
@@ -1234,7 +1234,7 @@ async fn replacement_round_retires_old_confirmation_and_requires_new_acks() {
 
 #[tokio::test]
 async fn explicit_combined_remove_and_rotate_removes_first_and_waits_for_other_retained_member() {
-    use miopunch_native_probe::admission_rotation::RotationError;
+    use miocube_native::admission_rotation::RotationError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -1249,7 +1249,7 @@ async fn explicit_combined_remove_and_rotate_removes_first_and_waits_for_other_r
     assert!(matches!(
         c.remove_member_and_rotate(&mut session, bid, wrong).await,
         Err(RotationError::Management(
-            miopunch_native_probe::daily_management::ManagementError::InvalidCredential
+            miocube_native::daily_management::ManagementError::InvalidCredential
         ))
     ));
     assert!(c.rotation_progress().await.unwrap().is_none());
@@ -1281,8 +1281,8 @@ async fn explicit_combined_remove_and_rotate_removes_first_and_waits_for_other_r
 
 #[tokio::test]
 async fn staged_proof_stays_restricted_and_switch_closes_old_member_sessions() {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -1427,7 +1427,7 @@ fn expiry() -> u64 {
 async fn redeem(
     c: &mut NativeNetwork,
     a: &mut NativeNetwork,
-    code: &miopunch_native_probe::precode::Precode,
+    code: &miocube_native::precode::Precode,
 ) -> bool {
     let ce = bind_local(&c).await;
     let ae = bind_local(&a).await;
@@ -1481,7 +1481,7 @@ async fn new_precode_redemption_pauses_without_consumption_and_resumes_current_g
 
 #[tokio::test]
 async fn old_precode_material_resumption_pauses_but_retained_replacement_preserves_consumption() {
-    use miopunch_native_probe::admission_rotation::ROTATION_DELIVERY_ALPN;
+    use miocube_native::admission_rotation::ROTATION_DELIVERY_ALPN;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -1541,7 +1541,7 @@ async fn old_precode_material_resumption_pauses_but_retained_replacement_preserv
 
 #[tokio::test]
 async fn unapproved_tls_identity_cannot_receive_retained_replacement_or_history() {
-    use miopunch_native_probe::admission_rotation::ROTATION_DELIVERY_ALPN;
+    use miocube_native::admission_rotation::ROTATION_DELIVERY_ALPN;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
@@ -1637,7 +1637,7 @@ async fn missed_predecessor_completion_recovers_when_initiator_starts_next_rotat
 }
 
 async fn replacement(provider: &mut NativeNetwork, recipient: &mut NativeNetwork) {
-    use miopunch_native_probe::admission_rotation::ROTATION_DELIVERY_ALPN;
+    use miocube_native::admission_rotation::ROTATION_DELIVERY_ALPN;
     let pe = bind_local(provider).await;
     let re = bind_local(recipient).await;
     let (client, server) = native_connections::control_pair(&pe, &re, ROTATION_DELIVERY_ALPN).await;
@@ -1654,7 +1654,7 @@ async fn replacement(provider: &mut NativeNetwork, recipient: &mut NativeNetwork
 #[tokio::test]
 async fn original_provider_relays_different_initiator_replacement_and_signed_ack_for_pending_member()
  {
-    use miopunch_native_probe::admission_rotation::RotationError;
+    use miocube_native::admission_rotation::RotationError;
     let dir = tempfile::tempdir().unwrap();
     let ap = dir.path().join("original-provider");
     let bp = dir.path().join("initiator");
@@ -1691,7 +1691,7 @@ async fn original_provider_relays_different_initiator_replacement_and_signed_ack
     replacement(&mut a, &mut x).await;
     #[cfg(feature = "replica-test-hooks")]
     {
-        use miopunch_native_probe::admission_rotation::RotationAckFault;
+        use miocube_native::admission_rotation::RotationAckFault;
         let be = bind_local(&b).await;
         let ae = bind_local(&a).await;
         let (client, server) =
@@ -1769,7 +1769,7 @@ async fn original_provider_relays_different_initiator_replacement_and_signed_ack
     let mut x = NativeNetwork::open(&xp).await.unwrap();
     assert_eq!(
         x.admission_stage(),
-        miopunch_native_probe::manual_admission::AdmissionStage::Complete
+        miocube_native::manual_admission::AdmissionStage::Complete
     );
     replicate(&b, &mut x).await;
     eprintln!(
@@ -1784,7 +1784,7 @@ async fn original_provider_relays_different_initiator_replacement_and_signed_ack
 #[tokio::test]
 async fn original_root_provider_relays_other_initiator_but_node_key_cannot_replace_fresh_root_proof()
  {
-    use miopunch_native_probe::admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError};
+    use miocube_native::admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError};
     let (dir, cp, rp, mut a, mut root) = pending_root_generation(1).await;
     let bp = dir.path().join("other-initiator");
     let mut b = join(&mut a, &bp).await;
@@ -1819,7 +1819,7 @@ async fn original_root_provider_relays_other_initiator_but_node_key_cannot_repla
         server
             .export_keying_material(&mut exporter, b"EXPORTER-Channel-Binding", b"")
             .unwrap();
-        let mut statement = b"miopunch/genesis-recovery/v1\0".to_vec();
+        let mut statement = b"miocube/genesis-recovery/v1\0".to_vec();
         statement.extend_from_slice(anchor.root.as_bytes());
         statement.extend_from_slice(anchor.genesis.as_bytes());
         statement.extend_from_slice(recovering.as_bytes());
@@ -1888,7 +1888,7 @@ async fn original_root_provider_relays_other_initiator_but_node_key_cannot_repla
     assert_eq!(recovered.authorization, original.authorization);
     assert_eq!(
         recovered.stage,
-        miopunch_native_probe::management_recovery::RecoveryStage::Complete
+        miocube_native::management_recovery::RecoveryStage::Complete
     );
     assert_eq!(a.manual_requests().await.unwrap(), requests_before);
     replicate(&b, &mut root).await;

@@ -141,9 +141,9 @@ mod transport {
     use super::*;
     #[cfg(target_os = "android")]
     use crate::android_bridge;
-    use miopunch_native_probe::desktop_stream::{KeyframeReason, MouseButton, ViewerEvent};
+    use miocube_native::desktop_stream::{KeyframeReason, MouseButton, ViewerEvent};
     #[cfg(target_os = "android")]
-    use miopunch_native_probe::{
+    use miocube_native::{
         desktop_stream::{
             AudioStreamReceiver, Codec, EncodeResolutionCap, StreamIssue, StreamSettings, Viewer,
             ViewerAudioEvent, ViewerInput, ViewerMediaEvent, ViewerVideo, stream_issue_from_error,

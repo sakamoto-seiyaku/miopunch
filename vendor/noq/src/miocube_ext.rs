@@ -10,7 +10,7 @@ use std::{
     task::{Context, Poll},
 };
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
@@ -87,7 +87,7 @@ impl Connection {
             .require_application_path_ack(requires_ack);
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_path_acks(&self, id: PathId, suppressed: Arc<AtomicBool>) {
         self.0
@@ -96,7 +96,7 @@ impl Connection {
             .test_suppress_path_acks(id, suppressed);
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_remote_acks(&self, remote: SocketAddr, suppressed: Arc<AtomicBool>) {
         self.0
@@ -106,7 +106,7 @@ impl Connection {
     }
 
     /// Hold just this connection's actual state while a fixture witnesses its use.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
         let _state = self.0.lock_without_waking("test_with_state_held");

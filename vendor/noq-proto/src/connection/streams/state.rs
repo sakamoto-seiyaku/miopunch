@@ -932,7 +932,7 @@ impl StreamsState {
             builder.write_frame(meta.encoder(encode_length), stats);
             #[cfg(feature = "ring")]
             let witness_payload_start = builder.buf.len();
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             crate::packet_witness::trace_stream_path(
                 "tx",
                 id,

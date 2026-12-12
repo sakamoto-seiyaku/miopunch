@@ -1,7 +1,7 @@
 //! Actual SDK admission/hooks around reliable negotiated ALPN and original context.
 //! Owned loopback only; no public facility, device or RTC qualification.
 use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks};
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{CONTROL_ALPN, ProtocolScope},
     connection_coordinator::{AttemptContext, ConnectError, MEMBER_ALPN, SessionPurpose},
 };

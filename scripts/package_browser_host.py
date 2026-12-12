@@ -335,7 +335,7 @@ def main():
             if not all(sha(ROOT / name) == digest for name, digest in inputs.items()):
                 raise RuntimeError("entry inputs changed during packaging")
 
-            pin_destination = ROOT / ".artifacts/runs" / output.name / "miopunch-browser.tar.gz"
+            pin_destination = ROOT / ".artifacts/runs" / output.name / "miocube-browser.tar.gz"
             pin = pin_artifact(archive, pin_destination, max_bytes=store_cap)
             report = {
                 "status": "packaged",

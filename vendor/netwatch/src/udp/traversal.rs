@@ -13,7 +13,7 @@ use super::UdpSocket;
 
 impl UdpSocket {
     /// Test-only emulation of unsupported per-packet TTL metadata.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub fn test_force_ttl_unavailable(&self) {
         self.ttl_unavailable
             .store(true, std::sync::atomic::Ordering::Release);
@@ -51,14 +51,14 @@ impl UdpSocket {
             std::task::ready!(socket.poll_send_ready(cx))?;
             let result = socket.try_io(Interest::WRITABLE, || {
                 #[cfg(all(
-                    feature = "miopunch-test-hooks",
+                    feature = "miocube-test-hooks",
                     any(target_os = "linux", target_os = "android")
                 ))]
                 let ttl_supported = !self
                     .ttl_unavailable
                     .load(std::sync::atomic::Ordering::Acquire);
                 #[cfg(all(
-                    not(feature = "miopunch-test-hooks"),
+                    not(feature = "miocube-test-hooks"),
                     any(target_os = "linux", target_os = "android")
                 ))]
                 let ttl_supported = true;

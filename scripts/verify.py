@@ -483,8 +483,8 @@ def browser_e2e(args, driver, output):
     chromium = chromium_path()
     binaries = build_executables(
         args, output / "browser-build", "build",
-        ["--manifest-path", NATIVE_MANIFEST, "--bin", "miopunch-client", "--bin", "browser-probe-native"],
-        "bin", ("miopunch-client", "browser-probe-native"),
+        ["--manifest-path", NATIVE_MANIFEST, "--bin", "miocube-client", "--bin", "browser-probe-native"],
+        "bin", ("miocube-client", "browser-probe-native"),
     )
     with tempfile.TemporaryDirectory(prefix="browser-state-", dir=output) as private:
         directory = Path(private)
@@ -501,7 +501,7 @@ def browser_e2e(args, driver, output):
                 ]},
                 "replacement": None, "disabled": [], "disabled_uses": [], "lan_discovery": "Disabled",
             }))
-            native_argv = [binaries["miopunch-client"], "create", directory / "native", resources]
+            native_argv = [binaries["miocube-client"], "create", directory / "native", resources]
             browser_argv = ["node", driver, ROOT / "browser-probe/pkg", chromium, profile]
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
@@ -529,13 +529,13 @@ def container_smoke(args, name, driver, output, *, build_cache=None):
     if name != "nat":
         raise ValueError(f"unsupported container L3 driver: {name}")
 
-    image = os.environ.get("MIOPUNCH_LAB_IMAGE", DEFAULT_LAB_IMAGE)
+    image = os.environ.get("MIOCUBE_LAB_IMAGE", DEFAULT_LAB_IMAGE)
     environment = os.environ.copy()
     set_test_stack_defaults(environment)
     groups = (
-        ("management_it", "MIOPUNCH_NAT_TEST_BIN", "nat",
+        ("management_it", "MIOCUBE_NAT_TEST_BIN", "nat",
          tuple(case for case in L3_NAT_CASES if not case.startswith("restricted-"))),
-        ("services_it", "MIOPUNCH_NAT_SERVICES_TEST_BIN", "nat-restricted",
+        ("services_it", "MIOCUBE_NAT_SERVICES_TEST_BIN", "nat-restricted",
          tuple(case for case in L3_NAT_CASES if case.startswith("restricted-"))),
     )
     failed = 0
@@ -555,7 +555,7 @@ def container_smoke(args, name, driver, output, *, build_cache=None):
         ]
         case_args = [item for case in cases for item in ("--case", case)]
         runner = """owner=$1; shift; trap 'chown -R -- "$owner" /evidence' EXIT; python3 "$@" """
-        container_name = f"miopunch-verify-{evidence}-{os.getpid()}-{time.time_ns()}"
+        container_name = f"miocube-verify-{evidence}-{os.getpid()}-{time.time_ns()}"
         try:
             code = command([docker, "run", "--rm", "--name", container_name,
                             "--pull=never", "--privileged", "--network", "none",
@@ -657,8 +657,8 @@ def main():
         if name in ("l3", "all"):
             layer.add_argument("--only", choices=tuple(L3_DRIVERS), help="select one L3 smoke driver")
             layer.epilog = ("Browser: install Playwright Chromium or set PLAYWRIGHT_CHROMIUM_EXECUTABLE. "
-                            "The Docker NAT lab builds its workers unless overridden by MIOPUNCH_NAT_TEST_BIN or MIOPUNCH_NAT_SERVICES_TEST_BIN. "
-                            "MIOPUNCH_LAB_IMAGE overrides the local miopunch-nat61-lab:bookworm image.")
+                            "The Docker NAT lab builds its workers unless overridden by MIOCUBE_NAT_TEST_BIN or MIOCUBE_NAT_SERVICES_TEST_BIN. "
+                            f"MIOCUBE_LAB_IMAGE overrides the local {DEFAULT_LAB_IMAGE} image.")
     args = parser.parse_args()
     if args.action == "manifest":
         try:

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
-use miopunch_native_probe::admission_proof::{
+use miocube_native::admission_proof::{
     AdmissionScope, AdmissionSecret, ProofError, prove_client, prove_server,
 };
 use rsasl::callback::{Context, Request, SessionCallback, SessionData};
@@ -12,7 +12,7 @@ use rsasl::mechanisms::scram::SCRAM_SHA256_PLUS;
 use rsasl::prelude::{ChannelBindingCallback, Registry, SASLClient, SessionError, State};
 use rsasl::property::{AuthId, OverrideCBType, Password};
 
-const ALPN: &[u8] = b"miopunch/admission-proof/1";
+const ALPN: &[u8] = b"miocube/admission-proof/1";
 
 async fn pair() -> (
     Endpoint,
@@ -317,7 +317,7 @@ async fn manual_client(
     let config = SASLConfig::builder()
         .with_registry(Registry::with_mechanisms(MECHANISMS))
         .with_callback(TestCredentials {
-            auth_id: format!("miopunch:{}:4", hex::encode([7; 32])),
+            auth_id: format!("miocube:{}:{}", hex::encode([7; 32]), 4),
             password: hex::encode([11; 32]),
         })
         .unwrap();

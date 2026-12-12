@@ -37,7 +37,7 @@ pub struct SendStream {
     pub(crate) conn: ConnectionRef,
     pub(crate) stream: StreamId,
     pub(crate) is_0rtt: bool,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     trace_flow_blocked: Option<std::time::Instant>,
 }
 
@@ -47,7 +47,7 @@ impl SendStream {
             conn,
             stream,
             is_0rtt,
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             trace_flow_blocked: None,
         }
     }
@@ -159,17 +159,17 @@ impl SendStream {
             return Poll::Ready(Err(WriteError::ConnectionLost(conn_err)));
         }
 
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let trace_flow = {
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_STREAM_FLOW").is_some())
+            *ENABLED.get_or_init(|| std::env::var_os("MIOCUBE_TRACE_STREAM_FLOW").is_some())
         };
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let flow_before = trace_flow.then(|| conn.inner.send_stream(self.stream).test_flow_state());
         let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
             Ok(result) => result,
             Err(Blocked) => {
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 if trace_flow && self.trace_flow_blocked.is_none() {
                     self.trace_flow_blocked = Some(std::time::Instant::now());
                     eprintln!(
@@ -193,7 +193,7 @@ impl SendStream {
             }
         };
 
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if let Some(started) = self.trace_flow_blocked.take() {
             eprintln!(
                 "STREAM_FLOW resumed stable={} stream={} blocked_us={} state={:?}",

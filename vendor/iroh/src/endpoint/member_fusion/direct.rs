@@ -146,19 +146,19 @@ pub(in crate::endpoint) struct PathCandidates {
     last_traversal: Mutex<[Option<(ObservationValidity, time::Instant)>; 2]>,
     healthy_direct: watch::Receiver<bool>,
     traversal_priority: TraversalPriority,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) delay_ready: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) relay_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl PathCandidates {
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn tcp_held(&self, peer: super::EndpointId, ipv6: bool) -> bool {
         self.endpoint
             .inner
@@ -333,7 +333,7 @@ impl PathCandidates {
         ipv6: bool,
     ) {
         if !self.dialer {
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             {
                 let delay = self.delay_ready.lock().expect("TCP ready fixture").take();
                 if let Some((entered, release)) = delay {
@@ -633,7 +633,7 @@ impl VerifiedDirect {
                 (self.prepared.retain)()?;
                 Ok(self.remote)
             },
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             (control.commit_gate(), exchange),
         )
         .await?;
@@ -719,9 +719,9 @@ pub(in crate::endpoint) fn watch_path_candidates(
         last_traversal: Default::default(),
         healthy_direct,
         traversal_priority: TraversalPriority::default(),
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         delay_ready: Mutex::default(),
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         relay_failures: std::sync::atomic::AtomicUsize::default(),
     });
     tokio::spawn(watch(
@@ -759,7 +759,7 @@ async fn watch(
                 .local_addresses(candidates.direct)
                 .filter(|address| candidates.permits(&TransportAddr::Custom(address.clone())))
                 .collect();
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             let current_ordered = if candidates
                 .endpoint
                 .inner
@@ -1039,7 +1039,7 @@ async fn watch(
                         CandidateCompletion::Address { address, result } => {
                             in_flight_addrs.remove(&address);
                             if let CandidateResult::RelayUnavailable(deadline) = result {
-                                #[cfg(feature = "miopunch-test-hooks")]
+                                #[cfg(feature = "miocube-test-hooks")]
                                 candidates.relay_failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 let completed_at = time::Instant::now();
                                 if relay_retries.len() == MAX_ADDRESS_HISTORY

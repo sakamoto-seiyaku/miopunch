@@ -28,10 +28,10 @@ use miocube_types::{
     virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
 };
 #[cfg(any(windows, test))]
-use miopunch_native_probe::native_client::{
+use miocube_native::native_client::{
     LinkThroughputFailure, LinkThroughputResult, LinkThroughputStopReason,
 };
-use miopunch_native_probe::{
+use miocube_native::{
     client_host::HostLease,
     invitation_pairing::PairingInfo,
     local_api::host_features,
@@ -44,7 +44,7 @@ use miopunch_native_probe::{
     windows_service::{ipc::IpcError, user_bridge::UserControlClient},
 };
 #[cfg(any(windows, target_os = "android", test))]
-use miopunch_native_probe::{
+use miocube_native::{
     management_auth::NetworkAnchor,
     native_client::{EndpointId, MemberLinks, MemberPing, MemberPingStage},
 };
@@ -397,7 +397,7 @@ impl crate::desktop_input::Action {
                     .await
                     .map_err(|e| e.to_string());
                 let result: Result<
-                    miopunch_native_probe::desktop_input::DesktopLayoutVersion,
+                    miocube_native::desktop_input::DesktopLayoutVersion,
                     String,
                 > = match rpc {
                     Ok(UserControlResponse::LayoutVersion { version: (rev, vk) }) => vk
@@ -651,7 +651,7 @@ async fn perform_file_command(
             NodeBackend::Service(control) => {
                 #[cfg(windows)]
                 if let Some(path) = &source {
-                    use miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient;
+                    use miocube_native::windows_service::collab_files::CompanionFileDataClient;
                     let response = rpc(*control, UserControlRequest::GetUiSnapshot).await?;
                     let UserControlResponse::UiSnapshot { snapshot } = response else {
                         return Err("后台服务返回了意外的文件任务响应".into());
@@ -774,7 +774,7 @@ fn start_ipc_ping(
                 acquisition: None,
                 total_time: Duration::ZERO,
                 response_time: None,
-                failure: Some(miopunch_native_probe::native_client::MemberPingFailure {
+                failure: Some(miocube_native::native_client::MemberPingFailure {
                     stage,
                     reason,
                 }),
@@ -1219,7 +1219,7 @@ impl Controller {
                     return Err("后台服务返回了意外的恢复卡导出响应".into());
                 };
                 let text = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
-                    use miopunch_native_probe::recovery_card::RecoveryCard;
+                    use miocube_native::recovery_card::RecoveryCard;
                     let card = RecoveryCard::import_encrypted(&card_text, &passphrase)
                         .map_err(|_| "后台服务返回的恢复卡无法用此口令解密。")?;
                     if miocube_types::NetworkId::from(card.anchor()) != network {
@@ -1257,7 +1257,7 @@ impl Controller {
 
         // Only the interactive process receives the user's destination.
         tokio::task::spawn_blocking(move || {
-            miopunch_native_probe::windows_service::user_bridge::write_recovery_card_file(
+            miocube_native::windows_service::user_bridge::write_recovery_card_file(
                 &destination,
                 &file.ciphertext,
             )
@@ -1385,7 +1385,7 @@ impl Controller {
     pub(super) async fn open(&mut self) -> Result<(), ClientError> {
         #[cfg(windows)]
         if !self.options.standalone_only {
-            use miopunch_native_probe::windows_service::scm::{
+            use miocube_native::windows_service::scm::{
                 ServiceStatusKind, query_service_process_status,
             };
             let service_name = self.options.service_name.clone();
@@ -2012,7 +2012,7 @@ impl Controller {
         if let Some(alias) = alias {
             DeviceAlias::new(alias)?;
         }
-        let expires = miopunch_native_probe::service_policy::now()
+        let expires = miocube_native::service_policy::now()
             .checked_add(ttl_secs)
             .filter(|_| ttl_secs > 0)
             .ok_or("访客链接有效期无效。")?;
@@ -2300,7 +2300,7 @@ impl Controller {
             Action::ControlBackgroundService(start) => {
                 let service_name = self.options.service_name.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    miopunch_native_probe::windows_service::scm::trigger_elevated_service_control(
+                    miocube_native::windows_service::scm::trigger_elevated_service_control(
                         &service_name,
                         start,
                     )
@@ -3294,7 +3294,7 @@ impl Controller {
                 id: key.to_string(),
                 display_name: status.member_display_names.get(key).cloned(),
                 own: *key == status.node.node_id,
-                administrator: miopunch_native_probe::protocol_types::member_access(role.clone())
+                administrator: miocube_native::protocol_types::member_access(role.clone())
                     == MemberAccess::manage(),
             })
             .collect();
@@ -3562,7 +3562,7 @@ impl Controller {
         #[cfg(any(windows, test))]
         let links = if stage == Stage::Ready {
             snapshot.links.as_ref().and_then(|dto| {
-                miopunch_native_probe::native_client::MemberLinks::try_from(dto.clone()).ok()
+                miocube_native::native_client::MemberLinks::try_from(dto.clone()).ok()
             })
         } else {
             None
@@ -3803,7 +3803,7 @@ fn stream_host_request(action: &crate::desktop_stream::Action) -> Option<UserCon
 
 #[cfg(windows)]
 fn stream_host_status(
-    host: miopunch_native_probe::desktop_stream::DesktopStreamStatus,
+    host: miocube_native::desktop_stream::DesktopStreamStatus,
     host_mute_enabled: bool,
 ) -> miocube_types::host_ipc::DesktopStreamHostStatusDto {
     miocube_types::host_ipc::DesktopStreamHostStatusDto {
@@ -3903,7 +3903,7 @@ mod tests {
     #[tokio::test]
     async fn manual_join_snapshots_follow_delivery_of_the_same_request() {
         use miocube_types::desktop_stream::CtrlAltDelOutcome;
-        use miopunch_native_probe::{
+        use miocube_native::{
             admission_progress::ApplicationProgress,
             desktop_stream::SasDispatcher,
             resources::{ResourceConfig, ResourceTable},
@@ -4175,7 +4175,7 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     use miocube_types::clipboard::ClipboardCapability;
-    use miopunch_native_probe::{
+    use miocube_native::{
         service_policy::ServiceRule, windows_service::user_bridge::VerifyingKey,
     };
 
@@ -4397,7 +4397,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[tokio::test]
     async fn standalone_recovery_export_encrypts_before_recording_export() {
-        use miopunch_native_probe::recovery_card::RecoveryCard;
+        use miocube_native::recovery_card::RecoveryCard;
 
         let base = std::env::temp_dir().join(format!(
             "miocube-nsh-standalone-recovery-{}",

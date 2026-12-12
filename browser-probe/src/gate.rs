@@ -44,7 +44,7 @@ struct GateState {
     relay_check_sequence: u64,
     #[cfg(feature = "rtc-probe")]
     rtc_qualifications: std::collections::BTreeMap<usize, RtcQualificationSource>,
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     rtc_cleanup_observers: usize,
 }
 
@@ -1921,7 +1921,7 @@ impl BrowserGate {
         })
     }
 
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     pub(super) fn rtc_status(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap();
         serde_json::json!({
@@ -1976,7 +1976,7 @@ impl BrowserGate {
         Self::replica_allowed_at(&self.0.lock().unwrap(), connection)
     }
 
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     pub(super) fn observe_rtc_cleanup(&self) -> CleanupObserver {
         self.0.lock().unwrap().rtc_cleanup_observers += 1;
         CleanupObserver(self.clone())
@@ -2010,9 +2010,9 @@ impl BrowserGate {
     }
 }
 
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 pub(super) struct CleanupObserver(BrowserGate);
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 impl Drop for CleanupObserver {
     fn drop(&mut self) {
         self.0.0.lock().unwrap().rtc_cleanup_observers -= 1;

@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use miopunch_native_probe::{
+use miocube_native::{
     device_operation::{DeviceAction, DeviceOperation},
     file_transfer::FileTaskStatus,
     forwarding::Protocol,
@@ -219,7 +219,7 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
     let source = root.path().join("member-file.bin");
     let bytes = b"independent member file\0\xff";
     std::fs::write(&source, bytes).unwrap();
-    let selection = miopunch_native_probe::native_client::FileSelection::open(&source)
+    let selection = miocube_native::native_client::FileSelection::open(&source)
         .await
         .unwrap();
     std::fs::rename(&source, root.path().join("selected-object.bin")).unwrap();
@@ -515,7 +515,7 @@ async fn only_the_configured_direct_contact_qualifies_the_first_native_member_pa
 
 #[tokio::test]
 async fn legacy_forward_enable_reopens_only_the_requested_protocol_and_targets() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         client_commands::{Command, dispatch},
         protocol_types::verifying_key_id,
     };
@@ -582,7 +582,7 @@ struct NativeStreamCut {
 impl NativeStreamCut {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     fn block_direct_tcp(&self) -> [PortBlackhole; 2] {
-        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
+        use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
 
         [&self.pair.consumer, &self.pair.provider].map(|node| {
             let port = node
@@ -601,7 +601,7 @@ impl NativeStreamCut {
     }
 
     async fn new() -> Self {
-        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
+        use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
         let relay = relay().await;
         let Pair {
             root,
@@ -629,7 +629,7 @@ impl NativeStreamCut {
             resources.maintenance.standby_member_limit = Some(0);
             resources.maintenance.contact_timeout_ms = 4_000;
             resources.path_selection.preference =
-                miopunch_native_probe::path_selection::PathPreference::PreferDirect;
+                miocube_native::path_selection::PathPreference::PreferDirect;
         };
         let provider_path = root.path().join("provider");
         update_saved_resources(&provider_path, configure).await;
@@ -931,7 +931,7 @@ fn replacement_on_selected_binding<'a>(
 
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 fn native_cut_namespace(case: &str) -> bool {
-    const CHILD: &str = "MIOPUNCH_NATIVE_CUT_NETNS";
+    const CHILD: &str = "MIOCUBE_NATIVE_CUT_NETNS";
     if std::env::var_os(CHILD).is_some() {
         return false;
     }

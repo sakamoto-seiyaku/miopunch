@@ -1,7 +1,7 @@
 //! Live transport revocation checks. Each fixture owns its relay and clients.
 use crate::common::{grant_member_forward, grant_member_service, spawn_local_relay_config};
 use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
-use miopunch_native_probe::{
+use miocube_native::{
     clipboard::{ClipboardError, Format},
     desktop_stream::{
         Codec, CtrlAltDelOutcome, DesktopStreamHost, Frame, HostSession, HostStreamItem,
@@ -439,7 +439,7 @@ async fn admitted_peer(
     owner: &NativeClient,
     root: &std::path::Path,
     name: &str,
-    resources: miopunch_native_probe::resources::ResourceConfig,
+    resources: miocube_native::resources::ResourceConfig,
 ) -> NativeClient {
     let invite = owner
         .issue_precode(service_policy::now() + 300, Some(1))
@@ -468,7 +468,7 @@ async fn wait_for(budget: Duration, description: &str, mut check: impl FnMut() -
 
 async fn new_owner(
     root: &std::path::Path,
-    resources: miopunch_native_probe::resources::ResourceConfig,
+    resources: miocube_native::resources::ResourceConfig,
 ) -> NativeClient {
     let owner =
         NativeClient::create_with_resources(root.join("owner"), Ipv4Addr::LOCALHOST, resources)

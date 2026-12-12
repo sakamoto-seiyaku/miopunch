@@ -24,7 +24,7 @@ use crate::endpoint::RelayStatus;
 
 mod actor;
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 pub use self::actor::verify_relay_send_route_does_not_substitute_other_active_relay;
 pub(crate) use self::actor::{
     Config as RelayActorConfig, HomeRelayWatch, RelayConnectionFailure, RelayConnectionState,
@@ -93,7 +93,7 @@ impl RelayTransport {
         }
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(crate) async fn test_relay_send_isolation(
         healthy_url: RelayUrl,
         tls_config: rustls::ClientConfig,

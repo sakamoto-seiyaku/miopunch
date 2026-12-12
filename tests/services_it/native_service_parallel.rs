@@ -1,6 +1,6 @@
 //! First business and late path completion through the production client.
 use super::*;
-use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
+use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
 
 #[tokio::test]
 async fn udp_first_reply_keeps_the_started_tcp_round() {

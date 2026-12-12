@@ -34,7 +34,7 @@ pub use activity::MemberRetention;
 use activity::{Activity, StandbyPool};
 mod bootstrap;
 pub(crate) mod building;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 pub(super) mod commit_fixture;
 pub(crate) mod physical;
 pub use physical::MemberPunching;
@@ -102,13 +102,13 @@ async fn confirm_member_path<T>(
     send: impl Future<Output = io::Result<()>>,
     receive: impl Future<Output = io::Result<Vec<u8>>>,
     commit: impl Future<Output = io::Result<T>>,
-    #[cfg(feature = "miopunch-test-hooks")] fixture: (&commit_fixture::Gate, &ControlExchange),
+    #[cfg(feature = "miocube-test-hooks")] fixture: (&commit_fixture::Gate, &ControlExchange),
 ) -> io::Result<T> {
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     let (gate, exchange) = fixture;
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     let mut hold = gate.take();
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     if let Some(hold) = &mut hold {
         hold.pause(
             commit_fixture::PathCommitPoint::BeforeConfirmation,
@@ -123,13 +123,13 @@ async fn confirm_member_path<T>(
             "unexpected member path confirmation",
         ));
     }
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     if let Some(hold) = &mut hold {
         hold.pause(commit_fixture::PathCommitPoint::AfterConfirmation, exchange)
             .await?;
     }
     let result = commit.await?;
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     if let Some(hold) = hold {
         hold.retained();
     }
@@ -671,7 +671,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Active construction peers in this endpoint's shared budget.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_building_peers(&self) -> Vec<EndpointId> {
         self.inner.fusion.building.active_peers()
@@ -708,7 +708,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Inject a changed local candidate into the actual endpoint watcher.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_add_external_addr(&self, address: std::net::SocketAddr) {
         self.inner.endpoint.inner.add_external_addr(address).await;
@@ -720,7 +720,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Observe a shared first dial without starting or joining it.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_member_dial_pending(&self, id: EndpointId) -> bool {
         self.inner
@@ -821,7 +821,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Synchronize two real candidates after they qualify at this test endpoint.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_coordinate_qualified_candidates(&self) {
         self.inner
@@ -833,7 +833,7 @@ impl MemberFusionEndpoint {
 
     /// Synchronize the next outgoing enhanced attempt after reserving its real slot.
     /// The returned flag confirms that the worker reached the barrier.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_coordinate_udp_reservation(
         &self,
@@ -846,7 +846,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Exercise explicit UDP rounds without initiating background rounds on this test endpoint.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_disable_background_udp(&self) {
         self.inner.fusion.udp_planner.test_disable_background();
@@ -854,7 +854,7 @@ impl MemberFusionEndpoint {
 
     /// Hold the existing transient path-identifier failure on one original.
     /// Count actual requests through the remote-state actor; no peer-global retry.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_hold_path_identifiers(
         &self,
@@ -876,7 +876,7 @@ impl MemberFusionEndpoint {
     }
 
     /// Apply the ordinary test path mask to an admitted fused original.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_limit_transport_paths(
         &self,
@@ -892,7 +892,7 @@ impl MemberFusionEndpoint {
 
     /// Hold a fixture path fault until its owner releases it. The composed
     /// production restrictions continue to apply after this fault is released.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_hold_transport_paths(
         &self,
@@ -915,7 +915,7 @@ impl MemberFusionEndpoint {
 
     /// Expose the test barriers for preferred qualification, release of READY,
     /// and the reverse candidate's first response, in that order.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_coordinate_stale_readiness(
         &self,
@@ -1432,7 +1432,7 @@ pub(super) struct Fusion {
     repair_contact: std::sync::OnceLock<RepairContact>,
     repair_exchange: std::sync::OnceLock<RepairExchange>,
     udp_planner: Arc<udp::Planner>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     qualification_gate: std::sync::OnceLock<Arc<QualificationGate>>,
 }
 
@@ -1650,7 +1650,7 @@ impl Fusion {
             shutdown: self.shutdown.clone(),
             retention: *self.retention.get().expect("bound retention policy"),
             handoff_timeout: *self.handoff_timeout.get().expect("bound setup timeout"),
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             qualification_gate: self.qualification_gate.get().cloned(),
         }
     }
@@ -1895,7 +1895,7 @@ impl MemberConnection {
     }
     /// Inspect the actual TCP reservation while the peer withholds its readiness reply.
     #[doc(hidden)]
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub fn test_tcp_reservation_held(&self, ipv6: bool) -> bool {
         self.0
             .path_candidates
@@ -1905,7 +1905,7 @@ impl MemberConnection {
 
     /// Hold the peer's next TCP readiness reply after the dialer has sent its request.
     #[doc(hidden)]
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub fn test_delay_tcp_ready(
         &self,
     ) -> (
@@ -1943,7 +1943,7 @@ impl MemberConnection {
     }
 
     /// Read an actual family's accepted observation during namespace acceptance.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_udp_plan_for_family(
         &self,
@@ -1966,7 +1966,7 @@ impl MemberConnection {
         repair_original(&self.0.connection, exchange, deadline, cancel).await
     }
     /// Exercise a delayed peer at the actual original-session repair boundary.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_open_repair_exchange(&self) -> io::Result<ControlExchange> {
         open_repair_exchange(&self.0.connection).await
@@ -2101,14 +2101,14 @@ impl MemberConnection {
     }
 
     /// Read the peer's advertisements received by this original QUIC client.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_remote_qnt_candidates(&self) -> io::Result<Vec<std::net::SocketAddr>> {
         self.0.connection.remote_qnt_candidates()
     }
 
     /// Count refused relay candidates after they release their validation slot.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_relay_candidate_failures(&self) -> usize {
         self.0.path_candidates.as_ref().map_or(0, |paths| {
@@ -2119,14 +2119,14 @@ impl MemberConnection {
     }
 
     /// Return the logical business and carrier counts during a real handoff fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_business_holders(&self) -> (usize, usize) {
         self.0.activity.test_business_holders()
     }
 
     /// Inspect the controller of an actual path on this original in a transport fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_congestion_state(&self, id: PathId) -> Option<Box<dyn super::Controller>> {
         self.0.connection.congestion_state(id)
@@ -2138,14 +2138,14 @@ impl MemberConnection {
     }
 
     /// Observe selection and retirement on this original connection in the transport lab.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_path_events(&self) -> super::PathEventStream {
         self.path_events()
     }
 
     /// Suppress incoming ACKs for exactly one candidate in a real QUIC fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_path_acks(
         &self,
@@ -2156,7 +2156,7 @@ impl MemberConnection {
     }
 
     /// Hold ACKs for this carrier from its first packet, including on replacement path IDs.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_custom_acks(
         &self,
@@ -2171,7 +2171,7 @@ impl MemberConnection {
     }
 
     /// Observe real application bytes on an exact path in an owned fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_observe_stream_receive(
         &self,
@@ -2182,14 +2182,14 @@ impl MemberConnection {
     }
 
     /// Read the original transport's off-path IPv4 QNT send gate in an owned fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_ipv4_nat_traversal_probes_paused(&self) -> bool {
         self.0.connection.ipv4_nat_traversal_probes_paused()
     }
 
     /// Read the original transport's per-family QNT send gate in an owned fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_nat_traversal_probes_paused(&self, family: iroh_relay::ObservationFamily) -> bool {
         self.0
@@ -2225,7 +2225,7 @@ impl MemberConnection {
     }
 
     /// Close this exact original in transportation and ownership fixtures.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_close(&self, error_code: u32, reason: &[u8]) {
         self.0.connection.close(error_code.into(), reason);

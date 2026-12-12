@@ -210,7 +210,7 @@ impl FamilyPlanning {
             key: {
                 let mut key = [0; 32];
                 self.connection
-                    .export_keying_material(&mut key, b"miopunch-nat-traversal-v1", &plan.round)
+                    .export_keying_material(&mut key, b"miocube-nat-traversal-v1", &plan.round)
                     .map_err(|_| invalid("enhanced UDP exporter unavailable"))?;
                 key
             },
@@ -615,7 +615,7 @@ impl FamilyPlanning {
                 }
                 Ok(())
             },
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             (self.connection.commit_gate(), stream),
         )
         .await?;

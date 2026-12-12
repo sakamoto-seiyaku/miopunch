@@ -12,10 +12,10 @@ use miocube_types::links::MemberPathKind;
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::desktop_input as input_values;
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::desktop_input as input_values;
+use miocube_native::desktop_input as input_values;
 
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::{
+use miocube_native::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         FileShareItem, FileShareItemOutcome, FileShareStatus, LinkThroughputFailure,
@@ -516,7 +516,7 @@ mod provider_acl {
         async fn run(
             &self,
             action: Action,
-        ) -> Result<(), miopunch_native_probe::native_client::ClientError> {
+        ) -> Result<(), miocube_native::native_client::ClientError> {
             NodeBackend::Service(&self.host)
                 .perform_virtual_network(&self.state, action)
                 .await
@@ -1466,7 +1466,7 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     assert!(
         matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
         Action::Join { invitation, alias, precode: false }
-            if invitation.as_str() == "miopunch://invite/example-join" && alias.is_empty())
+            if invitation.as_str() == "miocube://invite/example-join" && alias.is_empty())
     );
     core.commit();
     for _ in 0..2 {
@@ -1485,7 +1485,7 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
 #[cfg(feature = "host-runtime")]
 #[test]
 fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
-    use miopunch_native_probe::native_client::{ClientInvitation, EndpointId};
+    use miocube_native::native_client::{ClientInvitation, EndpointId};
 
     static WORKER: OnceLock<Worker> = OnceLock::new();
     static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
@@ -1817,7 +1817,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
     );
     let initial = Snapshot {
         stage: Stage::Ready,
-        code: "miopunch://invite/NEVER_EXPOSE_IN_DIAGNOSTICS".into(),
+        code: "miocube://invite/NEVER_EXPOSE_IN_DIAGNOSTICS".into(),
         devices: vec![
             node::Device {
                 id: links::tests::test_peer(0).to_string(),
@@ -2054,7 +2054,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     response_time: None,
                     failure: Some(MemberPingFailure {
                         stage: MemberPingStage::Response,
-                        reason: "timeout token=SECRET_XYZ Authorization: Bearer SPACED_SECRET miopunch://invite/LEAK".into(),
+                        reason: "timeout token=SECRET_XYZ Authorization: Bearer SPACED_SECRET miocube://invite/LEAK".into(),
                     }),
                 };
                 assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, 3, Some(current)));
@@ -2562,7 +2562,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
 
     let initial = Snapshot {
         stage: Stage::Ready,
-        code: "miopunch://invite/FILES_NEVER_LEAK".into(),
+        code: "miocube://invite/FILES_NEVER_LEAK".into(),
         devices: vec![
             node::Device {
                 id: local.to_string(),
@@ -2826,7 +2826,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
                         directory: false,
                         outcome: FileShareItemOutcome::InvalidSource {
                             detail:
-                                "open failed token=SECRET_FILE_TOK miopunch://invite/SECRET_INVITE"
+                                "open failed token=SECRET_FILE_TOK miocube://invite/SECRET_INVITE"
                                     .into(),
                         },
                     }],
@@ -3396,7 +3396,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
                             Format::FileSelection,
                         ],
                         last_error: Some(
-                            "clipboard fetch failed token=TOPSECRET miopunch://invite/LEAK".into(),
+                            "clipboard fetch failed token=TOPSECRET miocube://invite/LEAK".into(),
                         ),
                     },
                     vec![(peer_for_tick.clone(), true)],
@@ -4212,7 +4212,7 @@ fn desktop_input_reconcile_saved_draft_clears_unchanged_and_rebases_edited_draft
 #[cfg(feature = "host-runtime")]
 #[tokio::test]
 async fn external_share_timeout_preserves_existing_user_draft() {
-    use miopunch_native_probe::native_client::NativeClient;
+    use miocube_native::native_client::NativeClient;
     use node::backend::{FileController, NodeBackend};
 
     let dir = std::env::temp_dir().join(format!("miocube-ext-share-test-{}", std::process::id()));
@@ -4509,7 +4509,7 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
 #[test]
 fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload() {
     use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
-    use miopunch_native_probe::desktop_stream::ViewerPrefsStore;
+    use miocube_native::desktop_stream::ViewerPrefsStore;
 
     let dir =
         std::env::temp_dir().join(format!("miocube-host-mute-ui-test-{}", std::process::id()));
@@ -4594,7 +4594,7 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
 #[test]
 fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
     use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
-    use miopunch_native_probe::desktop_stream::ViewerPrefsStore;
+    use miocube_native::desktop_stream::ViewerPrefsStore;
 
     let dir = std::env::temp_dir().join(format!(
         "miocube-viewer-audio-ui-test-{}",
@@ -5027,7 +5027,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
     let mut standalone = Snapshot {
         stage: Stage::Ready,
         runtime_mode: node::RuntimeMode::Standalone,
-        code: "miopunch://invite/SECRET_MUST_NOT_LEAK_STANDALONE".into(),
+        code: "miocube://invite/SECRET_MUST_NOT_LEAK_STANDALONE".into(),
         ..Default::default()
     };
     standalone.links = links::Snapshot::from_test_parts(
@@ -5069,7 +5069,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
             agent_active: true,
             agent_session_id: Some(1),
         },
-        code: "miopunch://invite/SECRET_MUST_NOT_LEAK_SERVICE".into(),
+        code: "miocube://invite/SECRET_MUST_NOT_LEAK_SERVICE".into(),
         ..Default::default()
     };
     service.links.set_log_status(
@@ -5312,15 +5312,15 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
 #[test]
 fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings, ViewerPrefsPatch};
-    use miopunch_native_probe::desktop_stream::SasDispatcher;
-    use miopunch_native_probe::windows_service::AgentBridgeHub;
-    use miopunch_native_probe::windows_service::config::ServiceConfig;
-    use miopunch_native_probe::windows_service::leases::LeaseRegistry;
-    use miopunch_native_probe::windows_service::user_bridge::{
+    use miocube_native::desktop_stream::SasDispatcher;
+    use miocube_native::windows_service::AgentBridgeHub;
+    use miocube_native::windows_service::config::ServiceConfig;
+    use miocube_native::windows_service::leases::LeaseRegistry;
+    use miocube_native::windows_service::user_bridge::{
         ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
         UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
     };
-    use miopunch_native_probe::windows_service::user_protocol::{
+    use miocube_native::windows_service::user_protocol::{
         DesktopStreamHostStatusDto, MemberRoleDto, ServiceDeviceDto, ServiceNodeStage,
         ServiceRuntimeSnapshot, ServiceUiSnapshot, UserControlRequest, UserControlResponse,
         UserControlServerMessage,
@@ -5329,7 +5329,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use miopunch_native_probe::recovery_card::RecoveryCard;
+    use miocube_native::recovery_card::RecoveryCard;
 
     const PASSPHRASE: &str = "test recovery card passphrase";
     const REDACTED_LOG: &str = "link ready\n[redacted]\n";
@@ -5414,7 +5414,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                         assert_eq!(passphrase, PASSPHRASE);
                         let card_text = if self.return_plaintext.load(Ordering::Acquire) {
                             self.card.export_paper(
-                                miopunch_native_probe::recovery_card::PlaintextPaperConfirmation::Confirmed,
+                                miocube_native::recovery_card::PlaintextPaperConfirmation::Confirmed,
                             ).to_string()
                         } else {
                             self.card.export_encrypted(&passphrase).unwrap()
@@ -5451,7 +5451,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     impl UserViewerSessionOpener for NoopViewerOpener {
         fn open<'a>(
             &'a self,
-            _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
+            _peer: miocube_native::windows_service::user_bridge::VerifyingKey,
             _settings: StreamSettings,
         ) -> Pin<
             Box<
@@ -5762,9 +5762,9 @@ fn qr_invitation_round_trips_into_a_normalized_join_link() {
     let decoded = decode_qr(size as usize, size as usize, &gray).unwrap();
     assert_eq!(decoded, link);
     let normalized = normalize_link(&decoded);
-    assert_eq!(normalized, "miopunch://invite/example");
+    assert_eq!(normalized, "miocube://invite/example");
     assert!(valid_link(&normalized));
-    assert!(valid_link(&normalize_link("miopunch://pair/example")));
+    assert!(valid_link(&normalize_link("miocube://pair/example")));
     assert!(!valid_link("https://example.com/"));
 }
 
@@ -5808,7 +5808,7 @@ fn android_recovery_staging_paths_are_unique_and_cleanup_removes_stale_plaintext
 #[cfg(feature = "host-runtime")]
 #[tokio::test]
 async fn android_document_result_commits_only_a_delivered_card_from_the_current_runtime() {
-    use miopunch_native_probe::{native_client::NativeClient, recovery_card::RecoveryCard};
+    use miocube_native::{native_client::NativeClient, recovery_card::RecoveryCard};
     use recovery_document::{Document, SaveSlot};
     use std::net::Ipv4Addr;
 
@@ -5902,15 +5902,15 @@ async fn android_document_result_commits_only_a_delivered_card_from_the_current_
 #[test]
 fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_errors() {
     use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings};
-    use miopunch_native_probe::desktop_stream::SasDispatcher;
-    use miopunch_native_probe::windows_service::AgentBridgeHub;
-    use miopunch_native_probe::windows_service::config::ServiceConfig;
-    use miopunch_native_probe::windows_service::leases::LeaseRegistry;
-    use miopunch_native_probe::windows_service::user_bridge::{
+    use miocube_native::desktop_stream::SasDispatcher;
+    use miocube_native::windows_service::AgentBridgeHub;
+    use miocube_native::windows_service::config::ServiceConfig;
+    use miocube_native::windows_service::leases::LeaseRegistry;
+    use miocube_native::windows_service::user_bridge::{
         ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
         UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
     };
-    use miopunch_native_probe::windows_service::user_protocol::{
+    use miocube_native::windows_service::user_protocol::{
         MemberRoleDto, ServiceDeviceDto, ServiceNodeStage, ServiceRuntimeSnapshot,
         ServiceUiSnapshot, UserControlRequest, UserControlResponse, UserControlServerMessage,
     };
@@ -5985,7 +5985,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     impl UserViewerSessionOpener for NoopViewerOpener {
         fn open<'a>(
             &'a self,
-            _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
+            _peer: miocube_native::windows_service::user_bridge::VerifyingKey,
             _settings: StreamSettings,
         ) -> Pin<
             Box<

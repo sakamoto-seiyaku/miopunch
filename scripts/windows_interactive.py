@@ -20,7 +20,7 @@ def quote(value):
 
 def run_task(output, root, pythonw, arguments, controller_sha256):
     output=Path(output)
-    name='miopunch-m121-'+uuid.uuid4().hex
+    name='miocube-m121-'+uuid.uuid4().hex
     body=r'''$ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 $scheduler=New-Object -ComObject Schedule.Service

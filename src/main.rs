@@ -22,14 +22,14 @@ use p2panda_net::{AddressBook, Endpoint as PandaEndpoint};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use miopunch_native_probe::native_network::{NativeNetwork, NodeStatus, prefer_product_cipher};
-use miopunch_native_probe::tcp_transport;
+use miocube_native::native_network::{NativeNetwork, NodeStatus, prefer_product_cipher};
+use miocube_native::tcp_transport;
 use tcp_transport::{TcpOnly, TcpTransport, Traffic};
 
-const PROBE_ALPN: &[u8] = b"miopunch/probe/1";
+const PROBE_ALPN: &[u8] = b"miocube/probe/1";
 const PING: &[u8] = b"PING";
 const PONG: &[u8] = b"PONG";
-const USAGE: &str = "usage: miopunch-native-probe network create|status|resources DATA_DIR | network join DATA_DIR INVITATION_FILE | network backup|restore SOURCE_DIR TARGET_DIR | network session|maintain DATA_DIR [BIND_IPV4] | network resources-import|resources-update DATA_DIR JSON_FILE | network run DATA_DIR [BIND_IPV4] | identity DATA_DIR | serve raw|wrapped|tcp DATA_DIR [BIND_IPV4] | send raw|wrapped|tcp DATA_DIR TARGET_ID TARGET_ADDR [BIND_IPV4]";
+const USAGE: &str = "usage: miocube-native network create|status|resources DATA_DIR | network join DATA_DIR INVITATION_FILE | network backup|restore SOURCE_DIR TARGET_DIR | network session|maintain DATA_DIR [BIND_IPV4] | network resources-import|resources-update DATA_DIR JSON_FILE | network run DATA_DIR [BIND_IPV4] | identity DATA_DIR | serve raw|wrapped|tcp DATA_DIR [BIND_IPV4] | send raw|wrapped|tcp DATA_DIR TARGET_ID TARGET_ADDR [BIND_IPV4]";
 
 fn print_network_status(status: &NodeStatus) {
     println!("NETWORK {} {}", status.anchor.root, status.anchor.genesis);
@@ -383,7 +383,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             #[cfg(windows)]
             let mut interrupt = tokio::signal::windows::ctrl_c()?;
             let client =
-                miopunch_native_probe::native_client::NativeClient::open(data_dir, bind_ip)
+                miocube_native::native_client::NativeClient::open(data_dir, bind_ip)
                     .await
                     .map_err(std::io::Error::other)?;
             let contact = client.address();

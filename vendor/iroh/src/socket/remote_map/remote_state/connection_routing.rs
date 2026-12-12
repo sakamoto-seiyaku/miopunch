@@ -470,7 +470,7 @@ impl RoutingDecision {
         if self.mode.is_member() || selected_for_conn.is_some() {
             if self.mode.is_member()
                 && self.current_id != selected_for_conn
-                && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+                && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
             {
                 eprintln!(
                     "PEER_IPV6 member-selected stable_id={} before={:?} after={selected_for_conn:?} binding={:?}",

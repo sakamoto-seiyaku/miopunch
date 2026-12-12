@@ -33,7 +33,7 @@
 > **薄钩子体量基线**：以 `vendor-upstream`（`055ab0b6`）为基线，`b5aac07a` 实测共修改 **29 个上游原文件**（27 个 `.rs` 源码文件 + `Cargo.toml` + `Cargo.toml.orig`），合计 **`+4,594 / -2,023`** 行；即使整体扣除 `src/socket/transports/relay.rs` 与 `src/socket/transports/relay/actor.rs`，其余 27 个文件仍有 **`+3,660 / -1,789`** 行，**尚未达到**蓝图分册 02 设定的 `< 1,100` 行薄钩子目标（该版本的周期 QAD 调度尚在原文件中，R8-W6 拆分见下文；路由注册、路径状态等仍待收敛）。以下完整登记全部 29 个修改的上游原文件：
 
 - **清单与打包（2 个原文件）**：
-  - `Cargo.toml`（`+2 / -4`）、`Cargo.toml.orig`（`+2 / -3`）：两份清单均将 `[lib] crate-type` 收敛为 `["lib"]`（避免 Windows 调试构建超出 PE 导出序号上限）并增加 `miopunch-test-hooks` 特性（转发至 `netwatch` / `noq`）；`Cargo.toml.orig` 并非未修改的上游原件。
+  - `Cargo.toml`（`+2 / -4`）、`Cargo.toml.orig`（`+2 / -3`）：两份清单均将 `[lib] crate-type` 收敛为 `["lib"]`（避免 Windows 调试构建超出 PE 导出序号上限）并增加 `miocube-test-hooks` 特性（转发至 `netwatch` / `noq`）；`Cargo.toml.orig` 并非未修改的上游原件。
 - **Crate 根导出、Portmapper 与 TLS（4 个原文件）**：
   - `src/lib.rs`（`+22 / -0`）：重导出 `netwatch::AddressScope`、`pub mod address_scope` 统一三层地址作用域与测试验证钩子。
   - `src/portmapper.rs`（`+22 / -2`）：增加 `PortmapperConfig::NatPmp` 仅 UDP NAT-PMP 模式、`Client: Clone` 及受限关闭等待 `Client::deactivate_and_wait`。

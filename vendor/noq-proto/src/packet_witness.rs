@@ -24,9 +24,9 @@ static RECORDS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 static LOST: AtomicUsize = AtomicUsize::new(0);
 static TRACE_PEER_IPV6: OnceLock<bool> = OnceLock::new();
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 static TRACE_STREAM_PATHS: OnceLock<bool> = OnceLock::new();
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 static TRACE_PATH_RTT: OnceLock<bool> = OnceLock::new();
 thread_local! {
     static CONNECTION: Cell<Option<usize>> = const { Cell::new(None) };
@@ -94,8 +94,8 @@ pub struct ConnectionScope {
 }
 pub fn enter_connection(stable: usize) -> ConnectionScope {
     let active = enabled()
-        || *TRACE_PEER_IPV6.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some());
-    #[cfg(feature = "miopunch-test-hooks")]
+        || *TRACE_PEER_IPV6.get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some());
+    #[cfg(feature = "miocube-test-hooks")]
     let active = active || stream_path_trace_enabled();
     let previous = if active {
         CONNECTION.with(|v| v.replace(Some(stable)))
@@ -113,19 +113,19 @@ pub(crate) fn connection_stable_id() -> Option<usize> {
     CONNECTION.with(Cell::get)
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 fn stream_path_trace_enabled() -> bool {
-    *TRACE_STREAM_PATHS.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_STREAM_PATHS").is_some())
+    *TRACE_STREAM_PATHS.get_or_init(|| std::env::var_os("MIOCUBE_TRACE_STREAM_PATHS").is_some())
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 pub(crate) fn path_rtt_trace_enabled() -> bool {
     stream_path_trace_enabled()
-        && *TRACE_PATH_RTT.get_or_init(|| std::env::var_os("MIOPUNCH_TRACE_PATH_RTT").is_some())
+        && *TRACE_PATH_RTT.get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PATH_RTT").is_some())
 }
 
 /// Observe offsets and paths at real STREAM frame boundaries without retaining payload.
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 pub(crate) fn trace_stream_path(
     direction: &str,
     stream: crate::StreamId,
@@ -142,7 +142,7 @@ pub(crate) fn trace_stream_path(
     }
 }
 /// Attribute a real off-path challenge to its encoding QUIC connection.
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 pub(crate) fn trace_traversal_probe(
     source: &'static str,
     path: crate::PathId,

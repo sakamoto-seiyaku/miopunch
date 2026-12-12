@@ -328,7 +328,7 @@ impl IpSender {
         self.config.is_valid_default_addr(src, *dst)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn test_force_ttl_unavailable(&self) {
         self.socket.test_force_ttl_unavailable();
     }

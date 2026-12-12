@@ -1,5 +1,5 @@
 [package]
-name = "miopunch-browser-probe"
+name = "miocube-browser"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
@@ -9,7 +9,7 @@ publish = false
 rtc-probe = ["miocube-core/rtc-probe", "web-sys/RtcSessionDescriptionInit"]
 probe-demo = []
 member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
-miopunch-test-hooks = ["miocube-core/miopunch-test-hooks"]
+miocube-test-hooks = ["miocube-core/miocube-test-hooks"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -54,4 +54,4 @@ send_wrapper = { version = "0.6.0", features = ["futures"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 # Browser unit tests do not propagate cfg(test) to the core dependency.
-miocube-core = { path = "../crates/miocube-core", features = ["miopunch-test-hooks"] }
+miocube-core = { path = "../crates/miocube-core", features = ["miocube-test-hooks"] }

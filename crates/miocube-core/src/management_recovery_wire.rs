@@ -21,11 +21,11 @@ use crate::{
     service_protocol::ManagementRecords,
 };
 
-pub const RECOVERY_ALPN: &[u8] = b"miopunch/management-recovery/1";
-pub const DOMAIN: &[u8] = b"miopunch/genesis-recovery/v1\0";
+pub const RECOVERY_ALPN: &[u8] = b"miocube/management-recovery/1";
+pub const DOMAIN: &[u8] = b"miocube/genesis-recovery/v1\0";
 // Single-page recovery is a CBOR pair. This distinct first frame announces
 // the shared cursor exchange; its recovery-specific metadata follows the last ACK.
-const PAGED: &[u8] = b"miopunch/recovery-history/pages/1";
+const PAGED: &[u8] = b"miocube/recovery-history/pages/1";
 
 pub fn history_binding(
     anchor: NetworkAnchor,

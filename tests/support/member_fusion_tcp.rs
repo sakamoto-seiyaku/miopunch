@@ -19,7 +19,7 @@ use iroh::{
     },
 };
 use iroh_base::CustomAddr;
-use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
+use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
 use n0_watcher::{Direct, Watchable};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{self, Instant};
@@ -704,7 +704,7 @@ impl iroh::endpoint::MemberDirectPaths for TcpAnnouncementAdmission {
 
 #[tokio::test]
 async fn stream_credit_backpressure_keeps_later_tcp_announcements_live() {
-    const ALPN: &[u8] = b"miopunch/tcp-announcement-backpressure/1";
+    const ALPN: &[u8] = b"miocube/tcp-announcement-backpressure/1";
     let secrets = [iroh::SecretKey::generate(), iroh::SecretKey::generate()];
     let announced = Watchable::new(Vec::new());
     let real = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));

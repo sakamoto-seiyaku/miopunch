@@ -35,7 +35,7 @@ test('strict replica journal preserves CAS, receipts, legacy baselines and lease
       const check = (value, message) => { if (!value) throw new Error(message); };
       const rejects = async work => { try { await work(); } catch { return; } throw new Error('expected rejection'); };
       const database = () => new Promise((resolve, reject) => {
-        const open = indexedDB.open('miopunch-browser-network', 1);
+        const open = indexedDB.open('miocube-browser-network', 1);
         open.onsuccess = () => resolve(open.result);
         open.onerror = reject;
       });

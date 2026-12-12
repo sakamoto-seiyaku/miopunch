@@ -107,7 +107,7 @@ mod stats;
 pub use stats::{ConnectionStats, FrameStats, PathAcknowledgment, PathStats, UdpStats};
 
 mod streams;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 pub use streams::SendStreamFlowState;
 #[cfg(fuzzing)]
 pub use streams::StreamsState;
@@ -2173,7 +2173,7 @@ impl Connection {
             builder.write_frame(frame::PathChallenge(token), stats);
             let ip_port = (network_path.remote.ip(), network_path.remote.port());
             self.n0_nat_traversal.mark_probe_sent(ip_port, token);
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             crate::packet_witness::trace_traversal_probe(
                 "reciprocal",
                 path_id,
@@ -2264,10 +2264,10 @@ impl Connection {
 
         trace!(dst = ?remote, len = buf.len(), "sending off-path NAT probe");
         let destination: SocketAddr = remote.into();
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         crate::packet_witness::trace_traversal_probe("scheduled", path_id, destination, cid);
         if destination.ip().to_canonical().is_ipv6()
-            && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+            && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
         {
             eprintln!(
                 "PEER_IPV6 qnt-probe-encoded stable_id={:?} side={:?} path_id={path_id} target={destination} bytes={size}",
@@ -3095,7 +3095,7 @@ impl Connection {
         ack: frame::Ack,
         ingress: Option<(PathId, FourTuple)>,
     ) -> Result<(), TransportError> {
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if self
             .miocube
             .suppressed_path_acks
@@ -3131,7 +3131,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].for_path(path).next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let mut recorded_send = false;
         // `Some(pn)` if this ACK raised `largest_acked_packet_pn`.
         let new_largest_pn = {
@@ -3146,7 +3146,7 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_send_time = info.time_sent;
-                    #[cfg(feature = "miopunch-test-hooks")]
+                    #[cfg(feature = "miocube-test-hooks")]
                     {
                         recorded_send = true;
                     }
@@ -3261,13 +3261,13 @@ impl Connection {
                     .largest_acked_packet_send_time,
             );
 
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             let reported_delay_us = ack.delay << self.peer_params.ack_delay_exponent.0;
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
             path_data.rtt.update(ack_delay, rtt);
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             if space == SpaceId::Data && crate::packet_witness::path_rtt_trace_enabled() {
                 eprintln!(
                     "PATH_RTT stable={:?} path={path} pn={} raw_us={} ack_delay_us={} min_us={} smoothed_us={} ingress={:?} reported_delay_us={reported_delay_us} recorded_send={recorded_send} binding={:?}",
@@ -5348,7 +5348,7 @@ impl Connection {
                 }
                 Frame::Stream(f) => {
                     trace!(id = %f.id, offset = f.offset, len = f.data.len(), fin = f.fin, "got frame STREAM");
-                    #[cfg(feature = "miopunch-test-hooks")]
+                    #[cfg(feature = "miocube-test-hooks")]
                     crate::packet_witness::trace_stream_path(
                         "rx",
                         f.id,
@@ -5447,7 +5447,7 @@ impl Connection {
                 }
                 Frame::PathChallenge(challenge) => {
                     if network_path.remote.ip().to_canonical().is_ipv6()
-                        && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+                        && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
                     {
                         eprintln!(
                             "PEER_IPV6 path-challenge-received stable_id={:?} side={:?} path_id={path_id} binding={network_path:?}",
@@ -5487,7 +5487,7 @@ impl Connection {
                         .n0_nat_traversal
                         .handle_path_response(network_path, response.0);
                     if network_path.remote.ip().to_canonical().is_ipv6()
-                        && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+                        && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
                     {
                         eprintln!(
                             "PEER_IPV6 path-response-received stable_id={:?} side={:?} path_id={path_id} qnt_matched={qnt_matched} binding={network_path:?}",
@@ -6211,7 +6211,7 @@ impl Connection {
         {
             let result = self.open_path_ensure(network_path, PathStatus::Backup, now);
             if network_path.remote().ip().to_canonical().is_ipv6()
-                && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+                && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
             {
                 eprintln!(
                     "PEER_IPV6 qnt-path-open stable_id={:?} binding={network_path:?} result={result:?}",
@@ -7801,7 +7801,7 @@ impl Connection {
     }
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 enum TestAckTarget {
     Id(PathId),
     Remote(SocketAddr),

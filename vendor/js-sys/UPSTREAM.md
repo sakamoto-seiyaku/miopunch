@@ -8,7 +8,7 @@ and default executor are retained.
 ## Local patches (`055ab0b6..b5aac07a`)
 
 - **Browser cooperative executor (`src/futures/mod.rs` `+11 / -2`,
-  `src/futures/browser_queue.rs` `+152 / -0`)**: `miopunch-browser-probe`
+  `src/futures/browser_queue.rs` `+152 / -0`)**: `miocube-browser`
   selects `miocube-browser-executor` for its browser WASM graph.
   `wasm-bindgen-futures` re-exports this crate's executor, so direct spawns and
   Rust futures exported as JavaScript promises share the same ready queue.

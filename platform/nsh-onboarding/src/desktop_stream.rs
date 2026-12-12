@@ -1133,7 +1133,7 @@ mod windows {
     };
 
     use miocube_types::desktop_stream::IssueTime;
-    use miopunch_native_probe::{
+    use miocube_native::{
         desktop_stream::{
             PlaybackStatus, ViewerCommand, ViewerPrefsStore, WindowsMedia, recover_display_modes,
             recover_host_audio_mute, stream_issue_from_error,

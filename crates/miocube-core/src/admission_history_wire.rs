@@ -24,7 +24,7 @@ const OFFER: ControlMessageFormat = ControlMessageFormat::LengthPrefixed16 { max
 const CURSOR: ControlMessageFormat = ControlMessageFormat::Fixed { length: 40 };
 const OFFSET: ControlMessageFormat = ControlMessageFormat::Fixed { length: 8 };
 const TARGET_RECORDS: usize = 128;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 pub const TEST_TARGET_RECORDS: usize = TARGET_RECORDS;
 pub(crate) const TARGET_BYTES: usize = 1024 * 1024;
@@ -61,7 +61,7 @@ struct Prefix(blake3::Hasher);
 impl Default for Prefix {
     fn default() -> Self {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"miopunch/admission-history-prefix/1\0");
+        hash.update(b"miocube/admission-history-prefix/1\0");
         Self(hash)
     }
 }
@@ -166,7 +166,7 @@ impl HistoryCheckpoint {
         });
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_prepared_count(&self) -> Option<usize> {
         self.prepared.lock().unwrap().as_ref().map(|prepared| prepared.count)
@@ -433,7 +433,7 @@ fn invalid() -> io::Error {
     )
 }
 
-#[cfg(any(test, feature = "miopunch-test-hooks"))]
+#[cfg(any(test, feature = "miocube-test-hooks"))]
 #[doc(hidden)]
 pub mod test_fixtures {
     use super::*;

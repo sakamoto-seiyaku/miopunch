@@ -12,18 +12,18 @@ use std::time::Duration;
 
 use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
-use miopunch_native_probe::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
-use miopunch_native_probe::management_auth::ManagementExtension;
-use miopunch_native_probe::manual_admission::{
+use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
+use miocube_native::management_auth::ManagementExtension;
+use miocube_native::manual_admission::{
     AdmissionStage, ManualAdmissionError, ManualExchange,
 };
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::native_network::NativeNetwork;
 use p2panda_auth::Access;
 use p2panda_auth::GroupsExtensionArgs;
 use p2panda_auth::group::{GroupAction, GroupMember};
 use p2panda_core::{Header, SigningKey};
 
-const BUSINESS: &[u8] = b"miopunch/manual-admission-business/1";
+const BUSINESS: &[u8] = b"miocube/manual-admission-business/1";
 
 #[tokio::test]
 async fn restricted_admission_delivery_uses_original_incoming_deadline() {
@@ -531,7 +531,7 @@ async fn actual_tls_contact_must_match_the_invitation_pin() {
 }
 
 fn request_wire(
-    invitation: miopunch_native_probe::manual_admission::ManualInvitation,
+    invitation: miocube_native::manual_admission::ManualInvitation,
     request_id: [u8; 16],
     claimed: p2panda_core::VerifyingKey,
 ) -> Vec<u8> {
@@ -682,7 +682,7 @@ async fn record_relay_leg(
 
 #[tokio::test]
 async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approved_result() {
-    use miopunch_native_probe::resources::{Resource, ResourceUse};
+    use miocube_native::resources::{Resource, ResourceUse};
 
     let (relay, _, _) = crate::common::spawn_local_relay_config(false).await;
     let (relay_url, capture, observer) = observe_relay(relay.http_addr().unwrap()).await;
@@ -1094,7 +1094,7 @@ async fn authenticated_contact_cannot_make_a_corrupt_signature_durable_membershi
     // corrupt its signature before sending it on the genuine approved TLS
     // contact. The receiving node must not trust transport authentication as
     // a substitute for the signed authorization verifier.
-    let fixture = miopunch_native_probe::management_store::ManagementStore::open(
+    let fixture = miocube_native::management_store::ManagementStore::open(
         admin_path.join("management.sqlite"),
         anchor,
     )
@@ -1172,7 +1172,7 @@ async fn another_authenticated_request_for_an_existing_member_reuses_its_valid_g
     assert_eq!(received.unwrap(), AdmissionStage::AwaitingApproval);
     let request = admin.manual_requests().await.unwrap().pop().unwrap();
     let original = admin.approve_manual_admission(&request).await.unwrap();
-    let other_request = miopunch_native_probe::manual_admission::AdmissionRequest {
+    let other_request = miocube_native::manual_admission::AdmissionRequest {
         applicant: request.applicant,
         request_id: [36; 16],
     };
@@ -1218,16 +1218,16 @@ fn approval_commit_checkpoint_worker() {
     let descriptor: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let anchor = miopunch_native_probe::management_auth::NetworkAnchor {
+        let anchor = miocube_native::management_auth::NetworkAnchor {
             root: descriptor["root"].as_str().unwrap().parse().unwrap(),
             genesis: descriptor["genesis"].as_str().unwrap().parse().unwrap(),
         };
-        let request = miopunch_native_probe::manual_admission::AdmissionRequest {
+        let request = miocube_native::manual_admission::AdmissionRequest {
             applicant: descriptor["applicant"].as_str().unwrap().parse().unwrap(),
             request_id: hex::decode(descriptor["request_id"].as_str().unwrap()).unwrap().try_into().unwrap(),
         };
-        let record = miopunch_native_probe::management_store::ManagementRecord::new(hex::decode(descriptor["header"].as_str().unwrap()).unwrap(), None);
-        let store = miopunch_native_probe::management_store::ManagementStore::open(descriptor["database"].as_str().unwrap(), anchor).await.unwrap();
+        let record = miocube_native::management_store::ManagementRecord::new(hex::decode(descriptor["header"].as_str().unwrap()).unwrap(), None);
+        let store = miocube_native::management_store::ManagementStore::open(descriptor["database"].as_str().unwrap(), anchor).await.unwrap();
         // The actual shared approval transaction commits its signed Add and
         // delivery result together, exactly as in the production node path.
         store.save_admission_approval(&request, &record).await.unwrap();
@@ -1272,7 +1272,7 @@ async fn approval_checkpoint_case(reopen_before_decision: bool) {
     ));
     assert_eq!(received.unwrap(), AdmissionStage::AwaitingApproval);
     let first = admin.manual_requests().await.unwrap().pop().unwrap();
-    let second = miopunch_native_probe::manual_admission::AdmissionRequest {
+    let second = miocube_native::manual_admission::AdmissionRequest {
         applicant: first.applicant,
         request_id: [43; 16],
     };

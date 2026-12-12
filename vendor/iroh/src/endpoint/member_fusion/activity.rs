@@ -97,7 +97,7 @@ impl Activity {
         *self.path_activity.borrow()
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(super) fn test_business_holders(&self) -> (usize, usize) {
         let state = self.state.lock().expect("member activity lock");
         let carriers = state.holders - state.channels.len()

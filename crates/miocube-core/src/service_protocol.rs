@@ -56,7 +56,7 @@ pub struct ServiceBundle {
 
 // Keep the original JSON response whenever it fits. Only histories that the
 // old wire could not deliver switch to the verified, resumable page exchange.
-const GUEST_PAGES: &[u8] = b"miopunch/guest-history/pages/1";
+const GUEST_PAGES: &[u8] = b"miocube/guest-history/pages/1";
 const GUEST_FRAME: iroh::endpoint::ControlMessageFormat =
     iroh::endpoint::ControlMessageFormat::LengthPrefixed32 {
         maximum: MAX_BUNDLE_BYTES,
@@ -767,7 +767,7 @@ impl ServiceBundle {
 }
 
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 pub const TEST_MAX_BUNDLE_BYTES: usize = MAX_BUNDLE_BYTES;
 
@@ -804,7 +804,7 @@ fn rejected() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "invalid service history")
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 pub fn test_continuing_page(sync: MemberSync) -> Vec<u8> {
     serde_json::to_vec(&MemberSyncWire::Page {

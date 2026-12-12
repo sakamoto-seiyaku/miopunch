@@ -13,19 +13,19 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use iroh_base::SecretKey;
 use iroh_base::TransportAddr;
-use miopunch_native_probe::admission_gate::{
+use miocube_native::admission_gate::{
     ADMISSION_REQUEST_ALPN, AdmissionGate, CONTROL_ALPN, ProtocolScope,
 };
-use miopunch_native_probe::admission_proof::{
+use miocube_native::admission_proof::{
     AdmissionScope, AdmissionSecret, ProofError, prove_server,
 };
-use miopunch_native_probe::genesis_recovery::RECOVERY_ALPN;
-use miopunch_native_probe::member_bootstrap::MEMBER_BOOTSTRAP_ALPN;
-use miopunch_native_probe::nat_mapping::{
+use miocube_native::genesis_recovery::RECOVERY_ALPN;
+use miocube_native::member_bootstrap::MEMBER_BOOTSTRAP_ALPN;
+use miocube_native::nat_mapping::{
     MappingPattern, NodeProbeBudget, choose_regular_pair, choose_single_sequential,
 };
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::tcp_transport::{TcpOnly, TcpTransport, Traffic as TcpTraffic};
+use miocube_native::native_network::NativeNetwork;
+use miocube_native::tcp_transport::{TcpOnly, TcpTransport, Traffic as TcpTraffic};
 use p2panda_core::Hash;
 use p2panda_core::SigningKey;
 use p2panda_net::iroh_endpoint::IrohConfig;
@@ -36,7 +36,7 @@ const SECRET: [u8; 32] = [42; 32];
 const DISCOVERY: &[u8] = b"p2panda/confidential_discovery/v1";
 const GOSSIP: &[u8] = b"/iroh-gossip/1";
 const LOG_SYNC: &[u8] = b"p2panda/log_sync/v1";
-const BUSINESS: &[u8] = b"miopunch/test-business/1";
+const BUSINESS: &[u8] = b"miocube/test-business/1";
 
 fn mixed(protocol: &[u8]) -> Vec<u8> {
     let mut bytes = protocol.to_vec();
@@ -829,7 +829,7 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
                 .secret_key(server_key)
                 .alpns(vec![
                     BUSINESS.to_vec(),
-                    miopunch_native_probe::admission_gate::CONTROL_ALPN.to_vec(),
+                    miocube_native::admission_gate::CONTROL_ALPN.to_vec(),
                 ])
                 .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .unwrap()
@@ -866,7 +866,7 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
     assert!(out.is_err() && incoming.is_err());
     let (out, incoming) = tokio::time::timeout(Duration::from_secs(9), async {
         tokio::join!(
-            client.connect_control(target, miopunch_native_probe::admission_gate::CONTROL_ALPN),
+            client.connect_control(target, miocube_native::admission_gate::CONTROL_ALPN),
             async {
                 server
                     .accept()

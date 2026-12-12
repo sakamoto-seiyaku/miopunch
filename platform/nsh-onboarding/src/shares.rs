@@ -22,9 +22,9 @@ use miocube_types::{
     },
 };
 #[cfg(all(any(not(target_os = "android"), test), feature = "host-runtime"))]
-use miopunch_native_probe::native_client::{ClientError, FileShareItem};
+use miocube_native::native_client::{ClientError, FileShareItem};
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::{
+use miocube_native::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{FileReceiveFolder, FileShareItemOutcome, FileShareStatus},
 };
@@ -1841,7 +1841,7 @@ mod tests {
     fn open_saved_error_sanitizes_secrets() {
         let formatted = format_open_saved_error(
             false,
-            "open failed token=SECRET_TOK miopunch://invite/SECRET_URI",
+            "open failed token=SECRET_TOK miocube://invite/SECRET_URI",
         );
         assert!(formatted.starts_with("无法打开文件："));
         assert!(!formatted.contains("SECRET_TOK"));

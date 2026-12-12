@@ -549,7 +549,7 @@ impl<'conn> Path<'conn> {
     }
 
     /// Queue a fixture PING without changing ACK routing or path preference.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_ping(&self) -> std::io::Result<()> {
         self.data

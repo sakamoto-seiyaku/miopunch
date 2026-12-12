@@ -23,11 +23,11 @@ use iroh::{
         MemberFusionAdmission, PortmapperConfig, presets,
     },
 };
-use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
+use miocube_native::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
 use netwatch::interfaces::{IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net};
 
-const SHARED_ALPN: &[u8] = b"test/miopunch-265-member/1";
-const DEDICATED_ALPN: &[u8] = b"test/miopunch-265-dedicated/1";
+const SHARED_ALPN: &[u8] = b"test/miocube-265-member/1";
+const DEDICATED_ALPN: &[u8] = b"test/miocube-265-dedicated/1";
 
 fn make_iface(
     name: &str,
@@ -55,15 +55,15 @@ fn make_iface(
 fn unified_address_scope_classifies_tunnels_bridges_and_forbids_non_advertisable_ips() {
     // 1. Unified type re-exported from root crate matches iroh::AddressScope.
     assert_eq!(
-        miopunch_native_probe::AddressScope::PrivateLan.as_str(),
+        miocube_native::AddressScope::PrivateLan.as_str(),
         "private-lan"
     );
     assert_eq!(
-        miopunch_native_probe::AddressScope::Public.as_str(),
+        miocube_native::AddressScope::Public.as_str(),
         "public"
     );
     assert_eq!(
-        miopunch_native_probe::AddressScope::Overlay.as_str(),
+        miocube_native::AddressScope::Overlay.as_str(),
         "overlay"
     );
 

@@ -13,7 +13,7 @@ use iroh_relay::{
     client::{relay_diagnostic, relay_diagnostics_enabled},
 };
 use n0_watcher::Watcher as _;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
@@ -193,9 +193,9 @@ pub(super) struct Planner {
     analyzer: [Mutex<Analyzer>; 2],
     slot: Arc<Slot>,
     slots: Mutex<std::collections::HashMap<crate::socket::binding_scope::BindingScope, Arc<Slot>>>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     reservation_barrier: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<AtomicBool>)>>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     background_disabled: AtomicBool,
 }
 
@@ -205,9 +205,9 @@ impl Default for Planner {
             analyzer: std::array::from_fn(|_| Mutex::new(Analyzer::new(StdInstant::now()))),
             slot: Arc::default(),
             slots: Mutex::default(),
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             reservation_barrier: Mutex::default(),
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             background_disabled: AtomicBool::new(false),
         }
     }
@@ -239,7 +239,7 @@ impl Planner {
             .clone()
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn test_coordinate_reservation(
         &self,
         barrier: Arc<tokio::sync::Barrier>,
@@ -252,7 +252,7 @@ impl Planner {
         reached
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn test_disable_background(&self) {
         self.background_disabled.store(true, Ordering::Release);
     }
@@ -346,7 +346,7 @@ impl Planning {
     pub(super) fn current(&self) -> Option<MemberUdpPlan> {
         self.families.iter().find_map(|planning| planning.current())
     }
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn current_family(
         &self,
         family: iroh_relay::ObservationFamily,
@@ -561,7 +561,7 @@ impl FamilyPlanning {
             let idle_since = activity.idle_since();
             let request = *maintenance.borrow_and_update();
             let eligible = *needed.borrow_and_update();
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             let eligible = eligible && !self.owner.background_disabled.load(Ordering::Acquire);
             let (due, deadline, kind) = if let Some(since) = idle_since {
                 let fresh_check = request.is_some_and(|at| at >= since && last_check != request);
@@ -835,7 +835,7 @@ impl FamilyPlanning {
                 .try_acquire(self.connection.remote_id())
                 .ok_or_else(busy)?;
             let mut running = None;
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             {
                 let barrier = self
                     .owner

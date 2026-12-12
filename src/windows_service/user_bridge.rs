@@ -180,7 +180,7 @@ fn redact_service_log(bytes: &[u8], limit: usize) -> String {
         "recovery_card",
         "recovery-card",
         "recoverycard",
-        "miopunch-recovery",
+        "miocube-recovery",
         "api_key",
         "private_key",
     ];
@@ -2929,7 +2929,7 @@ impl UserControlBackend for ServiceNodeHost {
                 } => {
                     let invitation_text = zeroize::Zeroizing::new(invitation_text);
                     let credential = invitation_text.trim();
-                    if credential.starts_with("miopunch://guest/") {
+                    if credential.starts_with("miocube://guest/") {
                         let Ok(invitation) = GuestInvitation::decode(credential.as_bytes()) else {
                             return local_api::error(
                                 LocalApiErrorCode::InvalidArgument,

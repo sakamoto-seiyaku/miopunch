@@ -297,7 +297,7 @@ pub use netwatch::AddressScope;
 /// Unified three-tier address scope classification, advertisement filtering, and
 /// interface-aware candidate ordering shared across native UDP, direct TCP, and diagnostics.
 pub mod address_scope {
-    #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
     #[doc(hidden)]
     pub use crate::socket::remote_map::{
         verify_additional_direct_advances_past_failing_candidate,
@@ -305,7 +305,7 @@ pub mod address_scope {
         verify_private_lan_anti_starvation_invariants,
         verify_virtual_bridge_does_not_starve_public_candidate,
     };
-    #[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
     #[doc(hidden)]
     pub use crate::socket::transports::verify_relay_send_route_does_not_substitute_other_active_relay;
     pub use netwatch::interfaces::{

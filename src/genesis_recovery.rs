@@ -29,9 +29,9 @@ use crate::management_recovery_wire::{history_binding, receive_history, send_his
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::recovery_card::RecoveryCard;
 
-pub(crate) const DOMAIN: &[u8] = b"miopunch/genesis-recovery/v1\0";
+pub(crate) const DOMAIN: &[u8] = b"miocube/genesis-recovery/v1\0";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
-pub const RECOVERY_ALPN: &[u8] = b"miopunch/genesis-recovery/1";
+pub const RECOVERY_ALPN: &[u8] = b"miocube/genesis-recovery/1";
 const MAX_FRAME_BYTES: usize = crate::management_record::MAX_PAGE_BYTES;
 const MAX_GRANT_BYTES: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);

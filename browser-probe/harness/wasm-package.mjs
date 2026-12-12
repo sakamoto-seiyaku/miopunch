@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const defaultPkg = resolve(root, 'browser-probe/pkg');
-const js = 'miopunch_browser_probe.js';
-const wasm = 'miopunch_browser_probe_bg.wasm';
+const js = 'miocube_browser.js';
+const wasm = 'miocube_browser_bg.wasm';
 
 // The repo build checks source/tool freshness and the WASM hash. Frozen
 // packages can use a separate build receipt, or carry a stamp for byte checks.

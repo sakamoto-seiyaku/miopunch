@@ -4,7 +4,7 @@ use miocube_types::desktop_input::{
 };
 use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect};
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::{
+use miocube_native::{
     desktop_input::{
         Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
     },

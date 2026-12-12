@@ -132,27 +132,27 @@ type EchoResponder =
 // The test clock advances only flow lifetimes, not QUIC leases, LAN I/O or RTOs.
 #[derive(Clone, Default)]
 pub(super) struct FlowClock {
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     frozen: tokio::sync::watch::Sender<Option<Instant>>,
 }
 
 impl FlowClock {
     pub(super) fn now(&self) -> Instant {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if let Some(now) = *self.frozen.borrow() {
             return now;
         }
         Instant::now()
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(super) fn advance(&self, by: Duration) {
         self.frozen
             .send_modify(|at| *at = Some(at.unwrap_or_else(Instant::now) + by));
     }
 
     async fn wait_until(&self, deadline: Instant) {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         {
             let mut clock = self.frozen.subscribe();
             loop {
@@ -170,7 +170,7 @@ impl FlowClock {
                 }
             }
         }
-        #[cfg(not(any(test, feature = "miopunch-test-hooks")))]
+        #[cfg(not(any(test, feature = "miocube-test-hooks")))]
         sleep_until(deadline).await;
     }
 }
@@ -180,7 +180,7 @@ pub struct LanForwarder {
     state: Arc<Mutex<State>>,
     reply_tx: mpsc::Sender<LanReplyPacket>,
     slots: Arc<Semaphore>,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     allow_loopback_lan: bool,
     #[cfg(test)]
     echo_responder: Option<EchoResponder>,
@@ -190,7 +190,7 @@ impl LanForwarder {
     pub fn new(
         reply_tx: mpsc::Sender<LanReplyPacket>,
         pool: VirtualNetworkPool,
-        #[cfg(any(test, feature = "miopunch-test-hooks"))] allow_loopback_lan: bool,
+        #[cfg(any(test, feature = "miocube-test-hooks"))] allow_loopback_lan: bool,
     ) -> Self {
         Self {
             clock: FlowClock::default(),
@@ -204,7 +204,7 @@ impl LanForwarder {
             })),
             reply_tx,
             slots: Arc::new(Semaphore::new(MAX_SNAT_FLOWS)),
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             allow_loopback_lan,
             #[cfg(test)]
             echo_responder: None,
@@ -305,7 +305,7 @@ impl LanForwarder {
             binding: binding.clone(),
             pool: state.pool,
             reply_tx: self.reply_tx.clone(),
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             allow_loopback_lan: self.allow_loopback_lan,
             #[cfg(test)]
             echo_responder: self.echo_responder.clone(),
@@ -489,7 +489,7 @@ struct FlowContext {
     binding: LanInterfaceBinding,
     pool: VirtualNetworkPool,
     reply_tx: mpsc::Sender<LanReplyPacket>,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     allow_loopback_lan: bool,
     #[cfg(test)]
     echo_responder: Option<EchoResponder>,
@@ -560,7 +560,7 @@ impl FlowContext {
             .meta
             .dst_port
             .expect("TCP/UDP requires a destination port");
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if self.allow_loopback_lan && self.key.dst.octets()[..3] == [198, 18, 0] {
             // The benchmark subnet exists only inside the test TUN. Map both
             // OS endpoints without changing the authorized flow or its packets.

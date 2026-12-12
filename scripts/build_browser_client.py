@@ -32,7 +32,7 @@ from pin_artifact import create_artifact_directory, pin_artifact
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
 WASM_TARGET = "wasm32-unknown-unknown"
-WASM_STEM = "miopunch_browser_probe"
+WASM_STEM = "miocube_browser"
 DELIVERY_FEATURES = ("rtc-probe",)
 PROBE_DEMO_FEATURES = ("rtc-probe", "probe-demo")
 
@@ -110,7 +110,7 @@ def frozen_build(args, output, target, report, expected, bindgen):
         with cache_lease(target) as before:
             validate(expected, bindgen, args.wasm_bindgen_sha)
             report["diskBefore"] = before
-            arguments = ["build", "--locked", "--offline", "-p", "miopunch-browser-probe",
+            arguments = ["build", "--locked", "--offline", "-p", "miocube-browser",
                          "--target", "wasm32-unknown-unknown", "--features", "rtc-probe", "--lib", "--jobs", "2"]
             command = cargo_command(arguments, target)
             report["command"] = command
@@ -125,11 +125,11 @@ def frozen_build(args, output, target, report, expected, bindgen):
             if result.returncode:
                 raise RuntimeError("Cargo failed; retained raw logs must be inspected before another build")
             validate(expected, bindgen, args.wasm_bindgen_sha)
-            dependencies = capture_depfiles(artifacts, output, expected, target / "wasm32-unknown-unknown/debug/miopunch_browser_probe.d")
+            dependencies = capture_depfiles(artifacts, output, expected, target / "wasm32-unknown-unknown/debug/miocube_browser.d")
             (output / "selected-dependency-inputs.json").write_text(json.dumps(dependencies, indent=2) + "\n")
             report.update(selectedRepositoryInputCount=len(dependencies["selectedRepositoryInputs"]),
                           selectedDepfileCount=len(dependencies["depfiles"]))
-            wasm = target / "wasm32-unknown-unknown/debug/miopunch_browser_probe.wasm"
+            wasm = target / "wasm32-unknown-unknown/debug/miocube_browser.wasm"
             report["compiledPin"] = pin_artifact(wasm, output / "compiled.wasm")
             generated = output / "generated"
             binding = ["rtk", "proxy", str(bindgen), "--target", "web", "--out-dir", str(generated), str(output / "compiled.wasm")]

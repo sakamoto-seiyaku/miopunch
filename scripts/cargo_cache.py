@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
-MAX_CACHE = 80 * GIB
+MAX_CACHE = 150 * GIB
 DEFAULT_KEEP_VERSIONS = 3
 
 
@@ -35,7 +35,7 @@ def is_linked_worktree(root=ROOT):
 
 
 def ensure_worktree_allowed(root=ROOT, allow_worktree=False):
-    if is_linked_worktree(root) and not allow_worktree and os.environ.get("MIOPUNCH_ALLOW_WORKTREE_BUILD") != "1":
+    if is_linked_worktree(root) and not allow_worktree and os.environ.get("MIOCUBE_ALLOW_WORKTREE_BUILD") != "1":
         raise CacheError(
             "refusing to run cargo inside a linked git worktree (risks a 35 GiB cold cache or shared target/ "
             "fingerprint ping-pong); draft without cargo and compile in the primary checkout, or pass "
@@ -123,7 +123,7 @@ CACHE_SIZE_TTL_SECONDS = 300.0
 
 def _cache_size_stamp_path(target):
     key = hashlib.sha256(str(Path(target).resolve()).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"miopunch-cache-size-{key}.json"
+    return Path(tempfile.gettempdir()) / f"miocube-cache-size-{key}.json"
 
 
 def _write_cache_size_stamp(target, cache_bytes):
@@ -238,13 +238,13 @@ def run_with_deadline(command, *, timeout, **kwargs):
 def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True):
     if max_cache is None:
         try:
-            max_cache = int(float(os.environ.get("MIOPUNCH_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
+            max_cache = int(float(os.environ.get("MIOCUBE_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
         except (ValueError, OverflowError):
             max_cache = 0
         if max_cache <= 0:
-            raise CacheError("MIOPUNCH_MAX_CACHE_GIB must be a positive number of GiB")
+            raise CacheError("MIOCUBE_MAX_CACHE_GIB must be a positive number of GiB")
     target.mkdir(parents=True, exist_ok=True)
-    with (target / ".miopunch-build.lock").open("a") as lock:
+    with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = fast_disk_state(target) if allow_cached_size else disk_state(target)
         if state["freeBytes"] < min_free:
@@ -339,7 +339,7 @@ def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, prote
 
 def cleanup_incremental(target, root=ROOT):
     target.mkdir(parents=True, exist_ok=True)
-    with (target / ".miopunch-build.lock").open("a") as lock:
+    with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before removing incremental caches")
@@ -356,7 +356,7 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, 
     if keep_versions < 1:
         raise CacheError("keep_versions must be at least 1")
     target.mkdir(parents=True, exist_ok=True)
-    with (target / ".miopunch-build.lock").open("a") as lock:
+    with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
@@ -429,14 +429,14 @@ def select_packages(arguments):
         packages = set()
         for binary in bins:
             if binary in tools:
-                packages.add("miopunch-native-tools")
-            elif binary == "miopunch-native-probe":
-                packages.add("miopunch-native-probe")
+                packages.add("miocube-native-tools")
+            elif binary == "miocube-native":
+                packages.add("miocube-native")
         for package in sorted(packages):
             arguments[1:1] = ["--package", package]
     selected_packages = {arguments[i + 1] for i, a in enumerate(arguments[:-1]) if a in ("--package", "-p")}
     selected_packages.update(a.split("=", 1)[1] for a in arguments if a.startswith("--package="))
-    if ("--workspace" in options or {"miopunch-native-probe", "miopunch-native-tools"} <= selected_packages) and manifest.is_file():
+    if ("--workspace" in options or {"miocube-native", "miocube-native-tools"} <= selected_packages) and manifest.is_file():
         features = set(tomllib.loads(manifest.read_text()).get("features", {}))
         end = arguments.index("--") if "--" in arguments else len(arguments)
         for i in range(end):
@@ -451,7 +451,7 @@ def select_packages(arguments):
                 continue
             selected = []
             for feature in value.replace(",", " ").split():
-                selected.extend([f"miopunch-native-probe/{feature}", f"miopunch-native-tools/{feature}"]
+                selected.extend([f"miocube-native/{feature}", f"miocube-native-tools/{feature}"]
                                 if feature in features else [feature])
             arguments[index] = prefix + ",".join(selected)
     return arguments
@@ -600,7 +600,7 @@ def gate_steps(with_windows=False, root=ROOT):
     rtc_tests = discover_rtc_probe_tests(root=root)
     rtc_probe_args = [
         "check", "--locked", "--offline", "--profile", "test",
-        "-p", "miopunch-native-probe", "--features", "rtc-probe", "--lib",
+        "-p", "miocube-native", "--features", "rtc-probe", "--lib",
     ]
     for name in rtc_tests:
         rtc_probe_args.extend(["--test", name])
@@ -608,7 +608,7 @@ def gate_steps(with_windows=False, root=ROOT):
         ("workspace", ["check", "--locked", "--offline", "--workspace", "--tests"]),
         ("miocube-cli", ["test", "--locked", "--offline", "-p", "miocube-cli", "--lib"]),
         ("rtc-probe", rtc_probe_args),
-        ("rtc-probe-tools", ["check", "--locked", "--offline", "-p", "miopunch-native-tools",
+        ("rtc-probe-tools", ["check", "--locked", "--offline", "-p", "miocube-native-tools",
                              "--features", "rtc-probe", "--bins", "--tests"]),
         ("nsh-host", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
                       "--lib", "--bins"]),
@@ -625,7 +625,7 @@ def gate_steps(with_windows=False, root=ROOT):
                              "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
                              "--bins", "--lib", "--tests"]),
             ("windows-lib-tests", ["check", "--locked", "--offline", "--profile", "test",
-                                   "-p", "miopunch-native-probe", "-p", "miocube-windows-media",
+                                   "-p", "miocube-native", "-p", "miocube-windows-media",
                                    "--target", "x86_64-pc-windows-gnu", "--lib"]),
             ("windows-share-shell", ["check", "--locked", "--offline", "--manifest-path",
                                      "platform/windows-share-shell/Cargo.toml", "--target", "x86_64-pc-windows-gnu"]),
@@ -672,7 +672,7 @@ def main():
     run = sub.add_parser("run", help="run cargo build/check/test/rustc/fetch under the shared cache lease")
     run.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
-    run.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB (default: 80 GiB)")
+    run.add_argument("--max-cache-gib", type=float, help=f"override MIOCUBE_MAX_CACHE_GIB (default: {MAX_CACHE // GIB} GiB)")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
 
     quick = sub.add_parser("quick", help="fast inner-loop incremental cargo check on a single target")

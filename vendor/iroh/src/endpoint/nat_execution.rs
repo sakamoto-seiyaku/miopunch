@@ -543,7 +543,7 @@ mod tests {
         use crate::endpoint::{ControlConnection, EndpointAdmission};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
-        const ALPN: &[u8] = b"miopunch/nat-execution-test/1";
+        const ALPN: &[u8] = b"miocube/nat-execution-test/1";
 
         #[derive(Debug)]
         struct NoopAdmission;
@@ -597,6 +597,28 @@ mod tests {
         (client, server, control, server_conn, lease)
     }
 
+    async fn respond_once(
+        responder: tokio::net::UdpSocket,
+        round: [u8; 16],
+        peer_auth: PacketAuth,
+    ) {
+        const MAGIC: &[u8] = b"\0MIOCUBE63";
+        let mut header = MAGIC.to_vec();
+        header.extend_from_slice(&round);
+        let mut buf = [0u8; crate::endpoint::UdpTraversalPacket::MAX_LEN];
+        while let Ok((len, src)) = responder.recv_from(&mut buf).await {
+            let Some(payload) = buf[..len].strip_prefix(header.as_slice()) else {
+                continue;
+            };
+            if peer_auth.authenticate(payload) && payload[0] == 0 {
+                let mut reply = header;
+                reply.extend_from_slice(&peer_auth.response(payload));
+                let _ = responder.send_to(&reply, src).await;
+                break;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn winner_cancels_remaining_first_round_probes_and_survives_low_budget() {
         use crate::endpoint::nat_selector::Behavior;
@@ -620,25 +642,7 @@ mod tests {
             local: local_auth.remote,
             remote: local_auth.local,
         };
-        let responder_task = tokio::spawn(async move {
-            let mut buf = [0u8; 256];
-            loop {
-                let Ok((len, src)) = responder.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len < 27 || &buf[..11] != b"\0MIOPUNCH63" || &buf[11..27] != &round {
-                    continue;
-                }
-                let payload = &buf[27..len];
-                if peer_auth.authenticate(payload) && payload[0] == 0 {
-                    let mut reply = b"\0MIOPUNCH63".to_vec();
-                    reply.extend_from_slice(&round);
-                    reply.extend_from_slice(&peer_auth.response(payload));
-                    let _ = responder.send_to(&reply, src).await;
-                    break;
-                }
-            }
-        });
+        let responder_task = tokio::spawn(respond_once(responder, round, peer_auth));
 
         let plan = PhasePlan {
             behavior: Behavior {
@@ -724,25 +728,7 @@ mod tests {
             local: local_auth.remote,
             remote: local_auth.local,
         };
-        let responder_task = tokio::spawn(async move {
-            let mut buf = [0u8; 256];
-            loop {
-                let Ok((len, src)) = responder.recv_from(&mut buf).await else {
-                    break;
-                };
-                if len < 27 || &buf[..11] != b"\0MIOPUNCH63" || &buf[11..27] != &round {
-                    continue;
-                }
-                let payload = &buf[27..len];
-                if peer_auth.authenticate(payload) && payload[0] == 0 {
-                    let mut reply = b"\0MIOPUNCH63".to_vec();
-                    reply.extend_from_slice(&round);
-                    reply.extend_from_slice(&peer_auth.response(payload));
-                    let _ = responder.send_to(&reply, src).await;
-                    break;
-                }
-            }
-        });
+        let responder_task = tokio::spawn(respond_once(responder, round, peer_auth));
 
         let plan = PhasePlan {
             behavior: Behavior {

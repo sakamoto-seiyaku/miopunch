@@ -26,7 +26,7 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
         admit_forwarder, bind_outer, contact, join, ForwardingMember,
     };
     use iroh::{endpoint::MemberConnection, TransportAddr};
-    use miopunch_native_probe::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
+    use miocube_native::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
 
     for disabled in [false, true] {
         let listen_ip = if ipv6 {

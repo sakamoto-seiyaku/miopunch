@@ -11,10 +11,10 @@ use std::time::Duration;
 
 // Keep the deployed dedicated transport and its admission scope. The same
 // version negotiation also runs inside the Clipboard member stream.
-pub const CLIPBOARD_ALPN: &[u8] = b"miopunch/clipboard/2";
-pub(crate) const VERSION_V3: &str = "miopunch/clipboard/v3";
-pub const VERSION_V2: &str = "miopunch/clipboard/v2";
-pub const VERSION_V1: &str = "miopunch/clipboard/v1";
+pub const CLIPBOARD_ALPN: &[u8] = b"miocube/clipboard/2";
+pub(crate) const VERSION_V3: &str = "miocube/clipboard/v3";
+pub const VERSION_V2: &str = "miocube/clipboard/v2";
+pub const VERSION_V1: &str = "miocube/clipboard/v1";
 pub const CLIPBOARD_ALPNS: [&[u8]; 4] = [
     VERSION_V3.as_bytes(),
     VERSION_V2.as_bytes(),
@@ -445,7 +445,7 @@ pub fn sanitize_clipboard_error(raw: &str) -> String {
     let mut pending_space = false;
     for token in raw.split_whitespace() {
         let lower = token.to_ascii_lowercase();
-        let redacted = if lower.contains("miopunch://")
+        let redacted = if lower.contains("miocube://")
             || lower.starts_with("token=")
             || lower.starts_with("secret=")
             || lower.starts_with("bearer=")
@@ -889,7 +889,7 @@ impl<'a> HtmlFragment<'a> {
         Self::new(context, start, end)
     }
 
-    #[cfg(any(target_os = "windows", test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(target_os = "windows", test, feature = "miocube-test-hooks"))]
     pub fn to_wire(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(8 + self.context.len());
         bytes.extend_from_slice(&(self.start as u32).to_be_bytes());
@@ -1251,7 +1251,7 @@ mod current_tests {
 
     #[test]
     fn sanitize_clipboard_error_redacts_invites_tokens_and_local_paths() {
-        let raw = "failed opening C:\\Users\\Alice\\secret.txt with miopunch://invite/SECRET123 and /home/alice/file.bin\n\tok";
+        let raw = "failed opening C:\\Users\\Alice\\secret.txt with miocube://invite/SECRET123 and /home/alice/file.bin\n\tok";
         let sanitized = sanitize_clipboard_error(raw);
         assert!(!sanitized.contains("SECRET123"));
         assert!(!sanitized.contains("Alice"));

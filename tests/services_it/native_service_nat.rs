@@ -6,7 +6,7 @@ use iroh::{
     endpoint::{MemberConnection, MemberStream},
     EndpointAddr, TransportAddr,
 };
-use miopunch_native_probe::{admission_gate::ProtocolScope, member_transport::MemberForwarder};
+use miocube_native::{admission_gate::ProtocolScope, member_transport::MemberForwarder};
 use std::{env, fs, path::Path};
 
 #[path = "../support/stun_observer.rs"]
@@ -18,7 +18,7 @@ mod tcp_binding_observer;
 // application dials or QUIC retransmits as distinct Initials.
 #[derive(Clone, Debug)]
 struct ObserveInitials {
-    carrier: std::sync::Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>,
+    carrier: std::sync::Arc<miocube_native::member_transport::MemberSignalingTransport>,
     initials: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Vec<u8>>>>,
 }
 
@@ -204,7 +204,7 @@ pub(super) async fn restricted_contact_first_reply(tcp: bool) {
             .iter()
             .find_map(|route| match route {
                 TransportAddr::Custom(addr) => {
-                    miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(addr)
+                    miocube_native::tcp_transport::TcpTransport::socket_addr(addr)
                         .ok()
                         .map(|addr| addr.port())
                 }
@@ -374,7 +374,7 @@ fn report_original(
             panic!("expected direct TCP")
         };
         let address =
-            miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+            miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
         let expected = if env::var_os("MIO203_TCP_IPV6").is_some() {
             ["fd27:1::2", "fd27:2::2"]
         } else {

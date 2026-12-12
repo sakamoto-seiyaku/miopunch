@@ -9,7 +9,7 @@ use iroh::{
     Endpoint, TransportAddr,
 };
 use iroh_base::CustomAddr;
-use miopunch_native_probe::rtc_transport::{
+use miocube_native::rtc_transport::{
     RtcDatagramIo, RtcRouteLease, RtcTransport, TRANSPORT_ID,
 };
 use std::{
@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-const ALPN: &[u8] = b"miopunch/rtc-control-release-test/1";
+const ALPN: &[u8] = b"miocube/rtc-control-release-test/1";
 #[derive(Default)]
 struct Bridge {
     halves: Mutex<[Option<RtcDatagramIo>; 2]>,
@@ -332,7 +332,7 @@ impl EndpointAdmission for RejectSignalingSeal {
             .expect("this authenticated M actually started on member signaling");
         assert_eq!(
             signaling.id(),
-            miopunch_native_probe::member_transport::TRANSPORT_ID
+            miocube_native::member_transport::TRANSPORT_ID
         );
         let error = original
             .retain_control_data_transport_path(signaling)

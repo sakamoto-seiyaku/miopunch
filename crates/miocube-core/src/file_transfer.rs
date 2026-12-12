@@ -33,7 +33,7 @@ mod persistence;
 pub use persistence::ReceiveCheckpoint;
 pub use persistence::{Identity as TaskIdentity, Record as TaskRecord, SendCheckpoint};
 
-pub const FILE_ALPN: &[u8] = b"miopunch/file/1";
+pub const FILE_ALPN: &[u8] = b"miocube/file/1";
 pub const ACTIVE_TASKS: usize = 4;
 pub const TASK_HISTORY: usize = 64;
 pub const MAX_TREE_ENTRIES: u64 = 65_536;
@@ -3359,7 +3359,7 @@ mod storage_tests {
     impl Directory {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "miopunch-storage-test-{}",
+                "miocube-storage-test-{}",
                 hex::encode(rand::random::<[u8; 16]>())
             ));
             std::fs::create_dir(&path).unwrap();

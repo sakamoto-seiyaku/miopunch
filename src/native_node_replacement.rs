@@ -54,7 +54,7 @@ fn restored(node: &NativeNetwork) -> Result<Option<RestoredNode>, ClientError> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
-            if version != b"miopunch node backup 1\n" {
+            if version != b"miocube node backup 1\n" {
                 return Err("invalid node backup version".into());
             }
             let state =
@@ -936,7 +936,7 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
     } else {
         crate::windows_service::config::reject_machine_state_output(target)?;
     }
-    let staging = parent.join(format!(".miopunch-restore-{:032x}", rand::random::<u128>()));
+    let staging = parent.join(format!(".miocube-restore-{:032x}", rand::random::<u128>()));
     #[cfg(windows)]
     let staging_guard = if protected {
         crate::windows_service::config::create_protected_directory(&staging)?

@@ -10,8 +10,8 @@ use iroh::{
         EndpointAdmission, MemberDirectPaths, MemberFusionAdmission, PortmapperConfig, presets,
     },
 };
-use miopunch_native_probe::control_protocol::AuthenticatedControl;
-use miopunch_native_probe::{
+use miocube_native::control_protocol::AuthenticatedControl;
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::{AdmissionStage, ManualExchange},
     native_network::NativeNetwork,
@@ -20,7 +20,7 @@ use miopunch_native_probe::{
     tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic},
 };
 
-const BUSINESS: &[u8] = b"miopunch/tcp-direct-business/1";
+const BUSINESS: &[u8] = b"miocube/tcp-direct-business/1";
 const SHARED: &[u8] = b"test/tcp-direct-member/1";
 const DEDICATED: &[u8] = b"test/tcp-direct-dedicated/1";
 
@@ -219,7 +219,7 @@ async fn connect_control(
     server: &ResourceEndpoint,
     alpn: &[u8],
 ) -> (
-    miopunch_native_probe::control_protocol::ControlOwner,
+    miocube_native::control_protocol::ControlOwner,
     std::sync::Arc<iroh::endpoint::ControlConnection>,
 ) {
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -328,7 +328,7 @@ async fn formal_path(address: &str) {
     let update = admin
         .manage(
             &mut management,
-            miopunch_native_probe::daily_management::ManagementAction::AddMember(additional_member),
+            miocube_native::daily_management::ManagementAction::AddMember(additional_member),
         )
         .await
         .unwrap();
@@ -454,7 +454,7 @@ async fn priority_wrong_member_identity_cannot_bypass_tcp_admission() {
 
 #[tokio::test]
 async fn disabled_tcp_candidate_is_not_dialed_even_through_raw_endpoint() {
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -557,7 +557,7 @@ async fn valid_but_unapproved_identity_cannot_read_member_history_over_tcp() {
 
 #[tokio::test]
 async fn received_revocation_ends_tcp_flow_and_rejects_stale_member() {
-    use miopunch_native_probe::daily_management::ManagementAction;
+    use miocube_native::daily_management::ManagementAction;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -622,7 +622,7 @@ async fn received_revocation_ends_tcp_flow_and_rejects_stale_member() {
 
 #[tokio::test]
 async fn cancelling_pending_tcp_contact_closes_actual_carrier() {
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -671,7 +671,7 @@ async fn cancelling_pending_tcp_contact_closes_actual_carrier() {
 #[tokio::test]
 async fn lookup_supplied_disabled_tcp_candidate_is_not_dialed() {
     use iroh::{Endpoint, endpoint::presets};
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -717,7 +717,7 @@ async fn lookup_supplied_disabled_tcp_candidate_is_not_dialed() {
 #[tokio::test]
 async fn globally_disabled_tcp_cannot_be_reenabled_by_an_advanced_builder() {
     use iroh::{Endpoint, endpoint::presets};
-    use miopunch_native_probe::tcp_transport::{TcpTransport, Traffic};
+    use miocube_native::tcp_transport::{TcpTransport, Traffic};
     use std::sync::Arc;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -773,7 +773,7 @@ async fn globally_disabled_tcp_cannot_be_reenabled_by_an_advanced_builder() {
 
 #[tokio::test]
 async fn physical_tcp_loss_ends_old_stream_and_later_contact_is_a_new_connection() {
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -1502,7 +1502,7 @@ async fn shared_member_session_coordinates_primary_path_and_bidirectional_backup
     use iroh::endpoint::transports::{
         ConnectionPathSelector, PathSelection, PathSelectionContext, PathStatus,
     };
-    use miopunch_native_probe::path_selection::{PathPreference, PathSelectionPolicy};
+    use miocube_native::path_selection::{PathPreference, PathSelectionPolicy};
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     #[derive(Debug)]

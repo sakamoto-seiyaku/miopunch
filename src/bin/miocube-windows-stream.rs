@@ -15,7 +15,7 @@ mod windows {
     };
 
     use iroh::EndpointAddr;
-    use miopunch_native_probe::{
+    use miocube_native::{
         client_host::HostLease,
         desktop_stream::{Codec, WindowsMedia, recover_display_modes},
         native_client::{ClientError, NativeClient},
@@ -25,8 +25,8 @@ mod windows {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     const USAGE: &str = concat!(
-        "miopunch-windows-stream serve NODE_DIR RUNTIME_DIR VIEWER_ADDRESS.json [EVIDENCE_DIR]\n",
-        "miopunch-windows-stream watch NODE_DIR RUNTIME_DIR SENDER_ADDRESS.json h264|hevc|av1 [EVIDENCE_DIR]",
+        "miocube-windows-stream serve NODE_DIR RUNTIME_DIR VIEWER_ADDRESS.json [EVIDENCE_DIR]\n",
+        "miocube-windows-stream watch NODE_DIR RUNTIME_DIR SENDER_ADDRESS.json h264|hevc|av1 [EVIDENCE_DIR]",
     );
 
     fn emit(value: Value) -> io::Result<()> {
@@ -36,7 +36,7 @@ mod windows {
     }
 
     pub fn run() -> Result<(), ClientError> {
-        // The native node uses the same stack allowance as miopunch-client.
+        // The native node uses the same stack allowance as miocube-client.
         const STACK: usize = 8 * 1024 * 1024;
         std::thread::Builder::new()
             .name("miocube-stream".into())
@@ -135,6 +135,6 @@ mod windows {
 }
 
 #[cfg(windows)]
-fn main() -> Result<(), miopunch_native_probe::native_client::ClientError> {
+fn main() -> Result<(), miocube_native::native_client::ClientError> {
     windows::run()
 }

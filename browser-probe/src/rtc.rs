@@ -443,7 +443,7 @@ impl BrowserMemberConnection {
                 .pc
                 .local_description()
                 .ok_or_else(|| error("RTC offer absent"))?;
-            let request = json!({"protocol":"miopunch/rtc-probe/1","attempt":attempt,"context":context,"binding":binding,"channel":channel_parameters(),"withholdReply":withhold_reply,"description":{"type":"offer","sdp":offer.sdp()}});
+            let request = json!({"protocol":"miocube/rtc-probe/1","attempt":attempt,"context":context,"binding":binding,"channel":channel_parameters(),"withholdReply":withhold_reply,"description":{"type":"offer","sdp":offer.sdp()}});
             let (mut send, mut recv) = self.connection.open_bi().await.map_err(error)?;
             send.write_all(&serde_json::to_vec(&request).map_err(error)?)
                 .await

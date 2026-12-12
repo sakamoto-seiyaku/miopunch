@@ -1422,7 +1422,7 @@ impl BrowserFiles {
 }
 
 fn opfs_partial_path(namespace: &str, id: &str) -> String {
-    format!("miopunch-file-partials-{namespace}/.partial-{id}")
+    format!("miocube-file-partials-{namespace}/.partial-{id}")
 }
 
 fn file_scope(namespace: &str, network: Option<Hash>) -> String {

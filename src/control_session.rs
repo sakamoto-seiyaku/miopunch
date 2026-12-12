@@ -346,7 +346,7 @@ impl ControlSession {
     pub(crate) fn traversal_key(&self, round: &[u8; 16]) -> io::Result<[u8; 32]> {
         let mut key = [0; 32];
         self.connection
-            .export_keying_material(&mut key, b"miopunch-nat-traversal-v1", round)
+            .export_keying_material(&mut key, b"miocube-nat-traversal-v1", round)
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         Ok(key)
     }
@@ -420,7 +420,7 @@ impl ControlSession {
         let business = {
             let mut original_binding = [0; 32];
             self.connection
-                .export_keying_material(&mut original_binding, b"miopunch-control-handoff-v1", b"")
+                .export_keying_material(&mut original_binding, b"miocube-control-handoff-v1", b"")
                 .map_err(|error| CommitError::Terminal {
                     error: io::Error::other(format!("{error:?}")),
                 })?;
@@ -448,7 +448,7 @@ impl ControlSession {
             let business = result.map_err(|error| CommitError::Terminal { error })?;
             let mut delivered_binding = [0; 32];
             let binding_matches = business
-                .export_keying_material(&mut delivered_binding, b"miopunch-control-handoff-v1", b"")
+                .export_keying_material(&mut delivered_binding, b"miocube-control-handoff-v1", b"")
                 .is_ok()
                 && original_binding == delivered_binding;
             if business.stable_id() != self.connection.stable_id()

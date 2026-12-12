@@ -531,7 +531,7 @@ impl RestrictedEndpoint {
     }
 
     /// Exercise the existing traversal TTL failure on this endpoint's sockets.
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     #[doc(hidden)]
     pub async fn test_force_traversal_ttl_unavailable(&self) {
         self.inner.test_force_traversal_ttl_unavailable().await
@@ -579,7 +579,7 @@ impl RestrictedEndpoint {
 
     /// Stop the configured custom transports with shutdown handlers while
     /// leaving the QUIC endpoint alive for a physical-outage fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_shutdown_custom_transports(&self) {
         self.inner.inner.shutdown_custom_transports().await;
@@ -683,7 +683,7 @@ impl RestrictedEndpoint {
     }
 
     /// Test-only request for an actual custom path on an already released connection.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_open_admitted_custom_path(
         &self,
@@ -1213,7 +1213,7 @@ impl ControlHandle {
         self.endpoint.interfaces_state()
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(super) fn commit_gate(&self) -> &super::member_fusion::commit_fixture::Gate {
         self.connection.commit_gate()
     }
@@ -1285,7 +1285,7 @@ impl ControlHandle {
     }
 
     /// Actual packet policy entries, retirement checks, and unique retired addresses.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_retirement_filter_work(&self) -> io::Result<[u64; 3]> {
         self.endpoint
@@ -1294,7 +1294,7 @@ impl ControlHandle {
     }
 
     /// Exercise transport-path loss on this original connection only.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_limit_transport_paths(&self, allowed: Vec<TransportAddr>) -> io::Result<()> {
         self.endpoint
@@ -1307,7 +1307,7 @@ impl ControlHandle {
         self.connection.path_filter_stats()
     }
     /// Inject an old custom-path packet through the existing ingress-gate fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_reopen_control_path(&self, remote: iroh_base::CustomAddr) -> io::Result<()> {
         self.endpoint
@@ -1569,7 +1569,7 @@ impl ControlHandle {
         lease.commit(&self.connection)
     }
     /// Exercise the existing bounded path-ID retry fixture on this session.
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     #[doc(hidden)]
     pub async fn test_force_path_id_retry_once(&self) -> io::Result<()> {
         self.endpoint
@@ -1659,7 +1659,7 @@ impl ControlHandle {
     }
 
     /// Test-only observation of candidates on this original pending connection.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_local_qnt_candidate_count(&self) -> usize {
         self.connection.test_local_qnt_candidate_count()

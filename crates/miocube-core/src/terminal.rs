@@ -13,7 +13,7 @@ use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::io;
 
-pub const TERMINAL_ALPN: &[u8] = b"miopunch/terminal/1";
+pub const TERMINAL_ALPN: &[u8] = b"miocube/terminal/1";
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const QUEUE_CAPACITY: usize = 16;
 pub const MAX_WORKSPACES: usize = 16;

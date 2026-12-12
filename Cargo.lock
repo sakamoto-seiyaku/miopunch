@@ -3712,14 +3712,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "miocube-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "futures-util",
+ "hex",
+ "iroh",
+ "iroh-base",
+ "js-sys",
+ "miocube-core",
+ "miocube-types",
+ "n0-future",
+ "n0-watcher",
+ "noq-udp",
+ "p2panda-auth",
+ "p2panda-core",
+ "p2panda-store",
+ "p2panda-sync",
+ "postcard",
+ "rand 0.10.3",
+ "ring",
+ "rsasl",
+ "send_wrapper",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "miocube-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
  "miocube-core",
+ "miocube-native",
  "miocube-types",
- "miopunch-native-probe",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3789,71 +3825,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miocube-share-ipc"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "windows",
-]
-
-[[package]]
-name = "miocube-types"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "miocube-windows-media"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "miopunch-browser-probe"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "futures-util",
- "hex",
- "iroh",
- "iroh-base",
- "js-sys",
- "miocube-core",
- "miocube-types",
- "n0-future",
- "n0-watcher",
- "noq-udp",
- "p2panda-auth",
- "p2panda-core",
- "p2panda-store",
- "p2panda-sync",
- "postcard",
- "rand 0.10.3",
- "ring",
- "rsasl",
- "send_wrapper",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "miopunch-native-probe"
+name = "miocube-native"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -3872,9 +3844,9 @@ dependencies = [
  "libc",
  "miocube-core",
  "miocube-mdns",
+ "miocube-native",
  "miocube-types",
  "miocube-windows-media",
- "miopunch-native-probe",
  "n0-error",
  "n0-future",
  "n0-tracing-test",
@@ -3923,7 +3895,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miopunch-native-tools"
+name = "miocube-native-tools"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -3932,7 +3904,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "iroh-relay",
- "miopunch-native-probe",
+ "miocube-native",
  "n0-future",
  "n0-watcher",
  "p2panda-auth",
@@ -3948,6 +3920,34 @@ dependencies = [
  "socket2",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "miocube-share-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "miocube-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "miocube-windows-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

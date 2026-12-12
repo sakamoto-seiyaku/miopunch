@@ -426,7 +426,7 @@ async fn repair_window_expiry_preserves_the_original_relay_stream() {
     expect_chunk(&mut receive, b"before").await;
 
     let relay_rtt = || original.paths().iter().next().unwrap().rtt();
-    if let Some(ready) = std::env::var_os("MIOPUNCH_REPAIR_NETEM_READY") {
+    if let Some(ready) = std::env::var_os("MIOCUBE_REPAIR_NETEM_READY") {
         let ready = std::path::PathBuf::from(ready);
         eprintln!("MIO131_NETEM_READY");
         timeout(Duration::from_secs(5), async {
@@ -3175,7 +3175,7 @@ fn first_contact_relay_survives_a_blackholed_active_ip() {
 #[tokio::test]
 #[ignore = "run through first_contact_relay_survives_a_blackholed_active_ip to assert the timeline"]
 async fn first_contact_relay_fixture() {
-    let netem_ready = std::env::var_os("MIOPUNCH_134_NETEM_READY").map(std::path::PathBuf::from);
+    let netem_ready = std::env::var_os("MIOCUBE_134_NETEM_READY").map(std::path::PathBuf::from);
     let window = if netem_ready.is_some() {
         Duration::from_secs(20)
     } else {

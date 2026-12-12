@@ -16,7 +16,7 @@ use iroh::endpoint::{Connection, RestrictedEndpoint};
 #[cfg(target_os = "linux")]
 use maintenance_fixture::ObserveReplica;
 use maintenance_fixture::{join, native_connections, wait_neighbors};
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork,
     network_recovery::RECOVERY_REPLICA_ALPN,
     resources::{Resource, ResourceUse},
@@ -266,7 +266,7 @@ async fn live_member_repairs_over_its_original_control_and_keeps_the_stream() {
     originals[0]
         .export_keying_material(
             &mut binding,
-            b"miopunch-existing-connection-path-recovery/1",
+            b"miocube-existing-connection-path-recovery/1",
             &[],
         )
         .unwrap();
@@ -384,7 +384,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         endpoint::{BeforeConnectOutcome, EndpointHooks, MemberConnection, MemberStream},
         EndpointAddr, TransportAddr,
     };
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_coordinator::ACTIVE_IMPROVEMENT_ALPN,
         native_network::{member_fusion_attempt_id, FUSED_MEMBER_ALPN},
         path_selection::PathPreference,
@@ -562,7 +562,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             for _ in 0..2 { assert!(observed.contains(&sources.recv().await.unwrap())); }
             assert!(failed.elapsed() >= retry_interval * 2 - Duration::from_millis(80));
             while !originals.iter().all(|conn| conn.paths().iter().any(|p|
-                p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(addr) if addr.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID) && p.stats().acknowledgment.is_some())) {
+                p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(addr) if addr.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID) && p.stats().acknowledgment.is_some())) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let (a,b) = tokio::join!(originals[0].open_bi(), originals[1].accept_bi());
@@ -890,7 +890,7 @@ async fn member_business_reaches_relay_missing_from_the_saved_contact() {
         protocol::{AcceptError, ProtocolHandler},
         EndpointAddr, TransportAddr,
     };
-    use miopunch_native_probe::connection_coordinator::MEMBER_ALPN;
+    use miocube_native::connection_coordinator::MEMBER_ALPN;
 
     #[derive(Debug)]
     struct Echo;
@@ -1032,7 +1032,7 @@ async fn failed_shared_repair_leaves_the_original_stream_to_transport_timeout() 
         .endpoint()
         .connect_control(
             target,
-            miopunch_native_probe::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN,
+            miocube_native::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN,
         )
         .await;
     assert!(refused.is_err());
@@ -1364,7 +1364,7 @@ async fn a_new_contact_wakes_waiting_maintenance_and_verified_contact_survives_r
 
 #[tokio::test]
 async fn conservative_and_active_nodes_observe_distinct_frequency_and_concurrency_budgets() {
-    use miopunch_native_probe::network_maintenance::MaintenancePolicy;
+    use miocube_native::network_maintenance::MaintenancePolicy;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -1435,12 +1435,12 @@ async fn conservative_and_active_nodes_observe_distinct_frequency_and_concurrenc
     );
 }
 
-const BUSINESS: &[u8] = b"miopunch/maintenance-business/1";
+const BUSINESS: &[u8] = b"miocube/maintenance-business/1";
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn replica_sync_cadence_follows_only_exploration_interval() {
-    use miopunch_native_probe::{admission_gate::ProtocolScope, offline_replica::REPLICA_ALPN};
+    use miocube_native::{admission_gate::ProtocolScope, offline_replica::REPLICA_ALPN};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
@@ -1515,7 +1515,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
 }
 #[tokio::test]
 async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate_dials() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::ProtocolScope, network_maintenance::MaintenanceState,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1666,7 +1666,7 @@ async fn partial_links_propagate_new_signed_history_on_the_same_neighbor_session
 
 #[tokio::test]
 async fn node_quality_budget_changes_actual_quic_probe_frequency() {
-    use miopunch_native_probe::network_maintenance::MaintenancePolicy;
+    use miocube_native::network_maintenance::MaintenancePolicy;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -1730,7 +1730,7 @@ async fn node_quality_budget_changes_actual_quic_probe_frequency() {
 
 #[tokio::test]
 async fn active_budget_never_enables_disabled_signaling_or_forbidden_data_carriers() {
-    use miopunch_native_probe::network_maintenance::{MaintenancePolicy, MaintenanceState};
+    use miocube_native::network_maintenance::{MaintenancePolicy, MaintenanceState};
     let (relay, url, _) = spawn_local_relay_config(false).await;
     let dir = tempfile::tempdir().unwrap();
     let node = NativeNetwork::create(dir.path().join("node"))
@@ -1753,11 +1753,11 @@ async fn active_budget_never_enables_disabled_signaling_or_forbidden_data_carrie
         iroh::TransportAddr::Ip(socket.local_addr().unwrap()),
         iroh::TransportAddr::Relay(url.parse().unwrap()),
         iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
-            miopunch_native_probe::member_transport::TRANSPORT_ID,
+            miocube_native::member_transport::TRANSPORT_ID,
             &[0; 48],
         )),
         iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
-            miopunch_native_probe::member_transport::DATA_TRANSPORT_ID,
+            miocube_native::member_transport::DATA_TRANSPORT_ID,
             &[0; 32],
         )),
     ]);
@@ -1787,7 +1787,7 @@ async fn active_budget_never_enables_disabled_signaling_or_forbidden_data_carrie
 
 #[tokio::test]
 async fn stale_saved_contact_yields_to_a_new_hint_and_recovers_an_unknown_member() {
-    use miopunch_native_probe::network_maintenance::MaintenanceState;
+    use miocube_native::network_maintenance::MaintenanceState;
     let dir = tempfile::tempdir().unwrap();
     let mut b = NativeNetwork::create(dir.path().join("b")).await.unwrap();
     let a = join(&mut b, &dir.path().join("a")).await;
@@ -1857,7 +1857,7 @@ async fn stale_saved_contact_yields_to_a_new_hint_and_recovers_an_unknown_member
 
 #[tokio::test]
 async fn starting_business_does_not_abort_an_already_admitted_sync_exchange() {
-    use miopunch_native_probe::{admission_gate::ProtocolScope, offline_replica::REPLICA_ALPN};
+    use miocube_native::{admission_gate::ProtocolScope, offline_replica::REPLICA_ALPN};
     struct HeldReplica {
         node: Arc<NativeNetwork>,
         accepted: Arc<tokio::sync::Notify>,
@@ -1948,7 +1948,7 @@ async fn starting_business_does_not_abort_an_already_admitted_sync_exchange() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn a_full_neighbor_budget_still_explores_a_new_source_without_requiring_full_mesh() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::ProtocolScope, management_store::ManagementRecord,
         offline_replica::REPLICA_ALPN,
     };
@@ -2047,7 +2047,7 @@ async fn a_full_neighbor_budget_still_explores_a_new_source_without_requiring_fu
 
 #[tokio::test]
 async fn repeated_authenticated_replica_failures_increment_backoff_and_leave_connected_state() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::ProtocolScope, network_maintenance::MaintenanceState,
         offline_replica::REPLICA_ALPN,
     };

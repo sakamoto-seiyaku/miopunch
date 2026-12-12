@@ -1,5 +1,5 @@
 {
-  "name": "miopunch-browser-probe-harness",
+  "name": "miocube-browser-harness",
   "private": true,
   "type": "module",
   "scripts": {

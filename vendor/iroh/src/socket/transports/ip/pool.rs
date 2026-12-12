@@ -292,7 +292,7 @@ impl ArcWake for SocketReady {
 pub(crate) struct SocketPool {
     state: Arc<PoolState>,
     next: AtomicU64,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     force_ttl_unavailable: AtomicBool,
 }
 impl std::fmt::Display for SocketPool {
@@ -337,7 +337,7 @@ impl SocketPool {
         let transport = IpTransport::bind(config, metrics)?;
         let port = transport.local_addr.get().port();
         let sender = transport.create_sender();
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if self.force_ttl_unavailable.load(Ordering::Acquire) {
             sender.test_force_ttl_unavailable();
         }
@@ -387,7 +387,7 @@ impl SocketPool {
             .upgrade()?;
         socket.is_live().then_some(socket)
     }
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) fn test_force_ttl_unavailable(&self) {
         self.force_ttl_unavailable.store(true, Ordering::Release);
         let sockets = self

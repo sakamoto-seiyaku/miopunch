@@ -6,7 +6,7 @@ use iroh::{
         ControlHandle, EndpointAdmission, PathId, RestrictedEndpoint,
     },
 };
-use miopunch_native_probe::control_session::ControlSession;
+use miocube_native::control_session::ControlSession;
 use std::{io, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
 type Pending = (ControlHandle, oneshot::Sender<PathId>);

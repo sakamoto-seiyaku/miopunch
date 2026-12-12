@@ -2,7 +2,7 @@
 //!
 //! ```no_run
 //! use iroh::{Endpoint, endpoint::presets};
-//! use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
+//! use miocube_native::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
 //! use n0_future::StreamExt;
 //!
 //! # async fn example() {

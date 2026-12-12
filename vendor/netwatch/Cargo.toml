@@ -243,4 +243,4 @@ check-cfg = [
 ]
 
 [features]
-miopunch-test-hooks = []
+miocube-test-hooks = []

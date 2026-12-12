@@ -30,7 +30,7 @@ mod ip;
 #[path = "transports_miocube.rs"]
 mod miocube_ext;
 mod relay;
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 pub use self::relay::verify_relay_send_route_does_not_substitute_other_active_relay;
 #[cfg(not(wasm_browser))]
 pub(crate) use miocube_ext::{ExactRelayBootstrap, QadSubmission};

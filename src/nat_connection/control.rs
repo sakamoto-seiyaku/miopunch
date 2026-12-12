@@ -1122,7 +1122,7 @@ impl ControlUdpTraversal {
             return Err(LocalNatBudgetError::Direct.into());
         }
         let enhanced_only = cfg!(feature = "nat-lab-test-hooks")
-            && std::env::var("MIOPUNCH_NAT_LAB_ENHANCED_ONLY").as_deref() == Ok("1");
+            && std::env::var("MIOCUBE_NAT_LAB_ENHANCED_ONLY").as_deref() == Ok("1");
         let direct = if enhanced_only {
             let _ = writeln!(
                 std::io::stderr(),

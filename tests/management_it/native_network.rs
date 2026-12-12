@@ -1,7 +1,7 @@
 use std::process::Command;
 
-use miopunch_native_probe::management_auth::ManagementExtension;
-use miopunch_native_probe::native_network::{NativeNetwork, NodeError};
+use miocube_native::management_auth::ManagementExtension;
+use miocube_native::native_network::{NativeNetwork, NodeError};
 use p2panda_auth::Access;
 use p2panda_auth::GroupsExtensionArgs;
 use p2panda_auth::group::{GroupAction, GroupMember};
@@ -192,10 +192,10 @@ async fn invalid_record_cannot_create_a_valid_view() {
     let mut opened = NativeNetwork::create(&path).await.unwrap();
     let anchor = opened.status().anchor;
     let unauthorized = SigningKey::generate();
-    let record = Header::<miopunch_native_probe::management_auth::ManagementExtension>::builder()
+    let record = Header::<miocube_native::management_auth::ManagementExtension>::builder()
         .build(
             &unauthorized,
-            miopunch_native_probe::management_auth::ManagementExtension {
+            miocube_native::management_auth::ManagementExtension {
                 version: 1,
                 log_id: [7; 16],
                 group: p2panda_auth::GroupsExtensionArgs {

@@ -4,7 +4,7 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, presets},
 };
-use miopunch_native_probe::member_path_protocol::RelayValidation;
+use miocube_native::member_path_protocol::RelayValidation;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,

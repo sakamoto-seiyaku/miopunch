@@ -88,7 +88,7 @@ pub(crate) async fn run_with_trace(
     round_log: Option<AttemptLog>,
 ) -> io::Result<Winner> {
     let receiver_wait = cfg!(feature = "nat-lab-test-hooks")
-        && std::env::var("MIOPUNCH_NAT_LAB_RECEIVER_WAIT").as_deref() == Ok("1");
+        && std::env::var("MIOCUBE_NAT_LAB_RECEIVER_WAIT").as_deref() == Ok("1");
     let event = |event: PhaseEvent<'_>, elapsed: std::time::Duration| {
         if let Some(log) = round_log {
             let (phase, outcome, response) = match event {

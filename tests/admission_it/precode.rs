@@ -7,9 +7,9 @@ use native_connections::send_field;
 
 use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
-use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
-use miopunch_native_probe::manual_admission::{AdmissionStage, ManualExchange};
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
+use miocube_native::manual_admission::{AdmissionStage, ManualExchange};
+use miocube_native::native_network::NativeNetwork;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 async fn connect(
     client: &RestrictedEndpoint,
@@ -159,7 +159,7 @@ async fn independent_tls_identities_competing_for_last_use_admit_only_one() {
 async fn redeem(
     admin: &mut NativeNetwork,
     joining: &mut NativeNetwork,
-    code: &miopunch_native_probe::precode::Precode,
+    code: &miocube_native::precode::Precode,
 ) -> bool {
     let ae = bind_local_endpoint(admin).await;
     let je = bind_local_endpoint(joining).await;
@@ -255,8 +255,8 @@ async fn fresh_code_consumes_once_for_existing_member_without_adding_twice() {
 
 #[tokio::test]
 async fn administrator_regrant_never_revives_codes_from_the_previous_authority_origin() {
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::genesis_recovery::GenesisCredential;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::genesis_recovery::GenesisCredential;
     use p2panda_auth::Access;
     use p2panda_core::Hash;
     let dir = tempfile::tempdir().unwrap();
@@ -513,7 +513,7 @@ async fn precode_commit_crash_child() {
     };
     let mut node = NativeNetwork::open(path).await.unwrap();
     node.set_replica_checkpoint_observer(|checkpoint| {
-        use miopunch_native_probe::management_store::RecordCheckpoint;
+        use miocube_native::management_store::RecordCheckpoint;
         let expected = std::env::var("MIO33_CRASH_STAGE").unwrap();
         if (expected == "before" && checkpoint == RecordCheckpoint::BeforePrecodeCommit)
             || (expected == "after" && checkpoint == RecordCheckpoint::AfterPrecodeCommit)
@@ -633,9 +633,9 @@ async fn quota_signed_grant_and_pending_result_recover_at_both_commit_boundaries
 
 #[tokio::test]
 async fn code_is_only_redeemable_and_revocable_at_its_designated_same_network_administrator() {
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::genesis_recovery::GenesisCredential;
-    use miopunch_native_probe::precode::Precode;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::genesis_recovery::GenesisCredential;
+    use miocube_native::precode::Precode;
     use p2panda_core::Hash;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("admin");
@@ -712,8 +712,8 @@ async fn code_is_only_redeemable_and_revocable_at_its_designated_same_network_ad
 }
 
 async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     source
         .admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
@@ -734,8 +734,8 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 
 #[tokio::test]
 async fn late_signed_loss_and_regrant_history_invalidates_the_old_code_origin() {
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::genesis_recovery::GenesisCredential;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::genesis_recovery::GenesisCredential;
     use p2panda_auth::Access;
     use p2panda_core::Hash;
     let dir = tempfile::tempdir().unwrap();
@@ -863,7 +863,7 @@ async fn holder_of_the_same_code_cannot_redeem_as_a_different_tls_identity() {
 
 #[tokio::test]
 async fn old_redemption_cannot_restore_removed_membership_or_replace_a_fresh_grant() {
-    use miopunch_native_probe::daily_management::ManagementAction;
+    use miocube_native::daily_management::ManagementAction;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await

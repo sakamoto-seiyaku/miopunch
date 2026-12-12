@@ -28,7 +28,7 @@ export async function source_file(selection) {
 async function directory(namespace, kind = 'files') {
     if (!/^[a-f0-9]{64}$/.test(namespace)) throw new Error('invalid file namespace');
     const root = await navigator.storage.getDirectory();
-    return root.getDirectoryHandle('miopunch-' + kind + '-' + namespace, {create: true});
+    return root.getDirectoryHandle('miocube-' + kind + '-' + namespace, {create: true});
 }
 
 export async function files_enable(namespace) {

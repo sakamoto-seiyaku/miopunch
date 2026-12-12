@@ -3,7 +3,7 @@
 use std::{error::Error, io::Write, net::Ipv4Addr};
 
 use iroh::EndpointAddr;
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork, network_maintenance::MaintainedNetwork,
 };
 use serde::Deserialize;

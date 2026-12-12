@@ -6,7 +6,7 @@ use iroh::{
     Endpoint, EndpointAddr, SecretKey, TransportAddr,
     endpoint::{PortmapperConfig, RestrictedEndpoint, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
     manual_admission::ManualExchange,
     member_transport::{MemberForwarder, MemberSignalingTransport, SignalingLease},
@@ -17,7 +17,7 @@ use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 #[path = "../support/native_connections.rs"]
 mod native_connections;
 
-pub(crate) const LINK_ALPN: &[u8] = b"miopunch/test-member-signaling-link/1";
+pub(crate) const LINK_ALPN: &[u8] = b"miocube/test-member-signaling-link/1";
 pub(crate) const LEASE: Duration = Duration::from_secs(90);
 
 pub(crate) async fn join(admin: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
@@ -112,7 +112,7 @@ pub(crate) async fn bind_outer(node: &NativeNetwork, fixture_dir: &Path) -> Rest
 /// identity so faulting a tested transport does not also sever its control path.
 pub(crate) struct ForwardingMember {
     node: NativeNetwork,
-    endpoint: miopunch_native_probe::resources::ResourceEndpoint,
+    endpoint: miocube_native::resources::ResourceEndpoint,
     forwarder: MemberForwarder,
     leases: Vec<SignalingLease>,
     outer_endpoints: Vec<RestrictedEndpoint>,
@@ -167,7 +167,7 @@ impl ForwardingMember {
                 .map(TransportAddr::Ip)
                 .chain(self.endpoint.tcp_listen_addrs().into_iter().map(|addr| {
                     TransportAddr::Custom(
-                        miopunch_native_probe::tcp_transport::TcpTransport::address(addr),
+                        miocube_native::tcp_transport::TcpTransport::address(addr),
                     )
                 })),
         );

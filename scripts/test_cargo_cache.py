@@ -2,10 +2,12 @@
 """Cache isolation and cleanup regressions; no Cargo compilation."""
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_cache as cache
 
 
@@ -33,6 +35,7 @@ class CargoCacheTests(unittest.TestCase):
         cache.build_environment(Path('/tmp/shared'), {'RUSTFLAGS': ''})
 
     def test_low_disk_or_oversized_cache_refuses_before_compilation(self):
+        self.assertEqual(cache.MAX_CACHE, 150 * cache.GIB)
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             for state in ({'freeBytes': 1, 'cacheBytes': 0},
                           {'freeBytes': cache.MIN_FREE, 'cacheBytes': cache.MAX_CACHE + 1}):
@@ -43,11 +46,15 @@ class CargoCacheTests(unittest.TestCase):
                 self.assertFalse(entered)
 
     def test_lease_accepts_run_limit_and_prefers_explicit_limit(self):
-        state = {'freeBytes': 10 * cache.GIB, 'cacheBytes': 150 * cache.GIB}
+        state = {'freeBytes': cache.MIN_FREE, 'cacheBytes': 150 * cache.GIB}
         with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(os.environ, {'MIOPUNCH_MAX_CACHE_GIB': '150'}), \
-                patch.object(cache, 'disk_state', return_value=state):
+                patch.dict(os.environ, clear=True), \
+                patch.object(cache, 'fast_disk_state', return_value=state):
             target = Path(directory)
+            with cache.cache_lease(target) as before:
+                self.assertEqual(before, state)
+            os.environ['MIOCUBE_MAX_CACHE_GIB'] = '160'
+            state['cacheBytes'] = 160 * cache.GIB
             with cache.cache_lease(target) as before:
                 self.assertEqual(before, state)
             with self.assertRaisesRegex(cache.CacheError, 'limit is 96.00 GiB'):
@@ -200,13 +207,15 @@ class CargoCacheTests(unittest.TestCase):
             cache.quick_arguments(argparse_quick)
 
     def test_linked_worktree_is_blocked_unless_explicitly_allowed(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             root = Path(directory)
             (root / '.git').write_text('gitdir: /main/.git/worktrees/branch\n')
             self.assertTrue(cache.is_linked_worktree(root))
             with self.assertRaises(cache.CacheError):
                 cache.ensure_worktree_allowed(root=root, allow_worktree=False)
             cache.ensure_worktree_allowed(root=root, allow_worktree=True)
+            with patch.dict(os.environ, {'MIOCUBE_ALLOW_WORKTREE_BUILD': '1'}):
+                cache.ensure_worktree_allowed(root=root, allow_worktree=False)
 
             primary = root / 'primary'
             (primary / '.git').mkdir(parents=True)
@@ -241,7 +250,9 @@ class CargoCacheTests(unittest.TestCase):
             self.assertIn('beta_rtc', steps['rtc-probe'])
             self.assertIn('gamma_helper', steps['rtc-probe'])
             self.assertNotIn('alpha_plain', steps['rtc-probe'])
-            self.assertIn('miopunch-native-tools', steps['rtc-probe-tools'])
+            self.assertIn('miocube-native', steps['rtc-probe'])
+            self.assertIn('miocube-native-tools', steps['rtc-probe-tools'])
+            self.assertIn('miocube-native', steps['windows-lib-tests'])
             self.assertIn('windows-nsh', steps)
             self.assertIn('windows-share-shell', steps)
 

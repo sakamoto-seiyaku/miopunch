@@ -2,7 +2,7 @@
 
 use std::{net::Ipv4Addr, time::Duration};
 
-use miopunch_native_probe::{
+use miocube_native::{
     device_operation::{DeviceAction, DeviceOperation},
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -90,7 +90,7 @@ async fn standby(
 }
 
 async fn five_idle_peers(
-    policy: miopunch_native_probe::network_maintenance::MaintenancePolicy,
+    policy: miocube_native::network_maintenance::MaintenancePolicy,
     legacy: Option<usize>,
 ) {
     let relay = relay().await;
@@ -279,7 +279,7 @@ async fn five_idle_peers(
 #[tokio::test]
 async fn conservative_node_retains_five_idle_peers() {
     five_idle_peers(
-        miopunch_native_probe::network_maintenance::MaintenancePolicy::conservative(),
+        miocube_native::network_maintenance::MaintenancePolicy::conservative(),
         None,
     )
     .await;
@@ -288,7 +288,7 @@ async fn conservative_node_retains_five_idle_peers() {
 #[tokio::test]
 async fn active_node_retains_five_idle_peers() {
     five_idle_peers(
-        miopunch_native_probe::network_maintenance::MaintenancePolicy::active(),
+        miocube_native::network_maintenance::MaintenancePolicy::active(),
         None,
     )
     .await;
@@ -297,7 +297,7 @@ async fn active_node_retains_five_idle_peers() {
 #[tokio::test]
 async fn old_conservative_default_retains_five_idle_peers_after_reopen() {
     five_idle_peers(
-        miopunch_native_probe::network_maintenance::MaintenancePolicy::conservative(),
+        miocube_native::network_maintenance::MaintenancePolicy::conservative(),
         Some(1),
     )
     .await;
@@ -306,7 +306,7 @@ async fn old_conservative_default_retains_five_idle_peers_after_reopen() {
 #[tokio::test]
 async fn old_active_default_retains_five_idle_peers_after_reopen() {
     five_idle_peers(
-        miopunch_native_probe::network_maintenance::MaintenancePolicy::active(),
+        miocube_native::network_maintenance::MaintenancePolicy::active(),
         Some(4),
     )
     .await;
@@ -383,7 +383,7 @@ async fn startup_and_peer_restart_prepare_the_session_before_first_ping() {
 
 #[tokio::test]
 async fn link_information_reports_member_ping_and_its_connection_timeline() {
-    use miopunch_native_probe::native_client::{
+    use miocube_native::native_client::{
         LinkLog, MemberAcquisition, MemberPathKind, MemberPingStage,
     };
 
@@ -615,7 +615,7 @@ async fn first_product_ping_joins_crossed_background_dials() {
 
 #[tokio::test]
 async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session() {
-    use miopunch_native_probe::forwarding::Protocol;
+    use miocube_native::forwarding::Protocol;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (_root, relay, provider, consumer, release, proxy) = held_first_contact().await;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

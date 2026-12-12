@@ -113,10 +113,10 @@ fn error(value: impl std::fmt::Display) -> JsValue {
 
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
-const KEY_NAME: &str = "miopunch-browser-probe-node-key";
+const KEY_NAME: &str = "miocube-browser-node-key";
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
-const ALPN: &[u8] = b"miopunch/browser-probe/1";
+const ALPN: &[u8] = b"miocube/browser-probe/1";
 
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
@@ -223,7 +223,7 @@ use miocube_core::rtc_association;
 #[cfg(feature = "rtc-probe")]
 #[cfg(target_arch = "wasm32")]
 use miocube_core::rtc_ice_profile;
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 #[cfg(target_arch = "wasm32")]
 use miocube_core::rtc_invalidation_fixture;
 #[cfg(feature = "rtc-probe")]

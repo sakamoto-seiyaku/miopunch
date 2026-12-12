@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 pub use self::member_udp::{
     verify_additional_direct_advances_past_failing_candidate,
     verify_private_lan_anti_starvation_invariants,
@@ -58,7 +58,7 @@ use member_udp::{DirectPaths, MemberUdpProbes, PrivateLanRoundInput, ProbeCondit
 use miocube_ext::ConnectionSocket;
 #[cfg(not(wasm_browser))]
 pub(crate) use miocube_ext::MemberUdpPathWork;
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 use miocube_ext::RetirementFilterWork;
 use miocube_ext::{ConnectionPurpose, MemberPaths, RetiredCustomPaths, SuspectPath};
 pub(crate) use miocube_ext::{MemberPathPolicy, MioCubeMessage};
@@ -155,7 +155,7 @@ pub(super) struct RemoteStateActor {
     /// Shares the former 16-message bootstrap budget with the inbox. Pending
     /// carriers are driven by this actor rather than holding an async handler.
     bootstrap_sends: VecDeque<BootstrapSend>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     force_path_id_retry: Option<PathIdRetry>,
     /// State of the actor and hooks into the rest of the remote endpoint.
     ///
@@ -233,7 +233,7 @@ struct State {
     uses_path_health: bool,
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 struct PathIdRetry {
     connection: ConnId,
     pressure: Option<(
@@ -268,7 +268,7 @@ impl RemoteStateActor {
             connections: FxHashMap::default(),
             member_activity: MemberActivity::default(),
             bootstrap_sends: VecDeque::new(),
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             force_path_id_retry: None,
             state: State {
                 endpoint_id,
@@ -914,7 +914,7 @@ fn update_qnt_candidates(
     netwatch::interfaces::sort_socket_addrs_by_scope(&mut additions, interfaces, peer_ip);
     for addr in additions {
         let result = conn.add_nat_traversal_address(addr);
-        if addr.is_ipv6() && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some() {
+        if addr.is_ipv6() && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some() {
             eprintln!(
                 "PEER_IPV6 qnt-announce stable_id={} address={addr} result={result:?}",
                 conn.stable_id(),
@@ -1143,7 +1143,7 @@ struct ConnectionState {
     /// Exact grant sealed by a restricted hook; never a type-wide permission.
     retained_control_custom: Option<iroh_base::CustomAddr>,
     retired_custom: Arc<RetiredCustomPaths>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     retirement_work: Arc<RetirementFilterWork>,
     #[cfg(not(wasm_browser))]
     udp_sockets: Vec<ConnectionSocket>,
@@ -1222,7 +1222,7 @@ pub struct PathSelectionContext<'a> {
 enum PathsSource<'a> {
     Live(&'a FxHashMap<ConnId, ConnectionState>),
     Connection(&'a ConnectionState),
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     Test {
         current: Option<&'a transports::FourTuple>,
         paths: Vec<PathSelectionData<'a>>,
@@ -1246,7 +1246,7 @@ impl<'a> PathSelectionContext<'a> {
     }
 
     /// Constructs a context with synthetic path data for testing.
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(crate) fn for_test(
         current: Option<&'a transports::FourTuple>,
         paths: Vec<PathSelectionData<'a>>,
@@ -1262,7 +1262,7 @@ impl<'a> PathSelectionContext<'a> {
 
     /// The path currently considered the preferred path to the remote endpoint, if any.
     pub fn current(&self) -> Option<&transports::FourTuple> {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if let PathsSource::Test { current, .. } = &self.source {
             return *current;
         }
@@ -1301,7 +1301,7 @@ enum StatsSource {
     },
     /// Boxed so `PathStats` doesn't inflate the enum in production, where
     /// only the `Live` variant is ever constructed.
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     Test(Option<Box<PathStats>>),
 }
 
@@ -1327,7 +1327,7 @@ impl<'a> PathSelectionData<'a> {
     ///
     /// `PathStats` is `#[non_exhaustive]` so callers build it via
     /// `let mut s = PathStats::default(); s.rtt = ...;`.
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(crate) fn for_test(
         network_path: &'a transports::FourTuple,
         stats: Option<PathStats>,
@@ -1350,7 +1350,7 @@ impl<'a> PathSelectionData<'a> {
     pub fn stats(&self) -> Option<PathStats> {
         match &self.source {
             StatsSource::Live { path_id, conn } => conn.path_stats(*path_id),
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             StatsSource::Test(stats) => stats.as_deref().copied(),
         }
     }
@@ -1505,7 +1505,7 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     }
 }
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay() {
     // Default 1s reevaluation interval and fast LAN PTO must still protect newly-opened

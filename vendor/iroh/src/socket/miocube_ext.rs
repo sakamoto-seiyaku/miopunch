@@ -49,6 +49,7 @@ impl Socket {
 
     #[cfg(not(wasm_browser))]
     pub(super) async fn send_udp_probe(&self, remote: SocketAddr) -> io::Result<()> {
+        const PROBE: &[u8] = b"\0MIOCUBE27";
         check_physical_udp(remote, None)?;
         // The fixed bit is clear, so the peer's QUIC stack discards this packet.
         // It only opens a UDP mapping for a candidate approved over control.
@@ -64,7 +65,7 @@ impl Socket {
         };
         let packet = transports::Transmit {
             ecn: None,
-            contents: b"\0MIOPUNCH27",
+            contents: PROBE,
             segment_size: None,
         };
         poll_fn(|cx| {
@@ -255,7 +256,7 @@ impl EndpointInner {
         self.local_interfaces_watcher.clone()
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) fn test_mapped_custom_addr(&self, addr: &iroh_base::CustomAddr) -> SocketAddr {
         self.sock
             .mapped_addrs
@@ -604,7 +605,7 @@ impl EndpointInner {
         })
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_open_admitted_custom_path(
         &self,
         remote: EndpointId,
@@ -727,7 +728,7 @@ impl EndpointInner {
         rx.await.unwrap_or(false)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_retirement_filter_work(
         &self,
         remote: EndpointId,
@@ -748,7 +749,7 @@ impl EndpointInner {
             .map_err(io::Error::other)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_limit_transport_paths(
         &self,
         remote: EndpointId,
@@ -759,7 +760,7 @@ impl EndpointInner {
             .await
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_hold_transport_paths(
         &self,
         remote: EndpointId,
@@ -784,7 +785,7 @@ impl EndpointInner {
             .map_err(io::Error::other)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_hold_path_identifiers(
         &self,
         remote: EndpointId,
@@ -808,7 +809,7 @@ impl EndpointInner {
             .map_err(io::Error::other)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_force_path_id_retry_once(
         &self,
         remote: EndpointId,
@@ -830,7 +831,7 @@ impl EndpointInner {
             .map_err(io::Error::other)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) async fn test_reopen_control_path(
         &self,
         remote: EndpointId,
@@ -995,7 +996,7 @@ impl EndpointInner {
         self.sock.send_udp_probe(addr).await
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(crate) async fn test_force_traversal_ttl_unavailable(&self) {
         self.sock
             .udp_probe_sender
@@ -1004,7 +1005,7 @@ impl EndpointInner {
             .test_force_ttl_unavailable();
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(crate) fn test_observation_servers(&self) -> RelayMap {
         self.observation_servers.clone()
     }
@@ -1437,6 +1438,21 @@ pub struct UdpTraversalPacket {
     pub payload: Vec<u8>,
 }
 
+#[cfg(not(wasm_browser))]
+impl UdpTraversalPacket {
+    const MAGIC: &[u8] = b"\0MIOCUBE63";
+    const HEADER_LEN: usize = Self::MAGIC.len() + 16;
+    const MAX_PAYLOAD_LEN: usize = 256;
+    pub(crate) const MAX_LEN: usize = Self::HEADER_LEN + Self::MAX_PAYLOAD_LEN;
+
+    fn decode(bytes: &[u8]) -> Option<(&[u8; 16], &[u8])> {
+        if !(Self::HEADER_LEN..=Self::MAX_LEN).contains(&bytes.len()) {
+            return None;
+        }
+        bytes.strip_prefix(Self::MAGIC)?.split_first_chunk()
+    }
+}
+
 /// A kernel datagram submission failure. Admission/round failures use the
 /// normal error path and must never be treated as a target-specific miss.
 #[cfg(not(wasm_browser))]
@@ -1846,12 +1862,12 @@ impl UdpTraversalSender {
         if self
             .source_ip
             .is_some_and(|source| source.is_ipv6() != remote.is_ipv6())
-            || payload.len() > 256
+            || payload.len() > UdpTraversalPacket::MAX_PAYLOAD_LEN
         {
             return Err(io::Error::other("invalid traversal datagram"));
         }
         self.authorize().await?;
-        let mut bytes = b"\0MIOPUNCH63".to_vec();
+        let mut bytes = UdpTraversalPacket::MAGIC.to_vec();
         bytes.extend_from_slice(&self.round);
         bytes.extend_from_slice(payload);
         let mut sender = self.socket.udp_probe_sender.lock().await;
@@ -2002,13 +2018,12 @@ impl Socket {
                     {
                         self.stun.receive(*remote, binding.local_addr, bytes);
                     }
-                    if bytes.starts_with(b"\0MIOPUNCH63") && (27..=283).contains(&bytes.len()) {
-                        let round: [u8; 16] = bytes[11..27].try_into().expect("round length");
+                    if let Some((round, payload)) = UdpTraversalPacket::decode(bytes) {
                         if let Some(registration) = self
                             .udp_traversal
                             .lock()
                             .expect("traversal registry")
-                            .get(&round)
+                            .get(round)
                         {
                             let Some(binding) = recv_info.ip_binding else {
                                 continue;
@@ -2030,7 +2045,7 @@ impl Socket {
                                     local_socket_id: id,
                                     local_addr,
                                     remote: *remote,
-                                    payload: bytes[27..].to_vec(),
+                                    payload: payload.to_vec(),
                                 });
                             }
                         }

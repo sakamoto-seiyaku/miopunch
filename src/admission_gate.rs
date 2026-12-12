@@ -26,7 +26,7 @@ pub const ADMISSION_REQUEST_ALPN: &[u8] = crate::connection_coordinator::ADMISSI
 /// Explicit precode selection lets one endpoint serve manual and preauthorized
 /// invitations concurrently. It grants only the same restricted request scope.
 pub const PRECODE_REQUEST_ALPN: &[u8] = crate::connection_coordinator::PRECODE_REQUEST_ALPN;
-pub const CONTROL_ALPN: &[u8] = b"miopunch/control/1";
+pub const CONTROL_ALPN: &[u8] = b"miocube/control/1";
 
 const MAX_SESSIONS: usize = 4096;
 

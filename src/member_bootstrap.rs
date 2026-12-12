@@ -17,7 +17,7 @@ use crate::{
     management_store::{ManagementRecord, ManagementStore, StoreError},
 };
 
-pub const MEMBER_BOOTSTRAP_ALPN: &[u8] = b"miopunch/member-bootstrap/1";
+pub const MEMBER_BOOTSTRAP_ALPN: &[u8] = b"miocube/member-bootstrap/1";
 const MAX_HISTORY: usize = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(12);

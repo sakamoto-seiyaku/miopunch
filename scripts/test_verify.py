@@ -137,6 +137,9 @@ class TestRunnerTests(unittest.TestCase):
                 self.assertEqual(command.call_count, len(groups))
                 for call, (suite, evidence, cases) in zip(command.call_args_list, groups):
                     argv = call.args[0]
+                    self.assertTrue(argv[argv.index("--name") + 1].startswith(f"miocube-verify-{evidence}-"))
+                    self.assertIn(verify.DEFAULT_LAB_IMAGE, argv)
+                    self.assertIn("--pull=never", argv)
                     env_args = [argv[index + 1] for index, value in enumerate(argv) if value == "--env"]
                     self.assertEqual(env_args, [f"RUST_TEST_STACK={expected_value}",
                                                 f"RUST_MIN_STACK={expected_minimum}"])

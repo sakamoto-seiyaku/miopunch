@@ -3,7 +3,7 @@ use iroh::{
     Endpoint, EndpointAddr,
     endpoint::{Builder, Connection, PortmapperConfig, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ADMISSION_REQUEST_ALPN, manual_admission::ManualExchange,
     native_network::NativeNetwork,
 };

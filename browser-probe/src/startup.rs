@@ -23,10 +23,10 @@ impl PreparedNode {
             #[derive(Deserialize)]
             struct ReplacementMarker {
                 #[serde(default)]
-                miopunch_replacement_retired: bool,
+                miocube_replacement_retired: bool,
             }
             if serde_json::from_str::<ReplacementMarker>(&raw)
-                .is_ok_and(|m| m.miopunch_replacement_retired)
+                .is_ok_and(|m| m.miocube_replacement_retired)
             {
                 return Err(error(
                     "source retired after node replacement; use a separate device identity",

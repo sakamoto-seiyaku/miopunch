@@ -381,7 +381,7 @@ pub async fn open_scoped_terminal(
         None => {
             let mut connection_id = [0; 32];
             connection
-                .export_keying_material(&mut connection_id, b"miopunch-terminal-open", &[])
+                .export_keying_material(&mut connection_id, b"miocube-terminal-open", &[])
                 .map_err(|_| io::Error::other("terminal origin unavailable"))?;
             ChannelRequest::new(ChannelOrigin {
                 connection: connection_id,
@@ -435,11 +435,11 @@ impl MemberPair {
         stream: u64,
     ) -> io::Result<ChannelOrigin> {
         let label: &[u8] = match service {
-            MemberService::TerminalChannel => b"miopunch-terminal-open",
-            MemberService::TcpChannel => b"miopunch-forward-open",
-            MemberService::FileChannel => b"miopunch-file-open",
-            MemberService::LinkThroughputChannel => b"miopunch-link-throughput-open",
-            MemberService::ClipboardFileChannel => b"miopunch-clipboard-file-open",
+            MemberService::TerminalChannel => b"miocube-terminal-open",
+            MemberService::TcpChannel => b"miocube-forward-open",
+            MemberService::FileChannel => b"miocube-file-open",
+            MemberService::LinkThroughputChannel => b"miocube-link-throughput-open",
+            MemberService::ClipboardFileChannel => b"miocube-clipboard-file-open",
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let mut origin = [0; 32];
@@ -701,7 +701,7 @@ mod scoped_terminal_fence_tests {
         time::Duration,
     };
 
-    const TEST_ALPN: &[u8] = b"miopunch/scoped-terminal-fence-test/1";
+    const TEST_ALPN: &[u8] = b"miocube/scoped-terminal-fence-test/1";
 
     async fn loopback_pair() -> (iroh::Endpoint, iroh::Endpoint, Connection, Connection) {
         let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)

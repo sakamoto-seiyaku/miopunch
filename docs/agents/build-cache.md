@@ -35,8 +35,8 @@ read-only reviews freely; run Cargo compilation and tests on the primary
 checkout per wave.
 
 The root package contains the SDK and its test CLI. The auxiliary programs
-are explicit targets of `miopunch-native-tools`, outside the default root test
-selection. Build them with `-p miopunch-native-tools --bin <name>`; the shared
+are explicit targets of `miocube-native-tools`, outside the default root test
+selection. Build them with `-p miocube-native-tools --bin <name>`; the shared
 command helper also selects their package for existing build drivers. Workspace
 checks include the tools and forward the existing hook features. Binary unit
 tests remain enabled for the programs that contain them.
@@ -51,7 +51,7 @@ store. Browser builders and fixtures prefer this path; `receipt.json` beside it
 retains the original release and binary identity. It is independent of Cargo's
 cache and historical run directories.
 
-CLI integration tests accept `MIOPUNCH_TEST_CLI` for a verified pin and otherwise
+CLI integration tests accept `MIOCUBE_TEST_CLI` for a verified pin and otherwise
 retain Cargo's normal `CARGO_BIN_EXE_*` behavior. Browser fixtures and kernel
 labs receive the selected artifact paths from their runner. `--strip-debug`
 transforms an owned deployment copy and removes it after its runtime owner ends.
@@ -72,7 +72,7 @@ rtk proxy python3 scripts/cargo_cache.py quick --wasm
 
 # Batched tests or explicit Cargo commands:
 rtk proxy python3 scripts/cargo_cache.py run -- \
-  test --locked --offline -p miopunch-native-probe --lib --test admission_it --jobs 2
+  test --locked --offline -p miocube-native --lib --test admission_it --jobs 2
 
 # Fetch and lock dependencies for selected targets before offline checks:
 rtk proxy python3 scripts/cargo_cache.py run -- \
@@ -103,13 +103,13 @@ automatically bounds linked executables per profile to the 3 newest outputs
 (while preserving all executables emitted in the current invocation and active
 `.rlib`/`.rmeta` dependencies), and records Cargo's actual `fresh`/rebuilt
 artifact counts and raw logs. Its defaults require 10 GiB free and bound the
-shared cache to 80 GiB before starting another build. Host Linux ELF linking
+shared cache to 150 GiB before starting another build. Host Linux ELF linking
 routes through `scripts/linux-mold-linker.sh` (`mold` when installed, falling
 back to `cc`), and Windows PE/COFF cross-linking routes through
 `scripts/windows-lld-linker.sh` (`x86_64-w64-mingw32-gcc -fuse-ld=lld` on the
 host, without Docker) without modifying `RUSTFLAGS` or splitting crate
 fingerprints. If either threshold is hit, inspect usage first. Only with explicit
-approval, set `MIOPUNCH_MAX_CACHE_GIB` in the command or
+approval, set `MIOCUBE_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
 For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The
 cache path, lease and free-space requirement still apply.
@@ -169,7 +169,7 @@ sharing those host outputs across mismatched libc systems can make a later
 Windows/WASM/native build execute an incompatible cached ELF.
 
 Any future different-libc containerized Linux builder must therefore keep one
-stable image-identified cache leaf under `target/.miopunch-toolchains/` inside
+stable image-identified cache leaf under `target/.miocube-toolchains/` inside
 the same outer repository cache lease and total disk budget—never a per-run
 cache, and never by copying `target/`. The normal Debian/native, Windows cross,
 WASM and Android graphs retain their existing shared locations and profiles.

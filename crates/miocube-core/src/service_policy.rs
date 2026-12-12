@@ -30,8 +30,8 @@ use crate::{
     },
 };
 
-pub const POLICY_ALPN: &[u8] = b"miopunch/service-policy/1";
-pub const GUEST_ALPN: &[u8] = b"miopunch/guest-invitation/1";
+pub const POLICY_ALPN: &[u8] = b"miocube/service-policy/1";
+pub const GUEST_ALPN: &[u8] = b"miocube/guest-invitation/1";
 pub const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 // A single signed update can observe a full frontier of 4,096 digests.
@@ -101,7 +101,7 @@ impl GuestInvitation {
     }
     pub fn text(&self) -> Result<String, PolicyError> {
         let bytes = Zeroizing::new(self.encode()?);
-        let mut link = String::from("miopunch://guest/");
+        let mut link = String::from("miocube://guest/");
         URL_SAFE_NO_PAD.encode_string(bytes.as_slice(), &mut link);
         Ok(link)
     }
@@ -113,7 +113,7 @@ impl GuestInvitation {
         let bytes = if let Some(value) = std::str::from_utf8(bytes)
             .ok()
             .map(str::trim)
-            .and_then(|s| s.strip_prefix("miopunch://guest/"))
+            .and_then(|s| s.strip_prefix("miocube://guest/"))
         {
             URL_SAFE_NO_PAD
                 .decode_vec(value, &mut decoded)

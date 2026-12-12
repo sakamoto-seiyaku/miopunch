@@ -560,7 +560,7 @@ async fn coordinate_server_round(
     remote.validate()?;
     check_scope(control, gate, &scope, snapshot)?;
     #[cfg(feature = "nat-lab-test-hooks")]
-    if let Ok(value) = std::env::var("MIOPUNCH_LEGACY_PREVIOUS_FAILURES") {
+    if let Ok(value) = std::env::var("MIOCUBE_LEGACY_PREVIOUS_FAILURES") {
         let count = value
             .parse::<usize>()
             .map_err(|_| invalid("invalid test history count"))?;
@@ -951,7 +951,7 @@ impl Attempt {
         gate: &AdmissionGate,
     ) -> io::Result<DataPathOpen> {
         let early_validation = cfg!(feature = "nat-lab-test-hooks")
-            && std::env::var("MIOPUNCH_NAT_LAB_EARLY_VALIDATE").as_deref() == Ok("1");
+            && std::env::var("MIOCUBE_NAT_LAB_EARLY_VALIDATE").as_deref() == Ok("1");
         let local = self
             .local_winner
             .ok_or_else(|| invalid("NAT winner has no local binding"))?;
@@ -1240,7 +1240,7 @@ impl Attempt {
             .min(crate::connection_budget::MAX)
             .saturating_mul(2);
         #[cfg(feature = "nat-lab-test-hooks")]
-        let (phase_ms, handoff_grace) = match std::env::var("MIOPUNCH_NAT_LAB_PHASE_MS") {
+        let (phase_ms, handoff_grace) = match std::env::var("MIOCUBE_NAT_LAB_PHASE_MS") {
             Ok(value) => (
                 value
                     .parse::<u64>()

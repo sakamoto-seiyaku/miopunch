@@ -19,7 +19,7 @@ const server = http.createServer(async (request, response) => {
   try {
     if (request.url === '/') {
       response.writeHead(200, { 'Content-Type': 'text/html' });
-      response.end('<!doctype html><title>miopunch technical onboarding host</title>');
+      response.end('<!doctype html><title>MioCube technical onboarding host</title>');
       return;
     }
     let resource = new URL(request.url, 'http://localhost').pathname;
@@ -49,7 +49,7 @@ const address = `http://127.0.0.1:${server.address().port}/`;
 await mkdir(privateDirectory, { recursive: true, mode: 0o700 });
 
 async function load(actor) {
-  if (process.env.MIOPUNCH_BROWSER_TEST_PAGE_ERRORS === '1') {
+  if (process.env.MIOCUBE_BROWSER_TEST_PAGE_ERRORS === '1') {
     actor.page.on('pageerror', error => process.stderr.write(`${error.stack ?? error}\n`));
     actor.page.on('console', message => {
       if (message.type() === 'error') process.stderr.write(`${message.text()}\n`);
@@ -132,13 +132,13 @@ async function dispatch(command) {
       actor.page = reopened;
     }
     await actor.page.goto(address + 'file-host/');
-    await actor.page.evaluate(() => window.miopunch.ready);
+    await actor.page.evaluate(() => window.miocube.ready);
     await actor.page.getByRole('button', {name: 'Start / reopen node'}).click();
     await actor.page.locator('#file-tasks').waitFor();
     if (args[0]) await actor.page.locator(`[data-task="${args[0]}"]`).waitFor();
     return actor.page.evaluate(() => {
-      window.node = window.miopunch.node;
-      return window.miopunch.status().id;
+      window.node = window.miocube.node;
+      return window.miocube.status().id;
     });
   }
   if (op === 'file_task_view_text') return actor.page.locator(`[data-task="${args[0]}"]`).innerText();
@@ -413,7 +413,7 @@ async function dispatch(command) {
   if (op === 'file_partial_size') {
     return actor.page.evaluate(async task => {
       const root = await navigator.storage.getDirectory();
-      const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+      const partials = await root.getDirectoryHandle('miocube-file-partials-' + window.node.id());
       const entry = await partials.getFileHandle('.partial-' + task);
       return (await entry.getFile()).size;
     }, args[0]);
@@ -422,7 +422,7 @@ async function dispatch(command) {
     const size = await actor.page.evaluate(async ([operation, name, source]) => {
       if (operation === 'file_partial_hash') {
         const root = await navigator.storage.getDirectory();
-        const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+        const partials = await root.getDirectoryHandle('miocube-file-partials-' + window.node.id());
         const file = await (await partials.getFileHandle('.partial-' + name)).getFile();
         if (file.size < source) throw new Error('OPFS file is shorter than its checkpoint');
         window.checksumFile = file.slice(0, source);
@@ -445,12 +445,12 @@ async function dispatch(command) {
   if (op === 'file_list' || op === 'file_remove') {
     return actor.page.evaluate(async ([operation, args]) => {
       const root = await navigator.storage.getDirectory();
-      const dir = await root.getDirectoryHandle('miopunch-files-' + window.node.id());
+      const dir = await root.getDirectoryHandle('miocube-files-' + window.node.id());
       if (operation === 'file_remove') { await dir.removeEntry(args[0]); return true; }
       const names = [];
       for await (const name of dir.keys()) names.push(name);
       try {
-        const partials = await root.getDirectoryHandle('miopunch-file-partials-' + window.node.id());
+        const partials = await root.getDirectoryHandle('miocube-file-partials-' + window.node.id());
         for await (const name of partials.keys()) names.push(name);
       } catch (error) {
         if (error.name !== 'NotFoundError') throw error;

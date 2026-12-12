@@ -51,7 +51,7 @@ fn join_link_mode(link: &str) -> JoinMode {
 
 fn has_precode(link: &str) -> bool {
     #[cfg(feature = "host-runtime")]
-    return miopunch_native_probe::native_client::ClientInvitation::decode(link.as_bytes())
+    return miocube_native::native_client::ClientInvitation::decode(link.as_bytes())
         .and_then(|invitation| invitation.precode_bytes())
         .is_ok_and(|code| code.is_some());
 
@@ -336,7 +336,7 @@ fn join_form(
                                     p,
                                 ))
                                 .child(qr.decode.map(|decode| {
-                                    let prefix = if guest { "miopunch://guest/" } else { "miopunch://invite/" };
+                                    let prefix = if guest { "miocube://guest/" } else { "miocube://invite/" };
                                     load_qr_button(invite, error, decode, prefix, p)
                                 }))
                                 .child(camera_button(error, p)),
@@ -840,7 +840,7 @@ pub(super) fn invitation_code(
     qr: QrCallbacks,
     p: UiPalette,
 ) -> View {
-    let shareable = code.replacen("miopunch://invite/", "miocube-onboarding://invite/", 1);
+    let shareable = code.replacen("miocube://invite/", "miocube-onboarding://invite/", 1);
     let render = qr.image.and_then(|image| image(&shareable));
     let shareable = miocube_types::host_ipc::LocalApiSecret::from(shareable);
     let copied = signal(None::<Result<(), &'static str>>);

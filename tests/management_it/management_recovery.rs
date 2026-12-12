@@ -10,16 +10,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, endpoint::Connection};
-use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
-use miopunch_native_probe::daily_management::ManagementAction;
-use miopunch_native_probe::genesis_recovery::GenesisCredential;
-use miopunch_native_probe::management_recovery::{
+use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
+use miocube_native::daily_management::ManagementAction;
+use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::management_recovery::{
     MANAGEMENT_RECOVERY_ALPN, RecoveryRequest, RecoveryStage,
 };
 #[cfg(feature = "replica-test-hooks")]
-use miopunch_native_probe::management_store::RecordCheckpoint;
-use miopunch_native_probe::manual_admission::{AdmissionStage, ManualExchange, ManualInvitation};
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::management_store::RecordCheckpoint;
+use miocube_native::manual_admission::{AdmissionStage, ManualExchange, ManualInvitation};
+use miocube_native::native_network::NativeNetwork;
 use p2panda_auth::Access;
 use p2panda_core::Hash;
 
@@ -85,7 +85,7 @@ async fn recovery_endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
 
 #[tokio::test]
 async fn interrupted_history_reopens_without_authority_and_finishes_recovery() {
-    use miopunch_native_probe::management_auth::ManagementExtension;
+    use miocube_native::management_auth::ManagementExtension;
     use p2panda_auth::{
         GroupsExtensionArgs,
         group::{GroupAction, GroupMember},
@@ -569,7 +569,7 @@ async fn process_exit_after_authorization_save_resumes_same_root_grant_without_a
 async fn security_fixture() -> (
     tempfile::TempDir,
     p2panda_core::SigningKey,
-    miopunch_native_probe::native_network::NodeStatus,
+    miocube_native::native_network::NodeStatus,
     NativeNetwork,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -585,7 +585,7 @@ async fn security_fixture() -> (
 
 #[tokio::test]
 async fn client_serves_another_recovery_while_a_recipient_processes_history() {
-    use miopunch_native_probe::{native_client::NativeClient, recovery_card::RecoveryCard};
+    use miocube_native::{native_client::NativeClient, recovery_card::RecoveryCard};
 
     let (dir, root, original, member) = security_fixture().await;
     let local = local_direct_resource_config();
@@ -639,7 +639,7 @@ async fn client_serves_another_recovery_while_a_recipient_processes_history() {
     receive_field(&exchange, &mut history).await.unwrap();
     let (_, originals): (Option<Hash>, Vec<(Vec<u8>, Option<Vec<u8>>)>) =
         p2panda_core::cbor::decode_cbor_strict(history.as_slice()).unwrap();
-    let mut auth = miopunch_native_probe::management_auth::ManagementAuth::new(original.anchor);
+    let mut auth = miocube_native::management_auth::ManagementAuth::new(original.anchor);
     for (header, body) in originals {
         auth.accept_record(&header, body.as_deref()).unwrap();
     }
@@ -713,8 +713,8 @@ async fn client_serves_another_recovery_while_a_recipient_processes_history() {
 
 fn signed_proof(
     root: &p2panda_core::SigningKey,
-    c: &(impl miopunch_native_probe::control_protocol::AuthenticatedControl + ?Sized),
-    anchor: miopunch_native_probe::management_auth::NetworkAnchor,
+    c: &(impl miocube_native::control_protocol::AuthenticatedControl + ?Sized),
+    anchor: miocube_native::management_auth::NetworkAnchor,
     recovering: iroh_base::EndpointId,
     contact: iroh_base::EndpointId,
 ) -> [u8; 64] {
@@ -723,15 +723,15 @@ fn signed_proof(
 }
 
 fn root_statement(
-    c: &(impl miopunch_native_probe::control_protocol::AuthenticatedControl + ?Sized),
-    anchor: miopunch_native_probe::management_auth::NetworkAnchor,
+    c: &(impl miocube_native::control_protocol::AuthenticatedControl + ?Sized),
+    anchor: miocube_native::management_auth::NetworkAnchor,
     recovering: iroh_base::EndpointId,
     contact: iroh_base::EndpointId,
 ) -> Vec<u8> {
     let mut binding = [0; 32];
     c.export_keying_material(&mut binding, b"EXPORTER-Channel-Binding", b"")
         .unwrap();
-    let mut statement = b"miopunch/genesis-recovery/v1\0".to_vec();
+    let mut statement = b"miocube/genesis-recovery/v1\0".to_vec();
     statement.extend_from_slice(anchor.root.as_bytes());
     statement.extend_from_slice(anchor.genesis.as_bytes());
     statement.extend_from_slice(recovering.as_bytes());
@@ -745,9 +745,9 @@ fn root_record(
     action: p2panda_auth::group::GroupAction<p2panda_core::VerifyingKey>,
     dependencies: Vec<Hash>,
     log_id: [u8; 16],
-) -> miopunch_native_probe::management_store::ManagementRecord {
-    use miopunch_native_probe::management_auth::ManagementExtension;
-    miopunch_native_probe::management_store::ManagementRecord::new(
+) -> miocube_native::management_store::ManagementRecord {
+    use miocube_native::management_auth::ManagementExtension;
+    miocube_native::management_store::ManagementRecord::new(
         p2panda_core::Header::<ManagementExtension>::builder()
             .build(
                 root,
@@ -826,7 +826,7 @@ enum InvalidGrant {
 }
 
 async fn rejected_signed_grant(fault: InvalidGrant) {
-    use miopunch_native_probe::management_auth::ManagementExtension;
+    use miocube_native::management_auth::ManagementExtension;
     use p2panda_auth::group::{GroupAction, GroupMember};
     let (dir, root, original, mut member) = security_fixture().await;
     let me = recovery_endpoint(&member).await;
@@ -906,12 +906,12 @@ async fn rejected_signed_grant(fault: InvalidGrant) {
 }
 
 async fn send_history_fixture(
-    connection: &(impl miopunch_native_probe::control_protocol::AuthenticatedControl + ?Sized),
+    connection: &(impl miocube_native::control_protocol::AuthenticatedControl + ?Sized),
     root: &p2panda_core::SigningKey,
-    anchor: miopunch_native_probe::management_auth::NetworkAnchor,
+    anchor: miocube_native::management_auth::NetworkAnchor,
     local: iroh_base::EndpointId,
     authorization: Option<Hash>,
-    records: &[miopunch_native_probe::management_store::ManagementRecord],
+    records: &[miocube_native::management_store::ManagementRecord],
 ) {
     let exchange = connection.accept_control_exchange().await.unwrap();
     let (send, recv) = (&exchange, &exchange);
@@ -939,8 +939,8 @@ async fn send_history_fixture(
 }
 
 async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     source
         .admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
@@ -1103,7 +1103,7 @@ async fn persisted_root_proof_is_not_accepted_on_a_replayed_tls_session() {
 
 #[tokio::test]
 async fn same_root_alternate_signed_history_cannot_replace_canonical_network_after_proof() {
-    use miopunch_native_probe::management_auth::{ManagementAuth, NetworkAnchor};
+    use miocube_native::management_auth::{ManagementAuth, NetworkAnchor};
     use p2panda_auth::group::{GroupAction, GroupMember};
     let (dir, root, original, member) = security_fixture().await;
     let me = recovery_endpoint(&member).await;
@@ -1296,7 +1296,7 @@ async fn completed_recovery_retries_same_root_grant_without_duplicate_add() {
 
 #[tokio::test]
 async fn both_offline_old_administrators_survive_recovery_and_root_confirmation_is_explicit() {
-    use miopunch_native_probe::daily_management::ManagementError;
+    use miocube_native::daily_management::ManagementError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("original");
     let mut original = NativeNetwork::create(&cp).await.unwrap();
@@ -1645,7 +1645,7 @@ async fn removed_recovery_for_rejoin() -> (
     tempfile::TempDir,
     NativeNetwork,
     NativeNetwork,
-    miopunch_native_probe::management_recovery::RecoveryProgress,
+    miocube_native::management_recovery::RecoveryProgress,
 ) {
     let (dir, root, original, mut member) = security_fixture().await;
     let me = recovery_endpoint(&member).await;

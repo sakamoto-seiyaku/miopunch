@@ -7,7 +7,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     endpoint::{BeforeConnectOutcome, EndpointHooks, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ADMISSION_REQUEST_ALPN,
     manual_admission::ManualExchange,
     native_network::{FUSED_MEMBER_ALPN, NativeNetwork},
@@ -262,7 +262,7 @@ async fn nine_members(cancel_one: bool) {
 #[tokio::test]
 async fn relay_improvement_shares_positions_with_first_contacts() {
     use iroh::TransportAddr;
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     timeout(Duration::from_secs(50),async {
         let root = tempfile::tempdir().unwrap();
         let mut hub = create_hub(&root.path().join("hub")).await;
@@ -403,7 +403,7 @@ async fn relay_improvement_shares_positions_with_first_contacts() {
 
 #[tokio::test]
 async fn ordinary_qnt_keeps_its_position_until_the_path_acknowledges() {
-    use miopunch_native_probe::path_selection::PathPreference;
+    use miocube_native::path_selection::PathPreference;
     let root = tempfile::tempdir().unwrap();
     let mut hub = create_hub(&root.path().join("hub")).await;
     let peer = join(&mut hub, &root.path().join("peer")).await;

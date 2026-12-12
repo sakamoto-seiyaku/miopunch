@@ -2677,7 +2677,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         .await?;
     for (invitation_text, alias, expected) in [
         (
-            "miopunch://guest/invalid".into(),
+            "miocube://guest/invalid".into(),
             None,
             "invalid guest invitation",
         ),

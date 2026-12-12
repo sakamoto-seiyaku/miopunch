@@ -32,7 +32,7 @@ Windows 串流支持 H.264、HEVC、AV1 三种硬件编码（AMD AMF、NVIDIA NV
 
 ## Windows 服务媒体与安全桌面
 
-MIOPUNCH-272 将生产实现收口于 `desktop_stream`；`rtc_*_fixture` 只在启用 `rtc-probe` 且编译测试或显式开启 `miopunch-test-hooks` 时开放。Session 0 的 `media_mux` 用 `SessionScope` 隔离串流会话，用独立的音频、视频 `EpochScope` 淘汰各自的旧代帧；任一路重置不重启另一路。捕获线程异常退出时通知活动会话报错，不保留表面在线的陈旧画面。[分轨回归用例](../../../src/windows_service/media_mux.rs)检查旧代帧拒绝及音频重置的独立队列。
+MIOPUNCH-272 将生产实现收口于 `desktop_stream`；`rtc_*_fixture` 只在启用 `rtc-probe` 且编译测试或显式开启 `miocube-test-hooks` 时开放。Session 0 的 `media_mux` 用 `SessionScope` 隔离串流会话，用独立的音频、视频 `EpochScope` 淘汰各自的旧代帧；任一路重置不重启另一路。捕获线程异常退出时通知活动会话报错，不保留表面在线的陈旧画面。[分轨回归用例](../../../src/windows_service/media_mux.rs)检查旧代帧拒绝及音频重置的独立队列。
 
 活动控制台桌面代理使用 `PerMonitorV2` DPI 感知。安全注意序列只由 Windows Session 0 的 LocalSystem 服务在活动控制授权下调用 `SendSAS(FALSE)`，且系统 `SoftwareSASGeneration` 必须允许服务（值 1 或 3）；返回只确认提交给系统，不证明安全桌面已切换。单进程模式不提供此能力。
 

@@ -1,7 +1,7 @@
 //! Owns the draft that can be submitted to the current file host.
 use super::{ClientError, NodeBackend, Snapshot, UserControlRequest, rpc_ok, shares};
 use crate::node::runtime::spawn_selection_scan;
-use miopunch_native_probe::native_client::OwnedFileSelection;
+use miocube_native::native_client::OwnedFileSelection;
 use std::{
     path::PathBuf,
     sync::{
@@ -285,7 +285,7 @@ impl FileController {
             }
             (NodeBackend::Service(control), Some((_, FileSelection::Paths(paths)))) => {
                 #[cfg(windows)]
-                miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient::
+                miocube_native::windows_service::collab_files::CompanionFileDataClient::
                     authorize_windows_companion_share_paths(&peer, paths)?;
                 rpc_ok(
                     *control,

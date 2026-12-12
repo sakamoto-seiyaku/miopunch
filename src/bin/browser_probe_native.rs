@@ -3,9 +3,9 @@ use std::{error::Error, io::Write, net::SocketAddr, str::FromStr, time::Duration
 use iroh::{Endpoint, RelayMode, endpoint::presets};
 use iroh_base::RelayUrl;
 use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
-use miopunch_native_probe::native_network::{prefer_product_cipher, tls256_provider};
+use miocube_native::native_network::{prefer_product_cipher, tls256_provider};
 
-const ALPN: &[u8] = b"miopunch/browser-probe/1";
+const ALPN: &[u8] = b"miocube/browser-probe/1";
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn validate_request(request: &[u8]) -> Result<(), &'static str> {

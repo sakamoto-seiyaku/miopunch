@@ -65,7 +65,7 @@ allowed_external_types = [
 ]
 
 [features]
-miopunch-test-hooks = ["netwatch/miopunch-test-hooks", "noq/miopunch-test-hooks"]
+miocube-test-hooks = ["netwatch/miocube-test-hooks", "noq/miocube-test-hooks"]
 default = [
     "metrics",
     "fast-apple-datapath",

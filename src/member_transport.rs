@@ -28,7 +28,7 @@ use tokio_util::sync::{CancellationToken, PollSender};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
-    feature = "miopunch-test-hooks",
+    feature = "miocube-test-hooks",
     feature = "member-signaling-test-hooks"
 ))]
 use std::sync::atomic::AtomicU64;
@@ -300,7 +300,7 @@ pub struct MemberForwarder {
     gate: AdmissionGate,
     links: ForwardLinks,
     #[cfg(any(
-        feature = "miopunch-test-hooks",
+        feature = "miocube-test-hooks",
         feature = "member-signaling-test-hooks"
     ))]
     forward_delay_ms: Arc<AtomicU64>,
@@ -383,7 +383,7 @@ impl MemberForwarder {
             gate,
             links: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(
-                feature = "miopunch-test-hooks",
+                feature = "miocube-test-hooks",
                 feature = "member-signaling-test-hooks"
             ))]
             forward_delay_ms: Arc::new(AtomicU64::new(0)),
@@ -537,7 +537,7 @@ impl MemberForwarder {
         let receive_data_routes =
             matches!(self.carrier, Carrier::Data).then(|| self.data_routes.clone());
         #[cfg(any(
-            feature = "miopunch-test-hooks",
+            feature = "miocube-test-hooks",
             feature = "member-signaling-test-hooks"
         ))]
         let forward_delay_ms = self.forward_delay_ms.clone();
@@ -560,7 +560,7 @@ impl MemberForwarder {
                 batch.next().await;
                 let packet = read_packet(&mut recv).await?;
                 #[cfg(any(
-                    feature = "miopunch-test-hooks",
+                    feature = "miocube-test-hooks",
                     feature = "member-signaling-test-hooks"
                 ))]
                 {
@@ -1204,7 +1204,7 @@ impl MemberDataRelay {
     /// Delay each actual forwarding operation before its current permission check.
     /// Existing operation cancellation also cancels this test-only delay.
     #[cfg(any(
-        feature = "miopunch-test-hooks",
+        feature = "miocube-test-hooks",
         feature = "member-signaling-test-hooks"
     ))]
     pub fn test_forward_delay_ms(&self, delay_ms: u64) {

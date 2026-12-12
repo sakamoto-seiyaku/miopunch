@@ -26,7 +26,7 @@ mod pool_shutdown_tests {
     #[tokio::test]
     async fn close_joins_a_connection_returning_during_shutdown() {
         let directory = std::env::temp_dir().join(format!(
-            "miopunch-sqlite-close-{}-{}",
+            "miocube-sqlite-close-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

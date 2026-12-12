@@ -56,12 +56,12 @@ pub(crate) enum MioCubeMessage {
         remote: iroh_base::CustomAddr,
         tx: oneshot::Sender<bool>,
     },
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     TestRetirementFilterWork {
         conn_id: usize,
         tx: oneshot::Sender<Result<[u64; 3], &'static str>>,
     },
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     TestLimitTransportPaths {
         conn_id: usize,
         allowed: Vec<TransportAddr>,
@@ -89,7 +89,7 @@ pub(crate) enum MioCubeMessage {
         conn_id: usize,
         tx: oneshot::Sender<Result<(), &'static str>>,
     },
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     TestForcePathIdRetry {
         conn_id: usize,
         pressure: Option<(
@@ -109,7 +109,7 @@ pub(crate) enum MioCubeMessage {
         remote: iroh_base::CustomAddr,
         tx: oneshot::Sender<Result<(), &'static str>>,
     },
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     TestReopenControlPath {
         conn_id: usize,
         remote: iroh_base::CustomAddr,
@@ -153,7 +153,7 @@ impl RemoteStateActor {
                 if own_candidate && tx.is_closed() {
                     return;
                 }
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 if self.test_defer_path_identifiers(ConnId(conn_id)) {
                     let _ = tx.send(Err(PATH_IDENTIFIERS_UNAVAILABLE));
                     return;
@@ -279,7 +279,7 @@ impl RemoteStateActor {
                     .is_some_and(|state| state.retained_control_data_is_current(&remote));
                 let _ = tx.send(current);
             }
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             MioCubeMessage::TestRetirementFilterWork { conn_id, tx } => {
                 let result = self
                     .connections
@@ -296,7 +296,7 @@ impl RemoteStateActor {
                     .ok_or("connection not registered");
                 let _ = tx.send(result);
             }
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             MioCubeMessage::TestLimitTransportPaths {
                 conn_id,
                 allowed,
@@ -337,14 +337,14 @@ impl RemoteStateActor {
                 if tx.is_closed() {
                     return;
                 }
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 let defer_identifiers = self.test_defer_path_identifiers(ConnId(conn_id));
                 #[cfg(not(wasm_browser))]
                 trace!(conn_id, ?local, %remote, "opening requested data path");
                 let result = if let Some(state) = self.connections.get(&ConnId(conn_id)) {
                     if let Some(conn) = state.handle.upgrade() {
                         if conn.side().is_client() {
-                            #[cfg(feature = "miopunch-test-hooks")]
+                            #[cfg(feature = "miocube-test-hooks")]
                             if defer_identifiers {
                                 let _ = tx.send(Err(PATH_IDENTIFIERS_UNAVAILABLE));
                                 return;
@@ -434,7 +434,7 @@ impl RemoteStateActor {
                 };
                 let _ = tx.send(result);
             }
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             MioCubeMessage::TestForcePathIdRetry {
                 conn_id,
                 pressure,
@@ -494,7 +494,7 @@ impl RemoteStateActor {
                 };
                 let _ = tx.send(result);
             }
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             MioCubeMessage::TestReopenControlPath {
                 conn_id,
                 remote,
@@ -565,7 +565,7 @@ impl RemoteStateActor {
 }
 
 impl RemoteStateActor {
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn test_defer_path_identifiers(&mut self, connection: ConnId) -> bool {
         let Some(retry) = self
             .force_path_id_retry
@@ -854,7 +854,7 @@ impl RemoteStateActor {
         let Some(member) = &state.member_paths else {
             return;
         };
-        let trace_ipv6 = std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some();
+        let trace_ipv6 = std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some();
         let activity = member.policy.active();
         let active = activity || peer_advertised;
         let enhanced = member.policy.checks_enhanced_udp();
@@ -1899,7 +1899,7 @@ impl<'a> PathSelectionContext<'a> {
 
     /// Exercise the real scorer with deterministic observations, without
     /// constructing a connection or granting permission to a path.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_select_biased_rtt_with_tcp(
         current: Option<&'a transports::FourTuple>,
@@ -1975,12 +1975,12 @@ impl<'a> PathSelectionContext<'a> {
         self.current.is_some_and(|path| {
             path.address == *candidate.network_path && path.local_socket == candidate.local_socket
         }) || {
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             {
                 matches!(&self.source, PathsSource::Test { current: Some(current), .. }
                     if *current == candidate.network_path)
             }
-            #[cfg(not(any(test, feature = "miopunch-test-hooks")))]
+            #[cfg(not(any(test, feature = "miocube-test-hooks")))]
             {
                 false
             }
@@ -2529,12 +2529,12 @@ impl RemoteStateActor {
         // revocations without retaining a predicate and snapshot per retirement.
         let retired_custom = Arc::new(RetiredCustomPaths::default());
         let retired = retired_custom.clone();
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let retirement_work = Arc::new(RetirementFilterWork::default());
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let work = retirement_work.clone();
         conn.restrict_paths(move |addr| {
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             {
                 work.packet_checks
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2632,7 +2632,7 @@ impl RemoteStateActor {
                 member_paths: None,
                 retained_control_custom: None,
                 retired_custom,
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 retirement_work,
                 #[cfg(not(wasm_browser))]
                 udp_sockets: Vec::new(),
@@ -2904,7 +2904,7 @@ impl RemoteStateActor {
             return false;
         }
         let binding = state.register_and_configure_path(conn_id, conn_state, path);
-        if std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+        if std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
             && let Some(binding) = &binding
             && matches!(binding.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
         {
@@ -3229,7 +3229,7 @@ impl RemoteStateActor {
                     && !routing.is_selected(conn_state, *path_id, path_fourtuple)
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
-                    if std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+                    if std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
                         && matches!(path_fourtuple.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
                     {
                         let stats = path.stats();
@@ -3470,7 +3470,7 @@ impl<'a> PathSelectionContext<'a> {
                         })
                     }),
             ),
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             PathsSource::Test { paths, .. } => Box::new(paths.iter().cloned()),
         }
     }
@@ -3540,13 +3540,13 @@ impl RetiredCustomPaths {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn len(&self) -> usize {
         self.addresses.read().expect("retired custom paths").len()
     }
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[derive(Debug, Default)]
 pub(super) struct RetirementFilterWork {
     pub(super) packet_checks: std::sync::atomic::AtomicU64,

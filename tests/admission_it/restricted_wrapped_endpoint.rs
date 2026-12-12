@@ -5,7 +5,7 @@ use iroh::{
     endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, RestrictedEndpoint},
     protocol::{AcceptError, ProtocolHandler},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{AdmissionGate, ProtocolScope},
     admission_proof::{AdmissionScope, AdmissionSecret},
 };
@@ -19,8 +19,8 @@ use std::{
     time::Duration,
 };
 const NETWORK: [u8; 32] = [23; 32];
-const PROTOCOL: &[u8] = b"miopunch/wrapped-restricted-member/1";
-const LATER_PROTOCOL: &[u8] = b"miopunch/wrapped-restricted-dynamic/1";
+const PROTOCOL: &[u8] = b"miocube/wrapped-restricted-member/1";
+const LATER_PROTOCOL: &[u8] = b"miocube/wrapped-restricted-dynamic/1";
 
 #[derive(Clone, Debug)]
 struct LegacyCheck {

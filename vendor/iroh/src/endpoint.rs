@@ -279,7 +279,7 @@ impl Builder {
         );
         tls_config.enforce_256bit_traffic = self.require_256bit_traffic_cipher;
         let static_config = StaticConfig {
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             suppress_member_direct_announcements: self.miocube.suppress_member_direct_announcements,
             relay_resource_policy: self.miocube.relay_resource_policy,
             server_config: tls_config

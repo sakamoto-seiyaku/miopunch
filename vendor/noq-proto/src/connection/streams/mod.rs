@@ -282,7 +282,7 @@ pub struct SendStream<'a> {
 }
 
 /// Scalar-only state at the real stream write boundary.
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct SendStreamFlowState {
@@ -312,7 +312,7 @@ impl<'a> SendStream<'a> {
     }
 
     /// Actual write limits for an explicitly opted-in integration diagnostic.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_flow_state(&self) -> Option<SendStreamFlowState> {
         let stream = self.state.send.get(&self.id)?.as_ref()?;

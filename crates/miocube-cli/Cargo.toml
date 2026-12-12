@@ -12,7 +12,7 @@ path = "src/main.rs"
 clap = { version = "4.6.7", features = ["derive"] }
 miocube-types = { path = "../miocube-types" }
 miocube-core = { path = "../miocube-core" }
-miopunch-native-probe = { path = "../.." }
+miocube-native = { path = "../.." }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "signal", "fs"] }

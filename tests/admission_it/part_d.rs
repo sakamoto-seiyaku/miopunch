@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 
 use iroh::endpoint::RestrictedEndpoint;
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::native_network::NativeNetwork;
 
 use crate::common::local_direct_resource_config;
 

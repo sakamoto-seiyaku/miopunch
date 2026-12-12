@@ -1,6 +1,6 @@
 //! Real public forwarding futures, OS sockets and cancellation/drop ownership.
 use crate::common::{grant_member_forward, spawn_local_relay_config};
-use miopunch_native_probe::{
+use miocube_native::{
     forwarding::Protocol,
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
@@ -25,7 +25,7 @@ use tokio::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
-    use miopunch_native_probe::{native_network::NativeNetwork, service_policy::Service};
+    use miocube_native::{native_network::NativeNetwork, service_policy::Service};
     let temp = tempfile::tempdir().expect("owned fixture");
     let root = temp.path();
     let (relay_server, relay, config) = spawn_local_relay_config(true).await;

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use miopunch_native_probe::{manual_admission::ManualInvitation, native_network::NativeNetwork};
+use miocube_native::{manual_admission::ManualInvitation, native_network::NativeNetwork};
 
 use crate::common::local_direct_resource_config;
 

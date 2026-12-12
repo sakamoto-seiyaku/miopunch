@@ -9,7 +9,7 @@ test('disabled RTC stays unavailable without accessing the runtime API', () => {
     get() { throw new Error('RTC policy must prevent runtime access'); },
   });
   try {
-    const result = JSON.parse(probeRtcCapability(false, 'mio-quic-datagram/1', 'miopunch/quic-datagram/1'));
+    const result = JSON.parse(probeRtcCapability(false, 'mio-quic-datagram/1', 'miocube/quic-datagram/1'));
     assert.equal(result.supported, null);
     assert.equal(result.permitted, false);
     assert.equal(result.effective, false);
@@ -22,7 +22,7 @@ test('disabled RTC stays unavailable without accessing the runtime API', () => {
 });
 
 test('missing RTC API preserves permission while withholding runtime support', () => {
-  const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miopunch/quic-datagram/1'));
+  const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miocube/quic-datagram/1'));
   assert.equal(result.supported, false);
   assert.equal(result.permitted, true);
   assert.equal(result.effective, false);
@@ -43,7 +43,7 @@ test('a policy-rejected PeerConnection does not become an available RTC runtime'
   }
   globalThis.RTCPeerConnection = RejectedPeerConnection;
   try {
-    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miopunch/quic-datagram/1'));
+    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miocube/quic-datagram/1'));
     assert.equal(result.reason, 'peer-connection-rejected');
     assert.equal(result.supported, false);
     assert.equal(result.permitted, true);
@@ -68,7 +68,7 @@ test('a rejected DataChannel retires the created PeerConnection before relay fal
   }
   globalThis.RTCPeerConnection = ChannelRejectedPeerConnection;
   try {
-    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miopunch/quic-datagram/1'));
+    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miocube/quic-datagram/1'));
     assert.equal(result.reason, 'data-channel-rejected');
     assert.equal(result.effective, false);
     assert.equal(result.probe.pcCreated, true);
@@ -95,7 +95,7 @@ test('a runtime missing createAnswer is withheld before creating RTC objects', (
   }
   globalThis.RTCPeerConnection = OfferOnlyPeerConnection;
   try {
-    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miopunch/quic-datagram/1'));
+    const result = JSON.parse(probeRtcCapability(true, 'mio-quic-datagram/1', 'miocube/quic-datagram/1'));
     assert.equal(result.supported, false);
     assert.equal(result.permitted, true);
     assert.equal(result.effective, false);

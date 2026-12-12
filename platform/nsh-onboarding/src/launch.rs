@@ -200,8 +200,8 @@ impl LaunchConfig {
     #[cfg(feature = "host-runtime")]
     pub fn to_service_config(
         &self,
-    ) -> Result<miopunch_native_probe::windows_service::ServiceConfig, String> {
-        miopunch_native_probe::windows_service::ServiceConfig::new(
+    ) -> Result<miocube_native::windows_service::ServiceConfig, String> {
+        miocube_native::windows_service::ServiceConfig::new(
             self.service_name.clone(),
             self.profile.as_ref().map(|profile| profile.path.clone()),
         )

@@ -3,7 +3,7 @@
 use std::{error::Error, fs::OpenOptions, io::Write, net::Ipv4Addr, path::Path, sync::Arc};
 
 use iroh::{EndpointAddr, endpoint::Connection};
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN, ProtocolScope},
     control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl},
     daily_management::{ManagementAction, ManagementError, ManagementSession},
@@ -22,7 +22,7 @@ use tokio::{
     sync::Mutex,
 };
 
-const BUSINESS: &[u8] = b"miopunch/desktop-test/1";
+const BUSINESS: &[u8] = b"miocube/desktop-test/1";
 type CommandError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
@@ -163,7 +163,7 @@ enum Command {
     Resources,
     Observe,
     SaveResources {
-        config: miopunch_native_probe::resources::ResourceConfig,
+        config: miocube_native::resources::ResourceConfig,
     },
     Ping {
         address: EndpointAddr,
@@ -233,13 +233,13 @@ fn error_code(error: &(dyn Error + Send + Sync + 'static)) -> &'static str {
             ManagementError::InvalidWindow => "invalid_elevation_window",
         };
     }
-    if error.is::<miopunch_native_probe::resources::ResourceContactError>() {
+    if error.is::<miocube_native::resources::ResourceContactError>() {
         return "temporarily_unreachable";
     }
     if let Some(error) =
-        error.downcast_ref::<miopunch_native_probe::manual_admission::ManualAdmissionError>()
+        error.downcast_ref::<miocube_native::manual_admission::ManualAdmissionError>()
     {
-        use miopunch_native_probe::manual_admission::ManualAdmissionError;
+        use miocube_native::manual_admission::ManualAdmissionError;
         return match error {
             ManualAdmissionError::Rejected => "admission_rejected",
             ManualAdmissionError::PathUnavailable => "delivery_incomplete",
@@ -587,7 +587,7 @@ async fn serve(
                     streams = connection.accept_bi() => streams?,
                     _ = connection.closed() => break,
                 };
-                miopunch_native_probe::member_message::serve(send, recv).await?;
+                miocube_native::member_message::serve(send, recv).await?;
             }
         }
         connection.closed().await;
@@ -637,7 +637,7 @@ pub async fn session(path: &str, bind_ip: Ipv4Addr) -> Result<(), Box<dyn Error>
             .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
     }
     let mut session = node.begin_management_session();
-    let resources = if let Ok(proxy) = std::env::var("MIOPUNCH_RELAY_PROXY") {
+    let resources = if let Ok(proxy) = std::env::var("MIOCUBE_RELAY_PROXY") {
         node.bind_configured_endpoint_with(
             iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .bind_addr((bind_ip, 0))?
@@ -737,14 +737,14 @@ mod tests {
         let backup = dir.path().join("backup");
         let restored_path = dir.path().join("restored");
         let admin = NativeNetwork::create(&origin).await.unwrap();
-        let mut offline_config = miopunch_native_probe::resources::ResourceConfig::default();
+        let mut offline_config = miocube_native::resources::ResourceConfig::default();
         offline_config.replacement = Some(vec![]);
-        offline_config.lan_discovery = miopunch_native_probe::resources::LanDiscovery::Disabled;
+        offline_config.lan_discovery = miocube_native::resources::LanDiscovery::Disabled;
         offline_config.disabled_uses = std::collections::BTreeSet::from([
-            miopunch_native_probe::resources::ResourceUse::Observation,
-            miopunch_native_probe::resources::ResourceUse::Lookup,
-            miopunch_native_probe::resources::ResourceUse::Signaling,
-            miopunch_native_probe::resources::ResourceUse::DataRelay,
+            miocube_native::resources::ResourceUse::Observation,
+            miocube_native::resources::ResourceUse::Lookup,
+            miocube_native::resources::ResourceUse::Signaling,
+            miocube_native::resources::ResourceUse::DataRelay,
         ]);
         admin.save_resource_configuration(&offline_config).unwrap();
         let invitation = admin.manual_invitation().unwrap();

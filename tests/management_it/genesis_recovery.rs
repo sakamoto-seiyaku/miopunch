@@ -5,12 +5,12 @@ use iroh::endpoint::{
     EndpointAdmission, RestrictedEndpoint, presets,
 };
 use iroh::{Endpoint, EndpointAddr};
-use miopunch_native_probe::admission_proof::{AdmissionScope, AdmissionSecret};
-use miopunch_native_probe::genesis_recovery::{
+use miocube_native::admission_proof::{AdmissionScope, AdmissionSecret};
+use miocube_native::genesis_recovery::{
     GenesisCredential, RECOVERY_ALPN, recover_control_client, serve_control_recovery,
 };
-use miopunch_native_probe::management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor};
-use miopunch_native_probe::management_store::{ManagementRecord, ManagementStore};
+use miocube_native::management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor};
+use miocube_native::management_store::{ManagementRecord, ManagementStore};
 use p2panda_auth::group::{GroupAction, GroupMember};
 use p2panda_auth::{Access, GroupsExtensionArgs};
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
@@ -276,7 +276,7 @@ fn proof_signature(
     connection
         .export_keying_material(&mut binding, b"EXPORTER-Channel-Binding", b"")
         .unwrap();
-    let mut statement = b"miopunch/genesis-recovery/v1\0".to_vec();
+    let mut statement = b"miocube/genesis-recovery/v1\0".to_vec();
     statement.extend_from_slice(claimed_anchor.root.as_bytes());
     statement.extend_from_slice(claimed_anchor.genesis.as_bytes());
     statement.extend_from_slice(recovering.as_bytes());

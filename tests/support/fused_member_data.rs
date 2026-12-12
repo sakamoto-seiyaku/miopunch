@@ -15,7 +15,7 @@ use iroh::{
     },
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::member_fusion_attempt_id,
     resources::{Resource, ResourceUse},
 };

@@ -392,7 +392,7 @@ impl NativeSink {
             return Err(FileError::SaveFailed);
         }
         let temporary =
-            directory.join(format!(".miopunch-{:032x}.partial", rand::random::<u128>()));
+            directory.join(format!(".miocube-{:032x}.partial", rand::random::<u128>()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -4236,8 +4236,8 @@ mod storage_tests {
         let journal = journal::Journal::open(profile.path()).unwrap();
         let publish_id = "00000000000000000000000000000001";
         let cleanup_id = "00000000000000000000000000000002";
-        let pending = user.path().join(format!(".miopunch-{publish_id}.partial"));
-        let discard = user.path().join(format!(".miopunch-{cleanup_id}.partial"));
+        let pending = user.path().join(format!(".miocube-{publish_id}.partial"));
+        let discard = user.path().join(format!(".miocube-{cleanup_id}.partial"));
         let saved = user.path().join("published.txt");
         std::fs::write(&pending, b"saved").unwrap();
         std::fs::write(&discard, b"discard").unwrap();

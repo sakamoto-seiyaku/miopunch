@@ -6,7 +6,7 @@ use iroh::{
     endpoint::{ControlMessageFormat, presets},
 };
 use iroh_base::SecretKey;
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{AdmissionGate, CONTROL_ALPN},
     admission_proof::{AdmissionScope, AdmissionSecret},
 };
@@ -175,7 +175,7 @@ impl Pair {
 
 #[tokio::test]
 async fn another_admitted_connection_to_same_peer_cannot_replace_original() {
-    use miopunch_native_probe::control_session::{CommitError, ControlSession};
+    use miocube_native::control_session::{CommitError, ControlSession};
     tokio::time::timeout(Duration::from_secs(8), async {
         let mut pair = Pair::new().await;
         let (c, s, dial, accept) = pair.pending().await;

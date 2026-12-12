@@ -20,7 +20,7 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-pub const WEB_ALPN: &[u8] = b"miopunch/web/1";
+pub const WEB_ALPN: &[u8] = b"miocube/web/1";
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BODY: usize = 1024 * 1024;
 pub const MAX_HEADERS: usize = 32 * 1024;

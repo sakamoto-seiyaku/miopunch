@@ -3,23 +3,23 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MioCube 应用图标 · 第 2 轮（扁平现代工具 × 美绪角色符号）</title>
+<title>MioCube 应用图标 · v3（乔布斯 Little Jewel 设计逻辑 × 1-6 变体与新方向）</title>
 <style>
   :root {
-    --bg: #f3f5f8;
+    --bg: #f5f5f7;
     --surface: #ffffff;
-    --surface-sub: #f8fafc;
-    --border: #e2e8f0;
-    --border-strong: #cbd5e1;
-    --text-1: #161d26;
-    --text-2: #52606d;
-    --text-3: #83919e;
-    --accent: #2563eb;
-    --accent-soft: #eff6ff;
-    --coral-soft: #fff1f2;
-    --coral-text: #e11d48;
-    --radius: 16px;
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --surface-sub: #f9fafb;
+    --border: #e5e7eb;
+    --border-strong: #d1d5db;
+    --text-1: #1d1d1f;
+    --text-2: #515154;
+    --text-3: #86868b;
+    --accent: #0071e3;
+    --accent-soft: #eef6ff;
+    --warm-soft: #fef6ea;
+    --warm-text: #9a5b13;
+    --radius: 20px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   }
 
@@ -30,28 +30,29 @@
     color: var(--text-1);
     line-height: 1.55;
     -webkit-font-smoothing: antialiased;
-    transition: background 0.2s ease, color 0.2s ease;
+    transition: background 0.25s ease, color 0.25s ease;
   }
   body.theme-dark {
-    --bg: #10151e;
-    --surface: #18202c;
-    --surface-sub: #1f2937;
-    --border: #2a3648;
-    --border-strong: #39485e;
-    --text-1: #f1f5f9;
-    --text-2: #94a3b8;
-    --text-3: #64748b;
-    --accent-soft: rgba(59, 130, 246, 0.16);
-    --coral-soft: rgba(244, 63, 94, 0.16);
-    --coral-text: #fb7185;
+    --bg: #0b0d12;
+    --surface: #151820;
+    --surface-sub: #1c202a;
+    --border: #262b38;
+    --border-strong: #343b4c;
+    --text-1: #f5f5f7;
+    --text-2: #a1a1a6;
+    --text-3: #6e6e73;
+    --accent: #2997ff;
+    --accent-soft: rgba(41, 151, 255, 0.14);
+    --warm-soft: rgba(245, 158, 11, 0.14);
+    --warm-text: #fbbf24;
   }
 
   .topbar {
     position: sticky;
     top: 0;
     z-index: 40;
-    backdrop-filter: blur(12px);
-    background: color-mix(in srgb, var(--surface) 90%, transparent);
+    backdrop-filter: saturate(180%) blur(16px);
+    background: color-mix(in srgb, var(--surface) 84%, transparent);
     border-bottom: 1px solid var(--border);
   }
   .topbar-inner {
@@ -67,7 +68,7 @@
   .brand-title h1 {
     font-size: 18px;
     font-weight: 700;
-    letter-spacing: -0.2px;
+    letter-spacing: -0.3px;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -75,7 +76,7 @@
   .pill-tag {
     font-size: 11px;
     font-weight: 600;
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 99px;
     background: var(--accent-soft);
     color: var(--accent);
@@ -86,19 +87,8 @@
     margin-top: 2px;
   }
 
-  .controls {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .ctrl-group {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-2);
-  }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .ctrl-group { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
   .seg {
     display: inline-flex;
     background: var(--surface-sub);
@@ -123,75 +113,105 @@
   .seg button.active {
     background: var(--surface);
     color: var(--accent);
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
     font-weight: 600;
   }
 
   .wrap {
     max-width: 1360px;
     margin: 0 auto;
-    padding: 24px 24px 64px;
+    padding: 24px 24px 72px;
     display: flex;
     flex-direction: column;
-    gap: 24px;
+    gap: 28px;
   }
 
-  .lineup-card {
+  /* Design Principles Banner */
+  .principles {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 20px 24px;
-    display: flex;
-    flex-direction: column;
+    padding: 18px 22px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 16px;
   }
-  .section-head {
+  @media (max-width: 960px) { .principles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .principles { grid-template-columns: 1fr; } }
+  .pr-item { display: flex; flex-direction: column; gap: 4px; }
+  .pr-k { font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: 0.3px; text-transform: uppercase; }
+  .pr-t { font-size: 13.5px; font-weight: 700; color: var(--text-1); }
+  .pr-d { font-size: 12px; color: var(--text-2); line-height: 1.45; }
+
+  /* Group Section */
+  .group-block { display: flex; flex-direction: column; gap: 16px; }
+  .group-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+    padding: 0 4px;
   }
-  .section-head h2 { font-size: 15px; font-weight: 700; }
-  .section-head span { font-size: 12.5px; color: var(--text-2); }
+  .group-head h2 {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.25px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .group-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--warm-soft);
+    color: var(--warm-text);
+  }
+  .group-head p { font-size: 12.5px; color: var(--text-2); }
 
-  .lineup-row {
+  /* Quick Lineup Strip inside each group */
+  .dock-strip {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 22px;
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 14px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
   }
-  @media (max-width: 1020px) { .lineup-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-  @media (max-width: 600px) { .lineup-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .dock-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
-  .lineup-item {
+  .dock-item {
     background: var(--surface-sub);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 12px 14px;
+    border-radius: 16px;
+    padding: 18px 14px 14px;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 10px;
     cursor: pointer;
     text-align: center;
-    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   }
-  .lineup-item:hover {
-    transform: translateY(-2px);
+  .dock-item:hover {
+    transform: translateY(-3px);
     border-color: var(--accent);
-    box-shadow: 0 8px 22px rgba(37, 99, 235, 0.08);
+    box-shadow: 0 12px 28px rgba(0, 113, 227, 0.10);
   }
-  .lineup-icon-wrap {
-    width: 76px;
-    height: 76px;
-    border-radius: 18px;
+  .dock-icon {
+    width: 84px;
+    height: 84px;
+    border-radius: 20px;
     overflow: hidden;
-    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.15), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
   }
-  .lineup-icon-wrap svg { width: 100%; height: 100%; display: block; }
-  .lineup-name { font-size: 13px; font-weight: 700; color: var(--text-1); }
-  .lineup-sub { font-size: 11px; color: var(--text-2); margin-top: 2px; }
-  .lineup-mini-tray {
+  .dock-icon svg { width: 100%; height: 100%; display: block; }
+  .dock-name { font-size: 13.5px; font-weight: 700; color: var(--text-1); }
+  .dock-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
+  .dock-mini-tray {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -201,6 +221,7 @@
     border: 1px solid var(--border);
   }
 
+  /* Detailed Cards Grid */
   .cards-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -211,7 +232,7 @@
   .scheme-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 18px;
+    border-radius: var(--radius);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -219,7 +240,7 @@
   }
   .scheme-card.highlight {
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
   }
 
   .card-header {
@@ -252,14 +273,10 @@
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 99px;
-    background: var(--coral-soft);
-    color: var(--coral-text);
+    background: var(--warm-soft);
+    color: var(--warm-text);
   }
-  .card-desc {
-    font-size: 12.5px;
-    color: var(--text-2);
-    margin-top: 5px;
-  }
+  .card-desc { font-size: 12.5px; color: var(--text-2); margin-top: 5px; }
   .card-actions { display: flex; gap: 6px; flex-shrink: 0; }
   .btn-mini {
     border: 1px solid var(--border-strong);
@@ -273,18 +290,9 @@
     font-family: inherit;
     transition: all 0.14s ease;
   }
-  .btn-mini:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
+  .btn-mini:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 
-  .card-body {
-    padding: 18px 22px 22px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
+  .card-body { padding: 18px 22px 22px; display: flex; flex-direction: column; gap: 16px; }
 
   .hero-stage {
     display: flex;
@@ -303,12 +311,12 @@
   .app-icon {
     display: block;
     overflow: hidden;
-    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.06);
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
   }
   .app-icon svg { width: 100%; height: 100%; display: block; }
   .sz-96 { width: 96px; height: 96px; border-radius: 22px; }
   .sz-48 { width: 48px; height: 48px; border-radius: 11px; }
-  .sz-32 { width: 32px; height: 32px; border-radius: 7px; }
+  .sz-32 { width: 32px; height: 32px; border-radius: 7.5px; }
 
   .mono-pair {
     display: flex;
@@ -328,15 +336,11 @@
     align-items: center;
     justify-content: center;
   }
-  .mono-swatch.light { background: #f1f5f9; color: #161d26; border: 1px solid #e2e8f0; }
-  .mono-swatch.dark { background: #18202c; color: #f8fafc; }
+  .mono-swatch.light { background: #f1f5f9; color: #1d1d1f; border: 1px solid #e2e8f0; }
+  .mono-swatch.dark { background: #1c202a; color: #f5f5f7; }
   .mono-swatch svg { width: 22px; height: 22px; display: block; }
 
-  .sim-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
+  .sim-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 640px) { .sim-grid { grid-template-columns: 1fr; } }
   .sim-box {
     background: var(--surface-sub);
@@ -368,17 +372,10 @@
     justify-content: space-between;
     font-size: 11px;
   }
-  .tray-bar.win-light { background: #eef3f8; border: 1px solid #d8e1ec; color: #161d26; }
-  .tray-bar.win-dark { background: #1b2028; border: 1px solid #2c3543; color: #e5e7eb; }
+  .tray-bar.win-light { background: #eef3f8; border: 1px solid #d8e1ec; color: #1d1d1f; }
+  .tray-bar.win-dark { background: #181c24; border: 1px solid #2b3240; color: #f1f5f9; }
   .tray-right { display: flex; align-items: center; gap: 9px; }
-  .tray-slot {
-    position: relative;
-    width: 18px;
-    height: 18px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
+  .tray-slot { position: relative; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; }
   .tray-slot svg { width: 16px; height: 16px; display: block; }
   .tray-dot {
     position: absolute;
@@ -390,7 +387,7 @@
     border: 1.4px solid currentColor;
   }
   .win-light .tray-dot { border-color: #eef3f8; }
-  .win-dark .tray-dot { border-color: #1b2028; }
+  .win-dark .tray-dot { border-color: #181c24; }
   .tray-dot.st-online { background: #16a34a; }
   .tray-dot.st-paused { background: #94a3b8; }
   .tray-dot.st-warn { background: #f59e0b; }
@@ -398,13 +395,7 @@
   .sys-glyph { opacity: 0.65; font-size: 10.5px; font-family: var(--font-mono); }
 
   .win-taskbar-pill { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2); }
-  .task-app {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    overflow: hidden;
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
-  }
+  .task-app { width: 26px; height: 26px; border-radius: 6.5px; overflow: hidden; box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14); }
   .task-app svg { width: 100%; height: 100%; display: block; }
 
   .android-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -414,7 +405,7 @@
     width: 40px;
     height: 40px;
     overflow: hidden;
-    box-shadow: 0 3px 8px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -454,12 +445,12 @@
     position: fixed;
     bottom: 22px;
     right: 22px;
-    background: #161d26;
+    background: #1d1d1f;
     color: #fff;
     padding: 9px 15px;
     border-radius: 10px;
     font-size: 12.5px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
     opacity: 0;
     transform: translateY(8px);
     pointer-events: none;
@@ -474,19 +465,19 @@
 <header class="topbar">
   <div class="topbar-inner">
     <div class="brand-title">
-      <h1>MioCube 应用图标 · 第 2 轮重绘 <span class="pill-tag">纯扁平现代工具 × 美绪角色符号</span></h1>
-      <p>去掉笨重 2.5D 和零散木块，全部改用单一强轮廓扁平几何，从「双马尾剪影 / M 折带 / 红领结 / 漫画分镜 / 冲击星」六个方向深挖美绪基因。</p>
+      <h1>MioCube 应用图标 · 第 3 版 <span class="pill-tag">Steve Jobs × Paul Rand × Apple HIG</span></h1>
+      <p>以「Little Jewel（小宝石）· Reduction to Essence（剥离至本质）· Single Focus（单一视觉中心）」重构：上组为 1-6 深度变体，下组为同逻辑新探索。</p>
     </div>
     <div class="controls">
       <div class="ctrl-group">
-        <span>画布：</span>
+        <span>桌面：</span>
         <div class="seg" id="theme-seg">
-          <button data-theme="light" class="active">浅色桌面</button>
-          <button data-theme="dark">深色桌面</button>
+          <button data-theme="light" class="active">浅色</button>
+          <button data-theme="dark">深色</button>
         </div>
       </div>
       <div class="ctrl-group">
-        <span>托盘状态点：</span>
+        <span>托盘状态：</span>
         <div class="seg" id="tray-seg">
           <button data-status="online" class="active">在线绿</button>
           <button data-status="paused">暂停灰</button>
@@ -499,188 +490,472 @@
 </header>
 
 <main class="wrap">
-  <section class="lineup-card">
-    <div class="section-head">
-      <h2>六套全新方向同屏横评（点任意卡片跳转详情）</h2>
-      <span>全部无渐变/无糊阴影纯扁平几何 · 16px 单色托盘实效同步检查</span>
+  <!-- Steve Jobs / Apple Design Logic Summary -->
+  <section class="principles">
+    <div class="pr-item">
+      <span class="pr-k">01 · Paul Rand × Jobs</span>
+      <span class="pr-t">Little Jewel（独立小宝石）</span>
+      <span class="pr-d">标志不是拼贴画或角色贴纸，而是一颗脱离文字也成立、值得凝视的小宝石。</span>
     </div>
-    <div class="lineup-row" id="lineup-row"></div>
+    <div class="pr-item">
+      <span class="pr-k">02 · Apple HIG</span>
+      <span class="pr-t">Single Focus（单一核心）</span>
+      <span class="pr-d">一个图标只讲一个最纯的念头，剥离一切次要装饰，一眼扫过即刻辨认。</span>
+    </div>
+    <div class="pr-item">
+      <span class="pr-k">03 · Reduction to Essence</span>
+      <span class="pr-t">含蓄本质，而非具象解说</span>
+      <span class="pr-d">把「美绪蓝 + 木方块 + 设备直连」蒸馏为极克制的 2~3 色光学交叠，藏而不露。</span>
+    </div>
+    <div class="pr-item">
+      <span class="pr-k">04 · Craft &amp; Depth</span>
+      <span class="pr-t">极简造型 × 细腻材质呼吸感</span>
+      <span class="pr-d">造型极简到 16px 仍锐利，大尺寸依靠半透明玻璃叠层与微妙光感呈现高级质感。</span>
+    </div>
   </section>
 
-  <section class="cards-grid" id="cards-grid"></section>
+  <!-- Group 1: 1-6 Variants -->
+  <section class="group-block">
+    <div class="group-head">
+      <h2>板块一：基于「1-6 双块交汇」的宝石级精修变体 <span class="group-badge">V1 – V4</span></h2>
+      <p>沿用最纯的双圆角方块交汇骨架，从「玻璃通透 / 浅白光学叠色 / 午夜暖光 / NeXT 倾角张力」四个切面打磨至系统原生质感。</p>
+    </div>
+    <div class="dock-strip" id="dock-g1"></div>
+    <div class="cards-grid" id="grid-g1"></div>
+  </section>
+
+  <!-- Group 2: New Directions under Jobs / Apple Philosophy -->
+  <section class="group-block">
+    <div class="group-head">
+      <h2>板块二：同原则下的新方向探索 <span class="group-badge">E1 – E4</span></h2>
+      <p>同样严守「单一几何中心 + 极简 2~3 色 + 光学质感」，探索「单晶包木核 / 液态无缝融桥 / 雕塑光学折带 / 双扣方环直连」四种全新隐喻。</p>
+    </div>
+    <div class="dock-strip" id="dock-g2"></div>
+    <div class="cards-grid" id="grid-g2"></div>
+  </section>
 </main>
 
 <div class="toast" id="toast">已复制 SVG</div>
 
 <script>
-const SCHEMES = [
+const GROUP1 = [
   {
-    id: 'mio-silhouette',
-    num: 'A',
-    name: '美绪剪影 · 双马尾方扣',
-    vibe: '最直接的角色图腾',
-    shortDesc: '齐刘海 + 双木方扣 + 短双马尾纯扁平符号',
-    desc: '像 Discord 小标志一样把角色彻底符号化：不画五官，只保留美绪最不可替代的「齐刘海轮廓 + 两侧暖木方扣 + 外扬短双马尾」。第一眼是利落的现代徽标，第二眼秒认美绪。',
+    id: 'v1-frosted-amber',
+    num: 'V1',
+    name: '晴蓝玻璃 · 暖木心核',
+    vibe: '1-6 忠实宝石升级版',
+    shortDesc: '苹果晴蓝底 + 磨砂白玻璃双块 + 琥珀木宝石核',
+    desc: '在 1-6 原骨架上引入 Apple 现代图标的玻璃层次：后块为柔和磨砂半透明白，前块为温润高光陶瓷白，精准重叠处凝成一颗带微妙顶光的琥珀暖木宝石核，通透克制。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#2563eb"/>
-  <!-- Left & right short flared pigtails (clean flat geometry) -->
-  <path d="M 33 57 C 22 62, 18 76, 23 89 C 28 86, 35 81, 38 72 Z" fill="#ffffff"/>
-  <path d="M 95 57 C 106 62, 110 76, 105 89 C 100 86, 93 81, 90 72 Z" fill="#ffffff"/>
-  <!-- Center crown & crisp bangs silhouette -->
-  <path d="M 64 31 C 46 31, 37 43, 37 60 L 37 83 C 37 87, 40 90, 44 90 L 49 90 L 49 69 L 54 74 L 59 68 L 64 75 L 69 68 L 74 74 L 79 69 L 79 90 L 84 90 C 88 90, 91 87, 91 83 L 91 60 C 91 43, 82 31, 64 31 Z" fill="#ffffff"/>
-  <!-- Minimal calm face inner negative space is naturally formed below bangs; add tiny cute smile arc? No, keep ultra-clean tool mark! -->
-  <!-- Twin signature wooden cube hair ties at the pigtail roots -->
-  <rect x="27" y="47" width="15" height="15" rx="3.8" fill="#f7c47a" stroke="#2563eb" stroke-width="3.2"/>
-  <rect x="86" y="47" width="15" height="15" rx="3.8" fill="#f7c47a" stroke="#2563eb" stroke-width="3.2"/>
+  <defs>
+    <linearGradient id="v1-bg" x1="20" y1="4" x2="108" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#52a5ff"/>
+      <stop offset="52%" stop-color="#2670f0"/>
+      <stop offset="100%" stop-color="#1952cc"/>
+    </linearGradient>
+    <radialGradient id="v1-glow" cx="32%" cy="18%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v1-back" x1="26" y1="26" x2="74" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.50"/>
+    </linearGradient>
+    <linearGradient id="v1-front" x1="54" y1="54" x2="102" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e8f1ff"/>
+    </linearGradient>
+    <linearGradient id="v1-core" x1="54" y1="54" x2="74" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe5b4"/>
+      <stop offset="55%" stop-color="#f5b459"/>
+      <stop offset="100%" stop-color="#d88632"/>
+    </linearGradient>
+    <clipPath id="v1-clip">
+      <rect x="26" y="26" width="48" height="48" rx="14"/>
+    </clipPath>
+    <filter id="v1-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#0d2f85" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#v1-bg)"/>
+  <rect width="128" height="128" fill="url(#v1-glow)"/>
+  <g filter="url(#v1-sh)">
+    <rect x="26" y="26" width="48" height="48" rx="14" fill="url(#v1-back)" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.2"/>
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v1-front)" stroke="#ffffff" stroke-opacity="0.85" stroke-width="1.2"/>
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v1-core)" clip-path="url(#v1-clip)"/>
+    <!-- Delicate specular gleam inside the amber wood jewel -->
+    <path d="M 59 58 L 69 58" stroke="#fff9eb" stroke-width="2.2" stroke-linecap="round" opacity="0.72" clip-path="url(#v1-clip)"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <path d="M 5.4 10.8 C 3.2 11.8, 2.4 14.6, 3.4 17.2 C 4.5 16.6, 5.8 15.6, 6.4 13.8 Z" fill="currentColor"/>
-  <path d="M 18.6 10.8 C 20.8 11.8, 21.6 14.6, 20.6 17.2 C 19.5 16.6, 18.2 15.6, 17.6 13.8 Z" fill="currentColor"/>
-  <path d="M 12 4.5 C 8.4 4.5, 6.6 7, 6.6 10.6 L 6.6 17 C 6.6 17.8, 7.2 18.4, 8 18.4 L 9.4 18.4 L 9.4 13 L 10.7 14.2 L 12 12.7 L 13.3 14.2 L 14.6 13 L 14.6 18.4 L 16 18.4 C 16.8 18.4, 17.4 17.8, 17.4 17 L 17.4 10.6 C 17.4 7, 15.6 4.5, 12 4.5 Z" fill="currentColor"/>
-  <rect x="4.1" y="8.2" width="3.4" height="3.4" rx="0.9" fill="currentColor"/>
-  <rect x="16.5" y="8.2" width="3.4" height="3.4" rx="0.9" fill="currentColor"/>
+  <rect x="3" y="3" width="11.2" height="11.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/>
+  <rect x="9.8" y="9.8" width="11.2" height="11.2" rx="3.2" fill="currentColor"/>
 </svg>`
   },
 
   {
-    id: 'ribbon-m-cubes',
-    num: 'B',
-    name: '双扣折带 M · 美绪双尾',
-    vibe: '一线工具感 × 名字双关',
-    shortDesc: '利落扁平 M 折带 + 双肩嵌入两枚暖木方扣',
-    desc: '把 M 做到真正精致：厚实干练的几何 M 既呼应 MioCube 首字母，左右微外展的折臂也暗合美绪双马尾；双肩束发位精准切出两枚暖木色小方块，现代工具感拉满又不冷冰冰。',
+    id: 'v2-ceramic-optics',
+    num: 'V2',
+    name: '陶瓷浅白 · 蓝木光学叠色',
+    vibe: 'Apple Photos 光学滤镜美学',
+    shortDesc: '温润白底 + 晴蓝玻璃块 × 暖木玻璃块 + 光学叠色交集',
+    desc: '借鉴苹果 Photos / Freeform 的纯净白釉底：左上为清澈美绪晴蓝玻璃块，右下为温润琥珀木色玻璃块，两者交叠处像真实滤镜般自然生出深邃蓝宝石交集，干净高级到令人惊艳。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#2563eb"/>
-  <!-- Crisp flat geometric M with flared outer legs -->
-  <path d="M 27 94 L 35 45 C 36.2 38, 44.8 36, 49.2 41.5 L 64 60 L 78.8 41.5 C 83.2 36, 91.8 38, 93 45 L 101 94 L 83 94 L 78.5 64 L 64 81.5 L 49.5 64 L 45 94 Z" fill="#ffffff"/>
-  <!-- Twin wooden cube hair ties snapped onto both shoulders of M -->
-  <rect x="26" y="34" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#2563eb" stroke-width="4"/>
-  <rect x="84" y="34" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#2563eb" stroke-width="4"/>
+  <defs>
+    <linearGradient id="v2-bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#edf2f8"/>
+    </linearGradient>
+    <linearGradient id="v2-blue" x1="24" y1="24" x2="76" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58b0ff"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="v2-wood" x1="52" y1="52" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdd392"/>
+      <stop offset="100%" stop-color="#e08d38"/>
+    </linearGradient>
+    <linearGradient id="v2-mix" x1="54" y1="54" x2="74" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2753b8"/>
+      <stop offset="100%" stop-color="#17347c"/>
+    </linearGradient>
+    <clipPath id="v2-clip">
+      <rect x="26" y="26" width="48" height="48" rx="14"/>
+    </clipPath>
+    <filter id="v2-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5.5" flood-color="#1e3a8a" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#v2-bg)"/>
+  <g filter="url(#v2-sh)">
+    <rect x="26" y="26" width="48" height="48" rx="14" fill="url(#v2-blue)"/>
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v2-wood)"/>
+    <!-- Optical blended sapphire intersection -->
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v2-mix)" clip-path="url(#v2-clip)"/>
+    <!-- Subtle luminous edge on both glass blocks -->
+    <rect x="26.7" y="26.7" width="46.6" height="46.6" rx="13.4" fill="none" stroke="#ffffff" stroke-opacity="0.38" stroke-width="1.2"/>
+    <rect x="54.7" y="54.7" width="46.6" height="46.6" rx="13.4" fill="none" stroke="#ffffff" stroke-opacity="0.42" stroke-width="1.2"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <path d="M 3.6 19 L 5.4 8.2 C 5.7 6.5, 7.8 6, 8.9 7.3 L 12 11.1 L 15.1 7.3 C 16.2 6, 18.3 6.5, 18.6 8.2 L 20.4 19 L 16.5 19 L 15.5 12.6 L 12 16.6 L 8.5 12.6 L 7.5 19 Z" fill="currentColor"/>
-  <rect x="3.5" y="4.2" width="4.2" height="4.2" rx="1.1" fill="currentColor"/>
-  <rect x="16.3" y="4.2" width="4.2" height="4.2" rx="1.1" fill="currentColor"/>
+  <rect x="3" y="3" width="11.2" height="11.2" rx="3.2" fill="currentColor" fill-opacity="0.45"/>
+  <rect x="3" y="3" width="11.2" height="11.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="2"/>
+  <rect x="9.8" y="9.8" width="11.2" height="11.2" rx="3.2" fill="currentColor"/>
 </svg>`
   },
 
   {
-    id: 'sailor-ribbon',
-    num: 'C',
-    name: '水手服红领结 × 双联节点',
-    vibe: '蓝白红三色 · 最巧妙双关',
-    shortDesc: '冰白底 + 蓝发双块 + 珊瑚红领结直连节点',
-    desc: '提炼美绪经典的「晴蓝发色 + 白衬衫 + 水手服红领结」三色：左右两枚干脆的蓝色几何方模块，正中用一枚极简珊瑚红蝴蝶结（同时也是双向传输节点 ><）系在一起，清爽高级。',
+    id: 'v3-midnight-hearth',
+    num: 'V3',
+    name: '深海午夜 · 琥珀微光',
+    vibe: 'Pro 工具高级暗色系',
+    shortDesc: '深靛蓝夜空底 + 冰蓝/霜白玻璃双块 + 暖光交集核',
+    desc: '不是沉闷冷灰，而是深海靛蓝夜空：两枚细腻的冰蓝与霜白玻璃方块在中心交汇，透出一颗温润明亮的琥珀暖光核，仿佛深夜里两台设备静静接通的瞬间。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#f2f7ff"/>
-  <!-- Left & right blue geometric node blocks -->
-  <rect x="24" y="36" width="36" height="56" rx="12" fill="#2563eb"/>
-  <rect x="68" y="36" width="36" height="56" rx="12" fill="#3b82f6"/>
-  <!-- Inner clean white window cuts echoing twin cubes -->
-  <rect x="33" y="45" width="14" height="14" rx="4" fill="#ffffff" opacity="0.92"/>
-  <rect x="81" y="69" width="14" height="14" rx="4" fill="#ffffff" opacity="0.92"/>
-  <!-- Signature Mio sailor-uniform red ribbon bow uniting the two blocks (= bidirectional link ><) -->
-  <path d="M 64 64 L 46 51 C 43.5 49.2, 40 51, 40 54.2 L 40 73.8 C 40 77, 43.5 78.8, 46 77 Z" fill="#f43f5e" stroke="#f2f7ff" stroke-width="3.5" stroke-linejoin="round"/>
-  <path d="M 64 64 L 82 51 C 84.5 49.2, 88 51, 88 54.2 L 88 73.8 C 88 77, 84.5 78.8, 82 77 Z" fill="#f43f5e" stroke="#f2f7ff" stroke-width="3.5" stroke-linejoin="round"/>
-  <rect x="57" y="57" width="14" height="14" rx="5" fill="#fb7185" stroke="#f2f7ff" stroke-width="3"/>
+  <defs>
+    <linearGradient id="v3-bg" x1="16" y1="0" x2="112" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#192d5c"/>
+      <stop offset="100%" stop-color="#0b1329"/>
+    </linearGradient>
+    <radialGradient id="v3-aura" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="v3-back" x1="26" y1="26" x2="74" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#2563eb" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="v3-front" x1="54" y1="54" x2="102" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fbff"/>
+      <stop offset="100%" stop-color="#cbdcf7"/>
+    </linearGradient>
+    <linearGradient id="v3-core" x1="54" y1="54" x2="74" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffedc2"/>
+      <stop offset="50%" stop-color="#fbbf5c"/>
+      <stop offset="100%" stop-color="#ea8c2c"/>
+    </linearGradient>
+    <clipPath id="v3-clip">
+      <rect x="26" y="26" width="48" height="48" rx="14"/>
+    </clipPath>
+    <filter id="v3-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#040814" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#v3-bg)"/>
+  <rect width="128" height="128" fill="url(#v3-aura)"/>
+  <g filter="url(#v3-sh)">
+    <rect x="26" y="26" width="48" height="48" rx="14" fill="url(#v3-back)" stroke="#93c5fd" stroke-opacity="0.55" stroke-width="1.3"/>
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v3-front)" stroke="#ffffff" stroke-opacity="0.9" stroke-width="1.2"/>
+    <rect x="54" y="54" width="48" height="48" rx="14" fill="url(#v3-core)" clip-path="url(#v3-clip)"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <rect x="2.8" y="5.5" width="7.2" height="13" rx="2.4" fill="none" stroke="currentColor" stroke-width="2.1"/>
-  <rect x="14" y="5.5" width="7.2" height="13" rx="2.4" fill="none" stroke="currentColor" stroke-width="2.1"/>
-  <path d="M 12 12 L 8.2 9.2 L 8.2 14.8 Z M 12 12 L 15.8 9.2 L 15.8 14.8 Z" fill="currentColor"/>
-  <circle cx="12" cy="12" r="1.9" fill="currentColor"/>
+  <rect x="3" y="3" width="11.2" height="11.2" rx="3.2" fill="none" stroke="currentColor" stroke-width="2.2"/>
+  <rect x="9.8" y="9.8" width="11.2" height="11.2" rx="3.2" fill="currentColor"/>
 </svg>`
   },
 
   {
-    id: 'swiss-pigtail',
-    num: 'D',
-    name: '瑞士几何模块 · 双尾方结',
-    vibe: '极简平面设计大师风',
-    shortDesc: '纯几何圆弧与方块严丝合缝拼出双马尾结',
-    desc: '完全抽象的瑞士几何构成（类似 Figma / Tailscale 审美）：中央两枚方模块 + 左右两片轻盈外展的 1/4 圆弧尾翼，严丝合缝嵌在干净网格里，既有美绪双尾方饰结构，又极度克制耐看。',
+    id: 'v4-next-tilt',
+    num: 'V4',
+    name: 'NeXT 倾角 · 双块轻扣',
+    vibe: '致敬 Paul Rand 动态倾角',
+    shortDesc: '微倾 -15° 的轻盈双玻璃块 + 居中菱形木光核',
+    desc: '受乔布斯最赞赏的 Paul Rand NeXT 标志微倾张力启发：把双块整体旋转精确的 -15° 打破呆板水平线，在严谨的对称几何中生出轻盈跃动的生命感。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#1e40af"/>
-  <!-- Top twin bright hair arch / cube crown -->
-  <path d="M 42 32 L 86 32 C 91.5 32, 96 36.5, 96 42 L 96 52 L 32 52 L 32 42 C 32 36.5, 36.5 32, 42 32 Z" fill="#60a5fa"/>
-  <!-- Left & right 1/4-circle flared pigtail modules -->
-  <path d="M 48 56 L 48 94 C 31.4 94, 24 81, 24 68 L 24 56 Z" fill="#ffffff"/>
-  <path d="M 80 56 L 80 94 C 96.6 94, 104 81, 104 68 L 104 56 Z" fill="#ffffff"/>
-  <!-- Center twin square hair-tie blocks locking the geometry -->
-  <rect x="44" y="50" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#1e40af" stroke-width="3.5"/>
-  <rect x="66" y="50" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#1e40af" stroke-width="3.5"/>
-  <!-- Bottom subtle center anchor dot (red tie hint) -->
-  <rect x="56" y="76" width="16" height="16" rx="5" fill="#fb7185"/>
+  <defs>
+    <linearGradient id="v4-bg" x1="16" y1="8" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4898fb"/>
+      <stop offset="100%" stop-color="#1e56d6"/>
+    </linearGradient>
+    <linearGradient id="v4-a" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.46"/>
+    </linearGradient>
+    <linearGradient id="v4-b" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eaf2ff"/>
+    </linearGradient>
+    <linearGradient id="v4-core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe7b8"/>
+      <stop offset="100%" stop-color="#e3923a"/>
+    </linearGradient>
+    <clipPath id="v4-clip">
+      <rect x="-33" y="-33" width="44" height="44" rx="13"/>
+    </clipPath>
+    <filter id="v4-sh" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5.5" flood-color="#102f80" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#v4-bg)"/>
+  <g transform="translate(64 64) rotate(-15)" filter="url(#v4-sh)">
+    <rect x="-33" y="-33" width="44" height="44" rx="13" fill="url(#v4-a)" stroke="#ffffff" stroke-opacity="0.48" stroke-width="1.2"/>
+    <rect x="-11" y="-11" width="44" height="44" rx="13" fill="url(#v4-b)" stroke="#ffffff" stroke-opacity="0.88" stroke-width="1.2"/>
+    <rect x="-11" y="-11" width="44" height="44" rx="13" fill="url(#v4-core)" clip-path="url(#v4-clip)"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <path d="M 6.5 4.5 L 17.5 4.5 C 18.8 4.5, 19.6 5.4, 19.6 6.6 L 19.6 8.4 L 4.4 8.4 L 4.4 6.6 C 4.4 5.4, 5.2 4.5, 6.5 4.5 Z" fill="currentColor"/>
-  <path d="M 9.4 10.4 L 9.4 19.5 C 5.5 19.5, 3.8 16.6, 3.8 13.4 L 3.8 10.4 Z" fill="currentColor"/>
-  <path d="M 14.6 10.4 L 14.6 19.5 C 18.5 19.5, 20.2 16.6, 20.2 13.4 L 20.2 10.4 Z" fill="currentColor"/>
-  <rect x="10.4" y="14.2" width="3.2" height="3.2" rx="1" fill="currentColor"/>
+  <g transform="translate(12 12) rotate(-15)">
+    <rect x="-8.4" y="-8.4" width="10.4" height="10.4" rx="2.9" fill="none" stroke="currentColor" stroke-width="2.1"/>
+    <rect x="-2" y="-2" width="10.4" height="10.4" rx="2.9" fill="currentColor"/>
+  </g>
+</svg>`
+  }
+];
+
+const GROUP2 = [
+  {
+    id: 'e1-crystal-cube',
+    num: 'E1',
+    name: '晶透魔方 · 内嵌木核',
+    vibe: '真正的 Little Jewel · 单一物体',
+    shortDesc: '纯白釉底 + 一枚半透明蓝晶立方体，内心悬浮暖木小核',
+    desc: '严格践行 Apple HIG「Single Central Object」：画布中央只有一颗令人想点下去的通透蓝宝石立方体，内心静静悬浮着一颗小小的温润暖木核心（Cube inside Cube），寓意私密连接里包裹的温暖核心。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="e1-bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#edf2f8"/>
+    </linearGradient>
+    <linearGradient id="e1-top" x1="64" y1="22" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9dd2ff"/>
+      <stop offset="100%" stop-color="#58a6ff"/>
+    </linearGradient>
+    <linearGradient id="e1-left" x1="28" y1="43" x2="64" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="e1-right" x1="100" y1="43" x2="64" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="e1-w-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fff4df"/>
+      <stop offset="100%" stop-color="#fbd295"/>
+    </linearGradient>
+    <linearGradient id="e1-w-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f2b263"/>
+      <stop offset="100%" stop-color="#d4812d"/>
+    </linearGradient>
+    <linearGradient id="e1-w-right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e39d48"/>
+      <stop offset="100%" stop-color="#bd6c21"/>
+    </linearGradient>
+    <filter id="e1-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="6.5" flood-color="#1e40af" flood-opacity="0.22"/>
+    </filter>
+    <filter id="e1-in" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#142d75" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#e1-bg)"/>
+  <!-- Outer translucent sapphire crystal cube -->
+  <g filter="url(#e1-sh)">
+    <path d="M 64 22 L 100 43 L 64 64 L 28 43 Z" fill="url(#e1-top)" stroke="url(#e1-top)" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M 28 43 L 64 64 L 64 106 L 28 85 Z" fill="url(#e1-left)" stroke="url(#e1-left)" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M 64 64 L 100 43 L 100 85 L 64 106 Z" fill="url(#e1-right)" stroke="url(#e1-right)" stroke-width="5" stroke-linejoin="round"/>
+    <!-- Delicate glass crease highlights -->
+    <path d="M 28 43 L 64 64 L 100 43 M 64 64 L 64 106" fill="none" stroke="#ffffff" stroke-opacity="0.42" stroke-width="1.4" stroke-linecap="round"/>
+  </g>
+  <!-- Inner warm wooden jewel cube suspended right at the heart -->
+  <g transform="translate(64 64)" filter="url(#e1-in)">
+    <path d="M 0 -17 L 15 -8.5 L 0 0 L -15 -8.5 Z" fill="url(#e1-w-top)" stroke="url(#e1-w-top)" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M -15 -8.5 L 0 0 L 0 17 L -15 8.5 Z" fill="url(#e1-w-left)" stroke="url(#e1-w-left)" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M 0 0 L 15 -8.5 L 15 8.5 L 0 17 Z" fill="url(#e1-w-right)" stroke="url(#e1-w-right)" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 12 2.4 L 20.4 7.2 L 20.4 16.8 L 12 21.6 L 3.6 16.8 L 3.6 7.2 Z" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
+  <path d="M 12 7.8 L 15.8 10 L 15.8 14.2 L 12 16.4 L 8.2 14.2 L 8.2 10 Z" fill="currentColor"/>
 </svg>`
   },
 
   {
-    id: 'manga-panel',
-    num: 'E',
-    name: '漫画分镜 × 蘸水笔锋',
-    vibe: '美绪漫画家灵魂 × 跨屏布局',
-    shortDesc: '干净漫画分格 + 暖木格 + 破格 G 笔一划',
-    desc: '致敬《日常》里热爱画漫画的美绪！纯白利落的日式漫画分镜格（同时也像多设备跨屏工作台），右上格点亮暖木色，一道利落的钢笔锋斜切破格，表达跨屏穿透与直连。',
+    id: 'e2-seamless-bridge',
+    num: 'E2',
+    name: '液态融桥 · 双块一体',
+    vibe: 'Apple 连续曲率 × 无缝跨屏',
+    shortDesc: '晴蓝底 + 两块丝滑融合为一的纯白雕塑轮廓 + 暖木微核',
+    desc: '把两个圆角方块用极其柔顺的液态连续曲率融成「唯一一个」完整符号：既满足极简单一轮廓原则，又直观传达两台设备无缝跨屏合二为一，中央一颗克制的暖木微珠收束视线。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#2563eb"/>
-  <!-- Clean flat manga panel grid (= multi-screen layout) -->
-  <!-- Left tall vertical panel -->
-  <rect x="28" y="28" width="32" height="72" rx="9" fill="#ffffff"/>
-  <!-- Right-top warm wood square panel -->
-  <rect x="66" y="28" width="34" height="33" rx="9" fill="#fbbf6a"/>
-  <!-- Right-bottom ice-blue panel -->
-  <rect x="66" y="67" width="34" height="33" rx="9" fill="#93c5fd"/>
-  <!-- Crisp stylized manga G-pen nib / speed-stroke slicing across panels -->
-  <path d="M 41 85 L 87 39 L 76 66 L 62 64 Z" fill="#2563eb" stroke="#2563eb" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M 41 85 L 87 39 L 76 66 L 62 64 Z" fill="#ffffff"/>
-  <circle cx="66" cy="59" r="3.4" fill="#2563eb"/>
+  <defs>
+    <linearGradient id="e2-bg" x1="16" y1="6" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ea1ff"/>
+      <stop offset="100%" stop-color="#1d56d8"/>
+    </linearGradient>
+    <linearGradient id="e2-body" x1="28" y1="28" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e5f0ff"/>
+    </linearGradient>
+    <linearGradient id="e2-dot" x1="56" y1="56" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe2ad"/>
+      <stop offset="100%" stop-color="#e08f38"/>
+    </linearGradient>
+    <filter id="e2-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#0f2f82" flood-opacity="0.26"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#e2-bg)"/>
+  <!-- One single continuous metaball-bridged twin-cube silhouette -->
+  <g filter="url(#e2-sh)">
+    <path d="M 38 26 L 58 26 C 65 26, 70 31, 70 38 L 70 43 C 70 50, 74 56, 85 56 L 90 56 C 97 56, 102 61, 102 68 L 102 90 C 102 97, 97 102, 90 102 L 70 102 C 63 102, 58 97, 58 90 L 58 85 C 58 78, 54 72, 43 72 L 38 72 C 31 72, 26 67, 26 60 L 26 38 C 26 31, 31 26, 38 26 Z" fill="url(#e2-body)"/>
+    <!-- Restraint warm amber wood dot resting right at the seamless waist -->
+    <circle cx="64" cy="64" r="9" fill="url(#e2-dot)"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <rect x="3.2" y="3.2" width="7.2" height="17.6" rx="2.2" fill="currentColor"/>
-  <rect x="12.6" y="3.2" width="8.2" height="7.8" rx="2.2" fill="currentColor"/>
-  <rect x="12.6" y="13" width="8.2" height="7.8" rx="2.2" fill="none" stroke="currentColor" stroke-width="2.1"/>
+  <path d="M 5.6 3 L 10.6 3 C 12.2 3, 13.4 4.2, 13.4 5.8 L 13.4 7 C 13.4 8.8, 14.4 10.4, 17 10.4 L 18.4 10.4 C 20 10.4, 21 11.6, 21 13.2 L 21 18.4 C 21 20, 19.8 21, 18.2 21 L 13.4 21 C 11.8 21, 10.6 19.8, 10.6 18.2 L 10.6 17 C 10.6 15.2, 9.6 13.6, 7 13.6 L 5.6 13.6 C 4 13.6, 3 12.4, 3 10.8 L 3 5.6 C 3 4, 4.2 3, 5.6 3 Z" fill="currentColor"/>
 </svg>`
   },
 
   {
-    id: 'miopunch-spark',
-    num: 'F',
-    name: 'MioPunch · 双块冲击星',
-    vibe: '06 进化版 × 打洞破界感',
-    shortDesc: '纯白底 + 双阶晴蓝方块 + 珊瑚红漫画冲击星',
-    desc: '顺着你觉得「勉强还行」的极简扁平双块思路大幅进化：清爽白底上两枚干脆的双阶美绪蓝方块精准交叠，交汇处爆出一颗日式漫画感「四芒冲击星」（呼应 miopunch 打洞 & 美绪一拳）！',
+    id: 'e3-folded-ribbon',
+    num: 'E3',
+    name: '光学折带 · 雕塑 M',
+    vibe: '去文字化几何雕塑',
+    shortDesc: '纯白釉底 + 半透明蓝木折带叠压成优雅 M 光影',
+    desc: '遵循苹果「非必要不放生硬文字」原则：用三片柔和半透明的圆角光学折带优雅叠合，自然折射出一座雕塑般的 M——既是首字母，也是双页折面，一抹暖木色点亮右肩折角。',
     colorSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#ffffff"/>
-  <!-- Upper-left sky-blue cube -->
-  <rect x="26" y="26" width="48" height="48" rx="13" fill="#38bdf8"/>
-  <!-- Lower-right vivid Mio cobalt cube -->
-  <rect x="54" y="54" width="48" height="48" rx="13" fill="#2563eb"/>
-  <!-- Crisp overlap diamond + manga 4-point impact spark (MioPunch!) -->
-  <rect x="54" y="54" width="20" height="20" rx="5" fill="#1e3a8a"/>
-  <path d="M 64 46 C 65.5 57.5, 70.5 62.5, 82 64 C 70.5 65.5, 65.5 70.5, 64 82 C 62.5 70.5, 57.5 65.5, 46 64 C 57.5 62.5, 62.5 57.5, 64 46 Z" fill="#f43f5e" stroke="#ffffff" stroke-width="2.4" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="e3-bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eef3f9"/>
+    </linearGradient>
+    <linearGradient id="e3-c1" x1="26" y1="30" x2="48" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58b0ff"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="e3-c2" x1="34" y1="32" x2="72" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2f7bf6"/>
+      <stop offset="100%" stop-color="#1b4bc4"/>
+    </linearGradient>
+    <linearGradient id="e3-c3" x1="56" y1="76" x2="98" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="e3-wood" x1="80" y1="30" x2="102" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fcd392"/>
+      <stop offset="100%" stop-color="#e08d38"/>
+    </linearGradient>
+    <filter id="e3-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#1e3a8a" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#e3-bg)"/>
+  <g filter="url(#e3-sh)">
+    <!-- Left pillar -->
+    <rect x="26" y="30" width="21" height="68" rx="10.5" fill="url(#e3-c1)"/>
+    <!-- Right warm wooden pillar (subtle Mio cube homage) -->
+    <rect x="81" y="30" width="21" height="68" rx="10.5" fill="url(#e3-wood)"/>
+    <!-- Center translucent folded chevron bands -->
+    <path d="M 36.5 40.5 L 64 72" fill="none" stroke="url(#e3-c2)" stroke-width="21" stroke-linecap="round" opacity="0.90"/>
+    <path d="M 64 72 L 91.5 40.5" fill="none" stroke="url(#e3-c3)" stroke-width="21" stroke-linecap="round" opacity="0.84"/>
+  </g>
 </svg>`,
     monoSvg: `
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <rect x="3" y="3" width="11" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/>
-  <rect x="10" y="10" width="11" height="11" rx="3" fill="currentColor"/>
-  <path d="M 12 8.2 C 12.6 10.6, 13.4 11.4, 15.8 12 C 13.4 12.6, 12.6 13.4, 12 15.8 C 11.4 13.4, 10.6 12.6, 8.2 12 C 10.6 11.4, 11.4 10.6, 12 8.2 Z" fill="#ffffff"/>
+  <path d="M 4.6 18.8 L 4.6 5.6 L 12 13.4 L 19.4 5.6 L 19.4 18.8" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>`
+  },
+
+  {
+    id: 'e4-interlock-rings',
+    num: 'E4',
+    name: '双扣方环 · 永恒直连',
+    vibe: '珠宝级链扣 · 零负面联想',
+    shortDesc: '深晴蓝底 + 纯白与暖木两枚圆角方环彼此优雅锁扣',
+    desc: '把「两枚方块发饰」与「P2P 永不断联的私有链扣」融成一件珠宝级对称徽章：两枚连续曲率圆角方环（净白 × 温润琥珀木）上下穿插紧扣，既有纵深立体光影，又在 16px 单色下无比清晰。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="e4-bg" x1="16" y1="6" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ba0ff"/>
+      <stop offset="100%" stop-color="#1b52cf"/>
+    </linearGradient>
+    <linearGradient id="e4-white" x1="22" y1="36" x2="72" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#ddeaff"/>
+    </linearGradient>
+    <linearGradient id="e4-wood" x1="56" y1="36" x2="106" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffe6bc"/>
+      <stop offset="52%" stop-color="#f5b459"/>
+      <stop offset="100%" stop-color="#d8822e"/>
+    </linearGradient>
+    <filter id="e4-sh" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5.5" flood-color="#0f2d7a" flood-opacity="0.28"/>
+    </filter>
+    <filter id="e4-over" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#0f2d7a" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#e4-bg)"/>
+  <g filter="url(#e4-sh)">
+    <!-- Left white rounded-square ring -->
+    <rect x="24" y="40" width="48" height="48" rx="15" fill="none" stroke="url(#e4-white)" stroke-width="12.5"/>
+    <!-- Right warm wooden rounded-square ring -->
+    <rect x="56" y="40" width="48" height="48" rx="15" fill="none" stroke="url(#e4-wood)" stroke-width="12.5"/>
+    <!-- Top overlap segment of white ring passing IN FRONT of wood ring -->
+    <path d="M 52 40 L 57 40 C 65.3 40, 72 46.7, 72 55 L 72 60" fill="none" stroke="url(#e4-white)" stroke-width="12.5" stroke-linecap="round" filter="url(#e4-over)"/>
+    <!-- Bottom overlap segment of wood ring passing IN FRONT of white ring -->
+    <path d="M 56 68 L 56 73 C 56 81.3, 62.7 88, 71 88 L 76 88" fill="none" stroke="url(#e4-wood)" stroke-width="12.5" stroke-linecap="round" filter="url(#e4-over)"/>
+  </g>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="2.6" y="6.8" width="10.4" height="10.4" rx="3.3" fill="none" stroke="currentColor" stroke-width="2.4"/>
+  <rect x="11" y="6.8" width="10.4" height="10.4" rx="3.3" fill="none" stroke="currentColor" stroke-width="2.4"/>
 </svg>`
   }
 ];
@@ -695,16 +970,16 @@ function scopedSvg(raw) {
     .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
 }
 
-function renderAll() {
-  const lineup = document.getElementById('lineup-row');
-  const grid = document.getElementById('cards-grid');
-  lineup.innerHTML = '';
+function renderGroup(list, dockId, gridId) {
+  const dock = document.getElementById(dockId);
+  const grid = document.getElementById(gridId);
+  dock.innerHTML = '';
   grid.innerHTML = '';
 
-  SCHEMES.forEach((s) => {
-    const item = document.createElement('div');
-    item.className = 'lineup-item';
-    item.onclick = () => {
+  list.forEach((s) => {
+    const d = document.createElement('div');
+    d.className = 'dock-item';
+    d.onclick = () => {
       const target = document.getElementById('card-' + s.id);
       if (target) {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -712,19 +987,19 @@ function renderAll() {
         setTimeout(() => target.classList.remove('highlight'), 1400);
       }
     };
-    item.innerHTML = `
-      <div class="lineup-icon-wrap">${scopedSvg(s.colorSvg)}</div>
+    d.innerHTML = `
+      <div class="dock-icon">${scopedSvg(s.colorSvg)}</div>
       <div>
-        <div class="lineup-name">${s.num} · ${s.name.split(' · ')[0]}</div>
-        <div class="lineup-sub">${s.vibe}</div>
+        <div class="dock-name">${s.num} · ${s.name.split(' · ')[0]}</div>
+        <div class="dock-sub">${s.vibe}</div>
       </div>
-      <div class="lineup-mini-tray" title="16px 浅色与深色托盘单色对比">
-        <span class="tray-slot" style="color:#161d26">${s.monoSvg}</span>
+      <div class="dock-mini-tray" title="16px 浅/深托盘单色对比">
+        <span class="tray-slot" style="color:#1d1d1f">${s.monoSvg}</span>
         <span style="width:1px;height:12px;background:var(--border-strong)"></span>
-        <span class="tray-slot" style="background:#1b2028;color:#f8fafc;border-radius:4px;padding:1px">${s.monoSvg}</span>
+        <span class="tray-slot" style="background:#181c24;color:#f8fafc;border-radius:4px;padding:1px">${s.monoSvg}</span>
       </div>
     `;
-    lineup.appendChild(item);
+    dock.appendChild(d);
 
     const card = document.createElement('article');
     card.className = 'scheme-card';
@@ -740,8 +1015,8 @@ function renderAll() {
           <p class="card-desc">${s.desc}</p>
         </div>
         <div class="card-actions">
-          <button class="btn-mini" onclick="copySvg('${s.id}', 'color')">复制彩色SVG</button>
-          <button class="btn-mini" onclick="copySvg('${s.id}', 'mono')">复制单色SVG</button>
+          <button class="btn-mini" onclick="copySvg('${s.id}', 'color')">彩色SVG</button>
+          <button class="btn-mini" onclick="copySvg('${s.id}', 'mono')">单色SVG</button>
         </div>
       </div>
       <div class="card-body">
@@ -786,7 +1061,7 @@ function renderAll() {
                     <span class="tray-dot st-${currentStatus}"></span>
                   </span>
                   <span class="sys-glyph">WiFi</span>
-                  <span class="sys-glyph">10:24</span>
+                  <span class="sys-glyph">10:42</span>
                 </div>
               </div>
               <div class="tray-bar win-dark">
@@ -801,7 +1076,7 @@ function renderAll() {
                     <span class="tray-dot st-${currentStatus}"></span>
                   </span>
                   <span class="sys-glyph">WiFi</span>
-                  <span class="sys-glyph">10:24</span>
+                  <span class="sys-glyph">10:42</span>
                 </div>
               </div>
             </div>
@@ -847,6 +1122,11 @@ function renderAll() {
   });
 }
 
+function renderAll() {
+  renderGroup(GROUP1, 'dock-g1', 'grid-g1');
+  renderGroup(GROUP2, 'dock-g2', 'grid-g2');
+}
+
 function updateTrayStatus(status) {
   currentStatus = status;
   document.querySelectorAll('.tray-dot').forEach((el) => {
@@ -863,7 +1143,8 @@ function showToast(msg) {
 }
 
 window.copySvg = function(id, kind) {
-  const s = SCHEMES.find((x) => x.id === id);
+  const all = [...GROUP1, ...GROUP2];
+  const s = all.find((x) => x.id === id);
   if (!s) return;
   const raw = (kind === 'mono' ? s.monoSvg : s.colorSvg).trim();
   if (navigator.clipboard && navigator.clipboard.writeText) {

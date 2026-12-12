@@ -372,7 +372,7 @@ impl NativeClient {
     }
 
     /// Reopen a fixture with its TCP listener but without in-band direct offers.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_open_without_member_direct_announcements(
         path: impl AsRef<Path>,
@@ -1491,7 +1491,7 @@ impl NativeClient {
             .set_service_mode(service_mode);
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub fn observe_test_vn_send(
         &self,
         peer: EndpointId,
@@ -1502,7 +1502,7 @@ impl NativeClient {
             .observe_test_vn_send(peer, budget)
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub async fn install_test_virtual_network_tun(
         &self,
         tun: Arc<dyn crate::virtual_network::tun::TunDriver>,
@@ -2442,7 +2442,7 @@ impl NativeClient {
         result
     }
     /// Hold a transport fault on the live member connection in a test fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_hold_member_transport_paths(
         &self,

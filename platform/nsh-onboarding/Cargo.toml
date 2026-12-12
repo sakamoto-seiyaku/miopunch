@@ -17,12 +17,12 @@ required-features = ["host-runtime"]
 [features]
 default = ["host-runtime"]
 host-runtime = [
-    "dep:miopunch-native-probe", "dep:nsh-platform-windows", "dep:windows",
+    "dep:miocube-native", "dep:nsh-platform-windows", "dep:windows",
     "dep:miocube-share-ipc", "nsh-base/default", "tokio/rt-multi-thread", "tokio/time",
 ]
 
 [dependencies]
-miopunch-native-probe = { path = "../..", optional = true }
+miocube-native = { path = "../..", optional = true }
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
 nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
 tokio = { version = "1.52.3", features = ["sync"] }

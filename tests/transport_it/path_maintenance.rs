@@ -11,7 +11,7 @@ use miocube_core::connection_recovery_core::{
     batches::{Offer, FORMAT},
     RepairConfirmation, RepairRequest,
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
     resources::ResourceEndpoint,
 };
@@ -25,7 +25,7 @@ use maintenance_fixture::{
 
 #[tokio::test]
 async fn repair_uses_the_ninth_candidate_on_the_original_stream() {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     // Use the highest reserved port for the responder so the eight silent
     // loopback candidates sort before the only reachable candidate.
@@ -224,7 +224,7 @@ async fn commit_batches(exchange: &ControlExchange) {
 async fn delayed_second_batch(timing: BatchTiming) {
     let fast_first = matches!(timing, BatchTiming::FastThenSlow);
     let usable_first = matches!(timing, BatchTiming::UsableFirst);
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(true).await;
@@ -373,7 +373,7 @@ async fn delayed_second_batch(timing: BatchTiming) {
 
 #[tokio::test]
 async fn candidate_specific_refusal_does_not_block_another_permitted_original_path() {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     let stricter = pair
         .joining
@@ -474,7 +474,7 @@ async fn candidate_specific_refusal_does_not_block_another_permitted_original_pa
 
 #[tokio::test]
 async fn old_literal_repair_request_is_accepted_on_protected_original_member() {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     let sockets = reserve_loopback_udp(9);
     let addresses: Vec<_> = sockets
@@ -518,7 +518,7 @@ async fn old_literal_repair_request_is_accepted_on_protected_original_member() {
     client
         .export_keying_material(
             &mut binding,
-            b"miopunch-existing-connection-path-recovery/1",
+            b"miocube-existing-connection-path-recovery/1",
             &[],
         )
         .unwrap();
@@ -583,7 +583,7 @@ async fn default_repair_api_preserves_optional_confirmation_on_actual_protected_
 
 #[tokio::test]
 async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_original_stream() {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     let (client, server) = pair.business().await;
     pair.server
@@ -646,7 +646,7 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
 
 #[tokio::test]
 async fn repair_caller_deadline_does_not_wait_for_the_default_or_close_original_stream() {
-    use miopunch_native_probe::connection_recovery::{
+    use miocube_native::connection_recovery::{
         ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN,
     };
     let mut pair = Pair::new(false).await;
@@ -735,13 +735,13 @@ impl Pair {
         forwarding
     }
 
-    async fn reconfigure(&mut self, resources: Vec<miopunch_native_probe::resources::Resource>) {
+    async fn reconfigure(&mut self, resources: Vec<miocube_native::resources::Resource>) {
         self.reconfigure_with(resources, |builder| builder).await;
     }
 
     async fn reconfigure_with(
         &mut self,
-        resources: Vec<miopunch_native_probe::resources::Resource>,
+        resources: Vec<miocube_native::resources::Resource>,
         configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
     ) {
         for node in [&self.admin, &self.joining] {
@@ -931,7 +931,7 @@ const PATH_LOSS_SEED: u64 = 132;
 
 impl TcpProxy {
     async fn new(upstream: std::net::SocketAddr, delay_ms: u64) -> Self {
-        use miopunch_native_probe::tcp_transport::TcpTransport;
+        use miocube_native::tcp_transport::TcpTransport;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -998,7 +998,7 @@ impl TcpProxy {
         }
     }
     fn custom(&self) -> iroh_base::CustomAddr {
-        miopunch_native_probe::tcp_transport::TcpTransport::address(self.address)
+        miocube_native::tcp_transport::TcpTransport::address(self.address)
     }
     fn delay(&self, ms: u64) {
         self.frames
@@ -1059,7 +1059,7 @@ async fn living_paths_are_reevaluated_when_real_latency_changes() {
         unreachable!()
     };
     let upstream =
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let first = TcpProxy::new(upstream, 2).await;
     let second = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
@@ -1147,7 +1147,7 @@ async fn living_paths_are_reevaluated_when_real_latency_changes() {
 
 #[tokio::test]
 async fn restricted_control_paths_do_not_displace_business_quality_selection() {
-    use miopunch_native_probe::member_transport::TRANSPORT_ID;
+    use miocube_native::member_transport::TRANSPORT_ID;
     let mut pair = Pair::new(false).await;
     let forwarding = pair.with_signaling(|builder| builder).await;
     let route = pair
@@ -1184,7 +1184,7 @@ async fn restricted_control_paths_do_not_displace_business_quality_selection() {
         unreachable!()
     };
     let upstream =
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let first = TcpProxy::new(upstream, 2).await;
     let second = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
@@ -1265,11 +1265,11 @@ async fn native_relay() -> iroh_relay::server::Server {
     )));
     iroh_relay::server::Server::spawn(config).await.unwrap()
 }
-fn relay_resource(url: &iroh::RelayUrl) -> miopunch_native_probe::resources::Resource {
-    miopunch_native_probe::resources::Resource {
+fn relay_resource(url: &iroh::RelayUrl) -> miocube_native::resources::Resource {
+    miocube_native::resources::Resource {
         url: url.to_string(),
         uses: std::collections::BTreeSet::from([
-            miopunch_native_probe::resources::ResourceUse::DataRelay,
+            miocube_native::resources::ResourceUse::DataRelay,
         ]),
         limitation: "owned native relay; real endpoint TLS, no public availability claim".into(),
     }
@@ -1407,7 +1407,7 @@ async fn direct_blackhole_with_relay(
             unreachable!();
         };
         let upstream =
-            miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(&address).unwrap();
+            miocube_native::tcp_transport::TcpTransport::socket_addr(&address).unwrap();
         let tcp = TcpProxy::new(upstream, 1).await;
         (TransportAddr::Custom(tcp.custom()), Some(tcp))
     };
@@ -1878,7 +1878,7 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
         unreachable!()
     };
     let upstream =
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let proxy = TcpProxy::new(upstream, 30).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
         .with_addrs([TransportAddr::Custom(proxy.custom())]);
@@ -1946,7 +1946,7 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
 
 #[tokio::test]
 async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_window() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(false).await;
@@ -1968,7 +1968,7 @@ async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_
         unreachable!()
     };
     let upstream =
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
     let proxy = TcpProxy::new(upstream, 0).await;
     let target = EndpointAddr::new(pair.server.endpoint().id())
         .with_addrs([TransportAddr::Custom(proxy.custom())]);
@@ -2036,7 +2036,7 @@ async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_
 
 #[tokio::test]
 async fn control_paths_never_recover_a_closed_business_connection() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::ConnectionPathRecoveryError, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(false).await;
@@ -2109,7 +2109,7 @@ async fn control_paths_never_recover_a_closed_business_connection() {
 
 #[tokio::test]
 async fn explicit_relay_preference_switches_the_same_udp_stream_and_retains_udp_backup() {
-    use miopunch_native_probe::path_selection::PathPreference;
+    use miocube_native::path_selection::PathPreference;
     let service = native_relay().await;
     let url = service.http_url().unwrap();
     let mut pair = Pair::new(true).await;
@@ -2173,7 +2173,7 @@ async fn explicit_relay_preference_switches_the_same_udp_stream_and_retains_udp_
 
 #[tokio::test]
 async fn explicit_direct_preference_wins_even_when_permitted_relay_is_faster() {
-    use miopunch_native_probe::path_selection::PathPreference;
+    use miocube_native::path_selection::PathPreference;
     let service = native_relay().await;
     let url = service.http_url().unwrap();
     let mut pair = Pair::new(false).await;
@@ -2188,7 +2188,7 @@ async fn explicit_direct_preference_wins_even_when_permitted_relay_is_faster() {
         unreachable!()
     };
     let proxy = TcpProxy::new(
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
         30,
     )
     .await;
@@ -2238,7 +2238,7 @@ async fn explicit_direct_preference_wins_even_when_permitted_relay_is_faster() {
 
 #[tokio::test]
 async fn disabled_relay_is_never_opened_or_selected_even_with_explicit_relay_preference() {
-    use miopunch_native_probe::{path_selection::PathPreference, resources::ResourceUse};
+    use miocube_native::{path_selection::PathPreference, resources::ResourceUse};
     let service = native_relay().await;
     let url = service.http_url().unwrap();
     let mut pair = Pair::new(false).await;
@@ -2282,7 +2282,7 @@ async fn disabled_relay_is_never_opened_or_selected_even_with_explicit_relay_pre
 
 #[tokio::test]
 async fn control_paths_stay_live_while_physical_business_loss_ends_queued_bytes() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::ConnectionPathRecoveryError, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(false).await;
@@ -2321,7 +2321,7 @@ async fn control_paths_stay_live_while_physical_business_loss_ends_queued_bytes(
         unreachable!()
     };
     let proxy = TcpProxy::new(
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
         0,
     )
     .await;
@@ -2367,7 +2367,7 @@ async fn control_paths_stay_live_while_physical_business_loss_ends_queued_bytes(
 
 #[tokio::test]
 async fn control_paths_reject_an_unknown_original_tls_binding_without_changing_business() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(false).await;
@@ -2449,7 +2449,7 @@ async fn control_paths_reject_an_unknown_original_tls_binding_without_changing_b
 
 #[tokio::test]
 async fn control_paths_recover_when_the_original_accepting_side_initiates() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(false).await;
@@ -2471,7 +2471,7 @@ async fn control_paths_recover_when_the_original_accepting_side_initiates() {
         unreachable!()
     };
     let proxy = TcpProxy::new(
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
+        miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap(),
         0,
     )
     .await;
@@ -2533,7 +2533,7 @@ fn short_session_lifetime(builder: iroh::endpoint::Builder) -> iroh::endpoint::B
 }
 #[tokio::test]
 async fn control_paths_do_not_report_stale_same_address_as_recovered() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::{ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN},
         member_transport::TRANSPORT_ID,
         tcp_transport::TcpTransport,
@@ -2660,7 +2660,7 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
 
 #[tokio::test]
 async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_window() {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
@@ -2672,7 +2672,7 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
     let TransportAddr::Custom(route) = target.addrs.first().unwrap() else {
         unreachable!()
     };
-    let upstream = miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(route).unwrap();
+    let upstream = miocube_native::tcp_transport::TcpTransport::socket_addr(route).unwrap();
     let a = TcpProxy::new(upstream, 0).await;
     let b = TcpProxy::new(upstream, 0).await;
     // contact_targets follows address order, not ephemeral port allocation order.
@@ -2748,7 +2748,7 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
 
 #[tokio::test]
 async fn repair_responder_accepts_delayed_requester_candidates_over_member_signaling() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
     let mut pair = Pair::new(true).await;
@@ -2787,7 +2787,7 @@ async fn repair_responder_accepts_delayed_requester_candidates_over_member_signa
         client
             .export_keying_material(
                 &mut binding,
-                b"miopunch-existing-connection-path-recovery/1",
+                b"miocube-existing-connection-path-recovery/1",
                 &[],
             )
             .unwrap();

@@ -546,7 +546,7 @@ fn member_candidate_window(
     ordered.into_iter().take(limit).collect()
 }
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_private_lan_anti_starvation_invariants() {
     use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net};
@@ -749,7 +749,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
     assert_eq!(window_docker, BTreeSet::from([docker_bridge]));
 }
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_additional_direct_advances_past_failing_candidate() {
     use std::{
@@ -847,7 +847,7 @@ mod tests {
     }
 }
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 #[doc(hidden)]
 pub fn verify_virtual_bridge_does_not_starve_public_candidate() {
     use netwatch::interfaces::{

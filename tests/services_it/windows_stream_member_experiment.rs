@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use miopunch_native_probe::{
+use miocube_native::{
     desktop_stream::{
         BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, EncoderBackend, Frame,
         HostSession, HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings,

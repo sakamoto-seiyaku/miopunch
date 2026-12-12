@@ -41,7 +41,7 @@ impl Drop for Position {
     }
 }
 impl Building {
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) fn active_peers(&self) -> Vec<EndpointId> {
         self.peers
             .lock()

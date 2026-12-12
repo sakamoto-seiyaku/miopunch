@@ -6,7 +6,7 @@ pub(crate) struct MiocubeConnFields {
     pub(super) application_data_permit: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
     pub(super) application_path_ack_required: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
     pub(super) stream_receive_observation: Option<Box<StreamReceiveObservation>>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) suppressed_path_acks: Option<(TestAckTarget, Arc<std::sync::atomic::AtomicBool>)>,
     pub(super) transmit_local_socket: Option<crate::LocalSocketId>,
     pub(super) transmit_requires_application_permission: bool,
@@ -23,7 +23,7 @@ impl Default for MiocubeConnFields {
             application_data_permit: None,
             application_path_ack_required: None,
             stream_receive_observation: None,
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             suppressed_path_acks: None,
             transmit_local_socket: None,
             transmit_requires_application_permission: false,
@@ -714,7 +714,7 @@ impl Connection {
     pub fn send_window(&self) -> u64 {
         self.streams.send_window()
     }
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_path_acks(
         &mut self,
@@ -723,7 +723,7 @@ impl Connection {
     ) {
         self.miocube.suppressed_path_acks = Some((TestAckTarget::Id(id), suppressed));
     }
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_suppress_remote_acks(
         &mut self,
@@ -904,7 +904,7 @@ impl Connection {
         let ipv6 = self.is_ipv6();
         let result = self.n0_nat_traversal.probe_known_address(address, ipv6);
         if address.ip().to_canonical().is_ipv6()
-            && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+            && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
         {
             eprintln!(
                 "PEER_IPV6 qnt-known-probe side={:?} target={address} supports_ipv6={ipv6} ipv4_paused={} result={result:?}",

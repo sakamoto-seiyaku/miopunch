@@ -123,7 +123,7 @@ class Runner:
         self.linux = args.linux.resolve()
         self.windows = args.windows.resolve() if args.windows else None
         self.remote_root = "C:/Users/stati/AppData/Local/Temp/" + self.output.name
-        self.remote_binary = self.remote_root + "/miopunch-client.exe"
+        self.remote_binary = self.remote_root + "/miocube-client.exe"
         self.sequence, self.hosts, self.events = 0, [], []
         self.local_only = args.local_only
         self.failure_only = args.failure_only

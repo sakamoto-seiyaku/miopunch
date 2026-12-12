@@ -2,7 +2,7 @@
 use iroh::endpoint::{
     AdmissionOutcome, Connection, ControlConnection, ControlHandle, EndpointAdmission, PathId,
 };
-use miopunch_native_probe::{admission_gate::AdmissionGate, control_session::ControlSession};
+use miocube_native::{admission_gate::AdmissionGate, control_session::ControlSession};
 use std::io;
 use tokio::sync::{mpsc, oneshot};
 

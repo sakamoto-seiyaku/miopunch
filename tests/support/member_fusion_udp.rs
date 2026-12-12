@@ -26,7 +26,7 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{admitted_pair, delayed_relay::delay_relay, member_fusion_attempt_id, relay, resource};
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork,
     path_selection::PathPreference,
     resources::{Resource, ResourceUse},
@@ -2505,7 +2505,7 @@ async fn withdrawing_udp_permission_retires_the_path_and_keeps_original_bytes() 
             .secret_key(secret)
             .hooks(dials[side].clone())
             .member_fusion(
-                b"miopunch/test-udp-policy/1",
+                b"miocube/test-udp-policy/1",
                 RevocableUdp {
                     peer,
                     peer_address: udp_addresses[1 - side].clone(),

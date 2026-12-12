@@ -1024,12 +1024,12 @@ impl EndpointAdmission for UpgradeAdmission {
         *self.original.lock().unwrap() = Some(connection.stable_id());
         assert!(
             matches!(connection.initial_carrier(), Some(TransportAddr::Custom(address))
-            if address.id() == miopunch_native_probe::member_transport::TRANSPORT_ID)
+            if address.id() == miocube_native::member_transport::TRANSPORT_ID)
         );
         let signaling_path = {
             let paths = connection.paths();
             if paths.is_empty() || !paths.iter().all(|path| matches!(path.remote_addr(),
-                TransportAddr::Custom(address) if address.id() == miopunch_native_probe::member_transport::TRANSPORT_ID))
+                TransportAddr::Custom(address) if address.id() == miocube_native::member_transport::TRANSPORT_ID))
             {
                 return Err(io::Error::other("bootstrap must use only the owned member signaling route"));
             }

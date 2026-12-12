@@ -1,10 +1,10 @@
 //! Public Endpoint and configured-node boundaries for actual STUN datagrams.
 use crate::common::local_custom_resource_config;
-use miopunch_native_probe::control_protocol::AuthenticatedControl;
+use miocube_native::control_protocol::AuthenticatedControl;
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 use iroh::{Endpoint, endpoint::presets};
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork,
     resources::{Resource, ResourceUse},
 };
@@ -22,7 +22,7 @@ fn response(request: &[u8], port: u16) -> Vec<u8> {
 
 #[test]
 fn bundled_stun_is_observation_only_and_preserves_all_four_official_qad_nodes() {
-    use miopunch_native_probe::resources::ResourceConfig;
+    use miocube_native::resources::ResourceConfig;
     let mut config = ResourceConfig::default();
     let official = iroh::defaults::prod::default_relay_map();
     let qad = config.relay_map(ResourceUse::Observation).unwrap();
@@ -160,7 +160,7 @@ async fn ordered_stun_sequence_uses_one_data_socket_and_failed_new_query_invalid
     assert_ne!(first.samples[0].destination, first.samples[1].destination);
     assert!(first.samples[0].observed_at <= first.samples[1].observed_at);
     let snapshot =
-        miopunch_native_probe::nat_punch::MappingSnapshot::from_sequence(first.clone()).unwrap();
+        miocube_native::nat_punch::MappingSnapshot::from_sequence(first.clone()).unwrap();
     assert!(first.is_fresh() && snapshot.is_current());
     let unavailable = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let url = format!("stun://{}/", unavailable.local_addr().unwrap())
@@ -577,7 +577,7 @@ async fn locally_closed_paths_are_absent_from_new_public_snapshots_before_abando
 
 #[tokio::test]
 async fn member_signaling_can_release_only_the_original_connection_over_an_allowed_relay() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
         manual_admission::ManualExchange,
     };
@@ -661,7 +661,7 @@ async fn member_signaling_can_release_only_the_original_connection_over_an_allow
     }
     a.close().await;
     b.close().await;
-    const BUSINESS: &[u8] = miopunch_native_probe::connection_coordinator::MEMBER_ALPN;
+    const BUSINESS: &[u8] = miocube_native::connection_coordinator::MEMBER_ALPN;
     for node in [&admin, &member] {
         node.admission_gate()
             .register_protocol(BUSINESS, ProtocolScope::Member);

@@ -152,13 +152,13 @@ mod windows_clipboard_html;
 pub use miocube_core::recovery_card;
 pub use miocube_core::rtc_association;
 pub use miocube_core::rtc_ice_profile;
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 pub use miocube_core::rtc_invalidation_fixture;
 #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
 pub mod rtc_member;
 #[cfg(all(
     feature = "rtc-probe",
-    any(test, feature = "miopunch-test-hooks"),
+    any(test, feature = "miocube-test-hooks"),
     not(target_arch = "wasm32")
 ))]
 pub mod rtc_packet_witness_fixture;

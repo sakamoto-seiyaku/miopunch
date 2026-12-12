@@ -338,7 +338,7 @@ fn replica_exchange_error(failure: crate::replica_snapshot::ExchangeError) -> Js
 fn replica_binding(connection: &Connection) -> Result<[u8; 32], JsValue> {
     let mut binding = [0; 32];
     connection
-        .export_keying_material(&mut binding, b"miopunch/replica-session-observation/1", &[])
+        .export_keying_material(&mut binding, b"miocube/replica-session-observation/1", &[])
         .map_err(|_| error("original replica binding unavailable"))?;
     Ok(binding)
 }

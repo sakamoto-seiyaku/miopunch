@@ -1,7 +1,7 @@
-use miopunch_native_probe::management_auth::{
+use miocube_native::management_auth::{
     AuthError, ManagementAuth, ManagementExtension, NetworkAnchor,
 };
-use miopunch_native_probe::management_store::{ManagementRecord, ManagementStore, StoreError};
+use miocube_native::management_store::{ManagementRecord, ManagementStore, StoreError};
 use p2panda_auth::group::{GroupAction, GroupMember};
 use p2panda_auth::{Access, GroupsExtensionArgs};
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
@@ -90,21 +90,21 @@ async fn full_signed_record_survives_process_restart_with_body_intact() {
         .unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", exact])
-        .env("MIOPUNCH_MANAGEMENT_STORE_CHILD_PATH", &path)
+        .env("MIOCUBE_MANAGEMENT_STORE_CHILD_PATH", &path)
         .env(
-            "MIOPUNCH_MANAGEMENT_STORE_CHILD_ROOT",
+            "MIOCUBE_MANAGEMENT_STORE_CHILD_ROOT",
             anchor.root.to_string(),
         )
         .env(
-            "MIOPUNCH_MANAGEMENT_STORE_CHILD_GENESIS",
+            "MIOCUBE_MANAGEMENT_STORE_CHILD_GENESIS",
             anchor.genesis.to_string(),
         )
         .env(
-            "MIOPUNCH_MANAGEMENT_STORE_CHILD_HEADER",
+            "MIOCUBE_MANAGEMENT_STORE_CHILD_HEADER",
             hex::encode(record.header()),
         )
         .env(
-            "MIOPUNCH_MANAGEMENT_STORE_CHILD_BODY",
+            "MIOCUBE_MANAGEMENT_STORE_CHILD_BODY",
             hex::encode(record.body().unwrap()),
         )
         .output()
@@ -126,20 +126,20 @@ async fn full_signed_record_survives_process_restart_with_body_intact() {
 
 #[test]
 fn write_record_in_child_process() {
-    let Ok(path) = std::env::var("MIOPUNCH_MANAGEMENT_STORE_CHILD_PATH") else {
+    let Ok(path) = std::env::var("MIOCUBE_MANAGEMENT_STORE_CHILD_PATH") else {
         return;
     };
     let anchor = NetworkAnchor {
         root: VerifyingKey::from_str(
-            &std::env::var("MIOPUNCH_MANAGEMENT_STORE_CHILD_ROOT").unwrap(),
+            &std::env::var("MIOCUBE_MANAGEMENT_STORE_CHILD_ROOT").unwrap(),
         )
         .unwrap(),
-        genesis: Hash::from_str(&std::env::var("MIOPUNCH_MANAGEMENT_STORE_CHILD_GENESIS").unwrap())
+        genesis: Hash::from_str(&std::env::var("MIOCUBE_MANAGEMENT_STORE_CHILD_GENESIS").unwrap())
             .unwrap(),
     };
     let header =
-        hex::decode(std::env::var("MIOPUNCH_MANAGEMENT_STORE_CHILD_HEADER").unwrap()).unwrap();
-    let body = hex::decode(std::env::var("MIOPUNCH_MANAGEMENT_STORE_CHILD_BODY").unwrap()).unwrap();
+        hex::decode(std::env::var("MIOCUBE_MANAGEMENT_STORE_CHILD_HEADER").unwrap()).unwrap();
+    let body = hex::decode(std::env::var("MIOCUBE_MANAGEMENT_STORE_CHILD_BODY").unwrap()).unwrap();
     let record = ManagementRecord::new(header, Some(&body));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async move {

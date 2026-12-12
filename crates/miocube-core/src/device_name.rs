@@ -6,7 +6,7 @@ use p2panda_core::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME_BYTES: usize = 256;
-const DOMAIN: &[u8] = b"miopunch/device-name/1\0";
+const DOMAIN: &[u8] = b"miocube/device-name/1\0";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeviceName {

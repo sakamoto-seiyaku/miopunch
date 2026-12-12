@@ -47,7 +47,7 @@ pub mod replica_snapshot;
 pub mod resource_origin;
 pub mod rtc_association;
 pub mod rtc_ice_profile;
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 pub mod rtc_invalidation_fixture;
 pub mod rtc_transport;
 pub mod rtc_wire;
@@ -63,7 +63,7 @@ pub mod web;
 pub mod pending_management;
 #[cfg(all(
     feature = "rtc-probe",
-    any(test, feature = "miopunch-test-hooks"),
+    any(test, feature = "miocube-test-hooks"),
     not(target_arch = "wasm32")
 ))]
 mod rtc_actual_dequeue_fixture;

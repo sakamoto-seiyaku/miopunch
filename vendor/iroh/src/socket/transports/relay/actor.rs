@@ -1736,7 +1736,7 @@ struct ActiveRelayHandle {
 
 /// Exercise the real sender/actor boundary while one bounded relay egress is
 /// deliberately not consumed. The other egress uses an ordinary relay client.
-#[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+#[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
 pub(super) async fn test_relay_send_isolation(
     healthy_url: RelayUrl,
     tls_config: rustls::ClientConfig,
@@ -2779,7 +2779,7 @@ mod tests {
     }
 }
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 #[doc(hidden)]
 pub async fn verify_relay_send_route_does_not_substitute_other_active_relay() {
     let relay_a: RelayUrl = "https://relay-a.example.com".parse().unwrap();

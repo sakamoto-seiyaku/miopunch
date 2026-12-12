@@ -60,7 +60,7 @@ impl Location {
                 .path()
                 .file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix(".miopunch-")?.strip_suffix(".partial"))
+                .and_then(|name| name.strip_prefix(".miocube-")?.strip_suffix(".partial"))
                 .is_some_and(|token| file_transfer::is_lowercase_hex(token, 32))
     }
 }
@@ -844,14 +844,14 @@ impl TreeManifest {
 
 #[cfg(feature = "nat-lab-test-hooks")]
 pub(super) fn commit_fence(phase: &str, name: &str) {
-    let Ok(selected) = std::env::var("MIOPUNCH_TEST_FILE_FENCE") else {
+    let Ok(selected) = std::env::var("MIOCUBE_TEST_FILE_FENCE") else {
         return;
     };
     if selected.split_once(':') != Some((phase, name)) {
         return;
     }
     let marker =
-        std::env::var_os("MIOPUNCH_TEST_FILE_FENCE_MARKER").expect("owned fence marker path");
+        std::env::var_os("MIOCUBE_TEST_FILE_FENCE_MARKER").expect("owned fence marker path");
     fs::write(marker, phase).expect("announce actual file transition");
     loop {
         std::thread::park();
@@ -893,7 +893,7 @@ mod tests {
     fn publishing_file(user: &Path) -> (PathBuf, PathBuf, Record) {
         use sha2::{Digest, Sha256};
 
-        let staging = user.join(format!(".miopunch-{TASK}.partial"));
+        let staging = user.join(format!(".miocube-{TASK}.partial"));
         let destination = user.join("saved.txt");
         fs::write(&staging, BODY).unwrap();
         let digest = hex::encode(Sha256::digest(BODY));
@@ -1158,7 +1158,7 @@ mod tests {
             .write(Record::Publishing {
                 checkpoint,
                 location: Location::Tree {
-                    path: StoredPath(dir.path().join(format!(".miopunch-{id}.partial"))),
+                    path: StoredPath(dir.path().join(format!(".miocube-{id}.partial"))),
                     identity,
                 },
                 receipt: receipt.clone(),

@@ -3,12 +3,12 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr};
-use miopunch_native_probe::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
-use miopunch_native_probe::manual_admission::ManualExchange;
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::resources::PortMapping;
+use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
+use miocube_native::manual_admission::ManualExchange;
+use miocube_native::native_network::NativeNetwork;
+use miocube_native::resources::PortMapping;
 
-const BUSINESS: &[u8] = b"miopunch/udp-portmap-business/1";
+const BUSINESS: &[u8] = b"miocube/udp-portmap-business/1";
 
 // Opt-in worker: select part_a::udp_portmap::gateway_node_worker and set MIO39_ROLE.
 #[test]
@@ -417,7 +417,7 @@ fn gateway_node_worker() {
 
 #[tokio::test]
 async fn local_gateway_consent_survives_release_updates_and_node_restore() {
-    use miopunch_native_probe::resources::{ResourceTable, SignedResourceTable};
+    use miocube_native::resources::{ResourceTable, SignedResourceTable};
     use p2panda_core::SigningKey;
     let directory = tempfile::tempdir().unwrap();
     let node = NativeNetwork::create(directory.path().join("node"))
@@ -453,7 +453,7 @@ async fn local_gateway_consent_survives_release_updates_and_node_restore() {
 
 #[test]
 fn old_resource_configuration_does_not_start_new_gateway_probes() {
-    use miopunch_native_probe::resources::ResourceConfig;
+    use miocube_native::resources::ResourceConfig;
     let mut document = serde_json::to_value(ResourceConfig::default()).unwrap();
     document.as_object_mut().unwrap().remove("port_mapping");
     let config: ResourceConfig = serde_json::from_value(document.clone()).unwrap();

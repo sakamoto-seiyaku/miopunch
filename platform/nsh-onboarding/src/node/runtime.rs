@@ -7,9 +7,9 @@ use super::backend::Controller;
 use super::backend::SelectionDone;
 use super::{Snapshot, Stage, Worker, WorkerOptions, configured_worker_options};
 #[cfg(any(windows, test))]
-use miopunch_native_probe::native_client::{ClientError, OwnedFileSelection};
+use miocube_native::native_client::{ClientError, OwnedFileSelection};
 #[cfg(test)]
-use miopunch_native_probe::windows_service::{
+use miocube_native::windows_service::{
     config::ServiceConfig, user_bridge::UserControlClient,
 };
 #[cfg(not(windows))]
@@ -26,9 +26,9 @@ use crate::diagnostics;
 #[cfg(windows)]
 pub(super) fn supervise_companion_siblings(
     pipe_name: String,
-    control: &miopunch_native_probe::windows_service::user_bridge::UserControlClient,
+    control: &miocube_native::windows_service::user_bridge::UserControlClient,
 ) {
-    use miopunch_native_probe::windows_service::{
+    use miocube_native::windows_service::{
         collab_bridge::run_windows_companion_collab_session, collab_files::CompanionFileDataClient,
     };
 
@@ -55,13 +55,13 @@ pub(super) fn supervise_companion_siblings(
 #[cfg(windows)]
 async fn reconnect_sibling<F>(
     label: &str,
-    cancel: miopunch_native_probe::windows_service::user_bridge::UserBridgeCancellationToken,
+    cancel: miocube_native::windows_service::user_bridge::UserBridgeCancellationToken,
     mut run: impl FnMut(
-        miopunch_native_probe::windows_service::user_bridge::UserBridgeCancellationToken,
+        miocube_native::windows_service::user_bridge::UserBridgeCancellationToken,
     ) -> F,
 ) where
     F: std::future::Future<
-            Output = Result<(), miopunch_native_probe::windows_service::ipc::IpcError>,
+            Output = Result<(), miocube_native::windows_service::ipc::IpcError>,
         >,
 {
     const INITIAL: Duration = Duration::from_millis(100);
@@ -93,7 +93,7 @@ async fn reconnect_sibling<F>(
 #[cfg(windows)]
 mod standalone_cli {
     use miocube_types::host_ipc::LocalApiHostMode;
-    use miopunch_native_probe::{
+    use miocube_native::{
         local_api::{LocalApiHostHooks, LocalApiServer},
         windows_service::{
             leases::LeaseRegistry, scm::StandaloneCliPipe,

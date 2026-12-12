@@ -5,7 +5,7 @@ use crate::{
     member_signaling_fixture::{admit_forwarder, contact, join, ForwardingMember},
 };
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{AdmissionGate, ProtocolScope, CONTROL_ALPN},
     connection_coordinator::{AttemptContext, SessionPurpose, MEMBER_ALPN},
     native_network::NativeNetwork,
@@ -63,7 +63,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
             "strictV1":connection.alpn()==MEMBER_ALPN,
         });
         while let Ok((send, recv)) = connection.accept_bi().await {
-            if miopunch_native_probe::member_message::serve(send, recv)
+            if miocube_native::member_message::serve(send, recv)
                 .await
                 .is_err()
             {
@@ -76,7 +76,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
 
 pub(super) struct StartupEndpoint {
     node: NativeNetwork,
-    transport: Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>,
+    transport: Arc<miocube_native::member_transport::MemberSignalingTransport>,
     reserved: std::net::UdpSocket,
     control: Control,
     echo: Echo,
@@ -140,7 +140,7 @@ async fn run_startup_story(maintain: impl AsyncFn(StartupEndpoint) -> Maintained
     let (relay, url, mut config) = spawn_local_relay_config(true).await;
     config
         .disabled_uses
-        .remove(&miopunch_native_probe::resources::ResourceUse::Signaling);
+        .remove(&miocube_native::resources::ResourceUse::Signaling);
     for node in [&receiver, &caller] {
         node.save_resource_configuration(&config).unwrap();
     }
@@ -272,7 +272,7 @@ async fn run_startup_story(maintain: impl AsyncFn(StartupEndpoint) -> Maintained
     let binding = || {
         let mut bytes = [0; 32];
         member
-            .export_keying_material(&mut bytes, b"miopunch/test/signaling-retirement", &[])
+            .export_keying_material(&mut bytes, b"miocube/test/signaling-retirement", &[])
             .unwrap();
         bytes
     };

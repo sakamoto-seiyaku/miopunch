@@ -18,7 +18,7 @@ use miocube_types::{
     },
 };
 #[cfg(any(windows, test))]
-use miopunch_native_probe::{
+use miocube_native::{
     local_api::{
         LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
         LocalApiLiveClient,
@@ -27,7 +27,7 @@ use miopunch_native_probe::{
     service_policy::{GuestInvitation, GuestPhase, Service},
     windows_service::user_bridge::UserBridgeCancellationToken as CancellationToken,
 };
-use miopunch_native_probe::{
+use miocube_native::{
     native_client::{ClientError, NativeClient},
     protocol_types::verifying_key,
 };
@@ -573,7 +573,7 @@ mod tests {
     use super::*;
     use crate::node::WorkerOptions;
     use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
-    use miopunch_native_probe::{
+    use miocube_native::{
         local_api::{LocalApiConnectionContext, LocalApiServer},
         windows_service::leases::LeaseRegistry,
     };
@@ -642,7 +642,7 @@ mod tests {
             desktop_stream::CtrlAltDelOutcome,
             host_ipc::{ServiceNodeStage, UserControlResponse},
         };
-        use miopunch_native_probe::{
+        use miocube_native::{
             desktop_stream::SasDispatcher,
             resources::{ResourceConfig, ResourceTable},
             service_policy::{ServiceRule, now},

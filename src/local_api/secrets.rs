@@ -79,7 +79,7 @@ const RECOVERY_CARD_INPUT_LIMIT: usize = 16 * 1024;
 /// Resolve a path only in the user process, never in the service RPC handler.
 pub async fn read_recovery_card_input(input: LocalApiSecret) -> ApiResult<LocalApiSecret> {
     let text = input.trim();
-    if text.starts_with('{') || text.starts_with("miopunch-recovery") {
+    if text.starts_with('{') || text.starts_with("miocube-recovery") {
         return Ok(input);
     }
     tokio::task::spawn_blocking(move || {

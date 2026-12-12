@@ -222,7 +222,7 @@ pub(in crate::endpoint) struct Candidate {
     pub(super) shutdown: CancellationToken,
     pub(super) retention: MemberRetention,
     pub(super) handoff_timeout: Duration,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) qualification_gate: Option<Arc<QualificationGate>>,
 }
 
@@ -291,7 +291,7 @@ impl Qualification {
     }
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[derive(Debug)]
 pub(super) struct QualificationGate {
     pub(super) both: tokio::sync::Barrier,
@@ -299,7 +299,7 @@ pub(super) struct QualificationGate {
     pub(super) stale: Option<StaleReadiness>,
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 impl Default for QualificationGate {
     fn default() -> Self {
         Self {
@@ -310,7 +310,7 @@ impl Default for QualificationGate {
     }
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[derive(Debug, Default)]
 pub(super) struct StaleReadiness {
     pub(super) preferred_qualified: Arc<tokio::sync::Notify>,
@@ -330,13 +330,13 @@ impl Candidate {
     ) -> io::Result<Selection> {
         let local_is_larger = control.id().as_bytes() > control.remote_id().as_bytes();
         let preferred = self.incoming == local_is_larger;
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let qualification_gate = self.qualification_gate.clone();
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let stale = qualification_gate
             .as_ref()
             .and_then(|gate| gate.stale.as_ref().map(|stale| (gate, stale)));
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if let Some((gate, _)) = stale
             && local_is_larger
             && preferred
@@ -348,7 +348,7 @@ impl Candidate {
         if preferred {
             self.qualify_preferred(control)?;
         }
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if let Some(gate) = &self.qualification_gate {
             if let Some(stale) = &gate.stale {
                 if preferred {
@@ -391,7 +391,7 @@ impl Candidate {
             }
             exchange.send_message(STAGE, &ready).await?;
             event(MemberFusionEvent::ReadySent);
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             if let Some((gate, _)) = stale
                 && !preferred
             {
@@ -422,7 +422,7 @@ impl Candidate {
         };
         event(MemberFusionEvent::ReadyReceived);
 
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         if self.incoming
             && let Some(gate) = &self.qualification_gate
         {
@@ -480,7 +480,7 @@ impl Candidate {
                 }
             }
             exchange.finish_send().await?;
-            #[cfg(feature = "miopunch-test-hooks")]
+            #[cfg(feature = "miocube-test-hooks")]
             if self.incoming {
                 self.signal_reverse_response();
             }
@@ -631,7 +631,7 @@ impl Candidate {
             Some(ReverseChoice::Confirm(binding, reserved)) => {
                 exchange.send_message(STAGE, &binding).await?;
                 event(MemberFusionEvent::QualificationRequested);
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 self.signal_reverse_response();
                 match exchange.recv_message(STAGE).await?.as_slice() {
                     QUALIFIED => {
@@ -651,7 +651,7 @@ impl Candidate {
         Ok(self.reserve(id, original).await)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn signal_reverse_response(&self) {
         if let Some(stale) = self
             .qualification_gate

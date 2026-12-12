@@ -7,9 +7,9 @@ use native_connections::{receive_field, send_field};
 #[cfg(feature = "replica-test-hooks")]
 use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
-use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
-use miopunch_native_probe::manual_admission::{AdmissionStage, ManualExchange, ManualInvitation};
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::admission_gate::ADMISSION_REQUEST_ALPN;
+use miocube_native::manual_admission::{AdmissionStage, ManualExchange, ManualInvitation};
+use miocube_native::native_network::NativeNetwork;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,8 +47,8 @@ fn expiry() -> u64 {
 }
 
 async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
-    use miopunch_native_probe::admission_gate::ProtocolScope;
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::admission_gate::ProtocolScope;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     source
         .admission_gate()
         .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
@@ -70,7 +70,7 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 async fn redeem(
     admin: &mut NativeNetwork,
     joining: &mut NativeNetwork,
-    code: &miopunch_native_probe::precode::Precode,
+    code: &miocube_native::precode::Precode,
 ) -> bool {
     let ae = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     let je = joining.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
@@ -94,8 +94,8 @@ async fn second_administrator(
     root_path: &std::path::Path,
     path: &std::path::Path,
 ) -> NativeNetwork {
-    use miopunch_native_probe::daily_management::ManagementAction;
-    use miopunch_native_probe::genesis_recovery::GenesisCredential;
+    use miocube_native::daily_management::ManagementAction;
+    use miocube_native::genesis_recovery::GenesisCredential;
     use p2panda_core::Hash;
     let seed = original.issue_precode(expiry(), Some(1)).await.unwrap();
     let mut alternate = join_local_node(path, seed.invitation()).await;
@@ -232,7 +232,7 @@ fn delivery_checkpoint_worker() {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let code = miopunch_native_probe::precode::Precode::decode(&code_bytes).unwrap();
+            let code = miocube_native::precode::Precode::decode(&code_bytes).unwrap();
             let c = endpoint
                 .connect_control(
                     EndpointAddr::new(contact).with_ip_addr(address),
@@ -576,7 +576,7 @@ async fn replacing_applicant_cannot_complete_another_identity_delivery() {
 
 #[tokio::test]
 async fn new_contact_after_removal_gets_new_authorization_and_old_result_stays_invalid() {
-    use miopunch_native_probe::daily_management::ManagementAction;
+    use miocube_native::daily_management::ManagementAction;
     let dir = tempfile::tempdir().unwrap();
     let root_path = dir.path().join("original");
     let mut original = create_local_node(&root_path).await;
@@ -651,7 +651,7 @@ async fn new_contact_after_removal_gets_new_authorization_and_old_result_stays_i
 
 #[tokio::test]
 async fn signed_old_response_cannot_restore_locally_verified_removal() {
-    use miopunch_native_probe::daily_management::ManagementAction;
+    use miocube_native::daily_management::ManagementAction;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = create_local_node(dir.path().join("admin")).await;
     let code = admin.issue_precode(expiry(), Some(1)).await.unwrap();

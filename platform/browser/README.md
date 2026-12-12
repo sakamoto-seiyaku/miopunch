@@ -33,19 +33,19 @@ For a local check from the extracted directory:
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-Open `http://localhost:8080/`. The public entry is `window.miopunch`:
+Open `http://localhost:8080/`. The public entry is `window.miocube`:
 
 ```javascript
-await miopunch.ready;
-await miopunch.open();                    // existing or unadmitted node
-miopunch.status();                        // public identity and current state
-await miopunch.close();                   // wait for actual SDK/lease close
+await miocube.ready;
+await miocube.open();                     // existing or unadmitted node
+miocube.status();                         // public identity and current state
+await miocube.close();                    // wait for actual SDK/lease close
 ```
 
 `create(configuration)`, `join(configuration, invitation)` and
 `joinGuest(configuration, invitation)` expose the corresponding normal SDK
 entry points. Configuration defaults to an empty override, retaining the SDK's
-defaults and saved choices. The active `miopunch.node` exposes the current
+defaults and saved choices. The active `miocube.node` exposes the current
 `BrowserNetwork` public API, including explicit recovery-card export/save
 acknowledgement, admission and business operations. A new network still stops
 at its recovery-save gate; the page does not acknowledge that action implicitly.
@@ -76,7 +76,7 @@ pass the generated build receipt directly:
 rtk proxy python3 scripts/package_browser_host.py --wasm-receipt .artifacts/runs/<build>/build.json
 ```
 
-The generated archive (`package.tar.gz` and pinned `miopunch-browser.tar.gz` under
+The generated archive (`package.tar.gz` and pinned `miocube-browser.tar.gz` under
 `.artifacts/runs/`) contains `index.html`, `entry.js`, `manifest.webmanifest`,
 `release.json`, and `pkg/` (including `./pkg/compiled.js` and `./pkg/compiled.d.ts`).
 The standalone relay probe page (`browser-probe/index.html`) is not part of this

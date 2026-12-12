@@ -22,7 +22,7 @@ async fn default_ipv6_tcp_delivers_restricted_first_reply_and_honors_disable() {
 }
 
 async fn restricted_first_reply_for_family(ipv6: bool) {
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     let relay = relay().await;
     let relay_url = relay.http_url().unwrap();
     let (observer, observer_task, mut observations) =
@@ -149,7 +149,7 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
                         serde_json::from_value(status["transport"]["initial_data_path"].clone())
                             .unwrap();
                     assert!(
-                        matches!(route, iroh::TransportAddr::Custom(ref route) if route.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                        matches!(route, iroh::TransportAddr::Custom(ref route) if route.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
                     );
                     println!("MIO203 TCP_ORIGINAL {}", status["transport"]);
                 }
@@ -225,7 +225,7 @@ pub(super) async fn simultaneous_first_reply(
             let route: iroh::TransportAddr =
                 serde_json::from_value(transport["initial_data_path"].clone()).unwrap();
             assert!(matches!(route, iroh::TransportAddr::Custom(ref custom)
-                if custom.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID));
+                if custom.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID));
             assert!(
                 transport["paths"]
                     .as_array()

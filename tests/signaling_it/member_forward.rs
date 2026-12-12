@@ -8,7 +8,7 @@ use iroh::{
     Endpoint, EndpointAddr, TransportAddr,
     endpoint::{Connection, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::ManualExchange,
     member_transport::{MemberForwarder, MemberSignalingTransport, SignalingLease},
@@ -16,7 +16,7 @@ use miopunch_native_probe::{
 };
 use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
-const BUSINESS: &[u8] = b"miopunch/member-forward-business/1";
+const BUSINESS: &[u8] = b"miocube/member-forward-business/1";
 const LEASE: Duration = Duration::from_secs(60);
 
 async fn connect(
@@ -267,7 +267,7 @@ async fn a_forwarding_route_cannot_substitute_the_inner_tls_target_identity() {
 
 #[tokio::test]
 async fn an_admitted_bootstrap_session_does_not_grant_member_forwarding() {
-    use miopunch_native_probe::admission_gate::CONTROL_ALPN;
+    use miocube_native::admission_gate::CONTROL_ALPN;
     let topology = Topology::new().await;
     topology
         .b

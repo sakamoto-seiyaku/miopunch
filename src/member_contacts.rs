@@ -603,7 +603,7 @@ mod tests {
         config.lan_discovery = crate::resources::LanDiscovery::Disabled;
         config.port_mapping = crate::resources::PortMapping::Disabled;
         node.save_resource_configuration(&config).unwrap();
-        let raw_alpn = b"miopunch/contact-clock-fixture/1";
+        let raw_alpn = b"miocube/contact-clock-fixture/1";
         node.admission_gate()
             .register_protocol(raw_alpn, crate::admission_gate::ProtocolScope::Member);
         let resources = node

@@ -3,7 +3,7 @@ use iroh::endpoint::transports::{
     CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
 };
 use iroh_base::CustomAddr;
-use miopunch_native_probe::member_transport::MemberSignalingTransport;
+use miocube_native::member_transport::MemberSignalingTransport;
 use std::{
     io,
     num::NonZeroUsize,

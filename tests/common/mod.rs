@@ -15,7 +15,7 @@ use iroh::{
     endpoint::{RestrictedEndpoint, presets},
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{AdmissionGate, ProtocolScope},
     admission_proof::{AdmissionScope, AdmissionSecret},
     forwarding::{Protocol, ServeRule},
@@ -150,7 +150,7 @@ pub struct MemberSignalingFixture {
 }
 
 impl MemberSignalingFixture {
-    const LINK: &'static [u8] = b"miopunch/test-contact-link/1";
+    const LINK: &'static [u8] = b"miocube/test-contact-link/1";
 
     pub async fn new() -> Self {
         let keys = std::array::from_fn::<_, 3, _>(|_| SecretKey::generate());
@@ -242,9 +242,9 @@ impl MemberSignalingFixture {
 }
 
 pub async fn wait_for_maintenance(
-    node: &miopunch_native_probe::network_maintenance::MaintainedNetwork,
-    ready: impl FnMut(&miopunch_native_probe::network_maintenance::MaintenanceStatus) -> bool,
-) -> miopunch_native_probe::network_maintenance::MaintenanceStatus {
+    node: &miocube_native::network_maintenance::MaintainedNetwork,
+    ready: impl FnMut(&miocube_native::network_maintenance::MaintenanceStatus) -> bool,
+) -> miocube_native::network_maintenance::MaintenanceStatus {
     let mut updates = node.watch_maintenance();
     let status = tokio::time::timeout(Duration::from_secs(30), updates.wait_for(ready))
         .await

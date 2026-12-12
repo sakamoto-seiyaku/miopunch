@@ -24,7 +24,7 @@ use miocube_types::{
         VirtualNetworkStatusDto,
     },
 };
-use miopunch_native_probe::{
+use miocube_native::{
     local_api::{LocalApiConnectionContext, LocalApiServer},
     windows_service::{
         BinaryChannelKind, FrameKind, FrameReader, IpcFrame, WRITE_TIMEOUT,
@@ -1554,7 +1554,7 @@ async fn with_local_api<T>(
 async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
     use std::{net::Ipv4Addr, sync::Arc};
 
-    use miopunch_native_probe::{
+    use miocube_native::{
         file_transfer::FileState,
         manual_admission::AdmissionStage,
         native_client::{FileReceiveFolder, NativeClient},

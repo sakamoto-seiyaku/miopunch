@@ -732,7 +732,7 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
     }
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     async fn after_actual_ready_input_fixture(

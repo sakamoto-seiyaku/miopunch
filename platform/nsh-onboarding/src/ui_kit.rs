@@ -630,7 +630,7 @@ pub fn reactive_action_button(
 
 pub(super) fn copy_local_only_secret(secret: &str) -> Result<(), &'static str> {
     #[cfg(all(windows, feature = "host-runtime"))]
-    return miopunch_native_probe::windows_clipboard::copy_local_only_secret_text(secret)
+    return miocube_native::windows_clipboard::copy_local_only_secret_text(secret)
         .map_err(|_| "无法安全复制到本机剪贴板，请重试。");
 
     #[cfg(target_os = "android")]

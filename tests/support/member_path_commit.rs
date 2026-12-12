@@ -8,7 +8,7 @@ use iroh::{
     Endpoint, EndpointAddr,
     endpoint::{MemberConnection, PathCommitPause, PathCommitPoint, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ProtocolScope,
     native_network::NativeNetwork,
     path_selection::PathPreference,
@@ -49,7 +49,7 @@ impl Carrier {
     fn matches(self, path: &iroh::TransportAddr) -> bool {
         match self {
             Self::Tcp => {
-                matches!(path, iroh::TransportAddr::Custom(a) if a.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                matches!(path, iroh::TransportAddr::Custom(a) if a.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
             }
             Self::Udp => matches!(path, iroh::TransportAddr::Ip(_)),
         }

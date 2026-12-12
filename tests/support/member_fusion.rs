@@ -15,7 +15,7 @@ use iroh::{
         MemberFusionEndpoint, presets,
     },
 };
-use miopunch_native_probe::{
+use miocube_native::{
     connection_coordinator::connection_diagnostic::monotonic_ms,
     daily_management::ManagementAction,
     native_network::{NativeNetwork, member_fusion_attempt_id},
@@ -368,10 +368,10 @@ async fn worker(
             exact.as_str(),
             "--nocapture",
         ])
-        .env("MIOPUNCH_FUSION_DIRECTORY", directory)
-        .env("MIOPUNCH_FUSION_PEER", peer.to_string())
-        .env("MIOPUNCH_FUSION_RELAY", relay.as_str())
-        .env("MIOPUNCH_FUSION_EXPECTED", expected)
+        .env("MIOCUBE_FUSION_DIRECTORY", directory)
+        .env("MIOCUBE_FUSION_PEER", peer.to_string())
+        .env("MIOCUBE_FUSION_RELAY", relay.as_str())
+        .env("MIOCUBE_FUSION_EXPECTED", expected)
         .kill_on_drop(true)
         .output()
         .await
@@ -388,21 +388,21 @@ async fn worker(
 #[tokio::test]
 #[ignore = "launched as a separate native process by the relay acceptance test"]
 async fn dialer_process() {
-    let directory = std::env::var_os("MIOPUNCH_FUSION_DIRECTORY").unwrap();
-    let peer: EndpointId = std::env::var("MIOPUNCH_FUSION_PEER")
+    let directory = std::env::var_os("MIOCUBE_FUSION_DIRECTORY").unwrap();
+    let peer: EndpointId = std::env::var("MIOCUBE_FUSION_PEER")
         .unwrap()
         .parse()
         .unwrap();
-    let relay: RelayUrl = std::env::var("MIOPUNCH_FUSION_RELAY")
+    let relay: RelayUrl = std::env::var("MIOCUBE_FUSION_RELAY")
         .unwrap()
         .parse()
         .unwrap();
-    let expected = std::env::var("MIOPUNCH_FUSION_EXPECTED").unwrap();
+    let expected = std::env::var("MIOCUBE_FUSION_EXPECTED").unwrap();
     let directory = Path::new(&directory);
     let node = NativeNetwork::open(directory).await.unwrap();
     assert_eq!(
         node.admission_stage(),
-        miopunch_native_probe::manual_admission::AdmissionStage::Complete
+        miocube_native::manual_admission::AdmissionStage::Complete
     );
     if expected.starts_with("idle") {
         let sync_interval = if expected == "idle" { IDLE } else { IDLE * 3 };
@@ -648,10 +648,10 @@ async fn one_way_uses_the_existing_admission_round_and_crossed_dials_choose_one_
     .await
     .unwrap();
     for alpn in [
-        miopunch_native_probe::connection_coordinator::REPLICA_ALPN,
-        miopunch_native_probe::terminal::TERMINAL_ALPN,
-        miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN,
-        miopunch_native_probe::genesis_recovery::RECOVERY_ALPN,
+        miocube_native::connection_coordinator::REPLICA_ALPN,
+        miocube_native::terminal::TERMINAL_ALPN,
+        miocube_native::admission_gate::ADMISSION_REQUEST_ALPN,
+        miocube_native::genesis_recovery::RECOVERY_ALPN,
     ] {
         let target = EndpointAddr::new(fused.id()).with_relay_url(url.clone());
         let rejected = time::timeout(SETUP, separate.connect(target, alpn))

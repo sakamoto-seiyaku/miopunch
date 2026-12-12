@@ -390,7 +390,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             } => {
                 let mut text = read_credential_text(&in_file)?;
                 let passphrase = if passphrase_file.is_none()
-                    && text.trim_start().starts_with("miopunch-recovery:1:")
+                    && text.trim_start().starts_with("miocube-recovery:1:")
                 {
                     None
                 } else {
@@ -839,7 +839,7 @@ async fn daemon(
     operator_uid: Option<u32>,
     out: &mut Output<'_>,
 ) -> Result<Exit> {
-    use miopunch_native_probe::unix_local_api::{
+    use miocube_native::unix_local_api::{
         CancellationToken, UnixDaemonConfig, default_socket_path, run_unix_daemon,
     };
 

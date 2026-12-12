@@ -5,7 +5,7 @@ use iroh::{
     EndpointAddr, TransportAddr,
     endpoint::{Connection, ControlConnection, ControlMessageFormat},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::{AdmissionStage, ManualExchange},
     native_network::NativeNetwork,
@@ -18,7 +18,7 @@ use std::{
 };
 pub(super) const REPAIR_MESSAGE: ControlMessageFormat =
     ControlMessageFormat::EndTerminated { maximum: 4096 };
-pub(super) const BUSINESS: &[u8] = b"miopunch/path-maintenance/1";
+pub(super) const BUSINESS: &[u8] = b"miocube/path-maintenance/1";
 
 pub(super) fn reserve_loopback_udp(count: usize) -> Vec<UdpSocket> {
     (0..count)
@@ -181,7 +181,7 @@ pub(super) async fn default_repair_wire(
         n0_future::time::Instant,
     ),
 ) {
-    use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
+    use miocube_native::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
     let (client, server) = pair.business().await;
     let Pair {

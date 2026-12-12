@@ -114,9 +114,9 @@ struct Queue {
     high_in_flight: bool,
     in_flight: Option<InFlight>,
     stats: SchedulerStats,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     test_budget: Option<usize>,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     observed_sends: std::collections::HashMap<std::any::TypeId, u64>,
     normal_generation: u64,
     next_tag: u64,
@@ -272,7 +272,7 @@ impl DatagramScheduler {
         writer.max_datagram_size(&writer.queue.lock().unwrap())
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(crate) fn observe_test_send<T: Any>(&self, budget: usize) -> impl Fn() -> u64 + use<T> {
         let handle = self.clone();
         let mut queue = self.0.writer.queue.lock().unwrap();
@@ -424,7 +424,7 @@ impl Writer {
 
     fn max_datagram_size(&self, _queue: &Queue) -> Option<usize> {
         let limit = self.sink.max_datagram_size()?;
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if let Some(cap) = _queue.test_budget {
             return Some(limit.min(cap));
         }
@@ -480,7 +480,7 @@ impl Writer {
                                     Poll::Ready(result) => {
                                         let flight = queue.finish_normal().expect("polled normal send");
                                         if result.is_ok() {
-                                            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+                                            #[cfg(any(test, feature = "miocube-test-hooks"))]
                                             if let Some(sent) = queue.observed_sends.get_mut(&flight.tag.as_ref().type_id()) {
                                                 *sent += 1;
                                             }

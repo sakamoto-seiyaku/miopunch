@@ -626,6 +626,6 @@ impl From<SocketAddr> for FourTuple {
     }
 }
 
-#[cfg(feature = "miopunch-test-hooks")]
+#[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 pub use connection::SendStreamFlowState;

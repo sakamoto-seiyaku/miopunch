@@ -92,7 +92,7 @@ pub struct ResourceConfig {
     pub trusted_update_key: Option<VerifyingKey>,
 }
 
-const UPDATE_DOMAIN: &[u8] = b"miopunch/resource-table/1\0";
+const UPDATE_DOMAIN: &[u8] = b"miocube/resource-table/1\0";
 
 /// Exact domain-separated table bytes signed with the established Ed25519 API.
 #[derive(Clone, Debug, Serialize, Deserialize)]

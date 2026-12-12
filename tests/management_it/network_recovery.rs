@@ -8,7 +8,7 @@ use iroh::{
     EndpointAddr,
     endpoint::{ControlConnection, RestrictedEndpoint},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::ManualExchange,
     native_network::NativeNetwork,
@@ -18,7 +18,7 @@ use miopunch_native_probe::{
 };
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-const BUSINESS: &[u8] = b"miopunch/recovery-business/1";
+const BUSINESS: &[u8] = b"miocube/recovery-business/1";
 
 async fn accept_recovery(endpoint: &RestrictedEndpoint) -> Arc<ControlConnection> {
     let incoming = endpoint.accept().await.unwrap().accept_control().unwrap();
@@ -261,7 +261,7 @@ async fn old_secret_with_a_new_identity_keeps_only_bootstrap_scope() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
-    use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+    use miocube_native::offline_replica::REPLICA_ALPN;
     use p2panda_core::Hash;
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
@@ -343,7 +343,7 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
     let partial = partial.last_sync.unwrap();
     assert!(partial.transport_done);
     assert!(!partial.complete());
-    let store = miopunch_native_probe::management_store::ManagementStore::open(
+    let store = miocube_native::management_store::ManagementStore::open(
         dir.path().join("a/management.sqlite"),
         a.node_status().anchor,
     )
@@ -557,7 +557,7 @@ async fn another_network_on_the_same_entry_is_never_a_recovery_source() {
 
 #[tokio::test]
 async fn a_mismatched_saved_generation_does_not_fetch_current_member_history() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_proof::{AdmissionScope, AdmissionSecret},
         management_store::ManagementStore,
     };
@@ -603,7 +603,7 @@ async fn a_mismatched_saved_generation_does_not_fetch_current_member_history() {
 
 #[tokio::test]
 async fn a_known_revoked_candidate_is_rejected_before_any_history_request() {
-    use miopunch_native_probe::management_auth::ManagementExtension;
+    use miocube_native::management_auth::ManagementExtension;
     use p2panda_auth::{
         GroupsExtensionArgs,
         group::{GroupAction, GroupMember},

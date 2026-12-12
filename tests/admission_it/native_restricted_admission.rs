@@ -3,7 +3,7 @@ use iroh::{
     EndpointAddr,
     endpoint::{ControlConnection, RestrictedEndpoint},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ADMISSION_REQUEST_ALPN,
     manual_admission::{AdmissionStage, ManualExchange},
     native_network::NativeNetwork,
@@ -74,7 +74,7 @@ async fn native_restricted_request_records_waiting_approval_without_business_acc
     .unwrap();
     local_resources(&admin);
     local_resources(&joining);
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_coordinator::{AttemptContext, SessionPurpose},
         control_protocol::{AuthenticatedControl, ControlOwner},
     };
@@ -193,7 +193,7 @@ async fn approved_native_admission_story(path: MemberPath) {
     config.member_data_relay_disabled = true;
     config
         .disabled_uses
-        .remove(&miopunch_native_probe::resources::ResourceUse::Signaling);
+        .remove(&miocube_native::resources::ResourceUse::Signaling);
     for node in [&admin, &joining] {
         node.save_resource_configuration(&config).unwrap();
     }
@@ -249,7 +249,7 @@ async fn approved_native_admission_story(path: MemberPath) {
             async {
                 je.connect_with_opts(
                     target,
-                    miopunch_native_probe::connection_coordinator::MEMBER_ALPN,
+                    miocube_native::connection_coordinator::MEMBER_ALPN,
                     options,
                 )
                 .await
@@ -367,7 +367,7 @@ async fn restricted_native_precode_saves_materials_once_and_reopens_membership()
 
 #[tokio::test]
 async fn restricted_native_management_recovery_uses_ordinary_member_when_admin_is_offline() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         daily_management::ManagementAction,
         genesis_recovery::GenesisCredential,
         management_recovery::{MANAGEMENT_RECOVERY_ALPN, RecoveryStage},
@@ -510,7 +510,7 @@ async fn precode_member(admin: &mut NativeNetwork, path: &std::path::Path) -> Na
 
 #[tokio::test]
 async fn restricted_native_rotation_waits_for_saved_ack_and_reopens_on_new_generation() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_rotation::{ADMISSION_ROTATION_ALPN, RotationStage},
         genesis_recovery::GenesisCredential,
     };
@@ -602,7 +602,7 @@ async fn restricted_native_rotation_waits_for_saved_ack_and_reopens_on_new_gener
 
 #[tokio::test]
 async fn restricted_native_history_sync_saves_and_applies_records_before_acknowledging() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         daily_management::ManagementAction, network_recovery::RECOVERY_REPLICA_ALPN,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -656,7 +656,7 @@ async fn restricted_native_maintenance_routes_bootstrap_history_as_control() {
 
 async fn native_startup_recovery(maintained_provider: bool) {
     use crate::common::{spawn_local_relay_config, wait_for_maintenance};
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::ProtocolScope, network_recovery::RECOVERY_REPLICA_ALPN,
     };
 
@@ -815,7 +815,7 @@ async fn restricted_native_incoming_uses_saved_contact_deadline_through_legacy_h
             move |builder| builder.hooks(hook),
             move |router| {
                 router.accept(
-                    miopunch_native_probe::connection_coordinator::MEMBER_ALPN,
+                    miocube_native::connection_coordinator::MEMBER_ALPN,
                     business,
                 )
             },
@@ -836,7 +836,7 @@ async fn restricted_native_incoming_uses_saved_contact_deadline_through_legacy_h
         Duration::from_secs(5),
         endpoint.connect(
             target,
-            miopunch_native_probe::connection_coordinator::MEMBER_ALPN,
+            miocube_native::connection_coordinator::MEMBER_ALPN,
         ),
     )
     .await;

@@ -8,7 +8,7 @@ transport=${4:-udp}
 protocol=udp
 if [[ $transport == tcp ]]; then protocol=tcp; fi
 mkdir -p "$out"
-if [[ -n ${MIOPUNCH_TRACE_PEER_IPV6:-} ]]; then
+if [[ -n ${MIOCUBE_TRACE_PEER_IPV6:-} ]]; then
   exec 2>"$out/driver.log"
   PS4='+${EPOCHREALTIME} '
   set -x

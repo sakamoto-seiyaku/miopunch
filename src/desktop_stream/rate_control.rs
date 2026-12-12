@@ -58,7 +58,7 @@ pub const STEP_UP_FACTOR: f64 = 1.15;
 /// Minimum additive step-up (kbps) during recovery so low bitrates progress cleanly.
 pub const STEP_UP_MIN_KBPS: u32 = 500;
 
-/// Compute the tight ~2-frame VBV buffer size in bits matching `miopunch-windows-media`.
+/// Compute the tight ~2-frame VBV buffer size in bits matching `miocube-windows-media`.
 pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, fps: u32) -> u32 {
     let fps = u64::from(fps.max(1));
     let bitrate_bps = u64::from(bitrate_kbps).saturating_mul(1000);

@@ -19,7 +19,7 @@ const NONCE: [u8; 16] = [11; 16];
 impl EndpointAdmission for ExistingRequest {
     async fn admit(&self, control: &ControlConnection) -> io::Result<AdmissionOutcome> {
         let exchange = control.open_control_exchange().await?;
-        // Existing miopunch/session/admission/1 MUC1 initiator offer, with no DATA permission.
+        // Existing miocube/session/admission/1 MUC1 initiator offer, with no DATA permission.
         let mut offer = [0; 28];
         offer[..4].copy_from_slice(b"MUC1");
         offer[4..11].copy_from_slice(&[1, 2, 1, 1, 1, 0, 0]);
@@ -65,7 +65,7 @@ impl EndpointAdmission for ExistingRequest {
 async fn restricted_control_preserves_the_existing_native_request_protocol() {
     let directory = tempfile::tempdir().unwrap();
     let mut child = Command::new(
-        std::env::var_os("MIOPUNCH_OLD_NATIVE_COUNTERPART")
+        std::env::var_os("MIOCUBE_OLD_NATIVE_COUNTERPART")
             .expect("pinned original Native SDK executable"),
     )
     .arg(directory.path().join("counterpart"))
@@ -92,7 +92,7 @@ async fn restricted_control_preserves_the_existing_native_request_protocol() {
     let connection = endpoint
         .connect_control_with_opts(
             target,
-            b"miopunch/session/admission/1",
+            b"miocube/session/admission/1",
             iroh::endpoint::ConnectOptions::new()
                 .with_caller_deadline(n0_future::time::Instant::now() + Duration::from_secs(5)),
         )

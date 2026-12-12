@@ -6,7 +6,7 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ADMISSION_REQUEST_ALPN, connection_coordinator::MEMBER_ALPN,
     manual_admission::ManualExchange, native_network::NativeNetwork,
 };
@@ -153,7 +153,7 @@ async fn member_redial_learns_active_address_and_survives_reopen() {
         );
         // Cancellation and an already expired caller deadline must win even
         // when the persistent cache contains a usable address.
-        use miopunch_native_probe::connection_coordinator::{AttemptContext, SessionPurpose, ConnectError};
+        use miocube_native::connection_coordinator::{AttemptContext, SessionPurpose, ConnectError};
         let cancelled = tokio_util::sync::CancellationToken::new(); cancelled.cancel();
         assert!(matches!(client_endpoint.coordinator().connect(old.clone(), SessionPurpose::MemberBusiness,
             AttemptContext::new(n0_future::time::Instant::now()+Duration::from_secs(2),cancelled)).await, Err(ConnectError::Cancelled)));
@@ -181,7 +181,7 @@ async fn member_redial_learns_active_address_and_survives_reopen() {
         disabled.endpoint().close().await;
         config.udp_direct_disabled = false; client.save_resource_configuration(&config).unwrap();
         let mut management = server.begin_management_session();
-        let removed = server.manage(&mut management, miopunch_native_probe::daily_management::ManagementAction::RemoveMember(client.status().node_id)).await.unwrap();
+        let removed = server.manage(&mut management, miocube_native::daily_management::ManagementAction::RemoveMember(client.status().node_id)).await.unwrap();
         let record = server.management_record(removed.record).await.unwrap().unwrap();
         client.ingest_management_record(record.header(), record.body()).await.unwrap();
         assert!(client_endpoint.remember_member_contact(&cold, actual.clone()).is_err(), "signed removal invalidates an existing connection's right to update hints");
@@ -225,7 +225,7 @@ fn member_contacts_learn_and_reopen_over_loopback_relay_then_redial_by_ip() {
 }
 
 async fn loopback_member_contacts() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::{PRECODE_REQUEST_ALPN, ProtocolScope},
         client_invitation::{BootstrapContact, ClientInvitation},
         manual_admission::AdmissionStage,
@@ -273,7 +273,7 @@ async fn loopback_member_contacts() {
         .expect("server has a loopback UDP address");
     let announcement = relay_address.clone().with_ip_addr(ip);
     let code = server
-        .issue_precode(miopunch_native_probe::service_policy::now() + 1800, Some(1))
+        .issue_precode(miocube_native::service_policy::now() + 1800, Some(1))
         .await
         .unwrap();
     let invitation = ClientInvitation::new(
@@ -401,7 +401,7 @@ async fn loopback_member_contacts() {
         endpoint
             .remember_member_contact(&connection, address)
             .unwrap();
-        connection.close(0u32.into(), b"MIOPUNCH-136 loopback phase complete");
+        connection.close(0u32.into(), b"loopback phase complete"); // MIOPUNCH-136
         endpoint.endpoint().close().await;
         node.close().await;
     }
@@ -485,7 +485,7 @@ async fn current_announcements_survive_a_full_expired_verified_cache() {
             .unwrap()
             .clone();
         let mut routes = vec![
-            serde_json::json!({"address":current_route,"observed_at":miopunch_native_probe::service_policy::now(),"verified":true}),
+            serde_json::json!({"address":current_route,"observed_at":miocube_native::service_policy::now(),"verified":true}),
         ];
         let mut stale_sockets = Vec::new();
         for index in 0..7 {

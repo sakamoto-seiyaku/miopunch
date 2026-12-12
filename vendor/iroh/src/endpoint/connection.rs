@@ -381,7 +381,7 @@ fn conn_from_noq_conn(
         let paths = fut.await?;
         let conn = Connection {
             data: HandshakeCompletedData {
-                #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+                #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
                 commit_gate: Default::default(),
                 info,
                 paths,
@@ -805,7 +805,7 @@ pub struct Connection<State: ConnectionState = HandshakeCompleted> {
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct HandshakeCompletedData {
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     commit_gate: Arc<super::member_fusion::commit_fixture::Gate>,
     info: StaticInfo,
     paths: PathStateReceiver,

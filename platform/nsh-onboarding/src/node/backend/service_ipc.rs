@@ -7,7 +7,7 @@ use miocube_types::{
     host_ipc::{HostControl, UserControlRequest as Request, UserControlResponse as Response},
     virtual_network::{SubnetAcceptMode, VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
 };
-use miopunch_native_probe::native_client::ClientError;
+use miocube_native::native_client::ClientError;
 
 pub(super) async fn virtual_network_status(
     control: &dyn HostControl,

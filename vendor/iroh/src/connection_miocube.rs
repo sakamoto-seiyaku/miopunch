@@ -199,7 +199,7 @@ impl<T: ConnectionState> Connection<T> {
             .set_nat_traversal_probes_paused(family == iroh_relay::ObservationFamily::Ipv6, paused);
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(in super::super) fn nat_traversal_probes_paused(&self, ipv6: bool) -> bool {
         self.inner.nat_traversal_probes_paused(ipv6)
     }
@@ -216,7 +216,7 @@ impl<T: ConnectionState> Connection<T> {
         )
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(in super::super) fn ipv4_nat_traversal_probes_paused(&self) -> bool {
         self.inner.ipv4_nat_traversal_probes_paused()
     }
@@ -242,7 +242,7 @@ impl<T: ConnectionState> Connection<T> {
 }
 
 impl Connection<HandshakeCompleted> {
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(in super::super) fn commit_gate(
         &self,
     ) -> &super::super::member_fusion::commit_fixture::Gate {
@@ -301,7 +301,7 @@ impl Connection<HandshakeCompleted> {
     }
 
     /// Test-only observation of candidates released to QNT on this connection.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_local_qnt_candidate_count(&self) -> usize {
         self.inner
@@ -310,7 +310,7 @@ impl Connection<HandshakeCompleted> {
             .unwrap_or(0)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(in super::super) fn remote_qnt_candidates(&self) -> std::io::Result<Vec<SocketAddr>> {
         self.inner
             .get_remote_nat_traversal_addresses()
@@ -327,7 +327,7 @@ impl Connection<HandshakeCompleted> {
             .has_open_custom_path(&self.inner, transport_id)
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(in super::super) fn test_suppress_path_acks(
         &self,
         id: PathId,
@@ -336,7 +336,7 @@ impl Connection<HandshakeCompleted> {
         self.inner.test_suppress_path_acks(id, suppressed);
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(in super::super) fn test_suppress_remote_acks(
         &self,
         remote: SocketAddr,
@@ -346,7 +346,7 @@ impl Connection<HandshakeCompleted> {
     }
 
     /// Hold only the original Noq state for a controlled transport fixture.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_with_state_held<T>(&self, action: impl FnOnce() -> T) -> T {
         self.inner.test_with_state_held(action)

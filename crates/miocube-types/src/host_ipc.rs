@@ -2205,7 +2205,7 @@ mod tests {
 
     #[test]
     fn guest_bearer_text_stays_a_json_string_and_is_redacted() {
-        let guest = "miopunch://guest/example";
+        let guest = "miocube://guest/example";
         let json = serde_json::json!({
             "status": "guest_invitation_created",
             "invitation_text": guest,

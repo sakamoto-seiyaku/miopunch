@@ -63,8 +63,8 @@ function chromiumPath() {
 function staticServer() {
   const files = new Map([
     ['/', ['index.html', 'text/html']],
-    ['/pkg/miopunch_browser_probe.js', ['pkg/miopunch_browser_probe.js', 'text/javascript']],
-    ['/pkg/miopunch_browser_probe_bg.wasm', ['pkg/miopunch_browser_probe_bg.wasm', 'application/wasm']],
+    ['/pkg/miocube_browser.js', ['pkg/miocube_browser.js', 'text/javascript']],
+    ['/pkg/miocube_browser_bg.wasm', ['pkg/miocube_browser_bg.wasm', 'application/wasm']],
   ]);
   return createServer((request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;

@@ -1153,11 +1153,11 @@ fn terminal_origin(
     let mut connection = [0; 32];
     if let Some(member) = transport.member_connection() {
         member
-            .export_keying_material(&mut connection, b"miopunch-terminal-open", &[])
+            .export_keying_material(&mut connection, b"miocube-terminal-open", &[])
             .map_err(|_| "terminal origin unavailable")?;
     } else if let ServiceTransport::Legacy(member) = transport {
         member
-            .export_keying_material(&mut connection, b"miopunch-terminal-open", &[])
+            .export_keying_material(&mut connection, b"miocube-terminal-open", &[])
             .map_err(|_| "terminal origin unavailable")?;
     }
     Ok(ChannelOrigin { connection, stream })

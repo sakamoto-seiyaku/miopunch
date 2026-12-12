@@ -105,7 +105,7 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
                 else {
                     return false;
                 };
-                route.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID
+                route.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID
                     && path["last_ack_age_ms"]
                         .as_u64()
                         .is_some_and(|age| age < 1000)
@@ -125,7 +125,7 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         .find(|path| {
             matches!(serde_json::from_value::<iroh::TransportAddr>(path["remote"].clone()),
             Ok(iroh::TransportAddr::Custom(address))
-                if address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                if address.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
         })
         .unwrap();
     assert_eq!(
@@ -247,7 +247,7 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         unreachable!()
     };
     let tcp_address =
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(tcp_route).unwrap();
+        miocube_native::tcp_transport::TcpTransport::socket_addr(tcp_route).unwrap();
     provider.close().await.unwrap();
     let old_udp = UdpSocket::bind(udp_address).await.unwrap();
     let old_tcp = TcpListener::bind(tcp_address).await.unwrap();
@@ -560,6 +560,6 @@ fn both_paths(transport: &serde_json::Value) -> bool {
         .filter(fresh)
         .any(|path| path["remote"]["Ip"].is_string());
     let tcp = paths.iter().filter(fresh).any(|path| matches!(serde_json::from_value(path["remote"].clone()),
-        Ok(iroh::TransportAddr::Custom(route)) if route.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID));
+        Ok(iroh::TransportAddr::Custom(route)) if route.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID));
     udp && tcp
 }

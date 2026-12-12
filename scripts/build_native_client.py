@@ -118,7 +118,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["linux", "windows"], required=True)
     target_choice = parser.add_mutually_exclusive_group()
-    target_choice.add_argument("--bin", dest="binary", choices=["miopunch-client", "miopunch-windows-stream", "browser-probe-native", "miopunch-native-probe"])
+    target_choice.add_argument("--bin", dest="binary", choices=["miocube-client", "miocube-windows-stream", "browser-probe-native", "miocube-native"])
     target_choice.add_argument("--example", choices=["capture_probe", "desktop_codec_probe"])
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -127,7 +127,7 @@ def main():
     args = parser.parse_args()
     if args.example and (args.platform != "windows" or args.pin_library):
         parser.error("Windows media examples require --platform windows and do not build the SDK library")
-    name = args.example or args.binary or "miopunch-client"
+    name = args.example or args.binary or "miocube-client"
     if args.example:
         selection = ["-p", "miocube-windows-media", "--example", name]
         artifact = Path("examples") / name
@@ -186,7 +186,7 @@ def main():
             report.update(selectedRepositoryInputCount=len(dependencies["selectedRepositoryInputs"]),
                           selectedDepfileCount=len(dependencies["depfiles"]))
             pins = ROOT / ".artifacts" / "runs" / args.output.name
-            if args.platform == "windows" and name == "miopunch-windows-stream":
+            if args.platform == "windows" and name == "miocube-windows-stream":
                 # The experiment ships one exact deployment executable. Keep
                 # compiler DWARF in Cargo's cache, not the shared pin store.
                 with tempfile.TemporaryDirectory(dir=args.output) as directory:
@@ -208,9 +208,9 @@ def main():
                 report["pin"] = pin_artifact(binary, pins / binary.name)
                 report["sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
             if args.pin_library:
-                library = next(Path(name) for entry in artifacts if entry["target"]["name"] == "miopunch_native_probe"
+                library = next(Path(name) for entry in artifacts if entry["target"]["name"] == "miocube_native"
                                for name in entry["filenames"] if name.endswith(".rlib"))
-                library_pin = args.output.resolve() / "sdk" / "libmiopunch_native_probe.rlib"
+                library_pin = args.output.resolve() / "sdk" / "libmiocube_native.rlib"
                 report["sdkLibrary"] = {"pin": pin_artifact(library, library_pin),
                                         "sha256": hashlib.sha256(library.read_bytes()).hexdigest()}
             report["diskAfter"] = disk_state(target)

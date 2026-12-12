@@ -92,7 +92,7 @@ mod tests {
 
     use super::*;
 
-    const TEST_ALPN: &[u8] = b"miopunch/cipher-test/1";
+    const TEST_ALPN: &[u8] = b"miocube/cipher-test/1";
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn loopback_builder() -> Builder {

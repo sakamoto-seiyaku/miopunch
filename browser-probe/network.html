@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>miopunch browser admission check</title>
+<title>MioCube browser admission check</title>
 <link rel="icon" href="data:,">
 <body>
 <p id="status">Starting browser participant…</p>
@@ -10,7 +10,7 @@
 <button id="exchange" disabled>Exchange test message</button>
 <button id="disconnect" disabled>Disconnect</button>
 <script type="module">
-  import init, { BrowserNetwork } from '/pkg/miopunch_browser_probe.js';
+  import init, { BrowserNetwork } from '/pkg/miocube_browser.js';
   const parameters = new URLSearchParams(location.search);
   const status = document.querySelector('#status');
   window.ready = (async () => {

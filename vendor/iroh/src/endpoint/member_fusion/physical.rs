@@ -93,7 +93,7 @@ impl MemberPunching {
     }
 }
 impl Pool {
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn tcp_held(&self, peer: EndpointId, ipv6: bool) -> bool {
         self.active.lock().expect("physical punching pool").iter().any(|(scope, owner)| {
             scope.is_tcp() && scope.is_ipv6() == ipv6 && owner.upgrade().is_some_and(|owner| owner.peer == peer)

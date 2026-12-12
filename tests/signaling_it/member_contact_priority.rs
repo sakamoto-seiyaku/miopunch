@@ -1,8 +1,8 @@
 //! Native member contact ordering and fallback through real admitted connections.
 use super::member_forward_qualification::admit;
 use crate::common::run_with_large_stack;
-use miopunch_native_probe::control_protocol::AuthenticatedControl;
-use miopunch_native_probe::{
+use miocube_native::control_protocol::AuthenticatedControl;
+use miocube_native::{
     admission_gate::{AdmissionGate, ProtocolScope},
     connection_coordinator::{AttemptContext, MEMBER_ALPN, SessionPurpose},
     member_transport::{MemberForwarder, MemberSignalingTransport},
@@ -37,7 +37,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
     ) -> Result<(), iroh::protocol::AcceptError> {
         let mut binding = [0; 32];
         let exported = connection
-            .export_keying_material(&mut binding, b"miopunch/contact-priority-test/1", &[])
+            .export_keying_material(&mut binding, b"miocube/contact-priority-test/1", &[])
             .is_ok();
         *self.received.lock().unwrap() = Received {
             facts: serde_json::json!({"identityMatched":connection.remote_id()==self.expected,
@@ -48,7 +48,7 @@ impl iroh::protocol::ProtocolHandler for Echo {
             binding: exported.then_some(binding),
         };
         while let Ok((send, recv)) = connection.accept_bi().await {
-            if miopunch_native_probe::member_message::serve(send, recv)
+            if miocube_native::member_message::serve(send, recv)
                 .await
                 .is_err()
             {
@@ -98,7 +98,7 @@ enum DataHint {
 }
 
 async fn run_case(member_unavailable: bool, data_hint: DataHint) {
-    const LINK_ALPN: &[u8] = b"miopunch/contact-priority-link/1";
+    const LINK_ALPN: &[u8] = b"miocube/contact-priority-link/1";
     let directory = tempfile::tempdir().unwrap();
     let events = Events::default();
     let mut forwarder_node = NativeNetwork::create(directory.path().join("forwarder"))
@@ -223,7 +223,7 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
             |router| {
                 router
                     .accept_control(
-                        miopunch_native_probe::admission_gate::CONTROL_ALPN,
+                        miocube_native::admission_gate::CONTROL_ALPN,
                         warm_handler,
                     )
                     .accept(
@@ -327,7 +327,7 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
             .endpoint()
             .custom_addrs()
             .iter()
-            .any(|route| route.id() == miopunch_native_probe::member_transport::TRANSPORT_ID)
+            .any(|route| route.id() == miocube_native::member_transport::TRANSPORT_ID)
     };
     assert!(
         member_published(),
@@ -341,7 +341,7 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
             Duration::from_secs(3),
             caller_resources.endpoint().connect_control(
                 warm_target,
-                miopunch_native_probe::admission_gate::CONTROL_ALPN,
+                miocube_native::admission_gate::CONTROL_ALPN,
             ),
         )
         .await
@@ -445,7 +445,7 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
     );
     let mut before = [0; 32];
     let mut after = [0; 32];
-    let label = b"miopunch/contact-priority-test/1";
+    let label = b"miocube/contact-priority-test/1";
     connection
         .export_keying_material(&mut before, label, &[])
         .unwrap();
@@ -518,7 +518,7 @@ async fn run_case(member_unavailable: bool, data_hint: DataHint) {
     assert_eq!(forwarder.active_links(), 0);
     assert_eq!(
         updates.borrow().state,
-        miopunch_native_probe::network_maintenance::MaintenanceState::Stopped
+        miocube_native::network_maintenance::MaintenanceState::Stopped
     );
     for address in addresses {
         assert!(
@@ -584,7 +584,7 @@ async fn maintained_relay_story() {
         EndpointAddr, TransportAddr,
         endpoint::{ConnectOptions, ControlMessageFormat},
     };
-    use miopunch_native_probe::{
+    use miocube_native::{
         admission_gate::CONTROL_ALPN, network_maintenance::MaintenanceState,
         path_selection::PathPreference, resources::ResourceUse,
     };
@@ -731,7 +731,7 @@ async fn maintained_relay_story() {
     assert_eq!(member.stable_id(), original);
     let mut retained = [0; 32];
     member
-        .export_keying_material(&mut retained, b"miopunch/contact-priority-test/1", &[])
+        .export_keying_material(&mut retained, b"miocube/contact-priority-test/1", &[])
         .unwrap();
     assert_eq!(retained, binding);
 

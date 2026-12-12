@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
-pub const CUSTODY_ALPN: &[u8] = b"miopunch/credential-custody/1";
+pub const CUSTODY_ALPN: &[u8] = b"miocube/credential-custody/1";
 pub const MAX_CUSTODY_OFFERS: usize = 4096;
 pub const CUSTODY_CHECK_SECONDS: u64 = 60;
 
@@ -354,7 +354,7 @@ impl CustodyCheck {
 }
 
 fn statement(domain: &[u8], value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut bytes = b"miopunch/credential-custody/1\0".to_vec();
+    let mut bytes = b"miocube/credential-custody/1\0".to_vec();
     bytes.extend_from_slice(domain);
     bytes.push(0);
     bytes.extend(serde_json::to_vec(value)?);

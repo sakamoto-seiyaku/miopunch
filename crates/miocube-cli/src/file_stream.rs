@@ -12,7 +12,7 @@ use miocube_types::{
     files::{FileError, FileReceipt},
     host_ipc::{LocalApiAdminResult, LocalApiResponse, LocalApiStreamSpec, RecoveryPassphrase},
 };
-use miopunch_native_probe::local_frame::MAX_FRAME_BYTES;
+use miocube_native::local_frame::MAX_FRAME_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
@@ -172,7 +172,7 @@ impl AtomicOutput {
     fn create_credential(destination: &Path) -> Result<(Self, File)> {
         #[cfg(windows)]
         let destination = {
-            use miopunch_native_probe::windows_service::config::reject_machine_state_output;
+            use miocube_native::windows_service::config::reject_machine_state_output;
 
             let context = || format!("inspect credential destination {}", destination.display());
             let parent = output_parent(destination)
@@ -274,7 +274,7 @@ fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    use miopunch_native_probe::windows_service::config::win32_wide_path;
+    use miocube_native::windows_service::config::win32_wide_path;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
     let source = win32_wide_path(source)?;
@@ -330,7 +330,7 @@ fn create_credential_staging_file(path: &Path) -> io::Result<File> {
         System::SystemServices::FILE_PERSISTENT_ACLS,
     };
 
-    let wide = miopunch_native_probe::windows_service::config::win32_wide_path(path)?;
+    let wide = miocube_native::windows_service::config::win32_wide_path(path)?;
     let sid = crate::transport::current_user_sid()?;
     let sddl: Vec<_> = format!("O:{sid}D:P(A;;FA;;;{sid})")
         .encode_utf16()

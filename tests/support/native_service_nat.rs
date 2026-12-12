@@ -6,7 +6,7 @@ use iroh::{
     EndpointAddr, TransportAddr,
     endpoint::{MemberConnection, MemberStream},
 };
-use miopunch_native_probe::{admission_gate::ProtocolScope, member_transport::MemberForwarder};
+use miocube_native::{admission_gate::ProtocolScope, member_transport::MemberForwarder};
 use std::{env, fs, path::Path};
 
 #[path = "stun_observer.rs"]
@@ -128,7 +128,7 @@ pub(super) async fn restricted_contact_first_reply(tcp: bool) {
             .iter()
             .find_map(|route| match route {
                 TransportAddr::Custom(addr) => {
-                    miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(addr)
+                    miocube_native::tcp_transport::TcpTransport::socket_addr(addr)
                         .ok()
                         .map(|addr| addr.port())
                 }
@@ -266,7 +266,7 @@ fn report_original(side: &str, member: &MemberConnection, stream: &mut MemberStr
             panic!("expected direct TCP")
         };
         let address =
-            miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
+            miocube_native::tcp_transport::TcpTransport::socket_addr(address).unwrap();
         let expected = if env::var_os("MIO203_TCP_IPV6").is_some() {
             ["fd27:1::2", "fd27:2::2"]
         } else {

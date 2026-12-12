@@ -104,7 +104,7 @@ impl crate::native_client::NativeClient {
     }
 }
 
-#[cfg(any(test, feature = "miopunch-test-hooks"))]
+#[cfg(any(test, feature = "miocube-test-hooks"))]
 impl crate::native_client::NativeClient {
     /// Advance only L3 flow ages; the live member session keeps its real clock.
     pub fn advance_test_l3_time(&self, by: Duration) {
@@ -663,9 +663,9 @@ struct State {
     flow_bindings: BTreeMap<FlowTuple, BoundFlow>,
     reassembly: ReassemblyTable,
     dials: BTreeMap<EndpointId, (Instant, bool)>,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     test_tun: Option<Arc<dyn TunDriver>>,
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     allow_loopback_lan: bool,
 }
 
@@ -1001,9 +1001,9 @@ impl NativeVirtualNetwork {
             flow_bindings: BTreeMap::new(),
             reassembly: ReassemblyTable::default(),
             dials: BTreeMap::new(),
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             test_tun: None,
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             allow_loopback_lan: false,
         };
         state.rebuild_routes(&BTreeSet::new());
@@ -1697,7 +1697,7 @@ impl NativeVirtualNetwork {
     }
 
     async fn configure_tun(self: &Arc<Self>) -> io::Result<TunUpdate> {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         let rejected_test_tun;
         let old = {
             let mut state = self.state.lock().unwrap();
@@ -1707,7 +1707,7 @@ impl NativeVirtualNetwork {
                 let online = self.ready_offers(&state);
                 state.rebuild_routes(&online);
             }
-            #[cfg(any(test, feature = "miopunch-test-hooks"))]
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
             {
                 // Disabled members can stage a driver for their next enable.
                 // A Guest must not keep even an unused injected driver open.
@@ -1733,7 +1733,7 @@ impl NativeVirtualNetwork {
         } else {
             Ok(())
         };
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         let closed = match rejected_test_tun {
             Some(driver) => closed.and(driver.close().await),
             None => closed,
@@ -1759,7 +1759,7 @@ impl NativeVirtualNetwork {
                     &[],
                 ));
                 self.spawn_tun_workers(&driver, &cancel, reply_rx);
-                #[cfg(any(test, feature = "miopunch-test-hooks"))]
+                #[cfg(any(test, feature = "miocube-test-hooks"))]
                 let allow_loopback_lan = injected && state.allow_loopback_lan;
                 state.running = Some(RunningTun {
                     driver,
@@ -1774,7 +1774,7 @@ impl NativeVirtualNetwork {
                     lan: LanForwarder::new(
                         reply_tx,
                         state.policy.pool,
-                        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+                        #[cfg(any(test, feature = "miocube-test-hooks"))]
                         allow_loopback_lan,
                     ),
                     injected,
@@ -1953,7 +1953,7 @@ impl NativeVirtualNetwork {
     }
 
     fn open_driver(&self, state: &mut State) -> io::Result<(Arc<dyn TunDriver>, bool)> {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if let Some(driver) = state.test_tun.take() {
             return Ok((driver, true));
         }
@@ -3097,7 +3097,7 @@ impl NativeVirtualNetwork {
     }
 
     fn platform_support(&self, state: &State) -> tun::PlatformTunSupport {
-        #[cfg(any(test, feature = "miopunch-test-hooks"))]
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
         if state.test_tun.is_some() || state.running.as_ref().is_some_and(|tun| tun.injected) {
             return tun::PlatformTunSupport {
                 supported: true,
@@ -3163,7 +3163,7 @@ impl NativeVirtualNetwork {
         self.reconcile_wake.notify_one();
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub fn observe_test_vn_send(
         &self,
         peer: EndpointId,
@@ -3174,7 +3174,7 @@ impl NativeVirtualNetwork {
         Some(scheduler.observe_test_send::<VnSendTag>(budget))
     }
 
-    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub async fn install_test_tun(
         self: &Arc<Self>,
         tun: Arc<dyn TunDriver>,

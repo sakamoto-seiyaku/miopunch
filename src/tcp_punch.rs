@@ -444,7 +444,7 @@ impl TcpPunch {
         let preferred = connection.side().is_client() == (connection.id() < connection.remote_id());
         let mut token = [0; 16];
         connection
-            .export_keying_material(&mut token, b"miopunch-tcp-attempt-choice-v1", b"")
+            .export_keying_material(&mut token, b"miocube-tcp-attempt-choice-v1", b"")
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         {
             let mut attempts = self.attempts.lock().unwrap();

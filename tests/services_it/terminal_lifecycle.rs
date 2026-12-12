@@ -1,7 +1,7 @@
 //! Public Native terminal future/host ownership, limits and real backpressure.
 //! All commands, directories, tmux sessions and process observations are owned.
 use crate::common::spawn_local_relay_config;
-use miopunch_native_probe::{
+use miocube_native::{
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     service_policy,

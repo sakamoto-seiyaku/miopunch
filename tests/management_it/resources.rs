@@ -10,15 +10,15 @@ use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 use iroh::{Endpoint, EndpointAddr, endpoint::presets};
 use iroh_relay::server::{RelayConfig as ServerRelayConfig, RelayUrls, Server, ServerConfig};
-use miopunch_native_probe::control_protocol::AuthenticatedControl;
-use miopunch_native_probe::{
+use miocube_native::control_protocol::AuthenticatedControl;
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::{AdmissionStage, ManualExchange},
     native_network::NativeNetwork,
     resources::{Resource, ResourceConfig, ResourceTable, ResourceUse},
 };
 
-const BUSINESS: &[u8] = b"miopunch/resources-business/1";
+const BUSINESS: &[u8] = b"miocube/resources-business/1";
 
 async fn relay() -> Server {
     let mut config = ServerConfig::default();
@@ -770,7 +770,7 @@ async fn external_mapping_observer_map_cannot_bypass_permission() {
 
 #[tokio::test]
 async fn trusted_table_update_preserves_local_replacement_and_disable_on_restart() {
-    use miopunch_native_probe::resources::SignedResourceTable;
+    use miocube_native::resources::SignedResourceTable;
     use p2panda_core::SigningKey;
     let disabled = relay().await;
     let local = relay().await;
@@ -911,7 +911,7 @@ impl FailedFacility {
 
 #[tokio::test]
 async fn all_allowed_entries_fail_with_bounded_backoff_and_import_restart_recovery() {
-    use miopunch_native_probe::resources::ResourceContactError;
+    use miocube_native::resources::ResourceContactError;
     use std::sync::atomic::Ordering;
     let first = FailedFacility::new().await;
     let second = FailedFacility::new().await;
@@ -960,7 +960,7 @@ async fn all_allowed_entries_fail_with_bounded_backoff_and_import_restart_recove
         matches!(
             error,
             ResourceContactError::PathBudget(
-                miopunch_native_probe::connection_coordinator::ConnectError::DeadlineExceeded
+                miocube_native::connection_coordinator::ConnectError::DeadlineExceeded
             ) | ResourceContactError::TemporarilyUnreachable { .. }
         ),
         "first admission attempt: {error:?}"
@@ -1210,7 +1210,7 @@ async fn failed_initial_data_only_relay_falls_back_to_another_allowed_entry() {
 
 #[tokio::test]
 async fn resource_choices_survive_the_public_node_backup_and_restore() {
-    use miopunch_native_probe::resources::LanDiscovery;
+    use miocube_native::resources::LanDiscovery;
     use p2panda_core::SigningKey;
     let dir = tempfile::tempdir().unwrap();
     let node = NativeNetwork::create(dir.path().join("node"))
@@ -1383,11 +1383,11 @@ async fn disabled_signaling_does_not_authorize_a_member_contact_carrier() {
 #[tokio::test]
 async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respected() {
     use futures_util::StreamExt;
-    use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
-    use miopunch_native_probe::resources::{LanDiscovery, PortMapping};
+    use miocube_native::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
+    use miocube_native::resources::{LanDiscovery, PortMapping};
     let spy = MdnsAddressLookup::builder()
         .advertise(false)
-        .service_name("miopunchv1")
+        .service_name("miocubev1")
         .build(iroh::SecretKey::generate().public())
         .unwrap();
     let mut events = spy.subscribe().await;
@@ -1540,7 +1540,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
 #[tokio::test]
 async fn p2panda_high_level_active_publishes_while_its_passive_branch_is_inactive() {
     use futures_util::StreamExt;
-    use miopunch_native_probe::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
+    use miocube_native::mdns_lookup::{DiscoveryEvent, MdnsAddressLookup};
     use p2panda_net::{MdnsDiscovery, iroh_mdns::MdnsDiscoveryMode};
     let network_hash = hex::encode(p2panda_core::Hash::digest(p2panda_net::DEFAULT_NETWORK_ID));
     let spy = MdnsAddressLookup::builder()
@@ -1650,7 +1650,7 @@ async fn p2panda_high_level_active_publishes_while_its_passive_branch_is_inactiv
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_import_update_and_startup_preserve_local_resource_choices() {
-    use miopunch_native_probe::resources::{LanDiscovery, SignedResourceTable};
+    use miocube_native::resources::{LanDiscovery, SignedResourceTable};
     use tokio::io::{AsyncBufReadExt, BufReader};
     let binary = test_cli::executable();
     let dir = tempfile::tempdir().unwrap();
@@ -2388,7 +2388,7 @@ mod test_cli;
 #[tokio::test]
 async fn default_tcp_listener_preserves_the_callers_quic_idle_timeout() {
     use iroh::endpoint::{CongestionControl, PathId};
-    use miopunch_native_probe::tcp_transport::TcpTransport;
+    use miocube_native::tcp_transport::TcpTransport;
     use noq_proto::congestion::{Cubic, NewReno, NewRenoConfig};
 
     let mut config = ResourceConfig::with_defaults(ResourceTable {

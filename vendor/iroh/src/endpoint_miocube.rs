@@ -9,7 +9,7 @@ pub(super) struct BuilderExt {
     pub(super) admission: Option<Arc<dyn restricted::DynEndpointAdmission>>,
     pub(super) restricted_data_custom_transports: Option<Vec<u64>>,
     pub(super) member_standby_recycle_grace: Option<std::time::Duration>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(super) suppress_member_direct_announcements: bool,
     pub(super) connection_path_selector: Option<Arc<dyn ConnectionPathSelector>>,
     pub(super) path_selector_explicit: bool,
@@ -19,7 +19,7 @@ pub(super) struct BuilderExt {
 /// Maximum different peers actively constructing member paths on one endpoint.
 pub const MEMBER_BUILD_LIMIT: usize = 8;
 
-#[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+#[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
 #[doc(hidden)]
 pub use super::member_fusion::commit_fixture::{PathCommitPause, PathCommitPoint};
 #[cfg(not(wasm_browser))]
@@ -35,7 +35,7 @@ pub use super::member_fusion::{
     MemberFusionEvent, MemberRetention, MemberStream, MemberStreamLease,
 };
 
-#[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+#[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
 #[doc(hidden)]
 pub async fn test_relay_send_isolation(
     healthy_url: RelayUrl,
@@ -255,7 +255,7 @@ impl Builder {
 
     /// Isolate enhanced direct traversal while retaining the ordinary offer's
     /// capability bit and the actual TCP listener and observation binding.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub fn test_suppress_member_direct_announcements(mut self) -> Self {
         self.miocube.suppress_member_direct_announcements = true;
         self
@@ -305,7 +305,7 @@ impl Endpoint {
     /// Test-only hook: make the next explicit data-path open on this restricted
     /// connection return the same transient path-ID result as noq exhaustion.
     /// The following attempt uses the real QUIC and UDP data path.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_force_path_id_retry_once(
         &self,
@@ -318,7 +318,7 @@ impl Endpoint {
 
     /// Test-only hook that simulates a peer reopening a custom QUIC path
     /// while the other side has already committed to data-only traffic.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_reopen_control_path(
         &self,
@@ -331,7 +331,7 @@ impl Endpoint {
     }
 
     /// Test-only request for a custom path after ordinary admission.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_open_admitted_custom_path(
         &self,
@@ -387,7 +387,7 @@ impl Endpoint {
     }
 
     /// Actual packet policy entries, retirement checks, and unique retired addresses.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_retirement_filter_work(
         &self,
@@ -400,7 +400,7 @@ impl Endpoint {
 
     /// Owned-fixture packet fault on one original connection. Address learning
     /// may continue, but neither old nor newly learned paths bypass this mask.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub async fn test_limit_transport_paths(
         &self,
@@ -443,14 +443,14 @@ impl Endpoint {
     }
 
     /// Test-only unsupported TTL metadata on raw traversal datagrams.
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     #[doc(hidden)]
     pub async fn test_force_traversal_ttl_unavailable(&self) {
         self.inner.test_force_traversal_ttl_unavailable().await;
     }
 
     /// Test-only snapshot of the QAD observation `RelayMap`.
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     #[doc(hidden)]
     pub fn test_observation_servers(&self) -> RelayMap {
         self.inner.test_observation_servers()

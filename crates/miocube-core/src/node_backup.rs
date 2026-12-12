@@ -321,7 +321,7 @@ fn receipt_statement(
     destination: [u8; 16],
     heads: &[Hash],
 ) -> io::Result<Vec<u8>> {
-    let mut bytes = b"miopunch/node-replacement-receipt/1\0".to_vec();
+    let mut bytes = b"miocube/node-replacement-receipt/1\0".to_vec();
     bytes.extend(serde_json::to_vec(&(package, destination, heads))?);
     Ok(bytes)
 }

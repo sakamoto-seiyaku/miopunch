@@ -1,6 +1,6 @@
 // Local ADB-controlled test page. Network traffic still uses the formal WASM SDK.
 // Requests/results may contain private fixture material: never console-log them.
-import init, { BrowserNetwork } from '/pkg/miopunch_browser_probe.js';
+import init, { BrowserNetwork } from '/pkg/miocube_browser.js';
 
 const actor = new URL(location.href).searchParams.get('actor');
 const environmentRtcProbe = new URL(location.href).searchParams.get('environmentRtcProbe') !== 'false';
@@ -11,8 +11,8 @@ let cleanupRunning;
 let cleanupResult;
 let generation = 0;
 const cleanupHistory = [];
-const ownedDatabaseName = 'miopunch-browser-network';
-const ownedStorageLock = 'miopunch-browser-network-v1';
+const ownedDatabaseName = 'miocube-browser-network';
+const ownedStorageLock = 'miocube-browser-network-v1';
 let storeClaimed = false;
 let storageCleanupRunning;
 
@@ -36,7 +36,7 @@ function rtcCapability() {
     result.peerCreated = true;
     channel = peer.createDataChannel('mio-quic-datagram/1', {
       negotiated: true, id: 0, ordered: false, maxRetransmits: 0,
-      protocol: 'miopunch/quic-datagram/1',
+      protocol: 'miocube/quic-datagram/1',
     });
     result.channelCreated = true;
     result.channelParametersMatched = channel.id === 0 && !channel.ordered

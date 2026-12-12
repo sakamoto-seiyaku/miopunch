@@ -16,7 +16,7 @@ use miocube_core::{
     },
     connection_recovery_core::{self as recovery, RepairRequest},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     native_network::NativeNetwork, resources::ResourceEndpoint,
 };

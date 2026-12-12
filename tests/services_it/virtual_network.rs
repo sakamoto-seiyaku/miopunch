@@ -22,7 +22,7 @@ use miocube_types::{
         VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
     },
 };
-use miopunch_native_probe::{
+use miocube_native::{
     local_api::{LocalApiConnectionContext, LocalApiServer, connect_and_call},
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -2586,7 +2586,7 @@ async fn check_physical_prefixes(a: &NativeClient, b: &NativeClient) {
     // A degraded inventory and a stopped TUN both consult the independent host probe.
     // The injected overlay distinguishes a new, successful probe from stale cache.
     let check_probe = |status: VirtualNetworkStatusDto| {
-        match miopunch_native_probe::virtual_network::tun::probe_host_network_inventory() {
+        match miocube_native::virtual_network::tun::probe_host_network_inventory() {
             Ok(_) => {
                 assert_eq!(status.overlay_probe_state, OverlayProbeState::Checked);
                 assert!(
@@ -2694,7 +2694,7 @@ mod unix_permissions {
     use super::*;
     use LocalApiRequest as Req;
     use LocalApiResponse as Resp;
-    use miopunch_native_probe::unix_local_api::{UnixDaemonConfig, run_unix_daemon};
+    use miocube_native::unix_local_api::{UnixDaemonConfig, run_unix_daemon};
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
     use tokio_util::sync::CancellationToken;
 

@@ -12,14 +12,14 @@ pub const DATAGRAM_BYTES: usize = 1200;
 
 pub const CHANNEL_ID: u16 = 0;
 pub const CHANNEL_LABEL: &str = "mio-rtc-synthetic/1";
-pub const CHANNEL_PROTOCOL: &str = "miopunch/synthetic/1";
+pub const CHANNEL_PROTOCOL: &str = "miocube/synthetic/1";
 
-pub const EXPORTER_LABEL: &[u8] = b"miopunch/rtc-probe/1";
+pub const EXPORTER_LABEL: &[u8] = b"miocube/rtc-probe/1";
 pub const DATAGRAM_CHANNEL_LABEL: &str = "mio-quic-datagram/1";
-pub const DATAGRAM_CHANNEL_PROTOCOL: &str = "miopunch/quic-datagram/1";
-pub const UNIFIED_RTC_PROTOCOL: &str = "miopunch/session/rtc-candidate/1";
+pub const DATAGRAM_CHANNEL_PROTOCOL: &str = "miocube/quic-datagram/1";
+pub const UNIFIED_RTC_PROTOCOL: &str = "miocube/session/rtc-candidate/1";
 pub const CONTINUITY_MARKER: &[u8; 4] = b"MRS1";
-pub const CONTINUITY_BINDING_LABEL: &[u8] = b"miopunch/rtc-original-stream/1";
+pub const CONTINUITY_BINDING_LABEL: &[u8] = b"miocube/rtc-original-stream/1";
 
 /// The same qualified reliability semantics, with an explicit data-purpose profile.
 pub fn datagram_channel_parameters() -> serde_json::Value {

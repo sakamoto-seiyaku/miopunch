@@ -132,7 +132,7 @@ pub(crate) fn open_stream_viewer(
 }
 
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::native_client::android_clipboard as clipboard;
+use miocube_native::native_client::android_clipboard as clipboard;
 
 #[cfg(feature = "host-runtime")]
 fn clipboard_session(generation: u64, active: bool) {
@@ -283,7 +283,7 @@ pub(crate) async fn request_vpn_consent() -> Result<bool, String> {
 
 #[cfg(feature = "host-runtime")]
 fn reconfigure_vpn(
-    spec: &miopunch_native_probe::virtual_network::tun::android::AndroidTunSpec,
+    spec: &miocube_native::virtual_network::tun::android::AndroidTunSpec,
     routes_json: &str,
 ) -> Result<std::os::fd::OwnedFd, String> {
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -332,7 +332,7 @@ struct VpnInventory {
     pub physical_prefixes: Vec<(std::net::IpAddr, u8)>,
     pub overlay_prefixes: Vec<(String, std::net::IpAddr, u8)>,
     pub local_ips: Vec<std::net::IpAddr>,
-    interfaces: Vec<miopunch_native_probe::native_client::AndroidLinkSnapshot>,
+    interfaces: Vec<miocube_native::native_client::AndroidLinkSnapshot>,
     identity: Option<(u64, String, u32)>,
 }
 
@@ -386,7 +386,7 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
     }
     let mut links = std::collections::BTreeMap::new();
     for item in items("interfaces")? {
-        use miopunch_native_probe::native_client::AndroidLinkSnapshot;
+        use miocube_native::native_client::AndroidLinkSnapshot;
         let name = item["name"]
             .as_str()
             .filter(|name| !name.is_empty())
@@ -567,7 +567,7 @@ pub(crate) use host::{
 mod host {
     use super::*;
     use crate::android_stream_viewer::SESSIONS;
-    use miopunch_native_probe::{
+    use miocube_native::{
         client_host::HostLease,
         file_transfer::{FileError, FileFuture, FileSource, is_basename},
         native_client::{EndpointId, NativeClient},
@@ -584,7 +584,7 @@ mod host {
     };
 
     use super::super::{AndroidHostState, DownloadExportStage, DownloadExportState};
-    use miopunch_native_probe::virtual_network::tun::{TunRoute, android::*};
+    use miocube_native::virtual_network::tun::{TunRoute, android::*};
     use serde_json::json;
     use std::{
         collections::BTreeMap,
@@ -640,7 +640,7 @@ mod host {
                 ));
             }
             let routes = spec.routes.iter().map(|route| {
-                use miopunch_native_probe::virtual_network::tun::TunRouteIntent;
+                use miocube_native::virtual_network::tun::TunRouteIntent;
                 let (intent, address, prefix) = match route {
                     TunRouteIntent::L1PeerHost(TunRoute::V4(cidr)) =>
                         ("l1_host", IpAddr::V4(cidr.addr()), cidr.prefix_len()),
@@ -1111,10 +1111,10 @@ mod host {
         }
     }
 
-    fn is_download_task(task: &miopunch_native_probe::file_transfer::FileTaskStatus) -> bool {
+    fn is_download_task(task: &miocube_native::file_transfer::FileTaskStatus) -> bool {
         task.direction == "receive"
             && !task.directory
-            && task.state == miopunch_native_probe::file_transfer::FileState::Complete
+            && task.state == miocube_native::file_transfer::FileState::Complete
             && task.receipt.is_some()
     }
 
@@ -1463,7 +1463,7 @@ mod host {
                         }
                         let staging = profile.join("received");
                         tokio::fs::create_dir_all(&staging).await?;
-                        let folder = miopunch_native_probe::native_client::FileReceiveFolder::ChosenDirectory(staging);
+                        let folder = miocube_native::native_client::FileReceiveFolder::ChosenDirectory(staging);
                         client.set_file_receive_folder(folder).await?;
                     }
                     let client = Arc::new(client);
@@ -1480,7 +1480,7 @@ mod host {
                     let handle = tokio::runtime::Handle::current();
                     let exports = tokio::task::spawn_blocking(move ||
                         export_downloads(export_client, profile, views, handle, stopped));
-                    Ok::<_, miopunch_native_probe::native_client::ClientError>(Host {
+                    Ok::<_, miocube_native::native_client::ClientError>(Host {
                         client, stop_exports, exports, export_views, lease,
                     })
                 })
@@ -1517,7 +1517,7 @@ mod host {
                         drop(host.lease);
                         retired?;
                         exports?;
-                        Ok::<_, miopunch_native_probe::native_client::ClientError>(())
+                        Ok::<_, miocube_native::native_client::ClientError>(())
                     })
                     .await?
             });
@@ -1633,7 +1633,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
             let application = env.new_global_ref(&application)?;
             // SAFETY: both VM and application global reference outlive the host runtime.
             unsafe {
-                miopunch_native_probe::native_client::NativeClient::install_android_jni_context(
+                miocube_native::native_client::NativeClient::install_android_jni_context(
                     vm.get_java_vm_pointer().cast(),
                     application.as_obj().as_raw().cast(),
                 );
@@ -1819,7 +1819,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = generation;
         #[cfg(feature = "host-runtime")]
         if generation > 0 {
-            miopunch_native_probe::virtual_network::tun::android::on_vpn_revoked(generation as u64);
+            miocube_native::virtual_network::tun::android::on_vpn_revoked(generation as u64);
         }
         Ok(())
     });
@@ -1836,7 +1836,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = generation;
         #[cfg(feature = "host-runtime")]
         if generation > 0 {
-            miopunch_native_probe::virtual_network::tun::android::on_vpn_destroyed(
+            miocube_native::virtual_network::tun::android::on_vpn_destroyed(
                 generation as u64,
             );
         }
@@ -1855,7 +1855,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = generation;
         #[cfg(feature = "host-runtime")]
         if generation > 0
-            && miopunch_native_probe::virtual_network::tun::android::owns_lease(generation as u64)
+            && miocube_native::virtual_network::tun::android::owns_lease(generation as u64)
         {
             if let Some(client) = running_client() {
                 runtime().spawn(async move {
@@ -1881,7 +1881,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         if let Some(sender) = CONSENT.lock().unwrap().take() {
             #[cfg(feature = "host-runtime")]
             if granted != JNI_FALSE {
-                miopunch_native_probe::virtual_network::tun::android::clear_revocation();
+                miocube_native::virtual_network::tun::android::clear_revocation();
             }
             let _ = sender.send(granted != JNI_FALSE);
         }
@@ -1988,7 +1988,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 #[cfg(feature = "host-runtime")]
 use crate::android_stream_viewer::SESSIONS;
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::desktop_stream::{KeyframeReason, MouseButton};
+use miocube_native::desktop_stream::{KeyframeReason, MouseButton};
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeStreamReportPresented(

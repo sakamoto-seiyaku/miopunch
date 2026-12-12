@@ -6,7 +6,7 @@ use iroh::{
     },
     Endpoint,
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
     connection_coordinator::{AttemptContext, ConnectError, SessionPurpose, MEMBER_ALPN},
     manual_admission::ManualExchange,
@@ -39,7 +39,7 @@ impl iroh::endpoint::transports::ConnectionPathSelector for FrequentQualitySelec
 }
 
 async fn quality_pings(restricted: bool) -> u64 {
-    use miopunch_native_probe::tcp_transport::{TcpTransport, Traffic};
+    use miocube_native::tcp_transport::{TcpTransport, Traffic};
     const ALPN: &[u8] = b"mio88/quality-boundary/1";
     let client_carrier = Arc::new(TcpTransport::new(
         Ipv4Addr::LOCALHOST,
@@ -192,8 +192,8 @@ async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork) {
     for node in [&a, &b] {
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![]);
-        config.lan_discovery = miopunch_native_probe::resources::LanDiscovery::Disabled;
-        config.port_mapping = miopunch_native_probe::resources::PortMapping::Disabled;
+        config.lan_discovery = miocube_native::resources::LanDiscovery::Disabled;
+        config.port_mapping = miocube_native::resources::PortMapping::Disabled;
         config.tcp_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         node.save_resource_configuration(&config).unwrap();
     }
@@ -377,7 +377,7 @@ trait WireFixture: std::fmt::Debug + Send + Sync {
 }
 #[derive(Debug)]
 struct FaultAdmission<F> {
-    gate: miopunch_native_probe::admission_gate::AdmissionGate,
+    gate: miocube_native::admission_gate::AdmissionGate,
     fixture: F,
 }
 impl<F: WireFixture> EndpointAdmission for FaultAdmission<F> {
@@ -596,8 +596,8 @@ async fn retired_member_alpns_cannot_negotiate_or_disrupt_a_healthy_common_m() {
     );
     let (healthy, peer) = (healthy.unwrap(), peer.unwrap());
     for alpn in [
-        b"miopunch/browser-member/1".as_slice(),
-        b"miopunch/browser-member/rtc-path/3".as_slice(),
+        b"miocube/browser-member/1".as_slice(),
+        b"miocube/browser-member/rtc-path/3".as_slice(),
     ] {
         // ALPN rejection may happen before Endpoint::accept publishes Incoming.
         // Requiring an Incoming for rejected TLS would leave the observer waiting.
@@ -779,7 +779,7 @@ async fn no_permitted_data_or_signaling_only_hints_never_return_an_ordinary_sdk_
     let signaling =
         iroh::EndpointAddr::new(be.endpoint().id()).with_addrs([iroh::TransportAddr::Custom(
             iroh_base::CustomAddr::from_parts(
-                miopunch_native_probe::member_transport::TRANSPORT_ID,
+                miocube_native::member_transport::TRANSPORT_ID,
                 b"signaling-only",
             ),
         )]);
@@ -869,7 +869,7 @@ impl EndpointHooks for CaptureRestrictedConnection {
 /// exact path named by that permit.
 #[derive(Debug)]
 struct PausedQualifiedPath {
-    gate: miopunch_native_probe::admission_gate::AdmissionGate,
+    gate: miocube_native::admission_gate::AdmissionGate,
     qualified: Mutex<
         Option<
             tokio::sync::oneshot::Sender<(iroh::endpoint::ControlHandle, iroh::endpoint::PathId)>,
@@ -924,7 +924,7 @@ impl EndpointAdmission for PausedQualifiedPath {
 async fn paused_native_endpoint(
     node: &NativeNetwork,
     directory: &std::path::Path,
-    carrier: miopunch_native_probe::tcp_transport::TcpTransport,
+    carrier: miocube_native::tcp_transport::TcpTransport,
     qualified: tokio::sync::oneshot::Sender<(
         iroh::endpoint::ControlHandle,
         iroh::endpoint::PathId,
@@ -957,7 +957,7 @@ async fn paused_native_endpoint(
 #[tokio::test]
 async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_private_control() {
     use miocube_core::connection_coordinator::{ConnectionCoordinator, UDP};
-    use miopunch_native_probe::tcp_transport::{TcpTransport, Traffic, DATA_TRANSPORT_ID};
+    use miocube_native::tcp_transport::{TcpTransport, Traffic, DATA_TRANSPORT_ID};
 
     let (dir, a, b) = admitted_pair().await;
     let at = Arc::new(Traffic::default());
@@ -1213,7 +1213,7 @@ async fn valid_browser_capabilities_without_mutual_data_are_unavailable_not_inva
 
 #[derive(Clone, Debug)]
 struct PeerClosesPendingMember {
-    gate: miopunch_native_probe::admission_gate::AdmissionGate,
+    gate: miocube_native::admission_gate::AdmissionGate,
     close_self: bool,
     close: Arc<tokio::sync::Notify>,
     entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>,
@@ -1340,7 +1340,7 @@ async fn proved_pending_peer_close_is_data_unavailable_not_identity_rejection() 
 #[tokio::test]
 async fn stale_rtc_candidate_attempt_on_protected_member_m_is_rejected_before_allocation() {
     let (_directory, native, peer) = admitted_pair().await;
-    let rtc = miopunch_native_probe::rtc_transport::RtcTransport::new();
+    let rtc = miocube_native::rtc_transport::RtcTransport::new();
     let native_endpoint = native
         .bind_configured_endpoint_with_rtc(
             Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -1420,7 +1420,7 @@ impl webrtc::peer_connection::PeerConnectionEventHandler for Gathered {
 /// withholds the answer on that same protected exchange until after retirement.
 #[cfg(feature = "rtc-probe")]
 struct DeferredRtcAnswer {
-    gate: miopunch_native_probe::admission_gate::AdmissionGate,
+    gate: miocube_native::admission_gate::AdmissionGate,
     pc: Arc<dyn webrtc::peer_connection::PeerConnection>,
     gathered: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>,
     entered: Mutex<
@@ -1436,7 +1436,7 @@ impl std::fmt::Debug for DeferredRtcAnswer {
 #[cfg(feature = "rtc-probe")]
 impl WireFixture for DeferredRtcAnswer {
     async fn run(&self, connection: &ControlConnection) -> std::io::Result<()> {
-        use miopunch_native_probe::{rtc_association as protocol, rtc_transport, rtc_wire};
+        use miocube_native::{rtc_association as protocol, rtc_transport, rtc_wire};
         if connection.alpn() != MEMBER_ALPN {
             return Ok(());
         }
@@ -1462,7 +1462,7 @@ impl WireFixture for DeferredRtcAnswer {
         assert_eq!(peer[12], 1, "SDK is the RTC offerer");
         assert_ne!(peer[11] & 8, 0, "SDK permits RTC");
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"miopunch/unified-attempt/1");
+        hasher.update(b"miocube/unified-attempt/1");
         hasher.update(&peer[14..]);
         hasher.update(&nonce);
         let attempt = hex::encode(&hasher.finalize().as_bytes()[..16]);
@@ -1477,7 +1477,7 @@ impl WireFixture for DeferredRtcAnswer {
             &connection.remote_id().to_string(),
             &connection.id().to_string(),
         );
-        let binding = miopunch_native_probe::rtc_probe::binding(connection, context.as_bytes())
+        let binding = miocube_native::rtc_probe::binding(connection, context.as_bytes())
             .map_err(std::io::Error::other)?;
         let candidate = connection.accept_control_exchange().await?;
         let request = rtc_wire::read_control(&candidate).await?;
@@ -1572,7 +1572,7 @@ async fn exchange_healthy_stream(
 #[tokio::test]
 async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answer_cannot_revive_it(
 ) {
-    use miopunch_native_probe::{rtc_association as protocol, rtc_wire};
+    use miocube_native::{rtc_association as protocol, rtc_wire};
     use webrtc::{
         data_channel::RTCDataChannelInit,
         peer_connection::{PeerConnection, PeerConnectionBuilder},
@@ -1591,7 +1591,7 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                 .unwrap(),
-            miopunch_native_probe::rtc_transport::RtcTransport::new(),
+            miocube_native::rtc_transport::RtcTransport::new(),
         )
         .await
         .unwrap();
@@ -1650,7 +1650,7 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
             .await
             .unwrap();
         let (entered, receiver) = tokio::sync::oneshot::channel();
-        let rtc = miopunch_native_probe::rtc_transport::RtcTransport::new();
+        let rtc = miocube_native::rtc_transport::RtcTransport::new();
         let server = a
             .bind_configured_endpoint_with_rtc(
                 Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -1776,7 +1776,7 @@ mod relay_gate;
 
 #[tokio::test]
 async fn relay_hints_cannot_borrow_permission_from_another_origin_or_use() {
-    use miopunch_native_probe::{
+    use miocube_native::{
         client_invitation::BootstrapContact,
         resources::{Resource, ResourceUse},
     };
@@ -1851,7 +1851,7 @@ async fn relay_hints_cannot_borrow_permission_from_another_origin_or_use() {
 fn first_member_admission_preserves_nat_budget_deferral_across_a_rebind() {
     crate::common::run_with_large_stack("rtc-first-member-admission", || async {
         use crate::member_signaling_fixture::{admit_forwarder, contact, ForwardingMember};
-        use miopunch_native_probe::{
+        use miocube_native::{
             control_session::ControlSession, resources::ResourceContactError,
         };
         let (directory, mut a, mut b) = admitted_pair().await;
@@ -1967,7 +1967,7 @@ fn late_home_relay_connection_after_member_signaling_ready_preserves_the_same_sd
 
 async fn late_home_relay_story() {
     use crate::member_signaling_fixture::{admit_forwarder, bind_outer, contact, ForwardingMember};
-    use miopunch_native_probe::resources::{Resource, ResourceUse};
+    use miocube_native::resources::{Resource, ResourceUse};
     use n0_watcher::Watcher;
     let mut outcomes = Vec::new();
     for cold in [false, true] {

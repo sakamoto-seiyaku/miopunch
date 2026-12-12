@@ -14,7 +14,7 @@ use crate::management_auth::NetworkAnchor;
 pub const MAX_CONTACT_ADDRESSES: usize = 32;
 
 pub const MAX_INVITATION_BYTES: usize = 32 * 1024;
-const LINK: &str = "miopunch://invite/";
+const LINK: &str = "miocube://invite/";
 
 /// Explicit relay hints shared by native and browser invitation recipients.
 #[derive(Clone, Default, Serialize)]

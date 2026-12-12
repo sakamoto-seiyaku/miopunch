@@ -356,7 +356,7 @@ impl BrowserNetwork {
             let raw = read_node(lease.0).await?;
             let snapshot = raw.as_string().ok_or_else(rejected)?;
             let value: serde_json::Value = serde_json::from_str(&snapshot).map_err(error)?;
-            if value["miopunch_replacement_retired"] == true {
+            if value["miocube_replacement_retired"] == true {
                 let prior: ReplacementReceipt =
                     serde_json::from_value(value["receipt"].clone()).map_err(error)?;
                 if serde_json::to_vec(&prior).map_err(error)?
@@ -375,7 +375,7 @@ impl BrowserNetwork {
                 .ok_or_else(|| error("source is not paused for replacement"))?;
             receipt.verify(&source.package).map_err(error)?;
             let tombstone = serde_json::json!({
-                "miopunch_replacement_retired": true,
+                "miocube_replacement_retired": true,
                 "receipt": receipt
             })
             .to_string();

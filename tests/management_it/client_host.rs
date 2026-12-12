@@ -1,5 +1,5 @@
 //! Platform-host ownership through real shared commands, SDK connections and files.
-use miopunch_native_probe::{
+use miocube_native::{
     client_host::{ClientHost, StartMode},
     native_client::ClientError,
     node_backup::NodeBackup,

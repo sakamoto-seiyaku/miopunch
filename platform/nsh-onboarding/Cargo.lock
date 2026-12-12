@@ -2813,55 +2813,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miocube-onboarding"
-version = "0.1.0"
-dependencies = [
- "image",
- "miocube-share-ipc",
- "miocube-types",
- "miopunch-native-probe",
- "nsh-base",
- "nsh-core",
- "nsh-platform-android",
- "nsh-platform-windows",
- "qrcodegen",
- "quircs",
- "serde_json",
- "tokio",
- "url",
- "windows",
-]
-
-[[package]]
-name = "miocube-share-ipc"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "windows",
-]
-
-[[package]]
-name = "miocube-types"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "miocube-windows-media"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows",
- "windows-core",
-]
-
-[[package]]
-name = "miopunch-native-probe"
+name = "miocube-native"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -2921,6 +2873,54 @@ dependencies = [
  "windows-core",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "miocube-onboarding"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "miocube-native",
+ "miocube-share-ipc",
+ "miocube-types",
+ "nsh-base",
+ "nsh-core",
+ "nsh-platform-android",
+ "nsh-platform-windows",
+ "qrcodegen",
+ "quircs",
+ "serde_json",
+ "tokio",
+ "url",
+ "windows",
+]
+
+[[package]]
+name = "miocube-share-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "miocube-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "miocube-windows-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -306,8 +306,8 @@ impl BrowserMemberConnection {
     }
 }
 
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
-#[cfg_attr(all(feature = "rtc-probe", feature = "miopunch-test-hooks"), wasm_bindgen)]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
+#[cfg_attr(all(feature = "rtc-probe", feature = "miocube-test-hooks"), wasm_bindgen)]
 impl BrowserMemberConnection {
     /// Bounded real-control refusal fixture. It changes no candidate permission
     /// and exposes no exporter. Terminal mode requires an already closed M and

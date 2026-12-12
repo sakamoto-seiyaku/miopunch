@@ -2,7 +2,7 @@
 
 MioCube is an experimental private network for personal devices and small groups.
 Members can transfer files, relay clipboard entries, forward ports, browse a service
-through another device, or attach to a remote terminal. The `miopunch` repository
+through another device, or attach to a remote terminal. This repository
 contains the Rust native and browser/WASM nodes and their dependency forks.
 
 Read the [module specifications](docs/specs/README.md) for product behavior and

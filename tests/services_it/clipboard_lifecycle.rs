@@ -2,7 +2,7 @@
 #![cfg(not(windows))]
 
 use crate::common::local_direct_resource_config;
-use miopunch_native_probe::native_client::NativeClient;
+use miocube_native::native_client::NativeClient;
 use std::net::Ipv4Addr;
 
 #[tokio::test]

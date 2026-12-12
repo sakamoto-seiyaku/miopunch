@@ -76,7 +76,7 @@ pub async fn serve_stream(
     let mut request = prefix[..length].to_vec();
     request.extend(recv.read_to_end(65536 - length).await?);
     if let Ok(value) = serde_json::from_slice::<Value>(&request)
-        && value["protocol"] == "miopunch/rtc-probe/1"
+        && value["protocol"] == "miocube/rtc-probe/1"
     {
         rtc_probe::serve(&connection, &gate, local_id.to_string(), value, &mut send).await?;
         return Ok(());
@@ -85,7 +85,7 @@ pub async fn serve_stream(
         if !gate.allows(&connection, ProtocolScope::Member) {
             return Err("member message M is no longer qualified".into());
         }
-        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
         if noq_proto::packet_witness::enabled() {
             use sha2::{Digest, Sha256};
             noq_proto::packet_witness::emit_ordinary_stream(
@@ -161,7 +161,7 @@ impl PumpStats {
     }
 }
 
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 fn trace_actual_pump_packet(stage: &'static str, io: &RtcDatagramIo, packet: &[u8]) {
     if !noq_proto::packet_witness::enabled() {
         return;
@@ -241,30 +241,30 @@ async fn pump(
                     actual
                 }), if pending.is_none() => {
                     let packet = packet?;
-                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                     trace_actual_pump_packet("actual-pump-dequeued", &io, &packet);
                     stats.observe_pump("actual-packet-dequeued", packet.len(), Some(outstanding), None);
                     pending = Some(packet);
-                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                     io.after_actual_pending_fixture(pending.as_ref().unwrap()).await?;
                 },
                 result = async {
                     stats.observe_pump("actual-try-send-started", pending.as_ref().unwrap().len(), Some(outstanding), None);
                     if !io.is_active() { return Err(webrtc::error::Error::ErrClosedPipe); }
-                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                     trace_actual_pump_packet("actual-pump-try-send-enter", &io, pending.as_ref().unwrap());
                     channel.try_send(BytesMut::from(pending.as_ref().unwrap().as_slice())).await
                 }, if writable => match result {
                     Ok(()) => {
                         let packet = pending.take().unwrap();
-                        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                        #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                         trace_actual_pump_packet("actual-pump-try-send-accepted", &io, &packet);
                         stats.sent_packets.fetch_add(1, Ordering::Relaxed);
                         stats.sent_bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
                         stats.observe_pump("actual-try-send-accepted", 0, None, None);
                     }
                     Err(webrtc::error::Error::ErrSendBufferFull) => {
-                        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                        #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                         trace_actual_pump_packet("actual-pump-try-send-buffer-full", &io, pending.as_ref().unwrap());
                         blocked = true; blocked_cause = Some("actual-try-send-ErrSendBufferFull");
                         stats.observe_pump("capacity-blocked", pending.as_ref().unwrap().len(), Some(outstanding), blocked_cause);
@@ -275,13 +275,13 @@ async fn pump(
         }
     };
     let outcome = io.while_active(work).await;
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     if let Some(packet) = pending.as_ref() {
         trace_actual_pump_packet("actual-pump-pending-drop-after-work", &io, packet);
     }
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     io.observe_actual_pending_work_end(pending.as_deref());
@@ -475,7 +475,7 @@ async fn upgrade(
     let mut initial_unified_probe = None;
     // A diagnostic may retain the actual channel until the finite PC-cleanup
     // hold ends. No IO/pump/M is retained or reactivated by this extra handle.
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     let mut fixture_channel: Option<Arc<dyn DataChannel>> = None;
     let (pump_done_tx, mut pump_done_rx) = tokio::sync::oneshot::channel::<String>();
     let mut pump_done_tx = Some(pump_done_tx);
@@ -498,7 +498,7 @@ async fn upgrade(
                 .await?;
             dc.set_buffered_amount_low_threshold((QUEUE_BYTES - MAX_DATAGRAM) as u32)
                 .await?;
-            #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+            #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
             if control && transport.holds_cleanup_fixture() {
                 fixture_channel = Some(dc.clone());
             }
@@ -600,7 +600,7 @@ async fn upgrade(
         // The closure owns stats only, never a strong M/PC or pending packet.
         #[cfg(all(
             feature = "rtc-probe",
-            any(test, feature = "miopunch-test-hooks"),
+            any(test, feature = "miocube-test-hooks"),
             not(target_arch = "wasm32")
         ))]
         {
@@ -795,7 +795,7 @@ async fn upgrade(
 
                 let finalize = async {
 
-                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                     if control {
                         let actual = pump_stats.clone();
                         transport
@@ -918,7 +918,7 @@ async fn upgrade(
         task.abort();
         let _ = task.await;
     }
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     if control && outcome.is_err() {
         if let Some(channel) = fixture_channel.as_ref() {
             let sctp_state = match pc.sctp().await {
@@ -946,7 +946,7 @@ async fn upgrade(
         .await
         .unwrap_or(Value::Null);
     let closed = pc.close().await.is_ok();
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     drop(fixture_channel);
     cancellation_cleanup.pc = None;
     cancellation_cleanup.pump = None;

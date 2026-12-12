@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 fn tcp(address: &TransportAddr) -> bool {
     matches!(address, TransportAddr::Custom(address)
-        if address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+        if address.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
 }
 
 pub(super) async fn capture(root: &std::path::Path, client: &NativeClient, role: &str) {

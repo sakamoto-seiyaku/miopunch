@@ -14,7 +14,7 @@ use iroh::{
     Endpoint, EndpointAddr, TransportAddr,
     endpoint::{MemberConnection, MemberFusionEndpoint, MemberStream, MemberUdpPlan, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::{NativeNetwork, member_fusion_attempt_id},
     network_maintenance::MaintenancePolicy,
     resources::{Resource, ResourceUse},

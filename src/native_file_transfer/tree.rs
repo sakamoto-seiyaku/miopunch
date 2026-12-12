@@ -436,7 +436,7 @@ impl TreeSink {
         if super::NATIVE_NAME_UNITS.len(name) > max_name {
             return Err(FileError::InvalidFile);
         }
-        let temp = format!(".miopunch-{:032x}.partial", rand::random::<u128>());
+        let temp = format!(".miocube-{:032x}.partial", rand::random::<u128>());
         let root = fs::create_dir(&parent, &temp).map_err(storage_error)?;
         Ok(Self {
             staging: Some(Staging {

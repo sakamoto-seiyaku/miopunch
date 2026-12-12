@@ -21,7 +21,7 @@ class BuildPreflight(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "repo"
         names = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "src/lib.rs",
-                 "src/native_client.rs", "src/bin/miopunch-client.rs",
+                 "src/native_client.rs", "src/bin/miocube-client.rs",
                  "scripts/build_native_client.py", "scripts/cargo_cache.py", "scripts/pin_artifact.py",
                  "browser-probe/Cargo.toml",
                  "vendor/sdk/Cargo.toml", "vendor/sdk/build.rs", "vendor/sdk/src/lib.rs",

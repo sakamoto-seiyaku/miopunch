@@ -8,11 +8,11 @@ use crate::common::bind_ipv4_loopback;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, endpoint::Connection};
-use miopunch_native_probe::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
-use miopunch_native_probe::management_auth::ManagementExtension;
-use miopunch_native_probe::manual_admission::ManualExchange;
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
+use miocube_native::management_auth::ManagementExtension;
+use miocube_native::manual_admission::ManualExchange;
+use miocube_native::native_network::NativeNetwork;
+use miocube_native::offline_replica::REPLICA_ALPN;
 use p2panda_auth::{
     Access, GroupsExtensionArgs,
     group::{GroupAction, GroupMember},
@@ -113,7 +113,7 @@ async fn replica_provider_consumes_the_original_caller_remainder_without_a_fresh
     );
     assert!(matches!(
         result.expect("provider must not start another wait"),
-        Err(miopunch_native_probe::offline_replica::ReplicaError::Transport)
+        Err(miocube_native::offline_replica::ReplicaError::Transport)
     ));
     assert!(
         started.elapsed() < Duration::from_millis(300),
@@ -352,9 +352,9 @@ async fn process_exit_after_view_commit_does_not_duplicate_application() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn required_body_missing_then_complete_retry_survives_restart() {
-    use miopunch_native_probe::management_auth::AuthError;
-    use miopunch_native_probe::management_store::{ManagementRecord, StoreError};
-    use miopunch_native_probe::offline_replica::ReplicaError;
+    use miocube_native::management_auth::AuthError;
+    use miocube_native::management_store::{ManagementRecord, StoreError};
+    use miocube_native::offline_replica::ReplicaError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("c");
     let bp = dir.path().join("b");
@@ -437,7 +437,7 @@ async fn signed_extension_only_action_is_applied_by_replica_consumer() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicates_apply_once() {
-    use miopunch_native_probe::management_store::ManagementRecord;
+    use miocube_native::management_store::ManagementRecord;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("c");
     let bp = dir.path().join("b");
@@ -518,7 +518,7 @@ async fn missing_dependency_is_saved_but_not_complete_then_out_of_order_duplicat
 #[cfg(feature = "replica-test-hooks")]
 mod pending_orderer {
     use super::*;
-    use miopunch_native_probe::management_store::{ManagementRecord, RecordCheckpoint};
+    use miocube_native::management_store::{ManagementRecord, RecordCheckpoint};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex;
 
@@ -655,8 +655,8 @@ mod pending_orderer {
                     complete = true;
                     break;
                 }
-                (Err(miopunch_native_probe::offline_replica::ReplicaError::Transport), _)
-                | (Ok(_), Err(miopunch_native_probe::offline_replica::ReplicaError::Transport)) => {
+                (Err(miocube_native::offline_replica::ReplicaError::Transport), _)
+                | (Ok(_), Err(miocube_native::offline_replica::ReplicaError::Transport)) => {
                     let after = receiver.status().applied_count;
                     assert!(after > before, "ready drain must retain committed progress");
                     eprintln!(
@@ -742,7 +742,7 @@ async fn unadmitted_identity_cannot_start_replication_or_read_history() {
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn unauthorized_records_and_private_material_are_excluded_from_served_replicas() {
-    use miopunch_native_probe::management_store::ManagementRecord;
+    use miocube_native::management_store::ManagementRecord;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("c");
     let bp = dir.path().join("b");
@@ -802,7 +802,7 @@ async fn unauthorized_records_and_private_material_are_excluded_from_served_repl
     // negative receipt, so the provider cannot issue a completion ACK.
     assert!(matches!(
         received,
-        Err(miopunch_native_probe::offline_replica::ReplicaError::Rejected)
+        Err(miocube_native::offline_replica::ReplicaError::Rejected)
     ));
     assert!(served.is_err());
     assert_eq!(b.status().applied_count, 2);
@@ -993,8 +993,8 @@ async fn original_author_offline_restarted_member_supplies_body_and_dependencies
 mod paged_history {
     use super::*;
     use iroh::endpoint::{ControlExchange, ControlMessageFormat};
-    use miopunch_native_probe::management_auth::NetworkAnchor;
-    use miopunch_native_probe::management_store::ManagementRecord;
+    use miocube_native::management_auth::NetworkAnchor;
+    use miocube_native::management_store::ManagementRecord;
     use p2panda_core::VerifyingKey;
     use p2panda_net::codec::Codec;
     use p2panda_sync::protocols::LogSyncMessage;
@@ -1498,7 +1498,7 @@ mod paged_history {
 
     #[tokio::test]
     async fn late_predecessor_retires_first_page_original_before_final_receipt() {
-        use miopunch_native_probe::offline_replica::ReplicaError;
+        use miocube_native::offline_replica::ReplicaError;
 
         let directory = tempfile::tempdir().unwrap();
         let cp = directory.path().join("c");
@@ -1582,7 +1582,7 @@ mod paged_history {
 
     #[tokio::test]
     async fn final_ack_must_match_the_committed_view() {
-        use miopunch_native_probe::offline_replica::ReplicaError;
+        use miocube_native::offline_replica::ReplicaError;
 
         let directory = tempfile::tempdir().unwrap();
         let cp = directory.path().join("c");
@@ -1708,7 +1708,7 @@ mod paged_history {
 
     #[tokio::test]
     async fn more_than_one_record_limit_resumes_in_normal_windows_and_finishes_full_scope() {
-        use miopunch_native_probe::offline_replica::ReplicaError;
+        use miocube_native::offline_replica::ReplicaError;
         let directory = tempfile::tempdir().unwrap();
         let cp = directory.path().join("c");
         let bp = directory.path().join("b");

@@ -1,7 +1,7 @@
 //! Actual Native hosts and an ordinary member carrying a signed correction.
 //! No private node key, process interposition, alternate data plane or SDK hook.
 use crate::common::{grant_member_service, local_direct_resource_config, spawn_local_relay_config};
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::ProtocolScope,
     data_stream::DataStream,
     file_transfer::{FileState, FileTaskStatus},
@@ -87,7 +87,7 @@ async fn joined(
         .await?;
     ensure(
         node.request_admission(&invitation).await?
-            == miopunch_native_probe::manual_admission::AdmissionStage::Complete,
+            == miocube_native::manual_admission::AdmissionStage::Complete,
         "ordinary admission incomplete",
     )?;
     Ok(node)
@@ -162,7 +162,7 @@ struct Hosts {
     provider: Option<NativeClient>,
     carrier: Option<NativeClient>,
     carrier_network: Option<NativeNetwork>,
-    carrier_resources: Option<miopunch_native_probe::resources::ResourceEndpoint>,
+    carrier_resources: Option<miocube_native::resources::ResourceEndpoint>,
 }
 impl Hosts {
     async fn cleanup(&mut self) -> Vec<String> {
@@ -368,19 +368,19 @@ async fn native_rejected_policy_cannot_block_a_live_strong_remove() {
 #[cfg(feature = "nat-lab-test-hooks")]
 struct SmallSource(Vec<u8>);
 #[cfg(feature = "nat-lab-test-hooks")]
-impl miopunch_native_probe::file_transfer::FileSource for SmallSource {
+impl miocube_native::file_transfer::FileSource for SmallSource {
     fn read_at(
         &mut self,
         offset: u64,
         length: usize,
-    ) -> miopunch_native_probe::file_transfer::FileFuture<'_, Vec<u8>> {
+    ) -> miocube_native::file_transfer::FileFuture<'_, Vec<u8>> {
         Box::pin(async move { Ok(self.0[offset as usize..offset as usize + length].to_vec()) })
     }
 }
 
 #[cfg(feature = "nat-lab-test-hooks")]
 async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
-    use miopunch_native_probe::file_transfer::{FileError, FileOffer, send_file};
+    use miocube_native::file_transfer::{FileError, FileOffer, send_file};
     let received = directory.join("received");
     let peer_received = directory.join("peer-received");
     let peer_path = directory.join("peer");
@@ -616,7 +616,7 @@ async fn bind_external_fixture(node: &NativeNetwork) -> Result<ResourceEndpoint>
 #[tokio::test]
 #[ignore = "ordinary carrier for an externally orchestrated real Browser/Native receiver"]
 async fn external_correction_carrier() {
-    let path = std::env::var_os("MIOPUNCH_CORRECTION_CONFIG").expect("private owned config path");
+    let path = std::env::var_os("MIOCUBE_CORRECTION_CONFIG").expect("private owned config path");
     let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let node_path = PathBuf::from(config["carrierNode"].as_str().unwrap());
     let card_path = config["recoveryCard"].as_str().unwrap();
@@ -624,7 +624,7 @@ async fn external_correction_carrier() {
         .as_str()
         .expect("recovery card password file");
     let card =
-        miopunch_native_probe::client_commands::read_recovery_card(card_path, Some(password_path))
+        miocube_native::client_commands::read_recovery_card(card_path, Some(password_path))
             .unwrap();
     let common = records(&node_path, card.anchor()).await.unwrap();
     let administrator = config["administrator"].as_str().unwrap().parse().unwrap();
@@ -669,10 +669,10 @@ async fn external_correction_carrier() {
 #[tokio::test]
 #[ignore = "signed policy batch for the owned current Native/WASM integration fixture"]
 async fn external_desktop_input_policy_batch() -> Result<()> {
-    use miopunch_native_probe::service_policy::{Service, ServiceAction, ServiceLedger};
+    use miocube_native::service_policy::{Service, ServiceAction, ServiceLedger};
 
     let config: Value = serde_json::from_slice(&fs::read(
-        std::env::var_os("MIOPUNCH_INPUT_POLICY_FIXTURE").expect("private owned config path"),
+        std::env::var_os("MIOCUBE_INPUT_POLICY_FIXTURE").expect("private owned config path"),
     )?)?;
     let directory = PathBuf::from(config["authorDirectory"].as_str().unwrap());
     let node = NativeNetwork::open(&directory).await?;
@@ -842,7 +842,7 @@ async fn append_member_history(
 
 #[tokio::test]
 async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<()> {
-    use miopunch_native_probe::web::WebRequest;
+    use miocube_native::web::WebRequest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir()?;

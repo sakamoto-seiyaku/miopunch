@@ -830,7 +830,7 @@ pub struct RttEstimator {
 
 impl RttEstimator {
     /// Supplies a fixed initial estimate to public controller callback fixtures.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_with_rtt(initial_rtt: Duration) -> Self {
         Self::new(initial_rtt)

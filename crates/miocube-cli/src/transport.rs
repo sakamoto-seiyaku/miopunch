@@ -5,7 +5,7 @@ use miocube_types::host_ipc::{
     LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
     LocalApiStreamSpec,
 };
-use miopunch_native_probe::local_frame::{
+use miocube_native::local_frame::{
     BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, FrameReader, WRITE_TIMEOUT,
     write_binary_frame_with_timeout, write_json_frame_with_timeout,
 };
@@ -50,7 +50,7 @@ fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
 #[cfg(unix)]
 impl Endpoint {
     pub async fn connect(&self) -> Result<Connection> {
-        use miopunch_native_probe::unix_local_api::{connect_unix_socket, default_socket_path};
+        use miocube_native::unix_local_api::{connect_unix_socket, default_socket_path};
 
         if self.pipe.is_some() || self.service_name.is_some() {
             return Err(CliError::usage(
@@ -105,7 +105,7 @@ mod windows {
     };
 
     use miocube_types::host_ipc::{DEFAULT_SERVICE_NAME, sanitize_pipe_component};
-    use miopunch_native_probe::{
+    use miocube_native::{
         connect_authenticated_service_pipe_with_retry,
         windows_service::scm::try_query_service_process_status,
     };
@@ -628,7 +628,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn data_dir_connects_to_the_standalone_hosts_profile_pipe() {
-        use miopunch_native_probe::windows_service::scm::StandaloneCliPipe;
+        use miocube_native::windows_service::scm::StandaloneCliPipe;
 
         let parent = format!("miocube-cli-test-{}", std::process::id());
         let relative = Path::new(&parent).join("Work-1");

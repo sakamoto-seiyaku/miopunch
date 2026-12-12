@@ -9,7 +9,7 @@ export async function acquireNode() {
   return new Promise((resolve, reject) => {
     let released;
     const closed = new Promise(done => { released = done; });
-    navigator.locks.request('miopunch-browser-network-v1', { ifAvailable: true }, async lock => {
+    navigator.locks.request('miocube-browser-network-v1', { ifAvailable: true }, async lock => {
       if (!lock) { reject(new Error('identity already active in another page')); return; }
       const token = nextLease++;
       await new Promise(release => {
@@ -44,7 +44,7 @@ export async function releaseNodeAndWait(token) {
 
 function database() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open('miopunch-browser-network', 1);
+    const request = indexedDB.open('miocube-browser-network', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('node');
     request.onerror = () => reject(new Error('browser storage unavailable'));
     request.onsuccess = () => resolve(request.result);
@@ -54,7 +54,7 @@ function database() {
 
 const replicaBase = 'replica-base';
 const replicaRecord = 'replica-record';
-const replicaPrefix = '{"miopunch_replica_history":1,';
+const replicaPrefix = '{"miocube_replica_history":1,';
 const allReplicaRecords = () => IDBKeyRange.bound([replicaRecord, 0], [replicaRecord, Number.MAX_SAFE_INTEGER]);
 
 function replicaHead(raw) {
@@ -253,7 +253,7 @@ export function saveReplica(token, previous, added, pending) {
       const additions = JSON.parse(added);
       let count = head?.count ?? 0;
       for (const record of additions) store.put(record, [replicaRecord, count++]);
-      next = JSON.stringify({ miopunch_replica_history: 1, count, pending, revision: crypto.randomUUID() });
+      next = JSON.stringify({ miocube_replica_history: 1, count, pending, revision: crypto.randomUUID() });
       store.put(next, 'state');
     };
   }, () => { lease.snapshot = null; })).then(() => next);

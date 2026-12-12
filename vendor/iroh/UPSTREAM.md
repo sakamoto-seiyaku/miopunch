@@ -6,7 +6,7 @@ recorded in the historical MIOPUNCH-19..MIOPUNCH-105 sections below). Both
 `Cargo.toml` (`+2 / -4`) and `Cargo.toml.orig` (`+2 / -3`) carry local
 modifications relative to upstream `1.6.0`: both restrict `[lib] crate-type`
 from `["lib", "cdylib"]` to `["lib"]` (to avoid Windows PE export ordinal
-overflow) and add the `miopunch-test-hooks` feature forwarding to `netwatch`
+overflow) and add the `miocube-test-hooks` feature forwarding to `netwatch`
 and `noq`. `Cargo.toml.orig` does not remain unmodified upstream text. The
 upstream license files remain in this directory.
 
@@ -53,7 +53,7 @@ were superseded by MIOPUNCH-95's independent restricted endpoint interface.
 This is a local API change, not a QUIC wire change. The acceptance experiment
 and remaining boundaries are in
 `docs/notes/2026-09-29-mqtt-data-path-validation.md`.
-The `miopunch-test-hooks` feature adds a test-only forced custom-path reopen
+The `miocube-test-hooks` feature adds a test-only forced custom-path reopen
 to exercise the receive gate against a fresh authenticated remote attempt;
 the normal dependency does not enable this feature.
 
@@ -69,7 +69,7 @@ run demonstrates the filter blocking that path. The call does not establish
 a data path or authorize business traffic. `open_data_path` reports unavailable
 path identifiers as `WouldBlock`, allowing the caller to retry that exact
 connection and address within a bounded window. The optional
-`miopunch-test-hooks` feature can inject one such transient result for a
+`miocube-test-hooks` feature can inject one such transient result for a
 deterministic branch check while subsequent QUIC/UDP behavior remains real.
 That injected error is distinct from a naturally exhausted CID pool. No QUIC
 wire format or generic hole-punch policy is changed. The real dual-NAT
@@ -269,7 +269,7 @@ explicitly select two IDs with the generic builder API for a measured carrier.
 
 The normalized manifest now builds only `lib`, omitting the unused `cdylib`
 artifact. The debug x86_64-pc-windows-gnu build exceeded the PE export ordinal
-limit (108336 exports) while producing that DLL. miopunch embeds the Rust
+limit (108336 exports) while producing that DLL. MioCube embeds the Rust
 library, not a C ABI. The same packaging-only change is recorded for the
 vendored locked `iroh-relay` dependency (initially `1.2.0`, carried forward on
 `1.6.0`). No Rust API or wire change.
@@ -287,7 +287,7 @@ separate Native / Browser migrations; this additive slice did not restore them.
 `EndpointAdmission` receives a dedicated `ControlConnection`. It can exchange
 bounded framed messages and qualify a path on the original connection without
 obtaining raw streams, datagrams or business handles. The application supplies
-its own policy; the library contains no miopunch membership state machine.
+its own policy; the library contains no MioCube membership state machine.
 The control wire uses the first client bidirectional stream, a versioned
 `iroh/admission/1\0` preface, length-limited control messages and a separate
 bilateral delivery-ready frame. This is an explicit new application protocol,
@@ -449,7 +449,7 @@ above while aligning with `noq 1.6.0`, `iroh-relay 1.6.0` (`Relay v3`),
 `netwatch 0.20.3`, and `portmapper 0.20.3`:
 
 - **Manifests**: both `Cargo.toml` (`+2 / -4`) and `Cargo.toml.orig`
-  (`+2 / -3`) retain `crate-type = ["lib"]` and `miopunch-test-hooks`.
+  (`+2 / -3`) retain `crate-type = ["lib"]` and `miocube-test-hooks`.
 - **Modified upstream files**: 29 upstream files are modified (`27` `.rs` files
   plus `Cargo.toml` and `Cargo.toml.orig`), totaling `+4,594 / -2,023` lines
   (`+3,660 / -1,789` even excluding `src/socket/transports/relay.rs` and

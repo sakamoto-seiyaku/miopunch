@@ -574,7 +574,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("staged");
         fs::create_dir(&root).unwrap();
-        fs::write(root.join(".miopunch-example.partial"), b"unpublished").unwrap();
+        fs::write(root.join(".miocube-example.partial"), b"unpublished").unwrap();
         fs::write(root.join("ready.txt"), b"ready").unwrap();
         assert_eq!(staged_bytes(&root), Some(16));
         let staged = StagedSelection {

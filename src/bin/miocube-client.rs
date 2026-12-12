@@ -1,7 +1,7 @@
 //! Minimal non-UI host for the public NativeClient operations.
 #![recursion_limit = "256"]
 
-use miopunch_native_probe::{
+use miocube_native::{
     client_host::{ClientHost, HostLease},
     native_client::{ClientError, ClientInvitation, NativeClient},
     native_pairing::NativePairing,
@@ -13,7 +13,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use miopunch_native_probe::client_commands::{
+use miocube_native::client_commands::{
     Command, Request, read_invitation, read_password_file, read_recovery_card, save_invitation,
     save_private, status,
 };
@@ -122,7 +122,7 @@ async fn pairing_host(
 }
 fn configuration(
     path: &str,
-) -> Result<miopunch_native_probe::resources::ResourceConfig, ClientError> {
+) -> Result<miocube_native::resources::ResourceConfig, ClientError> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
@@ -206,12 +206,12 @@ async fn run() -> Result<(), ClientError> {
     {
         // The standalone command has no verified SCM machine-state guard.
         // Check before HostLease creates the parent or its sibling lock.
-        miopunch_native_probe::windows_service::config::reject_machine_state_output(
+        miocube_native::windows_service::config::reject_machine_state_output(
             std::path::Path::new(target),
         )?;
     }
     let directory_lease = if owns_directory {
-        let lease = miopunch_native_probe::client_host::HostLease::acquire(&args[1])?;
+        let lease = miocube_native::client_host::HostLease::acquire(&args[1])?;
         args[1] = lease
             .directory()
             .to_str()
@@ -275,7 +275,7 @@ async fn run() -> Result<(), ClientError> {
             [_, path, resources] => {
                 NativePairing::start(path, Ipv4Addr::UNSPECIFIED, configuration(resources)?).await?
             }
-            _ => return Err("usage: miopunch-client pair DATA_DIR [RESOURCES_FILE]".into()),
+            _ => return Err("usage: miocube-client pair DATA_DIR [RESOURCES_FILE]".into()),
         };
         let Some(client) = pairing_host(pairing, &mut input).await? else {
             return Ok(());
@@ -322,13 +322,13 @@ async fn run() -> Result<(), ClientError> {
             NativeClient::join(path, &read_invitation(invitation)?, Ipv4Addr::UNSPECIFIED).await?
         }
         [action, path, invitation] if action == "join-guest" => {
-            let invitation = miopunch_native_probe::service_policy::GuestInvitation::decode(
+            let invitation = miocube_native::service_policy::GuestInvitation::decode(
                 &std::fs::read(invitation)?,
             )?;
             NativeClient::join_guest(path, &invitation, Ipv4Addr::UNSPECIFIED).await?
         }
         [action, path, invitation, resources] if action == "join-guest" => {
-            let invitation = miopunch_native_probe::service_policy::GuestInvitation::decode(
+            let invitation = miocube_native::service_policy::GuestInvitation::decode(
                 &std::fs::read(invitation)?,
             )?;
             NativeClient::join_guest_with_resources(
@@ -361,7 +361,7 @@ async fn run() -> Result<(), ClientError> {
         }
         _ => {
             return Err(
-                "usage: miopunch-client create|open DATA_DIR | join DATA_DIR INVITATION_FILE | \
+                "usage: miocube-client create|open DATA_DIR | join DATA_DIR INVITATION_FILE | \
                  prepare-replacement|retry-replacement DATA_DIR BACKUP --password-file PATH | \
                  restore DATA_DIR BACKUP --password-file PATH | \
                  recover DATA_DIR CARD CONTACT --password-file PATH | \

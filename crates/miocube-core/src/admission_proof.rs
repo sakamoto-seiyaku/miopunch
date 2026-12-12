@@ -69,7 +69,7 @@ impl AdmissionScope {
 
     fn auth_id(&self) -> String {
         format!(
-            "miopunch:{}:{}",
+            "miocube:{}:{}",
             hex::encode(self.network_id),
             self.secret_generation
         )
@@ -107,7 +107,7 @@ impl AdmissionSecret {
     /// by a completed proof against the currently saved admission credential.
     pub fn fingerprint(&self, scope: &AdmissionScope) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"miopunch/admission-credential/1\0");
+        hash.update(b"miocube/admission-credential/1\0");
         hash.update(scope.network_id());
         hash.update(scope.secret_generation().to_be_bytes());
         hash.update(self.0);

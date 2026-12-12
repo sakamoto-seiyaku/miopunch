@@ -50,7 +50,7 @@ def require_mingw_tools() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
-    parser.add_argument("--max-cache-gib", type=float, help="override MIOPUNCH_MAX_CACHE_GIB")
+    parser.add_argument("--max-cache-gib", type=float, help="override MIOCUBE_MAX_CACHE_GIB")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                         help=f"parallel rustc jobs (default: {DEFAULT_JOBS})")
     parser.add_argument("--allow-worktree-build", action="store_true",

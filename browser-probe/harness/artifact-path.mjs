@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 
 // The build runner supplies only the programs pinned for this runtime batch.
 export function artifactPath(value) {
-  const paths = JSON.parse(process.env.MIOPUNCH_TEST_ARTIFACTS || '{}');
+  const paths = JSON.parse(process.env.MIOCUBE_TEST_ARTIFACTS || '{}');
   const requested = resolve(value);
   if (paths[requested]) return paths[requested];
   const offset = requested.indexOf('/target/');

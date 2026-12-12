@@ -3,7 +3,7 @@ mod relay_gate;
 
 use super::*;
 use crate::common::MemberSignalingFixture;
-use miopunch_native_probe::member_transport::MemberSignalingTransport;
+use miocube_native::member_transport::MemberSignalingTransport;
 use tokio::net::TcpListener;
 
 #[derive(Debug)]

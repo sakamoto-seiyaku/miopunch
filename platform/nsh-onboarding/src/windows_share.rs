@@ -308,7 +308,7 @@ mod tests {
             .unwrap();
         let selection = runtime
             .block_on(
-                miopunch_native_probe::native_client::OwnedFileSelection::open(vec![
+                miocube_native::native_client::OwnedFileSelection::open(vec![
                     copied.clone(),
                 ]),
             )

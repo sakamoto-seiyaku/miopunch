@@ -5,10 +5,10 @@ use iroh::endpoint::{
 };
 use std::{future::pending, io, time::Duration};
 
-pub const MEMBER_MESSAGE: &[u8] = b"miopunch/client-message/1";
+pub const MEMBER_MESSAGE: &[u8] = b"miocube/client-message/1";
 
 /// MioCube member wire. Version 8 requires paired member file streams.
-pub const FUSED_MEMBER_ALPN: &[u8] = b"miopunch/session/member-fusion/8";
+pub const FUSED_MEMBER_ALPN: &[u8] = b"miocube/session/member-fusion/8";
 
 /// Exchange runtime during restricted bootstrap. Native-only peers keep their
 /// physical traversal; a Browser peer uses the existing common path preparation.
@@ -187,11 +187,11 @@ impl MemberService {
             Self::TcpForward | Self::TcpChannel => crate::forwarding::TCP_ALPN,
             Self::UdpForward => crate::forwarding::UDP_ALPN,
             Self::Web => crate::web::WEB_ALPN,
-            Self::DesktopInput => b"miopunch/desktop-input/1",
-            Self::LinkThroughput | Self::LinkThroughputChannel => b"miopunch/link-throughput/1",
-            Self::DesktopStream => b"miopunch/desktop-stream/1",
-            Self::DesktopStreamMedia => b"miopunch/desktop-stream-media/1",
-            Self::DesktopStreamAudio => b"miopunch/desktop-stream-audio/1",
+            Self::DesktopInput => b"miocube/desktop-input/1",
+            Self::LinkThroughput | Self::LinkThroughputChannel => b"miocube/link-throughput/1",
+            Self::DesktopStream => b"miocube/desktop-stream/1",
+            Self::DesktopStreamMedia => b"miocube/desktop-stream-media/1",
+            Self::DesktopStreamAudio => b"miocube/desktop-stream-audio/1",
         }
     }
 }

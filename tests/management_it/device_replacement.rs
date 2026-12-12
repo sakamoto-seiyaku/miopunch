@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use miopunch_native_probe::{
+use miocube_native::{
     genesis_recovery::GenesisCredential,
     native_client::NativeClient,
     native_network::NativeNetwork,
@@ -19,7 +19,7 @@ const BACKUP_PASSPHRASE: &str = "portable-capsule-test-passphrase";
 
 fn owned_directory() -> PathBuf {
     std::env::temp_dir().join(format!(
-        "miopunch-device-backup-{}-{}",
+        "miocube-device-backup-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -213,14 +213,14 @@ async fn legacy_backup_activation_does_not_trust_inherited_precode_counts() {
     // Optional compatibility fixtures are produced through the public backup
     // API of immutable older SDKs. Only their local count status is read; no
     // old invitation is ever submitted for redemption or sent over a network.
-    if let Some(root) = std::env::var_os("MIOPUNCH_LEGACY_BACKUP_FIXTURES") {
+    if let Some(root) = std::env::var_os("MIOCUBE_LEGACY_BACKUP_FIXTURES") {
         for label in ["native5", "native6"] {
             let fixture = PathBuf::from(&root).join(label);
             let bytes: [u8; 128] = std::fs::read(fixture.join("code.private"))
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let code = miopunch_native_probe::precode::Precode::decode(&bytes).unwrap();
+            let code = miocube_native::precode::Precode::decode(&bytes).unwrap();
             let node = NativeNetwork::open(fixture.join("backup")).await.unwrap();
             observations.push((
                 label,
@@ -274,7 +274,7 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
     .unwrap();
     assert!(matches!(
         peer.request_admission(&peer_invitation).await.unwrap(),
-        miopunch_native_probe::manual_admission::AdmissionStage::Complete
+        miocube_native::manual_admission::AdmissionStage::Complete
     ));
     let inherited = source.issue_precode(expiry, Some(1)).await.unwrap();
     assert_eq!(source.precode_uses(&inherited).await.unwrap(), 0);
@@ -315,7 +315,7 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
     .unwrap();
     assert!(matches!(
         joined.request_admission(&fresh).await.unwrap(),
-        miopunch_native_probe::manual_admission::AdmissionStage::Complete
+        miocube_native::manual_admission::AdmissionStage::Complete
     ));
     assert_eq!(copy.precode_uses(&fresh).await.unwrap(), 1);
     assert!(copy.precode_uses(&inherited).await.is_err());
@@ -545,7 +545,7 @@ async fn portable_backup_preserves_completed_rotation_and_refuses_pending_rotati
     assert_eq!(progress.id, rotation.id);
     assert_eq!(
         progress.stage,
-        miopunch_native_probe::admission_rotation::RotationStage::Complete
+        miocube_native::admission_rotation::RotationStage::Complete
     );
     assert_eq!(progress.acknowledged.len(), 1);
     restored.close().await;

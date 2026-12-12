@@ -52,7 +52,7 @@ fn relay_binding(
 ) -> io::Result<[u8; 32]> {
     let mut binding = [0; 32];
     connection
-        .export_keying_material(&mut binding, b"miopunch/member-path-continuity/1", b"")
+        .export_keying_material(&mut binding, b"miocube/member-path-continuity/1", b"")
         .map_err(|_| io::Error::other("original member exporter unavailable"))?;
     Ok(binding)
 }

@@ -541,10 +541,7 @@ impl DataReader {
 
     /// Reads an exact `buf.len()` prefix; returns `Ok(false)` on clean EOF at
     /// byte 0, `Ok(true)` when filled, or `UnexpectedEof` on a truncated read.
-    #[cfg(all(
-        any(test, feature = "miopunch-test-hooks"),
-        not(target_arch = "wasm32")
-    ))]
+    #[cfg(all(any(test, feature = "miocube-test-hooks"), not(target_arch = "wasm32")))]
     pub async fn read_raw_or_eof(&mut self, buf: &mut [u8]) -> io::Result<bool> {
         let mut read = 0;
         while read < buf.len() {
@@ -738,7 +735,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn wait_until_sent_after_finish_observes_quic_ack_and_peer_stop() {
-        const TEST_ALPN: &[u8] = b"miopunch/data-stream-test/1";
+        const TEST_ALPN: &[u8] = b"miocube/data-stream-test/1";
         let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
             .unwrap()

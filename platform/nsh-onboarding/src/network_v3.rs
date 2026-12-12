@@ -541,7 +541,7 @@ pub(super) fn invitation_dialog(
                 ))
                 .child(
                     qr.decode.map(|decode| {
-                        load_qr_button(pairing, error, decode, "miopunch://pair/", p)
+                        load_qr_button(pairing, error, decode, "miocube://pair/", p)
                     }),
                 )
                 .child(camera_button(error, p)),

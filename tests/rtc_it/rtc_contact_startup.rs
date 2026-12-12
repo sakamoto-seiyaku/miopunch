@@ -4,7 +4,7 @@
 mod contact_startup_fixture;
 
 use contact_startup_fixture::startup_story;
-use miopunch_native_probe::rtc_transport::RtcTransport;
+use miocube_native::rtc_transport::RtcTransport;
 use std::net::Ipv4Addr;
 
 #[test]

@@ -17,7 +17,7 @@ use iroh::endpoint::Connection;
 use maintenance_fixture::join;
 #[cfg(target_os = "linux")]
 use maintenance_fixture::{wait_neighbors, ObserveReplica};
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork,
     resources::{Resource, ResourceUse},
 };
@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 // Exercise the RTC member protocol's native fallback paths after RTC permission is withdrawn.
-fn rtc_without_direct_permission() -> miopunch_native_probe::rtc_transport::RtcTransport {
-    let rtc = miopunch_native_probe::rtc_transport::RtcTransport::new();
+fn rtc_without_direct_permission() -> miocube_native::rtc_transport::RtcTransport {
+    let rtc = miocube_native::rtc_transport::RtcTransport::new();
     rtc.set_resource_allowed(false);
     rtc
 }
@@ -82,7 +82,7 @@ fn explicit_repair_waits_for_transport_to_close_a_removed_relay() {
 #[ignore = "run through explicit_repair_waits_for_transport_to_close_a_removed_relay to assert the emitted records"]
 async fn explicit_repair_failed_relay_close_fixture() {
     use iroh::protocol::{AcceptError, ProtocolHandler};
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_coordinator::MEMBER_ALPN, connection_recovery::ConnectionPathRecoveryError,
     };
 
@@ -192,9 +192,9 @@ fn run_enhanced_udp_fixture(test: &str, reject: bool) {
             "--ignored",
             "--nocapture",
         ])
-        .env("MIOPUNCH_NAT_LAB_ENHANCED_ONLY", "1")
+        .env("MIOCUBE_NAT_LAB_ENHANCED_ONLY", "1")
         .env(
-            "MIOPUNCH_NAT_LAB_REJECT_CANDIDATE",
+            "MIOCUBE_NAT_LAB_REJECT_CANDIDATE",
             if reject { "1" } else { "0" },
         )
         .output()
@@ -232,18 +232,18 @@ fn independent_originals_contend_for_node_rounds() {
     );
 }
 
-/// Exercise the full active protocol through the public maintained-node entry.
+/// MIOPUNCH-139: Exercise the full active protocol through the public maintained-node entry.
 /// First-connection NAT probes deliberately do not stand in for these old flows.
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[tokio::test]
-#[ignore = "owned MIOPUNCH-139 enhanced-UDP experiment; run in its isolated process"]
+#[ignore = "owned enhanced-UDP experiment; run in its isolated process"]
 async fn enhanced_udp_original_member_worker() {
     use iroh::{EndpointAddr, TransportAddr};
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_coordinator::MEMBER_ALPN, connection_recovery::ConnectionPathRecoveryError,
     };
     assert_eq!(
-        std::env::var("MIOPUNCH_NAT_LAB_ENHANCED_ONLY").as_deref(),
+        std::env::var("MIOCUBE_NAT_LAB_ENHANCED_ONLY").as_deref(),
         Ok("1")
     );
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -287,7 +287,7 @@ async fn enhanced_udp_original_member_worker() {
             config.member_data_relay_disabled = true;
             config.maintenance.exploration_interval_ms = 60_000;
             config.maintenance.quality_interval_ms = 30_000;
-            config.path_selection.preference = miopunch_native_probe::path_selection::PathPreference::PreferDirect;
+            config.path_selection.preference = miocube_native::path_selection::PathPreference::PreferDirect;
             node.save_resource_configuration(&config).unwrap();
         }
         let (incoming, mut accepted) = tokio::sync::mpsc::channel(2);
@@ -298,7 +298,7 @@ async fn enhanced_udp_original_member_worker() {
         let (original, original_business_lease) = client.connect(target.clone(), MEMBER_ALPN).await.unwrap();
         let remote = accepted.recv().await.unwrap();
         let ids = (original.stable_id(), remote.stable_id());
-        let reject = std::env::var("MIOPUNCH_NAT_LAB_REJECT_CANDIDATE").as_deref() == Ok("1");
+        let reject = std::env::var("MIOCUBE_NAT_LAB_REJECT_CANDIDATE").as_deref() == Ok("1");
         for (owner, connection) in [(client.endpoint(), &original), (server.endpoint(), &remote)] {
             // The existing mask is one-way. Only the rejection case installs
             // it; the successful active attempt keeps ordinary UDP permission.
@@ -357,7 +357,7 @@ impl iroh::protocol::ProtocolHandler for ObserveBusiness {
 #[tokio::test]
 async fn relay_member_improves_during_the_original_business_lease() {
     use iroh::{EndpointAddr, TransportAddr};
-    use miopunch_native_probe::{
+    use miocube_native::{
         connection_coordinator::{ACTIVE_IMPROVEMENT_ALPN, MEMBER_ALPN},
         control_session::ControlSession,
         network_maintenance::MaintenanceState,
@@ -419,7 +419,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
         config.maintenance.enhanced_udp_cooldown_ms = 32 * floor;
         config.maintenance.quality_interval_ms = 250;
         config.path_selection.preference =
-            miopunch_native_probe::path_selection::PathPreference::PreferDirect;
+            miocube_native::path_selection::PathPreference::PreferDirect;
         if floor == 250 {
             config.maintenance.max_neighbors = 2;
         }
@@ -517,7 +517,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
                 .into_iter()
                 .find(|address| {
                     matches!(address, TransportAddr::Custom(addr)
-                    if addr.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                    if addr.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
                 })
                 .unwrap();
             owner
@@ -561,7 +561,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
                 .iter()
                 .find(|path| {
                     matches!(path.remote_addr(), TransportAddr::Custom(addr)
-                    if addr.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                    if addr.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
                 })
                 .map(|path| path.id())
         };
@@ -691,7 +691,7 @@ async fn only_a_real_network_generation_restarts_failed_member_pacing() {
         protocol::{AcceptError, ControlProtocolHandler},
         EndpointAddr, TransportAddr,
     };
-    use miopunch_native_probe::connection_coordinator::{ACTIVE_IMPROVEMENT_ALPN, MEMBER_ALPN};
+    use miocube_native::connection_coordinator::{ACTIVE_IMPROVEMENT_ALPN, MEMBER_ALPN};
     use tokio::{sync::mpsc, time::Instant};
 
     #[derive(Debug)]

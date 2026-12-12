@@ -17,9 +17,9 @@ use iroh::{
     Endpoint,
     endpoint::{Connection, presets},
 };
-use miopunch_native_probe::rtc_transport::{RtcTransport, TRANSPORT_ID};
+use miocube_native::rtc_transport::{RtcTransport, TRANSPORT_ID};
 
-const ALPN: &[u8] = b"miopunch/rtc-path-qualification-test/1";
+const ALPN: &[u8] = b"miocube/rtc-path-qualification-test/1";
 
 async fn endpoint(transport: RtcTransport) -> iroh::endpoint::RestrictedEndpoint {
     Endpoint::builder(presets::Minimal)
@@ -165,8 +165,8 @@ async fn pending_rtc_path_never_carries_stream_data_and_only_its_fresh_probe_can
     peer.set_remote(lease.local_addr()).unwrap();
     lease.activate().unwrap();
     peer.activate().unwrap();
-    let forward = |from: miopunch_native_probe::rtc_transport::RtcDatagramIo,
-                   to: miopunch_native_probe::rtc_transport::RtcDatagramIo| {
+    let forward = |from: miocube_native::rtc_transport::RtcDatagramIo,
+                   to: miocube_native::rtc_transport::RtcDatagramIo| {
         tokio::spawn(async move {
             while let Ok(packet) = poll_fn(|cx| from.poll_outbound(cx)).await {
                 if to.receive(packet).is_err() {
@@ -479,7 +479,7 @@ async fn reserved_preparation_retirement_wakes_without_ready_or_pump_and_preserv
 
 #[tokio::test]
 async fn full_rtc_queue_preserves_the_unsent_packet_while_udp_stream_keeps_progressing() {
-    use miopunch_native_probe::{rtc_association::QUEUE_BYTES, rtc_transport::MAX_DATAGRAM};
+    use miocube_native::{rtc_association::QUEUE_BYTES, rtc_transport::MAX_DATAGRAM};
     use std::task::{Context, Poll, Waker};
 
     let at = RtcTransport::new();
@@ -512,8 +512,8 @@ async fn full_rtc_queue_preserves_the_unsent_packet_while_udp_stream_keeps_progr
     peer.set_remote(lease.local_addr()).unwrap();
     lease.activate().unwrap();
     peer.activate().unwrap();
-    let forward = |from: miopunch_native_probe::rtc_transport::RtcDatagramIo,
-                   to: miopunch_native_probe::rtc_transport::RtcDatagramIo| {
+    let forward = |from: miocube_native::rtc_transport::RtcDatagramIo,
+                   to: miocube_native::rtc_transport::RtcDatagramIo| {
         tokio::spawn(async move {
             while let Ok(packet) = poll_fn(|cx| from.poll_outbound(cx)).await {
                 if to.receive(packet).is_err() {

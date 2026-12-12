@@ -13,7 +13,7 @@ Android 提供相机扫码。Windows 可以读取一张二维码图片，或粘�
 
 ## 构建
 
-从有共享 Cargo 缓存的 miopunch 主工作区运行 `scripts/cargo_cache.py`，
+从有共享 Cargo 缓存的 MioCube 主工作区运行 `scripts/cargo_cache.py`，
 用 `--manifest-path` 指向实验工作树下的本目录。Windows 使用仓库现有
 x86_64-pc-windows-gnu 编译器包装器，构建 `--bin MioCube-Onboarding`。
 Android 使用现有 aarch64-linux-android linker，使用 `cargo rustc --lib --crate-type cdylib`。

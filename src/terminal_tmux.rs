@@ -372,7 +372,7 @@ else
   printf '%s\n' 'set -g history-limit 1024' 'set -g set-clipboard off' 'set -g exit-empty on' > "$root/tmux.conf"
 fi
 test -x /bin/bash
-"#, "miopunch-terminal", &backend.configuration.directory, &owner]);
+"#, "miocube-terminal", &backend.configuration.directory, &owner]);
         if !Self::output(initialize, &configure).await?.0 {
             return Err("terminal directory ownership or shell prerequisite failed".into());
         }
@@ -486,7 +486,7 @@ test -x /bin/bash
             command.args([
                 "-c",
                 WSL_ATTACH,
-                "miopunch-terminal-attach",
+                "miocube-terminal-attach",
                 "-N", // The supervised process must never become a server.
                 "-S",
                 &self.socket(),

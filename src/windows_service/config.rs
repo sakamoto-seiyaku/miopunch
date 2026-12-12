@@ -1240,7 +1240,7 @@ mod machine_data {
             )
             .unwrap();
 
-            let staging = root.join(".miopunch-create-test");
+            let staging = root.join(".miocube-create-test");
             fs::create_dir(&staging).unwrap();
             move_windows(&staging, &root.join("node"), false).unwrap();
             let error = move_windows(&root, &renamed, false).unwrap_err();
@@ -1272,7 +1272,7 @@ mod machine_data {
                 );
             };
 
-            let staging = root.join(".miopunch-create-test");
+            let staging = root.join(".miocube-create-test");
             drop(create_protected_directory(&staging).unwrap());
             crate::native_files::write_private(&staging.join("network.anchor"), b"test anchor")
                 .unwrap();

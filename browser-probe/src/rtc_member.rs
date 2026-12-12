@@ -39,7 +39,7 @@ impl Continuity {
     /// Observe a real write error on the retained old stream, only after its
     /// original QUIC connection is already Terminal. Healthy business is never
     /// bypassed through this fixture.
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     pub(super) async fn terminal_write_failure(
         &mut self,
         connection: &Connection,
@@ -215,11 +215,11 @@ impl OwnedRtc {
             let association = self.association.clone();
             let gate = self.cleanup_gate.clone();
             let stable = self.cleanup_stable;
-            #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+            #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
             let observer = gate.observe_rtc_cleanup();
             record_retired_rtc(&gate, stable, "immediate", started, &io, &association);
             spawn_local(async move {
-                #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                 let _observer = observer;
                 // Independent late observation, never a setup or path budget.
                 n0_future::time::sleep(Duration::from_millis(100)).await;
@@ -823,7 +823,7 @@ pub(super) async fn bootstrap_control_inner(
 
         opening["stats"] = stats(&owner.association.pc).await?;
 
-        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
         {
             let actual = owner.stats.clone();
             transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::ChannelReady,
@@ -915,9 +915,9 @@ pub(super) async fn bootstrap_control_inner(
     let remote = owner.lease.remote_addr().map_err(error)?;
     let pending_original = connection.clone();
     let original = connection.weak_handle();
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     let generation = saved.generation;
-    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     let fixture_transport = transport.clone();
     // WebSys/Rc ownership stays on the same browser executor, following the
     // adapter's existing SendWrapper convention. No lifetime M clone.
@@ -937,7 +937,7 @@ pub(super) async fn bootstrap_control_inner(
             if current.close_reason().is_some() { return Err(ControlFailure::DataPathUnavailable.into_io()); }
 
             let finalize=async {
-                #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
                 {
                     let actual=owner.stats.clone();
                     fixture_transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::BeforeRelease,
@@ -994,8 +994,8 @@ pub(super) async fn bootstrap_control_inner(
 
 /// Owned diagnostics operate on this installed carrier and pending hook. They
 /// neither expose an unadmitted M nor change saved membership/materials.
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
-#[cfg_attr(all(feature = "rtc-probe", feature = "miopunch-test-hooks"), wasm_bindgen)]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
+#[cfg_attr(all(feature = "rtc-probe", feature = "miocube-test-hooks"), wasm_bindgen)]
 impl BrowserNetwork {
     pub fn rtc_invalidation_arm(&self, stage: String) -> Result<(), JsValue> {
         use crate::rtc_invalidation_fixture::ControlCheckpointStage;

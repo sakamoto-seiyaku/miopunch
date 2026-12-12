@@ -8,13 +8,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
-use miopunch_native_probe::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
-use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
-use miopunch_native_probe::genesis_recovery::GenesisCredential;
-use miopunch_native_probe::management_auth::ManagementExtension;
-use miopunch_native_probe::manual_admission::ManualExchange;
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::offline_replica::REPLICA_ALPN;
+use miocube_native::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
+use miocube_native::daily_management::{ManagementAction, ManagementError};
+use miocube_native::genesis_recovery::GenesisCredential;
+use miocube_native::management_auth::ManagementExtension;
+use miocube_native::manual_admission::ManualExchange;
+use miocube_native::native_network::NativeNetwork;
+use miocube_native::offline_replica::REPLICA_ALPN;
 use p2panda_auth::Access;
 use p2panda_core::{Hash, Header, SigningKey};
 
@@ -532,7 +532,7 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
 #[cfg(feature = "replica-test-hooks")]
 #[tokio::test]
 async fn directly_signed_daily_admin_privilege_records_fail_locally_on_wire_and_after_restart() {
-    use miopunch_native_probe::management_store::ManagementRecord;
+    use miocube_native::management_store::ManagementRecord;
     use p2panda_auth::group::{GroupAction, GroupMember};
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("daily-admin");

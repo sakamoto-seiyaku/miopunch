@@ -13,7 +13,7 @@ fn address(endpoint: &RestrictedEndpoint) -> EndpointAddr {
                 .custom_addrs()
                 .into_iter()
                 .filter(|route| {
-                    route.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID
+                    route.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID
                 })
                 .map(TransportAddr::Custom),
         );

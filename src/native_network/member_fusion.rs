@@ -218,7 +218,7 @@ pub fn member_fusion_attempt_id(
     Ok(id)
 }
 
-const ATTEMPT_EXPORTER_LABEL: &[u8] = b"EXPORTER-miopunch-member-fusion-attempt-1";
+const ATTEMPT_EXPORTER_LABEL: &[u8] = b"EXPORTER-miocube-member-fusion-attempt-1";
 
 fn attempt_log(connection: &ControlConnection) -> AttemptLog {
     let mut log = AttemptLog::new(AttemptRole::initial(connection), "member_fusion")

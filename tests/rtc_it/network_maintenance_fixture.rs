@@ -8,7 +8,7 @@ pub(super) use crate::member_signaling_fixture::join;
 #[cfg(target_os = "linux")]
 use iroh::endpoint::Connection;
 #[cfg(target_os = "linux")]
-use miopunch_native_probe::native_network::NativeNetwork;
+use miocube_native::native_network::NativeNetwork;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +35,7 @@ impl iroh::protocol::ProtocolHandler for ObserveReplica {
 }
 
 pub(super) async fn wait_neighbors(
-    node: &miopunch_native_probe::network_maintenance::MaintainedNetwork,
+    node: &miocube_native::network_maintenance::MaintainedNetwork,
     count: usize,
 ) {
     tokio::time::timeout(Duration::from_secs(10), async {

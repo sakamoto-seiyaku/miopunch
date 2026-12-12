@@ -12,8 +12,8 @@ use crate::{
     service_protocol::{ManagementRecords, ServiceBundle, read_guest, write_guest},
 };
 
-pub const DEPARTURE_ALPN: &[u8] = b"miopunch/device-departure/1";
-pub const REMOVAL_ALPN: &[u8] = b"miopunch/device-removal/1";
+pub const DEPARTURE_ALPN: &[u8] = b"miocube/device-departure/1";
+pub const REMOVAL_ALPN: &[u8] = b"miocube/device-removal/1";
 
 /// Carries one self-departure and only its signed causal predecessors.
 #[derive(Serialize, Deserialize)]

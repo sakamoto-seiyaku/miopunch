@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use miopunch_native_probe::{
+use miocube_native::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     manual_admission::AdmissionStage,
     native_client::{FileReceiveFolder, NativeClient, OwnedFileSelection},
@@ -691,7 +691,7 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
 #[cfg(feature = "nat-lab-test-hooks")]
 #[tokio::test]
 async fn cancelled_saved_result_check_survives_reopen_without_the_source() {
-    use miopunch_native_probe::file_transfer::TestReply;
+    use miocube_native::file_transfer::TestReply;
 
     let relay = spawn_relay().await;
     let proxy = SwitchableRelay::start(relay.http_addr().unwrap(), 0).await;

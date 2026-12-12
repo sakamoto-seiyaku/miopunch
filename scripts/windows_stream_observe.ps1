@@ -8,8 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $target = Get-Process -Id $ProcessId
-if ($target.Name -ne 'miopunch-windows-stream') {
-    throw 'Select the PID of the current miopunch-windows-stream process.'
+if ($target.Name -ne 'miocube-windows-stream') {
+    throw 'Select the PID of the current miocube-windows-stream process.'
 }
 $file = [IO.File]::Open($Log, 'CreateNew', 'Write', 'Read')
 $out = [IO.StreamWriter]::new($file)

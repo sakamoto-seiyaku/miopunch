@@ -8,7 +8,7 @@ use iroh::{
     Endpoint, EndpointAddr,
     endpoint::{Connection, RestrictedEndpoint, presets},
 };
-use miopunch_native_probe::{
+use miocube_native::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::ManualExchange,
     native_network::NativeNetwork,
@@ -18,8 +18,8 @@ use miopunch_native_probe::{
 };
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 
-const MEMBER: &[u8] = b"miopunch/rtc-invalidation-sdk-test/1";
-const CHECKPOINT_ALPN: &[u8] = b"miopunch/rtc-owned-control-gate-test/1";
+const MEMBER: &[u8] = b"miocube/rtc-invalidation-sdk-test/1";
+const CHECKPOINT_ALPN: &[u8] = b"miocube/rtc-owned-control-gate-test/1";
 
 async fn connect(
     a: &iroh::endpoint::RestrictedEndpoint,

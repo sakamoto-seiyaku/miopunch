@@ -1,6 +1,6 @@
 # MioCube glossary
 
-**MioCube** is the product name, after Mio’s two wooden cube hair ties in *Nichijou*. `miopunch` is the repository name and remains in existing commands and protocol identifiers. Use the [module specifications](docs/specs/README.md) for product rules and the [decision records](docs/adr/README.md) for their rationale.
+**MioCube** is the product name, after Mio’s two wooden cube hair ties in *Nichijou*. Package names, commands and protocol identifiers use `miocube`. Use the [module specifications](docs/specs/README.md) for product rules and the [decision records](docs/adr/README.md) for their rationale.
 
 ## Identity and authority
 

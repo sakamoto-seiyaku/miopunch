@@ -265,7 +265,7 @@ pub struct NativeNetwork {
     pub(crate) replacement_ready: bool,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     suppress_member_direct_announcements: bool,
 }
 
@@ -530,7 +530,7 @@ impl NativeNetwork {
         backup: impl AsRef<Path>,
         target: impl AsRef<Path>,
     ) -> Result<Self, NodeError> {
-        if fs::read(backup.as_ref().join("backup.version"))? != b"miopunch node backup 1\n" {
+        if fs::read(backup.as_ref().join("backup.version"))? != b"miocube node backup 1\n" {
             return Err(NodeError::InvalidData);
         }
         copy_node_backup(backup.as_ref(), target.as_ref(), true).await?;
@@ -726,7 +726,7 @@ impl NativeNetwork {
                 replacement_ready: true,
                 udp: Arc::new(udp),
                 control_udp_rounds: Arc::default(),
-                #[cfg(feature = "miopunch-test-hooks")]
+                #[cfg(feature = "miocube-test-hooks")]
                 suppress_member_direct_announcements: false,
             })
         }
@@ -964,7 +964,7 @@ impl NativeNetwork {
             mode => builder.address_lookup(
                 crate::mdns_lookup::MdnsAddressLookup::builder()
                     .advertise(mode == crate::resources::LanDiscovery::Active)
-                    .service_name("miopunchv1"),
+                    .service_name("miocubev1"),
             ),
         };
         for alpn in [
@@ -1115,7 +1115,7 @@ impl NativeNetwork {
         .await
     }
 
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     pub(crate) fn test_suppress_member_direct_announcements(&mut self) {
         self.suppress_member_direct_announcements = true;
     }
@@ -1131,7 +1131,7 @@ impl NativeNetwork {
             .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
         let config = self.resource_configuration()?;
         let builder = Endpoint::builder(presets::Minimal);
-        #[cfg(feature = "miopunch-test-hooks")]
+        #[cfg(feature = "miocube-test-hooks")]
         let builder = if self.suppress_member_direct_announcements {
             builder.test_suppress_member_direct_announcements()
         } else {
@@ -1642,7 +1642,7 @@ impl StagedDirectory {
         fs::create_dir_all(parent)?;
         // Resolve once before handing ownership to the worker.
         let path = std::path::absolute(parent)?
-            .join(format!(".miopunch-{label}-{:032x}", rand::random::<u128>()));
+            .join(format!(".miocube-{label}-{:032x}", rand::random::<u128>()));
         // Only preparation runs independently. Dropping the caller detaches
         // the worker so SQLite can settle, but drops its staging result and
         // cannot publish a cancelled initialization or restore.
@@ -1817,7 +1817,7 @@ async fn prepare_node_backup(
             .map_err(|_| NodeError::InvalidData)?;
         crate::native_custody::validate(&node).map_err(|_| NodeError::InvalidData)?;
         if !restoring {
-            write_private(&staging.join("backup.version"), b"miopunch node backup 1\n")?;
+            write_private(&staging.join("backup.version"), b"miocube node backup 1\n")?;
         }
         // Every new backup copy requires its own current-peer qualification,
         // including direct open and a backup made from an unqualified import.
@@ -2022,7 +2022,7 @@ mod tests {
         use crate::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
         use crate::offline_replica::REPLICA_ALPN;
 
-        const TEST_BUSINESS: &[u8] = b"miopunch/test-business/1";
+        const TEST_BUSINESS: &[u8] = b"miocube/test-business/1";
 
         let dir = tempfile::tempdir().unwrap();
         let origin = dir.path().join("origin");

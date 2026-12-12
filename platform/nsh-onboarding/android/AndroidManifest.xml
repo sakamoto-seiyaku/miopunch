@@ -32,9 +32,9 @@
                 <data android:scheme="miocube-onboarding" android:host="invite" />
                 <data android:scheme="miocube-onboarding" android:host="pair" />
                 <data android:scheme="miocube-onboarding" android:host="guest" />
-                <data android:scheme="miopunch" android:host="invite" />
-                <data android:scheme="miopunch" android:host="pair" />
-                <data android:scheme="miopunch" android:host="guest" />
+                <data android:scheme="miocube" android:host="invite" />
+                <data android:scheme="miocube" android:host="pair" />
+                <data android:scheme="miocube" android:host="guest" />
             </intent-filter>
         </activity>
         <service android:name=".HostService" android:exported="false"

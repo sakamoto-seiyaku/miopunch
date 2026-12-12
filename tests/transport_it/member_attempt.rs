@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-const ALPN: &[u8] = b"miopunch/member-attempt-test/1";
+const ALPN: &[u8] = b"miocube/member-attempt-test/1";
 #[derive(Debug, Clone)]
 struct UnreachableGate(Arc<tokio::sync::Barrier>);
 impl EndpointAdmission for UnreachableGate {

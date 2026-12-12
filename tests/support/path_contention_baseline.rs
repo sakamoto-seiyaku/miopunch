@@ -3,8 +3,8 @@ use super::member_path_lab::{DEADLINE, FLOOR, delayed_relay, observe_stun};
 use super::{ObserveBusiness, join, rtc_without_direct_permission};
 use iroh::endpoint::{BeforeConnectOutcome, EndpointHooks};
 use iroh::{EndpointAddr, TransportAddr};
-use miopunch_native_probe::resources::{Resource, ResourceUse};
-use miopunch_native_probe::{
+use miocube_native::resources::{Resource, ResourceUse};
+use miocube_native::{
     connection_coordinator::{ACTIVE_IMPROVEMENT_ALPN, MEMBER_ALPN},
     native_network::NativeNetwork,
     network_maintenance::MaintainedNetwork,
@@ -147,7 +147,7 @@ async fn independent_originals_contend_for_node_rounds() {
 
 async fn run(independent: bool) {
     assert_eq!(
-        std::env::var("MIOPUNCH_NAT_LAB_ENHANCED_ONLY").as_deref(),
+        std::env::var("MIOCUBE_NAT_LAB_ENHANCED_ONLY").as_deref(),
         Ok("1")
     );
     tokio::time::timeout(Duration::from_secs(30), scenario(independent))

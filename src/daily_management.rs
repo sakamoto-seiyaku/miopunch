@@ -198,7 +198,7 @@ impl NativeNetwork {
         });
         let operation = action.group_action(current_access.clone());
         let bytes = p2panda_core::cbor::encode_cbor(&(
-            "miopunch/genesis-management-confirmation/1",
+            "miocube/genesis-management-confirmation/1",
             self.anchor,
             operation,
             current_access,

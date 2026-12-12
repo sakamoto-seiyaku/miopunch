@@ -120,7 +120,7 @@ await pageHideStop;
 assert.deepEqual(concurrentCalls, ['close', 'free']);
 
 // Existing origin stores are not claimed, modified or deleted.
-existingDatabases = [{ name: 'miopunch-browser-network' }];
+existingDatabases = [{ name: 'miocube-browser-network' }];
 await assert.rejects(api.claimOwnedStore(), /preexisting SDK storage/);
 assert.equal((await api.clearOwnedStore({ networkClosed: true, networkFreed: true })).required, false);
 assert.deepEqual(deletedNames, []);
@@ -133,8 +133,8 @@ assert.equal(successfulShutdown.cleanupSucceeded, true);
 const storage = successfulShutdown.storage;
 assert.equal(storage.deleted, true); assert.equal(storage.outcome, 'success');
 assert.equal(storage.exclusiveStorageLock, true);
-assert.deepEqual(deletedNames, ['miopunch-browser-network']);
-assert.deepEqual(lockNames, ['miopunch-browser-network-v1']);
+assert.deepEqual(deletedNames, ['miocube-browser-network']);
+assert.deepEqual(lockNames, ['miocube-browser-network-v1']);
 for (const outcome of ['blocked', 'error']) {
   api.resetStorage(); await api.claimOwnedStore(); deleteOutcome = outcome;
   const shutdown = await api.run({ op: 'shutdown' });

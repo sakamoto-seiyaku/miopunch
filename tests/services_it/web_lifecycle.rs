@@ -1,7 +1,7 @@
 //! Public SDK Web cancellation, close, drop and saved-identity reopen.
 //! Targets, state, bytes and local relay are created solely for this Web test.
 use crate::common::{grant_member_service, spawn_local_relay_config};
-use miopunch_native_probe::{
+use miocube_native::{
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     service_policy,
@@ -356,7 +356,7 @@ async fn owned_web_future_cancel_close_drop_and_reopen_are_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_web_socket_explicit_close_covers_outgoing_enqueue() {
-    use miopunch_native_probe::web::WebSocketMessage;
+    use miocube_native::web::WebSocketMessage;
     let temp = tempfile::tempdir().expect("owned private tempdir");
     let root = temp.path();
     let release = root.join("pressure-release");

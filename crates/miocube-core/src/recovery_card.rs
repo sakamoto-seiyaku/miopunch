@@ -10,11 +10,11 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::{encrypted_envelope, management_auth::NetworkAnchor};
 
 const PURPOSE: &str = "miocube.recovery_card.v1";
-const PAPER: &str = "miopunch-recovery:1:";
+const PAPER: &str = "miocube-recovery:1:";
 const PAYLOAD_LEN: usize = 64;
 const PAPER_BODY_LEN: usize = 86;
-const LEGACY_ENCRYPTED: &str = "miopunch-recovery-encrypted:1:";
-const LEGACY_AAD: &[u8] = b"miopunch/genesis-recovery-card/1";
+const LEGACY_ENCRYPTED: &str = "miocube-recovery-encrypted:1:";
+const LEGACY_AAD: &[u8] = b"miocube/genesis-recovery-card/1";
 const LEGACY_ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
 
 /// Explicit consent to handling the full credential as plaintext in memory

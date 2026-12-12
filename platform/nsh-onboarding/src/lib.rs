@@ -418,7 +418,7 @@ impl Ui {
                 state.administrator,
             )
         });
-        let join_link = link.starts_with("miopunch://invite/") || is_guest_link(&link);
+        let join_link = link.starts_with("miocube://invite/") || is_guest_link(&link);
         if stage == Stage::New && join_link {
             self.delivered_join_link.set(Some(link));
         } else if ready && !self.confirm_entry.get_untracked() {
@@ -1033,7 +1033,7 @@ fn normalize_link(link: &str) -> String {
             .strip_prefix("miocube-onboarding://")
             .and_then(|path| path.strip_prefix(kind))
         {
-            return format!("miopunch://{kind}{payload}");
+            return format!("miocube://{kind}{payload}");
         }
     }
     link.to_owned()
@@ -1041,9 +1041,9 @@ fn normalize_link(link: &str) -> String {
 
 fn valid_link(link: &str) -> bool {
     [
-        "miopunch://invite/",
-        "miopunch://pair/",
-        "miopunch://guest/",
+        "miocube://invite/",
+        "miocube://pair/",
+        "miocube://guest/",
     ]
     .iter()
     .any(|prefix| {
@@ -1053,7 +1053,7 @@ fn valid_link(link: &str) -> bool {
 }
 
 fn is_guest_link(link: &str) -> bool {
-    ["miopunch://guest/", "miocube-onboarding://guest/"]
+    ["miocube://guest/", "miocube-onboarding://guest/"]
         .iter()
         .any(|prefix| {
             link.trim()
@@ -1189,7 +1189,7 @@ pub fn App() -> impl IntoElement {
         loop {
             let url = next_url_scheme_open().await;
             if url.starts_with("miocube-onboarding://")
-                || url.starts_with("miopunch://")
+                || url.starts_with("miocube://")
                 || is_guest_link(&url)
             {
                 ui.load_link(&url);
@@ -1384,7 +1384,7 @@ fn default_data_dir() -> Option<PathBuf> {
 pub fn root() -> element::Root {
     element::Root::of::<App>()
         .app_id(APP_ID)
-        .url_schemes(["miocube-onboarding", "miopunch"])
+        .url_schemes(["miocube-onboarding", "miocube"])
 }
 
 #[cfg(test)]
@@ -1394,7 +1394,7 @@ mod tests {
         let root = super::root();
         let schemes = root.url_schemes_ref();
         assert!(schemes.iter().any(|scheme| scheme == "miocube-onboarding"));
-        assert!(schemes.iter().any(|scheme| scheme == "miopunch"));
+        assert!(schemes.iter().any(|scheme| scheme == "miocube"));
     }
 }
 
@@ -1469,11 +1469,11 @@ mod recovery_document {
         #[cfg(target_os = "android")]
         source_verified: bool,
         #[cfg(all(target_os = "android", feature = "host-runtime"))]
-        android_client: std::sync::Weak<miopunch_native_probe::native_client::NativeClient>,
+        android_client: std::sync::Weak<miocube_native::native_client::NativeClient>,
         #[cfg(target_os = "android")]
         registration_error: Option<String>,
         #[cfg(feature = "host-runtime")]
-        origin: miopunch_native_probe::native_client::RecoveryExportOrigin,
+        origin: miocube_native::native_client::RecoveryExportOrigin,
         pub(super) receipt: oneshot::Sender<Result<(), String>>,
     }
 
@@ -1529,7 +1529,7 @@ mod recovery_document {
         pub(super) async fn complete(
             self,
             saved: bool,
-            current: Option<&miopunch_native_probe::native_client::NativeClient>,
+            current: Option<&miocube_native::native_client::NativeClient>,
         ) {
             drop(self.source);
             let result = if !saved {
@@ -1548,7 +1548,7 @@ mod recovery_document {
         #[cfg(all(target_os = "android", feature = "host-runtime"))]
         fn current_origin(
             &self,
-        ) -> Option<std::sync::Arc<miopunch_native_probe::native_client::NativeClient>> {
+        ) -> Option<std::sync::Arc<miocube_native::native_client::NativeClient>> {
             use super::android_bridge::{AndroidHostState, android_host_state, running_client};
             let original = self.android_client.upgrade()?;
             let current = running_client()?;

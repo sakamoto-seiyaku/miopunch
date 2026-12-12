@@ -48,7 +48,7 @@ use crate::{
     socket::concurrent_read_map::{ConcurrentReadMap, ReadOnlyMap},
 };
 
-#[cfg(all(not(wasm_browser), any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(not(wasm_browser), any(test, feature = "miocube-test-hooks")))]
 pub use self::remote_state::{
     verify_additional_direct_advances_past_failing_candidate,
     verify_new_ip_path_probe_budget_covers_baseline_upgrade_delay,

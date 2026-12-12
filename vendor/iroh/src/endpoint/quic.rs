@@ -574,7 +574,7 @@ impl QuicTransportConfigBuilder {
     }
 
     /// Model a peer without QNT when a fixture supplies its only reachable UDP route.
-    #[cfg(feature = "miopunch-test-hooks")]
+    #[cfg(feature = "miocube-test-hooks")]
     #[doc(hidden)]
     pub fn test_without_nat_traversal(mut self) -> Self {
         self.0.max_remote_nat_traversal_addresses(0);

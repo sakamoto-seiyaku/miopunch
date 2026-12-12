@@ -73,7 +73,7 @@ fn main() -> std::process::ExitCode {
         options.schemes.clear();
     }
     let _companion_guard =
-        match miopunch_native_probe::windows_service::scm::try_acquire_user_companion_guard(
+        match miocube_native::windows_service::scm::try_acquire_user_companion_guard(
             &options.app_id,
         ) {
             Ok(Some(guard)) => Some(guard),
@@ -145,7 +145,7 @@ fn report_share_error(error: &str) {
 #[cfg(windows)]
 fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::process::ExitCode {
     use miocube_onboarding::launch::LaunchMode;
-    use miopunch_native_probe::windows_service::scm;
+    use miocube_native::windows_service::scm;
 
     // SCM owns durable machine logging after verifying the service directory.
     let service_config = match launch.to_service_config() {

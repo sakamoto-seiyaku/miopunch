@@ -17,16 +17,16 @@ pub enum WireError {
     PathUnavailable,
 }
 
-pub const ADMISSION_ROTATION_ALPN: &[u8] = b"miopunch/admission-rotation/1";
+pub const ADMISSION_ROTATION_ALPN: &[u8] = b"miocube/admission-rotation/1";
 /// Existing approved-material delivery exception, limited to a current
 /// durable pending grant and this root-authorized retained replacement.
-pub const ROTATION_DELIVERY_ALPN: &[u8] = b"miopunch/admission-rotation-delivery/1";
+pub const ROTATION_DELIVERY_ALPN: &[u8] = b"miocube/admission-rotation-delivery/1";
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_MEMBERS: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(15);
-pub const PROPOSAL_DOMAIN: &[u8] = b"miopunch/admission-rotation/proposal/1\0";
-pub const ACK_DOMAIN: &[u8] = b"miopunch/admission-rotation/durable-ack/1\0";
-pub const COMMIT_DOMAIN: &[u8] = b"miopunch/admission-rotation/commit/1\0";
+pub const PROPOSAL_DOMAIN: &[u8] = b"miocube/admission-rotation/proposal/1\0";
+pub const ACK_DOMAIN: &[u8] = b"miocube/admission-rotation/durable-ack/1\0";
+pub const COMMIT_DOMAIN: &[u8] = b"miocube/admission-rotation/commit/1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationStage {

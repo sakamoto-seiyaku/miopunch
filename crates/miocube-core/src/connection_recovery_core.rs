@@ -99,12 +99,12 @@ async fn recv_message<T: serde::de::DeserializeOwned>(exchange: &ControlExchange
     .map_err(io::Error::other)
 }
 
-pub const CONNECTION_RECOVERY_ALPN: &[u8] = b"miopunch/connection-path-recovery/1";
+pub const CONNECTION_RECOVERY_ALPN: &[u8] = b"miocube/connection-path-recovery/1";
 pub const MAX_MESSAGE: usize = 4096;
 pub(crate) const MAX_CANDIDATES: usize = 8;
 pub(crate) const MAX_ROUND_CANDIDATES: usize = 64;
 pub const REPAIR_TIMEOUT: Duration = Duration::from_secs(3);
-const BINDING_LABEL: &[u8] = b"miopunch-existing-connection-path-recovery/1";
+const BINDING_LABEL: &[u8] = b"miocube-existing-connection-path-recovery/1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionPathRecoveryError {

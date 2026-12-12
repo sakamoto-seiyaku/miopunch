@@ -14,7 +14,7 @@ function deferred() {
 // Ordinary owned filesystem capability adapter for the exported sink seam.
 // No browser prototypes, production globals or process methods are replaced.
 async function storage(afterMove = async () => {}, destinationMode = 0o600) {
-    const directory = await mkdtemp(join(tmpdir(), 'miopunch-js-storage-'));
+    const directory = await mkdtemp(join(tmpdir(), 'miocube-js-storage-'));
     const temporary = '.partial-file';
     const savedName = 'saved-file';
     let handle = await open(join(directory, temporary), 'wx', 0o600);

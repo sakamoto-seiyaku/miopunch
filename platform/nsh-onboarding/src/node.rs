@@ -18,9 +18,9 @@ use miocube_types::{
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{NetworkId as NetworkAnchor, NodeId as EndpointId};
 #[cfg(all(feature = "host-runtime", any(not(target_os = "android"), test)))]
-use miopunch_native_probe::windows_service::user_bridge::UserControlClient;
+use miocube_native::windows_service::user_bridge::UserControlClient;
 #[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
-use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
+use miocube_native::{management_auth::NetworkAnchor, native_client::EndpointId};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -142,7 +142,7 @@ impl Default for WorkerOptions {
 #[cfg(feature = "host-runtime")]
 impl WorkerOptions {
     pub fn from_service_config(
-        config: &miopunch_native_probe::windows_service::config::ServiceConfig,
+        config: &miocube_native::windows_service::config::ServiceConfig,
         standalone_only: bool,
     ) -> Self {
         Self {
@@ -491,14 +491,14 @@ pub enum RecoveryCardSource {
 pub struct PreparedRecoveryFile {
     pub ciphertext: String,
     #[cfg(all(target_os = "android", feature = "host-runtime"))]
-    pub(crate) android_client: std::sync::Weak<miopunch_native_probe::native_client::NativeClient>,
+    pub(crate) android_client: std::sync::Weak<miocube_native::native_client::NativeClient>,
     #[cfg(feature = "host-runtime")]
     pub origin: RecoveryFileOrigin,
 }
 
 #[cfg(feature = "host-runtime")]
 pub enum RecoveryFileOrigin {
-    Standalone(miopunch_native_probe::native_client::RecoveryExportOrigin),
+    Standalone(miocube_native::native_client::RecoveryExportOrigin),
     #[cfg(any(not(target_os = "android"), test))]
     Service {
         connection: std::sync::Weak<UserControlClient>,

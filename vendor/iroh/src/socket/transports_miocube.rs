@@ -157,7 +157,7 @@ impl TransportsSender {
         self.ip.pool.clone()
     }
 
-    #[cfg(all(not(wasm_browser), feature = "miopunch-test-hooks"))]
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
     pub(crate) fn test_force_ttl_unavailable(&mut self) {
         self.ip.pool.test_force_ttl_unavailable();
         for sender in self.ip.v4_iter_mut() {
@@ -605,7 +605,7 @@ impl Sender {
         if let FourTuple::Ip { remote, local } = &network_path
             && remote.is_ipv6()
             && let Poll::Ready(result) = &sent
-            && std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+            && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
         {
             eprintln!(
                 "PEER_IPV6 transport-submit target={remote} source={local:?} socket={local_socket:?} bytes={} result={result:?}",

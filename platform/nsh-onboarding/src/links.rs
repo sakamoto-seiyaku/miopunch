@@ -30,12 +30,12 @@ use std::{
 };
 
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
-use miopunch_native_probe::native_client::{
+use miocube_native::native_client::{
     LinkLog, LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample,
     LinkThroughputStopReason,
 };
 #[cfg(feature = "host-runtime")]
-use miopunch_native_probe::{
+use miocube_native::{
     management_auth::NetworkAnchor,
     native_client::{
         EndpointId, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks, MemberPing,
@@ -1570,7 +1570,7 @@ fn milliseconds(duration: Duration) -> String {
 #[cfg(all(test, feature = "host-runtime"))]
 pub(crate) mod tests {
     use super::*;
-    use miopunch_native_probe::native_client::{
+    use miocube_native::native_client::{
         MemberLinkSession, MemberPathQuality, MemberPingFailure,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1937,10 +1937,10 @@ pub(crate) mod tests {
         let ping = make_ping_err(
             network,
             7,
-            "dial failed token: spaced_secret Authorization: Bearer shorttok miopunch://invite/LEAK",
+            "dial failed token: spaced_secret Authorization: Bearer shorttok miocube://invite/LEAK",
         );
         let rendered = ping_message(&ping);
-        for forbidden in ["spaced_secret", "shorttok", "LEAK", "miopunch://invite/"] {
+        for forbidden in ["spaced_secret", "shorttok", "LEAK", "miocube://invite/"] {
             assert!(
                 !rendered.contains(forbidden),
                 "secret `{forbidden}` leaked in `{rendered}`"
@@ -2109,7 +2109,7 @@ pub(crate) mod tests {
 
     #[test]
     fn path_label_displays_three_tier_address_scope() {
-        use miopunch_native_probe::AddressScope;
+        use miocube_native::AddressScope;
 
         let make = |address_scope| MemberLinkPath {
             id: "p".into(),

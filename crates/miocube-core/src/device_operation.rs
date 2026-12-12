@@ -21,9 +21,9 @@ use crate::{
     service_protocol::ManagementRecords,
 };
 
-pub const DEVICE_ALPN: &[u8] = b"miopunch/device-management/1";
+pub const DEVICE_ALPN: &[u8] = b"miocube/device-management/1";
 /// A result-only scope remains usable after the initiator's own departure.
-pub const DEVICE_RESULT_ALPN: &[u8] = b"miopunch/device-result/1";
+pub const DEVICE_RESULT_ALPN: &[u8] = b"miocube/device-result/1";
 pub const MAX_OPERATIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -354,7 +354,7 @@ impl DeviceApproval {
 }
 
 fn approval_statement(operation: &DeviceOperation, record: &[u8]) -> io::Result<Vec<u8>> {
-    let mut statement = b"miopunch/device-operation-approval/1\0".to_vec();
+    let mut statement = b"miocube/device-operation-approval/1\0".to_vec();
     statement.extend(serde_json::to_vec(&(operation, record))?);
     Ok(statement)
 }

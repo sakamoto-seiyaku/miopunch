@@ -5,7 +5,7 @@ mod admitted_ip;
 
 use futures_util::future::poll_fn;
 use iroh::{Endpoint, EndpointAddr, TransportAddr, endpoint::presets};
-use miopunch_native_probe::{
+use miocube_native::{
     rtc_association::RtcDeadline,
     rtc_transport::{RtcDatagramIo, RtcTransport, TRANSPORT_ID},
 };
@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const ALPN: &[u8] = b"miopunch/rtc-release-renewal-test/1";
+const ALPN: &[u8] = b"miocube/rtc-release-renewal-test/1";
 
 async fn endpoint(transport: &RtcTransport) -> iroh::endpoint::RestrictedEndpoint {
     Endpoint::builder(presets::Minimal)

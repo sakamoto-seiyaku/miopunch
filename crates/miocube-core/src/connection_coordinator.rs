@@ -22,15 +22,15 @@ pub mod connection_diagnostic;
 use connection_diagnostic::AttemptLog;
 use serde_json::{Value, json};
 
-pub const MEMBER_ALPN: &[u8] = b"miopunch/session/member/1";
-pub const ADMISSION_REQUEST_ALPN: &[u8] = b"miopunch/session/admission/1";
-pub const PRECODE_REQUEST_ALPN: &[u8] = b"miopunch/session/precode/1";
-pub const ADMISSION_RECEIPT_ALPN: &[u8] = b"miopunch/session/admission-receipt/1";
+pub const MEMBER_ALPN: &[u8] = b"miocube/session/member/1";
+pub const ADMISSION_REQUEST_ALPN: &[u8] = b"miocube/session/admission/1";
+pub const PRECODE_REQUEST_ALPN: &[u8] = b"miocube/session/precode/1";
+pub const ADMISSION_RECEIPT_ALPN: &[u8] = b"miocube/session/admission-receipt/1";
 /// Restricted control for improvement or repair of an already living ordinary
 /// member session. Both operations use the same binding/probe/commit exchange;
 /// this control session never returns an ordinary handle.
-pub const ACTIVE_IMPROVEMENT_ALPN: &[u8] = b"miopunch/session/improve/1";
-pub const REPLICA_ALPN: &[u8] = b"miopunch/session/replica/1";
+pub const ACTIVE_IMPROVEMENT_ALPN: &[u8] = b"miocube/session/improve/1";
+pub const REPLICA_ALPN: &[u8] = b"miocube/session/replica/1";
 const FRAME_LEN: usize = 28;
 pub const UDP: u8 = 1;
 pub const TCP: u8 = 2;
@@ -356,7 +356,7 @@ pub trait MemberPathAdapter<C: AuthenticatedControl + ?Sized = Connection> {
     /// Default adapters introduce no hold and no change to the wire protocol.
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     fn after_actual_ready_input_fixture<'a>(
@@ -2173,7 +2173,7 @@ async fn prepare_control_hello(
     }
     .validate(role.opposite())?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"miopunch/unified-attempt/1");
+    hasher.update(b"miocube/unified-attempt/1");
     if role == AttemptRole::Initiator {
         hasher.update(&nonce);
         hasher.update(&peer[12..]);
@@ -2711,7 +2711,7 @@ fn decode_active_hello(frame: &[u8]) -> io::Result<ActiveHello> {
 
 #[cfg(all(
     feature = "rtc-probe",
-    any(test, feature = "miopunch-test-hooks"),
+    any(test, feature = "miocube-test-hooks"),
     not(target_arch = "wasm32")
 ))]
 fn observe_actual_active_frame(
@@ -2749,7 +2749,7 @@ async fn write_active_frame(
     frame[22..].copy_from_slice(&watermark.to_be_bytes());
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     observe_actual_active_frame(
@@ -2768,7 +2768,7 @@ async fn write_active_frame(
     .await?;
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     observe_actual_active_frame(
@@ -2800,7 +2800,7 @@ async fn read_active_frame<C: AuthenticatedControl + ?Sized, A: MemberPathAdapte
     }
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     if expected_kind == ACTIVE_READY_KIND {
@@ -2816,7 +2816,7 @@ async fn read_active_frame<C: AuthenticatedControl + ?Sized, A: MemberPathAdapte
     }
     #[cfg(all(
         feature = "rtc-probe",
-        any(test, feature = "miopunch-test-hooks"),
+        any(test, feature = "miocube-test-hooks"),
         not(target_arch = "wasm32")
     ))]
     observe_actual_active_frame(
@@ -2954,7 +2954,7 @@ async fn active_session<C: AuthenticatedControl + Clone, A: MemberPathAdapter<C>
     }
     .validate(peer_hello.role)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"miopunch/active-improvement/1");
+    hasher.update(b"miocube/active-improvement/1");
     if role == AttemptRole::Initiator {
         hasher.update(&local.nonce);
         hasher.update(&peer_hello.nonce);
@@ -3262,7 +3262,7 @@ pub async fn improve_existing<E: ActiveEndpoint, A: MemberPathAdapter<E::Session
 
 /// Fault fixture using the real active hello framing on an authenticated C.
 /// A deliberately different original exporter must fail before candidate setup.
-#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
 pub async fn wrong_active_binding_fixture(
     original: &Connection,
     control: &(impl AuthenticatedControl + ?Sized),

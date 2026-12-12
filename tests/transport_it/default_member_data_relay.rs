@@ -1,7 +1,7 @@
 #![cfg(feature = "nat-lab-test-hooks")]
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr, endpoint::MemberConnection};
-use miopunch_native_probe::{
+use miocube_native::{
     desktop_stream::{
         Codec, ConnectionTelemetry, DesktopStreamHost, Frame, HostSession, MaxBitrate,
         StreamSettings, TargetFps, effective_ceiling_kbps,
@@ -147,7 +147,7 @@ async fn prepare(relay: Option<&iroh::RelayUrl>) -> Members {
             let outer = client.test_member_connection(id_c).await.unwrap();
             assert!(
                 matches!(outer.initial_data_path(), TransportAddr::Custom(address)
-                if address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
+                if address.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
             );
         }
     }
@@ -229,8 +229,8 @@ async fn cold(members: &Members) -> MemberConnection {
     assert_eq!(outgoing.remote_id(), *id_b);
     assert_eq!(incoming.remote_id(), *id_a);
     assert_eq!(
-        miopunch_native_probe::native_network::member_fusion_attempt_id(&outgoing).unwrap(),
-        miopunch_native_probe::native_network::member_fusion_attempt_id(&incoming).unwrap(),
+        miocube_native::native_network::member_fusion_attempt_id(&outgoing).unwrap(),
+        miocube_native::native_network::member_fusion_attempt_id(&incoming).unwrap(),
     );
     outgoing
 }
@@ -354,7 +354,7 @@ async fn first_business_uses_only_existing_outer_member_sessions() {
         .expect("sole MID1 path is withdrawn");
     assert!(a_c.close_reason().is_none());
     assert!(b_c.close_reason().is_none());
-    let config = miopunch_native_probe::resources::ResourceConfig::load(
+    let config = miocube_native::resources::ResourceConfig::load(
         &members._directory.path().join("c/resources.json"),
     )
     .unwrap();
@@ -463,7 +463,7 @@ async fn warm_member_relay_can_be_withdrawn_without_losing_an_iroh_session() {
     a.set_member_data_relay_enabled(false).await.unwrap();
     timeout(Duration::from_secs(6), async {
         while original.paths().iter().any(|path| matches!(path.remote_addr(),
-            TransportAddr::Custom(address) if address.id() == miopunch_native_probe::member_transport::DATA_TRANSPORT_ID))
+            TransportAddr::Custom(address) if address.id() == miocube_native::member_transport::DATA_TRANSPORT_ID))
         {
             sleep(Duration::from_millis(25)).await;
         }

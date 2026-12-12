@@ -5,7 +5,7 @@ use iroh::{
     endpoint::{ObservationDialAddresses, ObservationFamily, presets},
 };
 use iroh_relay::RelayQuicConfig;
-use miopunch_native_probe::{
+use miocube_native::{
     native_network::NativeNetwork,
     resources::{Resource, ResourceUse},
 };

@@ -8,7 +8,7 @@ use crate::{
 use iroh::TransportAddr;
 use std::{net::SocketAddr, time::Duration};
 
-pub const RECOVERY_REPLICA_ALPN: &[u8] = b"miopunch/recovery-replica/1";
+pub const RECOVERY_REPLICA_ALPN: &[u8] = b"miocube/recovery-replica/1";
 const PATH_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) async fn commit_ip(
