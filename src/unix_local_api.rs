@@ -1419,50 +1419,163 @@ mod tests {
             daemon.await.unwrap().unwrap();
             assert_startup(&data, &profile, LocalApiStage::Down).await;
             assert_eq!(fs::read(&marker).unwrap(), pause);
+
+            // No archive was delivered. A fresh daemon can inspect and
+            // explicitly abort this package without opening its identity.
+            use miocube_types::host_ipc::{
+                LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
+                LocalApiReplacementStatus as Status,
+            };
+            let shutdown = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+            let mut caller = wait_for_socket(&config.socket_path).await;
+            let admin = |action| LocalApiRequest::AdminAction { action };
+            let LocalApiResponse::AdminAction {
+                result:
+                    ResultDto::ReplacementStatus {
+                        replacement: Status::SourcePaused { package_id },
+                    },
+            } = connect_and_call(&mut caller, admin(Action::ReplacementStatus))
+                .await
+                .unwrap()
+            else {
+                panic!("expected the original paused package")
+            };
+            let abort = Action::AbortReplacement {
+                package_id,
+                target_not_activated: true,
+            };
+            assert!(matches!(
+                connect_and_call(&mut caller, admin(abort)).await.unwrap(),
+                LocalApiResponse::AdminAction {
+                    result: ResultDto::ReplacementStatus {
+                        replacement: Status::None
+                    }
+                }
+            ));
+            assert_stage(&mut caller, LocalApiStage::Down).await;
+            assert!(!marker.exists());
+            assert!(profile.join("node.key").is_file());
+            shutdown.cancel();
+            daemon.await.unwrap().unwrap();
         }
     }
 
     #[tokio::test]
     async fn only_a_committed_switch_selects_the_paused_target() {
+        use crate::{
+            manual_admission::AdmissionStage, native_client::SourceExit,
+            native_node_replacement::PauseRejected,
+        };
+
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         fs::create_dir(&data).unwrap();
         let profile = data.join("node");
         let mover = ready_node(&profile).await;
         let destination = ready_node(&temp.path().join("destination")).await;
-        let expiry = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
-        let invite = destination.issue_precode(expiry, Some(1)).await.unwrap();
-        mover.begin_network_migration(&invite).await.unwrap();
-        timeout(Duration::from_secs(20), async {
-            while !mover.migration_progress().is_some_and(|p| p.switched) {
+        let expiry = crate::service_policy::now() + 3600;
+        // The destination cannot acknowledge a departure from the old network.
+        let code = mover.issue_precode(expiry, Some(1)).await.unwrap();
+        let peer = NativeClient::join_with_resources(
+            temp.path().join("source-peer"),
+            &code,
+            Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig::load(&profile.join("resources.json")).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.request_admission(&code).await.unwrap(),
+            AdmissionStage::Complete
+        );
+        mover.ping(peer.address()).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !profile.join("member.contacts.json").try_exists().unwrap() {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
+        .expect("old member contact was not saved");
+
+        let invite = destination.issue_precode(expiry, Some(1)).await.unwrap();
+        let mut changes = mover.state_changes();
+        mover.begin_network_migration(&invite).await.unwrap();
+        timeout(Duration::from_secs(20), async {
+            while !mover.migration_progress().is_some_and(|p| p.switched) {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
         .unwrap();
+        assert_eq!(
+            mover.migration_progress().unwrap().source_exit,
+            SourceExit::GenesisConfirmationRequired
+        );
+        let backup = temp.path().join("backup");
+        let error = mover
+            .prepare_node_replacement(&backup, "test-passphrase")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<PauseRejected>(),
+            Some(PauseRejected::Migration)
+        ));
+        assert!(!backup.exists());
+        let marker = profile.join("migration-target/replacement.source");
+        assert!(!marker.exists());
+
+        // Keep the stopped source before its signed Leave. Removing the switch
+        // alone after delivery would reopen a removed member, not a running one.
+        let pending_data = temp.path().join("pending");
+        let pending = pending_data.join("node");
+        fs::create_dir_all(&pending).unwrap();
+        for entry in fs::read_dir(&profile).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() && entry.file_name() != "migration.switched" {
+                fs::copy(entry.path(), pending.join(entry.file_name())).unwrap();
+            }
+        }
+
+        let mover = NativeClient::open(&profile, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let mut changes = mover.state_changes();
+        let confirmed = mover.confirm_migration_source_exit(None).await.unwrap();
+        let SourceExit::PendingDelivery { record } = confirmed.source_exit else {
+            panic!("expected a signed departure: {confirmed:?}");
+        };
+        let receipt = SourceExit::Delivered {
+            record,
+            recipient: peer.status().await.node.node_id,
+        };
+        timeout(Duration::from_secs(20), async {
+            while mover.migration_progress().unwrap().source_exit != receipt {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("old member did not acknowledge source exit");
+        peer.close().await.unwrap();
         mover
-            .prepare_node_replacement(temp.path().join("backup"), "test-passphrase")
+            .prepare_node_replacement(&backup, "test-passphrase")
             .await
             .unwrap();
         destination.close().await.unwrap();
-        let marker = profile.join("migration-target/replacement.source");
         let pause = fs::read(&marker).unwrap();
         assert!(!profile.join("replacement.source").exists());
         assert_startup(&data, &profile, LocalApiStage::Down).await;
 
         // A prepared target alone must neither suppress the original runtime
         // nor be activated by its resumed migration worker while paused.
-        let switched = profile.join("migration.switched");
-        fs::remove_file(&switched).unwrap();
-        assert_startup(&data, &profile, LocalApiStage::Running).await;
-        assert!(!switched.exists());
+        let target = profile.join("migration-target");
+        let pending_target = pending.join("migration-target");
+        fs::rename(&target, &pending_target).unwrap();
+        assert_startup(&pending_data, &pending, LocalApiStage::Running).await;
+        assert!(!pending.join("migration.switched").exists());
+        fs::rename(&pending_target, &target).unwrap();
         assert_eq!(fs::read(&marker).unwrap(), pause);
 
-        fs::write(&switched, b"1").unwrap();
         fs::remove_file(&marker).unwrap();
         symlink("missing", &marker).unwrap();
         assert_startup_error(&data, "unsafe marker").await;
@@ -1686,6 +1799,100 @@ mod tests {
     }
 }
 
+const SYSTEM: &str = "/run/miocube/localapi.sock";
+
+pub fn runtime_socket() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("miocube/localapi.sock"))
+}
+
+pub fn user_data_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|dir| dir.join(".local/share/miocube"))
+}
+
+pub fn candidates() -> Vec<PathBuf> {
+    runtime_socket()
+        .into_iter()
+        .chain([PathBuf::from(SYSTEM)])
+        .chain(user_data_dir().map(|dir| default_socket_path(&dir)))
+        .collect()
+}
+
+/// One endpoint selection. Taking a dedicated stream preserves the address,
+/// never the socket. An interrupted exchange drops its socket before reuse.
+pub struct UnixSession {
+    path: PathBuf,
+    stream: Option<UnixStream>,
+}
+
+impl UnixSession {
+    pub async fn connect(explicit: Option<&Path>) -> io::Result<Self> {
+        Self::search(explicit)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no LocalAPI listener found"))
+    }
+
+    async fn search(explicit: Option<&Path>) -> io::Result<Option<Self>> {
+        let paths = explicit
+            .map(|p| vec![p.to_owned()])
+            .unwrap_or_else(candidates);
+        let mut stale = false;
+        for path in paths {
+            match timeout(Duration::from_secs(2), connect_unix_socket(&path)).await? {
+                Ok(stream) => {
+                    return Ok(Some(Self {
+                        path,
+                        stream: Some(stream),
+                    }));
+                }
+                Err(e)
+                    if explicit.is_none()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                {
+                    stale |= e.kind() == io::ErrorKind::ConnectionRefused
+                        || fs::symlink_metadata(&path).is_ok();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if stale {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "managed daemon unavailable",
+            ));
+        }
+        Ok(None)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub async fn stream(&mut self) -> io::Result<UnixStream> {
+        match self.stream.take() {
+            Some(stream) => Ok(stream),
+            None => connect_unix_socket(&self.path).await,
+        }
+    }
+
+    /// The callback owns event handling. Return Ok only after the complete
+    /// response; an error or cancellation never replays the operation.
+    pub async fn control<T, E: From<io::Error>>(
+        &mut self,
+        exchange: impl AsyncFnOnce(&mut UnixStream) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut stream = self.stream().await?;
+        let result = exchange(&mut stream).await?;
+        self.stream = Some(stream);
+        Ok(result)
+    }
+}
+
 /// Linux desktop adapter over the same authenticated MCIP connection as the CLI.
 /// No shared profile reads, second controller or Windows UserControl passthrough.
 #[cfg(target_os = "linux")]
@@ -1693,17 +1900,18 @@ pub mod companion {
     use super::*;
     use crate::local_api::connect_and_call;
     use miocube_types::host_ipc::{
-        FileTaskStatusDto, LocalApiForwardEntryDto, LocalApiPeerDto, LocalApiRequest as Request,
+        FileTaskStatusDto, LocalApiForwardEntryDto, LocalApiRequest as Request,
         LocalApiResponse as Response, LocalApiStage, LocalApiStatusDto,
     };
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    const SYSTEM: &str = "/run/miocube/localapi.sock";
+    pub use super::candidates;
 
     #[derive(Debug)]
     pub struct Snapshot {
         pub status: LocalApiStatusDto,
-        pub peers: Vec<LocalApiPeerDto>,
+        /// The daemon projects the role, devices and permitted requests together.
+        pub membership: Option<miocube_core::membership_view::HostMembership>,
         pub virtual_network: Option<miocube_types::virtual_network::VirtualNetworkStatusDto>,
         /// None is redacted or offline, not an empty task list.
         pub files: Option<Vec<FileTaskStatusDto>>,
@@ -1711,22 +1919,9 @@ pub mod companion {
     }
 
     pub struct Connection {
-        path: PathBuf,
-        stream: Option<UnixStream>,
-    }
-
-    pub fn candidates() -> Vec<PathBuf> {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join("miocube/localapi.sock"))
-            .into_iter()
-            .chain([PathBuf::from(SYSTEM)])
-            .chain(
-                std::env::home_dir()
-                    .map(|dir| default_socket_path(&dir.join(".local/share/miocube"))),
-            )
-            .collect()
+        session: UnixSession,
+        lifetime: CancellationToken,
+        lease: Option<tokio_util::sync::DropGuard>,
     }
 
     fn service_uid() -> io::Result<u32> {
@@ -1786,38 +1981,22 @@ pub mod companion {
     /// The caller must remember the selected path. Only an initial, implicit
     /// search may return None. A stopped service is not permission to initialize.
     pub async fn discover(explicit: Option<&Path>) -> io::Result<Option<(Connection, Snapshot)>> {
-        let paths = explicit
-            .map(|path| vec![path.to_owned()])
-            .unwrap_or_else(candidates);
-        let mut stale = false;
-        for path in paths {
-            let stream = match timeout(Duration::from_secs(2), connect_unix_socket(&path)).await? {
-                Ok(s) => s,
-                Err(e)
-                    if explicit.is_none()
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                        ) =>
-                {
-                    stale |= e.kind() == io::ErrorKind::ConnectionRefused
-                        || fs::symlink_metadata(&path).is_ok();
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let cred = stream.peer_cred()?;
+        if let Some(session) = UnixSession::search(explicit).await? {
+            let cred = session.stream.as_ref().ok_or_else(denied)?.peer_cred()?;
             if cred.pid().is_none() {
                 return Err(denied());
             }
-            verify(&path, cred.uid())?;
+            verify(session.path(), cred.uid())?;
+            let lifetime = CancellationToken::new();
             let mut connection = Connection {
-                path,
-                stream: Some(stream),
+                session,
+                lease: Some(lifetime.clone().drop_guard()),
+                lifetime,
             };
             let snapshot = connection.snapshot().await?;
             return Ok(Some((connection, snapshot)));
         }
+        let mut stale = false;
         let mut units: Vec<_> = [
             "/etc/systemd/system",
             "/run/systemd/system",
@@ -1872,23 +2051,43 @@ pub mod companion {
             crate::native_notifications::NotificationBridgeHandle,
             tokio::sync::mpsc::Sender<()>,
         )> {
-            let peer = self.stream.as_ref().ok_or_else(denied)?.peer_cred()?;
+            let peer = self
+                .session
+                .stream
+                .as_ref()
+                .ok_or_else(denied)?
+                .peer_cred()?;
             timeout(Duration::from_secs(5), async {
-                let stream = connect_unix_socket(&self.path).await?;
+                let stream = connect_unix_socket(self.path()).await?;
                 let cred = stream.peer_cred()?;
                 if cred.uid() != peer.uid() || cred.pid().is_none() || cred.pid() != peer.pid() {
                     return Err(denied());
                 }
-                verify(&self.path, cred.uid())?;
-                private_notifications::connect(stream, caps).await
+                verify(self.path(), cred.uid())?;
+                private_notifications::connect(stream, caps, self.lifetime.clone()).await
             })
             .await?
         }
 
         pub fn path(&self) -> &Path {
-            &self.path
+            self.session.path()
         }
 
+        // A cancelled read retires the graphical subscription as well. Unlike
+        // CLI streams, this adapter must repeat peer verification on reconnect.
+        async fn exchange<T>(
+            &mut self,
+            rpc: impl AsyncFnOnce(&mut UnixStream) -> io::Result<T>,
+        ) -> io::Result<T> {
+            let lease = self.lease.take().ok_or(io::ErrorKind::NotConnected)?;
+            let result = timeout(Duration::from_secs(15), self.session.control(rpc)).await??;
+            self.lease = Some(lease);
+            Ok(result)
+        }
+
+        /// Race this wait against desktop exit. Dropping a pending call retires
+        /// this connection and its notification lease, not the daemon or a
+        /// mutation it may already have accepted. Never replay on reconnect.
         pub async fn call(&mut self, request: Request) -> io::Result<Response> {
             if matches!(
                 &request,
@@ -1902,16 +2101,12 @@ pub mod companion {
                     "dedicated stream required",
                 ));
             }
-            // Cancellation or partial frames permanently poison this connection.
-            let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
-            let response = timeout(
-                Duration::from_secs(15),
-                connect_and_call(&mut stream, request),
-            )
-            .await?
-            .map_err(|e| io::Error::other(e.to_string()))?;
-            self.stream = Some(stream);
-            Ok(response)
+            self.exchange(async move |stream| {
+                connect_and_call(stream, request)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+            .await
         }
 
         pub async fn snapshot(&mut self) -> io::Result<Snapshot> {
@@ -1928,18 +2123,14 @@ pub mod companion {
             use crate::local_api::UnixRead;
             use crate::local_frame::{WRITE_TIMEOUT, write_json_frame_with_timeout};
 
-            // Do not return a cancelled or partially consumed stream to the pool.
-            let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
-            let view = timeout(Duration::from_secs(15), async {
+            self.exchange(async move |stream| {
                 let request = UnixRead::UnixSnapshot { wait_for_change };
-                write_json_frame_with_timeout(&mut stream, &request, WRITE_TIMEOUT)
+                write_json_frame_with_timeout(stream, &request, WRITE_TIMEOUT)
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                read_snapshot(&mut stream).await
+                read_snapshot(stream).await
             })
-            .await??;
-            self.stream = Some(stream);
-            Ok(view)
+            .await
         }
     }
 
@@ -1957,7 +2148,7 @@ pub mod companion {
         }
         let mut view = Snapshot {
             status,
-            peers: Vec::new(),
+            membership: None,
             virtual_network: None,
             files: None,
             forwards: None,
@@ -1965,10 +2156,13 @@ pub mod companion {
         if view.status.stage != LocalApiStage::Running {
             return Ok(view);
         }
-        let Response::Peers { peers } = section(stream).await? else {
+        let (kind, bytes) = crate::local_frame::read_raw_frame(stream)
+            .await
+            .map_err(|_| invalid())?;
+        if kind != crate::local_frame::FrameKind::ControlJson || view.status.run_id.is_none() {
             return Err(invalid());
-        };
-        view.peers = peers;
+        }
+        view.membership = Some(serde_json::from_slice(&bytes).map_err(|_| invalid())?);
         let Response::VirtualNetworkStatus { status } = section(stream).await? else {
             return Err(invalid());
         };
@@ -1989,6 +2183,138 @@ pub mod companion {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn cancelled_control_discards_partial_reply_and_keeps_only_the_address() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("selected.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            assert!(
+                UnixSession::connect(Some(&temp.path().join("missing.sock")))
+                    .await
+                    .is_err()
+            );
+            let mut session = UnixSession::connect(Some(&socket)).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(b"M").await.unwrap();
+            {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let read = session.control(async move |stream| {
+                    assert_eq!(stream.read_u8().await?, b'M');
+                    started.send(()).unwrap();
+                    stream.read_u8().await
+                });
+                tokio::select! {
+                    _ = ready => {}
+                    result = read => panic!("unexpected second byte: {result:?}"),
+                }
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            let exclusive = session.stream().await.unwrap();
+            let (mut dedicated, _) = listener.accept().await.unwrap();
+            drop(exclusive);
+            assert_eq!(dedicated.read(&mut [0]).await.unwrap(), 0);
+            let again = session.stream().await.unwrap();
+            let (mut selected, _) = listener.accept().await.unwrap();
+            assert_eq!(session.path(), socket);
+            drop(again);
+            assert_eq!(selected.read(&mut [0]).await.unwrap(), 0);
+        }
+
+        #[tokio::test]
+        async fn exit_during_netcheck_retires_the_private_lease_before_any_reply() {
+            use crate::local_frame::read_raw_frame;
+            use miocube_types::host_ipc::LocalApiEnvelope;
+            use tokio::io::AsyncReadExt;
+
+            let (socket, mut daemon) = UnixStream::pair().unwrap();
+            let lifetime = CancellationToken::new();
+            let mut connection = Connection {
+                session: UnixSession {
+                    path: "/unused".into(),
+                    stream: Some(socket),
+                },
+                lease: Some(lifetime.clone().drop_guard()),
+                lifetime: lifetime.clone(),
+            };
+            tokio::select! {
+                reply = connection.call(Request::Netcheck) => panic!("unexpected reply: {reply:?}"),
+                received = read_raw_frame(&mut daemon) => {
+                    let (_, bytes) = received.unwrap();
+                    let envelope: LocalApiEnvelope = serde_json::from_slice(&bytes).unwrap();
+                    assert!(matches!(envelope.request, Request::Netcheck));
+                }
+            }
+            assert!(lifetime.is_cancelled());
+            assert_eq!(daemon.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(
+                connection.snapshot().await.unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+        }
+
+        #[tokio::test]
+        async fn daemon_projects_the_admin_and_pending_pair_from_the_same_revision() {
+            use crate::manual_admission::AdmissionRequest;
+            use p2panda_core::SigningKey;
+
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path().join("data");
+            let client = crate::unix_local_api::tests::ready_node(&data_dir).await;
+            let applicant = SigningKey::generate();
+            let request = AdmissionRequest {
+                applicant: applicant.verifying_key(),
+                request_id: [0x23; 16],
+            };
+            {
+                let runtime = client.runtime();
+                let mut node = runtime.node.lock().await;
+                node.update_device_names(|names| names.set_local(&applicant, "Laptop"))
+                    .unwrap();
+                node.store.record_admission_request(&request).await.unwrap();
+            }
+            client.close().await.unwrap();
+            let socket = temp.path().join("run/api.sock");
+            let config = UnixDaemonConfig {
+                data_dir,
+                socket_path: socket.clone(),
+                operator_uid: None,
+            };
+            let stop = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config, stop.clone()));
+            drop(wait_for_socket(&socket).await);
+            let (mut ui, snapshot) = discover(Some(&socket)).await.unwrap().unwrap();
+            let membership = snapshot.membership.unwrap();
+            assert!(membership.administrator);
+            assert!(membership.devices.iter().any(|device| device.current));
+            let Response::Requests { requests } = ui.call(Request::ListRequests).await.unwrap()
+            else {
+                panic!("missing pending ledger")
+            };
+            assert_eq!(requests, membership.requests);
+            assert_eq!(requests.len(), 1);
+            let row = &requests[0];
+            assert_eq!(row.name.as_deref(), Some("Laptop"));
+            assert_eq!(row.applicant, request.applicant.to_string());
+            assert_eq!(row.id, "23".repeat(16));
+            assert!(matches!(
+                ui.call(Request::ApproveRequest {
+                    applicant: row.applicant.clone(),
+                    request_id: row.id.clone(),
+                })
+                .await
+                .unwrap(),
+                Response::Ok
+            ));
+            let next = ui.snapshot().await.unwrap().membership.unwrap();
+            assert!(next.requests.is_empty());
+            assert_ne!(next.cursor, membership.cursor);
+            assert!(next.devices.iter().any(|device| device.id == row.applicant));
+            stop.cancel();
+            daemon.await.unwrap().unwrap();
+        }
 
         #[tokio::test]
         async fn pinned_daemon_does_not_fall_back_on_disconnect() {
@@ -2032,6 +2358,17 @@ pub mod companion {
                 panic!()
             };
             assert_eq!(active.status.node_id, snapshot.node_id);
+            assert_eq!(active.status.run_id, snapshot.run_id);
+            assert!(active.status.run_id.is_some());
+            for command in [Request::Down, Request::Up] {
+                assert!(matches!(
+                    connect_and_call(&mut other, command).await.unwrap(),
+                    Response::Ok
+                ));
+            }
+            let restarted = client.snapshot().await.unwrap();
+            assert_eq!(restarted.status.node_id, active.status.node_id);
+            assert_ne!(restarted.status.run_id, active.status.run_id);
             drop(other);
             stop.cancel();
             task.await.unwrap().unwrap();
@@ -2219,6 +2556,7 @@ mod private_notifications {
     pub(super) async fn connect(
         mut stream: UnixStream,
         caps: Capabilities,
+        lifetime: CancellationToken,
     ) -> io::Result<(NotificationBridgeHandle, mpsc::Sender<()>)> {
         stream.write_all(MAGIC).await?;
         write(&mut stream, &caps).await?;
@@ -2234,6 +2572,7 @@ mod private_notifications {
             loop {
                 tokio::select! {
                     biased;
+                    _ = lifetime.cancelled() => break,
                     _ = output.closed() => break,
                     state = popup.recv() => {
                         if state.is_none() || write(&mut stream,&Input::PopupLost).await.is_err() {break;}

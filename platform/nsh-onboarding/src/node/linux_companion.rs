@@ -36,7 +36,6 @@ pub struct Companion {
     snapshot: Option<Snapshot>,
     pub(super) generation: NodeEpoch,
     connection: Arc<()>,
-    notifications: Option<CancellationToken>,
     pub hidden: bool,
     suspended: bool,
 }
@@ -75,14 +74,12 @@ impl Launch {
                     scope
                 },
                 connection: Arc::new(()),
-                notifications: None,
                 hidden: false,
                 suspended: false,
             }));
         }
-        let profile = std::env::home_dir()
-            .ok_or(io::ErrorKind::NotFound)?
-            .join(".local/share/miocube");
+        let profile =
+            miocube_native::unix_local_api::user_data_dir().ok_or(io::ErrorKind::NotFound)?;
         let lease = HostLease::acquire(&profile).map_err(|e| io::Error::other(e.to_string()))?;
         if discover(None).await?.is_some() {
             return Err(io::Error::new(
@@ -105,10 +102,18 @@ pub async fn standalone_notifications(
         .await
 }
 
-impl Drop for Companion {
-    fn drop(&mut self) {
-        self.stop_notifications();
-    }
+fn same_owner(
+    old: &miocube_types::host_ipc::LocalApiStatusDto,
+    current: &miocube_types::host_ipc::LocalApiStatusDto,
+) -> bool {
+    old.host_mode == current.host_mode
+        && old.run_id == current.run_id
+        && old.node_id == current.node_id
+        && old.network_id == current.network_id
+        && old.access_tier == current.access_tier
+        && old.guest_phase == current.guest_phase
+        && old.stage == current.stage
+        && (old.run_id.is_some() || old.stage != miocube_types::host_ipc::LocalApiStage::Running)
 }
 
 impl Companion {
@@ -125,24 +130,8 @@ impl Companion {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if self
-            .notifications
-            .as_ref()
-            .is_some_and(|stop| !stop.is_cancelled())
-        {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
         let link = self.link.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-        let stop = CancellationToken::new();
-        let session = desktop.daemon(link, stop.clone()).await?;
-        self.notifications = Some(stop);
-        Ok(session)
-    }
-
-    fn stop_notifications(&mut self) {
-        if let Some(stop) = self.notifications.take() {
-            stop.cancel();
-        }
+        desktop.daemon(link, CancellationToken::new()).await
     }
 
     pub fn desktop_capabilities() -> DesktopSession {
@@ -172,7 +161,6 @@ impl Companion {
         if self.suspended {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let guard = self.notifications.take().map(CancellationToken::drop_guard);
         let before = self.snapshot.take();
         let (link, view) = if let Some(mut link) = self.link.take() {
             let view = link.snapshot().await?;
@@ -184,15 +172,11 @@ impl Companion {
                 .ok_or(io::ErrorKind::NotConnected)?
         };
         if before.as_ref().is_none_or(|old| {
-            old.status.node_id != view.status.node_id
-                || old.status.network_id != view.status.network_id
-                || old.status.access_tier != view.status.access_tier
-                || old.status.guest_phase != view.status.guest_phase
-                || old.status.stage != view.status.stage
+            !same_owner(&old.status, &view.status)
+                || old.membership.as_ref().map(|m| m.administrator)
+                    != view.membership.as_ref().map(|m| m.administrator)
         }) {
             self.generation.advance();
-        } else if let Some(guard) = guard {
-            self.notifications = Some(guard.disarm());
         }
         self.snapshot = Some(view);
         self.link = Some(link);
@@ -207,7 +191,6 @@ impl Companion {
         if generation != self.generation || self.suspended || self.link.is_none() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let guard = self.notifications.take().map(CancellationToken::drop_guard);
         let snapshot = self.snapshot.take().ok_or(io::ErrorKind::NotConnected)?;
         let mut link = self.link.take().ok_or(io::ErrorKind::NotConnected)?;
         // Check the pinned daemon and command scope without projecting all
@@ -215,14 +198,7 @@ impl Companion {
         let Response::Status { snapshot: current } = link.call(Request::Status).await? else {
             return Err(io::Error::other("invalid daemon status"));
         };
-        let previous = &snapshot.status;
-        if current.host_mode != previous.host_mode
-            || current.node_id != previous.node_id
-            || current.network_id != previous.network_id
-            || current.access_tier != previous.access_tier
-            || current.guest_phase != previous.guest_phase
-            || current.stage != previous.stage
-        {
+        if !same_owner(&snapshot.status, &current) {
             self.generation.advance();
             return Err(io::Error::other("node or access changed; refresh the view"));
         }
@@ -235,9 +211,6 @@ impl Companion {
         };
         self.snapshot = Some(snapshot);
         self.link = Some(link);
-        if let Some(guard) = guard {
-            self.notifications = Some(guard.disarm());
-        }
         Ok(result)
     }
 
@@ -404,7 +377,6 @@ impl Companion {
             return Ok(());
         }
         self.close_window(suspend_local)?;
-        self.stop_notifications();
         self.link = None;
         self.snapshot = None;
         self.suspended = true;

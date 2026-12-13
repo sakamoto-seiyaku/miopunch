@@ -15,6 +15,23 @@ ShowUninstDetails show
 !include "nsDialogs.nsh"
 !include "FileFunc.nsh"
 
+; Same-version required files. Read these declarations from the checked-in
+; script, never from the incoming manifest.
+!macro RequirePayload Role Path
+  !if ! /FileExists "${PAYLOAD}/${Path}"
+    !error "Missing ${Role} payload: ${Path}"
+  !endif
+!macroend
+!insertmacro RequirePayload Root "MioCube-Onboarding.exe"
+!insertmacro RequirePayload Root "miocube.exe"
+!insertmacro RequirePayload Root "wintun.dll"
+!insertmacro RequirePayload Root "WINTUN-LICENSE.txt"
+!insertmacro RequirePayload Bridge "media-runtime/miocube_ffmpeg_bridge.dll"
+!insertmacro RequirePayload FFmpeg "media-runtime/avcodec-62.dll"
+!insertmacro RequirePayload FFmpeg "media-runtime/avutil-60.dll"
+!insertmacro RequirePayload FFmpeg "media-runtime/swscale-9.dll"
+!insertmacro RequirePayload FFmpeg "media-runtime/swresample-6.dll"
+
 Var Purge
 Var PurgeBox
 Var ResultCode
@@ -98,6 +115,8 @@ Function un.IdentityLeave
   ${EndIf}
 FunctionEnd
 
+; The helper owns service/node identity and run intent on both paths.
+; Do not start a paused node or infer configuration from an empty ID here.
 !macro FinishTransaction Step
   ; ExecToStack returns the exit code first, then combined stdout/stderr.
   Pop $ResultCode

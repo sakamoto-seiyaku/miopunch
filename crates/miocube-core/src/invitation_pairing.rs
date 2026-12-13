@@ -152,6 +152,55 @@ impl PairingInfo {
         self.bootstrap.validate()
     }
 }
+/// One sender-owned delivery until SAVE or explicit session retirement.
+/// The capability is not retained here. The caller rechecks local readiness
+/// and obtains current_material from the authorized node on every attempt.
+pub struct PairingDelivery {
+    receiver: iroh::EndpointId,
+    capability_id: blake3::Hash,
+    invitation: ClientInvitation,
+}
+
+impl PairingDelivery {
+    pub fn new(info: &PairingInfo, invitation: ClientInvitation) -> io::Result<Self> {
+        info.validate()?;
+        invitation.encode()?;
+        if invitation.precode_bytes()?.is_some() || invitation.contact() == info.receiver() {
+            return Err(rejected());
+        }
+        Ok(Self {
+            receiver: info.session_id(),
+            capability_id: blake3::hash(&info.capability),
+            invitation,
+        })
+    }
+
+    pub fn invitation_for(
+        &self,
+        info: &PairingInfo,
+        current_material: [u8; 96],
+    ) -> io::Result<&ClientInvitation> {
+        info.validate()?;
+        if info.session_id() != self.receiver
+            || blake3::hash(&info.capability) != self.capability_id
+            || self.invitation.material_bytes()? != current_material
+        {
+            return Err(rejected());
+        }
+        Ok(&self.invitation)
+    }
+
+    pub async fn send(
+        &self,
+        connection: &(impl OwnedControl + ?Sized),
+        info: &PairingInfo,
+        current_material: [u8; 96],
+    ) -> io::Result<()> {
+        let invitation = self.invitation_for(info, current_material)?;
+        deliver(connection, invitation.contact(), info, invitation).await
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Delivery {
@@ -331,6 +380,40 @@ fn rejected() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_refresh_only_the_receiver_route() {
+        let addr = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let info = PairingInfo::new(addr.clone(), Default::default());
+        let sender = iroh::SecretKey::generate().public();
+        let mut material = [1; 96];
+        material[..32].copy_from_slice(sender.as_bytes());
+        material[64..].copy_from_slice(sender.as_bytes());
+        let invite = ClientInvitation::new(
+            material,
+            EndpointAddr::new(sender),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let expected = invite.encode().unwrap();
+        let pending = PairingDelivery::new(&info, invite).unwrap();
+        let refreshed = info
+            .with_address(addr.clone().with_ip_addr("127.0.0.1:1024".parse().unwrap()))
+            .unwrap();
+        assert_eq!(
+            pending
+                .invitation_for(&refreshed, material)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            expected
+        );
+        let other = PairingInfo::new(addr, Default::default());
+        assert!(pending.invitation_for(&other, material).is_err());
+        material[33] ^= 1;
+        assert!(pending.invitation_for(&info, material).is_err());
+    }
 
     #[test]
     fn exported_pairing_info_respects_the_decode_size_limit() {

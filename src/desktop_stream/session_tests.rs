@@ -476,7 +476,32 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             observation(&mut events).await,
             Observed::Input(ViewerEvent::Pointer { x: 32000, y: 16000 }),
         );
-        // Explicit control fallback also delivers pointer motion cleanly.
+        // Both wheel axes must follow a reliable copy of the pending point.
+        if sample_id == 10 {
+            for wheel in [
+                ViewerEvent::wheel_units(0, 120),
+                ViewerEvent::wheel_units(-120, 0),
+            ] {
+                let target = ViewerEvent::Pointer { x: 65000, y: 1200 };
+                controls.send(target.clone()).await.unwrap();
+                let pending = controls.last_pointer.is_some();
+                controls.send(wheel.clone()).await.unwrap();
+                let mut positions = 0;
+                loop {
+                    let event = observation(&mut events).await;
+                    if event == Observed::Input(wheel.clone()) {
+                        break;
+                    }
+                    assert_eq!(event, Observed::Input(target.clone()));
+                    positions += 1;
+                }
+                assert!(positions >= 1);
+                assert!(controls.last_pointer.is_none());
+                if pending {
+                    assert_eq!(controls.barrier, controls.seq);
+                }
+            }
+        }
         controls.send_pointer_fallback(1111, 2222).await.unwrap();
         assert_eq!(
             observation(&mut events).await,
@@ -614,6 +639,18 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
     );
     drop(live);
     let status_off = host.desktop_stream_status();
+    {
+        let runtime = host.runtime();
+        let state = runtime.desktop_stream.state.lock().unwrap();
+        let access = state.access.as_ref().unwrap();
+        let declaration = access
+            .ledger
+            .declaration(access.local, Service::DesktopStream)
+            .unwrap();
+        assert!(declaration.capable && !declaration.enabled);
+        assert!(stream_capable(access));
+        assert!(state.active.is_none());
+    }
     assert!(!status_off.enabled);
     assert!(!status_off.host_ready);
     assert_eq!(status_off.allowed, BTreeSet::from([viewer_key]));
@@ -679,6 +716,7 @@ type RecoverySignals = (
     Arc<AtomicBool>,
     Arc<std::sync::atomic::AtomicU64>,
     tokio::sync::watch::Receiver<Option<u64>>,
+    HostInputAvailability,
 );
 
 struct ResettableTestHost {
@@ -707,6 +745,7 @@ impl DesktopStreamHost for ResettableTestHost {
                     session.keyframe_request(),
                     session.media_backlog_resets(),
                     session.recovery_epochs(),
+                    session.input_availability(),
                 ));
             }
             session
@@ -781,7 +820,7 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         observation(&mut events).await,
         Observed::Started(Codec::Av1)
     );
-    let (keyframe_flag, media_backlog_resets, mut recovery) =
+    let (keyframe_flag, media_backlog_resets, mut recovery, availability) =
         tokio::time::timeout(Duration::from_secs(5), kf_rx)
             .await
             .unwrap()
@@ -1111,12 +1150,75 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         }
     }
     assert!(saw_epoch4_reset, "expected EpochReset(4, SendBacklog)");
+
+    assert_eq!(video.current_media_epoch(), 4);
+    // Losing only the injection adapter revokes the held key, not video.
+    let present = ViewerEvent::Presented {
+        media_epoch: 4,
+        sequence: seq,
+    };
+    controls.send(present.clone()).await.unwrap();
+    controls.send(key1.clone()).await.unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(key1.clone())
+    );
+    availability.restrict(InputCapabilities::default());
+    availability.restrict(InputCapabilities::WINDOWS);
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(ViewerEvent::ReleaseInput)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        controls
+            .grant
+            .wait_for(|(caps, stamp)| *caps == InputCapabilities::default() && stamp.is_none()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    controls.send(ViewerEvent::ReleaseInput).await.unwrap();
+    controls.send(present).await.unwrap();
+    controls.send(key1.clone()).await.unwrap();
+    controls
+        .request_keyframe(4, KeyframeReason::Explicit)
+        .await
+        .unwrap();
+    assert!(matches!(
+        video.next_event().await.unwrap(),
+        ViewerMediaEvent::EpochReset { media_epoch: 5, .. }
+    ));
+    frame_tx
+        .send(Ok(Frame {
+            sequence: seq + 1,
+            capture_us: (seq + 1) * 16_000,
+            random_access: true,
+            data: sample_keyframe(Codec::Av1),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        video.next_event().await.unwrap(),
+        ViewerMediaEvent::Frame { media_epoch: 5, .. }
+    ));
+    controls
+        .send(ViewerEvent::Presented {
+            media_epoch: 5,
+            sequence: seq + 1,
+        })
+        .await
+        .unwrap();
+    controls.send(key1).await.unwrap();
+    assert_eq!(controls.capabilities(), InputCapabilities::default());
+    assert_eq!(controls.readiness(), InputReadiness::Released);
+    assert!(events.try_recv().is_err());
     assert_eq!(
         view.session_id(),
         session_id,
         "control session never tore down"
     );
-    assert_eq!(view.media_epoch(), 4);
+    assert_eq!(view.media_epoch(), 5);
 
     drop(frame_tx);
     drop(view);
@@ -1265,6 +1367,7 @@ async fn both_video_arrival_orders_preserve_idr_and_loss_fences_input_despite_he
         view.next_event().await.unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 2,
+            rotation: Rotation::R0,
             reason: Some(MediaResetReason::SettingsChanged),
             codec: Codec::Hevc,
             encoder_name: Some("custom-hevc".into()),
@@ -1322,6 +1425,7 @@ async fn both_video_arrival_orders_preserve_idr_and_loss_fences_input_despite_he
         view.next_event().await.unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 3,
+            rotation: Rotation::R90,
             reason: Some(MediaResetReason::SettingsChanged),
             ..
         }
@@ -1363,7 +1467,6 @@ async fn both_video_arrival_orders_preserve_idr_and_loss_fences_input_despite_he
             loop {
                 let control = held.recv().await.unwrap();
                 if matches!(control, HostControl::InputGranted { .. }) {
-                    forward.send(control.clone()).await.unwrap();
                     break control;
                 }
             }
@@ -1375,7 +1478,19 @@ async fn both_video_arrival_orders_preserve_idr_and_loss_fences_input_despite_he
     );
     let grant = grant.unwrap();
     presented.unwrap();
+    // The local send budget has expired. A real grant for this presentation
+    // must still become visible without a second event or a moving image.
+    assert_eq!(input.readiness(), InputReadiness::Submitted);
+    forward.send(grant.clone()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        input.grant.wait_for(|(_, stamp)| stamp.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let stamp = input.input_stamp().unwrap();
+    assert_eq!(input.readiness(), InputReadiness::Granted(stamp));
     assert_eq!(stamp.media_epoch, 3);
     let key = ViewerEvent::Key {
         usage: 4,
@@ -1582,13 +1697,18 @@ impl Drop for NotifyDrop {
 impl DesktopStreamHost for NamedEncoderHost {
     fn serve(
         &self,
-        session: HostSession,
+        mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        let codec = session.initial_settings().codec;
         let implementation = *self.implementation.lock().unwrap();
         let released = self.released.clone();
         Box::pin(async move {
             let _drop = NotifyDrop(released);
+            let settings = session.select_profile(|p| {
+                implementation != Some("h264-only") || p.codec == Codec::H264
+            })?;
+            let codec = settings.codec;
+            let (width, height) =
+                wire::encode_dimensions_for_cap(3072, 1920, settings.resolution_cap)?;
             let (send, source) = mpsc::channel(1);
             send.send(Ok(Frame {
                 sequence: 1,
@@ -1600,7 +1720,7 @@ impl DesktopStreamHost for NamedEncoderHost {
             .unwrap();
             session
                 .serve_capture(
-                    VerifiedCapture::fixture(codec, 3072, 1920, implementation),
+                    VerifiedCapture::fixture(codec, width, height, implementation),
                     source,
                     None,
                     |_| Ok(()),
@@ -1667,6 +1787,33 @@ async fn desktop_stream_negotiates_the_codec_without_requiring_an_encoder_label(
             .unwrap();
     }
 
+    *implementation.lock().unwrap() = Some("h264-only");
+    let settings = StreamSettings {
+        resolution_cap: EncodeResolutionCap::P1080,
+        target_fps: TargetFps::Fps60,
+        ..StreamSettings::with_codec(Codec::Hevc)
+    };
+    let mut caps = ViewerCapabilities::desktop(Codec::Hevc);
+    caps.strict_codec = false;
+    caps.profiles = vec![
+        settings.into(),
+        VideoProfile {
+            codec: Codec::H264,
+            resolution_cap: EncodeResolutionCap::P720,
+            target_fps: TargetFps::Fps60,
+        },
+    ];
+    let mut live = viewer
+        .open_desktop_stream_with_capabilities_at(host.address(), settings, caps)
+        .await
+        .unwrap();
+    let ready = live.ready();
+    assert_eq!(ready.codec, Codec::H264);
+    assert_eq!(ready.resolution_cap, EncodeResolutionCap::P720);
+    assert_eq!(ready.target_fps, TargetFps::Fps60);
+    assert!(ready.height <= 720);
+    assert!(live.parts().0.next().await.unwrap().random_access);
+    drop(live);
     viewer.close().await.unwrap();
     host.close().await.unwrap();
 }
@@ -1674,6 +1821,12 @@ async fn desktop_stream_negotiates_the_codec_without_requiring_an_encoder_label(
 #[tokio::test]
 async fn desktop_stream_provider_close_returns_at_once_without_a_session() {
     let provider = Provider::default();
+    assert_eq!(provider.suspension(), StreamSuspension::Running);
+    provider.set_suspended(true).await.unwrap();
+    provider.set_suspended(true).await.unwrap();
+    assert_eq!(provider.suspension(), StreamSuspension::Suspended);
+    provider.set_suspended(false).await.unwrap();
+    assert_eq!(provider.suspension(), StreamSuspension::Running);
     tokio::time::timeout(Duration::from_secs(1), provider.close())
         .await
         .expect("closing an idle provider must not wait");
@@ -1956,4 +2109,57 @@ fn admission_does_not_rewind_delta_age_or_expire_a_progressing_bootstrap() {
         flight.deadline(budget, None),
         Some(drained + budget + budget / 2)
     );
+}
+
+#[test]
+fn presentation_retry_is_bounded_and_never_treats_submission_as_a_grant() {
+    let now = std::time::Instant::now();
+    let due = now + Duration::from_millis(500);
+    let mut retry = PresentationRetry::default();
+    let first = retry.presented(1, 9, now);
+    assert_eq!(retry.retry(1, InputReadiness::Submitted, now), None);
+    assert_eq!(retry.retry(1, InputReadiness::Submitted, due), Some(first));
+    assert_eq!(retry.retry(1, InputReadiness::Submitted, due), None);
+    retry.presented(1, 9, now);
+    retry.release();
+    assert_eq!(retry.retry(1, InputReadiness::Submitted, due), None);
+    retry.presented(1, 9, now);
+    assert_eq!(
+        retry.retry(1, InputReadiness::Granted(InputStamp::new(8, 1, 2)), due),
+        None
+    );
+    retry.presented(1, 9, now);
+    assert_eq!(retry.retry(2, InputReadiness::Submitted, due), None);
+}
+
+#[test]
+fn viewer_chain_recovers_only_from_a_current_decodable_keyframe() {
+    use VideoAdmission::*;
+    let mut chain = ViewerGop::new(1);
+    let codec = Codec::H264;
+    let key = Frame {
+        sequence: 1,
+        capture_us: 0,
+        random_access: true,
+        data: sample_keyframe(codec),
+    };
+    let delta = Frame {
+        random_access: false,
+        ..key.clone()
+    };
+    let invalid = Frame {
+        data: vec![],
+        ..key.clone()
+    };
+    assert_eq!(chain.admit(1, codec, &key, false), Replace);
+    assert_eq!(chain.admit(1, codec, &delta, false), Append);
+    assert!(chain.reset(2));
+    assert!(!chain.reset(1));
+    assert_eq!(chain.admit(1, codec, &key, false), Ignore);
+    assert_eq!(chain.admit(2, codec, &delta, false), Ignore);
+    assert_eq!(chain.admit(2, codec, &key, true), Replace);
+    assert_eq!(chain.admit(2, codec, &delta, true), Recover);
+    assert_eq!(chain.admit(2, codec, &delta, false), Ignore);
+    assert_eq!(chain.admit(2, codec, &invalid, false), Recover);
+    assert_eq!(chain.admit(2, codec, &key, false), Replace);
 }

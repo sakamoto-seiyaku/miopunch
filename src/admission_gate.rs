@@ -175,6 +175,19 @@ struct State {
     lifecycle_protocols: Option<BTreeSet<Vec<u8>>>,
     allowed_data_custom_ids: BTreeSet<u64>,
     sessions: HashMap<usize, Session>,
+    udp_permissions: Vec<std::sync::Weak<crate::nat_connection::UdpPermission>>,
+}
+
+impl State {
+    fn invalidate_udp_rounds(&mut self) {
+        self.udp_permissions.retain(|entry| {
+            let Some(permission) = entry.upgrade() else {
+                return false;
+            };
+            permission.invalidate();
+            true
+        });
+    }
 }
 
 /// Cloneable policy handle for the one shared native or p2panda iroh Endpoint.
@@ -318,7 +331,20 @@ impl AdmissionGate {
                 lifecycle_protocols: None,
                 allowed_data_custom_ids: BTreeSet::from([DATA_TRANSPORT_ID]),
                 sessions: HashMap::new(),
+                udp_permissions: Vec::new(),
             })),
+        }
+    }
+
+    pub(crate) fn register_udp_permission(
+        &self,
+        permission: &Arc<crate::nat_connection::UdpPermission>,
+    ) {
+        let mut state = self.state.lock().expect("admission policy lock");
+        let entry = Arc::downgrade(permission);
+        state.udp_permissions.retain(|p| p.strong_count() != 0);
+        if !state.udp_permissions.iter().any(|p| p.ptr_eq(&entry)) {
+            state.udp_permissions.push(entry);
         }
     }
 
@@ -328,6 +354,7 @@ impl AdmissionGate {
         let mut state = self.state.lock().expect("admission policy lock");
         if state.lifecycle_protocols != protocols {
             self.invalidate_path_qualifications();
+            state.invalidate_udp_rounds();
         }
         state.lifecycle_protocols = protocols;
         let allowed = state.lifecycle_protocols.clone();
@@ -384,6 +411,7 @@ impl AdmissionGate {
         let mut state = self.state.lock().expect("admission policy lock");
         if state.allowed_data_custom_ids.insert(transport_id) {
             self.invalidate_path_qualifications();
+            state.invalidate_udp_rounds();
             state
                 .sessions
                 .retain(|_, session| session.scope != ProtocolScope::Member);
@@ -445,6 +473,7 @@ impl AdmissionGate {
         let removed: HashSet<_> = removed.into_iter().collect();
         if state.policy.members != members || state.policy.removed != removed {
             self.invalidate_path_qualifications();
+            state.invalidate_udp_rounds();
             state.policy.authorization_epoch = state
                 .policy
                 .authorization_epoch
@@ -473,6 +502,15 @@ impl AdmissionGate {
     pub fn rotate_secret(&self, scope: AdmissionScope, secret: AdmissionSecret) {
         let mut state = self.state.lock().expect("admission policy lock");
         self.invalidate_path_qualifications();
+        if state.policy.scope != scope
+            || state
+                .policy
+                .secret
+                .as_ref()
+                .is_none_or(|old| old.fingerprint(&scope) != secret.fingerprint(&scope))
+        {
+            state.invalidate_udp_rounds();
+        }
         state.policy.scope = scope;
         state.policy.secret = Some(secret);
         state.policy.staged = None;
@@ -491,6 +529,9 @@ impl AdmissionGate {
     pub(crate) fn suspend_secret(&self) {
         let mut state = self.state.lock().expect("admission policy lock");
         self.invalidate_path_qualifications();
+        if state.policy.secret.is_some() {
+            state.invalidate_udp_rounds();
+        }
         state.policy.secret = None;
         let policy = state.policy.clone();
         state.sessions.retain(|_, session| session.valid(&policy));

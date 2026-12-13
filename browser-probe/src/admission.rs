@@ -7,9 +7,7 @@ use crate::admission_progress::{
 };
 use crate::admission_request_wire::AdmissionRequestWire;
 use crate::management_action::ManagementAction;
-use crate::node_control_backup::{
-    ADMISSION_RETENTION, AdmissionLedger, CompletionReceipt, admission_evictions,
-};
+use crate::node_control_backup::{CompletionReceipt, admission_commit};
 use p2panda_core::SigningKey;
 
 pub(super) use crate::node_control_backup::{SavedApproval as Approval, SavedCode as Code};
@@ -22,17 +20,19 @@ fn now() -> Result<u64, JsValue> {
 
 impl SavedNode {
     pub(super) fn verify_ledger(&self) -> Result<(), JsValue> {
-        AdmissionLedger::verify_results(&self.codes, &self.approvals, &self.completion_receipts)
-            .map_err(error)
+        self.admission.verify_shape().map_err(error)?;
+        for row in &self.admission.pending_receipts {
+            if row.decode().map_err(error)?.genesis != self.invitation()?.anchor.genesis {
+                return Err(rejected());
+            }
+        }
+        Ok(())
     }
 
-    /// The new active row is already staged in the writer's private snapshot.
-    /// On overflow the whole edit (including any quota increment) rolls back.
+    // The writer's private snapshot includes both the debit and the new row.
     fn trim_admission_results(&mut self, now: u64) -> Result<(), JsValue> {
-        if self.codes.len() <= ADMISSION_RETENTION && self.approvals.len() <= ADMISSION_RETENTION {
-            return Ok(());
-        }
         let codes = self
+            .admission
             .codes
             .iter()
             .map(|code| {
@@ -44,21 +44,18 @@ impl SavedNode {
             })
             .collect::<Vec<_>>();
         let deliveries = self
+            .admission
             .approvals
             .iter()
             .map(|entry| (entry.code.as_ref(), entry.complete || entry.rejected))
             .collect::<Vec<_>>();
-        let evict = admission_evictions(&codes, &deliveries);
-        if self.codes.len() - evict.codes.len() > ADMISSION_RETENTION
-            || self.approvals.len() - evict.deliveries.len() > ADMISSION_RETENTION
-        {
-            return Err(error("no admission slot is available"));
-        }
+        let evict = admission_commit(&codes, &deliveries)
+            .map_err(|_| error("no admission slot is available"))?;
         for index in evict.deliveries.into_iter().rev() {
-            self.approvals.remove(index);
+            self.admission.approvals.remove(index);
         }
         for index in evict.codes.into_iter().rev() {
-            self.codes.remove(index);
+            self.admission.codes.remove(index);
         }
         Ok(())
     }
@@ -67,14 +64,15 @@ impl SavedNode {
     // delivery never becomes an approval, even after a successful proof.
     fn receipt_delivery(&self, receipt: CompletionReceipt) -> Result<Option<usize>, JsValue> {
         if let Some(index) = self.approval_index(receipt.applicant, receipt.request) {
-            let entry = &self.approvals[index];
+            let entry = &self.admission.approvals[index];
             if entry.authorization == Some(receipt.authorization)
                 && (entry.complete || entry.delivery_phase == Some(2))
             {
                 return Ok(Some(index));
             }
         }
-        self.completion_receipts
+        self.admission
+            .completion_receipts
             .contains(&receipt)
             .then_some(None)
             .ok_or_else(rejected)
@@ -85,7 +83,7 @@ impl SavedNode {
         index: usize,
         receipt: CompletionReceipt,
     ) -> Result<(), JsValue> {
-        let entry = &mut self.approvals[index];
+        let entry = &mut self.admission.approvals[index];
         if entry.authorization != Some(receipt.authorization)
             || entry.applicant != receipt.applicant
             || entry.request != receipt.request
@@ -98,7 +96,7 @@ impl SavedNode {
             }
             entry.complete = true;
             entry.delivery_phase = Some(3);
-            receipt.retain(&mut self.completion_receipts);
+            receipt.retain(&mut self.admission.completion_receipts);
         }
         Ok(())
     }
@@ -163,7 +161,7 @@ impl AdmissionService {
         }
     }
 
-    pub(super) fn start_receipts(&self, network: &BrowserNetwork, lease: u32) {
+    pub(super) fn start_receipts(&self, network: &BrowserNetwork) {
         let gate = network.gate.clone();
         let coordinator = network.connection_coordinator();
         let budget = network.caller_budget;
@@ -172,25 +170,20 @@ impl AdmissionService {
         wasm_bindgen_futures::spawn_local(async move {
             loop {
                 let work = async {
-                    let pending = read_admission_receipts(lease)
-                        .await?
-                        .as_string()
-                        .ok_or_else(rejected)?;
-                    let pending: std::collections::BTreeMap<String, iroh_base::EndpointId> =
-                        serde_json::from_str(&pending).map_err(error)?;
+                    let snapshot = gate.installed().await?;
+                    if snapshot.replacement_pending() {
+                        return Ok(false);
+                    }
                     let mut retry = false;
-                    for (wire, contact) in pending {
-                        let receipt = AdmissionReceipt::decode(
-                            hex::decode(wire)
-                                .map_err(error)?
-                                .try_into()
-                                .map_err(|_| rejected())?,
-                        );
+                    for row in snapshot.admission.pending_receipts {
+                        let receipt = row.decode().map_err(error)?;
+                        let contact = row.contact.id;
                         let delivery = async {
                             let saved = gate.installed().await?;
                             if saved.receipt_material(receipt, contact)?.is_none() {
                                 return Ok("stopped");
                             }
+                            // The archived address is a hint, never a new relay grant.
                             let target = saved.address_for(contact)?;
                             let deadline = n0_future::time::Instant::now() + budget;
                             let attempt = crate::connection_coordinator::AttemptContext::new(
@@ -212,7 +205,7 @@ impl AdmissionService {
                         .await;
                         match delivery {
                             Ok(status) => {
-                                settle_receipt(&gate, lease, receipt).await?;
+                                settle_receipt(&gate, receipt).await?;
                                 gate.record_receipt(serde_json::json!({
                                     "request_id":hex::encode(receipt.request_id), "status":status,
                                 }));
@@ -245,21 +238,12 @@ impl AdmissionService {
     }
 }
 
-#[wasm_bindgen(module = "/src/storage.js")]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = readAdmissionReceipts)]
-    async fn read_admission_receipts(lease: u32) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = settleAdmissionReceipt)]
-    async fn settle_admission_receipt(lease: u32, wire: String) -> Result<JsValue, JsValue>;
-}
-
 pub(super) async fn settle_receipt(
     gate: &BrowserGate,
-    lease: u32,
     receipt: AdmissionReceipt,
 ) -> Result<(), JsValue> {
-    settle_admission_receipt(lease, hex::encode(receipt.encode())).await?;
     gate.update_saved_owned(move |saved| {
+        saved.admission.settle_receipt(receipt);
         if saved.admission_history.as_ref().is_some_and(|history| {
             history.binding.request == receipt.request_id
                 && history.authorization == receipt.authorization
@@ -280,17 +264,18 @@ impl SavedNode {
         contact: iroh_base::EndpointId,
     ) -> Result<Option<(AdmissionScope, AdmissionSecret)>, JsValue> {
         let invitation = self.invitation()?;
-        let provider = VerifyingKey::from_bytes(contact.as_bytes()).map_err(error)?;
-        if receipt.genesis != invitation.anchor.genesis
-            || !self.verify()?.is_some_and(|auth| {
-                auth.nodes().contains(&(provider, Access::manage()))
-                    && auth.membership_authorization_valid(receipt.authorization, self.identity())
-            })
-        {
-            return Ok(None);
-        }
-        if self.replacement_source.is_some() {
+        if self.replacement_source.is_some() || self.replacement_pending() {
             return Err(rejected());
+        }
+        let row = self
+            .admission
+            .pending_receipts
+            .iter()
+            .find(|row| row.contact.id == contact && row.receipt == receipt.encode())
+            .ok_or_else(rejected)?;
+        let auth = self.management_view()?.ok_or_else(rejected)?;
+        if !row.eligible(self.identity(), &auth).map_err(error)? {
+            return Ok(None);
         }
         let scope = AdmissionScope::new(*invitation.anchor.root.as_bytes(), self.generation);
         Ok(Some((
@@ -424,7 +409,7 @@ impl BrowserNetwork {
                 let index = saved
                     .approval_index(applicant, request)
                     .ok_or_else(rejected)?;
-                let approval = &mut saved.approvals[index];
+                let approval = &mut saved.admission.approvals[index];
                 if approval.authorization.is_some() || approval.code.is_some() {
                     return Err(rejected());
                 }
@@ -449,6 +434,7 @@ impl BrowserNetwork {
             .update_saved(|saved| {
                 let token = saved.own_code(&code)?;
                 saved
+                    .admission
                     .codes
                     .iter_mut()
                     .find(|code| code.token == token)
@@ -463,6 +449,7 @@ impl BrowserNetwork {
         let saved = self.gate.service_snapshot()?;
         let token = saved.own_code(&code)?;
         saved
+            .admission
             .codes
             .iter()
             .find(|code| code.token == token)
@@ -522,7 +509,7 @@ impl BrowserNetwork {
                 code[..96].copy_from_slice(&saved.own_invitation()?);
                 code[96..].copy_from_slice(&token);
                 let result = prepare(code)?;
-                saved.codes.push(Code {
+                saved.admission.codes.push(Code {
                     token,
                     origin,
                     expires,
@@ -549,7 +536,7 @@ fn parse_request(applicant: &str, request: &str) -> Result<(VerifyingKey, [u8; 1
 
 impl SavedNode {
     pub(super) fn admission_requests(&self) -> serde_json::Value {
-        serde_json::json!(self.approvals.iter().map(|a| with_display_name(
+        serde_json::json!(self.admission.approvals.iter().map(|a| with_display_name(
             serde_json::json!({"applicant":a.applicant.to_string(),"request":hex::encode(a.request),
                 "approved":a.authorization.is_some(),"rejected":a.rejected,"delivery_confirmed":a.complete}),
             self.device_naming.names.name(a.applicant),
@@ -557,7 +544,7 @@ impl SavedNode {
     }
 
     pub(super) fn pending_admissions(&self) -> serde_json::Value {
-        serde_json::json!(self.approvals.iter().filter(|a| a.authorization.is_none() && !a.rejected)
+        serde_json::json!(self.admission.approvals.iter().filter(|a| a.authorization.is_none() && !a.rejected)
             .map(|a| with_display_name(
                 serde_json::json!({"applicant":a.applicant.to_string(),"request_id":hex::encode(a.request)}),
                 self.device_naming.names.name(a.applicant),
@@ -567,7 +554,8 @@ impl SavedNode {
 
     pub(super) fn admission_history(&self) -> serde_json::Value {
         serde_json::json!(
-            self.approvals
+            self.admission
+                .approvals
                 .iter()
                 .rev()
                 .take(RECENT_ADMISSION_ATTEMPTS)
@@ -616,13 +604,14 @@ impl SavedNode {
     }
 
     fn approval_index(&self, applicant: VerifyingKey, request: [u8; 16]) -> Option<usize> {
-        self.approvals
+        self.admission
+            .approvals
             .iter()
             .position(|a| (a.applicant, a.request) == (applicant, request))
     }
 
     fn approve(&mut self, index: usize, mut auth: Arc<ManagementAuth>) -> Result<Hash, JsValue> {
-        let approval = &self.approvals[index];
+        let approval = &self.admission.approvals[index];
         let applicant = approval.applicant;
         if approval.rejected || applicant == self.invitation()?.anchor.root {
             return Err(rejected());
@@ -651,8 +640,8 @@ impl SavedNode {
             self.records.push((header, None));
             id
         };
-        self.approvals[index].authorization = Some(id);
-        self.approvals[index].delivery_phase = Some(1);
+        self.admission.approvals[index].authorization = Some(id);
+        self.admission.approvals[index].delivery_phase = Some(1);
         Ok(id)
     }
 
@@ -666,14 +655,14 @@ impl SavedNode {
         let request = wire.binding[96..].try_into().unwrap();
         let token = wire.token;
         let index = if let Some(index) = self.approval_index(applicant, request) {
-            if self.approvals[index].code != token {
+            if self.admission.approvals[index].code != token {
                 return Err(rejected());
             }
             index
         } else {
             if let Some(token) = token {
                 if auth.known_removed(applicant)
-                    && self.approvals.iter().any(|approval| {
+                    && self.admission.approvals.iter().any(|approval| {
                         approval.applicant == applicant
                             && approval.code == Some(token)
                             && approval.authorization.is_some()
@@ -683,7 +672,7 @@ impl SavedNode {
                 }
                 self.redeem_code(token, &auth)?;
             }
-            self.approvals.push(Approval {
+            self.admission.approvals.push(Approval {
                 applicant,
                 request,
                 authorization: None,
@@ -693,7 +682,7 @@ impl SavedNode {
                 delivery_phase: Some(0),
             });
             self.trim_admission_results(now()?)?;
-            self.approvals.len() - 1
+            self.admission.approvals.len() - 1
         };
         if token.is_some() {
             self.approve(index, auth)?;
@@ -701,17 +690,19 @@ impl SavedNode {
         if let Some(name) = wire.name {
             self.device_naming.names.remember(name);
         }
-        Ok(self.approvals[index].clone())
+        Ok(self.admission.approvals[index].clone())
     }
 
     fn redeem_code(&mut self, token: [u8; 32], auth: &ManagementAuth) -> Result<(), JsValue> {
         let identity = self.identity();
         let code = self
+            .admission
             .codes
             .iter_mut()
             .find(|code| code.token == token)
             .ok_or_else(rejected)?;
         let actual = self
+            .admission
             .approvals
             .iter()
             .filter(|a| a.code == Some(token) && a.authorization.is_some())
@@ -899,7 +890,7 @@ async fn receive_admission(
             let index = current
                 .approval_index(applicant, request)
                 .ok_or_else(rejected)?;
-            let approval = &mut current.approvals[index];
+            let approval = &mut current.admission.approvals[index];
             if !approval.complete && approval.delivery_phase != Some(2) {
                 approval.delivery_phase = Some(2);
                 write.commit(&current).await?;
@@ -961,7 +952,7 @@ mod tests {
             request: [0; 16],
             authorization: Hash::digest(b"grant"),
         };
-        saved.approvals.push(Approval {
+        saved.admission.approvals.push(Approval {
             applicant: receipt.applicant,
             request: receipt.request,
             authorization: Some(receipt.authorization),
@@ -973,7 +964,7 @@ mod tests {
         saved.complete_delivery(0, receipt).unwrap();
         saved.complete_delivery(0, receipt).unwrap();
         for i in 1u128..=1024 {
-            saved.approvals.push(Approval {
+            saved.admission.approvals.push(Approval {
                 applicant: receipt.applicant,
                 request: i.to_be_bytes(),
                 authorization: None,
@@ -982,7 +973,7 @@ mod tests {
                 rejected: true,
                 delivery_phase: Some(0),
             });
-            saved.codes.push(Code {
+            saved.admission.codes.push(Code {
                 token: *Hash::digest(i.to_be_bytes()).as_bytes(),
                 origin: receipt.authorization,
                 expires: 100,
@@ -992,22 +983,22 @@ mod tests {
                 stopped: false,
             });
         }
-        let mut new_code = saved.codes[0].clone();
+        let mut new_code = saved.admission.codes[0].clone();
         new_code.token = [0; 32];
         new_code.revoked = false;
-        saved.codes.push(new_code);
+        saved.admission.codes.push(new_code);
         saved.trim_admission_results(1).unwrap();
         saved.verify_ledger().unwrap();
         let restored: SavedNode =
             serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert_eq!(restored.codes.len(), 1024);
+        assert_eq!(restored.admission.codes.len(), 1024);
         assert_eq!(
-            restored.codes[0].token,
+            restored.admission.codes[0].token,
             *Hash::digest(2u128.to_be_bytes()).as_bytes()
         );
-        assert_eq!(restored.approvals.len(), 1024);
-        assert!(restored.approvals.iter().all(|a| a.rejected));
-        assert!(restored.completion_receipts == [receipt]);
+        assert_eq!(restored.admission.approvals.len(), 1024);
+        assert!(restored.admission.approvals.iter().all(|a| a.rejected));
+        assert!(restored.admission.completion_receipts == [receipt]);
         assert_eq!(restored.receipt_delivery(receipt).unwrap(), None);
     }
 
@@ -1016,7 +1007,7 @@ mod tests {
         let mut saved = SavedNode::fresh([1; 32]);
         let applicant = saved.identity();
         for i in 0u128..=1024 {
-            saved.approvals.push(Approval {
+            saved.admission.approvals.push(Approval {
                 applicant,
                 request: i.to_be_bytes(),
                 authorization: None,
@@ -1025,7 +1016,7 @@ mod tests {
                 rejected: false,
                 delivery_phase: Some(0),
             });
-            saved.codes.push(Code {
+            saved.admission.codes.push(Code {
                 token: *Hash::digest(i.to_be_bytes()).as_bytes(),
                 origin: Hash::digest(b"origin"),
                 expires: 100,
@@ -1037,9 +1028,9 @@ mod tests {
         }
         assert!(saved.verify_ledger().is_err());
         assert!(saved.trim_admission_results(1).is_err());
-        saved.codes.pop();
+        saved.admission.codes.pop();
         assert!(saved.trim_admission_results(1).is_err());
-        saved.approvals.pop();
+        saved.admission.approvals.pop();
         saved.verify_ledger().unwrap();
     }
 }

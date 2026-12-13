@@ -5,7 +5,7 @@
 
 pub use miocube_types::device::DeviceAction;
 
-use std::io;
+use std::{io, sync::Arc};
 
 use p2panda_auth::{
     Access, GroupsExtensionArgs,
@@ -23,7 +23,7 @@ use crate::{
 
 pub const DEVICE_ALPN: &[u8] = b"miocube/device-management/1";
 /// A result-only scope remains usable after the initiator's own departure.
-pub const DEVICE_RESULT_ALPN: &[u8] = b"miocube/device-result/1";
+pub const DEVICE_RESULT_ALPN: &[u8] = b"miocube/device-result/2";
 pub const MAX_OPERATIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -359,16 +359,60 @@ fn approval_statement(operation: &DeviceOperation, record: &[u8]) -> io::Result<
     Ok(statement)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A projection, not permission to sign. Both request and collection use
+/// the original operation id. Collection can outlive the proposal prestate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ConfirmationRoutes {
+    pub operation: Hash,
+    pub confirm_here: bool,
+    pub request: Vec<VerifyingKey>,
+    pub collect: Vec<VerifyingKey>,
+}
+
+type Original = (Vec<u8>, Option<Vec<u8>>);
+
+#[derive(Clone, Debug)]
 pub struct OperationEntry {
     pub operation: DeviceOperation,
     pub approval: Option<DeviceApproval>,
-    #[serde(default)]
-    pub receipt_history: ManagementRecords,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_history: Vec<Arc<Original>>,
     first_delivery_recipient: Option<VerifyingKey>,
 }
 impl OperationEntry {
+    pub fn confirmation_routes(
+        &self,
+        auth: &ManagementAuth,
+        local: VerifyingKey,
+        holds_genesis: bool,
+    ) -> io::Result<ConfirmationRoutes> {
+        let op = &self.operation;
+        op.check_description(auth.anchor())?;
+        if !op.requires_genesis() || self.approval.is_some() {
+            return Err(rejected());
+        }
+        let current = op.check_current(auth.anchor(), auth).is_ok()
+            && auth.effective_members().any(|member| member.id == local);
+        let collect = if op.description.initiator == local {
+            crate::credential_custody::confirmation_peers(auth, local)
+        } else {
+            Vec::new()
+        };
+        Ok(ConfirmationRoutes {
+            operation: op.id,
+            confirm_here: current && holds_genesis,
+            request: if current { collect.clone() } else { Vec::new() },
+            collect,
+        })
+    }
+
+    /// Expand only the requested receipt, never substitute a newer branch.
+    pub fn receipt_history(&self) -> ManagementRecords {
+        self.receipt_history
+            .iter()
+            .map(|record| record.as_ref().clone())
+            .collect()
+    }
+
     pub fn is_local_leave(&self, local: VerifyingKey) -> bool {
         self.operation.description.action == DeviceAction::Leave
             && self.operation.description.initiator == local
@@ -425,38 +469,50 @@ impl PendingApproval<'_> {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub struct OperationJournal {
     pub entries: Vec<OperationEntry>,
 }
-// Native storage is opt-in. Keep the portable backup and peer JSON shapes
-// unchanged; an older reader must reject, not ignore, a compact journal.
-const COMPACT_JOURNAL: &[u8] = b"MioCube-operations-2\n";
+
+/// Ordered applied originals and historical evidence share one dictionary on disk.
+#[derive(Clone, Default)]
+pub struct PortableHistory {
+    pub records: ManagementRecords,
+    pub operations: OperationJournal,
+}
+
+const COMPACT_JOURNAL: &[u8] = b"MioCube-operations-3\n";
+const MAX_EVIDENCE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JournalStorage {
     #[serde(with = "crate::management_record::stored_records")]
     originals: ManagementRecords,
+    applied: usize,
     // Index zero is the empty history. Every edge points strictly backwards.
     edges: Vec<(usize, usize)>,
-    entries: Vec<(OperationEntry, usize)>,
+    entries: Vec<(
+        DeviceOperation,
+        Option<DeviceApproval>,
+        Option<VerifyingKey>,
+        usize,
+    )>,
 }
 
-impl OperationJournal {
-    /// Encode verified evidence once, preserving original order on each branch.
-    pub fn storage_bytes(&self, network: NetworkAnchor) -> io::Result<Vec<u8>> {
-        self.verify(network)?;
-        let mut originals = Vec::new();
+impl JournalStorage {
+    fn pack(applied: &[Original], journal: &OperationJournal) -> Self {
+        let mut originals = applied.to_vec();
         let mut edges = Vec::new();
-        let mut entries = Vec::with_capacity(self.entries.len());
-        let mut records = std::collections::HashMap::new();
+        let mut entries = Vec::with_capacity(journal.entries.len());
+        let mut records: std::collections::HashMap<_, _> =
+            applied.iter().enumerate().map(|(i, r)| (r, i)).collect();
         let mut prefixes = std::collections::HashMap::new();
-        for entry in &self.entries {
+        for entry in &journal.entries {
             let mut tip = 0;
             for record in &entry.receipt_history {
-                let index = *records.entry(record).or_insert_with(|| {
-                    originals.push(record.clone());
+                let index = *records.entry(record.as_ref()).or_insert_with(|| {
+                    originals.push(record.as_ref().clone());
                     originals.len() - 1
                 });
                 let edge = (tip, index);
@@ -466,72 +522,145 @@ impl OperationJournal {
                 });
             }
             entries.push((
-                OperationEntry {
-                    operation: entry.operation.clone(),
-                    approval: entry.approval.clone(),
-                    first_delivery_recipient: entry.first_delivery_recipient,
-                    receipt_history: Vec::new(),
-                },
+                entry.operation.clone(),
+                entry.approval.clone(),
+                entry.first_delivery_recipient,
                 tip,
             ));
         }
-        let mut bytes = COMPACT_JOURNAL.to_vec();
-        serde_json::to_writer(
-            &mut bytes,
-            &JournalStorage {
-                originals,
-                edges,
-                entries,
-            },
-        )?;
-        Ok(bytes)
+        Self {
+            originals,
+            applied: applied.len(),
+            edges,
+            entries,
+        }
     }
 
-    /// Decode either native format. Limit expansion of shared records into
-    /// the legacy owned entry API before cloning any of their payloads.
-    pub fn from_storage_bytes(
-        network: NetworkAnchor,
-        bytes: &[u8],
-        max_expanded_bytes: usize,
-    ) -> io::Result<Self> {
-        let Some(payload) = bytes.strip_prefix(COMPACT_JOURNAL) else {
-            let legacy: Self = serde_json::from_slice(bytes)?;
-            legacy.verify(network)?;
-            return Ok(legacy);
-        };
-        let storage: JournalStorage = serde_json::from_slice(payload)?;
-        if storage.entries.len() > MAX_OPERATIONS {
+    /// Charge unique payloads once, plus every live reference. Validate all
+    /// offsets and the expansion budget before following any chain.
+    fn check(&self, mut budget: usize) -> io::Result<()> {
+        if self.entries.len() > MAX_OPERATIONS || self.applied > self.originals.len() {
             return Err(rejected());
         }
+        for (header, body) in &self.originals {
+            budget = budget
+                .checked_sub(
+                    std::mem::size_of::<Original>()
+                        + header.len()
+                        + body.as_ref().map_or(0, Vec::len),
+                )
+                .ok_or_else(rejected)?;
+        }
         let mut costs = vec![0usize];
-        for &(parent, index) in &storage.edges {
-            let record = storage.originals.get(index).ok_or_else(rejected)?;
+        for &(parent, index) in &self.edges {
+            if index >= self.originals.len() {
+                return Err(rejected());
+            }
             let cost = costs
                 .get(parent)
                 .ok_or_else(rejected)?
-                .checked_add(std::mem::size_of_val(record))
-                .and_then(|n| n.checked_add(record.0.len()))
-                .and_then(|n| n.checked_add(record.1.as_ref().map_or(0, Vec::len)))
+                .checked_add(std::mem::size_of::<Arc<Original>>())
                 .ok_or_else(rejected)?;
             costs.push(cost);
         }
-        let mut remaining = max_expanded_bytes;
-        let mut journal = Self::default();
-        for (mut entry, mut tip) in storage.entries {
-            if !entry.receipt_history.is_empty() {
-                return Err(rejected());
-            }
-            remaining = remaining
-                .checked_sub(*costs.get(tip).ok_or_else(rejected)?)
+        for (_, _, _, tip) in &self.entries {
+            budget = budget
+                .checked_sub(*costs.get(*tip).ok_or_else(rejected)?)
                 .ok_or_else(rejected)?;
+        }
+        Ok(())
+    }
+
+    fn unpack(self, budget: usize) -> io::Result<PortableHistory> {
+        self.check(budget)?;
+        let originals: Vec<_> = self.originals.into_iter().map(Arc::new).collect();
+        let mut operations = OperationJournal::default();
+        for (operation, approval, first_delivery_recipient, mut tip) in self.entries {
+            let mut receipt_history = Vec::new();
             while tip != 0 {
-                let (parent, index) = storage.edges[tip - 1];
-                entry.receipt_history.push(storage.originals[index].clone());
+                let (parent, index) = self.edges[tip - 1];
+                receipt_history.push(originals[index].clone());
                 tip = parent;
             }
-            entry.receipt_history.reverse();
-            journal.entries.push(entry);
+            receipt_history.reverse();
+            operations.entries.push(OperationEntry {
+                operation,
+                approval,
+                first_delivery_recipient,
+                receipt_history,
+            });
         }
+        let records = originals
+            .into_iter()
+            .take(self.applied)
+            .map(Arc::unwrap_or_clone)
+            .collect();
+        Ok(PortableHistory {
+            records,
+            operations,
+        })
+    }
+
+    fn journal(self, budget: usize) -> io::Result<OperationJournal> {
+        if self.applied != 0 {
+            return Err(rejected());
+        }
+        Ok(self.unpack(budget)?.operations)
+    }
+}
+
+impl Serialize for OperationJournal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let storage = JournalStorage::pack(&[], self);
+        storage
+            .check(MAX_EVIDENCE_BYTES)
+            .map_err(serde::ser::Error::custom)?;
+        storage.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OperationJournal {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        JournalStorage::deserialize(de)?
+            .journal(MAX_EVIDENCE_BYTES)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for PortableHistory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let storage = JournalStorage::pack(&self.records, &self.operations);
+        storage
+            .check(MAX_EVIDENCE_BYTES)
+            .map_err(serde::ser::Error::custom)?;
+        storage.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableHistory {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        JournalStorage::deserialize(de)?
+            .unpack(MAX_EVIDENCE_BYTES)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl OperationJournal {
+    pub fn storage_bytes(&self, network: NetworkAnchor) -> io::Result<Vec<u8>> {
+        self.verify(network)?;
+        let mut bytes = COMPACT_JOURNAL.to_vec();
+        serde_json::to_writer(&mut bytes, self)?;
+        Ok(bytes)
+    }
+
+    pub fn from_storage_bytes(
+        network: NetworkAnchor,
+        bytes: &[u8],
+        max_evidence_bytes: usize,
+    ) -> io::Result<Self> {
+        let payload = bytes.strip_prefix(COMPACT_JOURNAL).ok_or_else(rejected)?;
+        let storage: JournalStorage = serde_json::from_slice(payload)?;
+        let journal = storage.journal(max_evidence_bytes.min(MAX_EVIDENCE_BYTES))?;
         journal.verify(network)?;
         Ok(journal)
     }
@@ -542,7 +671,7 @@ impl OperationJournal {
         }
         let mut ids = std::collections::BTreeSet::new();
         let mut auth = ManagementAuth::new(network);
-        let mut prefix: &[(Vec<u8>, Option<Vec<u8>>)] = &[];
+        let mut prefix: &[Arc<Original>] = &[];
         for entry in &self.entries {
             entry.operation.check_description(network)?;
             if !ids.insert(entry.operation.id) {
@@ -554,8 +683,10 @@ impl OperationJournal {
                     auth = ManagementAuth::new(network);
                     prefix = &[];
                 }
-                auth.replay_page(&entry.receipt_history[prefix.len()..])
-                    .map_err(io::Error::other)?;
+                for original in &entry.receipt_history[prefix.len()..] {
+                    auth.accept_record(&original.0, original.1.as_deref())
+                        .map_err(io::Error::other)?;
+                }
                 prefix = &entry.receipt_history;
                 if !auth.contains_operation(approval.record_id()) {
                     return Err(rejected());
@@ -633,11 +764,7 @@ impl OperationJournal {
         approval: DeviceApproval,
         history: ManagementRecords,
     ) -> io::Result<()> {
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.operation.id == approval.operation.id)
-            .ok_or_else(rejected)?;
+        let entry = self.get(approval.operation.id)?;
         approval.verify(&entry.operation, entry.operation.description.network)?;
         if let Some(existing) = &entry.approval {
             if existing != &approval {
@@ -652,7 +779,23 @@ impl OperationJournal {
         {
             return Err(rejected());
         }
-        entry.receipt_history = history;
+        let mut shared = std::collections::HashMap::new();
+        for record in self.entries.iter().flat_map(|entry| &entry.receipt_history) {
+            shared.entry(Hash::digest(&record.0)).or_insert(record);
+        }
+        let evidence = history
+            .into_iter()
+            .map(|record| match shared.get(&Hash::digest(&record.0)) {
+                Some(&existing) if **existing == record => Arc::clone(existing),
+                _ => Arc::new(record),
+            })
+            .collect();
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.operation.id == approval.operation.id)
+            .ok_or_else(rejected)?;
+        entry.receipt_history = evidence;
         entry.approval = Some(approval);
         Ok(())
     }
@@ -818,6 +961,43 @@ mod operations_tests {
         );
         auth.accept(&add).unwrap();
         (root, admin, member, anchor, auth)
+    }
+
+    #[test]
+    fn ordinary_members_are_confirmation_contacts_but_cannot_sign_without_custody() {
+        let (_, admin, member, anchor, auth) = network();
+        let a = admin.verifying_key();
+        let b = member.verifying_key();
+        let op = DeviceOperation::propose(anchor, &auth, a, DeviceAction::AppointAdministrator, b)
+            .unwrap();
+        let id = op.id;
+        let mut journal = OperationJournal::default();
+        journal.retain(op).unwrap();
+        let entry = journal.get(id).unwrap();
+        let routes = entry.confirmation_routes(&auth, a, false).unwrap();
+        assert_eq!(routes.operation, id);
+        assert_eq!(routes.request, vec![b]);
+        assert_eq!(routes.collect, vec![b]);
+        assert!(!routes.confirm_here);
+        assert!(
+            entry
+                .confirmation_routes(&auth, b, true)
+                .unwrap()
+                .confirm_here
+        );
+        assert!(
+            !entry
+                .confirmation_routes(&auth, b, false)
+                .unwrap()
+                .confirm_here
+        );
+        let ApprovalDecision::SignGenesis(pending) = journal
+            .approval_decision(id, anchor, &auth, b, ApprovalContext::ConfirmGenesis)
+            .unwrap()
+        else {
+            panic!("expected an exact genesis confirmation");
+        };
+        assert!(pending.sign(&member).is_err());
     }
 
     #[test]
@@ -1276,11 +1456,30 @@ mod operations_tests {
         assert_eq!(storage.originals.len(), auth.headers().len() + 2);
         assert_eq!(storage.edges.len(), storage.originals.len());
         assert!(OperationJournal::from_storage_bytes(anchor, &bytes, 1).is_err());
-        let legacy = serde_json::to_vec(&journal).unwrap();
-        for encoded in [&bytes, &legacy] {
-            let restored =
-                OperationJournal::from_storage_bytes(anchor, encoded, 1024 * 1024).unwrap();
-            assert_eq!(serde_json::to_vec(&restored).unwrap(), legacy);
+        let restored = OperationJournal::from_storage_bytes(anchor, &bytes, 1024 * 1024).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &restored.entries[0].receipt_history[0],
+            &restored.entries[1].receipt_history[0]
+        ));
+        let portable = super::PortableHistory {
+            records: restored.entries[0].receipt_history(),
+            operations: restored,
+        };
+        let encoded = serde_json::to_vec(&portable).unwrap();
+        let packed: JournalStorage = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(packed.originals.len(), storage.originals.len());
+        let reopened: super::PortableHistory = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(reopened.records, portable.records);
+        reopened.operations.verify(anchor).unwrap();
+        for entry in &journal.entries {
+            assert_eq!(
+                reopened
+                    .operations
+                    .get(entry.operation.id)
+                    .unwrap()
+                    .receipt_history(),
+                entry.receipt_history()
+            );
         }
     }
 

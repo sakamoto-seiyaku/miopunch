@@ -5,7 +5,8 @@ use crate::{
     client_invitation::ClientInvitation,
     device_operation::{DeviceAction, DeviceOperation},
     device_protocol::DepartureDelivery,
-    migration_progress::{MigrationPhase, SourceExit},
+    migration_progress::{MigrationPhase, ReplacementReadiness, SourceExit},
+    precode_policy::MigrationRedemption,
     service_policy::POLICY_ALPN,
     service_protocol::{MemberSync, MemberSyncMembership, MemberSyncMode, next_member_sync_peer},
 };
@@ -22,7 +23,6 @@ pub(super) struct SavedMigration {
     destination: NetworkAnchor,
     pub(super) inactive: Box<SavedNode>,
     verified: Option<VerifiedTarget>,
-    receipt_pending: bool,
 }
 
 impl SavedMigration {
@@ -171,6 +171,7 @@ impl SavedNode {
             "source": migration.source, "destination": migration.destination,
             "phase": phase, "admission": admission.map(|attempt| attempt.public_json()),
             "switched": migration.switched(), "source_exit": source_exit,
+            "replacement": source_exit.replacement_readiness(migration.switched(), migration.preparation_ended()),
         })))
     }
 
@@ -178,18 +179,30 @@ impl SavedNode {
         let Some(migration) = &self.migration else {
             return Ok(());
         };
-        let in_progress = if migration.switched() {
-            matches!(
-                migration.inactive.migration_source_exit()?,
-                SourceExit::NotStarted | SourceExit::PendingDelivery { .. }
-            )
+        let exit = if migration.switched() {
+            migration.inactive.migration_source_exit()?
         } else {
-            !migration.preparation_ended()
+            SourceExit::NotStarted
         };
-        if in_progress {
-            return Err(error(
+        match exit.replacement_readiness(migration.switched(), migration.preparation_ended()) {
+            ReplacementReadiness::Ready => Ok(()),
+            ReplacementReadiness::ConfirmSourceExit => Err(error(
+                "old network membership remains active; confirm departure with its genesis credential on this device before replacement",
+            )),
+            _ => Err(error(
                 "finish the pending network migration before replacing this device",
-            ));
+            )),
+        }
+    }
+
+    fn check_redemption(&self, binding: Option<MigrationRedemption>) -> Result<(), JsValue> {
+        if let Some(binding) = binding
+            && !self
+                .complete_invitation
+                .as_ref()
+                .is_some_and(|saved| binding.is_current(self.request, saved))
+        {
+            return Err(error("migration invitation changed"));
         }
         Ok(())
     }
@@ -242,13 +255,7 @@ impl BrowserNetwork {
             .update_saved(|active| {
                 let source = active.invitation()?.anchor;
                 let destination = invitation.anchor().map_err(error)?;
-                if active.stage() != "Complete"
-                    || active.guest.is_some()
-                    || active
-                        .migration
-                        .as_ref()
-                        .is_some_and(|migration| !migration.preparation_ended())
-                {
+                if active.stage() != "Complete" || active.guest.is_some() {
                     return Err(error("this device cannot start a new migration"));
                 }
                 if source.root == destination.root
@@ -263,6 +270,33 @@ impl BrowserNetwork {
                     .as_ref()
                     .ok_or_else(rejected)?
                     .migration_target(active.complete_invitation.as_ref(), &invitation)?;
+                if let Some(migration) = active.migration.as_mut()
+                    && !migration.preparation_ended()
+                {
+                    if migration.switched() || migration.destination != destination {
+                        return Err(error("this device cannot start a new migration"));
+                    }
+                    let target = &mut migration.inactive;
+                    let phase = match target.stage() {
+                        "Complete" => MigrationPhase::MaterialsSaved,
+                        "PendingMaterials" => MigrationPhase::PendingMaterials,
+                        _ => MigrationPhase::Preparing,
+                    };
+                    let binding = MigrationRedemption::renew(
+                        phase,
+                        target.request,
+                        iroh_base::EndpointId::from_bytes(target.identity().as_bytes())
+                            .map_err(error)?,
+                        target.complete_invitation.as_ref().ok_or_else(rejected)?,
+                        &invitation,
+                        target.admission_attempt(),
+                    )
+                    .map_err(error)?;
+                    target.resources = Some(resources);
+                    target.select_invitation(invitation)?;
+                    target.check_redemption(Some(binding))?;
+                    return active.migration_progress()?.ok_or_else(rejected);
+                }
                 let mut target = SavedNode::fresh(active.key);
                 target
                     .device_naming
@@ -275,7 +309,6 @@ impl BrowserNetwork {
                     destination,
                     inactive: Box::new(target),
                     verified: None,
-                    receipt_pending: false,
                 });
                 active.migration_progress()?.ok_or_else(rejected)
             })
@@ -452,7 +485,8 @@ impl Worker {
                 "Rejected" | "Removed" => return Ok(false),
                 "Complete" => {
                     let mut other = migration.inactive.as_ref().clone();
-                    if migration.receipt_pending && self.retry_receipt(&other, lease).await.is_ok()
+                    if !other.admission.pending_receipts.is_empty()
+                        && self.retry_receipt(&other, lease).await.is_ok()
                     {
                         other = self.mark_receipt_done().await?;
                     }
@@ -605,6 +639,17 @@ impl Worker {
     async fn fetch_admission(&self, saved: &mut SavedNode, lease: u32) -> Result<(), JsValue> {
         let deadline = Instant::now() + self.budget;
         let peer = saved.invitation()?.contact;
+        let binding = if saved.precode.is_some() {
+            Some(
+                MigrationRedemption::binding(
+                    saved.request,
+                    saved.complete_invitation.as_ref().ok_or_else(rejected)?,
+                )
+                .map_err(error)?,
+            )
+        } else {
+            None
+        };
         let connection = self
             .control(saved, lease, peer, saved.request_alpn(), deadline)
             .await?;
@@ -615,6 +660,12 @@ impl Worker {
                 // Dial against the persisted migration scope, then refresh only
                 // this device's name in the outgoing request view.
                 let active = self.gate.service_snapshot()?;
+                active
+                    .migration
+                    .as_ref()
+                    .ok_or_else(rejected)?
+                    .inactive
+                    .check_redemption(binding)?;
                 saved
                     .device_naming
                     .copy_local_from(active.identity(), &active.device_naming);
@@ -624,6 +675,7 @@ impl Worker {
             .await?;
         if matches!(status, 0 | 1 | 3) {
             self.update_inactive(|target| {
+                target.check_redemption(binding)?;
                 target
                     .device_naming
                     .copy_local_from(saved.identity(), &saved.device_naming);
@@ -659,12 +711,10 @@ impl Worker {
                     let gate = gate.clone();
                     async move {
                         gate.update_saved_owned(move |active| {
-                            active
-                                .migration
-                                .as_mut()
-                                .ok_or_else(rejected)?
-                                .inactive
-                                .save_admission_history(checkpoint)
+                            let target =
+                                &mut active.migration.as_mut().ok_or_else(rejected)?.inactive;
+                            target.check_redemption(binding)?;
+                            target.save_admission_history(checkpoint)
                         })
                         .await
                         .map_err(|failure| std::io::Error::other(format!("{failure:?}")))
@@ -674,6 +724,7 @@ impl Worker {
             .await?;
         let mut authorized = None;
         self.update_inactive(|target| {
+            target.check_redemption(binding)?;
             *target = target.with_authorized_admission(history)?;
             authorized = Some(target.clone());
             Ok(())
@@ -689,8 +740,9 @@ impl Worker {
         self.gate
             .update_saved(|active| {
                 let migration = active.migration.as_mut().ok_or_else(rejected)?;
+                migration.inactive.check_redemption(binding)?;
+                complete.queue_admission_receipt()?;
                 *migration.inactive = complete;
-                migration.receipt_pending = true;
                 Ok(())
             })
             .await?;
@@ -708,7 +760,8 @@ impl Worker {
         self.gate
             .update_saved_owned(|node| {
                 let migration = node.migration.as_mut().ok_or_else(rejected)?;
-                migration.receipt_pending = false;
+                let receipt = migration.inactive.admission_receipt()?;
+                migration.inactive.admission.settle_receipt(receipt);
                 migration.inactive.admission_history = None;
                 Ok(migration.inactive.as_ref().clone())
             })
@@ -876,19 +929,14 @@ impl Worker {
             peer,
             admission: target.admission_attempt().ok_or_else(rejected)?,
         });
-        let pending = if migration.receipt_pending {
-            Some(target.pending_admission_receipt()?)
-        } else {
-            None
-        };
-        migration.receipt_pending = false;
+        let pending = !target.admission.pending_receipts.is_empty();
         target.migration = Some(migration);
         let files = self
             .files
             .prepare_switch(target.invitation()?.anchor.genesis)
             .await?;
-        write.switch(&target, pending.as_deref(), files).await?;
-        if pending.is_some() {
+        write.switch(&target, files).await?;
+        if pending {
             self.receipt_ready.notify_one();
         }
         Ok(true)

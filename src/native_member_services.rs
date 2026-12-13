@@ -3,7 +3,7 @@ pub(crate) mod datagram_scheduler;
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     future::Future,
     io,
     sync::{Arc, Mutex, Weak},
@@ -25,7 +25,7 @@ use tokio::{sync::broadcast, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    channel_stream::{BoundChannel, ChannelHandle, Pairings},
+    channel_stream::{BoundChannel, ChannelHandle, MemberIngress, Pairings},
     data_stream::DataStream,
     forwarding::ChannelRequest,
     native_client::ClientError,
@@ -122,30 +122,45 @@ impl PeerDials {
         }
     }
 
-    pub(crate) async fn connect(
+    async fn acquire<T>(
+        &self,
+        peer: EndpointId,
+        deadline: Instant,
+        contact: impl FnOnce() -> T,
+    ) -> Result<T::Output, ClientError>
+    where
+        T: Future,
+    {
+        require_time(deadline)?;
+        let dial = self.dial(peer);
+        let mutex = dial.mutex.as_ref().expect("peer setup queue owner");
+        let _setup = tokio::time::timeout_at(deadline, mutex.lock()).await?;
+        require_time(deadline)?;
+        Ok(tokio::time::timeout_at(deadline, contact()).await?)
+    }
+
+    pub(crate) async fn connect_until(
         &self,
         resources: &ResourceEndpoint,
         target: EndpointAddr,
         service: MemberService,
+        caller: Instant,
     ) -> Result<ServiceTransport, ClientError> {
-        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
-        tokio::time::timeout_at(deadline, async {
-            let contact = {
-                let dial = self.dial(target.id);
-                let _setup = dial
-                    .mutex
-                    .as_ref()
-                    .expect("peer setup queue owner")
-                    .lock()
-                    .await;
-                resources
-                    .dial_service_until(target, service, deadline)
-                    .await?
-            };
-            contact.open(service).await
-        })
-        .await?
+        let deadline = caller.min(resources.contact_deadline());
+        let contact = self
+            .acquire(target.id, deadline, || {
+                resources.dial_service_until(target, service, deadline)
+            })
+            .await??;
+        require_time(deadline)?;
+        tokio::time::timeout_at(deadline, contact.open(service)).await?
     }
+}
+
+fn require_time(deadline: Instant) -> io::Result<()> {
+    crate::connection_budget::remaining_at(deadline, Instant::now())
+        .map(|_| ())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
 }
 
 fn retryable_channel_contact(error: &ClientError) -> bool {
@@ -168,8 +183,9 @@ impl ResourceEndpoint {
         target: EndpointAddr,
         service: MemberService,
     ) -> Result<ServiceTransport, ClientError> {
-        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        let deadline = self.contact_deadline();
         let contact = self.dial_service_until(target, service, deadline).await?;
+        require_time(deadline)?;
         tokio::time::timeout_at(deadline, contact.open(service)).await?
     }
 
@@ -184,11 +200,14 @@ impl ResourceEndpoint {
         tokio::time::timeout_at(deadline, async {
             let mut previous = request.clone();
             loop {
+                require_time(deadline).map_err(|_| crate::business_channel::RecoveryExpired)?;
                 let result = match self
                     .dial_service_until(target.clone(), service, deadline)
                     .await
                 {
                     Ok(contact) => {
+                        require_time(deadline)
+                            .map_err(|_| crate::business_channel::RecoveryExpired)?;
                         let result = contact.channel(service, Some(&previous)).await;
                         if result.is_err() {
                             previous = previous.next_attempt()?;
@@ -197,6 +216,7 @@ impl ResourceEndpoint {
                     }
                     Err(error) => Err(error),
                 };
+                require_time(deadline).map_err(|_| crate::business_channel::RecoveryExpired)?;
                 match result {
                     Ok(next) => return Ok(next),
                     Err(error) if retryable_channel_contact(&error) => {
@@ -216,16 +236,18 @@ impl ResourceEndpoint {
         target: EndpointAddr,
         service: MemberService,
     ) -> Result<ServiceContact, ClientError> {
-        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        let deadline = self.contact_deadline();
         self.dial_service_until(target, service, deadline).await
     }
 
-    async fn dial_service_until(
+    pub(crate) async fn dial_service_until(
         &self,
         target: EndpointAddr,
         service: MemberService,
         deadline: Instant,
     ) -> Result<ServiceContact, ClientError> {
+        let deadline = deadline.min(self.contact_deadline());
+        require_time(deadline)?;
         let (_, gate) = self
             .member_fusion
             .as_ref()
@@ -257,7 +279,9 @@ impl ResourceEndpoint {
                     ))
                 },
                 |target, alpn| async move {
-                    Ok(ServiceContact::Legacy(self.connect(target, alpn).await?))
+                    Ok(ServiceContact::Legacy(
+                        self.connect_until(target, alpn, deadline).await?,
+                    ))
                 },
             )
             .await
@@ -889,13 +913,11 @@ async fn serve_incoming<F: Future<Output = ()> + Send + 'static>(
     #[cfg(feature = "nat-lab-test-hooks")] fault: &crate::channel_stream::PairingFault,
     dispatch: impl Fn(MemberWork) -> F,
 ) {
-    const MAX_HANDLERS: usize = 100;
-    const MAX_OPENING: usize = MAX_HANDLERS + 1;
     const MAX_MAINTENANCE: usize = 2;
     let pairs = Pairings::new(connection);
     let mut opening = futures_util::stream::FuturesUnordered::new();
     let mut handlers = JoinSet::new();
-    let mut ready = VecDeque::new();
+    let mut ingress = MemberIngress::default();
     let mut maintenance = JoinSet::new();
     loop {
         tokio::select! {
@@ -903,7 +925,7 @@ async fn serve_incoming<F: Future<Output = ()> + Send + 'static>(
             _ = connection.closed() => break,
             _ = maintenance.join_next(), if !maintenance.is_empty() => {}
             _ = handlers.join_next(), if !handlers.is_empty() => {
-                if let Some(work) = ready.pop_front() {
+                if let Some(work) = ingress.handler_finished() {
                     handlers.spawn(dispatch(work));
                 }
             }
@@ -913,15 +935,11 @@ async fn serve_incoming<F: Future<Output = ()> + Send + 'static>(
                     if maintenance.len() < MAX_MAINTENANCE {
                         maintenance.spawn(dispatch(work));
                     }
-                } else if handlers.len() < MAX_HANDLERS {
+                } else if let Ok(Some(work)) = ingress.classified(work, handlers.len()) {
                     handlers.spawn(dispatch(work));
-                } else if ready.len() < MAX_HANDLERS {
-                    // A handler can outlive its stream. Keep the next business
-                    // (including a completed pair) without blocking maintenance.
-                    ready.push_back(work);
                 }
             }
-            result = connection.incoming_bi(), if opening.len() < MAX_OPENING => {
+            result = connection.incoming_bi(), if ingress.can_open(opening.len()) => {
                 let Ok(incoming) = result else { break };
                 opening.push(tokio::time::timeout(
                     Duration::from_secs(60),
@@ -943,7 +961,7 @@ impl MemberServices {
         work: MemberWork,
         desktop_datagrams: &broadcast::Sender<Bytes>,
     ) {
-        use crate::shared_member_relay::{ATTACH, FIND, OFFER, read_operation};
+        use crate::shared_member_relay::{ATTACH, FIND, OFFER, RELEASE_IDLE, read_operation};
 
         match work {
             MemberWork::Maintenance(stream) => {
@@ -959,6 +977,9 @@ impl MemberServices {
                     }
                     Ok(ATTACH) => {
                         let _ = relay.transport.attach(connection, stream).await;
+                    }
+                    Ok(RELEASE_IDLE) => {
+                        let _ = relay.transport.release_idle(connection, stream).await;
                     }
                     Ok(OFFER) if !connection.has_qualified_direct() => {
                         if let Ok(address) = relay.transport.receive_offer(connection, stream).await
@@ -1214,6 +1235,40 @@ pub(crate) mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn expired_waiter_never_dials_or_blocks_another_peer() {
+        let queue = PeerDials::default();
+        let peer = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let holder = queue.dial(peer);
+        let guard = holder.mutex.as_ref().unwrap().lock().await;
+        let calls = Cell::new(0);
+        let contact = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(())
+        };
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let mut waiting = Box::pin(queue.acquire(peer, deadline, contact));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        queue
+            .acquire(other, Instant::now() + IO, contact)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(waiting.await.is_err());
+        drop(guard);
+        drop(holder);
+        // Even a ready lock must not start a dial past the submission clock.
+        assert!(queue.acquire(peer, deadline, contact).await.is_err());
+        assert_eq!(calls.get(), 1);
+        queue
+            .acquire(peer, Instant::now() + IO, contact)
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(queue.dials.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

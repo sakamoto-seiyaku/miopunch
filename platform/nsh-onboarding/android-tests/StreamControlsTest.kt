@@ -130,7 +130,40 @@ private fun commits() {
     check(parts.all { it.toByteArray().size <= 1024 } && parts.joinToString("") == long)
 }
 
+private fun completeEdits() {
+    check(ImeEdit.commit("hello")?.chunks == listOf("hello"))
+    check(ImeEdit.commit("") == ImeEdit(emptyList(), emptyList()))
+    check(ImeEdit.commit("\n")?.taps == listOf(0x28))
+    check(ImeEdit.commit("x".repeat(1024) + "\ud800") == null)
+    check(ImeEdit.delete(17, 1)?.taps == List(17) { 0x2a } + 0x4c)
+    check(ImeEdit.delete(32, 1) == null && ImeEdit.delete(-1, 0) == null)
+}
+
+private fun projection() {
+    val portrait = 1080 to 2400
+    val landscape = 2400 to 1080
+    for (screenFirst in listOf(true, false)) {
+        val scope = ProjectionScope(true)
+        scope.observe(portrait, 0, portrait)
+        check(scope.state == ProjectionScope.State.Full)
+        if (screenFirst) scope.observe(landscape, 1, portrait) else scope.observe(portrait, 0, landscape)
+        check(scope.state == ProjectionScope.State.Waiting)
+        scope.observe(landscape, 1, landscape)
+        check(scope.state == ProjectionScope.State.Full)
+        scope.observe(landscape, 1, 1200 to 900)
+        scope.timeout()
+        scope.observe(landscape, 1, landscape)
+        check(scope.state == ProjectionScope.State.Restricted)
+    }
+    val unknown = ProjectionScope(false)
+    unknown.observe(portrait, 0, portrait)
+    check(unknown.state != ProjectionScope.State.Full)
+}
+
 fun main() {
+    check(startupOffer(setOf(Triple(2, 1080, 60), Triple(1, 720, 60)), true) == 4096 + 2 + 64)
+    projection()
+    completeEdits()
     speedCurve()
     geometry()
     trackpad()

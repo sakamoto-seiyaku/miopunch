@@ -14,12 +14,12 @@ use miocube_types::{
     host_ipc::{
         LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiForwardEntryDto,
         LocalApiGuestOutcome, LocalApiResponse, LocalApiStage, LocalApiUploadOutcome,
-        MemberPingDto,
+        MemberPingDto, RelayProbeOutcome, ThroughputProvenance,
     },
     virtual_network::{
-        OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
-        SubnetRoutePreflightDto, SubnetRouteViewDto, VirtualNetworkAclSnapshotDto,
-        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+        OverlayProbeState, SubnetAcceptMode, SubnetApprovalAction, SubnetOfferApproval,
+        SubnetRouteBlockReason, SubnetRoutePreflightDto, SubnetRouteViewDto,
+        VirtualNetworkAclSnapshotDto, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
     },
 };
 use serde::Serialize;
@@ -284,6 +284,25 @@ impl<'a> Output<'a> {
         ) {
             return Err(CliError::failed("unexpected credential payload"));
         }
+        if let LocalApiResponse::AdminAction {
+            result: LocalApiAdminResult::ReplacementStatus { replacement },
+        } = response
+        {
+            use miocube_types::host_ipc::LocalApiReplacementStatus as Status;
+            // TargetReady contains a credential. Never serialize it to stdout.
+            let (stage, package) = match replacement {
+                Status::None => ("none", None),
+                Status::SourcePaused { package_id } => ("source_paused", Some(package_id)),
+                Status::TargetQualifying { package_id } => ("target_qualifying", Some(package_id)),
+                Status::TargetReady { package_id, .. } => ("target_ready", Some(package_id)),
+                Status::SourceRetired { package_id } => ("source_retired", Some(package_id)),
+            };
+            self.success(
+                &json!({"status":"replacement_status", "stage":stage, "package_id":package}),
+                format_args!("Replacement: {stage}\nPackage: {}", opt(package)),
+            )?;
+            return Ok(Exit::Ok);
+        }
         if let LocalApiResponse::SubnetRoutes { routes } = response {
             self.subnet_routes(routes)?;
             return Ok(Exit::Ok);
@@ -354,13 +373,21 @@ impl<'a> Output<'a> {
                     )?;
                 }
                 LocalApiEvent::ThroughputFinished { peer, result, .. } => {
+                    write!(self.stderr, "{peer}  {:?}  ", result.mode)?;
+                    if result.provenance != ThroughputProvenance::NoSample {
+                        write!(
+                            self.stderr,
+                            "{:.2} Mbit/s ({} bytes over {:.2}s)  ",
+                            result.mbps,
+                            result.bytes,
+                            result.elapsed_ms as f64 / 1000.0,
+                        )?;
+                    }
                     writeln!(
                         self.stderr,
-                        "{peer}  {:?}  {:.2} Mbit/s over {:.2}s ({:?})",
-                        result.mode,
-                        result.mbps,
-                        result.elapsed_ms as f64 / 1000.0,
-                        result.stop_reason
+                        "source={} stop={}",
+                        label(result.provenance),
+                        label(result.stop_reason),
                     )?;
                     if let Some(detail) = &result.detail {
                         writeln!(self.stderr, "  {detail}")?;
@@ -427,6 +454,7 @@ impl<'a> Output<'a> {
 pub(crate) enum TerminalWrite {
     Bytes(crate::transport::StreamData),
     Event(LocalApiEvent),
+    Workspace(String),
     Closed,
 }
 
@@ -464,6 +492,15 @@ impl TerminalOutput {
                         match message {
                             TerminalWrite::Bytes(bytes) => out.terminal_bytes(bytes.payload())?,
                             TerminalWrite::Event(event) => out.event(&event)?,
+                            TerminalWrite::Workspace(name) if json => write_json_line(
+                                out.stderr,
+                                &json!({"event": "workspace", "workspace": name}),
+                            )?,
+                            TerminalWrite::Workspace(name) => {
+                                out.notice(&format!(
+                                    "Workspace: {name} (reattach with --workspace {name})"
+                                ))?;
+                            }
                             TerminalWrite::Closed if json => {
                                 out.success(&json!({"event": "closed"}), "")?;
                             }
@@ -729,6 +766,7 @@ fn route_state(route: &SubnetRouteViewDto) -> &'static str {
                 "blocked(physical-precedence-unavailable)"
             }
             Some(Blocked::UnsupportedPlatform) => "blocked(unsupported-platform)",
+            Some(Blocked::ApprovalConflict) => "blocked(approval-conflict)",
             Some(Blocked::NotApproved) => "pending-approval",
             _ if !route.local_accepted => "not-accepted",
             Some(Blocked::Disabled) => "blocked(disabled)",
@@ -765,6 +803,13 @@ fn preflight_summary(candidate: &SubnetRoutePreflightDto) -> String {
 }
 
 fn route_details(out: &mut dyn Write, route: &SubnetRouteViewDto) -> io::Result<()> {
+    if route.accept_mode.is_some() && !route.local_accepted {
+        writeln!(
+            out,
+            "  Saved preference does not currently apply. Cancel: route unaccept {}",
+            terminal_text(&route.route_id)
+        )?;
+    }
     for (flag, view) in [
         ("", &route.bare_ipv4_preflight),
         (" --via6", &route.via6_preflight),
@@ -798,7 +843,8 @@ fn render_subnet_routes(out: &mut dyn Write, routes: &[SubnetRouteViewDto]) -> i
             "ROUTE ID",
             "CIDR",
             "STATUS",
-            "MODE",
+            "SAVED MODE",
+            "MATCHED",
             "BARE PREFLIGHT",
             "4VIA6 PREFLIGHT",
             "4VIA6 PREFIX",
@@ -818,6 +864,7 @@ fn render_subnet_routes(out: &mut dyn Write, routes: &[SubnetRouteViewDto]) -> i
                 route.prefix.clone(),
                 route_state(route).into(),
                 mode.into(),
+                route.local_accepted.to_string(),
                 preflight_summary(&route.bare_ipv4_preflight),
                 preflight_summary(&route.via6_preflight),
                 opt((!route.via6_prefix.is_empty()).then_some(route.via6_prefix.as_str())),
@@ -940,6 +987,8 @@ fn render_virtual_network_status(
                 "OFFER ID",
                 "PROVIDER",
                 "APPROVAL",
+                "RAW APPROVAL",
+                "ACTION",
                 "PRIORITY",
                 "LABEL",
                 "BACKUP FOR",
@@ -951,6 +1000,13 @@ fn render_virtual_network_status(
                         offer.offer_id.to_string(),
                         offer.provider.to_string(),
                         label(offer.approval),
+                        offer.has_raw_approval.to_string(),
+                        match offer.approval_action(status.can_approve_routes) {
+                            Some(SubnetApprovalAction::Approve) => "approve",
+                            Some(SubnetApprovalAction::Revoke) => "revoke",
+                            None => "-",
+                        }
+                        .into(),
                         offer.priority.to_string(),
                         opt(offer.label.as_deref()),
                         opt(offer.backup_for_route_id.as_deref()),
@@ -1146,12 +1202,18 @@ fn render_response(
             )?;
             table(
                 out,
-                ["RELAY", "REACHABLE", "RTT (ms)"],
+                ["RELAY", "PROBE", "RTT (ms)"],
                 report.relays.iter().map(|relay| {
                     [
                         relay.name.clone(),
-                        flag(Some(relay.reachable)).into(),
-                        opt(relay.rtt_ms),
+                        match relay.probe {
+                            RelayProbeOutcome::NotProbed => "not_probed",
+                            RelayProbeOutcome::TimedOut => "timed_out",
+                            RelayProbeOutcome::Unreachable => "unreachable",
+                            RelayProbeOutcome::Reachable { .. } => "reachable",
+                        }
+                        .into(),
+                        opt(relay.probe.rtt_ms()),
                     ]
                 }),
                 "No relay measurements.",
@@ -1300,9 +1362,10 @@ fn render_response(
                 terminal_text(&preflight_summary(&route.via6_preflight))
             )?;
             route_details(out, route)?;
-            if !route.local_accepted {
+            if route.accept_mode.is_none() {
                 writeln!(out, "Local acceptance cancelled.")?;
-            } else if route.accept_mode == Some(SubnetAcceptMode::BareIpv4)
+            } else if route.local_accepted
+                && route.accept_mode == Some(SubnetAcceptMode::BareIpv4)
                 && !route.installed
                 && !route.bare_ipv4_preflight.is_available()
                 && route.via6_preflight.is_available()
@@ -1323,10 +1386,18 @@ fn render_response(
         }
         LocalApiResponse::Serve { entries } => table(
             out,
-            ["TARGET", "LABEL", "ALLOWED PEERS"],
+            [
+                "TARGET",
+                "RULE ENABLED",
+                "MASTER ENABLED",
+                "LABEL",
+                "ALLOWED PEERS",
+            ],
             entries.iter().map(|entry| {
                 [
                     entry.target.clone(),
+                    entry.enabled.to_string(),
+                    entry.master_enabled.to_string(),
                     opt(entry.label.as_deref()),
                     entry
                         .allowed_peers
@@ -1359,7 +1430,15 @@ fn render_response(
         ),
         LocalApiResponse::Files { tasks } => table(
             out,
-            ["TASK", "DIRECTION", "PEER", "NAME", "BYTES", "STATE"],
+            [
+                "TASK",
+                "DIRECTION",
+                "PEER",
+                "NAME",
+                "BYTES",
+                "STATE",
+                "ERROR",
+            ],
             tasks.iter().map(|task| {
                 [
                     task.id.clone(),
@@ -1368,11 +1447,15 @@ fn render_response(
                     task.name.clone(),
                     format!("{}/{}", task.bytes, task.size),
                     label(task.state),
+                    opt(task.error.map(label)),
                 ]
             }),
             "No file tasks.",
         ),
         LocalApiResponse::AdminAction { result } => match result {
+            LocalApiAdminResult::ReplacementStatus { .. } => {
+                Err(io::Error::other("unexpected replacement payload"))
+            }
             LocalApiAdminResult::CustodyStatus {
                 holder,
                 holds_genesis,

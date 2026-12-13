@@ -8,7 +8,7 @@ use std::{
 
 use iroh_base::EndpointId;
 pub use miocube_types::virtual_network::SubnetRouteBlockReason as RouteBlockReason;
-use miocube_types::virtual_network::SubnetRoutePreflightDto;
+use miocube_types::virtual_network::{SubnetOfferApproval, SubnetRoutePreflightDto};
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,45 @@ pub struct SubnetOfferRecord {
     pub conflicted: bool,
 }
 
+/// Project both fields to SubnetOfferDto; its approval_action intersects
+/// frontier eligibility with the viewer's administrative authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OfferDecision {
+    pub approval: SubnetOfferApproval,
+    pub has_raw_approval: bool,
+}
+
+impl SubnetOfferRecord {
+    /// Use the same verified ledger snapshot that produced this record.
+    pub fn decision(&self, ledger: &ServiceLedger) -> OfferDecision {
+        self.project_approval(
+            ledger.has_active_raw_approval(self.offer_id),
+            ledger
+                .previously_approved_subnet_offers()
+                .contains(&self.offer_id),
+        )
+    }
+
+    fn project_approval(&self, raw: bool, previous: bool) -> OfferDecision {
+        use SubnetOfferApproval::*;
+        let approval = if self.withdrawn {
+            Withdrawn
+        } else if self.conflicted {
+            Conflicted
+        } else if self.approval.is_some() {
+            Approved
+        } else if previous && !raw {
+            Revoked
+        } else {
+            Pending
+        };
+        OfferDecision {
+            approval,
+            has_raw_approval: raw,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalRouteAcceptance {
     pub enabled: bool,
@@ -55,7 +94,35 @@ pub struct LocalRouteAcceptance {
     pub accepted_site_id: Option<u32>,
 }
 
+/// A saved choice belongs to the original route ID, prefix and site, even
+/// while no approval is effective. Only Matching may drive installation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsentState {
+    Disabled,
+    Dormant(RouteMode),
+    IdentityChanged(RouteMode),
+    Matching(RouteMode),
+}
+
 impl LocalRouteAcceptance {
+    pub fn state(&self, route: Option<&LogicalSubnetRoute>) -> ConsentState {
+        if !self.enabled {
+            return ConsentState::Disabled;
+        }
+        let mode = if self.via6 {
+            RouteMode::Via6
+        } else {
+            RouteMode::BareIpv4
+        };
+        match route {
+            None => ConsentState::Dormant(mode),
+            Some(route) if self.accepts(route.prefix, route.site_id) => {
+                ConsentState::Matching(mode)
+            }
+            Some(_) => ConsentState::IdentityChanged(mode),
+        }
+    }
+
     pub fn accepts(&self, prefix: Ipv4Cidr, site_id: u32) -> bool {
         self.enabled
             && self.accepted_prefix == Some(prefix)
@@ -72,6 +139,7 @@ pub enum RouteMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteStatus {
     NotAccepted,
+    NoRemoteProvider,
     Blocked(RouteBlockReason),
     Installed,
 }
@@ -95,6 +163,7 @@ pub struct LogicalSubnetRoute {
     pub candidate_via6_prefix: Option<Ipv6Cidr>,
     /// Present only when this 4via6 route is installed.
     pub via6_prefix: Option<Ipv6Cidr>,
+    /// For a consumer table, only approved remote providers (including offline ones).
     pub providers: Vec<RouteProvider>,
 }
 
@@ -259,6 +328,8 @@ pub struct SubnetRoutingTable {
 }
 
 impl SubnetRoutingTable {
+    /// Topology without a local consumer (ledger and policy inspection only).
+    /// Hosts must build their data-plane projection with `for_consumer`.
     pub fn from_ledger(
         ledger: &ServiceLedger,
         acceptance: &BTreeMap<String, LocalRouteAcceptance>,
@@ -277,7 +348,48 @@ impl SubnetRoutingTable {
         )
     }
 
+    /// Reuse the verified offer snapshot, before applying readiness or ACLs.
+    pub fn for_consumer(
+        local: VerifyingKey,
+        offers: &[SubnetOfferRecord],
+        acceptance: &BTreeMap<String, LocalRouteAcceptance>,
+        local_physical_subnets: &PhysicalPrefixes,
+        ready_offers: &BTreeSet<Hash>,
+        active_pool: &VirtualNetworkPool,
+        guarantees_physical_precedence: bool,
+    ) -> Self {
+        Self::build(
+            Some(local),
+            offers,
+            acceptance,
+            local_physical_subnets,
+            ready_offers,
+            active_pool,
+            guarantees_physical_precedence,
+        )
+    }
+
     fn from_offers(
+        offers: &[SubnetOfferRecord],
+        acceptance: &BTreeMap<String, LocalRouteAcceptance>,
+        local_physical_subnets: &PhysicalPrefixes,
+        ready_offers: &BTreeSet<Hash>,
+        active_pool: &VirtualNetworkPool,
+        guarantees_physical_precedence: bool,
+    ) -> Self {
+        Self::build(
+            None,
+            offers,
+            acceptance,
+            local_physical_subnets,
+            ready_offers,
+            active_pool,
+            guarantees_physical_precedence,
+        )
+    }
+
+    fn build(
+        local: Option<VerifyingKey>,
         offers: &[SubnetOfferRecord],
         acceptance: &BTreeMap<String, LocalRouteAcceptance>,
         local_physical_subnets: &PhysicalPrefixes,
@@ -311,7 +423,9 @@ impl SubnetRoutingTable {
                         via6_prefix: None,
                         providers: Vec::new(),
                     });
-            if (route.site_id, route.prefix) == (approval.site_id, offer.prefix) {
+            if local != Some(offer.provider)
+                && (route.site_id, route.prefix) == (approval.site_id, offer.prefix)
+            {
                 route.providers.push(RouteProvider {
                     offer_id: offer.offer_id,
                     provider: offer.provider,
@@ -326,9 +440,10 @@ impl SubnetRoutingTable {
                 .entry(route.site_id)
                 .or_default()
                 .push(route.route_id.clone());
-            if acceptance
-                .get(&route.route_id)
-                .is_some_and(|choice| !choice.via6 && choice.accepts(route.prefix, route.site_id))
+            if !route.providers.is_empty()
+                && acceptance.get(&route.route_id).is_some_and(|choice| {
+                    !choice.via6 && choice.accepts(route.prefix, route.site_id)
+                })
             {
                 accepted_bare
                     .by_prefix
@@ -346,6 +461,8 @@ impl SubnetRoutingTable {
             route
                 .providers
                 .sort_by_key(|provider| (provider.priority, provider.offer_id));
+            let choice = acceptance.get(&route.route_id).copied().unwrap_or_default();
+            let consent = choice.state(Some(route));
             let bare = &mut route.bare_ipv4_preflight;
             let via6 = &mut route.via6_preflight;
             let site_routes = &sites[&route.site_id];
@@ -412,17 +529,18 @@ impl SubnetRoutingTable {
                 via6.block(RouteBlockReason::Via6PrefixUnavailable, Vec::new());
             }
 
-            let choice = acceptance.get(&route.route_id).copied().unwrap_or_default();
-            if choice.via6 {
-                route.mode = RouteMode::Via6;
+            if route.providers.is_empty() {
+                route.status = RouteStatus::NoRemoteProvider;
+                continue;
             }
             if site_routes.len() > 1 {
                 route.status = RouteStatus::Blocked(RouteBlockReason::SiteIdCollision);
                 continue;
             }
-            if !choice.accepts(route.prefix, route.site_id) {
+            let ConsentState::Matching(mode) = consent else {
                 continue;
-            }
+            };
+            route.mode = mode;
             let candidate = if choice.via6 { via6 } else { bare };
             // Preflight warns about every other consent. Only an installed
             // predecessor wins a remote-overlap tie during reconciliation.
@@ -1159,6 +1277,70 @@ mod tests {
         assert!(!next.binding_is_valid(&primary_flow));
         assert!(next.binding_is_valid(&backup_flow));
         assert_eq!(next.bind_new_flow("site").unwrap(), backup_flow);
+    }
+
+    #[test]
+    fn local_offer_cannot_keep_a_consumer_route_or_select_itself() {
+        let local = offer("office", "10.1.2.0/24", 12, 0);
+        let remote = offer("office", "10.1.2.0/24", 12, 1);
+        let pool = pool();
+        let choice = accepted(&local, true);
+        let build = |offers: &[SubnetOfferRecord]| {
+            SubnetRoutingTable::for_consumer(
+                local.provider,
+                offers,
+                &BTreeMap::from([("office".into(), choice)]),
+                &PhysicalPrefixes::default(),
+                &BTreeSet::from([local.offer_id]),
+                &pool,
+                true,
+            )
+        };
+        let both = [local.clone(), remote.clone()];
+        let mut table = build(&both);
+        let dst = encode_via6(&pool, 12, "10.1.2.7".parse().unwrap());
+        assert!(table.lookup_via6_destination(dst).is_some());
+        assert!(table.bind_new_flow("office").is_none());
+        table.set_offer_ready(remote.offer_id, true);
+        let binding = table.bind_new_flow("office").unwrap();
+        assert_eq!(binding.provider, remote.provider);
+        let alone = build(&both[..1]);
+        assert_eq!(
+            alone.route("office").unwrap().status,
+            RouteStatus::NoRemoteProvider
+        );
+        assert!(alone.lookup_via6_destination(dst).is_none());
+        assert!(!alone.binding_is_valid(&binding));
+        assert_eq!(
+            choice.state(build(&[]).route("office")),
+            ConsentState::Dormant(RouteMode::Via6)
+        );
+        let changed = build(&[offer("office", "10.1.3.0/24", 12, 1)]);
+        assert_eq!(
+            choice.state(changed.route("office")),
+            ConsentState::IdentityChanged(RouteMode::Via6)
+        );
+        assert!(build(&both).lookup_via6_destination(dst).is_some());
+    }
+
+    #[test]
+    fn conflict_retains_the_raw_revocation_fact() {
+        let mut item = offer("office", "10.1.2.0/24", 12, 0);
+        item.approval = None;
+        item.conflicted = true;
+        let conflict = item.project_approval(true, true);
+        assert_eq!(conflict.approval, SubnetOfferApproval::Conflicted);
+        assert!(conflict.has_raw_approval);
+        item.conflicted = false;
+        assert_eq!(
+            item.project_approval(false, true).approval,
+            SubnetOfferApproval::Revoked
+        );
+        item.withdrawn = true;
+        assert_eq!(
+            item.project_approval(true, true).approval,
+            SubnetOfferApproval::Withdrawn
+        );
     }
 
     #[test]

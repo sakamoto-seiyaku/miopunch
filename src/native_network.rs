@@ -1280,20 +1280,27 @@ impl NativeNetwork {
         )?)
     }
 
+    const MAINTENANCE_CONTACT_BYTES: usize = 64 * 1024;
+
+    fn check_maintenance_contacts(contacts: &[iroh::EndpointAddr]) -> Result<(), NodeError> {
+        if contacts.len() > 64 || contacts.iter().any(|contact| contact.addrs.len() > 8) {
+            return Err(NodeError::InvalidData);
+        }
+        Ok(())
+    }
+
     pub(crate) fn saved_maintenance_contacts(&self) -> Result<Vec<iroh::EndpointAddr>, NodeError> {
         let bytes = match std::fs::read(self.directory.join(MAINTENANCE_CONTACTS)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
-        if bytes.len() > 64 * 1024 {
+        if bytes.len() > Self::MAINTENANCE_CONTACT_BYTES {
             return Err(NodeError::InvalidData);
         }
         let contacts: Vec<iroh::EndpointAddr> =
             serde_json::from_slice(&bytes).map_err(|_| NodeError::InvalidData)?;
-        if contacts.len() > 64 || contacts.iter().any(|contact| contact.addrs.len() > 8) {
-            return Err(NodeError::InvalidData);
-        }
+        Self::check_maintenance_contacts(&contacts)?;
         Ok(contacts)
     }
 
@@ -1301,21 +1308,16 @@ impl NativeNetwork {
         &self,
         contacts: &[iroh::EndpointAddr],
     ) -> Result<(), NodeError> {
-        let temporary = self
-            .directory
-            .join(format!(".contacts-{:032x}", rand::random::<u128>()));
-        let result = (|| {
-            let bytes = serde_json::to_vec(contacts).map_err(std::io::Error::other)?;
-            if contacts.len() > 64 || bytes.len() > 64 * 1024 {
-                return Err(NodeError::InvalidData);
-            }
-            write_private(&temporary, &bytes)?;
-            replace_file(&temporary, &self.directory.join(MAINTENANCE_CONTACTS))?;
-            sync_directory(&self.directory)?;
-            Ok(())
-        })();
-        let _ = fs::remove_file(temporary);
-        result
+        Self::check_maintenance_contacts(contacts)?;
+        let bytes = serde_json::to_vec(contacts).map_err(std::io::Error::other)?;
+        if bytes.len() > Self::MAINTENANCE_CONTACT_BYTES {
+            return Err(NodeError::InvalidData);
+        }
+        crate::native_files::write_private_atomic(
+            &self.directory.join(MAINTENANCE_CONTACTS),
+            &bytes,
+        )?;
+        Ok(())
     }
 
     /// Atomically save configuration for the next endpoint start. Existing
@@ -1349,16 +1351,27 @@ impl NativeNetwork {
         self.suppress_member_direct_announcements = true;
     }
 
+    #[cfg(test)]
     pub(crate) async fn bind_application_endpoint(
         &self,
         bind_ip: Ipv4Addr,
+    ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
+        self.bind_application_with_config(bind_ip, self.resource_configuration()?)
+            .await
+    }
+
+    /// Use the same startup snapshot as the business channels, including
+    /// after a cross-platform restore or a migration bind handoff.
+    pub(crate) async fn bind_application_with_config(
+        &self,
+        bind_ip: Ipv4Addr,
+        config: crate::resources::ResourceConfig,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         let mut ack_frequency = iroh::endpoint::AckFrequencyConfig::default();
         ack_frequency
             .ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(10))
             .max_ack_delay(Some(std::time::Duration::from_millis(2)))
             .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
-        let config = self.resource_configuration()?;
         let builder = Endpoint::builder(presets::Minimal);
         #[cfg(feature = "miocube-test-hooks")]
         let builder = if self.suppress_member_direct_announcements {
@@ -2135,6 +2148,56 @@ pub(crate) fn publish_new_directory(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn endpoint_snapshot_observes_a_disable_even_after_reenable() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = super::NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let connector = node.udp_connector();
+        connector.set_udp_enabled(true);
+        let snapshot = connector
+            .for_endpoint(None, Vec::new(), true, &Default::default())
+            .unwrap();
+        let permission = snapshot.fusion_permission(&node.admission_gate());
+        let previous = permission.subscribe();
+        connector.set_udp_enabled(true);
+        assert!(!previous.has_changed().unwrap());
+        connector.set_udp_enabled(false);
+        connector.set_udp_enabled(true);
+        assert!(previous.has_changed().unwrap());
+        assert!(permission.enabled());
+        assert!(!permission.subscribe().has_changed().unwrap());
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_contact_preserves_the_last_reopenable_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("node");
+        let node = super::NativeNetwork::create(&path).await.unwrap();
+        let mut contact = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
+        for port in 1..=8 {
+            contact
+                .addrs
+                .insert(iroh::TransportAddr::Ip(([127, 0, 0, 1], port).into()));
+        }
+        node.save_maintenance_contacts(std::slice::from_ref(&contact))
+            .unwrap();
+        let mut oversized = contact.clone();
+        oversized
+            .addrs
+            .insert(iroh::TransportAddr::Ip(([127, 0, 0, 1], 9).into()));
+        assert!(node.save_maintenance_contacts(&[oversized]).is_err());
+        node.close().await;
+        let reopened = super::NativeNetwork::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.saved_maintenance_contacts().unwrap(),
+            vec![contact]
+        );
+        reopened.close().await;
+    }
+
     #[tokio::test]
     async fn cancelled_preparation_cleans_staging_after_the_sqlite_worker_closes() {
         use super::{MANAGEMENT_DB, ManagementStore, NativeNetwork, StagedDirectory};

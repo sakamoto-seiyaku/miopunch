@@ -14,16 +14,18 @@ use crate::{
     service_policy::{Service, ServiceAccess},
 };
 use iroh::{EndpointAddr, EndpointId};
-pub use miocube_core::notifications::Suspension;
 use miocube_core::notifications::{
-    Direction, MAX_SUBSCRIPTIONS, NotificationEffect, NotificationInput as Input,
-    NotificationScope as Scope, NotificationSync, NotificationsOpen, WireFrame, frame_length,
+    Direction, MAX_APP_BYTES, MAX_SUBSCRIPTIONS, NotificationAccess, NotificationEffect,
+    NotificationInput as Input, NotificationScope as Scope, NotificationSync, NotificationsOpen,
+    WireFrame, frame_length,
 };
+pub use miocube_core::notifications::{NotificationReceipts, Suspension};
 use miocube_types::{
     NetworkId, NodeId,
     notifications::{
         NotificationCapabilityState as Capability, NotificationCounter, NotificationHostCommand,
-        NotificationHostEvent, NotificationHostStatus, NotificationId, NotificationPreferencesDto,
+        NotificationHostEvent, NotificationHostStatus, NotificationId, NotificationInvocation,
+        NotificationInvocationDecision as Decision, NotificationPreferencesDto,
     },
 };
 use p2panda_core::VerifyingKey;
@@ -44,6 +46,42 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVICE: MemberService = MemberService::NotificationsChannel;
 // channel_stream::END_CHANNEL is private to core. 2 would request recovery.
 const END_CHANNEL: u32 = 1;
+
+#[cfg(any(windows, target_os = "linux", test))]
+use {
+    miocube_core::notifications::NotificationOrigin,
+    miocube_types::notifications::NotificationPostDto,
+};
+
+/// Only platform observations can qualify a desktop source. The counters
+/// here are temporary; the per-session diff assigns the real pair.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn desktop_post(
+    origin: NotificationOrigin,
+    app_id: String,
+    app_name: String,
+    title: String,
+    preview: Option<String>,
+) -> Option<NotificationPostDto> {
+    if !origin.eligible() || title.trim().is_empty() {
+        return None;
+    }
+    Some(NotificationPostDto {
+        lifetime: NotificationCounter(1),
+        revision: NotificationCounter(1),
+        app_id,
+        app_name,
+        title: Some(title),
+        preview,
+        source: origin.source?,
+        ongoing: origin.ongoing?,
+        foreground_service: origin.foreground_service?,
+        clearable: origin.clearable?,
+        private_or_hidden: origin.private_or_hidden?,
+        sensitive: false,
+        single_remote_input: false,
+    })
+}
 
 pub struct NotificationBridgeHandle {
     pub user_session: NotificationCounter,
@@ -131,6 +169,24 @@ impl NativeNotifications {
         }
     }
 
+    /// Synchronous private-host equivalent of CheckInvocation. Consume the
+    /// permit only after dequeue, immediately before checking the OS object.
+    pub fn check_invocation(
+        &self,
+        user_session: NotificationCounter,
+        invocation: NotificationInvocation,
+    ) -> Decision {
+        let Some(runtime) = self.runtime() else {
+            return Decision::Denied;
+        };
+        let mut gate = runtime.gate.lock().unwrap();
+        if gate.session() != Some(user_session) {
+            return Decision::Denied;
+        }
+        gate.drain_events();
+        gate.check_invocation(user_session, invocation)
+    }
+
     pub fn detach_bridge(&self, user_session: NotificationCounter, reason: Suspension) {
         if let Some(runtime) = self.runtime() {
             let mut gate = runtime.gate.lock().unwrap();
@@ -180,11 +236,13 @@ struct Subscription {
     transport: Option<ServiceTransport>,
     // A reserved pair may be waiting in the slot while the old carrier drains.
     replacement: Option<ServiceTransport>,
-    pending: VecDeque<Bytes>,
+    pending: VecDeque<(NotificationCounter, Bytes)>,
     wake: Arc<Notify>,
     cancel: CancellationToken,
     #[cfg(feature = "miocube-test-hooks")]
     hold_reconnect: Option<CancellationToken>,
+    #[cfg(feature = "miocube-test-hooks")]
+    hold_write: Option<(bool, CancellationToken, CancellationToken)>,
 }
 
 impl Drop for Subscription {
@@ -194,6 +252,20 @@ impl Drop for Subscription {
             transport.abort(END_CHANNEL, b"");
         }
     }
+}
+
+// Enforce retention limits even when no signed policy is available yet.
+// The core validates the actual choices before granting access.
+pub(crate) fn bounded_preferences(value: &NotificationPreferencesDto) -> bool {
+    let allow = value.app_allowlist.as_deref().unwrap_or_default();
+    let hidden = &value.hidden_app_names;
+    let sources = value.app_blocklist.iter().chain(allow);
+    value.app_blocklist.len() + allow.len() + hidden.len() <= 128
+        && hidden
+            .iter()
+            .all(|s| !s.is_empty() && s.len() <= MAX_APP_BYTES)
+        && sources.clone().all(|s| !s.is_empty() && s.len() <= 256)
+        && sources.chain(hidden).map(String::len).sum::<usize>() <= 8192
 }
 
 struct Preference {
@@ -403,7 +475,7 @@ impl NotificationRuntime {
                     scope.direction,
                     NotificationPreferencesDto::default(),
                 );
-            } else if access.notification_access(scope, true).is_none() {
+            } else if !access.notification_permitted(scope) {
                 gate.step(Input::Revoke { scope });
             }
         }
@@ -461,7 +533,43 @@ impl Gate {
     fn authorized(&self, scope: Scope) -> bool {
         self.session() == Some(scope.user_session)
             && self.subscriptions.iter().any(|s| s.scope == scope)
-            && self.access.notification_access(scope, true).is_some()
+            && self.access.notification_permitted(scope)
+    }
+
+    fn access_for(&self, scope: Scope) -> Option<NotificationAccess> {
+        let ready = match scope.direction {
+            Direction::Provide => self.status.enabled && self.status.capture == Capability::Ready,
+            Direction::Receive => self.status.receive == Capability::Ready,
+        };
+        if !ready || self.session() != Some(scope.user_session) {
+            return None;
+        }
+        let preference = self
+            .preferences
+            .iter()
+            .find(|p| p.peer == scope.peer && p.direction == scope.direction);
+        self.access
+            .notification_access(scope, preference.map(|p| &p.value))
+    }
+
+    fn check_invocation(
+        &mut self,
+        user_session: NotificationCounter,
+        invocation: NotificationInvocation,
+    ) -> Decision {
+        if self.session() != Some(user_session) {
+            return Decision::Denied;
+        }
+        let Some(sub) = self.subscriptions.iter().find(|s| {
+            s.scope.direction == Direction::Provide
+                && s.scope.peer == invocation.recipient_device_id
+                && s.epoch == Some(invocation.epoch)
+        }) else {
+            return Decision::Stale;
+        };
+        let access = self.access_for(sub.scope);
+        self.core
+            .check_invocation(self.clock.now_ms(), access, invocation)
     }
 
     fn open(
@@ -481,33 +589,13 @@ impl Gate {
         {
             return None;
         }
-        let providing = direction == Direction::Provide;
-        let ready = if providing {
-            self.status.enabled && self.status.capture == Capability::Ready
-        } else {
-            self.status.receive == Capability::Ready
-        };
-        let preference = self
-            .preferences
-            .iter()
-            .find(|p| p.peer == peer && p.direction == direction);
-        // Sharing already requires the local switch and explicit peer grant.
-        // Receiving is a distinct, per-user opt-in; actions require both ends.
-        let consent = ready && preference.map_or(providing, |p| p.value.enabled);
         let scope = Scope {
             peer,
             direction,
             user_session,
             generation: NotificationCounter(self.generation.checked_add(1)?),
         };
-        let access = self.access.notification_access(scope, consent)?;
-        let preferences =
-            preference
-                .map(|p| p.value.clone())
-                .unwrap_or_else(|| NotificationPreferencesDto {
-                    enabled: true,
-                    ..Default::default()
-                });
+        let access = self.access_for(scope)?;
         self.generation = scope.generation.0;
         let cancel = CancellationToken::new();
         let wake = Arc::new(Notify::new());
@@ -525,12 +613,10 @@ impl Gate {
             cancel: cancel.clone(),
             #[cfg(feature = "miocube-test-hooks")]
             hold_reconnect: None,
+            #[cfg(feature = "miocube-test-hooks")]
+            hold_write: None,
         });
-        self.step(Input::Open {
-            scope,
-            access,
-            preferences,
-        });
+        self.step(Input::Open { scope, access });
         (!cancel.is_cancelled()).then_some(Flow {
             scope,
             cancel,
@@ -545,6 +631,9 @@ impl Gate {
         for effect in self.core.step(now, input) {
             match effect {
                 NotificationEffect::Send { scope, frame } => {
+                    let Some(carrier) = self.core.write_carrier(scope) else {
+                        continue;
+                    };
                     let Some(sub) = self.find(scope) else {
                         continue;
                     };
@@ -562,7 +651,7 @@ impl Gate {
                             WireFrame::LiveSet { .. } => sub.active = true,
                             _ => {}
                         }
-                        sub.pending.push_back(bytes.into());
+                        sub.pending.push_back((carrier, bytes.into()));
                         sub.wake.notify_one();
                     } else {
                         failed.push(scope);
@@ -714,6 +803,26 @@ impl Gate {
                         });
                     }
                 }
+                CheckInvocation {
+                    user_session,
+                    invocation,
+                } if user_session == current => {
+                    // Reserve clear slots even when checks pile up. A lost
+                    // response cannot be retried as another OS invocation.
+                    let decision = self.check_invocation(user_session, invocation);
+                    let command = NotificationHostCommand::InvocationChecked {
+                        user_session,
+                        invocation,
+                        decision,
+                    };
+                    if let Some(bridge) = &self.bridge
+                        && (bridge.outgoing.capacity() <= MAX_SUBSCRIPTIONS
+                            || bridge.outgoing.try_send(command).is_err())
+                    {
+                        self.suspend(Suspension::Detached);
+                        return;
+                    }
+                }
                 Outcome {
                     user_session,
                     epoch,
@@ -743,7 +852,7 @@ impl Gate {
         &mut self,
         peer: NodeId,
         direction: Direction,
-        mut value: NotificationPreferencesDto,
+        value: NotificationPreferencesDto,
     ) {
         let existing = self
             .preferences
@@ -765,22 +874,8 @@ impl Gate {
         }
         // Reject oversize private lists before retaining them, never truncate
         // a deny list or silently revert to unrestricted sharing.
-        let allow = value.app_allowlist.as_deref().unwrap_or_default();
-        if value.app_blocklist.len().saturating_add(allow.len()) > 128
-            || value
-                .app_blocklist
-                .iter()
-                .chain(allow)
-                .any(|s| s.is_empty() || s.len() > 256)
-            || value
-                .app_blocklist
-                .iter()
-                .chain(allow)
-                .map(String::len)
-                .sum::<usize>()
-                > 8192
-        {
-            value = NotificationPreferencesDto::default();
+        if !value.enabled || !bounded_preferences(&value) {
+            return;
         }
         if self.preferences.len() >= MAX_SUBSCRIPTIONS * 2 {
             self.suspend(Suspension::Detached);
@@ -1074,17 +1169,40 @@ impl Flow {
             .await
     }
 
+    #[cfg(feature = "miocube-test-hooks")]
+    async fn pause_write(&self, gate: &Mutex<Gate>, started: bool) {
+        let hold = gate
+            .lock()
+            .unwrap()
+            .find(self.scope)
+            .and_then(|sub| sub.hold_write.take_if(|hold| hold.0 == started));
+        if let Some((_, reached, release)) = hold {
+            reached.cancel();
+            release.cancelled().await;
+        }
+    }
+
     async fn write(&self, gate: &Mutex<Gate>, mut writer: ChannelWriter) -> io::Result<()> {
         loop {
-            let bytes = gate
+            let frame = gate
                 .lock()
                 .unwrap()
                 .find(self.scope)
                 .ok_or_else(denied)?
                 .pending
                 .pop_front();
-            if let Some(bytes) = bytes {
+            if let Some((carrier, bytes)) = frame {
+                #[cfg(feature = "miocube-test-hooks")]
+                self.pause_write(gate, false).await;
+                if !gate.lock().unwrap().core.begin_write(self.scope, carrier) {
+                    continue;
+                }
+                #[cfg(feature = "miocube-test-hooks")]
+                self.pause_write(gate, true).await;
                 writer.write_bytes(bytes).await?;
+                if !gate.lock().unwrap().core.finish_write(self.scope, carrier) {
+                    return Err(denied());
+                }
             } else {
                 self.wake.notified().await;
             }
@@ -1121,6 +1239,26 @@ async fn read_exact(reader: &mut ChannelReader, mut buf: &mut [u8]) -> io::Resul
 
 #[cfg(feature = "miocube-test-hooks")]
 impl NativeNotifications {
+    /// Pause the next dequeued receiver frame before or after begin_write.
+    /// Wait for the first token, then cancel the second to resume the writer.
+    /// The third is cancelled only when this logical subscription retires.
+    #[doc(hidden)]
+    pub fn test_pause_notification_write(
+        &self,
+        peer: NodeId,
+        started: bool,
+    ) -> Option<(CancellationToken, CancellationToken, CancellationToken)> {
+        let runtime = self.runtime()?;
+        let mut gate = runtime.gate.lock().unwrap();
+        let sub = gate.subscriptions.iter_mut().find(|s| {
+            s.scope.peer == peer && s.scope.direction == Direction::Receive && s.active
+        })?;
+        let reached = CancellationToken::new();
+        let release = CancellationToken::new();
+        sub.hold_write = Some((started, reached.clone(), release.clone()));
+        Some((reached, release, sub.cancel.child_token()))
+    }
+
     /// Interrupt only this paired carrier and hold the next dial at the real
     /// recovery boundary until the fixture releases it.
     #[doc(hidden)]

@@ -454,8 +454,9 @@ mod host {
     use super::*;
     use crate::android_bridge as bridge;
     use miocube_native::desktop_stream::{
-        AudioCaptureKind, AudioFrame, AudioHostState, Codec, DesktopStreamHost, Frame, HostSession,
-        HostStreamItem, Rotation, StreamSettings, TargetFps, VerifiedCapture, VideoCaptureKind,
+        AudioCaptureKind, AudioFrame, AudioHostState, AudioSourceSequence, Codec,
+        DesktopStreamHost, Frame, HostInputAvailability, HostSession, HostStreamItem, Rotation,
+        StreamSettings, TargetFps, VerifiedCapture, VideoCaptureKind,
     };
     use std::{
         future::Future,
@@ -473,7 +474,10 @@ mod host {
         geometry: Option<VerifiedCapture>,
         units: std::sync::Arc<Mutex<AnnexB>>,
         video: mpsc::Sender<io::Result<HostStreamItem>>,
-        audio: mpsc::Sender<AudioFrame>,
+        audio: mpsc::Sender<(u64, AudioFrame)>,
+        source: AudioSourceSequence,
+        generation: Option<u64>,
+        availability: HostInputAvailability,
         audible: watch::Sender<bool>,
         silent: bool,
         control: InputCapabilities,
@@ -543,32 +547,39 @@ mod host {
         if let Some(c) = lease().current(id) {
             c.input_lost = true;
             c.control = InputCapabilities::default();
+            c.availability.restrict(c.control);
         }
     }
 
-    pub(crate) fn audio_state(id: i64, active: bool) {
+    pub(crate) fn audio_state(id: i64, generation: u64, active: bool) {
         if let Some(c) = lease().authorized(id) {
+            if active {
+                if !c.source.activate(generation) {
+                    return;
+                }
+                c.generation = Some(generation);
+            } else {
+                c.source.retire(generation);
+                if c.generation.is_some_and(|current| current > generation) {
+                    return;
+                }
+                c.generation = None;
+            }
             c.audible.send_replace(active);
         }
     }
 
-    pub(crate) fn audio(id: i64, seq: u32, pts: u64, data: Vec<u8>) -> bool {
+    pub(crate) fn audio(id: i64, generation: u64, pts: u64, data: Vec<u8>) -> bool {
         lease().authorized(id).is_some_and(|c| {
-            let silent = data.is_empty();
-            let frame = if silent {
-                AudioFrame::silence_heartbeat(seq, pts)
-            } else {
-                let mut frame = AudioFrame::opus(seq, pts, data);
-                if c.silent {
-                    frame.flags |= miocube_native::desktop_stream::AUDIO_FLAG_DISCONTINUITY;
-                }
-                frame
-            };
-            if c.audio.try_send(frame).is_err() {
+            if c.generation != Some(generation) {
                 return false;
             }
-            c.silent = silent;
-            true
+            let frame = if data.is_empty() {
+                AudioFrame::silence_heartbeat(0, pts)
+            } else {
+                AudioFrame::opus(0, pts, data)
+            };
+            c.audio.try_send((generation, frame)).is_ok()
         })
     }
 
@@ -776,11 +787,25 @@ mod host {
             .into_iter()
             .filter(|codec| mask & (*codec as i32) != 0)
             .collect();
-        session.select_codec(&codecs)?;
+        let bitrate = session
+            .initial_settings()
+            .max_bitrate
+            .cap_kbps()
+            .unwrap_or_default();
+        let settings = session.select_profile(|profile| {
+            let (width, height) = profile.resolution_cap.max_dimensions();
+            codecs.contains(&profile.codec)
+                && bridge::projection_profile(
+                    profile.codec as i32,
+                    width as i32,
+                    height as i32,
+                    profile.target_fps.as_u32() as i32,
+                    bitrate as i32,
+                )
+        })?;
         let offer = session.offer();
         let inputs = offer.inputs;
         let opus = offer.opus_48k_stereo;
-        let settings = session.initial_settings();
         let cancel = session.cancellation();
         let (video, frames) = mpsc::channel(3);
         let (audio, mut packets) = mpsc::channel(4);
@@ -797,6 +822,9 @@ mod host {
             units: Default::default(),
             video,
             audio,
+            source: Default::default(),
+            generation: None,
+            availability: session.input_availability(),
             audible,
             silent: false,
             control: InputCapabilities::default(),
@@ -880,12 +908,23 @@ mod host {
         let playback = async move {
             loop {
                 tokio::select! {
+                    biased;
                     Ok(()) = sound.changed() => {
                         let active = *sound.borrow_and_update();
                         let _ = sender.update_host_state(state(active), false).await;
                     }
-                    Some(frame) = packets.recv() => {
-                        let _ = sender.enqueue_realtime_at(frame, Instant::now());
+                    Some((generation, frame)) = packets.recv() => {
+                        // Retire packets that were already queued at the JNI boundary.
+                        if let Some(c) = lease().authorized(id)
+                            && let Some(mut frame) = c.source.admit(generation, frame)
+                        {
+                            let silent = frame.is_silence_heartbeat();
+                            if c.silent && !silent {
+                                frame.flags |= miocube_native::desktop_stream::AUDIO_FLAG_DISCONTINUITY;
+                            }
+                            c.silent = silent;
+                            let _ = sender.enqueue_realtime_at(frame, Instant::now());
+                        }
                     }
                     else => break,
                 }

@@ -24,7 +24,51 @@ use tokio_util::sync::{CancellationToken, PollSender};
 pub const FIND: u8 = 0;
 pub const ATTACH: u8 = 1;
 pub const OFFER: u8 = 2;
+/// Provider pressure request on a separate relay stream, scoped to one ATTACH.
+pub const RELEASE_IDLE: u8 = 3;
 pub const STREAM_SETUP: Duration = Duration::from_secs(5);
+
+/// Plan both sides of FIND under the provider's registration lock. Include
+/// reserved peers, and never choose either requested peer for displacement.
+pub fn registration_shortfall(
+    registered: &BTreeSet<EndpointId>,
+    limit: usize,
+    source: EndpointId,
+    destination: EndpointId,
+) -> io::Result<usize> {
+    if source == destination || limit < 2 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let missing = usize::from(!registered.contains(&source))
+        + usize::from(!registered.contains(&destination));
+    Ok((registered.len() + missing).saturating_sub(limit))
+}
+
+/// Ask the registration owner for explicit last-user evidence. A positive
+/// reply retires only this route. Recheck capacity before admitting the pair.
+pub async fn request_idle_release(outer: &MemberConnection, route: Route) -> io::Result<bool> {
+    if !eligible_outer(outer) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    timeout(STREAM_SETUP, async {
+        let mut stream = outer.open_relay_bi().await?;
+        let (send, recv) = stream.streams();
+        send.write_all(&[RELEASE_IDLE]).await?;
+        send.write_all(&route).await?;
+        send.finish().map_err(io::Error::other)?;
+        let mut answer = [0];
+        recv.read_exact(&mut answer)
+            .await
+            .map_err(io::Error::other)?;
+        match answer[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
 
 /// A buffered outer stream must give its ready egress/inner QUIC driver a turn
 /// before filling the datagram queue in one poll. This is a work batch bound,
@@ -299,6 +343,8 @@ struct State {
     links: BTreeMap<EndpointId, Arc<Link>>,
     // path_abandoned is the last-user notification, not a per-path count.
     associated: BTreeMap<CustomAddr, LinkMappings>,
+    // Set only by a matching last-user callback, never by a quiet timer.
+    idle: BTreeMap<EndpointId, Route>,
     incoming: Option<mpsc::Sender<Received>>,
 }
 
@@ -350,6 +396,7 @@ impl MemberRelay {
                 enabled_at: 0,
                 links: BTreeMap::new(),
                 associated: BTreeMap::new(),
+                idle: BTreeMap::new(),
                 incoming: None,
             }),
             addresses: Watchable::new(Vec::new()),
@@ -379,6 +426,7 @@ impl MemberRelay {
                 tracked.generation = Arc::new(Generation::new(tracked.generation.revision));
             }
             state.links.clear();
+            state.idle.clear();
             self.publish(&state);
             state.enabled = enabled.then(CancellationToken::new);
         }
@@ -429,6 +477,7 @@ impl MemberRelay {
     }
 
     fn retire_link(state: &mut State, via: EndpointId) {
+        state.idle.remove(&via);
         if let Some(link) = state.links.remove(&via) {
             link.stopped.cancel();
         }
@@ -484,7 +533,7 @@ impl MemberRelay {
         let Some(via) = relay_via_bytes(address) else {
             return false;
         };
-        let state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         if let Some(generation) = expected
             && !state
                 .outers
@@ -493,9 +542,10 @@ impl MemberRelay {
         {
             return false;
         }
-        let Some(link) = state.links.get(via).filter(|link| link.live()) else {
+        let Some(link) = state.links.get(via).filter(|link| link.live()).cloned() else {
             return false;
         };
+        state.idle.remove(via);
         link.mappings
             .claim(address.data()[32..].try_into().expect("MID1 route"));
         link.live()
@@ -723,6 +773,63 @@ impl MemberRelay {
         }
     }
 
+    /// Handle RELEASE_IDLE after read_operation. Recheck generation, current
+    /// path pins and in-progress searches atomically with removing the link.
+    pub async fn release_idle(
+        &self,
+        outer: &MemberConnection,
+        mut stream: MemberStream,
+    ) -> io::Result<()> {
+        timeout(STREAM_SETUP, async {
+            let (send, recv) = stream.streams();
+            let mut route = [0; 16];
+            recv.read_exact(&mut route)
+                .await
+                .map_err(io::Error::other)?;
+            let released = self.retire_idle(outer, route);
+            send.write_all(&[u8::from(released)]).await?;
+            send.finish().map_err(io::Error::other)
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    fn retire_idle(&self, outer: &MemberConnection, route: Route) -> bool {
+        if !eligible_outer(outer) {
+            return false;
+        }
+        let via = outer.remote_id();
+        let mut state = self.0.state.lock().unwrap();
+        if state.idle.get(&via) != Some(&route)
+            || state
+                .associated
+                .values()
+                .any(|pins| pins.via == via && pins.owns(route))
+            || !state.outers.get(&via).is_some_and(|tracked| {
+                tracked.outer.connection.stable_id() == outer.stable_id()
+                    && tracked
+                        .generation
+                        .searches
+                        .lock()
+                        .unwrap()
+                        .pending
+                        .is_empty()
+            })
+            || !state.links.get(&via).is_some_and(|link| {
+                link.route == route
+                    && link.live()
+                    && link.outbound.capacity() == link.outbound.max_capacity()
+            })
+        {
+            return false;
+        }
+        Self::retire_link(&mut state, via);
+        self.publish(&state);
+        drop(state);
+        self.wake_topology();
+        true
+    }
+
     /// Attach on the same selected outer session. The provider may use the
     /// new token after it receives our ready byte.
     pub async fn attach(&self, outer: &MemberConnection, stream: MemberStream) -> io::Result<()> {
@@ -886,6 +993,7 @@ impl Drop for LinkRegistration {
             .get(&self.via)
             .is_some_and(|other| Arc::ptr_eq(other, &self.link))
         {
+            state.idle.remove(&self.via);
             state.links.remove(&self.via);
             self.relay.publish(&state);
             drop(state);
@@ -1056,6 +1164,7 @@ impl CustomSender for MemberSender {
             && link.live()
             && link.mappings.owns(route)
         {
+            state.idle.remove(via);
             // Pin just this pair, not all addresses or queues of the link.
             let pins = state.associated.entry(addr.clone()).or_insert_with(|| {
                 LinkMappings::new(&self.relay.0.mappings, link.mappings.via, route)
@@ -1065,7 +1174,17 @@ impl CustomSender for MemberSender {
     }
 
     fn path_abandoned(&self, addr: &CustomAddr) {
-        let released = self.relay.0.state.lock().unwrap().associated.remove(addr);
+        let mut state = self.relay.0.state.lock().unwrap();
+        let released = state.associated.remove(addr);
+        if let Some(pins) = &released
+            && let Some(link) = state.links.get(&pins.via)
+            && pins.owns(link.route)
+            && !state.associated.values().any(|other| other.via == pins.via)
+        {
+            let route = link.route;
+            state.idle.insert(pins.via, route);
+        }
+        drop(state);
         drop(released);
     }
 
@@ -1148,6 +1267,52 @@ mod receive_queue_tests {
         .unwrap();
         attached.unwrap();
         (relay_address(client.remote_id(), route), peer)
+    }
+
+    #[tokio::test]
+    async fn pressure_releases_only_an_abandoned_registration_not_the_outer() {
+        let (a, b, client, server) =
+            crate::member_service::tests::pair_with_receive_window(None).await;
+        let relay = MemberRelay::new(true);
+        let _endpoint = relay.bind().unwrap();
+        let _registration = relay.track(&client);
+        let (local, _stream) = attach_packet_reader(&relay, &client, &server).await;
+        let route = local.data()[32..].try_into().unwrap();
+        let remote = relay_address(b.id(), [5; 16]);
+        let sender = MemberSender::new(relay.clone());
+        assert!(relay.claim_remote(&remote, None));
+        assert!(!relay.retire_idle(&client, route));
+        sender.path_associated(&remote);
+        assert!(!relay.retire_idle(&client, route));
+        sender.path_abandoned(&remote);
+        assert!(!relay.retire_idle(&client, [6; 16]));
+        let respond = async {
+            let mut stream = client.accept_bi().await.unwrap();
+            assert_eq!(read_operation(&mut stream).await.unwrap(), RELEASE_IDLE);
+            relay.release_idle(&client, stream).await.unwrap();
+        };
+        let (released, ()) = tokio::join!(request_idle_release(&server, route), respond);
+        assert!(released.unwrap());
+        assert!(!relay.permits_address(&remote));
+        assert!(eligible_outer(&client));
+        let (replacement, _stream) = attach_packet_reader(&relay, &client, &server).await;
+        assert_ne!(replacement, local);
+        assert!(!relay.retire_idle(&client, route));
+        tokio::join!(a.close(), b.close());
+    }
+
+    #[test]
+    fn find_requires_capacity_for_both_missing_registrations() {
+        let ids: Vec<_> = (0..18)
+            .map(|_| iroh::SecretKey::generate().public())
+            .collect();
+        let full = ids[..16].iter().copied().collect();
+        for (src, dst, needed) in [(0, 1, 0), (16, 0, 1), (16, 17, 2)] {
+            assert_eq!(
+                registration_shortfall(&full, 16, ids[src], ids[dst]).unwrap(),
+                needed
+            );
+        }
     }
 
     #[tokio::test]

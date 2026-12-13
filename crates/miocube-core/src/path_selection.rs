@@ -572,7 +572,9 @@ impl PathMemory {
         self.degraded_until = None;
         self.degrade_count = 0;
         self.clean_since = Some(now);
-        self.pending_peer_veto = None;
+        if let Some((seq, _)) = self.pending_peer_veto.take() {
+            self.last_remote_status_seq = self.last_remote_status_seq.max(seq);
+        }
     }
 
     fn mark_degraded(&mut self, now: Instant) {
@@ -695,6 +697,91 @@ impl InitialRanking {
     }
 }
 
+// All paths see the same pre-sample set of alternatives, regardless of iteration order.
+fn sample_path_load(conn: &mut ConnectionMemory, candidates: &[MemberCandidate], now: Instant) {
+    let backed_off: BTreeSet<_> = conn
+        .paths
+        .iter()
+        .filter_map(|(&id, entry)| entry.is_degraded(now).then_some(id))
+        .collect();
+    for path in candidates
+        .iter()
+        .filter(|c| (c.is_direct || c.is_current) && !c.is_suspect)
+    {
+        let entry = conn.paths.get_mut(&path.path_id).expect("observed path");
+        if now.saturating_duration_since(entry.last_sample_at) < DEGRADATION_SAMPLE_MIN_INTERVAL {
+            continue;
+        }
+
+        let delta_tx = path.tx_datagrams.saturating_sub(entry.prev_tx);
+        let delta_lost = path.lost_packets.saturating_sub(entry.prev_lost);
+        let delta_genuine_cong = path
+            .genuine_congestion_events
+            .saturating_sub(entry.prev_genuine_congestion);
+        // Noq resets `pto_count` to 0 upon ACK, so it is a consecutive PTO level
+        // rather than a monotonic counter.
+        let pto_level = path.pto_count;
+
+        entry.prev_tx = path.tx_datagrams;
+        entry.prev_lost = path.lost_packets;
+        entry.prev_genuine_congestion = path.genuine_congestion_events;
+        entry.last_sample_at = now;
+
+        if !entry.is_degraded(now) {
+            if pto_level >= 3 {
+                // Hard PTO burst: zero extra wait, immediately demote so traffic escapes.
+                entry.mark_degraded(now);
+            } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || pto_level >= 2 {
+                // Congestion only warrants escape to another healthy direct path of
+                // equal or better scope. Overlay/relay share the access bottleneck.
+                // True PTO stalls still escape without such an alternative.
+                let best_direct_peer_rtt = candidates
+                    .iter()
+                    .filter(|c| {
+                        c.path_id != path.path_id
+                            && c.is_direct
+                            && match (c.address_scope, path.address_scope) {
+                                (Some(cand_scope), Some(cur_scope)) => cand_scope <= cur_scope,
+                                _ => true,
+                            }
+                            && !c.is_suspect
+                            && !backed_off.contains(&c.path_id)
+                    })
+                    .map(|c| c.rtt)
+                    .min();
+                let has_healthy_direct_alt = best_direct_peer_rtt.is_some();
+                let severe_loss = has_healthy_direct_alt
+                    && delta_lost >= DEGRADATION_MIN_LOST_PACKETS
+                    && delta_lost.saturating_mul(DEGRADATION_LOSS_NUMERATOR) >= delta_tx
+                    && (delta_genuine_cong >= 2 || pto_level >= 1);
+                let pto_stall = pto_level >= 2;
+                let extreme_bloat = best_direct_peer_rtt.is_some_and(|peer_rtt| {
+                    path.rtt >= DEGRADATION_BLOAT_FLOOR
+                        && path.rtt >= path.baseline_rtt.saturating_mul(4)
+                        && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= path.rtt
+                });
+
+                if severe_loss || pto_stall || extreme_bloat {
+                    entry.bad_streak = entry.bad_streak.saturating_add(1);
+                    entry.clean_since = None;
+                    if entry.bad_streak >= DEGRADATION_SUSTAINED_TICKS {
+                        entry.mark_degraded(now);
+                    }
+                } else {
+                    entry.bad_streak = 0;
+                    let clean_since = *entry.clean_since.get_or_insert(now);
+                    if entry.degrade_count > 0
+                        && now.saturating_duration_since(clean_since)
+                            >= DEGRADATION_CLEAN_RESET_AFTER
+                    {
+                        entry.degrade_count = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn decide<'round>(
     memory: &mut MemberFusionMemory,
     round: QualifiedRound<'round, '_>,
@@ -759,92 +846,15 @@ fn decide<'round>(
         }
     }
 
-    // Update active-load degradation state on the current direct path only.
+    // Only the primary participates in peer coordination.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect) {
         conn.record_selected(
             current.path_id,
             now,
             current.remote_status == Some(PeerStatus::Available),
         );
-        // Congestion-based escape (`severe_loss` / `extreme_bloat`) is ONLY meaningful when
-        // another healthy DIRECT path of the same or better physical scope exists (e.g. Public
-        // Direct TCP bypassing ISP UDP QoS, or a PrivateLan sibling). On a sole physical direct
-        // path whose only fallbacks are worse-scope Overlay or Relay, uplink congestion/bufferbloat
-        // happens on the access link itself: demoting to Overlay/Relay traps traffic on a slower
-        // path for the 30s+ backoff window without relieving the bottleneck. True stalls
-        // (`pto_level >= 2`) still escape immediately.
-        let best_direct_peer_rtt = candidates
-            .iter()
-            .filter(|c| {
-                c.path_id != current.path_id
-                    && c.is_direct
-                    && match (c.address_scope, current.address_scope) {
-                        (Some(cand_scope), Some(cur_scope)) => cand_scope <= cur_scope,
-                        _ => true,
-                    }
-                    && !c.is_suspect
-                    && !conn
-                        .paths
-                        .get(&c.path_id)
-                        .is_some_and(|entry| entry.is_degraded(now))
-            })
-            .map(|c| c.rtt)
-            .min();
-        let has_healthy_direct_alt = best_direct_peer_rtt.is_some();
-        if let Some(entry) = conn.paths.get_mut(&current.path_id)
-            && now.saturating_duration_since(entry.last_sample_at)
-                >= DEGRADATION_SAMPLE_MIN_INTERVAL
-        {
-            let delta_tx = current.tx_datagrams.saturating_sub(entry.prev_tx);
-            let delta_lost = current.lost_packets.saturating_sub(entry.prev_lost);
-            let delta_genuine_cong = current
-                .genuine_congestion_events
-                .saturating_sub(entry.prev_genuine_congestion);
-            // Noq resets `pto_count` to 0 upon ACK, so it is a consecutive PTO level
-            // rather than a monotonic counter.
-            let pto_level = current.pto_count;
-
-            entry.prev_tx = current.tx_datagrams;
-            entry.prev_lost = current.lost_packets;
-            entry.prev_genuine_congestion = current.genuine_congestion_events;
-            entry.last_sample_at = now;
-
-            if current.is_direct && !entry.is_degraded(now) {
-                if pto_level >= 3 {
-                    // Hard PTO burst: zero extra wait, immediately demote so traffic escapes.
-                    entry.mark_degraded(now);
-                } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || pto_level >= 2 {
-                    let severe_loss = has_healthy_direct_alt
-                        && delta_lost >= DEGRADATION_MIN_LOST_PACKETS
-                        && delta_lost.saturating_mul(DEGRADATION_LOSS_NUMERATOR) >= delta_tx
-                        && (delta_genuine_cong >= 2 || pto_level >= 1);
-                    let pto_stall = pto_level >= 2;
-                    let extreme_bloat = best_direct_peer_rtt.is_some_and(|peer_rtt| {
-                        current.rtt >= DEGRADATION_BLOAT_FLOOR
-                            && current.rtt >= current.baseline_rtt.saturating_mul(4)
-                            && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= current.rtt
-                    });
-
-                    if severe_loss || pto_stall || extreme_bloat {
-                        entry.bad_streak = entry.bad_streak.saturating_add(1);
-                        entry.clean_since = None;
-                        if entry.bad_streak >= DEGRADATION_SUSTAINED_TICKS {
-                            entry.mark_degraded(now);
-                        }
-                    } else {
-                        entry.bad_streak = 0;
-                        let clean_since = *entry.clean_since.get_or_insert(now);
-                        if entry.degrade_count > 0
-                            && now.saturating_duration_since(clean_since)
-                                >= DEGRADATION_CLEAN_RESET_AFTER
-                        {
-                            entry.degrade_count = 0;
-                        }
-                    }
-                }
-            }
-        }
     }
+    sample_path_load(conn, candidates, now);
 
     let ranking = InitialRanking::new(
         candidates,
@@ -853,7 +863,8 @@ fn decide<'round>(
             .filter_map(|(&id, entry)| entry.is_degraded(now).then_some(id))
             .collect(),
     );
-    let mut deferred_veto_path: Option<u32> = None;
+    // Pending vetoes retain their sequence until applied or superseded.
+    // In particular, a suspect alternative may recover without a new status.
     // Bidirectional health veto via peer PATH_STATUS_BACKUP edge on the active primary path.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect)
         && current.remote_status == Some(PeerStatus::Backup)
@@ -871,99 +882,101 @@ fn decide<'round>(
                         .get(&c.path_id)
                         .is_some_and(|entry| entry.is_degraded(now))
             });
-            if has_healthy_alt {
-                match is_client {
-                    Some(true) => {
-                        // Shield against stale in-flight Backup(P) emitted by Server right
-                        // before Client switched from P_prev -> P (prevents ping-pong).
-                        let in_flight_window = current
-                            .rtt
-                            .saturating_mul(2)
-                            .clamp(PEER_VETO_INFLIGHT_MIN, PEER_VETO_INFLIGHT_MAX);
-                        let recently_switched = conn.last_selected_path == Some(current.path_id)
-                            && !conn.peer_confirmed_current_avail
-                            && conn.selected_since.is_some_and(|since| {
-                                now.saturating_duration_since(since) <= in_flight_window
-                            });
-                        let server_still_on_prev = conn.prev_selected_path.is_some_and(|prev_id| {
-                            candidates.iter().any(|c| {
-                                c.path_id == prev_id
-                                    && c.remote_status == Some(PeerStatus::Available)
-                            })
+            match is_client {
+                Some(true) => {
+                    // Shield against stale in-flight Backup(P) emitted by Server right
+                    // before Client switched from P_prev -> P (prevents ping-pong).
+                    let in_flight_window = current
+                        .rtt
+                        .saturating_mul(2)
+                        .clamp(PEER_VETO_INFLIGHT_MIN, PEER_VETO_INFLIGHT_MAX);
+                    let recently_switched = conn.last_selected_path == Some(current.path_id)
+                        && !conn.peer_confirmed_current_avail
+                        && conn.selected_since.is_some_and(|since| {
+                            now.saturating_duration_since(since) <= in_flight_window
                         });
-                        if !(recently_switched && server_still_on_prev)
-                            && let Some(entry) = conn.paths.get_mut(&current.path_id)
+                    let server_still_on_prev = conn.prev_selected_path.is_some_and(|prev_id| {
+                        candidates.iter().any(|c| {
+                            c.path_id == prev_id && c.remote_status == Some(PeerStatus::Available)
+                        })
+                    });
+                    if !(recently_switched && server_still_on_prev)
+                        && let Some(entry) = conn.paths.get_mut(&current.path_id)
+                    {
+                        if has_healthy_alt {
+                            entry.mark_degraded(now);
+                        } else {
+                            entry.pending_peer_veto = Some((current.remote_status_seq, now));
+                        }
+                    }
+                }
+                Some(false) => {
+                    // Client announced Backup(current): treat as degradation veto unless
+                    // Client simultaneously upgraded to a strictly better healthy path
+                    // (e.g. relay -> direct or same-scope TCP -> native UDP).
+                    let client_adv = candidates
+                        .iter()
+                        .filter(|c| {
+                            c.path_id != current.path_id
+                                && !c.is_suspect
+                                && c.remote_status == Some(PeerStatus::Available)
+                                && !conn
+                                    .paths
+                                    .get(&c.path_id)
+                                    .is_some_and(|entry| entry.is_degraded(now))
+                        })
+                        .max_by(|a, b| {
+                            a.remote_status_seq
+                                .cmp(&b.remote_status_seq)
+                                .then_with(|| ranking.compare(b, a))
+                        });
+                    if let Some(adv) = client_adv {
+                        let same_scope_udp_replacement = adv.is_direct
+                            && current.is_direct
+                            && current.is_tcp
+                            && !adv.is_tcp
+                            && adv.address_scope == current.address_scope;
+                        let is_normal_upgrade = adv.tier < current.tier
+                            || same_scope_udp_replacement
+                            || (adv.tier == current.tier && ranking.compare(adv, current).is_lt());
+                        if let Some(entry) = conn.paths.get_mut(&current.path_id) {
+                            entry.pending_peer_veto = None;
+                            if !is_normal_upgrade {
+                                entry.mark_degraded(now);
+                            }
+                        }
+                    } else if let Some(entry) = conn.paths.get_mut(&current.path_id) {
+                        // Backup(current) arrived before any Available(new) is visible:
+                        // defer degradation for PEER_VETO_INFLIGHT_MIN so a split-packet
+                        // normal upgrade does not put the healthy old path into 30s backoff.
+                        let pending_since = match entry.pending_peer_veto {
+                            Some((seq, since)) if seq == current.remote_status_seq => since,
+                            _ => {
+                                entry.pending_peer_veto = Some((current.remote_status_seq, now));
+                                now
+                            }
+                        };
+                        if has_healthy_alt
+                            && now.saturating_duration_since(pending_since)
+                                >= PEER_VETO_INFLIGHT_MIN
                         {
+                            entry.pending_peer_veto = None;
                             entry.mark_degraded(now);
                         }
                     }
-                    Some(false) => {
-                        // Client announced Backup(current): treat as degradation veto unless
-                        // Client simultaneously upgraded to a strictly better healthy path
-                        // (e.g. relay -> direct or same-scope TCP -> native UDP).
-                        let client_adv = candidates
-                            .iter()
-                            .filter(|c| {
-                                c.path_id != current.path_id
-                                    && !c.is_suspect
-                                    && c.remote_status == Some(PeerStatus::Available)
-                                    && !conn
-                                        .paths
-                                        .get(&c.path_id)
-                                        .is_some_and(|entry| entry.is_degraded(now))
-                            })
-                            .max_by(|a, b| {
-                                a.remote_status_seq
-                                    .cmp(&b.remote_status_seq)
-                                    .then_with(|| ranking.compare(b, a))
-                            });
-                        if let Some(adv) = client_adv {
-                            let same_scope_udp_replacement = adv.is_direct
-                                && current.is_direct
-                                && current.is_tcp
-                                && !adv.is_tcp
-                                && adv.address_scope == current.address_scope;
-                            let is_normal_upgrade = adv.tier < current.tier
-                                || same_scope_udp_replacement
-                                || (adv.tier == current.tier
-                                    && ranking.compare(adv, current).is_lt());
-                            if let Some(entry) = conn.paths.get_mut(&current.path_id) {
-                                entry.pending_peer_veto = None;
-                                if !is_normal_upgrade {
-                                    entry.mark_degraded(now);
-                                }
-                            }
-                        } else if let Some(entry) = conn.paths.get_mut(&current.path_id) {
-                            // Backup(current) arrived before any Available(new) is visible:
-                            // defer degradation for PEER_VETO_INFLIGHT_MIN so a split-packet
-                            // normal upgrade does not put the healthy old path into 30s backoff.
-                            let pending_since = match entry.pending_peer_veto {
-                                Some((seq, since)) if seq == current.remote_status_seq => since,
-                                _ => {
-                                    entry.pending_peer_veto =
-                                        Some((current.remote_status_seq, now));
-                                    now
-                                }
-                            };
-                            if now.saturating_duration_since(pending_since)
-                                >= PEER_VETO_INFLIGHT_MIN
-                            {
-                                entry.pending_peer_veto = None;
-                                entry.mark_degraded(now);
-                            } else {
-                                deferred_veto_path = Some(current.path_id);
-                            }
-                        }
-                    }
-                    None => {}
                 }
+                None => {}
             }
         }
     }
 
     for c in candidates {
         if let Some(entry) = conn.paths.get_mut(&c.path_id)
-            && deferred_veto_path != Some(c.path_id)
+            && !(c.is_current
+                && c.remote_status == Some(PeerStatus::Backup)
+                && entry
+                    .pending_peer_veto
+                    .is_some_and(|(seq, _)| seq == c.remote_status_seq))
         {
             entry.pending_peer_veto = None;
             entry.last_remote_status_seq = entry.last_remote_status_seq.max(c.remote_status_seq);
@@ -1507,6 +1520,79 @@ mod member_fusion_selector_tests {
         let corrected = Path::test_transport_sample(0, 0, 1, 2);
         assert_eq!(corrected.effective_congestion_events, 0);
         assert_eq!(corrected.raw_congestion_events, 1);
+    }
+
+    #[test]
+    fn loaded_secondary_loses_split_eligibility_without_moving_primary() {
+        let mut mem = MemberFusionMemory::default();
+        let now = Instant::now();
+        let mut a = make_candidate(0, 10, "8.8.8.8".parse().unwrap(), false, 20, 20);
+        a.is_current = true;
+        a.fresh_ack = true;
+        let mut b = make_candidate(1, 11, "1.1.1.1".parse().unwrap(), false, 22, 22);
+        b.fresh_ack = true;
+        for tick in 0..=3 {
+            b.tx_datagrams = tick * 500;
+            b.lost_packets = tick * 50;
+            b.genuine_congestion_events = tick * 5;
+            let decision = evaluate_member_fusion(
+                &mut mem,
+                &(9, 0),
+                Some(true),
+                false,
+                now + Duration::from_secs(tick),
+                &[a.clone(), b.clone()],
+            );
+            assert_eq!(decision.switch_to, None);
+            assert_eq!(
+                decision.stream_indices,
+                if tick < 3 { vec![0, 1] } else { vec![0] }
+            );
+        }
+    }
+
+    #[test]
+    fn pending_backup_survives_suspect_alternative_but_not_new_status_or_topology() {
+        let now = Instant::now();
+        let ip = "8.8.8.8".parse().unwrap();
+        for (superseded, generation, expected) in
+            [(false, 0, Some(1)), (true, 0, None), (false, 1, None)]
+        {
+            let mut mem = MemberFusionMemory::default();
+            let mut a = make_candidate(0, 10, ip, false, 20, 20);
+            let mut b = make_candidate(1, 11, ip, true, 24, 24);
+            a.is_current = true;
+            a.remote_status = Some(PeerStatus::Available);
+            a.remote_status_seq = 1;
+            let mut select = |tick, generation, a, b| {
+                let identity = (60, generation);
+                let result = evaluate_member_fusion(
+                    &mut mem,
+                    &identity,
+                    Some(true),
+                    false,
+                    now + Duration::from_secs(tick),
+                    &[a, b],
+                );
+                if result.switch_to == Some(1) {
+                    assert_eq!(result.stream_indices, vec![1]);
+                }
+                result.switch_to
+            };
+            assert_eq!(select(0, 0, a.clone(), b.clone()), None);
+            a.remote_status = Some(PeerStatus::Backup);
+            a.remote_status_seq = 2;
+            b.remote_status = Some(PeerStatus::Available);
+            b.remote_status_seq = 3;
+            b.is_suspect = true;
+            assert_eq!(select(1, 0, a.clone(), b.clone()), None);
+            if superseded {
+                a.remote_status = Some(PeerStatus::Available);
+                a.remote_status_seq = 4;
+            }
+            b.is_suspect = false;
+            assert_eq!(select(2, generation, a, b), expected);
+        }
     }
 
     #[test]

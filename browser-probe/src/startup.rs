@@ -46,6 +46,12 @@ impl PreparedNode {
             for node in
                 std::iter::once(&saved).chain(saved.migration.iter().map(|m| m.inactive.as_ref()))
             {
+                for checkpoint in &node.decision_pages {
+                    if checkpoint.binding.anchor != node.invitation()?.anchor {
+                        return Err(rejected());
+                    }
+                    checkpoint.prepare().map_err(error)?;
+                }
                 if let Some(checkpoint) = &node.admission_history {
                     checkpoint.prepare().map_err(error)?;
                 }
@@ -57,6 +63,9 @@ impl PreparedNode {
             None
         };
         saved.verify()?;
+        if !saved.pending.is_empty() && !saved.records.is_empty() {
+            saved = saved.settle_pending()?;
+        }
         saved.validate_rotation()?;
         saved.validate_migration()?;
         if !saved.device_naming.names.is_valid() {
@@ -70,9 +79,6 @@ impl PreparedNode {
         let mut configuration = saved.resources.clone().unwrap_or_default();
         if let Some(path_selection) = input.path_selection {
             configuration.path_selection = path_selection;
-        }
-        if let Some(congestion_control) = input.congestion_control {
-            configuration.congestion_control = congestion_control;
         }
         if let Some(member_data) = input.member_data {
             member_data.validate()?;
@@ -127,7 +133,7 @@ impl PreparedNode {
                 }
                 let restored = SavedNode::from_node_backup(&backup)?;
                 configuration = restored.resources.clone().ok_or_else(rejected)?;
-                saved = restored;
+                saved = restored.settle_pending()?;
             }
             Startup::Create => saved.create()?,
             Startup::Join(invitation) => {
@@ -144,6 +150,9 @@ impl PreparedNode {
                 return Err(error("a network is already selected"));
             }
             Startup::Existing | Startup::Pairing => {}
+        }
+        if let Some(controller) = input.congestion_control {
+            configuration.congestion_control = controller;
         }
         if let Some(policy) = input.business_channel {
             configuration.business_channel = policy;

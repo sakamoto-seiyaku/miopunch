@@ -383,6 +383,26 @@ fn replica_binding(connection: &Connection) -> Result<[u8; 32], JsValue> {
 }
 
 impl SavedNode {
+    pub(super) fn settle_pending(&self) -> Result<Self, JsValue> {
+        if self.pending.is_empty() {
+            return Ok(self.clone());
+        }
+        let anchor = self.invitation()?.anchor;
+        let settled = crate::pending_management::settle_after_bundle(
+            self.records.verified(anchor).map_err(error)?,
+            self.pending.clone(),
+        )
+        .map_err(error)?;
+        let mut next = self.clone();
+        next.pending = settled.pending;
+        if !settled.applied.is_empty() {
+            next.records.extend(settled.applied);
+            next.records.remember_verified(anchor, settled.auth);
+        }
+        next.verify()?;
+        Ok(next)
+    }
+
     pub(super) fn merge_records(&self, records: Records) -> Result<Self, JsValue> {
         let anchor = self.invitation()?.anchor;
         let mut next = self.clone();
@@ -415,6 +435,44 @@ impl SavedNode {
 mod tests {
     use super::*;
     use crate::management_auth::fixtures;
+
+    #[test]
+    fn bundle_and_individual_predecessors_settle_the_same_reopened_waiters() {
+        let (anchor, records) = fixtures::fixed_history();
+        let mut node = SavedNode::fresh([12; 32]);
+        node.invitation = Some(
+            [
+                anchor.root.as_bytes().as_slice(),
+                anchor.genesis.as_bytes().as_slice(),
+                node.identity().as_bytes().as_slice(),
+            ]
+            .concat(),
+        );
+        let originals: Records = records
+            .into_iter()
+            .map(|record| record.into_parts())
+            .collect();
+        let pending = node
+            .merge_records(vec![originals[0].clone(), originals[4].clone()])
+            .unwrap();
+        let pending: SavedNode =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        let receive = |count| {
+            let bundle = crate::service_protocol::ServiceBundle {
+                management: originals[..count].to_vec(),
+                services: Vec::new(),
+            };
+            let (next, policy_error) = pending.with_service_bundle(&bundle).unwrap();
+            assert!(policy_error.is_none());
+            next
+        };
+        assert_eq!(receive(3).pending.len(), 1);
+        let bundled = receive(4);
+        let direct = pending.merge_records(originals[1..4].to_vec()).unwrap();
+        assert!(bundled.pending.is_empty());
+        assert_eq!(bundled.records.to_vec(), direct.records.to_vec());
+        assert_eq!(bundled.records.to_vec(), originals);
+    }
 
     #[test]
     fn fixed_originals_survive_browser_deltas_and_pending_reopen() {

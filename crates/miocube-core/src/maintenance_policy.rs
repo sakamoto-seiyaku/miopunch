@@ -52,6 +52,18 @@ impl MaintenancePolicy {
             contact_timeout_ms: crate::connection_budget::DEFAULT_MS,
         }
     }
+    pub fn contact_deadline_from(
+        &self,
+        started: n0_future::time::Instant,
+        caller: Option<n0_future::time::Instant>,
+    ) -> n0_future::time::Instant {
+        crate::connection_budget::contact_deadline_from(
+            started,
+            std::time::Duration::from_millis(self.contact_timeout_ms),
+            caller,
+        )
+    }
+
     pub fn validate(&self) -> std::io::Result<()> {
         if !(250..=60_000).contains(&self.exploration_interval_ms)
             || !(1_000..=120_000).contains(&self.discovery_interval_ms)
@@ -148,6 +160,35 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<usize>::deserialize(value).map(Some)
+}
+
+/// Run one host-owned manual ping session for a peer. A control-plane
+/// observer timing out must not drop this future or manufacture a result.
+/// Stop by cancelling the session, not by delivering a synthetic probe.
+pub async fn run_ping_rounds<T, F>(
+    cancel: &tokio_util::sync::CancellationToken,
+    mut ping: impl FnMut() -> F,
+    mut publish: impl FnMut(T),
+) where
+    F: Future<Output = T>,
+{
+    use n0_future::time::{Duration, Instant, sleep};
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let next = Instant::now() + Duration::from_secs(1);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = ping() => publish(result),
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = sleep(next.saturating_duration_since(Instant::now())) => {}
+        }
+    }
 }
 
 /// Standby decisions use elapsed time supplied by the host. A dial is a
@@ -265,19 +306,24 @@ pub mod standby {
             cancel
         }
 
-        /// Reserve in sorted round-robin order. Live and dialing are disjoint
-        /// states of a single member, so an inbound win costs just one slot.
-        pub fn start_ready(&mut self, eligible: &BTreeSet<P>, now: Duration) -> Vec<Dial<P>> {
-            let mut slots = self.limit.unwrap_or(usize::MAX);
-            let mut builds = self.builds;
-            for state in self.peers.values() {
-                match state {
-                    State::Dialing { .. } => builds = builds.saturating_sub(1),
-                    State::Live => {}
-                    State::Retry { .. } => continue,
-                }
-                slots = slots.saturating_sub(1);
-            }
+        /// Deduplicate using live identities, charge only the endpoint's idle
+        /// occupancy and the still in-flight background reservations.
+        pub fn start_ready(
+            &mut self,
+            eligible: &BTreeSet<P>,
+            idle_occupancy: usize,
+            now: Duration,
+        ) -> Vec<Dial<P>> {
+            let dialing = self
+                .peers
+                .values()
+                .filter(|s| matches!(s, State::Dialing { .. }))
+                .count();
+            let slots = self
+                .limit
+                .unwrap_or(usize::MAX)
+                .saturating_sub(idle_occupancy);
+            let available = slots.min(self.builds).saturating_sub(dialing);
             let mut ready = Vec::new();
             let after = self.last.map_or(Unbounded, Excluded);
             let first = eligible.range((after, Unbounded));
@@ -286,7 +332,7 @@ pub mod standby {
                 .into_iter()
                 .flat_map(|last| eligible.range(..=last));
             for &peer in first.chain(wrap) {
-                if ready.len() == slots.min(builds) {
+                if ready.len() == available {
                     break;
                 }
                 if !matches!(self.peers.get(&peer), Some(State::Live))
@@ -376,12 +422,16 @@ pub mod standby {
                 let mut schedule = Schedule::new(limit, 8, RetryPolicy::NATIVE);
                 let mut live = 0;
                 loop {
-                    let ready = schedule.start_ready(&peers, Duration::ZERO);
+                    let ready = schedule.start_ready(&peers, live, Duration::ZERO);
                     assert_eq!(ready.len(), (expected - live).min(8));
                     if ready.is_empty() {
                         break;
                     }
-                    assert!(schedule.start_ready(&peers, Duration::ZERO).is_empty());
+                    assert!(
+                        schedule
+                            .start_ready(&peers, live, Duration::ZERO)
+                            .is_empty()
+                    );
                     live += ready.len();
                     for dial in ready {
                         assert!(schedule.finished(dial, true, Duration::ZERO));
@@ -392,27 +442,44 @@ pub mod standby {
         }
 
         #[test]
+        fn active_live_member_releases_idle_slot_without_becoming_dialable() {
+            let peers = [1, 2].into();
+            let live = [1].into();
+            let now = Duration::ZERO;
+            let mut schedule = Schedule::new(Some(1), 1, RetryPolicy::NATIVE);
+            schedule.reconcile(&peers, &live, now);
+            assert!(schedule.start_ready(&peers, 1, now).is_empty());
+            schedule.reconcile(&peers, &live, now);
+            let ready = schedule.start_ready(&peers, 0, now);
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].peer, 2);
+            schedule.cancelled(ready[0]);
+            schedule.reconcile(&peers, &live, now);
+            assert!(schedule.start_ready(&peers, 1, now).is_empty());
+        }
+
+        #[test]
         fn inbound_win_releases_a_build_but_still_occupies_one_member_slot() {
             let peers = [1, 2, 3, 4].into();
             let now = Duration::ZERO;
             let mut schedule = Schedule::new(Some(2), 2, RetryPolicy::NATIVE);
-            let first = schedule.start_ready(&peers, now);
+            let first = schedule.start_ready(&peers, 0, now);
             assert_eq!(first.len(), 2);
             assert_eq!([first[0].peer, first[1].peer], [1, 2]);
             assert_eq!(schedule.reconcile(&peers, &[1].into(), now), [1]);
             assert!(!schedule.finished(first[0], false, now));
 
             // One free build, but one live member and one pending fill the pool.
-            assert!(schedule.start_ready(&peers, now).is_empty());
+            assert!(schedule.start_ready(&peers, 1, now).is_empty());
             schedule.finished(first[1], false, now);
-            let ready = schedule.start_ready(&peers, now);
+            let ready = schedule.start_ready(&peers, 1, now);
             assert_eq!(ready.len(), 1);
             assert_eq!(ready[0].peer, 3);
             schedule.finished(ready[0], true, now);
-            assert!(schedule.start_ready(&peers, now).is_empty());
+            assert!(schedule.start_ready(&peers, 2, now).is_empty());
             schedule.reconcile(&peers, &[1, 3, 4].into(), now);
             let later = Duration::from_secs(2);
-            assert!(schedule.start_ready(&peers, later).is_empty());
+            assert!(schedule.start_ready(&peers, 3, later).is_empty());
         }
 
         #[test]
@@ -423,7 +490,7 @@ pub mod standby {
             for (tick, expected) in [2, 4, 1, 3, 4].into_iter().enumerate() {
                 let now = Duration::from_secs(tick as u64);
                 schedule.reconcile(&peers, &empty, now);
-                let ready = schedule.start_ready(&peers, now);
+                let ready = schedule.start_ready(&peers, 0, now);
                 assert_eq!(ready.len(), 1);
                 assert_eq!(ready[0].peer, expected);
                 schedule.finished(ready[0], false, now);
@@ -443,21 +510,21 @@ pub mod standby {
                 let peers = [1].into();
                 let mut now = Duration::ZERO;
                 for delay in delays {
-                    let dial = schedule.start_ready(&peers, now)[0];
+                    let dial = schedule.start_ready(&peers, 0, now)[0];
                     schedule.finished(dial, false, now);
                     now += Duration::from_secs(delay);
                     let early = now - Duration::from_millis(1);
-                    assert!(schedule.start_ready(&peers, early).is_empty());
+                    assert!(schedule.start_ready(&peers, 0, early).is_empty());
                 }
-                let dial = schedule.start_ready(&peers, now)[0];
+                let dial = schedule.start_ready(&peers, 0, now)[0];
                 schedule.finished(dial, true, now);
                 schedule.reconcile(&peers, &BTreeSet::new(), now);
                 if policy.back_off_on_disconnect {
                     let early = now + policy.base - Duration::from_millis(1);
-                    assert!(schedule.start_ready(&peers, early).is_empty());
+                    assert!(schedule.start_ready(&peers, 0, early).is_empty());
                     now += policy.base;
                 }
-                assert_eq!(schedule.start_ready(&peers, now)[0].peer, 1);
+                assert_eq!(schedule.start_ready(&peers, 0, now)[0].peer, 1);
             }
         }
 
@@ -466,17 +533,17 @@ pub mod standby {
             let mut schedule = Schedule::new(None, 3, RetryPolicy::browser(5_000));
             let peers = [1, 2, 3].into();
             let now = Duration::ZERO;
-            let old = schedule.start_ready(&peers, now);
+            let old = schedule.start_ready(&peers, 0, now);
             schedule.finished(old[0], true, now);
             schedule.finished(old[1], false, now);
             assert_eq!(schedule.reconcile(&BTreeSet::new(), &[1].into(), now), [3]);
-            let current = schedule.start_ready(&peers, now);
+            let current = schedule.start_ready(&peers, 0, now);
             assert_eq!(current.len(), 3);
             assert!(!schedule.finished(old[2], false, now));
             assert!(schedule.finished(current[2], true, now));
 
             schedule.clear();
-            let reopened = schedule.start_ready(&peers, now);
+            let reopened = schedule.start_ready(&peers, 0, now);
             assert_eq!(reopened.len(), 3);
             schedule.cancelled(current[0]);
             assert!(schedule.finished(reopened[0], true, now));
@@ -496,7 +563,7 @@ pub mod standby {
             assert!(schedule.start_requested(1, now).is_none());
             schedule.reset_retry(1);
             assert!(schedule.contact_ready(1, now));
-            assert!(schedule.start_ready(&[1].into(), now).is_empty());
+            assert!(schedule.start_ready(&[1].into(), 0, now).is_empty());
             assert!(schedule.start_requested(1, now).is_some());
         }
     }
@@ -505,6 +572,25 @@ pub mod standby {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_an_unfinished_host_ping_publishes_no_measurement() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let calls = std::cell::Cell::new(0);
+        let mut rounds = std::pin::pin!(super::run_ping_rounds(
+            &stop,
+            || {
+                calls.set(calls.get() + 1);
+                std::future::pending::<()>()
+            },
+            |_| panic!("no probe has completed"),
+        ));
+        assert!(futures_util::poll!(&mut rounds).is_pending());
+        assert_eq!(calls.get(), 1);
+        stop.cancel();
+        rounds.await;
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn saved_profiles_round_trip_and_migrate_independently_of_exploration() {

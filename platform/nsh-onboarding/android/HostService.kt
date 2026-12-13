@@ -294,12 +294,8 @@ class HostService : Service() {
             if (!destroyed) {
                 try {
                     if (!NativeAndroidBridge.nativeIsHostRunning()) return@execute
-                    val inventory = try {
-                        MioCubeVpnService.readNetworkInventoryJson(this)
-                    } catch (_: RuntimeException) {
-                        null // Invalidate the previous snapshot rather than reusing stale routes.
-                    }
-                    NativeAndroidBridge.nativeOnNetworkChanged(inventory)
+                    val inventory = MioCubeVpnService.readInventory(this)
+                    NativeAndroidBridge.nativeOnNetworkChanged(inventory.epoch, inventory.sequence, inventory.body)
                 } catch (failure: LinkageError) {
                     Log.e(TAG, "Android connectivity JNI unavailable", failure)
                 } catch (failure: RuntimeException) {

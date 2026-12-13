@@ -75,6 +75,8 @@ impl ResourcePermissions {
     }
 }
 
+pub(crate) const MAX_BROWSER_RELAYS: usize = 64;
+
 pub(crate) fn effective_relays(
     permissions: &ResourcePermissions,
     configured: &[String],
@@ -108,12 +110,9 @@ pub(crate) fn effective_relays(
             }
         }
     }
-    // Both invitation creation and portable backup export use this contract.
-    miocube_core::client_invitation::BootstrapContact {
-        relays: relays.iter().map(ToString::to_string).collect(),
+    if relays.len() > MAX_BROWSER_RELAYS {
+        return Err("target browser relay capacity exceeded (64)");
     }
-    .validate()
-    .map_err(|_| "invalid or too many effective relay resources for a bootstrap contact")?;
     Ok(relays)
 }
 
@@ -341,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_replacement_relays_must_fit_the_bootstrap_contact() {
+    fn relay_resources_and_invitation_hints_have_independent_limits() {
         let mut policy = ResourcePermissions {
             replacement: Some(
                 (0..17)
@@ -354,7 +353,19 @@ mod tests {
             ),
             ..Default::default()
         };
-        assert!(effective_relays(&policy, &[], &[]).is_err());
+        let relays = effective_relays(&policy, &[], &[]).unwrap();
+        assert_eq!(relays.len(), 17);
+        let contact = miocube_core::node_backup::PortableContact {
+            relays: relays.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(contact.for_target(MAX_BROWSER_RELAYS).unwrap().len(), 17);
+        assert!(
+            miocube_core::client_invitation::BootstrapContact {
+                relays: contact.relays
+            }
+            .validate()
+            .is_err()
+        );
         policy
             .disabled
             .insert(("https://relay16.example/".into(), ResourceUse::DataRelay));

@@ -22,7 +22,7 @@ LC_ALL=C sort -o "$state/list" "$state/list"
         case "$path" in */systemd/*) [ "${path##*/}" = "$unit" ] || continue ;; esac
         printf '%s\n' "$path"
     done <"$state/list"
-    printf '%s\n' lib/miocube-tar/uninstall.sh
+    printf '%s\n' "$replay_entry"
 } >"$state/next"
 mv -T "$state/next" "$state/plan"
 sync -f "$state"
@@ -47,7 +47,7 @@ devices=
         source=payload/$path
         case "$path" in
             bin/*) mode=755 ;;
-            lib/miocube-tar/uninstall.sh) source=uninstall.sh; mode=755 ;;
+            "$replay_entry") source=uninstall.sh; mode=755 ;;
             *) mode=644 ;;
         esac
         mkdir -p "${dest%/*}"
@@ -87,4 +87,4 @@ if [ -f "$prefix/share/applications/miocube.desktop" ]; then
     if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" || :; fi
 fi
 echo "Installed $prefix/bin/miocube. Service not enabled. See share/doc/miocube/README.md."
-echo "Uninstall: $state/uninstall.sh $scope"
+echo "Uninstall: $prefix/$replay_entry $scope"

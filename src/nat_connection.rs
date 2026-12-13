@@ -38,6 +38,28 @@ impl Default for UdpPolicy {
     }
 }
 
+/// Every snapshot of one connector observes the same switch and round fence.
+/// Observation resource grants are immutable for the lifetime of a bound endpoint.
+#[derive(Debug)]
+pub(crate) struct UdpPermission {
+    enabled: AtomicBool,
+    revision: tokio::sync::watch::Sender<u64>,
+}
+
+impl UdpPermission {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.revision.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
 /// Endpoint snapshots share the node's live UDP permission.
 #[derive(Clone)]
 pub struct NatConnector {
@@ -45,7 +67,7 @@ pub struct NatConnector {
     stun_observers: Vec<iroh::RelayUrl>,
     observation_limit: usize,
     peer_datagrams: usize,
-    enabled: Arc<AtomicBool>,
+    permission: Arc<UdpPermission>,
     resource_enabled: bool,
     max_rounds: u8,
     round_interval: Duration,
@@ -60,7 +82,10 @@ impl NatConnector {
                 .additional_observations
                 .min(iroh::endpoint::nat_plan::MAX_OBSERVATIONS),
             peer_datagrams: policy.peer_datagrams,
-            enabled: Arc::new(AtomicBool::new(policy.enabled)),
+            permission: Arc::new(UdpPermission {
+                enabled: AtomicBool::new(policy.enabled),
+                revision: tokio::sync::watch::channel(0).0,
+            }),
             resource_enabled: true,
             max_rounds: policy.max_rounds.min(32),
             round_interval: round_interval(&MaintenancePolicy::default()),
@@ -75,7 +100,14 @@ impl NatConnector {
     }
 
     pub fn set_udp_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
+        let permission = &self.permission;
+        permission.revision.send_if_modified(|rev| {
+            if permission.enabled.swap(enabled, Ordering::AcqRel) == enabled {
+                return false;
+            }
+            *rev = rev.wrapping_add(1);
+            true
+        });
     }
 
     /// Bind a resource snapshot to the same live node permission.
@@ -96,11 +128,15 @@ impl NatConnector {
     }
 
     pub(crate) fn udp_enabled(&self) -> bool {
-        self.resource_enabled && self.enabled.load(Ordering::Acquire)
+        self.resource_enabled && self.permission.enabled()
     }
 
-    pub(crate) fn fusion_permission(&self) -> Arc<AtomicBool> {
-        self.enabled.clone()
+    pub(crate) fn fusion_permission(
+        &self,
+        gate: &crate::admission_gate::AdmissionGate,
+    ) -> Arc<UdpPermission> {
+        gate.register_udp_permission(&self.permission);
+        self.permission.clone()
     }
 
     pub(crate) fn fusion_config(

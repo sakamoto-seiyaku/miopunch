@@ -15,6 +15,8 @@ use std::{
 use clap::Subcommand;
 use miocube_native::windows_service::config::install_plan::release::*;
 #[cfg(any(windows, test))]
+use miocube_types::{NodeId, host_ipc::LocalApiNodeIdentity};
+#[cfg(any(windows, test))]
 use serde::{Deserialize, Serialize};
 #[cfg(any(windows, test))]
 use serde_json::Value;
@@ -96,7 +98,9 @@ fn identity_record(name: &str, profile: bool, node: bool) -> bool {
                 | "receive-dir.json"
                 | WINTUN_OWNER
         ))
-        || (node && NodeFileKind::classify(name).is_some_and(NodeFileKind::purge))
+        || (node
+            && (name == "service.paused"
+                || NodeFileKind::classify(name).is_some_and(NodeFileKind::purge)))
 }
 
 #[cfg(any(windows, test))]
@@ -243,6 +247,59 @@ fn service_rollback<'a>(
         (None, _) => Err(Error::other(
             "missing original release for service rollback",
         )),
+    }
+}
+
+/// Down(None) is provisional, never equivalent to Unconfigured. Only a
+/// stopped profile can supply the missing ID, before any file switch.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum NodeIntent {
+    Unconfigured,
+    Active(NodeId),
+    Down(Option<NodeId>),
+}
+
+#[cfg(any(windows, test))]
+impl NodeIntent {
+    fn observed(observation: ServiceObservation) -> Self {
+        match observation.identity {
+            LocalApiNodeIdentity::Unconfigured => Self::Unconfigured,
+            LocalApiNodeIdentity::Configured(id) if observation.down => Self::Down(Some(id)),
+            LocalApiNodeIdentity::Configured(id) => Self::Active(id),
+            LocalApiNodeIdentity::RequiresOfflineRead => Self::Down(None),
+        }
+    }
+
+    fn bind(self, saved: Option<&str>) -> Result<Self> {
+        let identity = match self {
+            Self::Unconfigured => LocalApiNodeIdentity::Unconfigured,
+            Self::Active(id) | Self::Down(Some(id)) => LocalApiNodeIdentity::Configured(id),
+            Self::Down(None) => LocalApiNodeIdentity::RequiresOfflineRead,
+        };
+        ServiceObservation {
+            identity,
+            down: matches!(self, Self::Down(_)),
+        }
+        .verify_offline(saved)?;
+        if self == Self::Down(None) {
+            let id = saved.ok_or_else(|| Error::other("missing paused identity"))?;
+            return Ok(Self::Down(Some(id.parse().map_err(Error::other)?)));
+        }
+        Ok(self)
+    }
+
+    /// The caller already verified the bound identity with SCM stopped.
+    /// The running service must independently confirm the expected intent.
+    fn verify_host(self, observed: ServiceObservation) -> Result<()> {
+        let actual = Self::observed(observed);
+        if self != Self::Down(None)
+            && (self == actual || matches!((self, actual), (Self::Down(Some(_)), Self::Down(None))))
+        {
+            Ok(())
+        } else {
+            Err(Error::other("service identity or pause state changed"))
+        }
     }
 }
 
@@ -1007,15 +1064,19 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             Ok(())
         }
 
-        fn verify(&self, expected: &State, id: Option<&str>) -> Result<()> {
+        fn verify_node(&self, expected: &State, node: NodeIntent) -> Result<()> {
             if expected.service.as_ref().is_some_and(|s| s.running) {
-                online(&self.target.join(CLI), Some(id))?;
+                node.verify_host(online(&self.target.join(CLI))?)
             } else {
                 ensure(
-                    offline_node_id(&self.data)?.as_deref() == id,
-                    "offline node ID changed",
-                )?;
+                    offline(&self.data)? == node,
+                    "offline identity or pause state changed",
+                )
             }
+        }
+
+        fn verify(&self, expected: &State, node: NodeIntent) -> Result<()> {
+            self.verify_node(expected, node)?;
             ensure(
                 self.state()? == *expected,
                 "machine state readback mismatch",
@@ -1065,7 +1126,29 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         )))
     }
 
-    fn online(cli: &Path, expected: Option<Option<&str>>) -> Result<Option<String>> {
+    fn node_path(data: &Path) -> Result<PathBuf> {
+        match machine_node_root(data)? {
+            Some(NodeRoot::Flat) => Ok(data.to_owned()),
+            Some(NodeRoot::Nested) => Ok(data.join("node")),
+            None => Err(Error::other("missing configured node directory")),
+        }
+    }
+
+    fn offline(data: &Path) -> Result<NodeIntent> {
+        let Some(id) = offline_node_id(data)? else {
+            return Ok(NodeIntent::Unconfigured);
+        };
+        let id = id.parse().map_err(Error::other)?;
+        let dir = node_path(data)?;
+        let _guard = pin_machine_profile(data)?;
+        Ok(if node_paused(&dir)? {
+            NodeIntent::Down(Some(id))
+        } else {
+            NodeIntent::Active(id)
+        })
+    }
+
+    fn online(cli: &Path) -> Result<ServiceObservation> {
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1080,13 +1163,7 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             if let Ok(value) = serde_json::from_slice::<Value>(&result.stdout)
                 && value["snapshot"]["stage"] != "starting"
             {
-                let observed = value["snapshot"]["node_id"].as_str();
-                let id = expected.unwrap_or(observed);
-                ensure(
-                    verify_status(result.status.code().unwrap_or(-1), &value, id),
-                    "service status or configured node ID mismatch",
-                )?;
-                return Ok(observed.map(str::to_owned));
+                return observe_status(result.status.code().unwrap_or(-1), &value);
             }
             sleep(
                 Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
@@ -1107,7 +1184,7 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         after: Option<State>,
         previous: Option<InstalledRelease>,
         inventory: Vec<ReleaseFile>,
-        node: Option<String>,
+        node: NodeIntent,
         uninstall: bool,
         purge: bool,
         empty_target: bool,
@@ -1206,6 +1283,22 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             Ok(())
         }
 
+        fn bind_stopped(&mut self, paths: &Paths) -> Result<()> {
+            self.node = self.node.bind(offline_node_id(&self.data)?.as_deref())?;
+            if matches!(self.node, NodeIntent::Down(Some(_))) {
+                let dir = node_path(&self.data)?;
+                let _guard = pin_machine_profile(&self.data)?;
+                set_node_paused(&dir, true)?;
+            }
+            ensure(
+                offline(&self.data)? == self.node,
+                "stopped node state changed",
+            )?;
+            // Stop and Switch share Phase::Applying. Persist the resolved
+            // identity even though the phase itself did not advance.
+            paths.store.checkpoint(self)
+        }
+
         fn apply(
             &mut self,
             paths: &Paths,
@@ -1220,9 +1313,9 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                         create_transaction_directory(&paths.work)?;
                         paths.arm()?;
                         self.node = if self.before.service.as_ref().is_some_and(|s| s.running) {
-                            online(&std::env::current_exe()?, None)?
+                            NodeIntent::observed(online(&std::env::current_exe()?)?)
                         } else {
-                            offline_node_id(&self.data)?
+                            offline(&self.data)?
                         };
                         if let Some((source, release)) = payload {
                             create_transaction_directory(&staged)?;
@@ -1243,11 +1336,8 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     }
                     Step::Stop => {
                         paths.stop()?;
-                        ensure(
-                            offline_node_id(&self.data)? == self.node,
-                            "identity changed before file switch",
-                        )?;
                         self.verify_backup(paths)?;
+                        self.bind_stopped(paths)?;
                         if self.uninstall && self.purge {
                             self.node_root = machine_node_root(&self.data)?;
                         }
@@ -1271,29 +1361,19 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                             } else {
                                 "--install-service"
                             })?;
+                            // A Down health reply may omit the ID. Compare the
+                            // switched profile while still stopped, before SCM start.
+                            ensure(
+                                offline(&self.data)? == self.node,
+                                "identity changed after switch",
+                            )?;
                             paths.restore_start(
                                 self.after.as_ref().unwrap().service.as_ref().unwrap(),
                                 "auto",
                             )?;
                         }
                     }
-                    Step::Health => {
-                        if self
-                            .after
-                            .as_ref()
-                            .unwrap()
-                            .service
-                            .as_ref()
-                            .is_some_and(|s| s.running)
-                        {
-                            online(&paths.target.join(CLI), Some(self.node.as_deref()))?;
-                        } else {
-                            ensure(
-                                offline_node_id(&paths.data)? == self.node,
-                                "offline identity mismatch",
-                            )?;
-                        }
-                    }
+                    Step::Health => paths.verify_node(self.after.as_ref().unwrap(), self.node)?,
                     Step::Integrate => {
                         let after = self.after.as_ref().unwrap();
                         paths.integrate(&self.before, after)?;
@@ -1335,11 +1415,15 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     .check_partial(&paths.target)?;
             }
             let current = paths.state()?;
-            if files == FileRollback::KeepOriginal && current == self.before {
+            if files == FileRollback::KeepOriginal
+                && current == self.before
+                && !matches!(self.node, NodeIntent::Down(_))
+            {
                 self.verify_backup(paths)?;
-                return paths.verify(&self.before, self.node.as_deref());
+                return paths.verify(&self.before, self.node);
             }
             paths.stop()?;
+            self.bind_stopped(paths)?;
             if self.before.service.is_none() && current.service.is_some() {
                 paths.host("--uninstall-service")?;
             }
@@ -1354,10 +1438,14 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             }
             self.verify_backup(paths)?;
             if let Some(service) = &self.before.service {
+                ensure(
+                    offline(&self.data)? == self.node,
+                    "rollback identity changed",
+                )?;
                 paths.restore_service(self.previous.as_ref(), service)?;
             }
             paths.integrate(self.after.as_ref().unwrap(), &self.before)?;
-            paths.verify(&self.before, self.node.as_deref())
+            paths.verify(&self.before, self.node)
         }
 
         fn verify_backup(&self, paths: &Paths) -> Result<()> {
@@ -1699,7 +1787,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             after: None,
             previous,
             inventory,
-            node: None,
+            node: NodeIntent::Unconfigured,
             uninstall,
             purge,
             empty_target,
@@ -1883,7 +1971,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 previous: None,
                 inventory: vec![],
                 after: None,
-                node: None,
+                node: NodeIntent::Unconfigured,
                 node_root: None,
                 uninstall: false,
                 purge: false,
@@ -1986,6 +2074,12 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 .unwrap();
             drop(guard);
             let original = offline_node_id(&data)?.unwrap();
+            let paused = NodeIntent::Down(None).bind(Some(&original))?;
+            {
+                let _guard = pin_machine_profile(&data)?;
+                set_node_paused(&node, true)?;
+            }
+            assert_eq!(offline(&data)?, paused);
             let root = machine_node_root(&data)?;
             assert_eq!(root, Some(NodeRoot::Nested));
             assert!(!Phase::Committed.may_purge(true, false, true));
@@ -2143,6 +2237,69 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn cli_status_binds_a_paused_identity_only_while_stopped() {
+        use miocube_types::host_ipc::{
+            LocalApiAccessTier, LocalApiHostMode, LocalApiResponse, LocalApiStage as Stage,
+            LocalApiStatusDto,
+        };
+
+        let observe = |stage, node_id| {
+            let response = LocalApiResponse::Status {
+                snapshot: LocalApiStatusDto {
+                    stage,
+                    node_id,
+                    host_mode: LocalApiHostMode::WindowsService,
+                    access_tier: LocalApiAccessTier::Admin,
+                    guest_phase: None,
+                    run_id: None,
+                    network_id: None,
+                    operator: None,
+                    alias: None,
+                    active_services: vec![],
+                    notifications: Default::default(),
+                    pending_actions: vec![],
+                },
+            };
+            let mut stdout = Vec::new();
+            let exit = crate::output::Output::new(true, &mut stdout, &mut Vec::new())
+                .response(&response, false)
+                .unwrap();
+            observe_status(exit as i32, &serde_json::from_slice(&stdout).unwrap())
+        };
+        let id = NodeId::from_bytes([1; 32]);
+        let other = NodeId::from_bytes([2; 32]);
+        let down = observe(Stage::Down, None).unwrap();
+        let pending = NodeIntent::observed(down);
+        assert!(pending.verify_host(down).is_err());
+        assert!(pending.bind(None).is_err());
+        let pinned = pending.bind(Some(&id.to_string())).unwrap();
+        let pinned: NodeIntent = serde_json::from_value(json!(pinned)).unwrap();
+        assert_eq!(pinned, NodeIntent::Down(Some(id)));
+        assert!(pinned.bind(Some(&other.to_string())).is_err());
+        pinned.verify_host(down).unwrap();
+        pinned
+            .verify_host(observe(Stage::Down, Some(id)).unwrap())
+            .unwrap();
+        assert!(
+            pinned
+                .verify_host(observe(Stage::Down, Some(other)).unwrap())
+                .is_err()
+        );
+        let running = observe(Stage::Running, Some(id)).unwrap();
+        assert!(pinned.verify_host(running).is_err());
+        assert!(
+            NodeIntent::observed(running)
+                .bind(Some(&other.to_string()))
+                .is_err()
+        );
+        let empty = NodeIntent::observed(observe(Stage::Unconfigured, None).unwrap());
+        assert_eq!(empty.bind(None).unwrap(), NodeIntent::Unconfigured);
+        assert!(empty.bind(Some(&id.to_string())).is_err());
+        assert!(observe(Stage::Starting, None).is_err());
+        assert!(observe(Stage::Pairing, None).is_err());
+    }
 
     #[test]
     fn host_timeout_kills_and_reaps_child() -> Result<()> {
@@ -2320,6 +2477,7 @@ mod tests {
     fn purge_excludes_received_files_and_unmanaged_names() {
         for name in [
             "node.key",
+            "service.paused",
             "replacement.source",
             "replacement.retired",
             "replacement.restore",

@@ -131,8 +131,7 @@ mod runtime {
     struct Route {
         scope: NotificationScope,
         cancel: CancellationToken,
-        outgoing: mpsc::Sender<(u64, Vec<u8>)>,
-        carrier: u64,
+        outgoing: mpsc::Sender<(NotificationCounter, Vec<u8>)>,
         epoch: Option<NotificationId>,
         challenge: Option<(NotificationId, NotificationCounter)>,
         accepted: bool,
@@ -218,6 +217,9 @@ mod runtime {
             for effect in effects {
                 match effect {
                     Effect::Send { scope, frame } => {
+                        let Some(carrier) = self.sync.borrow().write_carrier(scope) else {
+                            continue;
+                        };
                         let mut routes = self.routes.borrow_mut();
                         let Some(route) = routes.get_mut(&scope.peer).filter(|r| r.scope == scope)
                         else {
@@ -231,7 +233,7 @@ mod runtime {
                         }
                         if route.cancel.is_cancelled()
                             || !frame.encode().is_ok_and(|bytes| {
-                                route.outgoing.try_send((route.carrier, bytes)).is_ok()
+                                route.outgoing.try_send((carrier, bytes)).is_ok()
                             })
                         {
                             route.cancel.cancel();
@@ -341,7 +343,7 @@ mod runtime {
                 .filter(|p| {
                     p.policy.is_cancelled()
                         || access
-                            .notification_access(p.scope, p.value.enabled)
+                            .notification_access(p.scope, Some(&p.value))
                             .is_none()
                 })
                 .map(|p| p.scope)
@@ -376,7 +378,7 @@ mod runtime {
                 .ok_or_else(denied)?;
             let scope = receive_scope(peer, self.counters.session.get(), generation);
             let access = (self.access)()
-                .and_then(|a| a.notification_access(scope, preferences.enabled))
+                .and_then(|a| a.notification_access(scope, Some(&preferences)))
                 .ok_or_else(denied)?;
             self.counters.generation.set(generation);
             let existing = self
@@ -394,23 +396,17 @@ mod runtime {
                     scope,
                     cancel: cancel.clone(),
                     outgoing: sender,
-                    carrier: 0,
                     epoch: None,
                     challenge: None,
                     accepted: false,
                 },
             );
-            self.step(Input::Open {
-                scope,
-                access,
-                preferences: preferences.clone(),
-            });
+            self.step(Input::Open { scope, access });
             let link = Link {
                 runtime: self.clone(),
                 scope,
                 cancel,
                 opened: Cell::new(false),
-                writing: Cell::new(false),
             };
             if !link.permitted()
                 || (self.start)(Subscription {
@@ -538,6 +534,12 @@ mod runtime {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
     impl BrowserNotifications {
+        /// Check at consumption, even if a command was queued while visible.
+        pub fn user_session(&self) -> Option<String> {
+            (self.0.active.get() && !self.0.detached.get())
+                .then(|| self.0.counters.session.get().to_string())
+        }
+
         pub fn activate(&self) -> Result<String, JsValue> {
             let runtime = &self.0;
             runtime.enforce_access();
@@ -547,6 +549,17 @@ mod runtime {
             if runtime.active.get() {
                 return Ok(runtime.counters.session.get().to_string());
             }
+            // The same node can reopen in this page before the UI drains its queue.
+            #[cfg(target_arch = "wasm32")]
+            let session = {
+                thread_local! { static LAST: Cell<u64> = const { Cell::new(0) }; }
+                LAST.with(|last| {
+                    let next = last.get().checked_add(1).ok_or_else(denied)?;
+                    last.set(next);
+                    Ok::<_, JsValue>(next)
+                })?
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             let session = runtime
                 .counters
                 .session
@@ -669,7 +682,7 @@ mod runtime {
     pub(crate) struct Subscription {
         pub(crate) link: Link,
         pub(crate) watch: Option<CancellationToken>,
-        pub(crate) outgoing: mpsc::Receiver<(u64, Vec<u8>)>,
+        pub(crate) outgoing: mpsc::Receiver<(NotificationCounter, Vec<u8>)>,
     }
 
     pub(crate) struct Link {
@@ -677,16 +690,14 @@ mod runtime {
         pub(crate) scope: NotificationScope,
         pub(crate) cancel: CancellationToken,
         opened: Cell<bool>,
-        writing: Cell<bool>,
     }
 
     impl Link {
         pub(crate) fn permitted(&self) -> bool {
             !self.cancel.is_cancelled()
                 && self.runtime.active.get()
-                && (self.runtime.access)()
-                    .and_then(|a| a.notification_access(self.scope, true))
-                    .is_some()
+                && self.scope.user_session.0 == self.runtime.counters.session.get()
+                && (self.runtime.access)().is_some_and(|a| a.notification_permitted(self.scope))
         }
 
         pub(crate) fn ended(&self) {
@@ -706,12 +717,11 @@ mod runtime {
                 {
                     route.accepted = false;
                     route.challenge = None;
-                    route.carrier += 1;
                 }
                 self.runtime.step(Input::Interrupted { scope: self.scope });
             }
             // Never finish a partially handed-off action on a new carrier.
-            if (self.writing.get() && self.opened.get()) || !self.permitted() {
+            if !self.permitted() {
                 return Err("notification carrier retired".into());
             }
             Ok(())
@@ -795,7 +805,7 @@ mod runtime {
         pub(crate) async fn io(
             &self,
             channel: Arc<BusinessChannel>,
-            mut outgoing: mpsc::Receiver<(u64, Vec<u8>)>,
+            mut outgoing: mpsc::Receiver<(NotificationCounter, Vec<u8>)>,
         ) -> Result<(), ChannelFailure> {
             let (mut writer, mut reader) = BusinessChannel::direct_io(channel);
             let send = async {
@@ -805,16 +815,21 @@ mod runtime {
                     }
                     if !self
                         .runtime
-                        .routes
-                        .borrow()
-                        .get(&self.scope.peer)
-                        .is_some_and(|r| r.scope == self.scope && r.carrier == carrier)
+                        .sync
+                        .borrow_mut()
+                        .begin_write(self.scope, carrier)
                     {
                         continue;
                     }
-                    self.writing.set(true);
                     writer.write_bytes(bytes.into()).await?;
-                    self.writing.set(false);
+                    if !self
+                        .runtime
+                        .sync
+                        .borrow_mut()
+                        .finish_write(self.scope, carrier)
+                    {
+                        return Err("notification carrier retired".into());
+                    }
                 }
                 Ok::<(), ChannelFailure>(())
             };
@@ -1131,10 +1146,13 @@ mod runtime {
             let mut page = Page::new();
             let old = page.accept(NotificationId([6; 16]));
             old.link.ended();
+            assert_eq!(page.feed.user_session().as_deref(), Some("1"));
             page.feed.suspend();
+            assert_eq!(page.feed.user_session(), None);
             assert!(!page.tick(60_000));
             assert!(page.starts.try_recv().is_err());
             assert_eq!(page.feed.activate().unwrap(), "2");
+            assert_eq!(page.feed.user_session().as_deref(), Some("2"));
             let fresh = page.accept(NotificationId([7; 16]));
             assert_eq!(fresh.link.scope.user_session, NotificationCounter(2));
             old.link.ended();

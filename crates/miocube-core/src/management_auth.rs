@@ -349,6 +349,14 @@ impl ManagementAuth {
         body: Option<&[u8]>,
     ) -> Result<RecordDecision, AuthFault> {
         let header = decode_complete(bytes, body, self.anchor).map_err(AuthFault)?;
+        self.evaluate_decoded(bytes, header)
+    }
+
+    pub(crate) fn evaluate_decoded(
+        &self,
+        bytes: &[u8],
+        header: Header<ManagementExtension>,
+    ) -> Result<RecordDecision, AuthFault> {
         match self.prepare_decoded_record(bytes, header) {
             Ok(record) => Ok(RecordDecision::Prepared(record)),
             Err(error) => RecordDecision::classify(error),

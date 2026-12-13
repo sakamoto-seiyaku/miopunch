@@ -88,13 +88,15 @@ macro_rules! with_native_test_hooks {
 /// Native operations shared by the standalone UI and the Session 0 adapter.
 pub mod host_features {
     pub(crate) use super::commands::list_host_guests;
+    pub use super::commands::{
+        abandon_file, confirmation_routes, list_precodes, read_host_features, run_host_netcheck,
+    };
     use super::commands::{
         add_host_serve_rule, create_host_guest, create_host_precode, query_remote_acl,
         remove_host_serve_rule, revoke_host_guest, revoke_host_precode, set_host_remote_policy,
         set_host_serve_rule_enabled, set_host_service_enabled, set_host_service_peer_rule,
         start_host_forward, stop_host_forward,
     };
-    pub use super::commands::{read_host_features, run_host_netcheck};
     pub use super::secrets::{export_host_backup, prepare_host_backup, save_host_backup};
 
     use super::*;
@@ -129,8 +131,10 @@ pub mod host_features {
                 provider,
                 scope,
                 allowed,
+                expected_revision,
             } => {
-                set_host_remote_policy(&client, &provider, &scope, allowed).await?;
+                set_host_remote_policy(&client, &provider, &scope, allowed, expected_revision)
+                    .await?;
             }
             UserRequest::AddServeRule {
                 target,
@@ -213,6 +217,8 @@ pub type LocalApiHostFuture<'a> = Pin<Box<dyn Future<Output = LocalApiResponse> 
 /// before retirement so streams and background work stop using that client.
 #[derive(Clone)]
 pub struct LocalApiLiveClient {
+    /// Allocated once on installation, shared with the host's UI snapshot.
+    pub run_id: NodeRunId,
     pub client: Arc<NativeClient>,
     pub cancel: CancellationToken,
 }
@@ -228,6 +234,7 @@ pub enum LocalApiFileOperation<'a> {
     Reject(&'a str),
     Cancel(&'a str),
     Resume(&'a str),
+    Abandon(&'a str),
     // Available to the host's companion transport; LocalAPI has no cleanup opcode.
     CleanupPartial(&'a str),
 }
@@ -590,6 +597,7 @@ impl LocalControl {
             | Request::FileReject { .. }
             | Request::FileCancel { .. }
             | Request::FileResume { .. }
+            | Request::FileAbandon { .. }
             | Request::OpenStream { .. }
             | Request::StreamResize { .. }
             | Request::StreamClose { .. }
@@ -1064,6 +1072,7 @@ impl LocalApiServer {
         let state = self.state.read().await;
         let mut snapshot = LocalApiStatusDto {
             stage: Stage::Unconfigured,
+            run_id: None,
             guest_phase: None,
             node_id: None,
             network_id: None,
@@ -1153,6 +1162,7 @@ impl LocalApiServer {
                 MembershipStage::Guest(_) | MembershipStage::Ready => Stage::Running,
             };
             if snapshot.stage != Stage::Down {
+                snapshot.run_id = Some(active.run_id);
                 snapshot.notifications = active.client.notification_status();
             }
             if snapshot.stage == Stage::Running && membership.view.stage.is_ready() {
@@ -1192,6 +1202,7 @@ impl LocalApiServer {
     fn generation(&self, client: Arc<NativeClient>) -> Active {
         client.set_virtual_network_service_mode(self.host_mode == LocalApiHostMode::WindowsService);
         Active {
+            run_id: NodeRunId(rand::random()),
             client,
             cancel: self.lifecycle.stop.child_token(),
         }
@@ -1422,6 +1433,7 @@ impl LocalApiServer {
             match pairing.activate(BIND, host).await {
                 Ok((client, _)) => {
                     let active = Active {
+                        run_id: NodeRunId(rand::random()),
                         client: Arc::new(client),
                         cancel: lifecycle.stop.child_token(),
                     };
@@ -1523,7 +1535,7 @@ impl LocalApiServer {
         tier: LocalApiAccessTier,
         wait: bool,
         previous: &mut Option<UnixCursor>,
-    ) -> ApiResult<Vec<Response>> {
+    ) -> ApiResult<Vec<UnixSection>> {
         let active = self.active().await.ok();
         if wait && let (Some(active), Some(cursor)) = (&active, previous.as_ref()) {
             let client = &active.client;
@@ -1551,10 +1563,10 @@ impl LocalApiServer {
                 files: runtime.files.tasks.revision(),
             }
         });
+        let changed = || error(Code::Conflict, "the node changed during refresh");
         let mut sections = Vec::new();
         for request in [
             Request::Status,
-            Request::Peers,
             Request::VirtualNetworkStatus,
             Request::FilesList,
             Request::ForwardList,
@@ -1565,17 +1577,39 @@ impl LocalApiServer {
             let grant = self.control().authorize(tier, request)?;
             let section = self.dispatch(grant, SEQUENTIAL_REQUEST_ID, None).await?;
             let offline = matches!(&section, Response::Status { snapshot } if snapshot.stage != Stage::Running);
-            sections.push(section);
+            let status = matches!(section, Response::Status { .. });
+            sections.push(UnixSection::Reply(section));
             if offline {
                 *previous = None;
                 return Ok(sections);
             }
+            if status {
+                let active = active.as_ref().ok_or_else(changed)?;
+                let membership = active
+                    .client
+                    .membership_view(ViewScope::Host)
+                    .await
+                    .map_err(failed("could not read the host membership"))?;
+                if membership.view.cursor != cursor.as_ref().ok_or_else(changed)?.revision {
+                    return Err(changed());
+                }
+                let allowed = self
+                    .control()
+                    .authorize(tier, Request::ListRequests)
+                    .is_ok();
+                let online = commands::online_members(&active.client).await;
+                sections.push(UnixSection::Membership(
+                    membership.view.host_snapshot(allowed, |id| {
+                        online.contains(&NodeId::from_bytes(*id.as_bytes()))
+                    }),
+                ));
+            }
         }
-        let changed = || error(Code::Conflict, "the node changed during refresh");
         let active = active.ok_or_else(changed)?;
         let cursor = cursor.ok_or_else(changed)?;
         let current = self.active().await.map_err(|_| changed())?;
-        if !Arc::ptr_eq(&active.client, &current.client)
+        if active.run_id != current.run_id
+            || !Arc::ptr_eq(&active.client, &current.client)
             || active.cancel.is_cancelled()
             || !cursor
                 .generation
@@ -1669,8 +1703,11 @@ impl LocalApiServer {
                     _ = operator_epoch.cancelled() => return Ok(()),
                     result = async {
                         let sections = self.unix_sections(tier, wait_for_change, &mut cursor).await;
-                        for response in sections.unwrap_or_else(|err| vec![err.into()]) {
-                            respond(&mut stream, SEQUENTIAL_REQUEST_ID, response).await?;
+                        for section in sections.unwrap_or_else(|err| vec![UnixSection::Reply(err.into())]) {
+                            match section {
+                                UnixSection::Reply(response) => respond(&mut stream, SEQUENTIAL_REQUEST_ID, response).await?,
+                                UnixSection::Membership(view) => write_json_frame_with_timeout(&mut stream, &view, WRITE_TIMEOUT).await?,
+                            }
                         }
                         Ok::<_, IpcError>(())
                     } => result?,
@@ -1839,6 +1876,8 @@ fn append_log(log: &Mutex<VecDeque<String>>, line: String) {
     log.push_back(line);
 }
 
+/// The host must unpublish before calling. Even an Err is a cleanup
+/// failure after retirement: only a newly opened runtime may accept work.
 pub(crate) async fn retire(client: &NativeClient) -> Result<(), ClientError> {
     let migration = client.migration.stop().await;
     let runtime = client.runtime();
@@ -1951,11 +1990,10 @@ pub(crate) async fn start_node_work(active: LocalApiLiveClient) {
 }
 
 async fn generation_work(active: Active) {
-    drive_admission(&active).await;
-    sync_member_services(active).await;
+    tokio::join!(drive_admission(&active), sync_member_services(&active));
 }
 
-async fn sync_member_services(Active { client, cancel }: Active) {
+async fn sync_member_services(Active { client, cancel, .. }: &Active) {
     use std::collections::{BTreeMap, BTreeSet};
     use tokio::time::Instant;
 
@@ -1972,9 +2010,6 @@ async fn sync_member_services(Active { client, cancel }: Active) {
             _ = cancel.cancelled() => return,
             status = client.status() => status,
         };
-        if status.membership_ended || status.manual_rejected {
-            return;
-        }
 
         let runtime = client.runtime();
         let notify = runtime.service_sync_notify();
@@ -2071,6 +2106,8 @@ where
             let Some(peer) = peers.next() else {
                 break;
             };
+            // One budget for the full exchange, including prefix negotiation,
+            // persistence of missing pages and the service tail.
             let exchange = tokio::time::timeout(MEMBER_SYNC_PEER_TIMEOUT, sync_peer(peer));
             exchanges.spawn(async move {
                 let success = exchange.await.unwrap_or(false);
@@ -2137,49 +2174,64 @@ async fn member_sync_runs_later_peers_while_one_peer_is_stalled() {
 }
 
 async fn drive_admission(active: &Active) {
-    let Active { client, cancel } = active;
-    // The host can stay up through an approval round. Retrying waits between
-    // attempts and stops at terminal admission state or runtime retirement.
+    use miocube_core::membership_view::AdmissionWork;
+
+    let Active { client, cancel, .. } = active;
+    let mut changes = client.state_changes();
+    let mut running = None;
+    let mut contact = JoinSet::new();
     loop {
+        changes.borrow_and_update();
         let read = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             state = client.membership_status() => state,
         };
-        let Ok((status, _, stage)) = read else {
-            break;
-        };
-        match stage {
-            MembershipStage::RestoringAuthorization => {
-                secrets::qualify_restored(active.clone()).await;
-                break;
-            }
-            MembershipStage::Guest(GuestPhase::Pending) => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    result = client.redeem_guest() => if result.is_ok() { break; },
+        if let Ok((status, _, stage)) = read {
+            let work = stage.admission_work(status.admission_attempt, running);
+            if work != AdmissionWork::Unchanged {
+                contact.shutdown().await;
+                running = None;
+                if let AdmissionWork::Contact(id) = work {
+                    let client = client.clone();
+                    running = Some(id);
+                    contact.spawn(async move {
+                        let _ = client.continue_admission_attempt(id).await;
+                    });
                 }
             }
-            MembershipStage::Contacting
-            | MembershipStage::AwaitingApproval
-            | MembershipStage::Joining
-                if status.admission_attempt.is_some() =>
-            {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = client.continue_admission(false) => {},
+            match stage {
+                MembershipStage::RestoringAuthorization => {
+                    secrets::qualify_restored(active.clone()).await;
                 }
+                MembershipStage::Guest(GuestPhase::Pending) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = client.redeem_guest() => {}
+                    }
+                }
+                _ => {}
             }
-            _ => break,
         }
+        // Never retire the observer on rejection: a later explicit request
+        // belongs to this same runtime. Only a completed contact backs off.
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+            changed = changes.changed() => if changed.is_err() { break },
+            _ = contact.join_next(), if !contact.is_empty() => {
+                running = None;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    changed = changes.changed() => if changed.is_err() { break },
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(3)), if contact.is_empty() => {}
         }
     }
+    contact.shutdown().await;
 }
 
 fn protocol(message: &str) -> IpcError {
@@ -2252,6 +2304,12 @@ struct UnixCursor {
     tier: LocalApiAccessTier,
     revision: u64,
     files: u64,
+}
+
+#[cfg(target_os = "linux")]
+enum UnixSection {
+    Reply(Response),
+    Membership(miocube_core::membership_view::HostMembership),
 }
 
 // Same-version UDS companion only. This distinct, strict read has no

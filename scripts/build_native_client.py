@@ -15,7 +15,7 @@ import zipfile
 
 from cargo_cache import ROOT, build_environment
 import frozen_build
-from pin_artifact import pin_artifact, sha256
+from pin_artifact import hold_run, pin_artifact, sha256
 
 
 def input_paths():
@@ -66,7 +66,7 @@ def main():
     target = ROOT / "target"
     report = {"platform": args.platform, "binary": name, "profile": "dev", "features": [],
               "toolchain": toolchain}
-    with frozen_build.frozen_receipt(ROOT, args.output, expected, report):
+    with frozen_build.frozen_receipt(ROOT, args.output, expected, report) as active:
         validate_inputs(expected)
         environment = build_environment(target)
         arguments = ["build", "--locked", "--offline", *selection, "--jobs", "2"]
@@ -85,6 +85,7 @@ def main():
         validate_inputs(expected)
         frozen_build.capture_depfiles(ROOT, artifacts, args.output, expected, binary.with_suffix(".d"), report)
         pins = ROOT / ".artifacts" / "runs" / args.output.name
+        hold_run(pins, active, store=ROOT / ".artifacts", publish=True)
         if args.platform == "windows" and name == "miocube-windows-stream":
             # The experiment ships one exact deployment executable. Keep
             # compiler DWARF in Cargo's cache, not the shared pin store.

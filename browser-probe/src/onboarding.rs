@@ -15,6 +15,26 @@ extern "C" {
     ) -> Result<String, JsValue>;
 }
 
+pub(super) struct RecoveryDelivery {
+    node: VerifyingKey,
+    anchor: NetworkAnchor,
+    generation: u64,
+    card: Hash,
+}
+
+impl RecoveryDelivery {
+    fn check(&self, saved: &SavedNode) -> Result<(), JsValue> {
+        if saved.identity() != self.node
+            || saved.generation != self.generation
+            || saved.invitation()?.anchor != self.anchor
+            || saved.creator_seed.is_none()
+        {
+            return Err(error("recovery credential changed"));
+        }
+        Ok(())
+    }
+}
+
 impl SavedNode {
     pub(super) fn create(&mut self) -> Result<(), JsValue> {
         if self.invitation.is_some() || !self.records.is_empty() {
@@ -184,18 +204,41 @@ impl BrowserNetwork {
             passphrase,
         )
         .await?;
+        let delivery = RecoveryDelivery {
+            node: saved.identity(),
+            anchor,
+            generation: saved.generation,
+            card: Hash::digest(text.as_bytes()),
+        };
+        let current = self.gate.installed().await?;
+        delivery.check(&current)?;
+        if self.observation_stop.is_cancelled() || current.creator_seed != saved.creator_seed {
+            return Err(error("recovery credential changed"));
+        }
+        self.recovery_delivery.replace(Some(delivery));
+        Ok(text)
+    }
+
+    /// The download adapter calls this only after requesting the exact card.
+    /// A generated ciphertext alone never enables the saved-file confirmation.
+    pub async fn record_recovery_delivery(&self, card: String) -> Result<(), JsValue> {
+        let delivery = self
+            .recovery_delivery
+            .borrow_mut()
+            .take()
+            .ok_or_else(rejected)?;
+        if delivery.card != Hash::digest(card.as_bytes()) {
+            return Err(error("recovery delivery does not match the generated card"));
+        }
+        let stop = self.observation_stop.clone();
         self.gate
-            .update_saved(|current| {
-                if self.observation_stop.is_cancelled()
-                    || current.generation != saved.generation
-                    || current.key != saved.key
-                    || current.creator_seed != saved.creator_seed
-                    || current.invitation()?.anchor != anchor
-                {
-                    return Err(error("recovery credential changed"));
+            .update_saved_owned(move |current| {
+                if stop.is_cancelled() {
+                    return Err(error("browser node disconnected"));
                 }
+                delivery.check(current)?;
                 current.recovery_exported = true;
-                Ok(text)
+                Ok(())
             })
             .await
     }
@@ -399,7 +442,7 @@ impl BrowserNetwork {
     }
 
     pub async fn receive_invitation(&mut self) -> Result<(), JsValue> {
-        self.check_store().await?;
+        self.refresh_service_snapshot().await?;
         let info = self
             .pairing
             .clone()
@@ -431,6 +474,7 @@ impl BrowserNetwork {
         )
         .await
         .map_err(|_| error("invitation delivery caller deadline"))??;
+        self.refresh_service_snapshot().await?;
         if let Some(saved) = &self.saved.complete_invitation {
             if saved.encode().map_err(error)? != delivery.bytes {
                 return Err(error("paired invitation cannot be replaced"));
@@ -477,9 +521,28 @@ impl BrowserNetwork {
         let info = PairingInfo::decode(pairing.as_bytes()).map_err(error)?;
         let full = ClientInvitation::decode(invitation.as_bytes()).map_err(error)?;
         if full.contact() != self.endpoint.id()
-            || full.anchor().map_err(error)? != self.saved.invitation()?.anchor
+            || full.anchor().map_err(error)? != self.gate.service_snapshot()?.invitation()?.anchor
         {
             return Err(rejected());
+        }
+        let ordinary = full.precode_bytes().map_err(error)?.is_none();
+        if ordinary {
+            let session = info.session_id();
+            if self
+                .pairing_delivery
+                .as_ref()
+                .is_none_or(|(id, _)| *id != session)
+            {
+                let delivery = crate::invitation_pairing::PairingDelivery::new(&info, full.clone())
+                    .map_err(error)?;
+                self.pairing_delivery = Some((session, delivery));
+            }
+            self.pairing_delivery
+                .as_ref()
+                .unwrap()
+                .1
+                .invitation_for(&info, self.gate.service_snapshot()?.own_invitation()?)
+                .map_err(error)?;
         }
         self.gate.select_pairing_peer(info.receiver());
         let _permission = PairingPermission(self.gate.clone());
@@ -499,12 +562,32 @@ impl BrowserNetwork {
             )
             .retain_control();
             let _scope = RequestConnection(Some(connection.clone()));
-            crate::invitation_pairing::deliver(&connection, self.endpoint.id(), &info, &full)
-                .await
-                .map_err(error)
+            let saved = self.gate.installed().await?;
+            saved.administrator()?;
+            let material = saved.own_invitation()?;
+            if full.material_bytes().map_err(error)? != material {
+                return Err(rejected());
+            }
+            if ordinary {
+                self.pairing_delivery
+                    .as_ref()
+                    .ok_or_else(rejected)?
+                    .1
+                    .send(&connection, &info, material)
+                    .await
+                    .map_err(error)
+            } else {
+                crate::invitation_pairing::deliver(&connection, self.endpoint.id(), &info, &full)
+                    .await
+                    .map_err(error)
+            }
         })
         .await
-        .map_err(|_| error("invitation delivery caller deadline"))?
+        .map_err(|_| error("invitation delivery caller deadline"))??;
+        if ordinary {
+            self.pairing_delivery.take();
+        }
+        Ok(())
     }
 
     /// Public resource choices and route descriptors contain no credentials.

@@ -9,6 +9,18 @@ use serde_json::{Value, json};
 
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
+/// Addressable devices, not a registry of who holds the genesis credential.
+/// Only the selected host can check actual custody for this one operation.
+pub fn confirmation_peers(auth: &ManagementAuth, local: VerifyingKey) -> Vec<VerifyingKey> {
+    let mut peers = auth
+        .effective_members()
+        .map(|member| member.id)
+        .filter(|id| *id != local)
+        .collect::<Vec<_>>();
+    peers.sort_by_key(|id| *id.as_bytes());
+    peers
+}
+
 pub const CUSTODY_ALPN: &[u8] = b"miocube/credential-custody/1";
 pub const MAX_CUSTODY_OFFERS: usize = 4096;
 pub const CUSTODY_CHECK_SECONDS: u64 = 60;

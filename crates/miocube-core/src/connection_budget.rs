@@ -1,6 +1,7 @@
 //! Whole connection and active path-building budgets shared by both platforms.
 //! Stages consume an existing absolute caller deadline; persisted shorter policy
 //! values remain explicit choices and are never migrated by these defaults.
+use n0_future::time::Instant;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_MS: u64 = 60_000;
@@ -21,9 +22,40 @@ pub fn deadline(caller: Option<n0_future::time::Instant>) -> n0_future::time::In
     caller.map_or(now + DEFAULT, |deadline| deadline.min(now + MAX))
 }
 
+/// Stamp once at submission, before joining the per-peer queue.
+pub fn contact_deadline_from(
+    started: Instant,
+    timeout: Duration,
+    caller: Option<Instant>,
+) -> Instant {
+    let configured = started + timeout.min(MAX);
+    caller.map_or(configured, |at| at.min(configured))
+}
+
+/// Check after acquiring the queue position, before constructing a dial.
+/// A zero timeout alone can still poll an immediately ready operation.
+pub fn remaining_at(deadline: Instant, now: Instant) -> Option<Duration> {
+    (now < deadline).then(|| deadline.saturating_duration_since(now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_time_consumes_the_configured_and_caller_budgets() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(1);
+        let at = contact_deadline_from(start, limit, None);
+        assert_eq!(
+            remaining_at(at, start + Duration::from_millis(700)),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(remaining_at(at, start + Duration::from_millis(1400)), None);
+        let caller = start + Duration::from_millis(200);
+        assert_eq!(contact_deadline_from(start, limit, Some(caller)), caller);
+        assert_eq!(remaining_at(caller, caller), None);
+    }
 
     #[test]
     fn deadline_defaults_to_60s_without_caller() {

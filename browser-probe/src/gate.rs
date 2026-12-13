@@ -128,14 +128,31 @@ impl std::fmt::Debug for BrowserGate {
     }
 }
 impl BrowserGate {
+    fn publish_inventory(
+        changes: &StateChanges,
+        saved: &SavedNode,
+        changed: bool,
+        phase: Option<GuestPhase>,
+    ) {
+        let now = crate::service_policy::now();
+        let expiry = saved
+            .service_access()
+            .ok()
+            .and_then(|access| access.ledger.next_guest_expiry(now));
+        changes.publish_inventory(changed, phase, expiry);
+    }
+
     pub(super) fn read_membership(&self) -> Result<MembershipRead, JsValue> {
         let state = self.0.lock().unwrap();
         let saved = state.saved.clone().ok_or_else(rejected)?;
         // A read can cross the deadline before the next refresh tick.
         let guest = saved.local_guest_status()?;
-        state
-            .changes
-            .publish_membership(false, guest.as_ref().map(|status| status.phase));
+        Self::publish_inventory(
+            &state.changes,
+            &saved,
+            false,
+            guest.as_ref().map(|g| g.phase),
+        );
         Ok(MembershipRead {
             saved,
             guest,
@@ -153,6 +170,7 @@ impl BrowserGate {
         let members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
         let local = saved.identity();
         let pending_admissions = saved
+            .admission
             .approvals
             .iter()
             .filter(|a| a.authorization.is_none() && !a.rejected)
@@ -439,10 +457,13 @@ impl BrowserGate {
         });
         gate.control_sessions = sessions;
         if changed {
-            gate.saved = Some(Arc::new(saved.clone()));
+            let mut installed = saved.clone();
+            if gate.saved.is_some() {
+                installed.revision = Arc::new(());
+            }
+            gate.saved = Some(Arc::new(installed));
         }
-        gate.changes
-            .publish_membership(changed, saved.guest_phase());
+        Self::publish_inventory(&gate.changes, saved, changed, saved.guest_phase());
     }
     fn control_permitted(
         saved: &SavedNode,
@@ -534,16 +555,26 @@ impl BrowserGate {
             return target == invitation.contact;
         }
         if alpn == crate::service_policy::GUEST_ALPN {
-            return saved
-                .guest
-                .as_ref()
-                .is_some_and(|guest| target == guest.issuer.id || target == guest.provider.id)
-                || saved.active_stage() == Some(MembershipStage::Ready)
-                    && saved.management_view().ok().flatten().is_some_and(|auth| {
-                        auth.nodes()
-                            .iter()
-                            .any(|(id, _)| id.as_bytes() == target.as_bytes())
-                    });
+            if let Some(guest) = &saved.guest {
+                if target != guest.issuer.id && target != guest.provider.id {
+                    return false;
+                }
+                // An ended session can still redeliver its own signed exit,
+                // never a fabricated exit inferred from expiry or revocation.
+                return match saved.guest_phase() {
+                    Some(GuestPhase::Ended) => saved
+                        .service_access()
+                        .is_ok_and(|access| access.local_guest_exit(guest.id()).is_some()),
+                    Some(GuestPhase::Expired) => false,
+                    _ => true,
+                };
+            }
+            return saved.active_stage() == Some(MembershipStage::Ready)
+                && saved.management_view().ok().flatten().is_some_and(|auth| {
+                    auth.nodes()
+                        .iter()
+                        .any(|(id, _)| id.as_bytes() == target.as_bytes())
+                });
         }
         if alpn == crate::file_transfer::FILE_ALPN {
             return saved.service_access().ok().is_some_and(|access| {
@@ -2227,7 +2258,7 @@ mod tests {
         saved.recovery_exported = true;
         saved.recovery_saved = true;
         let applicant = SigningKey::generate().verifying_key();
-        saved.approvals.push(admission::Approval {
+        saved.admission.approvals.push(admission::Approval {
             applicant,
             request: [7; 16],
             authorization: None,

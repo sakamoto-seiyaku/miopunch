@@ -36,13 +36,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     admission_gate::{ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN, ProtocolScope},
-    admission_progress::{
-        AdmissionAttempt, AdmissionHistoryEntry, AdmissionReceipt, ApplicationProgress,
-    },
+    admission_progress::{AdmissionAttempt, AdmissionHistoryEntry, ApplicationProgress},
     admission_rotation::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN, RotationProgress},
     connection_coordinator::ADMISSION_RECEIPT_ALPN,
     control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl},
-    file_transfer::{FileSource, FileTaskStatus},
+    file_transfer::{FileSource, FileTaskStatus, SendAttempt},
+    invitation_pairing::{PairingDelivery, PairingInfo},
     manual_admission::{
         AdmissionRequest, AdmissionStage, ApprovalMode, ManualExchange, ManualInvitation,
     },
@@ -53,6 +52,7 @@ use crate::{
     native_migration::MigrationDriver,
     native_network::{NativeNetwork, NodeStatus},
     native_services::PolicyCommits,
+    node_control_backup::PendingAdmissionReceipt,
     precode::Precode,
     resources::{ContactClass, ResourceEndpoint},
     service_policy::LocalGuestStatus,
@@ -111,7 +111,7 @@ impl WifiSelection {
         (before == after).then_some(Self(before))
     }
 
-    /// advertise_offer captures its immutable pin synchronously on first poll.
+    /// Both offer operations capture the immutable pin on their first poll.
     /// Hold the policy commit's node lock across that poll only: even a
     /// synchronously completed probe cannot publish before the second check.
     async fn publish<T, N>(
@@ -305,6 +305,7 @@ pub(crate) struct NativeClientRuntime {
     recovery_saved: Arc<AtomicBool>,
     pub(crate) replacement_ready: Arc<AtomicBool>,
     admission_operation: Mutex<()>,
+    pairing_deliveries: std::sync::Mutex<BTreeMap<EndpointId, Arc<PairingDelivery>>>,
     pub(crate) rotation_confirmation: Arc<RotationConfirmation>,
 }
 
@@ -713,7 +714,7 @@ impl NativeClientRuntime {
         ))?;
         let forwarding = crate::native_forwarding::NativeForwarding::new(
             node.admission_gate().clone(),
-            resources_config.business_channel,
+            resources_config.business_channel.clone(),
             service_handles.clone(),
         )?;
         crate::native_custody::validate(&node)?;
@@ -796,7 +797,8 @@ impl NativeClientRuntime {
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
-        let resources = Arc::new(Box::pin(node.bind_application_endpoint(bind)).await?);
+        let resources =
+            Arc::new(Box::pin(node.bind_application_with_config(bind, resources_config)).await?);
         let (fusion, gate) = resources
             .member_fusion
             .as_ref()
@@ -1233,6 +1235,7 @@ impl NativeClientRuntime {
             recovery_saved,
             replacement_ready,
             admission_operation: Mutex::new(()),
+            pairing_deliveries: Default::default(),
             rotation_confirmation,
         })
     }
@@ -1422,6 +1425,24 @@ impl NativeClient {
             runtime
                 .virtual_network
                 .advertise_offer(cidr, label, None, backup_for),
+        )
+        .await
+    }
+
+    /// A row action can only rebind the signed offer the user selected.
+    #[cfg(target_os = "android")]
+    pub async fn reconfirm_selected_subnet(
+        &self,
+        selection: Option<WifiSelection>,
+        offer_id: miocube_types::DigestId,
+    ) -> Result<miocube_types::DigestId, ClientError> {
+        use crate::virtual_network::tun::android::wifi_epoch;
+        let runtime = self.runtime();
+        WifiSelection::publish(
+            selection,
+            wifi_epoch,
+            &runtime.node,
+            runtime.virtual_network.reconfirm_offer(offer_id),
         )
         .await
     }
@@ -2172,7 +2193,7 @@ impl NativeClient {
         peer: iroh::EndpointId,
         name: String,
         upload: crate::spool_file::SealedUpload,
-    ) -> Result<String, ClientError> {
+    ) -> Result<(String, SendAttempt), ClientError> {
         let runtime = self.ready_file_sender().await?;
         Ok(runtime.files.start_sealed_file(
             runtime.resources.clone(),
@@ -2185,16 +2206,22 @@ impl NativeClient {
     pub(crate) async fn start_companion_share(
         &self,
         peer: iroh::EndpointId,
-        descriptor: crate::native_file_transfer::DragFile,
-        source: Arc<dyn crate::native_file_transfer::DragSource>,
-    ) -> Result<String, ClientError> {
-        let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.start_companion_share(
-            runtime.resources.clone(),
-            EndpointAddr::new(peer),
-            descriptor,
-            source,
-        )?)
+        approved: Vec<(
+            crate::native_file_transfer::DragFile,
+            Arc<dyn crate::native_file_transfer::DragSource>,
+        )>,
+    ) -> Result<u64, ClientError> {
+        #[cfg(any(windows, test))]
+        {
+            self.submit_share(peer, OwnedFileSelection::from_companion_share(approved)?)
+                .await
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            // The shared service bridge also builds without a Windows user session.
+            drop((peer, approved));
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+        }
     }
 
     pub(crate) async fn continue_companion_share(
@@ -2205,6 +2232,7 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         self.recover_file(task, SendRecovery::Companion { descriptor, source })
             .await
+            .map(drop)
     }
 
     async fn send_file_source(
@@ -2258,6 +2286,8 @@ impl NativeClient {
         Ok(self.runtime().files.cancel_share(id)?)
     }
 
+    /// Bounded UI history only. Android Downloads must enumerate
+    /// pending_file_exports and acknowledge the durable handoff instead.
     pub fn received_files(&self) -> (u64, Vec<FileTaskStatus>) {
         let runtime = self.runtime();
         let tasks = &runtime.files.tasks;
@@ -2276,7 +2306,11 @@ impl NativeClient {
         self.runtime().files.tasks.status()
     }
 
-    async fn recover_file(&self, id: &str, recovery: SendRecovery) -> Result<(), ClientError> {
+    async fn recover_file(
+        &self,
+        id: &str,
+        recovery: SendRecovery,
+    ) -> Result<SendAttempt, ClientError> {
         let runtime = self.ready_file_sender().await?;
         Ok(runtime
             .files
@@ -2285,7 +2319,9 @@ impl NativeClient {
 
     /// Continue the paused task with its still-selected source and original peer.
     pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
-        self.recover_file(id, SendRecovery::Original).await
+        self.recover_file(id, SendRecovery::Original)
+            .await
+            .map(drop)
     }
 
     /// Use a newly selected source only if it matches the paused task's content.
@@ -2294,7 +2330,9 @@ impl NativeClient {
         id: &str,
         path: PathBuf,
     ) -> Result<(), ClientError> {
-        self.recover_file(id, SendRecovery::Path(path)).await
+        self.recover_file(id, SendRecovery::Path(path))
+            .await
+            .map(drop)
     }
 
     /// Rebind an owned, pathless file after checking the original receipt and content.
@@ -2305,6 +2343,18 @@ impl NativeClient {
         size: u64,
         source: impl FileSource + Send + 'static,
     ) -> Result<(), ClientError> {
+        self.continue_file_from_source_attempt(id, size, source)
+            .await
+            .map(drop)
+    }
+
+    /// The uploading stream owns this attempt, not the next use of the task ID.
+    pub(crate) async fn continue_file_from_source_attempt(
+        &self,
+        id: &str,
+        size: u64,
+        source: impl FileSource + Send + 'static,
+    ) -> Result<SendAttempt, ClientError> {
         self.recover_file(
             id,
             SendRecovery::Staged {
@@ -2317,7 +2367,9 @@ impl NativeClient {
 
     /// Ask whether the receiving device saved the original task. This never uploads a file.
     pub async fn check_file_result(&self, id: &str) -> Result<(), ClientError> {
-        self.recover_file(id, SendRecovery::CheckResult).await
+        self.recover_file(id, SendRecovery::CheckResult)
+            .await
+            .map(drop)
     }
 
     /// Look up the file or directory that was published by a completed receive.
@@ -2392,19 +2444,7 @@ impl NativeClient {
     }
     pub async fn invitation(&self) -> Result<ClientInvitation, ClientError> {
         let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        let (address, bootstrap) = client_runtime.resources.invitation_contact()?;
-        Ok(ClientInvitation::new(
-            client_runtime
-                .node
-                .lock()
-                .await
-                .manual_invitation()?
-                .encode(),
-            address,
-            None,
-            bootstrap,
-        )?)
+        client_runtime.ordinary_invitation(client_runtime.invitation_material().await?)
     }
     pub async fn issue_precode(
         &self,
@@ -2695,6 +2735,31 @@ impl NativeClient {
             )
             .await
     }
+
+    /// A queued host contact must not silently switch to a later request.
+    pub(crate) async fn continue_admission_attempt(
+        &self,
+        request_id: [u8; 16],
+    ) -> Result<AdmissionStage, ClientError> {
+        use miocube_core::membership_view::AdmissionWork;
+        let runtime = self.runtime();
+        let _operation = runtime.admission_operation.lock().await;
+        let invitation = {
+            let node = runtime.node.lock().await;
+            let read = runtime.read_membership(&node, ViewScope::Members).await?;
+            if runtime.transport_stopped()
+                || read
+                    .view
+                    .stage
+                    .admission_work(read.status.admission_attempt, None)
+                    != AdmissionWork::Contact(request_id)
+            {
+                return Err("admission attempt no longer active".into());
+            }
+            crate::client_contact::load_invitation(&node)?.ok_or("no saved admission invitation")?
+        };
+        runtime.receive_admission(&invitation, true).await
+    }
 }
 
 impl NativeClientRuntime {
@@ -2710,6 +2775,9 @@ impl NativeClientRuntime {
         invitation: &ClientInvitation,
         configuration: Option<&crate::resources::ResourceConfig>,
     ) -> Result<(), ClientError> {
+        if invitation.code()?.as_ref() != Some(code) {
+            return Err("precode does not match the selected invitation".into());
+        }
         let binding = node.prepare_precode_completion(code).await?;
         if let Some(configuration) = configuration {
             node.save_resource_configuration(configuration)?;
@@ -2928,11 +2996,13 @@ impl NativeClientRuntime {
         self.notifications.close().await;
         self.virtual_network.close().await;
         self.desktop_input.close().await;
-        if let Some(listener) = self.listener.lock().await.take() {
-            listener.await?;
-        }
+        let listener = match self.listener.lock().await.take() {
+            Some(listener) => listener.await,
+            None => Ok(()),
+        };
         self.removal_commits.close();
         self.removal_commits.wait().await;
+        listener?;
         Ok(())
     }
 
@@ -2974,7 +3044,7 @@ impl NativeClientRuntime {
         } else {
             Ok(())
         };
-        self.stop_transport().await?;
+        let transport_stop = self.stop_transport().await;
         Arc::try_unwrap(self.resources)
             .map_err(|_| "client resources still owned")?
             .close()
@@ -2985,6 +3055,7 @@ impl NativeClientRuntime {
             .into_inner()
             .close()
             .await;
+        transport_stop?;
         clipboard_stop?;
         web_stop?;
         forwarding_stop?;
@@ -3051,44 +3122,122 @@ pub(crate) fn record_received_credential(node: &NativeNetwork) -> Result<(), Cli
     node.store.changes.publish();
     Ok(())
 }
-impl NativeClient {
-    pub async fn deliver_invitation(
+impl NativeClientRuntime {
+    async fn invitation_material(&self) -> Result<[u8; 96], ClientError> {
+        let node = self.node.lock().await;
+        self.require_ready()?;
+        Ok(node.manual_invitation()?.encode())
+    }
+
+    fn ordinary_invitation(&self, material: [u8; 96]) -> Result<ClientInvitation, ClientError> {
+        let (address, bootstrap) = self.resources.invitation_contact()?;
+        Ok(ClientInvitation::new(material, address, None, bootstrap)?)
+    }
+
+    fn pairing_delivery(
         &self,
-        pairing: &crate::invitation_pairing::PairingInfo,
-        invitation: &ClientInvitation,
-    ) -> Result<(), ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        if invitation.material_bytes()?
-            != client_runtime
-                .node
-                .lock()
-                .await
-                .manual_invitation()?
-                .encode()
-        {
-            return Err("invitation belongs to another network or contact".into());
+        pairing: &PairingInfo,
+        material: [u8; 96],
+    ) -> Result<Arc<PairingDelivery>, ClientError> {
+        let mut pending = self.pairing_deliveries.lock().unwrap();
+        if let Some(delivery) = pending.get(&pairing.session_id()) {
+            return Ok(delivery.clone());
         }
-        let connection = client_runtime
+        // An unconfirmed invitation might already be installed. Never evict
+        // it to admit another session and silently change its bytes on retry.
+        if pending.len() >= 64 {
+            return Err("too many pending pairing deliveries; retire a session first".into());
+        }
+        let delivery = Arc::new(PairingDelivery::new(
+            pairing,
+            self.ordinary_invitation(material)?,
+        )?);
+        pending.insert(pairing.session_id(), delivery.clone());
+        Ok(delivery)
+    }
+
+    async fn send_invitation(
+        &self,
+        pairing: &PairingInfo,
+        send: impl AsyncFnOnce(&ControlOwner, [u8; 96]) -> std::io::Result<()>,
+    ) -> Result<(), ClientError> {
+        let connection = self
             .resources
             .connect_control(
                 pairing.address().clone(),
                 crate::invitation_pairing::PAIRING_ALPN,
             )
             .await?;
-        let result = tokio::time::timeout(
-            Duration::from_secs(30),
-            crate::invitation_pairing::deliver(
-                &connection,
-                client_runtime.resources.endpoint().id(),
-                pairing,
-                invitation,
-            ),
-        )
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            send(&connection, self.invitation_material().await?).await?;
+            Ok::<_, ClientError>(())
+        })
         .await;
         connection.close(0u32.into(), b"invitation delivery ended");
         result??;
         Ok(())
+    }
+}
+
+impl NativeClient {
+    /// Host-generated ordinary invitation: retain the first encoding until
+    /// SAVE. A refreshed pairing code can change only the receiver's routes.
+    pub async fn deliver_pairing(&self, pairing: &PairingInfo) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        let material = runtime.invitation_material().await?;
+        let delivery = runtime.pairing_delivery(pairing, material)?;
+        delivery.invitation_for(pairing, material)?;
+        runtime
+            .send_invitation(pairing, async |connection, current| {
+                delivery.send(connection, pairing, current).await
+            })
+            .await?;
+        let mut pending = runtime.pairing_deliveries.lock().unwrap();
+        if pending
+            .get(&pairing.session_id())
+            .is_some_and(|old| Arc::ptr_eq(old, &delivery))
+        {
+            pending.remove(&pairing.session_id());
+        }
+        Ok(())
+    }
+
+    /// Retire an abandoned session after stopping its sender. A timeout is
+    /// not a reason to retire: the receiver may already have saved the bytes.
+    pub fn retire_pairing_delivery(&self, session: EndpointId) -> bool {
+        self.runtime()
+            .pairing_deliveries
+            .lock()
+            .unwrap()
+            .remove(&session)
+            .is_some()
+    }
+
+    /// Deliver an explicit caller-owned payload, not a regenerated host invitation.
+    pub async fn deliver_invitation(
+        &self,
+        pairing: &PairingInfo,
+        invitation: &ClientInvitation,
+    ) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        let material = invitation.material_bytes()?;
+        if material != runtime.invitation_material().await? {
+            return Err("invitation belongs to another network or contact".into());
+        }
+        runtime
+            .send_invitation(pairing, async |connection, current| {
+                if current != material {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                crate::invitation_pairing::deliver(
+                    connection,
+                    runtime.resources.endpoint().id(),
+                    pairing,
+                    invitation,
+                )
+                .await
+            })
+            .await
     }
 }
 
@@ -3483,7 +3632,11 @@ async fn admission_receipts(
             match pending {
                 Ok(pending) => {
                     for (receipt, contact) in pending {
-                        retry |= resume_admission_receipt(&node, &resources, receipt, contact)
+                        let pending = PendingAdmissionReceipt {
+                            receipt: receipt.encode().to_vec(),
+                            contact,
+                        };
+                        retry |= resume_admission_receipt(&node, &resources, &pending)
                             .await
                             .is_err();
                     }
@@ -3501,8 +3654,7 @@ async fn admission_receipts(
 
 async fn receipt_material(
     node: &Mutex<NativeNetwork>,
-    receipt: AdmissionReceipt,
-    contact: iroh::EndpointId,
+    pending: &PendingAdmissionReceipt,
 ) -> Result<
     Option<(
         crate::admission_proof::AdmissionScope,
@@ -3511,13 +3663,10 @@ async fn receipt_material(
     ClientError,
 > {
     let node = node.lock().await;
-    let provider = p2panda_core::VerifyingKey::from_bytes(contact.as_bytes())?;
-    if !node.is_admin(provider)
-        || !node
-            .store
-            .membership_authorization_valid(receipt.authorization, node.node_key.verifying_key())
-    {
-        node.store.settle_admission_receipt(receipt).await?;
+    if !pending.eligible(node.node_key.verifying_key(), &node.store.authorization())? {
+        node.store
+            .settle_admission_receipt(pending.decode()?)
+            .await?;
         return Ok(None);
     }
     let secret = node.secret.clone().ok_or("awaiting admission credential")?;
@@ -3527,15 +3676,18 @@ async fn receipt_material(
 async fn resume_admission_receipt(
     node: &Mutex<NativeNetwork>,
     resources: &ResourceEndpoint,
-    receipt: AdmissionReceipt,
-    address: EndpointAddr,
+    pending: &PendingAdmissionReceipt,
 ) -> Result<(), ClientError> {
-    if receipt_material(node, receipt, address.id).await?.is_none() {
+    if receipt_material(node, pending).await?.is_none() {
         return Ok(());
     }
-    let provider = address.id;
+    let receipt = pending.decode()?;
     let (connection, attempt) = match resources
-        .connect_control_attempt(address, ADMISSION_RECEIPT_ALPN, ContactClass::Background)
+        .connect_control_attempt(
+            pending.contact.clone(),
+            ADMISSION_RECEIPT_ALPN,
+            ContactClass::Background,
+        )
         .await
     {
         Ok(contact) => contact,
@@ -3555,7 +3707,7 @@ async fn resume_admission_receipt(
             return Err(error.into());
         }
     };
-    let material = receipt_material(node, receipt, provider).await;
+    let material = receipt_material(node, pending).await;
     let result = match material {
         Ok(Some((scope, secret))) => {
             crate::manual_admission::submit_admission_receipt(&connection, receipt, &scope, &secret)
@@ -3793,7 +3945,9 @@ mod tests {
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
-        let invitation = provider.invitation().await.unwrap();
+        let shared = provider.invitation().await.unwrap().text().unwrap();
+        assert!(shared.starts_with(crate::client_invitation::LINK));
+        let invitation = ClientInvitation::decode(shared.as_bytes()).unwrap();
         let path = work.path().join("applicant");
         let applicant = NativeHostCapabilities::default()
             .join(
@@ -3830,8 +3984,19 @@ mod tests {
             .await
             .unwrap();
         assert!(applicant.status().await.has_device_alias);
+        let mut obsolete = request.request_id;
+        obsolete[0] ^= 1;
+        assert!(
+            applicant
+                .continue_admission_attempt(obsolete)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            applicant.request_admission(&invitation).await.unwrap(),
+            applicant
+                .continue_admission_attempt(request.request_id)
+                .await
+                .unwrap(),
             AdmissionStage::AwaitingApproval
         );
         assert_eq!(

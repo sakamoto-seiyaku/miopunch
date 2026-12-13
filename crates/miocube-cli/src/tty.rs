@@ -123,7 +123,7 @@ pub(crate) async fn ssh(
     };
     let spec = LocalApiStreamSpec::Terminal {
         peer,
-        workspace,
+        workspace: workspace.clone(),
         command: shell_command(command),
         cols,
         rows,
@@ -140,8 +140,10 @@ pub(crate) async fn ssh(
         } => result?,
     };
 
-    if !matches!(meta, StreamOpenMeta::Terminal) {
-        return Err(CliError::failed("daemon did not confirm a terminal"));
+    if let Some(name) = retained_workspace(meta, one_shot, workspace.as_deref())? {
+        sender
+            .try_send(TerminalWrite::Workspace(name))
+            .map_err(|_| CliError::failed("cannot report terminal workspace"))?;
     }
     let mut mode = Some(platform::RawMode::new(
         !one_shot && tty_input,
@@ -225,6 +227,46 @@ pub(crate) async fn ssh(
     }
     drop(cancel_output);
     Ok(exit_code)
+}
+
+fn retained_workspace(
+    meta: StreamOpenMeta,
+    one_shot: bool,
+    requested: Option<&str>,
+) -> Result<Option<String>> {
+    let StreamOpenMeta::Terminal { workspace } = meta else {
+        return Err(CliError::failed("daemon did not confirm a terminal"));
+    };
+    match workspace {
+        None if one_shot => Ok(None),
+        Some(name) if !one_shot => {
+            miocube_core::terminal::validate_workspace(&name)?;
+            if requested.is_some_and(|expected| expected != name) {
+                return Err(CliError::failed("daemon attached a different workspace"));
+            }
+            Ok(Some(name))
+        }
+        _ => Err(CliError::failed("invalid terminal workspace receipt")),
+    }
+}
+
+#[test]
+fn interactive_workspace_must_be_the_actual_attachment() {
+    let name = format!("mio-{}", "a".repeat(32));
+    let other = format!("mio-{}", "b".repeat(32));
+    let meta = |workspace: Option<&str>| StreamOpenMeta::Terminal {
+        workspace: workspace.map(str::to_owned),
+    };
+    assert_eq!(
+        retained_workspace(meta(Some(&name)), false, None).unwrap(),
+        Some(name.clone())
+    );
+    assert!(retained_workspace(meta(Some(&name)), false, Some(&name)).is_ok());
+    assert!(retained_workspace(meta(Some(&name)), false, Some(&other)).is_err());
+    assert!(retained_workspace(meta(Some("bad")), false, None).is_err());
+    assert!(retained_workspace(meta(None), false, None).is_err());
+    assert!(retained_workspace(meta(Some(&name)), true, None).is_err());
+    assert_eq!(retained_workspace(meta(None), true, None).unwrap(), None);
 }
 
 fn shell_command(command: Vec<String>) -> Option<String> {

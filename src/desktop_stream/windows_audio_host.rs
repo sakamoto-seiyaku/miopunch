@@ -26,8 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AudioFrame, AudioHostState, AudioResetReason, AudioStreamSender,
     audio_engine::{
-        AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_INTERLEAVED_SAMPLES, AUDIO_FRAME_MS,
-        AUDIO_FRAME_SAMPLES_PER_CH, SilenceDecision, SilenceTracker,
+        AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_SAMPLES_PER_CH, CaptureFramer, SilenceDecision,
     },
     viewer_prefs::ViewerPrefsStore,
 };
@@ -247,13 +246,10 @@ fn run_host_audio_thread<S: AudioHostSink>(
     let mut device_invalidated = false;
     let mut last_published = (AudioHostState::Unavailable, false);
 
-    let mut pcm_accum: Vec<f32> = Vec::with_capacity(AUDIO_FRAME_INTERLEAVED_SAMPLES * 4);
-    let mut accum_all_silent = true;
-    let mut silence_tracker = SilenceTracker::new();
+    let mut framer = CaptureFramer::default();
     let mut seq: u32 = 0;
     let mut pts_samples: i64 = 0;
     let started_at = Instant::now();
-    let mut last_idle_tick = Instant::now();
     let mut packet = miocube_windows_media::CapturedAudioPacket {
         pcm_f32: Vec::new(),
         silent: false,
@@ -266,9 +262,7 @@ fn run_host_audio_thread<S: AudioHostSink>(
     let mut default_device = None;
     let mut next_control_poll = started_at;
     let mut next_open = started_at;
-    let mut was_viewer_enabled = audio_sender.is_enabled();
     let mut consecutive_encode_errors: u32 = 0;
-    let frame_duration = Duration::from_millis(AUDIO_FRAME_MS as u64);
 
     while !cancel.is_cancelled() {
         let now = Instant::now();
@@ -313,15 +307,12 @@ fn run_host_audio_thread<S: AudioHostSink>(
                 observed.device_id
             } else if changed || (pipeline.is_none() && now >= next_open) {
                 drop(pipeline.take());
-                pcm_accum.clear();
-                accum_all_silent = true;
-                silence_tracker.reset();
+                framer.reset();
                 consecutive_encode_errors = 0;
                 pipeline = open_capture_and_encoder(&backend, observed.exclude_pid);
                 binding = Some(observed);
                 device_invalidated = false;
-                last_idle_tick = Instant::now();
-                next_open = last_idle_tick + RETRY_OPEN_INTERVAL;
+                next_open = Instant::now() + RETRY_OPEN_INTERVAL;
                 // WASAPI activation can outlast a default-device change. Keep
                 // the opening binding for hot-switch detection, but never mute
                 // an endpoint based on the pre-open observation.
@@ -384,7 +375,7 @@ fn run_host_audio_thread<S: AudioHostSink>(
         };
 
         if !audio_sender.is_enabled() {
-            was_viewer_enabled = false;
+            framer.reset();
             if let Err(err) = cap.drain_pending() {
                 device_invalidated = err.is_device_invalidated();
                 pipeline = None;
@@ -394,106 +385,60 @@ fn run_host_audio_thread<S: AudioHostSink>(
             continue;
         }
         match cap.capture_next_into(CAPTURE_WAIT_TIMEOUT, &mut packet) {
+            Ok(_) if !audio_sender.is_enabled() => {
+                framer.reset();
+                continue;
+            }
             Ok(true) => {
-                last_idle_tick = Instant::now();
-                let viewer_enabled = audio_sender.is_enabled();
-                if !viewer_enabled {
-                    // Viewer paused audio: never touch host speaker mute, just drop
-                    // captured samples and reset framing state cleanly.
-                    if was_viewer_enabled {
-                        pcm_accum.clear();
-                        accum_all_silent = true;
-                        silence_tracker.reset();
-                        was_viewer_enabled = false;
-                    }
-                    continue;
-                }
-                if !was_viewer_enabled {
-                    pcm_accum.clear();
-                    accum_all_silent = true;
-                    silence_tracker.reset();
-                    was_viewer_enabled = true;
-                }
-
-                accum_all_silent &= packet.silent;
-                pcm_accum.extend_from_slice(&packet.pcm_f32);
-
                 let mut encode_degraded = false;
-                let mut consumed = 0;
-                while pcm_accum.len() - consumed >= AUDIO_FRAME_INTERLEAVED_SAMPLES {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    let chunk = &pcm_accum[consumed..consumed + AUDIO_FRAME_INTERLEAVED_SAMPLES];
-                    consumed += AUDIO_FRAME_INTERLEAVED_SAMPLES;
-                    let chunk_silent = accum_all_silent;
-                    if consumed == pcm_accum.len() {
-                        accum_all_silent = true;
-                    } else {
-                        accum_all_silent = packet.silent;
-                    }
-
-                    let ts_us = started_at.elapsed().as_micros() as u64;
-                    match silence_tracker.observe_frame(chunk, chunk_silent, frame_duration) {
-                        SilenceDecision::Encode => match enc.encode(chunk, pts_samples) {
-                            Ok(packets) => {
-                                consecutive_encode_errors = 0;
-                                for encoded in packets {
-                                    if encoded.data.is_empty() {
-                                        continue;
-                                    }
-                                    let frame = AudioFrame::opus(seq, ts_us, encoded.data);
-                                    seq = seq.wrapping_add(1);
-                                    audio_sender.enqueue_audio(frame);
-                                }
-                            }
-                            Err(_) => {
-                                consecutive_encode_errors =
-                                    consecutive_encode_errors.saturating_add(1);
-                                if consecutive_encode_errors >= MAX_CONSECUTIVE_ENCODE_ERRORS {
-                                    encode_degraded = true;
-                                    break;
-                                }
-                            }
-                        },
-                        SilenceDecision::Heartbeat => {
-                            let frame = AudioFrame::silence_heartbeat(seq, ts_us);
-                            seq = seq.wrapping_add(1);
-                            audio_sender.enqueue_audio(frame);
+                framer.packet(
+                    packet.capture_us,
+                    &packet.pcm_f32,
+                    packet.silent,
+                    |decision, chunk| {
+                        if cancel.is_cancelled() {
+                            return false;
                         }
-                        SilenceDecision::Suppress => {}
-                    }
-                    pts_samples = pts_samples.saturating_add(AUDIO_FRAME_SAMPLES_PER_CH as i64);
-                }
-                pcm_accum.drain(..consumed);
+                        let ts_us = started_at.elapsed().as_micros() as u64;
+                        match decision {
+                            SilenceDecision::Encode => match enc.encode(chunk, pts_samples) {
+                                Ok(packets) => {
+                                    consecutive_encode_errors = 0;
+                                    for encoded in packets {
+                                        if encoded.data.is_empty() {
+                                            continue;
+                                        }
+                                        let frame = AudioFrame::opus(seq, ts_us, encoded.data);
+                                        seq = seq.wrapping_add(1);
+                                        audio_sender.enqueue_audio(frame);
+                                    }
+                                }
+                                Err(_) => {
+                                    consecutive_encode_errors =
+                                        consecutive_encode_errors.saturating_add(1);
+                                    if consecutive_encode_errors >= MAX_CONSECUTIVE_ENCODE_ERRORS {
+                                        encode_degraded = true;
+                                        return false;
+                                    }
+                                }
+                            },
+                            SilenceDecision::Heartbeat => {
+                                let frame = AudioFrame::silence_heartbeat(seq, ts_us);
+                                seq = seq.wrapping_add(1);
+                                audio_sender.enqueue_audio(frame);
+                            }
+                            SilenceDecision::Suppress => {}
+                        }
+                        pts_samples = pts_samples.saturating_add(AUDIO_FRAME_SAMPLES_PER_CH as i64);
+                        true
+                    },
+                );
                 if !encode_degraded {
                     continue;
                 }
             }
             Ok(false) => {
-                // WASAPI loopback yields 0 packets while the endpoint is completely
-                // idle/silent. Advance monotonic elapsed silence so the viewer
-                // receives `AUDIO_FLAG_SILENCE_HEARTBEAT` every 250 ms without
-                // treating idle silence as packet loss / underrun.
-                let elapsed = last_idle_tick.elapsed();
-                last_idle_tick = Instant::now();
-                let viewer_enabled = audio_sender.is_enabled();
-                if !viewer_enabled {
-                    if was_viewer_enabled {
-                        pcm_accum.clear();
-                        accum_all_silent = true;
-                        silence_tracker.reset();
-                        was_viewer_enabled = false;
-                    }
-                    continue;
-                }
-                if !was_viewer_enabled {
-                    pcm_accum.clear();
-                    accum_all_silent = true;
-                    silence_tracker.reset();
-                    was_viewer_enabled = true;
-                }
-                if silence_tracker.observe_idle(elapsed) == SilenceDecision::Heartbeat {
+                if framer.idle(packet.capture_us) {
                     let ts_us = started_at.elapsed().as_micros() as u64;
                     let frame = AudioFrame::silence_heartbeat(seq, ts_us);
                     seq = seq.wrapping_add(1);

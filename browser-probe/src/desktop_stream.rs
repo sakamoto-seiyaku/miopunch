@@ -34,6 +34,8 @@ const IDLE: Duration = Duration::from_secs(6);
 #[derive(Deserialize)]
 struct Capabilities {
     codecs: Vec<Codec>,
+    #[serde(default)]
+    profiles: Option<Vec<wire::VideoProfile>>,
     opus_48k_stereo: bool,
     inputs: InputCapabilities,
     #[serde(default)]
@@ -67,7 +69,6 @@ fn authorize(gate: &BrowserGate, id: iroh::EndpointId) -> Result<(), JsValue> {
 #[derive(Default)]
 struct Input {
     grant: Option<InputStamp>,
-    caps: InputCapabilities,
     chain: InputSequence,
     seq: u64,
     barrier: u64,
@@ -80,7 +81,9 @@ struct Session {
     callback: Function,
     typed_media: bool,
     presentation: Cell<wire::ViewerPresentation>,
-    subscribed: Cell<bool>,
+    sound: RefCell<wire::ViewerAudioIntent>,
+    audio_interrupted: Cell<bool>,
+    inputs: RefCell<wire::LiveInputs>,
     ready: watch::Sender<Option<ServerReady>>,
     input: RefCell<Input>,
     video: RefCell<Option<wire::VideoEpoch>>,
@@ -203,15 +206,28 @@ impl Session {
         disconnected: impl Future<Output = JsValue> + 'static,
     ) -> Result<BrowserDesktopStream, JsValue> {
         let codec = *caps.codecs.first().ok_or_else(|| error("NoCommonVideo"))?;
+        // A codec-only WebCodecs probe offers just the default settings
+        // for each tested codec, never arbitrary combinations of caps/FPS.
+        let profiles = caps.profiles.unwrap_or_else(|| {
+            caps.codecs
+                .iter()
+                .map(|&codec| StreamSettings::with_codec(codec).into())
+                .collect()
+        });
+        let first = profiles.first().ok_or_else(|| error("NoCommonVideo"))?;
+        let settings = StreamSettings {
+            resolution_cap: first.resolution_cap,
+            target_fps: first.target_fps,
+            audio_enabled: caps.opus_48k_stereo && !caps.typed_media,
+            ..StreamSettings::with_codec(codec)
+        };
         let hello = ClientHello {
             version: wire::PROTOCOL_VERSION,
             session_id: rand::random::<u64>().max(1),
             codecs: caps.codecs,
             strict_codec: false,
-            settings: StreamSettings {
-                audio_enabled: caps.opus_48k_stereo && !caps.typed_media,
-                ..StreamSettings::with_codec(codec)
-            },
+            profiles,
+            settings,
             inputs: caps.inputs,
             opus_48k_stereo: caps.opus_48k_stereo,
             datagrams: member
@@ -228,7 +244,12 @@ impl Session {
                 cursor_visibility_only: caps.typed_media,
                 video_paused: false,
             }),
-            subscribed: Cell::new(hello.settings.audio_enabled),
+            sound: RefCell::new(wire::ViewerAudioIntent::new(
+                hello.settings.audio_enabled,
+                wire::AudioHostState::Unavailable,
+            )),
+            audio_interrupted: Cell::new(false),
+            inputs: RefCell::new(wire::LiveInputs::new(hello.inputs)),
             hello,
             callback,
             ready: watch::channel(None).0,
@@ -285,6 +306,11 @@ impl Session {
             result = handshake => result.map_err(|_| error("desktop handshake timed out"))??,
         };
         reauthorize()?;
+        session.inputs.replace(wire::LiveInputs::new(ready.inputs));
+        session.sound.replace(wire::ViewerAudioIntent::new(
+            session.hello.settings.audio_enabled,
+            ready.audio_state,
+        ));
         session.emit(json!({"type":"ready", "ready":ready}), &[])?;
         session.announce(ready);
         opening.disarm();
@@ -362,7 +388,9 @@ impl Session {
                 height: ready.height,
             })));
         self.await_bootstrap();
-        self.input.replace(Input::default());
+        if let Some(stamp) = self.input.take().grant {
+            self.inputs.borrow_mut().release(stamp);
+        }
         self.ready.send_replace(Some(ready));
     }
 
@@ -448,7 +476,9 @@ impl Session {
                         last_reliable = None;
                     }
                     ViewerControl::Input(packet) => {
-                        if !video.allows_input(packet.stamp.media_epoch) {
+                        if !video.allows_input(packet.stamp.media_epoch)
+                            || !self.inputs.borrow().current().allows(&packet.event)
+                        {
                             continue;
                         }
                         last_reliable = Some((packet.stamp, packet.seq));
@@ -509,6 +539,18 @@ impl Session {
                     ready.height = *height;
                     self.announce(ready);
                 }
+                HostControl::AudioState { state, .. } => {
+                    let mut sound = self.sound.borrow_mut();
+                    if sound.subscribed() {
+                        if !sound.observe(*state) {
+                            continue;
+                        }
+                    } else {
+                        // Availability may recover while muted. Keep the button
+                        // current without starting playback or sending settings.
+                        *sound = wire::ViewerAudioIntent::new(false, *state);
+                    }
+                }
                 HostControl::AudioReset { audio_epoch, .. } => {
                     if !self.hello.opus_48k_stereo || *audio_epoch <= ready.audio_epoch {
                         return Err(error("invalid desktop audio epoch"));
@@ -516,11 +558,14 @@ impl Session {
                     ready.audio_epoch = *audio_epoch;
                     self.ready.send_replace(Some(ready));
                 }
+                HostControl::InputsChanged { caps } => {
+                    self.inputs.borrow_mut().apply(*caps, None).map_err(error)?;
+                    self.input.replace(Input::default());
+                }
                 HostControl::InputGranted { stamp, caps } => {
                     if !stamp.valid()
                         || stamp.media_epoch > ready.media_epoch
                         || stamp.session_id != ready.session_id
-                        || caps.intersection(ready.inputs) != *caps
                     {
                         return Err(error("invalid desktop input grant"));
                     }
@@ -534,9 +579,12 @@ impl Session {
                     {
                         continue;
                     }
+                    self.inputs
+                        .borrow_mut()
+                        .apply(*caps, Some(*stamp))
+                        .map_err(error)?;
                     self.input.replace(Input {
                         grant: Some(*stamp),
-                        caps: *caps,
                         ..Input::default()
                     });
                 }
@@ -551,9 +599,11 @@ impl Session {
                     {
                         continue;
                     }
-                    if self.input.borrow().grant == Some(*stamp) {
-                        self.input.replace(Input::default());
+                    if self.input.borrow().grant != Some(*stamp) {
+                        continue;
                     }
+                    self.inputs.borrow_mut().release(*stamp);
+                    self.input.replace(Input::default());
                 }
                 HostControl::CursorUpdate {
                     visible,
@@ -579,15 +629,13 @@ impl Session {
         let Some(stamp) = input.grant else {
             return Ok(());
         };
-        let caps = input.caps;
-        if !caps.allows(&event) {
+        let caps = self.inputs.borrow().current();
+        if !self.inputs.borrow().allows(stamp, &event) {
             return Ok(());
         }
-        if matches!(event, ViewerEvent::Button { .. })
-            && let Some((x, y)) = input.pointer.take()
-        {
+        if let Some(position) = event.reliable_pointer_before(input.pointer) {
             drop(input);
-            self.input(ViewerEvent::Pointer { x, y }, true)?;
+            self.input(position, true)?;
             input = self.input.borrow_mut();
         }
         let seq = input
@@ -630,10 +678,16 @@ impl Session {
             drop(input);
             return self.input(packet.event, true);
         }
+        if matches!(
+            packet.event,
+            ViewerEvent::Pointer { .. } | ViewerEvent::RelativePointer { .. }
+        ) {
+            input.pointer = None;
+        }
         self.send(ViewerControl::Input(packet))?;
         input.barrier = seq;
-        input.pointer = None;
         if release {
+            self.inputs.borrow_mut().release(stamp);
             *input = Input::default();
         }
         Ok(())
@@ -768,7 +822,10 @@ impl BrowserDesktopStream {
             let audio = *audio_enabled;
             self.session.send(control)?;
             if let Some(enabled) = audio {
-                self.session.subscribed.set(enabled);
+                self.session.sound.borrow_mut().set_enabled(enabled);
+                if !enabled {
+                    self.session.audio_interrupted.set(false);
+                }
             }
             return Ok(());
         }
@@ -894,6 +951,25 @@ fn media_bytes(scratch: &mut Uint8Array, bytes: &[u8]) -> Uint8Array {
     view
 }
 
+async fn audio_exact(reader: &mut RecvStream, bytes: &mut [u8]) -> Result<bool, JsValue> {
+    use iroh::endpoint::{ReadError, ReadExactError};
+    match reader.read_exact(bytes).await {
+        Ok(()) => Ok(true),
+        Err(ReadExactError::ReadError(ReadError::Reset(code)))
+            if matches!(
+                u32::try_from(code.into_inner()),
+                Ok(wire::AUDIO_RESET_DISABLED
+                    | wire::AUDIO_RESET_STOPPED
+                    | wire::AUDIO_RESET_BACKLOG
+                    | wire::AUDIO_RESET_DEVICE_CHANGED)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(cause) => Err(error(cause)),
+    }
+}
+
 async fn audio_frames(
     session: &Session,
     reader: &mut RecvStream,
@@ -903,7 +979,9 @@ async fn audio_frames(
     let mut scratch = Uint8Array::new_with_length(0);
     let mut raw = [0; wire::AUDIO_FRAME_HEADER_BYTES];
     loop {
-        exact(reader, &mut raw).await?;
+        if !audio_exact(reader, &mut raw).await? {
+            return Ok(());
+        }
         let (seq, timestamp_us, flags, length) = AudioFrame::decode_header(&raw).map_err(error)?;
         payload.resize(length, 0);
         let mut frame = AudioFrame {
@@ -912,8 +990,23 @@ async fn audio_frames(
             flags,
             payload,
         };
-        exact(reader, &mut frame.payload).await?;
-        if session.subscribed.get() {
+        if !audio_exact(reader, &mut frame.payload).await?
+            || session.closing.is_cancelled()
+            || session
+                .ready
+                .borrow()
+                .as_ref()
+                .is_none_or(|r| r.audio_epoch != epoch)
+        {
+            return Ok(());
+        }
+        if session.sound.borrow().playing() {
+            if session.audio_interrupted.replace(false) {
+                session.emit(
+                    json!({"type":"audio_recovered","audio_epoch":epoch.to_string()}),
+                    &[],
+                )?;
+            }
             if session.typed_media {
                 session.callback.call7(
                     &JsValue::UNDEFINED,
@@ -1024,8 +1117,21 @@ pub(super) async fn receive(
             {
                 session.stopped.cancel();
             }
-        } else {
-            let _ = audio_frames(&session, reader, epoch).await;
+        } else if audio_frames(&session, reader, epoch).await.is_err()
+            && !session.closing.is_cancelled()
+            && session.member.close_reason().is_none()
+            && session.sound.borrow().playing()
+            && session
+                .ready
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.audio_epoch == epoch)
+            && !session.audio_interrupted.replace(true)
+        {
+            let _ = session.emit(
+                json!({"type":"audio_interrupted","audio_epoch":epoch.to_string()}),
+                &[],
+            );
         }
     };
     tokio::select! {
@@ -1207,6 +1313,7 @@ mod fixture {
             )?;
             let caps = || Capabilities {
                 codecs: vec![Codec::Hevc],
+                profiles: None,
                 inputs: InputCapabilities::WINDOWS,
                 typed_media: false,
                 opus_48k_stereo: true,
@@ -1263,8 +1370,10 @@ mod fixture {
                     video_capture: wire::VideoCaptureKind::Dxgi,
                     audio_capture: wire::AudioCaptureKind::WindowsLoopback,
                     inputs: hello.inputs,
-                    datagrams: false,
+                    datagrams: hello.datagrams,
                     codec: Codec::Hevc,
+                    resolution_cap: hello.settings.resolution_cap,
+                    target_fps: hello.settings.target_fps,
                     width: 1280,
                     height: 720,
                     encoder_name: None,

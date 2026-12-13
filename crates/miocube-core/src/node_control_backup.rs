@@ -3,13 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use miocube_types::{
+    DigestId,
+    host_ipc::{LocalApiErrorCode, NodeRunId, PrecodePage, PrecodeQuery, PrecodeSummary},
+};
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
 use crate::{encrypted_envelope, management_auth::NetworkAnchor};
 
-const PURPOSE: &str = "miocube.control_backup.v1";
+const PURPOSE: &str = "miocube.control_backup.v2";
 const MAX_PLAINTEXT_LEN: usize = 80 * 1024 * 1024;
 
 /// A separate encrypted control archive, distinct from a complete NodeBackup.
@@ -28,7 +32,7 @@ struct ControlBackupPayload<A, R> {
 impl ControlBackup {
     pub fn export_encrypted(&self, network: NetworkAnchor, passphrase: &str) -> io::Result<String> {
         encrypted_envelope::validate_passphrase(passphrase)?;
-        self.admission.verify_shape()?;
+        self.admission.verify_network(network)?;
         self.rotation.verify_cryptographic(network)?;
         encrypted_envelope::seal_json(
             PURPOSE,
@@ -57,7 +61,7 @@ impl ControlBackup {
         if saved_network != network {
             return Err(invalid());
         }
-        admission.verify_shape()?;
+        admission.verify_network(network)?;
         rotation.verify_cryptographic(network)?;
         Ok(Self {
             admission,
@@ -112,6 +116,22 @@ pub struct JoinRequest {
     pub request: [u8; 16],
 }
 
+/// Bind the cursor to the precise visible inventory (including notes), not
+/// the admission retention window. Never include a bearer token in this view.
+pub fn precode_page(
+    query: PrecodeQuery,
+    run: NodeRunId,
+    rows: &[PrecodeSummary],
+) -> Result<PrecodePage, LocalApiErrorCode> {
+    let mut revision = blake3::Hasher::new_derive_key("miocube precode inventory v1");
+    serde_json::to_writer(&mut revision, rows).map_err(|_| LocalApiErrorCode::Internal)?;
+    query.page(
+        run,
+        DigestId::from_bytes(*revision.finalize().as_bytes()),
+        rows,
+    )
+}
+
 /// Independent oldest-first budgets for codes, deliveries and completion evidence.
 pub const ADMISSION_RETENTION: usize = 1024;
 
@@ -143,7 +163,7 @@ pub struct AdmissionEvictions {
     pub deliveries: BTreeSet<usize>,
 }
 
-pub fn admission_evictions<K: Copy + Ord>(
+fn admission_evictions<K: Copy + Ord>(
     codes: &[(K, bool)],
     deliveries: &[(Option<K>, bool)],
 ) -> AdmissionEvictions {
@@ -189,8 +209,29 @@ pub fn admission_evictions<K: Copy + Ord>(
     evict
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("no admission slot is available")]
+pub struct AdmissionFull;
+
+/// Call on the private post-write ledger (including the new unfinished row).
+/// Reject the whole transaction on failure. Active codes are never discarded
+/// to make room; issuance and delivery have independent budgets.
+pub fn admission_commit<K: Copy + Ord>(
+    codes: &[(K, bool)],
+    deliveries: &[(Option<K>, bool)],
+) -> Result<AdmissionEvictions, AdmissionFull> {
+    let plan = admission_evictions(codes, deliveries);
+    if codes.len() - plan.codes.len() > ADMISSION_RETENTION
+        || deliveries.len() - plan.deliveries.len() > ADMISSION_RETENTION
+    {
+        return Err(AdmissionFull);
+    }
+    Ok(plan)
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AdmissionLedger {
+    pub pending_receipts: Vec<PendingAdmissionReceipt>,
     pub codes: Vec<SavedCode>,
     pub approvals: Vec<SavedApproval>,
     pub completion_receipts: Vec<CompletionReceipt>,
@@ -246,7 +287,59 @@ impl AdmissionLedger {
         Ok(())
     }
 
+    pub fn register_receipt(
+        &mut self,
+        receipt: crate::admission_progress::AdmissionReceipt,
+        contact: iroh::EndpointAddr,
+    ) -> io::Result<()> {
+        let bytes = receipt.encode();
+        if let Some(old) = self
+            .pending_receipts
+            .iter_mut()
+            .find(|row| row.receipt == bytes)
+        {
+            if old.contact.id != contact.id {
+                return Err(invalid());
+            }
+            old.contact = contact;
+        } else {
+            if self.pending_receipts.len() >= 4096 {
+                return Err(invalid());
+            }
+            self.pending_receipts.push(PendingAdmissionReceipt {
+                receipt: bytes.to_vec(),
+                contact,
+            });
+        }
+        Ok(())
+    }
+
+    /// Only after DONE, authenticated STOP, or local loss of eligibility.
+    pub fn settle_receipt(&mut self, receipt: crate::admission_progress::AdmissionReceipt) {
+        self.pending_receipts
+            .retain(|row| row.receipt != receipt.encode());
+    }
+
+    fn verify_network(&self, network: NetworkAnchor) -> io::Result<()> {
+        self.verify_shape()?;
+        for entry in &self.pending_receipts {
+            if entry.decode()?.genesis != network.genesis {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_shape(&self) -> io::Result<()> {
+        let mut receipts = BTreeSet::new();
+        if self.pending_receipts.len() > 4096
+            || self
+                .pending_receipts
+                .iter()
+                .any(|entry| entry.receipt.len() != 80 || !receipts.insert(&entry.receipt))
+        {
+            return Err(invalid());
+        }
         Self::verify_results(&self.codes, &self.approvals, &self.completion_receipts)?;
         if self.material_generations.len() > 4096 {
             return Err(invalid());
@@ -269,7 +362,7 @@ impl AdmissionLedger {
         owner: VerifyingKey,
         auth: &crate::management_auth::ManagementAuth,
     ) -> io::Result<()> {
-        self.verify_shape()?;
+        self.verify_network(auth.anchor())?;
         for code in &self.codes {
             if auth.authorization_origin_at(owner, &[code.origin], true) != Some(code.origin) {
                 return Err(invalid());
@@ -320,6 +413,27 @@ pub struct PendingAdmissionReceipt {
     #[serde(with = "crate::client_invitation::contact_addr")]
     pub contact: iroh::EndpointAddr,
 }
+impl PendingAdmissionReceipt {
+    pub fn decode(&self) -> io::Result<crate::admission_progress::AdmissionReceipt> {
+        Ok(crate::admission_progress::AdmissionReceipt::decode(
+            self.receipt.as_slice().try_into().map_err(|_| invalid())?,
+        ))
+    }
+
+    pub fn eligible(
+        &self,
+        owner: VerifyingKey,
+        auth: &crate::management_auth::ManagementAuth,
+    ) -> io::Result<bool> {
+        let receipt = self.decode()?;
+        let provider =
+            VerifyingKey::from_bytes(self.contact.id.as_bytes()).map_err(|_| invalid())?;
+        Ok(receipt.genesis == auth.anchor().genesis
+            && auth.is_daily_administrator(provider)
+            && auth.membership_authorization_valid(receipt.authorization, owner))
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NativeRotationState {
     /// Highest generation allocated, including discarded takeover rounds.
@@ -327,8 +441,6 @@ pub struct NativeRotationState {
     pub rotations: Vec<RetainedRotation>,
     pub acknowledgements: Vec<RetainedRotationAck>,
     pub materials: Vec<RetainedRotationMaterial>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_receipts: Vec<PendingAdmissionReceipt>,
 }
 impl NativeRotationState {
     pub fn verify_shape(&self) -> io::Result<()> {
@@ -336,7 +448,6 @@ impl NativeRotationState {
             || self.rotations.len() > 4096
             || self.acknowledgements.len() > 4096
             || self.materials.len() > 4096
-            || self.pending_receipts.len() > 4096
         {
             return Err(invalid());
         }
@@ -373,18 +484,11 @@ impl NativeRotationState {
                 return Err(invalid());
             }
         }
-        let mut receipts = std::collections::BTreeSet::new();
-        for entry in &self.pending_receipts {
-            if entry.receipt.len() != 80 || !receipts.insert(&entry.receipt) {
-                return Err(invalid());
-            }
-        }
         Ok(())
     }
 
     /// Cryptographically verify every retained rotation proposal, completion,
-    /// acknowledgement, staged material fingerprint, and pending receipt
-    /// genesis binding before any portable import touches local storage.
+    /// acknowledgement and staged material fingerprint before any portable import touches local storage.
     pub fn verify_cryptographic(
         &self,
         anchor: crate::management_auth::NetworkAnchor,
@@ -438,13 +542,6 @@ impl NativeRotationState {
             let scope = AdmissionScope::new(saved.proposal.network, saved.proposal.generation);
             let secret = AdmissionSecret::from_saved(*bytes);
             if secret.fingerprint(&scope) != saved.proposal.fingerprint {
-                return Err(invalid());
-            }
-        }
-        for entry in &self.pending_receipts {
-            let bytes: [u8; 80] = entry.receipt.as_slice().try_into().map_err(|_| invalid())?;
-            let receipt = crate::admission_progress::AdmissionReceipt::decode(bytes);
-            if receipt.genesis != anchor.genesis {
                 return Err(invalid());
             }
         }
@@ -503,11 +600,46 @@ mod tests {
     }
 
     #[test]
+    fn inventory_keeps_all_rows_and_rejects_a_changed_continuation() {
+        use miocube_types::{NodeId, host_ipc::PrecodeState};
+        let run = NodeRunId([1; 16]);
+        let mut rows = (0..16_384u64)
+            .map(|id| PrecodeSummary {
+                id: DigestId::from_bytes(*Hash::digest(id.to_be_bytes()).as_bytes()),
+                redeemer: NodeId::from_bytes([7; 32]),
+                note: Some("\\".repeat(256)),
+                expires_at_unix_ms: 10,
+                max_uses: None,
+                saved_uses: Some(0),
+                count_trusted: true,
+                state: PrecodeState::Active,
+            })
+            .collect::<Vec<_>>();
+        let query = PrecodeQuery {
+            run_id: run,
+            cursor: None,
+        };
+        let page = precode_page(query, run, &rows).unwrap();
+        let next = page.next_query().unwrap();
+        assert_eq!(next.cursor.unwrap().offset, page.entries.len());
+        rows.last_mut().unwrap().note = None;
+        assert!(matches!(
+            precode_page(next, run, &rows),
+            Err(LocalApiErrorCode::Conflict)
+        ));
+    }
+
+    #[test]
     fn pressure_skips_active_entries_and_retires_only_whole_redemption_groups() {
         let mut codes = (0..=1024).map(|id| (id, false)).collect::<Vec<_>>();
         let mut deliveries = vec![(None, false); 1025];
-        let full = admission_evictions(&codes, &deliveries);
-        assert!(full.codes.is_empty() && full.deliveries.is_empty());
+        assert!(admission_commit(&codes, &deliveries).is_err());
+        let mut staged = vec![(None, false); ADMISSION_RETENTION];
+        staged.push((Some(0), false));
+        assert!(admission_commit(&codes[..1], &staged).is_err());
+        staged[1].1 = true;
+        let accepted = admission_commit(&codes[..1], &staged).unwrap();
+        assert_eq!(accepted.deliveries, BTreeSet::from([1]));
 
         codes[0].1 = true;
         deliveries[0] = (Some(0), true);
@@ -530,7 +662,7 @@ mod tests {
     fn control_archive_is_encrypted_and_bound_to_its_network_and_purpose() {
         let (network, rotation) = sample_rotation_state();
         let archive = ControlBackup {
-            admission: AdmissionLedger::default(),
+            admission: sample_receipts(network),
             rotation,
         };
         let passphrase = "test control passphrase";
@@ -538,8 +670,8 @@ mod tests {
         let envelope = archive.export_encrypted(network, passphrase).unwrap();
         let restored = ControlBackup::import_encrypted(&envelope, network, passphrase).unwrap();
         assert!(restored.admission.codes.is_empty());
-        assert!(restored.rotation.pending_receipts == archive.rotation.pending_receipts);
-        let pending = &restored.rotation.pending_receipts[0];
+        assert!(restored.admission.pending_receipts == archive.admission.pending_receipts);
+        let pending = &restored.admission.pending_receipts[0];
         assert_eq!(
             serde_json::to_value(pending).unwrap()["contact"],
             serde_json::json!({
@@ -588,15 +720,6 @@ mod tests {
             acknowledgements: vec![signed_ack.clone()],
         };
         let signed_completion = Signed::sign(COMMIT_DOMAIN, &completion, &root).unwrap();
-        let receipt = AdmissionReceipt {
-            genesis: anchor.genesis,
-            request_id: [3u8; 16],
-            authorization: Hash::digest(b"grant"),
-        };
-        let contact = iroh::EndpointAddr::new(
-            iroh_base::EndpointId::from_bytes(member.verifying_key().as_bytes()).unwrap(),
-        )
-        .with_ip_addr("192.0.2.1:443".parse().unwrap());
         let state = NativeRotationState {
             high_water: 2,
             rotations: vec![RetainedRotation {
@@ -613,12 +736,23 @@ mod tests {
                 generation: 1,
                 bytes: secret.saved_bytes().to_vec(),
             }],
-            pending_receipts: vec![PendingAdmissionReceipt {
-                receipt: receipt.encode().to_vec(),
-                contact,
-            }],
         };
         (anchor, state)
+    }
+
+    fn sample_receipts(anchor: NetworkAnchor) -> AdmissionLedger {
+        let receipt = AdmissionReceipt {
+            genesis: anchor.genesis,
+            request_id: [3u8; 16],
+            authorization: Hash::digest(b"grant"),
+        };
+        let contact = iroh::EndpointAddr::new(iroh_base::SecretKey::generate().public())
+            .with_ip_addr("192.0.2.1:443".parse().unwrap());
+        let mut ledger = AdmissionLedger::default();
+        ledger.register_receipt(receipt, contact.clone()).unwrap();
+        ledger.register_receipt(receipt, contact).unwrap();
+        assert_eq!(ledger.pending_receipts.len(), 1);
+        ledger
     }
 
     fn tamper_signature(raw: &[u8]) -> Vec<u8> {
@@ -650,9 +784,9 @@ mod tests {
         bad_material.materials[0].bytes[0] ^= 0xff;
         assert!(bad_material.verify_cryptographic(anchor).is_err());
 
-        let mut bad_receipt = state.clone();
+        let mut bad_receipt = sample_receipts(anchor);
         bad_receipt.pending_receipts[0].receipt[0] ^= 0xff;
-        assert!(bad_receipt.verify_cryptographic(anchor).is_err());
+        assert!(bad_receipt.verify_network(anchor).is_err());
     }
 
     #[test]
@@ -674,7 +808,6 @@ mod tests {
                 generation: 1,
                 bytes: AdmissionSecret::generate().saved_bytes().to_vec(),
             }],
-            pending_receipts: Vec::new(),
         };
         assert!(only_orphan.verify_shape().is_err());
         assert!(only_orphan.verify_cryptographic(anchor).is_err());

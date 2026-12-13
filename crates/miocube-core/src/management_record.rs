@@ -9,7 +9,51 @@ use std::sync::Arc;
 
 use p2panda_core::{Hash, Header};
 
-use crate::management_auth::ManagementExtension;
+use crate::management_auth::{
+    ManagementAuth, ManagementExtension, NetworkAnchor, history_seed, history_step,
+};
+
+/// A transport hint only. The receiver constructs this from durable history;
+/// the sender must still authorize the exchange and deliver its service tail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HistoryPrefix {
+    pub count: u64,
+    pub revision: Hash,
+}
+
+impl HistoryPrefix {
+    pub fn from_verified(auth: &ManagementAuth) -> Self {
+        Self {
+            count: auth.headers().len() as u64,
+            revision: auth.revision(),
+        }
+    }
+
+    /// A mismatch (including a longer or divergent peer) falls back to
+    /// ordinary missing-ID offers; count alone never skips an original.
+    pub fn matched_len(
+        &self,
+        anchor: NetworkAnchor,
+        records: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> usize {
+        let Some(prefix) = usize::try_from(self.count)
+            .ok()
+            .and_then(|n| records.get(..n))
+        else {
+            return 0;
+        };
+        let revision = prefix
+            .iter()
+            .fold(history_seed(anchor), |previous, (header, _)| {
+                history_step(previous, Hash::digest(header))
+            });
+        if self.revision == revision {
+            prefix.len()
+        } else {
+            0
+        }
+    }
+}
 
 pub const MAX_PAGE_RECORDS: usize = 4096;
 pub const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -154,27 +198,6 @@ pub fn history_page<T: HistoryRecord>(remaining: &[T]) -> io::Result<&[T]> {
     Ok(&remaining[..count])
 }
 
-/// Include the protocol-specific envelope and actual encoding in the frame budget.
-pub(crate) fn encode_history_page<T: HistoryRecord>(
-    remaining: &[T],
-    mut encode: impl FnMut(&[T]) -> io::Result<Vec<u8>>,
-) -> io::Result<(usize, Vec<u8>)> {
-    let mut page = history_page(remaining)?;
-    loop {
-        let encoded = encode(page)?;
-        if encoded.len() <= MAX_PAGE_BYTES {
-            return Ok((page.len(), encoded));
-        }
-        if page.len() <= 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "encoded management frame exceeds page limit",
-            ));
-        }
-        page = &page[..page.len().div_ceil(2)];
-    }
-}
-
 /// Binary page of complete original records, preserving None and an empty body.
 pub fn encode_raw_records(records: &[(Vec<u8>, Option<Vec<u8>>)]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -203,7 +226,7 @@ pub fn encode_raw_records(records: &[(Vec<u8>, Option<Vec<u8>>)]) -> io::Result<
     Ok(bytes)
 }
 
-pub(crate) fn decode_raw_records(mut bytes: &[u8]) -> io::Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+pub fn decode_raw_records(mut bytes: &[u8]) -> io::Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
     fn length(bytes: &mut &[u8]) -> io::Result<u32> {
         let raw = bytes.get(..4).ok_or_else(raw_page_error)?;
         let value = u32::from_be_bytes(raw.try_into().unwrap());
@@ -251,6 +274,31 @@ fn raw_page_error() -> io::Error {
 mod raw_tests {
     use super::*;
     #[test]
+    fn only_a_matching_ordered_prefix_skips_offers() {
+        let (anchor, mut records, _, _) =
+            crate::admission_history_wire::test_fixtures::signed_history();
+        let auth = ManagementAuth::replay_records(anchor, &records[..2]).unwrap();
+        let prefix = HistoryPrefix::from_verified(&auth);
+        assert_eq!(prefix.matched_len(anchor, &records), 2);
+        records.swap(0, 1);
+        assert_eq!(prefix.matched_len(anchor, &records), 0);
+    }
+
+    #[test]
+    fn binary_budget_includes_envelope_independent_of_byte_values() {
+        for byte in [0, 255] {
+            let mut records = vec![(vec![1], Some(vec![byte; MAX_PAGE_BYTES - 13]))];
+            let (count, bytes) = raw_records_page(&records, 0).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(bytes.len(), MAX_PAGE_BYTES);
+            assert_eq!(decode_raw_records(&bytes).unwrap(), records);
+            assert!(raw_records_page(&records, 1).is_err());
+            records[0].0.push(1);
+            assert!(raw_records_page(&records, 0).is_err());
+        }
+    }
+
+    #[test]
     fn raw_records_preserve_bytes_and_optional_empty_bodies() {
         let bytes: Vec<u8> = (0..=255).collect();
         let records = vec![
@@ -271,13 +319,16 @@ mod raw_tests {
 }
 
 /// Exact raw-page size, including the calling protocol's binary envelope.
-pub(crate) fn raw_records_page(
+pub fn raw_records_page(
     records: &[(Vec<u8>, Option<Vec<u8>>)],
     envelope_bytes: usize,
 ) -> io::Result<(usize, Vec<u8>)> {
     let mut size = 4usize
         .checked_add(envelope_bytes)
         .ok_or_else(raw_page_error)?;
+    if size > MAX_PAGE_BYTES {
+        return Err(raw_page_error());
+    }
     let mut count = 0;
     for record in records.iter().take(MAX_PAGE_RECORDS) {
         let next = size

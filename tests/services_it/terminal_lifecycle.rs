@@ -5,7 +5,10 @@ use miocube_native::{
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     service_policy,
-    terminal::{MAX_BYTES, QUEUE_CAPACITY, TerminalInput, TerminalProvider, TerminalRequest},
+    terminal::{
+        MAX_BYTES, QUEUE_CAPACITY, TerminalInput, TerminalProvider, TerminalRequest,
+        retained_workspace,
+    },
 };
 use std::{
     net::Ipv4Addr,
@@ -112,10 +115,19 @@ impl Pair {
             .into())
     }
     async fn attach(&self, workspace: &str) -> Result<String, ClientError> {
-        let id = self
+        Ok(self.open_workspace(workspace).await?.0)
+    }
+    async fn open_workspace(&self, workspace: &str) -> Result<(String, String), ClientError> {
+        let opened = self
             .consumer()
             .attach_terminal(self.provider().address(), workspace.into(), 80, 24)
-            .await?["id"]
+            .await?;
+        let retained =
+            retained_workspace(&opened, false)?.ok_or("missing interactive workspace")?;
+        if retained != workspace {
+            return Err("wrong workspace in attachment receipt".into());
+        }
+        let id = opened["id"]
             .as_str()
             .ok_or("attachment missing")?
             .to_owned();
@@ -126,7 +138,7 @@ impl Pair {
         )
         .await?;
         read_until(self.consumer(), &id, b"SDK_READY").await?;
-        Ok(id)
+        Ok((id, retained))
     }
     async fn end(&self, workspace: &str) -> Result<(), ClientError> {
         let response = self
@@ -375,6 +387,100 @@ async fn repeated_cuts_keep_the_shell_and_revocation_reaps_the_control_client() 
     .await;
     let cleanup = pair.close().await;
     finish(product, cleanup);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_workspaces_reattach_by_their_own_open_receipts_in_reverse_order() {
+    let mut pair = Pair::start("workspace-receipts").await.unwrap();
+    let product = async {
+        let pair = &pair;
+        let open = |value: &'static str| async move {
+            let (id, retained) = pair.open_workspace(&pair.create().await?).await?;
+            let command = format!("saved={value}; printf 'SET_'; printf 'OK\\n'\n");
+            send(pair.consumer(), &id, &command).await?;
+            read_until(pair.consumer(), &id, b"SET_OK").await?;
+            let detached = pair.consumer().detach_terminal(&id).await?;
+            if detached["failed"] != false || detached["workspace_ended"] != false {
+                return Err("workspace not retained".into());
+            }
+            Ok::<_, ClientError>(retained)
+        };
+        let (first, second) = tokio::try_join!(open("first"), open("second"))?;
+        if first == second {
+            return Err("workspace receipts collided".into());
+        }
+        for (workspace, expected) in [(second, "second"), (first, "first")] {
+            let id = pair.attach(&workspace).await?;
+            send(pair.consumer(), &id, "printf 'VALUE=%s\\n' \"$saved\"\n").await?;
+            read_until(pair.consumer(), &id, format!("VALUE={expected}").as_bytes()).await?;
+            pair.consumer().detach_terminal(&id).await?;
+            pair.end(&workspace).await?;
+        }
+        Ok::<_, ClientError>(())
+    }
+    .await;
+    finish(product, pair.close().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_exit_acknowledges_full_output_before_the_application_resumes() {
+    let mut pair = Pair::start("natural-exit").await.unwrap();
+    let product = async {
+        let consumer = pair.consumer();
+        for count in [QUEUE_CAPACITY - 1, QUEUE_CAPACITY] {
+            let workspace = pair.create().await?;
+            let id = pair.attach(&workspace).await?;
+            let failures = pair.provider().terminal_status()["failed_operations"].clone();
+            // Replace the shell so no prompt or logout text can consume a slot.
+            // One line of input releases exactly one byte of output.
+            send(
+                consumer,
+                &id,
+                "exec sh -c 'stty -echo; printf GO; printf !; while IFS= read -r line && [ \"$line\" != ! ]; do printf %s \"$line\"; done'\n",
+            )
+            .await?;
+            read_until(consumer, &id, b"GO!").await?;
+            for index in 0..count {
+                let line = format!("{}\n", char::from(b'A' + index as u8));
+                send(consumer, &id, &line).await?;
+                wait_until(Duration::from_secs(3), || {
+                    consumer.terminal_status()["queued_output_records"] == index + 1
+                })
+                .await?;
+            }
+            send(consumer, &id, "!\n").await?;
+            wait_until(Duration::from_secs(3), || {
+                consumer.terminal_status()["queued_output_records"] == count + 1
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            pair.settle_provider().await?;
+            if pair.provider().terminal_status()["failed_operations"] != failures {
+                return Err("natural exit failed while the application was paused".into());
+            }
+            for index in 0..count {
+                let row = consumer.read_terminal(&id, Duration::from_secs(1)).await?;
+                if row["message"]["type"] != "bytes"
+                    || row["message"]["data"] != serde_json::json!([b'A' + index as u8])
+                {
+                    return Err(format!("wrong output at {index}: {row}").into());
+                }
+            }
+            let end = consumer.read_terminal(&id, Duration::from_secs(1)).await?;
+            let drained = consumer.read_terminal(&id, Duration::from_secs(1)).await?;
+            if end["message"]["type"] != "detached"
+                || end["attached"] != false
+                || drained["failed"] != false
+                || !drained["message"].is_null()
+            {
+                return Err(format!("unexpected terminal tail: {end}, {drained}").into());
+            }
+            consumer.cancel_terminal(&id).await?;
+        }
+        Ok::<_, ClientError>(())
+    }
+    .await;
+    finish(product, pair.close().await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

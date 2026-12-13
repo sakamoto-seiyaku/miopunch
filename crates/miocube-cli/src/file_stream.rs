@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use miocube_core::file_transfer::{FileOffer, MAX_BASENAME, SendError, is_basename};
+use miocube_core::file_transfer::{FileOffer, MAX_BASENAME, SendError};
 use miocube_native::local_api::LocalApiFileDigest;
 use miocube_types::host_ipc::{
     LOCAL_API_MAX_FILE_BYTES, LocalApiEvent, LocalApiStreamSpec, LocalApiUploadOutcome,
@@ -149,39 +149,12 @@ pub(crate) fn read_secret_file(path: &Path, max_bytes: usize) -> Result<Zeroizin
 }
 
 fn safe_name(name: &str) -> bool {
-    if !is_basename(name) || name.encode_utf16().count() > MAX_BASENAME {
-        return false;
-    }
+    #[cfg(not(windows))]
+    use miocube_core::file_transfer::is_basename as valid;
     #[cfg(windows)]
-    {
-        // Win32 also aliases trailing dots/spaces and reserved DOS devices
-        // (including devices followed by a file extension).
-        if name.ends_with(['.', ' ']) || name.contains(['<', '>', '"', '|', '?', '*']) {
-            return false;
-        }
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or(name)
-            .trim_end()
-            .to_ascii_uppercase();
-        if matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
-        {
-            return false;
-        }
-    }
-    true
+    use miocube_core::file_transfer::is_windows_component as valid;
+
+    valid(name) && name.encode_utf16().count() <= MAX_BASENAME
 }
 
 struct AtomicOutput {
@@ -807,9 +780,10 @@ mod tests {
         for name in ["..", ".", "", "../x", "/x", "dir\\x", "name:stream", "x\n"] {
             assert!(!safe_name(name), "{name:?}");
         }
-        #[cfg(windows)]
-        for name in ["NUL.txt", "out. ", "LPT¹.txt"] {
-            assert!(!safe_name(name), "{name:?}");
+        assert!(safe_name("文件.txt"));
+        assert!(!safe_name(&"名".repeat(MAX_BASENAME + 1)));
+        for name in ["COM0.txt", "COM1.txt", "NUL.txt", "out. ", "LPT¹.txt"] {
+            assert_eq!(safe_name(name), !cfg!(windows), "{name:?}");
         }
         let dir = crate::tests::Scratch::new();
         let path = dir.path().join("received");

@@ -216,6 +216,10 @@ class BrowserDeliveryTests(unittest.TestCase):
     def test_web_app_inventory_and_player_glue(self):
         source = builder.NSH / "web"
         shutil.copytree(ROOT / source, self.root / source)
+        owner = "miocube_node_owner.js"
+        write(self.root / "platform/browser" / owner, b"export class NodeOwner {}")
+        write(self.root / source / "miocube_web_host.js", b"import './miocube_node_owner.js';")
+        self.assertIn("platform/browser/" + owner, builder.web_inputs())
         ui = self.root / "ui"
         generate(ui, builder.UI_STEM)
         glue = (b'import * as import1 from "nsh"\n'
@@ -235,7 +239,9 @@ class BrowserDeliveryTests(unittest.TestCase):
         files.pop("release.json")
         self.assertEqual(files, release["artifacts"])
         self.assertEqual(package_digest(files), release["version"])
-        expected = {"index.html", "manifest.webmanifest", "miocube_web_host.js", "nsh.js",
+        self.assertEqual((site / owner).read_bytes(), b"export class NodeOwner {}")
+        self.assertEqual(release["mime"][owner], "text/javascript")
+        expected = {"index.html", "manifest.webmanifest", "miocube_web_host.js", "nsh.js", owner,
                     *inventory(ui), *("pkg/" + name for name in stamp["artifacts"])}
         if (self.root / source / "miocube_recovery_worker.js").is_file():
             expected.add("miocube_recovery_worker.js")
@@ -399,6 +405,51 @@ class BrowserDeliveryTests(unittest.TestCase):
         self.check(error="manifest")
         self.package(error="manifest")
 
+    def test_shared_owner_is_required_and_covered_by_the_archive(self):
+        source = self.root / "platform/browser"
+        owner = "miocube_node_owner.js"
+        (source / "entry.js").write_text("import './miocube_node_owner.js';")
+        (source / owner).write_text("export class NodeOwner {}")
+        self.stamp()
+        report = self.package()
+        with tarfile.open(report["archive"]) as archive:
+            release = json.load(archive.extractfile("release.json"))
+            self.assertEqual(digest(archive.extractfile(owner).read()), release["files"][owner])
+        self.output = self.output.with_name("missing")
+        (source / owner).unlink()
+        self.package(error=owner)
+
+    def test_changed_lock_rejects_both_sources_and_restoring_it_allows_delivery(self):
+        receipt = self.frozen()
+        self.stamp()
+        lock = self.root / "Cargo.lock"
+        original = lock.read_bytes()
+        lock.write_text("changed")
+        self.package(receipt, error="Cargo.lock")
+        self.package(error="workspace source")
+        lock.write_bytes(original)
+        self.package(receipt)
+        release = json.loads((self.output / "site/release.json").read_text())
+        self.assertTrue(release["source_current"])
+        self.assertEqual(release["source_verification"], "frozen-inputs")
+        self.assertEqual(release["frozen_inputs_sha256"], digest(receipt.with_name("inputs.json").read_bytes()))
+        self.output = self.output.with_name("incremental")
+        self.package()
+        release = json.loads((self.output / "site/release.json").read_text())
+        self.assertTrue(release["source_current"])
+        self.assertEqual(release["source_verification"], "workspace-stamp")
+
+    def test_changed_source_and_rewritten_inventory_cannot_bless_old_wasm(self):
+        receipt = self.frozen()
+        path = self.root / "src/lib.rs"
+        path.write_text("changed")
+        self.package(receipt, error="src/lib.rs")
+        inputs = receipt.with_name("inputs.json")
+        data = json.loads(inputs.read_text())
+        data["src/lib.rs"] = digest(path.read_bytes())
+        inputs.write_text(json.dumps(data))
+        self.package(receipt, error="unverified frozen inventory")
+
     def test_frozen_inventory_is_exact(self):
         receipt = self.frozen()
         pkg = receipt.parent / "pkg"
@@ -427,6 +478,8 @@ class BrowserDeliveryTests(unittest.TestCase):
         expected = {f"pkg/{name}": checksum for name, checksum in sdk.items()}
         for name in ("index.html", "entry.js", "manifest.webmanifest"):
             expected[name] = digest((self.root / "platform/browser" / name).read_bytes())
+        if "miocube_node_owner.js" in (self.root / "platform/browser/entry.js").read_text():
+            expected["miocube_node_owner.js"] = digest((self.root / "platform/browser/miocube_node_owner.js").read_bytes())
         self.assertEqual(release["files"], expected)
         self.assertEqual(release["wasm_package_sha256"], package_digest(sdk))
         self.assertEqual(report["SDK_package_sha256"], package_digest(sdk))
@@ -464,6 +517,10 @@ class BrowserDeliveryTests(unittest.TestCase):
         self.assertEqual(report["bindgenExit"], 0)
         self.assertEqual(Path(report["compiledPin"]).read_bytes(), b"compiled wasm")
         self.assertEqual(report["compiledSHA256"], digest(b"compiled wasm"))
+        # The frozen input would otherwise be evicted by the new run.
+        os.utime(receipt.parent, (1, 1))
+        for name in ("recent-1", "recent-2"):
+            write(receipt.parent.parent / name / "bin", b"newer output")
         files = inventory(receipt.parent / "pkg")
         self.assertEqual(files, report["artifacts"])
         self.assertEqual(package_digest(files), report["packageSHA256"])

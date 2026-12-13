@@ -7,6 +7,7 @@ use crate::{
     linux_desktop_session::{self as session, Library, SessionKind},
     native_desktop_input::{
         Capture, CaptureQueue, DesktopHost, FocusStop, HeldInput, PendingReleaseQueue,
+        can_route_presses, force_return,
     },
 };
 use std::{
@@ -456,6 +457,7 @@ pub(crate) struct X11 {
         *mut i32,
         *mut u32,
     ) -> i32,
+    keymap: unsafe extern "C" fn(Display, *mut c_char) -> c_int,
     grab_pointer:
         unsafe extern "C" fn(Display, Window, i32, u32, i32, i32, Window, c_ulong, c_ulong) -> i32,
     grab_keyboard: unsafe extern "C" fn(Display, Window, i32, i32, i32, c_ulong) -> i32,
@@ -541,6 +543,11 @@ impl X11 {
                     *mut i32,
                     *mut u32,
                 ) -> i32
+            ),
+            keymap: symbol!(
+                x,
+                c"XQueryKeymap",
+                unsafe extern "C" fn(Display, *mut c_char) -> c_int
             ),
             grab_pointer: symbol!(
                 x,
@@ -675,6 +682,18 @@ impl X11 {
         Ok(())
     }
 
+    fn can_handoff(&self, mask: u32) -> bool {
+        let mut keys = [0 as c_char; 32];
+        // XQueryKeymap returns all 256 physical keycodes, including keys
+        // without an evdev/HID mapping and excluding latched modifier state.
+        if unsafe { (self.keymap)(self.screen.d, keys.as_mut_ptr()) } == 0 {
+            return false;
+        }
+        let pressed =
+            keys.iter().map(|byte| byte.count_ones()).sum::<u32>() + (mask & 0x1f00).count_ones();
+        can_route_presses(pressed as usize, false, false)
+    }
+
     fn grab(&mut self, center: Point) -> io::Result<()> {
         let d = self.screen.d;
         let root = self.screen.root;
@@ -692,6 +711,11 @@ impl X11 {
             }
         }
         self.grabbed = true;
+        // A press can race the first sample and the two server grabs.
+        if !self.pointer().is_ok_and(|(_, mask)| self.can_handoff(mask)) {
+            let _ = self.release_all();
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if let Err(e) = self.place(center) {
             let _ = self.release_all();
             return Err(e);
@@ -1162,7 +1186,9 @@ impl Seat {
         let Some(route) = &mut self.route else {
             let Some(raw) = raw else { return Ok(()) };
             let (cursor, mask) = self.x.pointer()?;
-            if let Some(delta) = self.edge.sample(&self.monitors, cursor, raw) {
+            if let Some(delta) = self.edge.sample(&self.monitors, cursor, raw)
+                && self.x.can_handoff(mask)
+            {
                 queue.push(Capture::Motion {
                     cursor,
                     delta,
@@ -1192,19 +1218,7 @@ impl Seat {
                 break;
             };
             record(&mut route.held, input);
-            if matches!(
-                input,
-                Input::Key {
-                    key: PhysicalKey {
-                        page: 7,
-                        usage: 0x29
-                    },
-                    down: true
-                }
-            ) && [0xe0, 0xe2]
-                .into_iter()
-                .all(|usage| route.held.keys.contains(&PhysicalKey { page: 7, usage }))
-            {
+            if force_return(input, |key| route.held.keys.contains(&key)) {
                 self.release(Some(End::Escape));
                 break;
             }
@@ -1333,7 +1347,7 @@ impl DesktopHost for LinuxInput {
             return false;
         };
         let center = Point::new((m.left + m.right) / 2, (m.top + m.bottom) / 2);
-        if mask & 0x1f00 != 0 || seat.x.grab(center).is_err() {
+        if !seat.x.can_handoff(mask) || seat.x.grab(center).is_err() {
             return false;
         }
         self.1.signal();

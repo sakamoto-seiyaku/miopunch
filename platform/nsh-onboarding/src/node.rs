@@ -1,6 +1,8 @@
 use crate::diagnostics::DiagnosticError;
 #[cfg(all(feature = "host-runtime", any(not(target_os = "android"), test)))]
 use miocube_native::windows_service::user_bridge::UserControlClient;
+#[cfg(feature = "host-runtime")]
+pub use miocube_native::windows_service::user_protocol::DeviceConfirmation;
 #[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
 use miocube_native::{management_auth::NetworkAnchor, native_client::EndpointId};
 use miocube_types::host_ipc::LocalApiAccessTier;
@@ -327,6 +329,11 @@ pub struct Snapshot {
     pub virtual_network_stale: bool,
     pub netcheck: NetcheckState,
     pub host_features: Option<HostFeaturesSnapshot>,
+    pub precodes: Option<Arc<Vec<PrecodeSummary>>>,
+    pub device_operations: Option<Arc<serde_json::Value>>,
+    pub exit_pending: bool,
+    #[cfg(windows)]
+    pub(crate) host_selected: bool,
     pub notifications: miocube_types::notifications::NotificationHostStatus,
     #[cfg(target_os = "android")]
     pub recovery_exported: bool,
@@ -391,6 +398,9 @@ impl Snapshot {
     }
 
     pub(crate) fn desktop_exit_blocker(&self) -> Option<&'static str> {
+        if self.exit_pending {
+            return None;
+        }
         if !self.runtime_mode.is_service_attached()
             || self.runtime_mode.service_name() == Some("miocube (UDS)")
         {
@@ -564,6 +574,7 @@ pub enum RecoveryFileOrigin {
     #[cfg(any(not(target_os = "android"), test))]
     Service {
         connection: std::sync::Weak<UserControlClient>,
+        run_id: miocube_types::host_ipc::NodeRunId,
         origin: miocube_types::host_ipc::RecoveryExportOrigin,
         node: String,
         network: miocube_types::NetworkId,
@@ -596,6 +607,11 @@ pub enum Action {
         cidr: String,
         label: Option<String>,
         backup_for: Option<String>,
+    },
+    #[cfg(all(feature = "host-runtime", target_os = "android"))]
+    ReconfirmSubnetRoute {
+        selection: Option<miocube_native::native_client::WifiSelection>,
+        offer_id: DigestId,
     },
     WithdrawSubnetRoute {
         offer_id: DigestId,
@@ -647,6 +663,7 @@ pub enum Action {
         provider: NodeId,
         service: AclService,
         allowed: bool,
+        expected_revision: Option<DigestId>,
     },
     AddServeRule {
         target: String,
@@ -723,6 +740,8 @@ pub enum Action {
     Deliver(String),
     Decide(String, String, bool),
     Manage(String, DeviceAction),
+    #[cfg(feature = "host-runtime")]
+    DeviceConfirmation(DeviceConfirmation),
     SaveAlias(String),
     UseSystemName,
     Retry,
@@ -733,6 +752,7 @@ pub enum Action {
     #[cfg(all(windows, feature = "host-runtime"))]
     ExternalShare(
         crate::windows_share::IncomingSelection,
+        miocube_share_ipc::ShareHost,
         std::sync::mpsc::Sender<Result<(), String>>,
     ),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -751,7 +771,7 @@ pub enum Action {
     MemberDataRelayEnabled(bool),
     #[cfg(windows)]
     ControlBackgroundService(bool),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, test, feature = "linux-gui", not(feature = "host-runtime")))]
     Quit(oneshot::Sender<Result<(), String>>),
 }
 
@@ -763,7 +783,34 @@ pub(crate) struct Submission {
     pub(crate) action: Action,
 }
 
+#[cfg(all(windows, feature = "host-runtime"))]
+impl Snapshot {
+    fn share_host(&self) -> Result<miocube_share_ipc::ShareHost, String> {
+        use miocube_share_ipc::ShareHost;
+        if !self.host_selected || self.exit_pending {
+            return Err("尚无法确认当前分享宿主。".into());
+        }
+        match &self.runtime_mode {
+            RuntimeMode::Standalone => Ok(ShareHost::Standalone),
+            RuntimeMode::ServiceAttached {
+                service_name,
+                pipe_connected: true,
+                ..
+            } => Ok(ShareHost::Service(service_name.clone())),
+            _ => Err("分享宿主已断开。".into()),
+        }
+    }
+}
+
 impl Worker {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    pub(crate) fn share_host(&self) -> Result<miocube_share_ipc::ShareHost, String> {
+        self.state
+            .lock()
+            .expect("onboarding view state")
+            .share_host()
+    }
+
     pub(crate) fn submit(&self, scope: NodeEpoch, action: Action) -> Result<(), ()> {
         self.sender
             .send(Submission { scope, action })
@@ -834,12 +881,12 @@ impl Command for Action {
             Self::ExportDiagnosticLog { receipt, .. } => {
                 let _ = receipt.send(Err(message.into()));
             }
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, test, feature = "linux-gui", not(feature = "host-runtime")))]
             Self::Quit(done) => {
                 let _ = done.send(Err(message.into()));
             }
             #[cfg(all(windows, feature = "host-runtime"))]
-            Self::ExternalShare(_, done) => {
+            Self::ExternalShare(_, _, done) => {
                 let _ = done.send(Err(message.into()));
             }
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -860,7 +907,7 @@ impl Command for Action {
     fn class(&self) -> Class<ObjectKey> {
         use ObjectKey::*;
         Class::Object(match self {
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, test, feature = "linux-gui", not(feature = "host-runtime")))]
             Self::Quit(_) => return Class::Shutdown,
             Self::SetRemoteProviderPolicy {
                 provider, service, ..
@@ -911,6 +958,8 @@ impl Command for Action {
             Self::RefreshVirtualNetworkAcl { provider }
             | Self::SetVirtualIpRule { provider, .. }
             | Self::SetSubnetRule { provider, .. } => VirtualAcl(*provider),
+            #[cfg(all(feature = "host-runtime", target_os = "android"))]
+            Self::ReconfirmSubnetRoute { .. } => VirtualNetwork,
             Self::SubnetConflicts(_)
             | Self::SetVirtualNetworkEnabled(_)
             | Self::SetVirtualNetworkPool { .. }
@@ -952,7 +1001,7 @@ impl<T> Driver<T> {
         }
     }
 
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, test, feature = "linux-gui", not(feature = "host-runtime")))]
     fn finish_shutdown(
         &mut self,
         commands: &mut CommandLoop<Action>,
@@ -974,7 +1023,9 @@ impl<T> Driver<T> {
                 unread.action.reject();
             }
         }
-        commands.resume_after_failed_shutdown();
+        if !commands.exit_only() {
+            commands.resume_after_failed_shutdown();
+        }
         let _ = done.send(result);
         false
     }
@@ -1268,15 +1319,15 @@ pub(crate) mod local {
 #[cfg(all(target_os = "linux", feature = "linux-gui"))]
 pub(super) mod linux {
     use super::{
-        Action, Command, Device, LocalApiAccessTier as Tier, NetcheckState, RuntimeMode, Snapshot,
-        Stage, Submission, SubnetAcceptMode, Worker,
+        Action, Command, LocalApiAccessTier as Tier, NetcheckState, RuntimeMode, Snapshot, Stage,
+        Submission, SubnetAcceptMode, Worker,
         linux_companion::{Companion, Launch},
         runtime,
     };
     use miocube_native::{client_host::HostLease, unix_local_api::companion::discover};
     use miocube_types::host_ipc::{
         ConfigEdit, GuestPhase, LocalApiPendingAction as Pending, LocalApiRequest as Request,
-        LocalApiResponse as Response, LocalApiStage as Phase, MemberRoleDto,
+        LocalApiResponse as Response, LocalApiStage as Phase,
     };
     use std::{
         ffi::OsString,
@@ -1332,7 +1383,7 @@ pub(super) mod linux {
                 return Err("--standalone 与 --socket-path 不能同时使用");
             }
             let base = base
-                .or_else(|| std::env::home_dir().map(|p| p.join(".local/share/miocube")))
+                .or_else(miocube_native::unix_local_api::user_data_dir)
                 .ok_or("请指定 --data-dir")?;
             Ok(Self {
                 base,
@@ -1410,11 +1461,11 @@ pub(super) mod linux {
         let options = OPTIONS.get();
         let standalone = options.is_some_and(|o| o.standalone);
         let explicit = options.and_then(|o| o.socket.as_deref());
-        let default = std::env::home_dir().map(|p| p.join(".local/share/miocube"));
+        let default = miocube_native::unix_local_api::user_data_dir();
         if explicit.is_some() {
             return Launch::resolve(explicit, standalone).await;
         }
-        let local = base.join("localapi.sock");
+        let local = miocube_native::unix_local_api::default_socket_path(base);
         let custom = default.as_deref() != Some(base);
         let local_present = || match local.symlink_metadata() {
             Ok(_) => Ok(true),
@@ -1448,7 +1499,7 @@ pub(super) mod linux {
     async fn run(base: PathBuf, mut rx: UnboundedReceiver<Submission>, view: View) {
         let base = OPTIONS.get().map_or(base, |o| o.base.clone());
         let mut managed = false;
-        let mut attached = loop {
+        let attached = loop {
             let result = tokio::select! {
                 _ = EXIT.notified() => { DONE.store(true,Ordering::Release); return; },
                 result = resolve(&base, managed) => result,
@@ -1482,15 +1533,33 @@ pub(super) mod linux {
                 }
             }
         };
+        run_attached(attached, rx, view, &EXIT).await;
+        DONE.store(true, Ordering::Release);
+    }
+
+    async fn run_attached(
+        mut attached: Companion,
+        mut rx: UnboundedReceiver<Submission>,
+        view: View,
+        exit: &Notify,
+    ) {
         let period = Duration::from_secs(2);
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut snapshot = project_attached(&mut attached, &view).await;
+        let mut snapshot = tokio::select! {
+            biased;
+            _ = exit.notified() => {
+                super::linux_feed::retire(&view);
+                let _ = attached.exit(|| Ok(()));
+                return;
+            }
+            next = project_attached(&mut attached, &view) => next,
+        };
         publish(&view, snapshot.clone());
         loop {
             let action = tokio::select! {
                 biased;
-                _ = EXIT.notified() => break,
+                _ = exit.notified() => break,
                 _ = clock.tick() => None,
                 action = rx.recv() => match action {Some(a)=>Some(a),None=>break},
             };
@@ -1511,13 +1580,6 @@ pub(super) mod linux {
                     ..
                 })
             ) && snapshot.stage == Stage::New;
-            if let Some(Submission {
-                action: Action::RefreshVirtualNetworkAcl { provider },
-                ..
-            }) = &action
-            {
-                snapshot.provider_acl.begin_read(*provider);
-            }
             let conflict_query = match &action {
                 Some(Submission {
                     action: Action::SubnetConflicts(query),
@@ -1526,14 +1588,27 @@ pub(super) mod linux {
                 _ => None,
             };
             let result = match action {
-                Some(submission) => Some(dispatch(&mut attached, submission).await),
+                // Once local delivery begins, finish it and report its receipt.
+                Some(submission)
+                    if matches!(submission.action, Action::SaveRecoveryFile { .. }) =>
+                {
+                    Some(dispatch(&mut attached, submission).await)
+                }
+                Some(submission) => tokio::select! {
+                    biased;
+                    _ = exit.notified() => break,
+                    result = dispatch_command(&mut attached, &mut snapshot, submission) => Some(result),
+                },
                 None => None,
             };
             let refresh = tokio::select! {
                 biased;
-                _ = EXIT.notified() => break,
+                _ = exit.notified() => break,
                 refresh = attached.refresh() => refresh,
             };
+            if refresh.is_err() || attached.generation != snapshot.scope {
+                super::linux_feed::retire(&view);
+            }
             if let Err(error) = refresh {
                 snapshot = disconnected(error);
             } else {
@@ -1547,7 +1622,11 @@ pub(super) mod linux {
                         _ => None,
                     };
                 }
-                let next = project_attached(&mut attached, &view).await;
+                let next = tokio::select! {
+                    biased;
+                    _ = exit.notified() => break,
+                    next = project_attached(&mut attached, &view) => next,
+                };
                 snapshot = merge_reply(snapshot, next, starts_pairing, result);
             }
             if *view.lock().unwrap_or_else(|e| e.into_inner()) != snapshot {
@@ -1560,7 +1639,6 @@ pub(super) mod linux {
         }
         super::linux_feed::retire(&view);
         let _ = attached.exit(|| Ok(()));
-        DONE.store(true, Ordering::Release);
     }
 
     fn merge_reply(
@@ -1572,10 +1650,15 @@ pub(super) mod linux {
         let same = snapshot.scope == next.scope;
         if same {
             next.code = snapshot.code;
-            next.netcheck = snapshot.netcheck;
+            if next.stage == Stage::Ready || next.stage == Stage::Recovery {
+                next.netcheck = snapshot.netcheck;
+            }
             next.provider_acl = snapshot.provider_acl;
             next.conflict_page = snapshot.conflict_page;
-            if result.is_none() {
+            if next.acl_view().selected().is_none() {
+                next.provider_acl = Default::default();
+            }
+            if result.is_none() || matches!(result, Some(Ok(Response::VirtualNetworkAcl { .. }))) {
                 next.message = snapshot.message;
             }
         }
@@ -1592,12 +1675,6 @@ pub(super) mod linux {
             Some(Ok(Response::Invitation { invitation_text })) if next.stage == Stage::Ready => {
                 next.code = invitation_text.as_str().into()
             }
-            Some(Ok(Response::VirtualNetworkAcl { snapshot: rules }))
-                if next.acl_view().selected() == Some(rules.provider) =>
-            {
-                next.provider_acl.rules = Some(rules);
-                next.provider_acl.freshness = super::AclFreshness::Current;
-            }
             Some(Ok(Response::Netcheck { report })) => next.netcheck = NetcheckState::Ready(report),
             Some(Ok(Response::Error { message, .. })) | Some(Err(message)) => {
                 next.message = crate::sanitize_diagnostic_text(&message)
@@ -1608,32 +1685,39 @@ pub(super) mod linux {
     }
 
     async fn standalone(lease: HostLease, mut rx: UnboundedReceiver<Submission>, view: View) {
-        let owner = runtime::standalone_worker(lease.directory().to_owned(), view);
-        let mut clock = tokio::time::interval(Duration::from_millis(150));
-        let mut closing = false;
+        let owner = runtime::standalone_worker(lease.directory().to_owned(), view.clone());
         loop {
             tokio::select! {
                 biased;
-                _ = EXIT.notified() => {
-                    closing = true;
-                    let stage = owner.state.lock().unwrap_or_else(|e|e.into_inner()).stage.clone();
-                    match stage {
-                        Stage::New | Stage::Down | Stage::Unavailable => break,
-                        Stage::Pairing => {let _ = owner.submit(owner.observed_scope(), Action::CancelPair);}
-                        _ => {let _ = owner.submit(owner.observed_scope(), Action::PauseNetwork);}
+                _ = EXIT.notified() => {}
+                action = rx.recv() => {
+                    if let Some(action) = action {
+                        let _ = owner.submit(action.scope, action.action);
+                        continue;
                     }
                 }
-                _ = clock.tick(), if closing => {
-                    let snapshot = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(snapshot.stage, Stage::Down | Stage::New | Stage::Unavailable) { break; }
-                    if snapshot.last_error.is_some() { closing = false; }
+            }
+            let (done, closed) = tokio::sync::oneshot::channel();
+            let _ = owner.submit(owner.observed_scope(), Action::Quit(done));
+            match closed.await {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => {
+                    // The owner published the cleanup failure and now accepts
+                    // only a second, explicit exit. Never infer it from Stage.
+                    if rx.is_closed() {
+                        return;
+                    }
                 }
-                action = rx.recv(), if !closing => {
-                    let Some(action) = action else {break};
-                    if owner.submit(action.scope, action.action).is_err() {break;}
+                Err(_) => {
+                    publish(
+                        &view,
+                        disconnected(io::Error::other("独立节点未确认退出。")),
+                    );
+                    return;
                 }
             }
         }
+        drop(lease);
         DONE.store(true, Ordering::Release);
     }
 
@@ -1646,10 +1730,10 @@ pub(super) mod linux {
             linux_feed::retire(view);
             return next;
         }
-        if let Some((desktop, monitor)) = linux_feed::probe(view).await
+        if let Some((desktop, mount)) = linux_feed::probe(view).await
             && let Ok(session) = companion.notifications(desktop).await
         {
-            linux_feed::attach(view, session, monitor);
+            linux_feed::attach(mount, session);
         }
         // The ordinary daemon projection omits ACLs. Use the same pinned
         // connection and generation as the member-only edit commands.
@@ -1672,6 +1756,7 @@ pub(super) mod linux {
             });
         }
         if companion.view().is_none() {
+            linux_feed::retire(view);
             return disconnected(io::ErrorKind::NotConnected.into());
         }
         next
@@ -1709,23 +1794,17 @@ pub(super) mod linux {
             Phase::Removed => Stage::Removed,
             Phase::RestoringAuthorization => Stage::RestoringAuthorization,
         };
-        let mut devices = Vec::new();
-        if let Some(id) = status.node_id {
-            devices.push(Device {
-                id: id.to_string(),
-                display_name: status.alias.clone(),
-                own: true,
-                administrator: false,
-            });
-        }
-        devices.extend(view.peers.iter().map(|peer| Device {
-            id: peer.node_id.to_string(),
-            display_name: peer.alias.clone(),
-            own: false,
-            administrator: peer.role == MemberRoleDto::Administrator,
-        }));
+        let (devices, requests) = view
+            .membership
+            .as_ref()
+            .map(|membership| {
+                super::backend::membership_rows(&membership.devices, &membership.requests)
+            })
+            .unwrap_or_default();
         Snapshot {
             scope: companion.generation,
+            administrator: view.membership.as_ref().is_some_and(|m| m.administrator),
+            requests,
             notifications: status.notifications.clone(),
             runtime_mode: mode(true),
             service_access_tier: Some(status.access_tier),
@@ -1748,6 +1827,31 @@ pub(super) mod linux {
         }
     }
 
+    async fn dispatch_command(
+        companion: &mut Companion,
+        snapshot: &mut Snapshot,
+        submission: Submission,
+    ) -> Result<Response, String> {
+        if matches!(
+            submission.action,
+            Action::RefreshVirtualNetworkAcl { .. }
+                | Action::SetVirtualIpRule { .. }
+                | Action::SetSubnetRule { .. }
+        ) {
+            super::backend::daemon_acl(companion, snapshot, submission.action)
+                .await
+                .map_err(|error| error.to_string())?;
+            let rules = snapshot
+                .acl_view()
+                .rules()
+                .ok_or("请刷新当前提供者的访问规则。")?;
+            return Ok(Response::VirtualNetworkAcl {
+                snapshot: rules.clone(),
+            });
+        }
+        dispatch(companion, submission).await
+    }
+
     async fn dispatch(
         companion: &mut Companion,
         submission: Submission,
@@ -1768,7 +1872,6 @@ pub(super) mod linux {
             Retry | RefreshVirtualNetwork => Request::Status,
             SubnetConflicts(query) => Request::SubnetConflicts { query },
             RunNetcheck => Request::Netcheck,
-            RefreshVirtualNetworkAcl { provider } => Request::VirtualNetworkAcl { provider },
             PauseNetwork => Request::Down,
             ResumeNetwork => Request::Up,
             SaveAlias(alias) => Request::SetConfig(ConfigEdit::SetAlias { alias }),
@@ -1970,6 +2073,57 @@ pub(super) mod linux {
             reply.await.unwrap().unwrap()
         }
 
+        async fn exit_during_netcheck(socket: &std::path::Path) {
+            use miocube_native::local_frame::{read_raw_frame, write_raw_frame};
+            use miocube_types::host_ipc::LocalApiEnvelope;
+            use tokio::{
+                io::AsyncReadExt,
+                net::{UnixListener, UnixStream},
+            };
+
+            // Relay the real unconfigured snapshot and status preflight, then
+            // hold Netcheck without a response until the companion has exited.
+            let endpoint = socket.with_file_name("delay.sock");
+            let listener = UnixListener::bind(&endpoint).unwrap();
+            let exit = Notify::new();
+            let relay = async {
+                let (mut ui, _) = listener.accept().await.unwrap();
+                let mut daemon = UnixStream::connect(socket).await.unwrap();
+                for _ in 0..2 {
+                    let (kind, frame) = read_raw_frame(&mut ui).await.unwrap();
+                    write_raw_frame(&mut daemon, kind, &frame).await.unwrap();
+                    let (kind, frame) = read_raw_frame(&mut daemon).await.unwrap();
+                    write_raw_frame(&mut ui, kind, &frame).await.unwrap();
+                }
+                let (_, frame) = read_raw_frame(&mut ui).await.unwrap();
+                let envelope: LocalApiEnvelope = serde_json::from_slice(&frame).unwrap();
+                assert!(matches!(envelope.request, Request::Netcheck));
+                exit.notify_one();
+                assert_eq!(ui.read(&mut [0]).await.unwrap(), 0);
+            };
+            let desktop = async {
+                let Launch::Attached(owner) =
+                    Launch::resolve(Some(&endpoint), false).await.unwrap()
+                else {
+                    panic!("expected attached desktop")
+                };
+                let (tx, rx) = unbounded_channel();
+                tx.send(Submission {
+                    scope: owner.generation,
+                    action: Action::RunNetcheck,
+                })
+                .unwrap();
+                run_attached(owner, rx, View::default(), &exit).await;
+                assert!(tx.is_closed());
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(relay, desktop);
+            })
+            .await
+            .expect("exit must not wait for the control timeout");
+            std::fs::remove_file(endpoint).unwrap();
+        }
+
         #[tokio::test]
         async fn attached_creator_exports_locally_and_old_view_cannot_write_after_reconnect() {
             use std::{
@@ -2007,6 +2161,7 @@ pub(super) mod linux {
             };
             let (stop, task) = launch("a");
             wait().await;
+            exit_during_netcheck(&socket).await;
             let Launch::Attached(mut companion) =
                 Launch::resolve(Some(&socket), false).await.unwrap()
             else {
@@ -2086,8 +2241,62 @@ pub(super) mod linux {
                 Response::Ok
             ));
             companion.refresh().await.unwrap();
-            let old = project(&companion);
+            let mut old = project(&companion);
             assert_eq!(old.stage, Stage::Ready);
+            assert!(old.administrator);
+            let own = old.devices.iter().find(|row| row.own).unwrap();
+            assert!(own.administrator);
+            let provider = super::super::virtual_network_key(&own.id).unwrap();
+            let read = Submission {
+                scope: old.scope,
+                action: Action::RefreshVirtualNetworkAcl {
+                    provider: Some(provider),
+                },
+            };
+            dispatch_command(&mut companion, &mut old, read)
+                .await
+                .unwrap();
+            assert!(old.provider_acl.remote.is_none());
+            assert_eq!(old.acl_view().rules().unwrap().provider, provider);
+            old.acl_view().can_save(Some(provider)).unwrap();
+
+            // The creator is the only member. Apply one rule and then hit a
+            // non-member: the independently observed subset must be retained.
+            use miocube_types::virtual_network::{
+                VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
+            };
+            let write = Submission {
+                scope: old.scope,
+                action: Action::SetVirtualIpRule {
+                    provider: Some(provider),
+                    peers: vec![provider, miocube_types::VerifyingKeyId::from_bytes([7; 32])],
+                    selector: VirtualNetworkSelectorDto {
+                        proto: None,
+                        port_start: None,
+                        port_end: None,
+                    },
+                    effect: Some(VirtualNetworkRuleEffect::Deny),
+                },
+            };
+            assert!(
+                dispatch_command(&mut companion, &mut old, write)
+                    .await
+                    .is_err()
+            );
+            old.acl_view().can_save(Some(provider)).unwrap();
+            let (mut observer, _) = discover(Some(&socket)).await.unwrap().unwrap();
+            let Response::VirtualNetworkAcl { snapshot: rules } = observer
+                .call(Request::VirtualNetworkAcl { provider: None })
+                .await
+                .unwrap()
+            else {
+                panic!("expected local ACL")
+            };
+            assert_eq!(old.acl_view().rules(), Some(&rules));
+            assert!(rules.virtual_ip_rules.iter().any(|rule| {
+                rule.peer == provider && rule.effect == VirtualNetworkRuleEffect::Deny
+            }));
+            drop(observer);
             let file = prepare(&mut companion).await;
             let saved = prepare(&mut companion).await;
             let super::super::RecoveryFileOrigin::Uds(saved_origin) = saved.origin else {
@@ -2179,8 +2388,22 @@ pub(super) mod linux {
                 Response::Ok
             ));
             companion.refresh().await.unwrap();
-            let replacement = project(&companion);
+            let mut replacement = project(&companion);
             assert_eq!(replacement.stage, Stage::Ready);
+            let (mut cli, _) = discover(Some(&socket)).await.unwrap().unwrap();
+            for request in [Request::Down, Request::Up] {
+                assert!(matches!(cli.call(request).await.unwrap(), Response::Ok));
+            }
+            companion.refresh().await.unwrap();
+            let restarted = project(&companion);
+            assert_eq!(replacement.devices, restarted.devices);
+            assert_ne!(replacement.scope, restarted.scope);
+            replacement.netcheck = NetcheckState::Running;
+            assert_eq!(
+                merge_reply(replacement.clone(), restarted, false, None).netcheck,
+                NetcheckState::Idle
+            );
+            drop(cli);
             assert!(
                 merge_reply(old, replacement, false, Some(invitation))
                     .code

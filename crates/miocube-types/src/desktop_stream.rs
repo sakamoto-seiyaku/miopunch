@@ -282,6 +282,27 @@ pub enum AudioHostState {
     DisabledByViewer,
 }
 
+/// Playback effects only. A host report never changes the viewer's subscription.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewerAudioEffect {
+    Ignore,
+    Pause,
+    Resume,
+    Unavailable,
+}
+
+impl AudioHostState {
+    pub fn viewer_effect(self, viewer_enabled: bool) -> ViewerAudioEffect {
+        match self {
+            Self::Unavailable => ViewerAudioEffect::Unavailable,
+            Self::DisabledByViewer if viewer_enabled => ViewerAudioEffect::Ignore,
+            Self::DisabledByViewer => ViewerAudioEffect::Pause,
+            _ if viewer_enabled => ViewerAudioEffect::Resume,
+            _ => ViewerAudioEffect::Ignore,
+        }
+    }
+}
+
 /// Reason a host-side resettable audio stream advanced its `audio_epoch`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -615,6 +636,17 @@ pub enum ViewerEvent {
 }
 
 impl ViewerEvent {
+    /// Send this position reliably before advancing the action's barrier.
+    /// Pass None for relative input or an already reliable position.
+    pub fn reliable_pointer_before(&self, absolute: Option<(u16, u16)>) -> Option<Self> {
+        match self {
+            Self::Button { .. } | Self::Wheel { .. } => {
+                absolute.map(|(x, y)| Self::Pointer { x, y })
+            }
+            _ => None,
+        }
+    }
+
     pub fn wheel_units(x: i16, y: i16) -> Self {
         let notch = |units: i16| (i64::from(units) * 65536 / 120) as i32;
         Self::Wheel {
@@ -805,6 +837,39 @@ impl ViewerPrefsPatch {
     }
 }
 
+/// Scoped to one panel, independent of the store's durable revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewerPrefsEditId(u64);
+
+/// Overlay only unsettled field changes on the latest published preferences.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ViewerPrefsEdits {
+    next: u64,
+    pending: Vec<(ViewerPrefsEditId, ViewerPrefsPatch)>,
+}
+
+impl ViewerPrefsEdits {
+    pub fn begin(&mut self, patch: ViewerPrefsPatch) -> ViewerPrefsEditId {
+        let id = ViewerPrefsEditId(self.next);
+        self.next = self.next.wrapping_add(1);
+        self.pending.push((id, patch));
+        id
+    }
+
+    /// Settle on submission rejection, save failure, no-op or success. On
+    /// success publish the store snapshot with the completion, not the draft.
+    pub fn settle(&mut self, id: ViewerPrefsEditId) {
+        self.pending.retain(|(pending, _)| *pending != id);
+    }
+
+    pub fn effective(&self, mut saved: ViewerPrefs) -> ViewerPrefs {
+        for (_, patch) in &self.pending {
+            patch.apply(&mut saved);
+        }
+        saved
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ViewerPhase {
     #[default]
@@ -944,6 +1009,68 @@ mod tests {
             AUDIO_VOLUME_STEPS.map(clamp_audio_volume_percent),
             AUDIO_VOLUME_STEPS
         );
+    }
+
+    #[test]
+    fn late_audio_pause_never_overrides_an_enabled_viewer() {
+        use AudioHostState::*;
+        assert_eq!(
+            DisabledByViewer.viewer_effect(true),
+            ViewerAudioEffect::Ignore
+        );
+        assert_eq!(
+            DisabledByViewer.viewer_effect(false),
+            ViewerAudioEffect::Pause
+        );
+        assert_eq!(
+            LinuxPipeWire.viewer_effect(false),
+            ViewerAudioEffect::Ignore
+        );
+        assert_eq!(LinuxPipeWire.viewer_effect(true), ViewerAudioEffect::Resume);
+        assert_eq!(
+            Unavailable.viewer_effect(true),
+            ViewerAudioEffect::Unavailable
+        );
+    }
+
+    #[test]
+    fn reliable_pointer_precedes_absolute_buttons_and_both_scroll_axes() {
+        let point = Some((11, 42));
+        for action in [
+            ViewerEvent::wheel_units(0, 120),
+            ViewerEvent::wheel_units(-120, 0),
+            ViewerEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+        ] {
+            assert!(!action.is_snapshot());
+            assert_eq!(
+                action.reliable_pointer_before(point),
+                Some(ViewerEvent::Pointer { x: 11, y: 42 })
+            );
+            assert_eq!(action.reliable_pointer_before(None), None);
+        }
+        assert_eq!(ViewerEvent::KeepAlive.reliable_pointer_before(point), None);
+    }
+
+    #[test]
+    fn failed_pref_edit_drops_only_its_own_patch_even_at_the_same_revision() {
+        let mut edits = ViewerPrefsEdits::default();
+        let mut saved = ViewerPrefs::default();
+        let first = edits.begin(ViewerPrefsPatch::Vsync(false));
+        let second = edits.begin(ViewerPrefsPatch::AudioEnabled(false));
+        assert!(!edits.effective(saved).vsync);
+        edits.settle(first);
+        assert!(edits.effective(saved).vsync);
+        assert!(!edits.effective(saved).audio_enabled);
+        let retry = edits.begin(ViewerPrefsPatch::Vsync(false));
+        edits.settle(first);
+        assert!(!edits.effective(saved).vsync);
+        edits.settle(second);
+        saved.vsync = false;
+        edits.settle(retry);
+        assert_eq!(edits.effective(saved), saved);
     }
 
     #[test]

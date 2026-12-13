@@ -7,9 +7,15 @@ pub(crate) use desktop::start_companion;
 pub use desktop::{drain_drawer, drawer_session, submit};
 
 mod model {
-    use miocube_core::notifications::prepare_post;
-    use miocube_types::notifications::*;
-    use std::collections::BTreeMap;
+    use miocube_core::notifications::{NotificationOrigin, prepare_post};
+    use miocube_types::notifications::{
+        NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
+        NotificationHostCommand as Command, NotificationHostEvent as Event, *,
+    };
+    use std::{
+        collections::{BTreeMap, HashMap},
+        time::{Duration, Instant},
+    };
 
     const SETTING_NOT_FOUND: i32 = 0x80070490_u32 as i32;
 
@@ -28,6 +34,12 @@ mod model {
             },
             Ok(_) | Err(_) => Err(Unsupported),
         }
+    }
+
+    // AUMID, creation time and ToastGeneric text cannot establish the
+    // notification class, dismissibility, activity or privacy state.
+    pub(super) fn toast_origin() -> NotificationOrigin {
+        NotificationOrigin::default()
     }
 
     pub(super) fn allowed_app(app: &str) -> bool {
@@ -230,6 +242,211 @@ mod model {
         let action_id = actions.iter().find(|a| a.kind == action.kind())?.action_id;
         Some(NotificationIntent::Act { action_id, action })
     }
+
+    pub(super) struct Activation {
+        pub(super) args: String,
+        pub(super) reply: Option<String>,
+    }
+
+    pub(super) trait ToastPort {
+        fn show(&self, key: &(String, String), body: &str, popup: bool) -> Result<(), Capability>;
+        fn remove(&self, key: &(String, String)) -> bool;
+        fn unregister(&mut self) -> bool;
+    }
+
+    struct Card {
+        item: NotificationFeedItemDto,
+        nonce: Option<String>,
+        presented: bool,
+        expires: Instant,
+        actions_until: Instant,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Presenter {
+        pub(super) toasts: Option<Box<dyn ToastPort>>,
+        cards: HashMap<(String, String), Card>,
+        incomplete: bool,
+    }
+
+    impl Presenter {
+        // Invalidate activation keys before entering COM. Keep failures
+        // across Configure/lock edges until this lane is finally stopped.
+        pub(super) fn retire(&mut self) {
+            self.remove(|_| true);
+            if let Some(mut port) = self.toasts.take() {
+                self.incomplete |= !port.unregister();
+            }
+        }
+
+        pub(super) fn stop(self, lane: &crate::windows_service::collab_bridge::NotificationLane) {
+            lane.stop();
+            self.finish(|| lane.confirm_cleared());
+        }
+
+        pub(super) fn finish(mut self, cleared: impl FnOnce()) {
+            self.retire();
+            if !self.incomplete {
+                cleared();
+            }
+        }
+
+        fn remove(&mut self, matches: impl Fn(&NotificationFeedItemDto) -> bool) {
+            self.cards.retain(|key, card| {
+                if !matches(&card.item) {
+                    return true;
+                }
+                card.nonce = None;
+                if card.presented {
+                    self.incomplete |= !self.toasts.as_ref().is_some_and(|port| port.remove(key));
+                }
+                false
+            });
+        }
+
+        pub(super) fn apply(&mut self, command: &Command) -> bool {
+            match command {
+                Command::Show { item, popup, .. } => {
+                    let key = tag_group(item);
+                    let replace = self.cards.get(&key).is_some_and(|c| c.presented);
+                    let nonce = format!("{:032x}", rand::random::<u128>());
+                    let now = Instant::now();
+                    let mut card = Card {
+                        item: item.clone(),
+                        nonce: None,
+                        presented: false,
+                        expires: now + Duration::from_millis(item.remaining_ms.into()),
+                        actions_until: now + Duration::from_millis(item.action_remaining_ms.into()),
+                    };
+                    let mut ok = true;
+                    if let Some(toasts) = &self.toasts
+                        && (*popup || replace)
+                    {
+                        ok = toasts
+                            .show(&key, &xml(&nonce, &item.card.actions), *popup)
+                            .is_ok();
+                        if ok {
+                            card.nonce = Some(nonce);
+                            card.presented = true;
+                        } else {
+                            self.incomplete |= !toasts.remove(&key);
+                        }
+                    }
+                    self.cards.insert(key, card);
+                    return ok;
+                }
+                Command::Hide {
+                    origin_device_id,
+                    epoch,
+                    item_id,
+                    ..
+                } => self.remove(|item| {
+                    item.origin_device_id == *origin_device_id
+                        && item.epoch == *epoch
+                        && item.card.item_id == *item_id
+                }),
+                Command::ClearScope {
+                    origin_device_id,
+                    epoch,
+                    ..
+                } => self.remove(|item| {
+                    item.origin_device_id == *origin_device_id && item.epoch == *epoch
+                }),
+                Command::Pending {
+                    origin_device_id,
+                    epoch,
+                    item_id,
+                    revision,
+                    ..
+                } => {
+                    for card in self.cards.values_mut() {
+                        if card.item.origin_device_id == *origin_device_id
+                            && card.item.epoch == *epoch
+                            && card.item.card.item_id == *item_id
+                            && card.item.card.revision == *revision
+                        {
+                            card.nonce = None;
+                        }
+                    }
+                }
+                _ => (),
+            }
+            true
+        }
+
+        pub(super) fn expired(&self, session: NotificationCounter, now: Instant) -> Vec<Command> {
+            self.cards
+                .values()
+                .filter(|card| card.expires <= now)
+                .map(|card| Command::Hide {
+                    user_session: session,
+                    origin_device_id: card.item.origin_device_id,
+                    epoch: card.item.epoch,
+                    item_id: card.item.card.item_id,
+                })
+                .collect()
+        }
+
+        pub(super) fn activate(
+            &mut self,
+            user_session: NotificationCounter,
+            activation: Activation,
+        ) -> Option<Event> {
+            let (verb, nonce) = activation.args.split_once(':')?;
+            let card = self
+                .cards
+                .values_mut()
+                .find(|c| c.nonce.as_deref() == Some(nonce))?;
+            if Instant::now() >= card.expires {
+                return None;
+            }
+            let item = &card.item;
+            let intent = intent(verb, activation.reply, &item.card.actions)?;
+            if matches!(intent, NotificationIntent::Act { .. })
+                && Instant::now() >= card.actions_until
+            {
+                return None;
+            }
+            card.nonce = None;
+            Some(Event::Intent {
+                user_session,
+                origin_device_id: item.origin_device_id,
+                epoch: item.epoch,
+                item_id: item.card.item_id,
+                revision: item.card.revision,
+                intent,
+            })
+        }
+    }
+
+    pub(super) struct PendingInvocation {
+        pub(super) key: NotificationInvocation,
+        pub(super) deadline: Instant,
+        pub(super) sent: Instant,
+    }
+
+    impl PendingInvocation {
+        pub(super) fn permit(
+            self,
+            decision: NotificationInvocationDecision,
+        ) -> Result<Instant, Outcome> {
+            use NotificationInvocationDecision::*;
+            match decision {
+                Denied => Err(Outcome::Denied),
+                Stale => Err(Outcome::Stale),
+                Allowed { remaining_ms } => {
+                    // Charge the full round trip; neither queue can extend
+                    // the right handed to the original Invoke.
+                    let deadline = self
+                        .deadline
+                        .min(self.sent + Duration::from_millis(remaining_ms.get().into()));
+                    (Instant::now() < deadline)
+                        .then_some(deadline)
+                        .ok_or(Outcome::Stale)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -244,7 +461,6 @@ mod desktop {
         NotificationHostCommand as Command, NotificationHostEvent as Event, *,
     };
     use std::{
-        collections::HashMap,
         ffi::c_void,
         ptr,
         sync::{
@@ -499,10 +715,6 @@ mod desktop {
         Ok(())
     }
 
-    struct Activation {
-        args: String,
-        reply: Option<String>,
-    }
     #[repr(C)]
     struct UserInput {
         key: PCWSTR,
@@ -592,7 +804,7 @@ mod desktop {
         notifier: Notifier,
         history: History,
         factory: ToastFactory,
-        cookie: u32,
+        cookie: Option<u32>,
     }
 
     fn toast_diagnostic(stage: &'static str, hr: HRESULT) {
@@ -705,10 +917,12 @@ mod desktop {
                 notifier,
                 history,
                 factory,
-                cookie,
+                cookie: Some(cookie),
             })
         }
+    }
 
+    impl ToastPort for Toasts {
         fn show(&self, key: &(String, String), body: &str, popup: bool) -> Result<(), Capability> {
             unsafe {
                 let object: IUnknown = toast_object("show.activate", |out| {
@@ -756,13 +970,22 @@ mod desktop {
             };
             toast_step("remove.history", hr.ok()).is_ok()
         }
+
+        fn unregister(&mut self) -> bool {
+            let Some(cookie) = self.cookie else {
+                return true;
+            };
+            if unsafe { CoRevokeClassObject(cookie) }.is_err() {
+                return false;
+            }
+            self.cookie = None;
+            true
+        }
     }
 
     impl Drop for Toasts {
         fn drop(&mut self) {
-            unsafe {
-                let _ = CoRevokeClassObject(self.cookie);
-            }
+            self.unregister();
         }
     }
 
@@ -780,6 +1003,10 @@ mod desktop {
     }
 
     fn extract(row: &UserNotification) -> Option<NotificationPostDto> {
+        let origin = toast_origin();
+        if !origin.eligible() {
+            return None;
+        }
         let app = get(row, row.vtable().app)?;
         let app_id = string(&app, app.vtable().app_id)?;
         if !allowed_app(&app_id) {
@@ -812,25 +1039,14 @@ mod desktop {
             lines.push(line);
         }
         let title = lines.remove(0);
-        if title.trim().is_empty() {
-            return None;
-        }
         miocube_core::notifications::prepare_post(
-            NotificationPostDto {
-                lifetime: NotificationCounter(1),
-                revision: NotificationCounter(1),
+            crate::native_notifications::desktop_post(
+                origin,
                 app_id,
                 app_name,
-                title: Some(title),
-                preview: (!lines.is_empty()).then(|| lines.join(" ")),
-                source: NotificationSourceKind::Ordinary,
-                ongoing: false,
-                foreground_service: false,
-                clearable: true,
-                private_or_hidden: false,
-                sensitive: false,
-                single_remote_input: false,
-            },
+                title,
+                (!lines.is_empty()).then(|| lines.join(" ")),
+            )?,
             &NotificationPreferencesDto {
                 enabled: true,
                 ..Default::default()
@@ -960,7 +1176,7 @@ mod desktop {
             if created(&row) != Some(time) || &live != value {
                 return Outcome::Stale;
             }
-            if !permitted() || self.allowed().is_err() {
+            if self.allowed().is_err() || !permitted() {
                 return Outcome::Denied;
             }
             if unsafe { (self.vtable().remove)(self.as_raw(), id) }.is_ok() {
@@ -1176,138 +1392,6 @@ mod desktop {
         })
     }
 
-    struct Card {
-        item: NotificationFeedItemDto,
-        nonce: Option<String>,
-        presented: bool,
-        expires: Instant,
-        actions_until: Instant,
-    }
-
-    #[derive(Default)]
-    struct Presenter {
-        toasts: Option<Toasts>,
-        cards: HashMap<(String, String), Card>,
-        cleanup_failed: bool,
-    }
-
-    impl Presenter {
-        fn remove(&mut self, matches: impl Fn(&NotificationFeedItemDto) -> bool) {
-            self.cards.retain(|key, card| {
-                if !matches(&card.item) {
-                    return true;
-                }
-                if card.presented
-                    && let Some(toasts) = &self.toasts
-                {
-                    self.cleanup_failed |= !toasts.remove(key);
-                }
-                false
-            });
-        }
-
-        fn apply(&mut self, command: &Command) -> bool {
-            match command {
-                Command::Show { item, popup, .. } => {
-                    let key = tag_group(item);
-                    let replace = self.cards.get(&key).is_some_and(|c| c.presented);
-                    let nonce = format!("{:032x}", rand::random::<u128>());
-                    let now = Instant::now();
-                    let mut card = Card {
-                        item: item.clone(),
-                        nonce: None,
-                        presented: false,
-                        expires: now + Duration::from_millis(item.remaining_ms.into()),
-                        actions_until: now + Duration::from_millis(item.action_remaining_ms.into()),
-                    };
-                    let mut ok = true;
-                    if let Some(toasts) = &self.toasts
-                        && (*popup || replace)
-                    {
-                        ok = toasts
-                            .show(&key, &xml(&nonce, &item.card.actions), *popup)
-                            .is_ok();
-                        if ok {
-                            card.nonce = Some(nonce);
-                            card.presented = true;
-                        } else if replace {
-                            self.cleanup_failed |= !toasts.remove(&key);
-                        }
-                    }
-                    self.cards.insert(key, card);
-                    return ok;
-                }
-                Command::Hide {
-                    origin_device_id,
-                    epoch,
-                    item_id,
-                    ..
-                } => self.remove(|item| {
-                    item.origin_device_id == *origin_device_id
-                        && item.epoch == *epoch
-                        && item.card.item_id == *item_id
-                }),
-                Command::ClearScope {
-                    origin_device_id,
-                    epoch,
-                    ..
-                } => self.remove(|item| {
-                    item.origin_device_id == *origin_device_id && item.epoch == *epoch
-                }),
-                Command::Pending {
-                    origin_device_id,
-                    epoch,
-                    item_id,
-                    revision,
-                    ..
-                } => {
-                    for card in self.cards.values_mut() {
-                        if card.item.origin_device_id == *origin_device_id
-                            && card.item.epoch == *epoch
-                            && card.item.card.item_id == *item_id
-                            && card.item.card.revision == *revision
-                        {
-                            card.nonce = None;
-                        }
-                    }
-                }
-                _ => (),
-            }
-            true
-        }
-
-        fn activate(
-            &mut self,
-            user_session: NotificationCounter,
-            activation: Activation,
-        ) -> Option<Event> {
-            let (verb, nonce) = activation.args.split_once(':')?;
-            let card = self
-                .cards
-                .values_mut()
-                .find(|c| c.nonce.as_deref() == Some(nonce))?;
-            if Instant::now() >= card.expires {
-                return None;
-            }
-            let item = &card.item;
-            let intent = intent(verb, activation.reply, &item.card.actions)?;
-            if matches!(intent, NotificationIntent::Act { .. })
-                && Instant::now() >= card.actions_until
-            {
-                return None;
-            }
-            card.nonce = None;
-            Some(Event::Intent {
-                user_session,
-                origin_device_id: item.origin_device_id,
-                epoch: item.epoch,
-                item_id: item.card.item_id,
-                revision: item.card.revision,
-                intent,
-            })
-        }
-    }
-
     #[derive(Default)]
     struct Capture {
         listener: Option<Listener>,
@@ -1342,9 +1426,11 @@ mod desktop {
 
     struct Companion {
         lane: Arc<NotificationLane>,
+        cancel: CancellationToken,
         console: u32,
         session: Option<NotificationCounter>,
         presenter: Presenter,
+        invocations: Vec<PendingInvocation>,
         capture: Capture,
         enabled: bool,
         status: Capability,
@@ -1358,15 +1444,24 @@ mod desktop {
             self.lane.send_at(self.generation, frame)
         }
 
-        fn retire(&mut self) {
+        fn detach(&mut self) {
             *DRAWER.lock().unwrap() = None;
             self.online = false;
             if let Some(user_session) = self.session.take() {
                 self.send(Frame::Event(Event::Lost { user_session }));
             }
             self.capture = Capture::default();
-            self.presenter.remove(|_| true);
-            self.presenter.toasts = None;
+            self.invocations.clear();
+        }
+
+        fn retire(&mut self) {
+            self.detach();
+            self.presenter.retire();
+        }
+
+        fn finish(mut self) {
+            self.detach();
+            self.presenter.stop(&self.lane);
         }
 
         fn advertise(&self) {
@@ -1377,7 +1472,7 @@ mod desktop {
         }
 
         fn sample(&mut self) {
-            if !self.enabled {
+            if !self.enabled || !toast_origin().eligible() {
                 return;
             }
             let result = self.capture.advance();
@@ -1428,34 +1523,78 @@ mod desktop {
                     item.card.actions.clear();
                 }
             }
-            if let Command::Invoke {
+            if let Command::Invoke { remaining_ms, .. } = &command {
+                let Some(
+                    event @ Event::CheckInvocation {
+                        invocation,
+                        user_session,
+                    },
+                ) = command.invocation_check()
+                else {
+                    return;
+                };
+                let sent = Instant::now();
+                self.invocations.retain(|p| p.deadline > sent);
+                let deadline = received + Duration::from_millis((*remaining_ms).into());
+                if deadline <= sent {
+                    self.send(Frame::Event(Event::Outcome {
+                        user_session,
+                        epoch: invocation.epoch,
+                        request_id: invocation.request_id,
+                        outcome: Outcome::Stale,
+                    }));
+                    return;
+                }
+                if self.invocations.len() < miocube_core::notifications::MAX_RECORDS
+                    && !self.invocations.iter().any(|p| p.key == invocation)
+                    && self.send(Frame::Event(event))
+                {
+                    self.invocations.push(PendingInvocation {
+                        key: invocation,
+                        sent,
+                        deadline,
+                    });
+                }
+                return;
+            }
+            if let Command::InvocationChecked {
                 user_session,
-                epoch,
-                request_id,
-                lifetime,
-                revision,
-                action,
-                remaining_ms,
-                ..
+                invocation,
+                decision,
             } = command
             {
-                let outcome = match (&self.capture.listener, action) {
-                    (Some(listener), NotificationAction::Dismiss)
-                        if self.enabled && self.status == Capability::Ready =>
-                    {
-                        listener.dismiss(&self.capture.diff, lifetime, revision, || {
-                            !self.lane.stopped.is_cancelled()
-                                && self.lane.generation() == self.generation
-                                && unlocked(self.console)
-                                && received.elapsed() < Duration::from_millis(remaining_ms.into())
-                        })
-                    }
-                    _ => Outcome::Unsupported,
+                if self.session != Some(user_session) {
+                    return;
+                }
+                let Some(index) = self.invocations.iter().position(|p| p.key == invocation) else {
+                    return;
+                };
+                let outcome = match self.invocations.swap_remove(index).permit(decision) {
+                    Err(outcome) => outcome,
+                    Ok(deadline) => match (&self.capture.listener, invocation.kind) {
+                        (Some(listener), NotificationActionKind::Dismiss)
+                            if self.enabled && self.status == Capability::Ready =>
+                        {
+                            listener.dismiss(
+                                &self.capture.diff,
+                                invocation.lifetime,
+                                invocation.revision,
+                                || {
+                                    !self.cancel.is_cancelled()
+                                        && !self.lane.stopped.is_cancelled()
+                                        && self.lane.generation() == self.generation
+                                        && unlocked(self.console)
+                                        && Instant::now() < deadline
+                                },
+                            )
+                        }
+                        _ => Outcome::Unsupported,
+                    },
                 };
                 self.send(Frame::Event(Event::Outcome {
                     user_session,
-                    epoch,
-                    request_id,
+                    epoch: invocation.epoch,
+                    request_id: invocation.request_id,
                     outcome,
                 }));
                 return;
@@ -1471,23 +1610,29 @@ mod desktop {
     }
 
     impl Companion {
-        fn run(&mut self, cancel: CancellationToken, watch: Watch) {
+        fn run(&mut self, watch: Watch) {
             let Some(mut incoming) = self.lane.take_receiver() else {
                 return;
             };
             let (tx, rx) = sync_channel(16);
-            while !cancel.is_cancelled() && !self.lane.stopped.is_cancelled() {
+            while !self.cancel.is_cancelled() && !self.lane.stopped.is_cancelled() {
                 let active = watch.active(self.console);
                 if !active && self.online {
                     self.retire();
                 }
                 while let Ok((generation, received, frame)) = incoming.try_recv() {
-                    if self.lane.stopped.is_cancelled() || cancel.is_cancelled() {
+                    if self.lane.stopped.is_cancelled() || self.cancel.is_cancelled() {
                         return;
                     }
                     if generation != self.lane.generation() {
                         continue;
                     }
+                    let user = match &frame {
+                        Frame::Command(Command::InvocationChecked { user_session, .. }) => {
+                            Some(*user_session)
+                        }
+                        _ => frame.session(),
+                    };
                     match frame {
                         Frame::Configure { enabled } => {
                             self.retire();
@@ -1508,7 +1653,7 @@ mod desktop {
                         Frame::Start { user_session } => {
                             self.send(Frame::Event(Event::Lost { user_session }));
                         }
-                        Frame::Command(_) if frame.session() != self.session => (),
+                        Frame::Command(_) if user.is_none() || user != self.session => (),
                         Frame::Command(command) if self.online && unlocked(self.console) => {
                             self.command(command, received);
                         }
@@ -1521,12 +1666,12 @@ mod desktop {
                         self.online = true;
                         self.popup = match Toasts::open(tx.clone()) {
                             Ok(toasts) => {
-                                self.presenter.toasts = Some(toasts);
+                                self.presenter.toasts = Some(Box::new(toasts));
                                 Capability::Ready
                             }
                             Err(state) => state,
                         };
-                        self.status = if self.enabled && packaged() {
+                        self.status = if self.enabled && toast_origin().eligible() && packaged() {
                             Capability::PermissionRequired
                         } else {
                             Capability::Unsupported
@@ -1535,24 +1680,15 @@ mod desktop {
                     }
                     if let Some(session) = self.session {
                         self.sample();
+                        if self.session != Some(session) {
+                            continue;
+                        }
                         let now = Instant::now();
-                        let expired: Vec<_> = self
-                            .presenter
-                            .cards
-                            .values()
-                            .filter(|card| card.expires <= now)
-                            .map(|card| Command::Hide {
-                                user_session: session,
-                                origin_device_id: card.item.origin_device_id,
-                                epoch: card.item.epoch,
-                                item_id: card.item.card.item_id,
-                            })
-                            .collect();
-                        for hide in expired {
+                        for hide in self.presenter.expired(session, now) {
                             self.command(hide, now);
                         }
                         while let Ok(activation) = rx.try_recv() {
-                            if cancel.is_cancelled() || self.lane.stopped.is_cancelled() {
+                            if self.cancel.is_cancelled() || self.lane.stopped.is_cancelled() {
                                 return;
                             }
                             if !unlocked(self.console) {
@@ -1591,15 +1727,16 @@ mod desktop {
                     || lane.stopped.is_cancelled()
                     || unsafe { RoInitialize(1) }.is_err()
                 {
-                    lane.stop();
-                    lane.confirm_cleared();
+                    Presenter::default().stop(&lane);
                     return;
                 }
                 let mut companion = Companion {
-                    lane: lane.clone(),
+                    lane,
+                    cancel,
                     console,
                     session: None,
                     presenter: Presenter::default(),
+                    invocations: Vec::new(),
                     capture: Capture::default(),
                     enabled: false,
                     status: Capability::Unsupported,
@@ -1608,21 +1745,15 @@ mod desktop {
                     generation: 0,
                 };
                 if let Some(watch) = Watch::register() {
-                    companion.run(cancel, watch);
+                    companion.run(watch);
                 }
-                companion.retire();
-                lane.stop();
-                if !companion.presenter.cleanup_failed {
-                    lane.confirm_cleared();
-                }
-                drop(companion);
+                companion.finish();
                 unsafe {
                     RoUninitialize();
                 }
             });
         if started.is_err() {
-            lane.stop();
-            lane.confirm_cleared();
+            Presenter::default().stop(&lane);
         }
     }
 }
@@ -1631,6 +1762,7 @@ mod desktop {
 mod tests {
     use super::model::*;
     use miocube_types::{NodeId, notifications::*};
+    use std::{cell::RefCell, rc::Rc};
 
     #[test]
     fn toast_setting_is_authoritative_unless_not_found() {
@@ -1730,6 +1862,211 @@ mod tests {
             diff.update(session, Snapshot::new()).as_slice(),
             [Remove { .. }]
         ));
+    }
+
+    #[test]
+    fn text_binding_is_not_origin_evidence() {
+        use miocube_core::notifications::NotificationOrigin;
+        let known = NotificationOrigin {
+            source: Some(NotificationSourceKind::Ordinary),
+            ongoing: Some(false),
+            foreground_service: Some(false),
+            clearable: Some(true),
+            private_or_hidden: Some(false),
+        };
+        let capture = |origin| {
+            crate::native_notifications::desktop_post(
+                origin,
+                "chat".into(),
+                "Chat".into(),
+                "hello".into(),
+                None,
+            )
+        };
+        assert!(capture(toast_origin()).is_none());
+        assert!(
+            capture(NotificationOrigin {
+                clearable: None,
+                ..known
+            })
+            .is_none()
+        );
+        let mut diff = Diff::default();
+        let user = NotificationCounter(3);
+        diff.update(user, Snapshot::new());
+        assert_eq!(
+            diff.update(user, [(1, (5, capture(known)))].into()).len(),
+            1
+        );
+        let private = capture(NotificationOrigin {
+            private_or_hidden: Some(true),
+            ..known
+        });
+        let effects = diff.update(user, [(1, (5, private))].into());
+        assert!(
+            matches!(effects.as_slice(), [NotificationHostEvent::Post { post, .. }]
+            if post.title.is_none() && post.source == NotificationSourceKind::Unknown)
+        );
+    }
+
+    #[test]
+    fn checked_invocation_cannot_restart_either_deadline() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let pending = |sent, deadline| PendingInvocation {
+            key: NotificationInvocation {
+                recipient_device_id: NodeId::from_bytes([1; 32]),
+                epoch: NotificationId([2; 16]),
+                item_id: NotificationId([3; 16]),
+                lifetime: NotificationCounter(1),
+                revision: NotificationCounter(1),
+                action_id: NotificationId([4; 16]),
+                kind: NotificationActionKind::Dismiss,
+                request_id: NotificationId([5; 16]),
+            },
+            sent,
+            deadline,
+        };
+        let grant = NotificationInvocationDecision::Allowed {
+            remaining_ms: std::num::NonZeroU32::new(5000).unwrap(),
+        };
+        let future = now + Duration::from_secs(2);
+        let live = pending(now, future);
+        assert_eq!(live.key.kind, NotificationActionKind::Dismiss);
+        assert_eq!(live.permit(grant), Ok(future));
+        assert_eq!(
+            pending(now, now).permit(grant),
+            Err(NotificationActionOutcomeDto::Stale)
+        );
+        assert_eq!(
+            pending(now - Duration::from_secs(6), future).permit(grant),
+            Err(NotificationActionOutcomeDto::Stale)
+        );
+    }
+
+    struct Port {
+        launch: Rc<RefCell<String>>,
+        removed: bool,
+        unregistered: bool,
+    }
+
+    impl ToastPort for Port {
+        fn show(
+            &self,
+            _: &(String, String),
+            body: &str,
+            _: bool,
+        ) -> Result<(), NotificationCapabilityState> {
+            *self.launch.borrow_mut() = body.split('"').nth(1).unwrap().to_owned();
+            Ok(())
+        }
+
+        fn remove(&self, _: &(String, String)) -> bool {
+            self.removed
+        }
+
+        fn unregister(&mut self) -> bool {
+            self.unregistered
+        }
+    }
+
+    fn popup_command(user: NotificationCounter) -> NotificationHostCommand {
+        NotificationHostCommand::Show {
+            user_session: user,
+            popup: true,
+            item: NotificationFeedItemDto {
+                origin_device_id: NodeId::from_bytes([2; 32]),
+                epoch: NotificationId([3; 16]),
+                card: NotificationCardDto {
+                    item_id: NotificationId([4; 16]),
+                    revision: NotificationCounter(1),
+                    app_name: "App".into(),
+                    title: None,
+                    preview: None,
+                    actions: vec![],
+                },
+                remaining_ms: 30000,
+                action_remaining_ms: 0,
+            },
+        }
+    }
+
+    // On non-Windows the real Conn #3 harness includes this module.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn lane_stop_waits_for_the_toast_owner_and_keeps_clipboard_live() {
+        use super::super::{
+            CAP_CLIPBOARD_V1, CancellationToken, CollabHub, CountingSubsystem,
+            connect_collab_with_caps, publish_clipboard_baseline,
+        };
+        use crate::windows_service::collab_proto::CAP_NOTIFICATIONS_V1;
+        use std::{sync::Arc, time::Duration};
+        for removed in [false, true] {
+            let hub = Arc::new(CollabHub::new());
+            hub.register_handler(CountingSubsystem::new());
+            let cancel = CancellationToken::new();
+            let (client, _inbox, server) = connect_collab_with_caps(
+                hub.clone(),
+                cancel.clone(),
+                vec![CAP_NOTIFICATIONS_V1.into(), CAP_CLIPBOARD_V1.into()],
+            )
+            .await;
+            let remote = client.conn().notification_lane().unwrap();
+            let mut presenter = Presenter::default();
+            presenter.toasts = Some(Box::new(Port {
+                launch: Rc::default(),
+                removed,
+                unregistered: true,
+            }));
+            assert!(presenter.apply(&popup_command(NotificationCounter(7))));
+            let lane = hub.set_notifications_suspended(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), remote.stopped.cancelled())
+                .await
+                .unwrap();
+            presenter.stop(&remote);
+            publish_clipboard_baseline(&hub, &client, 1).await;
+            assert_eq!(lane.wait_cleared().await.is_ok(), removed);
+            cancel.cancel();
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn retire_invalidates_callbacks_and_only_confirms_complete_cleanup() {
+        let user = NotificationCounter(7);
+        let command = popup_command(user);
+        for (removed, unregistered) in [(true, true), (true, false), (false, true)] {
+            let launch = Rc::new(RefCell::new(String::new()));
+            let mut presenter = Presenter::default();
+            presenter.toasts = Some(Box::new(Port {
+                launch: launch.clone(),
+                removed,
+                unregistered,
+            }));
+            assert!(presenter.apply(&command));
+            let old = launch.borrow().clone();
+            assert!(old.starts_with("click:"));
+            presenter.retire();
+            presenter.toasts = Some(Box::new(Port {
+                launch: launch.clone(),
+                removed: true,
+                unregistered: true,
+            }));
+            assert!(presenter.apply(&command));
+            assert!(
+                presenter
+                    .expired(user, std::time::Instant::now())
+                    .is_empty()
+            );
+            let click = |args| Activation { args, reply: None };
+            assert!(presenter.activate(user, click(old)).is_none());
+            let current = launch.borrow().clone();
+            assert!(presenter.activate(user, click(current.clone())).is_some());
+            assert!(presenter.activate(user, click(current)).is_none());
+            let mut cleared = false;
+            presenter.finish(|| cleared = true);
+            assert_eq!(cleared, removed && unregistered);
+        }
     }
 
     #[test]

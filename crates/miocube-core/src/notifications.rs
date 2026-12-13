@@ -454,6 +454,27 @@ pub fn preview_allowed(
         }
 }
 
+/// Platform observations before constructing a private Post. Absent facts
+/// never imply an ordinary, public, dismissible notification.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotificationOrigin {
+    pub source: Option<NotificationSourceKind>,
+    pub ongoing: Option<bool>,
+    pub foreground_service: Option<bool>,
+    pub clearable: Option<bool>,
+    pub private_or_hidden: Option<bool>,
+}
+
+impl NotificationOrigin {
+    pub fn eligible(self) -> bool {
+        self.source == Some(NotificationSourceKind::Ordinary)
+            && self.ongoing == Some(false)
+            && self.foreground_service == Some(false)
+            && self.clearable == Some(true)
+            && self.private_or_hidden == Some(false)
+    }
+}
+
 /// Apply once before crossing a private IPC boundary and again at fan-out.
 /// A rejected update must be reported as a removal, not silently forgotten.
 pub fn prepare_post(
@@ -462,12 +483,15 @@ pub fn prepare_post(
     source_unlocked: bool,
     recipient_unlocked: bool,
 ) -> Option<NotificationPostDto> {
+    let origin = NotificationOrigin {
+        source: Some(post.source),
+        ongoing: Some(post.ongoing),
+        foreground_service: Some(post.foreground_service),
+        clearable: Some(post.clearable),
+        private_or_hidden: Some(post.private_or_hidden),
+    };
     if !preferences.enabled
-        || post.source != NotificationSourceKind::Ordinary
-        || post.ongoing
-        || post.foreground_service
-        || !post.clearable
-        || post.private_or_hidden
+        || !origin.eligible()
         || post.lifetime.0 == 0
         || post.revision.0 == 0
         || !clean(&post.app_id, 256)
@@ -527,11 +551,12 @@ pub struct NotificationScope {
 }
 
 /// Verified local facts. Never deserialize this from a peer or a UI request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct NotificationAccess {
     pub(crate) network: NetworkId,
     pub(crate) local: NodeId,
     pub(crate) scope: NotificationScope,
+    pub(crate) preferences: NotificationPreferencesDto,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -555,7 +580,6 @@ pub enum NotificationInput {
     Open {
         scope: NotificationScope,
         access: NotificationAccess,
-        preferences: NotificationPreferencesDto,
     },
     Revoke {
         scope: NotificationScope,
@@ -617,6 +641,124 @@ pub enum NotificationEffect {
 
 type Effects = Vec<NotificationEffect>;
 
+struct Receipt {
+    peer: NodeId,
+    epoch: NotificationId,
+    item_id: NotificationId,
+    revision: NotificationCounter,
+    request_id: NotificationId,
+    delivered: bool,
+    outcome: Option<NotificationActionOutcomeDto>,
+}
+
+/// Private feed buffer for one authenticated user generation. Drop it on
+/// detach or user change. Scope clears retire cards, not unread results.
+pub struct NotificationReceipts {
+    user_session: NotificationCounter,
+    requests: Vec<Receipt>,
+}
+
+impl NotificationReceipts {
+    pub fn new(user_session: NotificationCounter) -> Self {
+        Self {
+            user_session,
+            requests: Vec::new(),
+        }
+    }
+
+    /// Observe Pending, Result and ClearScope in bridge order. A false
+    /// return signals backpressure: drain the feed before retrying Pending.
+    pub fn observe(&mut self, command: &NotificationHostCommand) -> bool {
+        use NotificationHostCommand::*;
+        match command {
+            Pending {
+                user_session,
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            } if *user_session == self.user_session => {
+                if self.requests.iter().any(|r| {
+                    (r.peer, r.epoch, r.request_id) == (*origin_device_id, *epoch, *request_id)
+                }) {
+                    return true;
+                }
+                if self.requests.len() == MAX_RECORDS {
+                    return false;
+                }
+                self.requests.push(Receipt {
+                    peer: *origin_device_id,
+                    epoch: *epoch,
+                    item_id: *item_id,
+                    revision: *revision,
+                    request_id: *request_id,
+                    delivered: false,
+                    outcome: None,
+                });
+            }
+            Result {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+            } if *user_session == self.user_session => {
+                if let Some(receipt) = self.requests.iter_mut().find(|r| {
+                    (r.peer, r.epoch, r.request_id) == (*origin_device_id, *epoch, *request_id)
+                }) {
+                    receipt.outcome.get_or_insert(*outcome);
+                }
+            }
+            ClearScope {
+                user_session,
+                origin_device_id,
+                epoch,
+            } if *user_session == self.user_session => {
+                for receipt in &mut self.requests {
+                    if receipt.peer == *origin_device_id && receipt.epoch == *epoch {
+                        receipt
+                            .outcome
+                            .get_or_insert(NotificationActionOutcomeDto::Unknown);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn drain(&mut self) -> Vec<NotificationHostCommand> {
+        let user_session = self.user_session;
+        let mut commands = Vec::new();
+        self.requests.retain_mut(|receipt| {
+            if !receipt.delivered {
+                commands.push(NotificationHostCommand::Pending {
+                    user_session,
+                    origin_device_id: receipt.peer,
+                    epoch: receipt.epoch,
+                    item_id: receipt.item_id,
+                    revision: receipt.revision,
+                    request_id: receipt.request_id,
+                });
+                receipt.delivered = true;
+            }
+            if let Some(outcome) = receipt.outcome {
+                commands.push(NotificationHostCommand::Result {
+                    user_session,
+                    origin_device_id: receipt.peer,
+                    epoch: receipt.epoch,
+                    request_id: receipt.request_id,
+                    outcome,
+                });
+                return false;
+            }
+            true
+        });
+        commands
+    }
+}
+
 struct IdSource {
     secret: [u8; 32],
     counter: u128,
@@ -671,8 +813,16 @@ impl Card {
     }
 }
 
+struct InvocationToken {
+    action_id: NotificationId,
+    item_id: NotificationId,
+    revision: NotificationCounter,
+    checked: bool,
+}
+
 struct Request {
     id: NotificationId,
+    token: Option<InvocationToken>,
     lifetime: NotificationCounter,
     kind: NotificationActionKind,
     deadline: u64,
@@ -682,6 +832,9 @@ struct Request {
 struct Subscription {
     scope: NotificationScope,
     prefs: NotificationPreferencesDto,
+    // Preserve the local choices even if the subscriber negotiated stricter values.
+    local_choices: (NotificationPreviewPolicy, bool, bool),
+    writing: bool,
     phase: Phase,
     nonce: NotificationId,
     epoch: Option<NotificationId>,
@@ -714,15 +867,23 @@ const _: () = {
     assert!(MAX_SUBSCRIPTIONS * MAX_SUBSCRIPTION_BYTES <= MAX_NODE_BYTES);
 };
 
-fn valid_preferences(prefs: &NotificationPreferencesDto) -> bool {
+pub(crate) fn valid_preferences(prefs: &NotificationPreferencesDto) -> bool {
     let allowed = prefs.app_allowlist.as_deref().unwrap_or_default();
-    if !prefs.enabled || prefs.app_blocklist.len().saturating_add(allowed.len()) > MAX_FILTERS {
+    let hidden = &prefs.hidden_app_names;
+    let sources = &prefs.app_blocklist;
+    if !prefs.enabled
+        || sources.len() + allowed.len() + hidden.len() > MAX_FILTERS
+        || hidden.iter().any(|name| name.len() > MAX_APP_BYTES)
+    {
         return false;
     }
     let mut total = 0;
-    prefs.app_blocklist.iter().chain(allowed).all(|s| {
+    sources.iter().chain(allowed).chain(hidden).all(|s| {
+        if !clean(s, 256) {
+            return false;
+        }
         total += s.len();
-        total <= MAX_FILTER_BYTES && clean(s, 256)
+        total <= MAX_FILTER_BYTES
     })
 }
 
@@ -781,13 +942,8 @@ impl NotificationSync {
         self.active = false;
     }
 
-    fn open(
-        &mut self,
-        scope: NotificationScope,
-        access: NotificationAccess,
-        prefs: &NotificationPreferencesDto,
-        out: &mut Effects,
-    ) {
+    fn open(&mut self, scope: NotificationScope, access: NotificationAccess, out: &mut Effects) {
+        let prefs = access.preferences;
         if self.subscriptions.iter().any(|s| s.scope == scope) {
             return;
         }
@@ -798,7 +954,6 @@ impl NotificationSync {
             || access.network != self.network
             || access.local != self.local
             || access.scope != scope
-            || !valid_preferences(prefs)
             || self.subscriptions.len() >= MAX_SUBSCRIPTIONS
             || self
                 .subscriptions
@@ -812,7 +967,9 @@ impl NotificationSync {
         let nonce = self.ids.next();
         let sub = Subscription {
             scope,
-            prefs: prefs.clone(),
+            local_choices: (prefs.preview, prefs.allow_dismiss, prefs.allow_reply),
+            prefs,
+            writing: false,
             phase: Phase::Opening,
             nonce,
             epoch: None,
@@ -828,14 +985,126 @@ impl NotificationSync {
             sub.send(
                 WireFrame::Subscribe {
                     nonce,
-                    preview: prefs.preview,
-                    dismiss: prefs.allow_dismiss,
-                    reply: prefs.allow_reply,
+                    preview: sub.prefs.preview,
+                    dismiss: sub.prefs.allow_dismiss,
+                    reply: sub.prefs.allow_reply,
                 },
                 out,
             );
         }
         self.subscriptions.push(sub);
+    }
+
+    /// Stamp each queued frame under the same owner lock as step().
+    pub fn write_carrier(&self, scope: NotificationScope) -> Option<NotificationCounter> {
+        self.subscriptions
+            .iter()
+            .find(|sub| sub.scope == scope && sub.phase != Phase::Interrupted)
+            .map(|sub| sub.carrier)
+    }
+
+    /// The single writer must discard stale queue entries before touching
+    /// the channel. Interrupting a started write retires the subscription.
+    pub fn begin_write(&mut self, scope: NotificationScope, carrier: NotificationCounter) -> bool {
+        let Some(sub) = self.subscriptions.iter_mut().find(|sub| sub.scope == scope) else {
+            return false;
+        };
+        if sub.writing || sub.phase == Phase::Interrupted || sub.carrier != carrier {
+            return false;
+        }
+        sub.writing = true;
+        true
+    }
+
+    /// Call only after the entire frame has passed to the business channel.
+    /// On failure or cancellation, revoke instead. No application replay.
+    pub fn finish_write(&mut self, scope: NotificationScope, carrier: NotificationCounter) -> bool {
+        self.subscriptions
+            .iter_mut()
+            .find(|sub| sub.scope == scope && sub.carrier == carrier)
+            .is_some_and(|sub| std::mem::take(&mut sub.writing))
+    }
+
+    /// Consume the final dispatch right immediately before the OS call.
+    /// Mint access again from the current policy and private preferences,
+    /// never from a cached opening decision. The OS still checks its handle.
+    pub fn check_invocation(
+        &mut self,
+        now_ms: u64,
+        access: Option<NotificationAccess>,
+        invocation: NotificationInvocation,
+    ) -> NotificationInvocationDecision {
+        use NotificationInvocationDecision::*;
+        self.now = self.now.max(now_ms);
+        let now = self.now;
+        let Some(access) = access else {
+            return Denied;
+        };
+        let scope = access.scope;
+        if !self.active
+            || access.network != self.network
+            || access.local != self.local
+            || scope.user_session != self.user
+            || scope.direction != Direction::Provide
+            || scope.peer != invocation.recipient_device_id
+        {
+            return Denied;
+        }
+        let Some(sub) = self.subscriptions.iter_mut().find(|sub| {
+            sub.scope == scope
+                && sub.phase == Phase::Active
+                && sub.epoch == Some(invocation.epoch)
+                && now < sub.deadline
+        }) else {
+            return Stale;
+        };
+        let current = &access.preferences;
+        if sub.local_choices != (current.preview, current.allow_dismiss, current.allow_reply)
+            || current.app_allowlist != sub.prefs.app_allowlist
+            || current.app_blocklist != sub.prefs.app_blocklist
+            || current.hidden_app_names != sub.prefs.hidden_app_names
+        {
+            return Denied;
+        }
+        let Some(request) = sub.requests.iter_mut().find(|r| {
+            r.id == invocation.request_id
+                && r.lifetime == invocation.lifetime
+                && r.kind == invocation.kind
+                && r.result.is_none()
+                && now < r.deadline
+        }) else {
+            return Stale;
+        };
+        let Some(token) = request.token.as_mut() else {
+            return Stale;
+        };
+        if token.checked
+            || token.action_id != invocation.action_id
+            || token.item_id != invocation.item_id
+            || token.revision != invocation.revision
+        {
+            return Stale;
+        }
+        let Some(card) = sub.cards.iter().find(|card| {
+            card.lifetime == invocation.lifetime
+                && card.data.item_id == invocation.item_id
+                && card.data.revision == invocation.revision
+                && card.due.is_none()
+        }) else {
+            return Stale;
+        };
+        let deadline = card
+            .action_expires
+            .min(card.expires)
+            .min(sub.deadline)
+            .min(request.deadline);
+        match std::num::NonZeroU32::new(deadline.saturating_sub(now) as u32) {
+            Some(remaining_ms) => {
+                token.checked = true;
+                Allowed { remaining_ms }
+            }
+            None => Stale,
+        }
     }
 
     /// Drive Tick even when the network is idle. Dispatch effects in order, with
@@ -927,11 +1196,12 @@ impl NotificationSync {
                     revision,
                     intent,
                     stream_permitted,
-                } if *s == scope
-                    && !sub.provider()
-                    && sub.epoch == Some(*epoch)
-                    && sub.phase == Phase::Active =>
-                {
+                } if *s == scope && !sub.provider() && sub.epoch == Some(*epoch) => {
+                    if sub.phase != Phase::Active
+                        && !matches!(intent, NotificationIntent::Act { .. })
+                    {
+                        return true;
+                    }
                     sub.intent(
                         *item_id,
                         *revision,
@@ -953,7 +1223,19 @@ impl NotificationSync {
                     && sub.epoch == Some(*epoch)
                     && sub.phase == Phase::Active =>
                 {
-                    removed = sub.complete(*request_id, *outcome, &mut out);
+                    let success = matches!(
+                        outcome,
+                        NotificationActionOutcomeDto::Dispatched
+                            | NotificationActionOutcomeDto::ConfirmedRemoved
+                    );
+                    if !success
+                        || sub.requests.iter().any(|request| {
+                            request.id == *request_id
+                                && request.token.as_ref().is_some_and(|t| t.checked)
+                        })
+                    {
+                        removed = sub.complete(*request_id, *outcome, &mut out);
+                    }
                     true
                 }
                 Tick => {
@@ -974,13 +1256,8 @@ impl NotificationSync {
                 }
             }
         }
-        if let Open {
-            scope,
-            access,
-            preferences,
-        } = input
-        {
-            self.open(scope, access, &preferences, &mut out);
+        if let Open { scope, access } = input {
+            self.open(scope, access, &mut out);
         }
         out
     }
@@ -1234,7 +1511,9 @@ impl Subscription {
     }
 
     fn interrupt(&mut self, now: u64, out: &mut Effects) -> bool {
-        if self.phase == Phase::Opening {
+        // An in-flight write may already have handed a prefix to the
+        // ordered byte stream. Never resume that frame on a replacement.
+        if self.writing || self.phase == Phase::Opening {
             return false;
         }
         if self.phase == Phase::Active {
@@ -1451,7 +1730,16 @@ impl Subscription {
                     // Hidden, expired or unknown lifetime. Even after tombstone eviction
                     // an update cannot mint a new lifetime using an old birth sequence.
                     return true;
-                } else if self.cards.len() == MAX_CARDS {
+                }
+                if !self.prefs.should_present(card) {
+                    if let Some(i) = old {
+                        self.retire(i, out);
+                    } else {
+                        self.remember(card.item_id);
+                    }
+                    return true;
+                }
+                if old.is_none() && self.cards.len() == MAX_CARDS {
                     return false;
                 }
                 let mut data = card.clone();
@@ -1585,6 +1873,10 @@ impl Subscription {
                     },
                     out,
                 );
+                if self.phase != Phase::Active {
+                    self.result(request_id, NotificationActionOutcomeDto::Unknown, out);
+                    return;
+                }
                 let mut action = action.clone();
                 if let NotificationAction::Reply { text } = &mut action {
                     if is_sensitive(text) || text.len() > MAX_REPLY_BYTES {
@@ -1608,6 +1900,7 @@ impl Subscription {
                 self.show(&self.cards[i], now, false, out);
                 self.requests.push(Request {
                     id: request_id,
+                    token: None,
                     lifetime: NotificationCounter(0),
                     kind: action.kind(),
                     deadline: now.saturating_add(ACTION_TTL_MS),
@@ -1653,6 +1946,7 @@ impl Subscription {
         let mut remaining_ms = 0;
         let mut request = Request {
             id: request_id,
+            token: None,
             lifetime: NotificationCounter(0),
             kind,
             deadline: now.saturating_add(ACTION_TTL_MS),
@@ -1666,6 +1960,12 @@ impl Subscription {
             if consume(card, action_id, kind, now) {
                 remaining_ms = (card.action_expires.min(card.expires) - now) as u32;
                 request.lifetime = card.lifetime;
+                request.token = Some(InvocationToken {
+                    action_id,
+                    item_id,
+                    revision,
+                    checked: false,
+                });
                 request.result = None;
             } else if card.data.actions.iter().any(|a| a.action_id == action_id) {
                 request.result = Some(Denied);
@@ -1682,6 +1982,7 @@ impl Subscription {
                 NotificationHostCommand::Invoke {
                     user_session: self.scope.user_session,
                     recipient_device_id: self.scope.peer,
+                    item_id,
                     action_id,
                     remaining_ms,
                     epoch: self.epoch.unwrap(),
@@ -1863,15 +2164,9 @@ mod tests {
             network: network(),
             local: sync.local,
             scope,
+            preferences: prefs(),
         };
-        let out = sync.step(
-            0,
-            Open {
-                scope,
-                access,
-                preferences: prefs(),
-            },
-        );
+        let out = sync.step(0, Open { scope, access });
         (scope, out)
     }
 
@@ -2040,6 +2335,34 @@ mod tests {
         assert!(live(items.clone()).encode().is_ok());
         items.push(items[0].clone());
         assert!(live(items).encode().is_err());
+    }
+
+    #[test]
+    fn incomplete_desktop_observations_cannot_certify_an_ordinary_post() {
+        let origin = NotificationOrigin {
+            source: Some(NotificationSourceKind::Ordinary),
+            ongoing: Some(false),
+            foreground_service: Some(false),
+            clearable: Some(true),
+            private_or_hidden: Some(false),
+        };
+        assert!(origin.eligible());
+        for incomplete in [
+            NotificationOrigin {
+                source: None,
+                ..origin
+            },
+            NotificationOrigin {
+                private_or_hidden: None,
+                ..origin
+            },
+            NotificationOrigin {
+                clearable: None,
+                ..origin
+            },
+        ] {
+            assert!(!incomplete.eligible());
+        }
     }
 
     #[test]
@@ -2328,6 +2651,30 @@ mod tests {
             )
             .is_empty()
         );
+        let Host { command, .. } = &effects[0] else {
+            panic!()
+        };
+        let Some(NotificationHostEvent::CheckInvocation { invocation, .. }) =
+            command.invocation_check()
+        else {
+            panic!()
+        };
+        let access = || {
+            Some(NotificationAccess {
+                network: network(),
+                local: node(1),
+                scope: p,
+                preferences: prefs(),
+            })
+        };
+        assert!(matches!(
+            a.check_invocation(301, access(), invocation),
+            NotificationInvocationDecision::Allowed { .. }
+        ));
+        assert_eq!(
+            a.check_invocation(301, access(), invocation),
+            NotificationInvocationDecision::Stale
+        );
         let done = sent(a.step(
             302,
             ActionOutcome {
@@ -2454,6 +2801,192 @@ mod tests {
             }
         )));
         assert!(a.subscriptions.iter().all(|s| s.cards.is_empty()));
+    }
+
+    #[test]
+    fn invocation_cannot_outlive_the_revision_or_subscription() {
+        for retire in 0..5 {
+            let (mut a, mut b, p, r) = pair();
+            deliver(&mut a, &mut b, r);
+            let input = action(&b, r, NotificationAction::Dismiss);
+            let frame = sent(b.step(300, input));
+            let out = a.step(301, PeerFrame { scope: p, frame });
+            let [Host { command, .. }] = out.as_slice() else {
+                panic!()
+            };
+            let Some(NotificationHostEvent::CheckInvocation { invocation, .. }) =
+                command.invocation_check()
+            else {
+                panic!()
+            };
+            let mut preferences = prefs();
+            match retire {
+                0 => {
+                    a.step(302, Interrupted { scope: p });
+                }
+                1 => {
+                    a.step(302, Revoke { scope: p });
+                }
+                2 => {
+                    a.step(
+                        302,
+                        local(NotificationPostDto {
+                            revision: N(2),
+                            ..post(1)
+                        }),
+                    );
+                }
+                3 => preferences.allow_dismiss = false,
+                _ => {}
+            }
+            let access = NotificationAccess {
+                network: network(),
+                local: node(1),
+                scope: p,
+                preferences,
+            };
+            let now = if retire == 4 {
+                ACTION_TTL_MS + 301
+            } else {
+                303
+            };
+            assert!(!matches!(
+                a.check_invocation(now, Some(access), invocation),
+                NotificationInvocationDecision::Allowed { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn clears_preserve_unread_terminal_feedback_within_one_session() {
+        for early_read in [false, true] {
+            let (mut a, mut b, _, r) = pair();
+            deliver(&mut a, &mut b, r);
+            let mut feed = NotificationReceipts::new(USER);
+            let mut other = NotificationReceipts::new(N(2));
+            let input = action(&b, r, NotificationAction::Dismiss);
+            let mut commands = Vec::new();
+            for effect in b.step(300, input) {
+                if let Host { command, .. } = effect {
+                    assert!(feed.observe(&command));
+                    other.observe(&command);
+                }
+            }
+            if early_read {
+                commands.extend(feed.drain());
+            }
+            for effect in b.step(301, Interrupted { scope: r }) {
+                match effect {
+                    Host { command, .. } => {
+                        assert!(feed.observe(&command));
+                    }
+                    NotificationEffect::ClearScope {
+                        epoch: Some(epoch), ..
+                    } => {
+                        feed.observe(&NotificationHostCommand::ClearScope {
+                            user_session: USER,
+                            origin_device_id: r.peer,
+                            epoch,
+                        });
+                    }
+                    _ => panic!(),
+                }
+            }
+            commands.extend(feed.drain());
+            assert!(matches!(commands.as_slice(), [
+                NotificationHostCommand::Pending { request_id: first, .. },
+                NotificationHostCommand::Result { request_id: last, outcome: NotificationActionOutcomeDto::Unknown, .. }
+            ] if first == last));
+            assert!(feed.drain().is_empty());
+            assert!(other.drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_delayed_user_intent_after_interrupt_gets_feedback_without_sending() {
+        let (mut a, mut b, _, r) = pair();
+        deliver(&mut a, &mut b, r);
+        let input = action(&b, r, NotificationAction::Dismiss);
+        b.step(300, Interrupted { scope: r });
+        assert!(matches!(
+            b.step(301, input).as_slice(),
+            [
+                Host {
+                    command: NotificationHostCommand::Pending { request_id: first, .. },
+                    ..
+                },
+                Host {
+                    command: NotificationHostCommand::Result {
+                        request_id: last,
+                        outcome: NotificationActionOutcomeDto::Unknown,
+                        ..
+                    },
+                    ..
+                }
+            ] if first == last
+        ));
+    }
+
+    #[test]
+    fn partial_writes_retire_but_queued_and_handed_off_frames_are_not_replayed() {
+        for partial in [true, false] {
+            let (_, mut b, _, r) = pair();
+            let old = b.write_carrier(r).unwrap();
+            assert!(b.begin_write(r, old));
+            if !partial {
+                assert!(b.finish_write(r, old));
+            }
+            let result = b.step(300, Interrupted { scope: r });
+            assert_eq!(
+                result
+                    .iter()
+                    .any(|e| matches!(e, NotificationEffect::CancelScope { .. })),
+                partial
+            );
+            assert!(!b.begin_write(r, old));
+            b.step(
+                301,
+                Reconnected {
+                    scope: r,
+                    generation: N(1),
+                },
+            );
+            assert!(!b.begin_write(r, old));
+            assert_eq!(b.write_carrier(r), (!partial).then_some(N(1)));
+        }
+    }
+
+    #[test]
+    fn hidden_display_names_are_filtered_before_show_and_popup_budget() {
+        let (mut a, mut b, _, r) = pair();
+        b.subscriptions[0]
+            .prefs
+            .hidden_app_names
+            .push("Chat".into());
+        for n in 1..=4 {
+            let mut item = post(n);
+            item.app_id = format!("org.chat.{n}");
+            if n == 4 {
+                item.app_name = "Mail".into();
+            }
+            let now = n * 300;
+            a.step(now, local(item));
+            let frame = sent(a.step(now + COALESCE_MS, Tick));
+            let out = b.step(now + COALESCE_MS, PeerFrame { scope: r, frame });
+            if n < 4 {
+                assert!(out.is_empty());
+            } else {
+                assert!(matches!(
+                    out.as_slice(),
+                    [Host {
+                        command: NotificationHostCommand::Show { popup: true, .. },
+                        ..
+                    }]
+                ));
+            }
+        }
+        assert_eq!(a.subscriptions[0].cards.len(), 4);
+        assert_eq!(b.subscriptions[0].cards.len(), 1);
     }
 
     #[test]
@@ -2826,6 +3359,7 @@ mod tests {
                 network: network(),
                 local: node(1),
                 scope: p,
+                preferences: prefs(),
             };
             assert!(matches!(
                 a.step(
@@ -2837,7 +3371,6 @@ mod tests {
                             ..p
                         },
                         access: wrong,
-                        preferences: prefs()
                     }
                 )
                 .as_slice(),

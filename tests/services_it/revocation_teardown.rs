@@ -8,7 +8,7 @@ use miocube_native::{
     },
     device_operation::{DeviceAction, DeviceOperation},
     file_transfer::{FileError, FileFuture, FileSource, FileState, FileTaskStatus},
-    forwarding::Protocol,
+    forwarding::{Exchange, Protocol},
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     service_policy::{self, Service, ServiceRule},
@@ -346,10 +346,9 @@ async fn forwarding_revocation_and_whitelist_removal_physically_tear_down_live_t
                 TEARDOWN,
                 consumer.forward_exchange(
                     provider.address(),
-                    Protocol::Tcp,
+                    Exchange::Tcp { response_bytes: 1 },
                     target_addr,
                     b"denied",
-                    1,
                 ),
             )
             .await?
@@ -493,6 +492,10 @@ async fn live_tcp(provider: &NativeClient, consumer: &NativeClient) -> (TcpStrea
     )
     .await
     .unwrap();
+    provider
+        .enable_forwarding(Protocol::Tcp, vec![addr])
+        .await
+        .unwrap();
     consumer.sync_services(provider.address()).await.unwrap();
     let listener = consumer
         .start_forwarding(

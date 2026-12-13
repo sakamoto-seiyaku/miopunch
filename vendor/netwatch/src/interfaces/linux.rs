@@ -50,7 +50,9 @@ static ANDROID_SNAPSHOT: std::sync::Mutex<Option<Vec<super::Interface>>> =
 
 #[cfg(target_os = "android")]
 impl super::State {
-    /// Android host inventory. None restores system probing; Some(empty) means offline.
+    /// Publish the host's ordered inventory after its epoch/sequence check.
+    /// None invalidates the previous inventory and restores system probing;
+    /// Some(empty) is an authoritative offline result, with no fallback.
     pub fn publish_android_interfaces(snapshot: Option<Vec<super::Interface>>) {
         *ANDROID_SNAPSHOT.lock().unwrap() = snapshot;
     }
@@ -382,6 +384,22 @@ mod tests {
         if let Some(route) = route {
             assert!(!route.interface_name.is_empty());
         }
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn unavailable_inventory_and_offline_inventory_are_distinct() {
+        use crate::interfaces::State;
+
+        let previous = android_interfaces();
+        let links = State::fake().interfaces.into_values().collect();
+        State::publish_android_interfaces(Some(links));
+        assert_eq!(android_interfaces().unwrap().len(), 1);
+        State::publish_android_interfaces(None);
+        assert!(android_interfaces().is_none());
+        State::publish_android_interfaces(Some(Vec::new()));
+        assert_eq!(android_interfaces(), Some(Vec::new()));
+        State::publish_android_interfaces(previous);
     }
 
     #[test]

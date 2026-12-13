@@ -203,6 +203,44 @@ class WindowsStreamEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "need 600s"):
             run.summarize(VIEWER, SENDER)
 
+    def test_sender_attempt_pressure_is_independent_of_received_window_and_fps(self):
+        self.files = attempt(offset=900_000_000, count=63)
+        queue = self.files[SENDER / "queued.json"]["points"]
+        queue[20].update(occupied_slots_before=4, enqueued=False)
+        for name in ("decoded.json", "painted.json"):
+            self.files[VIEWER / name]["points"].pop(20)
+        with mock.patch.object(run, "WINDOW_US", 1_000_000):
+            result = run.summarize(VIEWER, SENDER)
+            self.assertEqual(result["sender_enqueue_attempts"], 63)
+            self.assertEqual(result["sender_dropped_before_enqueue"], 1)
+            self.assertEqual(result["sender_max_pending_frames_before_enqueue"], 4)
+            self.assertEqual(result["received_window_max_pending_frames_before_enqueue"], 0)
+            self.assertTrue(result["meets_30_fps_on_average"])
+            self.assertFalse(result["meets_sender_queue_limit"])
+            self.assertFalse(result["meets_experiment_limits"])
+            queue[21]["occupied_slots_before"] = 2
+            with mock.patch.object(sys, "argv", ["check", str(VIEWER), str(SENDER)]), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(run.main(), 1)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["received_window_max_pending_frames_before_enqueue"], 2)
+            self.assertEqual(result["sender_max_pending_frames_before_enqueue"], 4)
+            self.assertGreater(result["average_painted_fps"], 30)
+            queue.pop(20)
+            self.assertFalse(run.summarize(VIEWER, SENDER)["meets_experiment_limits"])
+            queue[20]["occupied_slots_before"] = 1
+            self.assertTrue(run.summarize(VIEWER, SENDER)["meets_experiment_limits"])
+
+    def test_rejects_truncated_or_unclassified_sender_attempts(self):
+        queue = self.files[SENDER / "queued.json"]
+        queue["truncated"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            run.summarize(VIEWER, SENDER)
+        queue["truncated"] = False
+        queue["points"][-1]["enqueued"] = 0
+        with self.assertRaisesRegex(ValueError, "invalid enqueued"):
+            run.summarize(VIEWER, SENDER)
+
     def test_steady_window_joins_only_its_frames(self):
         paints = self.files[VIEWER / "painted.json"]["points"]
         paints[-1]["viewer_paint_us"] = paints[0]["viewer_paint_us"] + 600_000_000

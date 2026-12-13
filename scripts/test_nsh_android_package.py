@@ -3,6 +3,8 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import fcntl
+import json
 import os
 import shutil
 import struct
@@ -15,6 +17,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_nsh_android as build
+import cargo_cache as cache
 
 
 package = build.android_package
@@ -142,6 +145,92 @@ class PackageTests(unittest.TestCase):
 
 
 class BuildModeTests(unittest.TestCase):
+    def test_native_pin_outlives_rotated_receipt_and_mutable_library(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store, target = root / ".artifacts", root / "target"
+        target.mkdir()
+        mutable = target / "libmiocube_onboarding.so"
+        write_elf(mutable)
+        original = mutable.read_bytes()
+        record = {"reason": "compiler-artifact", "fresh": True, "target": {"name": "miocube_onboarding"},
+                  "filenames": [str(mutable)]}
+        compiler = [sys.executable, "-c", f"print({json.dumps(record)!r})", "rustc"]
+        self.enterContext(mock.patch.object(build, "ARTIFACTS", store))
+        self.enterContext(mock.patch.object(cache, "ARTIFACTS", store))
+        self.enterContext(mock.patch.object(cache, "target_directory", return_value=target))
+        self.enterContext(mock.patch.object(cache, "cargo_command", return_value=compiler))
+        self.enterContext(mock.patch.object(cache, "resolve_sccache", return_value=None))
+        self.enterContext(mock.patch.object(cache, "fast_disk_state",
+                                            return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}))
+        allocate = cache.allocate_receipt_directory
+        self.enterContext(mock.patch.object(cache, "allocate_receipt_directory",
+                                            wraps=lambda **kw: allocate(artifacts=store, **kw)))
+        pin = cache.pin_artifact
+
+        def pin_under_lock(source, destination, **kwargs):
+            with (target / ".miocube-build.lock").open() as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return pin(source, destination, min_free=0, **kwargs)
+
+        self.enterContext(mock.patch.object(cache, "pin_artifact", pin_under_lock))
+        paths = []
+
+        def run(*argv, **kwargs):
+            if argv[1] == build.ROOT / "scripts/cargo_cache.py":
+                with mock.patch.object(sys, "argv", list(map(str, argv[1:]))), redirect_stdout(StringIO()) as out:
+                    self.assertEqual(cache.main(), 0, out.getvalue())
+                receipt = Path(json.loads(out.getvalue())["receipt"])
+                os.utime(receipt.parent, (1, 1))
+                for label in "ABC":
+                    allocate(label, artifacts=store).mkdir()
+                self.assertFalse(receipt.exists())
+                mutable.unlink()
+            elif argv[0] == "strip":
+                destination, source = argv[-2:]
+                self.assertNotEqual(source, destination)
+                self.assertEqual(source.read_bytes(), original)
+                destination.write_bytes(source.read_bytes())
+                paths.extend([source, destination])
+            else:
+                self.assertEqual(argv[1], build.ANDROID_PACKAGE)
+                self.assertEqual(argv[argv.index("--lib") + 1].read_bytes(), original)
+
+        with mock.patch.object(build, "discover", return_value={
+                "d8": Path("tools/d8.jar"), "aapt2": "aapt2", "android_jar": "jar", "kotlinc": "kotlinc",
+                "kotlin_stdlib": "stdlib", "nsh_java": "java",
+                "native": {"clang": "cc", "ar": "ar", "strip": "strip"}}), \
+                mock.patch.object(build, "run", side_effect=run), \
+                mock.patch.object(sys, "argv", ["build_nsh_android.py"]), redirect_stdout(StringIO()):
+            build.main()
+        self.assertEqual(len(paths), 2)
+        self.assertFalse(any(path.exists() for path in paths))
+
+    def test_cdylib_selection_rejects_missing_or_ambiguous_outputs(self):
+        for names in (["only.rlib"], ["a.so", "b.so"]):
+            with self.subTest(names=names), self.assertRaisesRegex(cache.CacheError, "exactly one"):
+                cache.pin_cdylib([{"target": {"name": "sdk"}, "filenames": names}], "sdk", Path("unused"))
+
+    def test_kotlin_only_publishes_three_latest_dex_runs_without_manual_prune(self):
+        store = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = {"d8": Path("tools/d8.jar"), "android_jar": "jar", "kotlinc": "kotlinc",
+                 "kotlin_stdlib": "stdlib", "nsh_java": "java"}
+        published = []
+
+        def dex(*argv):
+            self.assertIn("--kotlin-only", argv)
+            out = argv[2]
+            self.assertTrue(build.pin_artifact.directory_is_active(out))
+            (out / "classes.dex").write_bytes(b"dex")
+            published.append(out)
+            os.utime(out, (len(published), len(published)))
+
+        with mock.patch.object(sys, "argv", ["build_nsh_android.py", "--kotlin-only"]), \
+                mock.patch.object(build, "ARTIFACTS", store), mock.patch.object(build, "discover", return_value=tools), \
+                mock.patch.object(build, "run", side_effect=dex), redirect_stdout(StringIO()):
+            for _ in range(4):
+                build.main()
+                self.assertCountEqual((store / "runs").iterdir(), published[-3:])
+
     def test_driver_forwards_debug_flag_only_for_debug_apks(self):
         tools = {
             "d8": Path("tools/lib/d8.jar"), "aapt2": "aapt2", "native": {},
@@ -156,7 +245,6 @@ class BuildModeTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["build_nsh_android.py", *flags]),
                 mock.patch.object(build, "ARTIFACTS", Path(temporary)),
                 mock.patch.object(build, "discover", return_value=tools),
-                mock.patch.object(build.pin_artifact, "prune_runs"),
                 mock.patch.object(build, "build_native"),
                 mock.patch.object(build, "run") as invoke,
                 redirect_stdout(StringIO()) as stdout,

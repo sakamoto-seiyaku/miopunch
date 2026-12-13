@@ -968,6 +968,10 @@ impl ResourceEndpoint {
                 .collect(),
         };
         let mut address = self.endpoint.addr();
+        #[cfg(test)]
+        if let Ok(extra) = crate::native_pairing::test_delivery::EXTRA_HINT.try_with(|addr| *addr) {
+            address.addrs.insert(iroh::TransportAddr::Ip(extra));
+        }
         address.addrs.retain(|route| match route {
             iroh::TransportAddr::Ip(_) => !self.config.udp_direct_disabled,
             iroh::TransportAddr::Relay(url) => {
@@ -1333,7 +1337,7 @@ impl ResourceEndpoint {
         if timeout.is_zero() || timeout > crate::connection_budget::MAX {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "contact timeout must be greater than zero and at most 60 seconds",
+                "contact timeout must be greater than zero and at most 300 seconds",
             ));
         }
         Ok(())
@@ -1344,13 +1348,18 @@ impl ResourceEndpoint {
         target: iroh::EndpointAddr,
         alpn: &[u8],
     ) -> Result<iroh::endpoint::Connection, ResourceContactError> {
+        self.connect_until(target, alpn, self.contact_deadline())
+            .await
+    }
+
+    pub(crate) async fn connect_until(
+        &self,
+        target: iroh::EndpointAddr,
+        alpn: &[u8],
+        deadline: n0_future::time::Instant,
+    ) -> Result<iroh::endpoint::Connection, ResourceContactError> {
         let (connection, attempt) = self
-            .connect_data_attempt(
-                target,
-                alpn,
-                ContactClass::Foreground,
-                self.contact_deadline(),
-            )
+            .connect_data_attempt(target, alpn, ContactClass::Foreground, deadline)
             .await?;
         attempt.succeeded();
         Ok(connection)
@@ -1395,11 +1404,12 @@ impl ResourceEndpoint {
         &self,
         eligible: &BTreeSet<iroh::EndpointId>,
         live: &BTreeSet<iroh::EndpointId>,
+        idle_occupancy: usize,
     ) -> (Vec<iroh::EndpointId>, Vec<StandbyAttempt>) {
         let mut budget = self.backoff.lock().expect("contact budget");
         let now = budget.started.elapsed();
         let cancel = budget.standby.reconcile(eligible, live, now);
-        let ready = budget.standby.start_ready(eligible, now);
+        let ready = budget.standby.start_ready(eligible, idle_occupancy, now);
         drop(budget);
         let attempts = ready
             .into_iter()
@@ -1505,7 +1515,10 @@ impl ResourceEndpoint {
         class: ContactClass,
         observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
-        let deadline = deadline.min(tokio::time::Instant::now() + self.timeout);
+        let deadline = deadline.min(self.contact_deadline());
+        if crate::connection_budget::remaining_at(deadline, tokio::time::Instant::now()).is_none() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         let (owner, gate) = self
             .member_fusion
             .as_ref()
@@ -1978,6 +1991,13 @@ impl ResourceEndpoint {
                 Err(error) => Err(attempt.failed(error.to_string())),
             };
         }
+        // Candidate reads may have spent the remainder. timeout(0, ...) can
+        // still poll a ready connect future, so refuse before starting it.
+        if crate::connection_budget::remaining_at(deadline, n0_future::time::Instant::now())
+            .is_none()
+        {
+            return Err(attempt.failed("bounded contact attempt timed out".into()));
+        }
         let mut options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
         if alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
             options = options.with_additional_alpns(
@@ -2064,7 +2084,7 @@ impl ResourceEndpoint {
         &self,
         started: n0_future::time::Instant,
     ) -> n0_future::time::Instant {
-        started + self.timeout
+        crate::connection_budget::contact_deadline_from(started, self.timeout, None)
     }
 
     pub(crate) fn remember(&self, target: iroh::EndpointAddr, class: ContactClass) {
@@ -2203,6 +2223,50 @@ mod tests {
         assert!(begin(1).is_err());
         drop(live);
         assert!(states.lock().unwrap().contacts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn portable_resources_are_not_bounded_by_the_invitation_hint() {
+        use crate::{native_network::NativeNetwork, native_node_replacement::portable_settings};
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: (20001..=20017)
+                .map(|port| Resource {
+                    url: format!("https://127.0.0.1:{port}/"),
+                    uses: [ResourceUse::DataRelay, ResourceUse::Observation].into(),
+                    limitation: String::new(),
+                })
+                .collect(),
+        });
+        config.business_channel.recovery_ms = 1500;
+        config.congestion_control = Some(iroh::endpoint::CongestionControl::Cubic);
+        config.disabled_uses.insert(ResourceUse::Observation);
+        node.save_resource_configuration(&config).unwrap();
+        let settings = portable_settings(&node).unwrap();
+        assert_eq!(settings.contact.relays.len(), 17);
+        assert_eq!(
+            settings.contact.for_target(16).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert_eq!(settings.transport.business_channel.recovery_ms, 1500);
+        assert_eq!(
+            settings.transport.congestion_control,
+            config.congestion_control
+        );
+        let saved: ResourceConfig = serde_json::from_value(settings.native.unwrap()).unwrap();
+        assert_eq!(saved, config);
+        assert!(
+            saved
+                .relay_map(ResourceUse::Observation)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(saved.relay_map(ResourceUse::DataRelay).unwrap().len(), 17);
+        node.close().await;
     }
 
     #[test]

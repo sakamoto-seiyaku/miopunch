@@ -340,6 +340,7 @@ impl ManagementStore {
                 "redemption request already has another result",
             ));
         }
+        Self::prune_admission_results(&mut tx).await?;
         Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
         #[cfg(feature = "replica-test-hooks")]
         self.observe(crate::management_store::RecordCheckpoint::BeforePrecodeCommit);
@@ -349,4 +350,67 @@ impl ManagementStore {
         self.changes.publish();
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn redemption_and_manual_requests_commit_against_the_same_delivery_slots() {
+    use crate::node_control_backup::ADMISSION_RETENTION;
+    use p2panda_core::SigningKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("issuer");
+    let mut node = NativeNetwork::create(&path).await.unwrap();
+    let code = node
+        .issue_precode(now().unwrap() as u64 + 3600, Some(2))
+        .await
+        .unwrap();
+    let pending = SigningKey::generate().verifying_key();
+    let mut tx = node.store.pool.begin().await.unwrap();
+    for index in 0..ADMISSION_RETENTION {
+        sqlx::query("INSERT INTO admission_deliveries(applicant,request_id) VALUES(?,?)")
+            .bind(pending.as_bytes().as_slice())
+            .bind((index as u128).to_be_bytes().to_vec())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let request = AdmissionRequest {
+        applicant: SigningKey::generate().verifying_key(),
+        request_id: code.request_id([7; 16]),
+    };
+    assert!(matches!(
+        node.redeem_precode(code.token, &request).await,
+        Err(ManualAdmissionError::Store(StoreError::AdmissionFull))
+    ));
+    node.close().await;
+    let mut node = NativeNetwork::open(&path).await.unwrap();
+    assert!(!node.is_member(request.applicant));
+    assert_eq!(node.precode_usage(&code).await.unwrap(), 0);
+    let (ledger, _) = crate::native_control_backup::export(&node).await.unwrap();
+    assert_eq!(ledger.approvals.len(), ADMISSION_RETENTION);
+    assert!(ledger.approvals.iter().all(|row| row.applicant == pending));
+    node.reject_manual_admission(&AdmissionRequest {
+        applicant: pending,
+        request_id: [0; 16],
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        node.redeem_precode(code.token, &request).await.unwrap();
+    }
+    assert!(node.is_member(request.applicant));
+    assert_eq!(node.precode_usage(&code).await.unwrap(), 1);
+    let (ledger, _) = crate::native_control_backup::export(&node).await.unwrap();
+    assert_eq!(ledger.approvals.len(), ADMISSION_RETENTION);
+    assert_eq!(
+        ledger
+            .approvals
+            .iter()
+            .filter(|row| row.request == request.request_id)
+            .count(),
+        1
+    );
+    node.close().await;
 }

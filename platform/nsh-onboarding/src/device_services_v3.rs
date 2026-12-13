@@ -861,7 +861,11 @@ fn serve_rule_row(
                             } else {
                                 "已停用"
                             };
-                            format!("{protocol} · {} · {status}", rule.target)
+                            let master = if rule.master_enabled { "开" } else { "关" };
+                            format!(
+                                "{protocol} · {} · 规则{status} · 协议总开关：{master}",
+                                rule.target
+                            )
                         })
                     })
                     .text_size(px(12.0))
@@ -1179,7 +1183,6 @@ fn remote_service_row(
     p: UiPalette,
 ) -> View {
     let service = row.with_untracked(|row| row.service);
-    let provider = row.with_untracked(|row| row.provider);
     let name = if service == AclService::Files {
         "文件传输"
     } else {
@@ -1237,10 +1240,12 @@ fn remote_service_row(
                         move || row.with(|row| row.allowed),
                         move || row.with(|row| row.supported == Some(false)),
                         move |allowed| {
+                            let observed = row.get_untracked();
                             dispatch(Action::SetRemoteProviderPolicy {
-                                provider,
-                                service,
+                                provider: observed.provider,
+                                service: observed.service,
                                 allowed,
+                                expected_revision: observed.saved_revision,
                             })
                         },
                         p,

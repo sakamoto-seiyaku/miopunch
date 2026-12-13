@@ -18,9 +18,9 @@ use miocube_core::virtual_network::ip_pool::Ipv4Cidr;
 use miocube_native::local_api::{read_recovery_card_file, verify_recovery_card};
 use miocube_types::{
     host_ipc::{
-        ArchiveOperation, ConfigEdit, LocalApiAdminAction, LocalApiEvent,
-        LocalApiOfferSelector as Offer, LocalApiPeerSelector as Peer, LocalApiRequest,
-        LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
+        ArchiveOperation, ConfigEdit, LocalApiAdminAction, LocalApiAdminResult, LocalApiEvent,
+        LocalApiOfferSelector as Offer, LocalApiPeerSelector as Peer, LocalApiReplacementStatus,
+        LocalApiRequest, LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
     },
     virtual_network::{
         SubnetAcceptMode, SubnetConflictQuery, VirtualNetworkProto, VirtualNetworkRuleEffect,
@@ -226,6 +226,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             FileCommand::Approve { task_id } => Request::FileApprove { task_id },
             FileCommand::Reject { task_id } => Request::FileReject { task_id },
             FileCommand::Cancel { task_id } => Request::FileCancel { task_id },
+            FileCommand::Abandon { task_id } => Request::FileAbandon { task_id },
             FileCommand::Resume {
                 task_id,
                 source: None,
@@ -467,6 +468,35 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 Admin::Rotate { trigger: false } => Action::RotationStatus,
                 Admin::Rotate { trigger: true } => Action::RotationTrigger,
                 Admin::Migrate => Action::MigrationStatus,
+                Admin::ReplaceStatus => {
+                    return replacement(&mut session, Action::ReplacementStatus, None, out).await;
+                }
+                Admin::ReplaceReceipt { out: path } => {
+                    return replacement(&mut session, Action::ReplacementStatus, Some(&path), out)
+                        .await;
+                }
+                Admin::ReplaceFinalize { receipt } => {
+                    let bytes = read_secret_file(
+                        &receipt,
+                        miocube_types::host_ipc::frame::MAX_FRAME_BYTES,
+                    )?;
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|_| CliError::usage("replacement receipt must be UTF-8"))?;
+                    let action = Action::FinalizeReplacement {
+                        receipt: text.to_owned().into(),
+                    };
+                    return replacement(&mut session, action, None, out).await;
+                }
+                Admin::ReplaceAbort {
+                    package_id,
+                    target_not_activated,
+                } => {
+                    let action = Action::AbortReplacement {
+                        package_id,
+                        target_not_activated,
+                    };
+                    return replacement(&mut session, action, None, out).await;
+                }
                 Admin::ReplaceExport {
                     out: path,
                     passphrase_file,
@@ -492,7 +522,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
     };
 
     let mut interrupt = Interrupt::new()?;
-    let run = async { dispatch_request(session.control().await?, request, out).await };
+    let run = session.control(async |connection| dispatch_request(connection, request, out).await);
     tokio::select! {
         result = run => result.map(|exit| exit as i32),
         _ = interrupt.wait() => Err(interrupted()),
@@ -623,7 +653,9 @@ async fn rpc(
     request: LocalApiRequest,
     out: &mut Output<'_>,
 ) -> Result<LocalApiResponse> {
-    call(endpoint.control().await?, request, |event| out.event(event)).await
+    endpoint
+        .control(async |connection| call(connection, request, |event| out.event(event)).await)
+        .await
 }
 
 fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
@@ -812,6 +844,46 @@ fn acl_rule_request(target: VirtualAclTarget, spec: &str, subnet: bool) -> Resul
     })
 }
 
+async fn replacement(
+    session: &mut Session<'_>,
+    action: LocalApiAdminAction,
+    receipt_path: Option<&Path>,
+    out: &mut Output<'_>,
+) -> Result<i32> {
+    use LocalApiAdminAction as Action;
+    use LocalApiReplacementStatus as Status;
+
+    let finalize = matches!(action, Action::FinalizeReplacement { .. });
+    let abort = matches!(action, Action::AbortReplacement { .. });
+    let request = LocalApiRequest::AdminAction { action };
+    let mut interrupt = Interrupt::new()?;
+    let result = tokio::select! {
+        result = rpc(session, request, out) => result?,
+        _ = interrupt.wait() => return Err(interrupted()),
+    };
+    let LocalApiResponse::AdminAction {
+        result: LocalApiAdminResult::ReplacementStatus { replacement },
+    } = &result
+    else {
+        return Err(CliError::failed("replacement operation not confirmed"));
+    };
+    if let Some(path) = receipt_path {
+        let Status::TargetReady { receipt, .. } = replacement else {
+            return Err(CliError::failed(
+                "no verified receipt available; check admin replace-status on the target",
+            ));
+        };
+        CredentialOutput::stage(path)?.publish(receipt.as_bytes())?;
+        return report_saved(path, out).map(|exit| exit as i32);
+    }
+    if (finalize && !matches!(replacement, Status::SourceRetired { .. }))
+        || (abort && !matches!(replacement, Status::None))
+    {
+        return Err(CliError::failed("replacement operation not confirmed"));
+    }
+    out.response(&result, false).map(|exit| exit as i32)
+}
+
 async fn import_archive(
     endpoint: &Endpoint,
     path: &Path,
@@ -837,7 +909,7 @@ async fn export_archive(
     password: Option<&Path>,
     out: &mut Output<'_>,
 ) -> Result<i32> {
-    // A replacement request can retire the source even if the caller disconnects.
+    // A replacement export can pause the source even if the caller disconnects.
     let pending = CredentialOutput::stage(path)?;
     let passphrase = passphrase(password, out).await?;
     let mut interrupt = Interrupt::new()?;
@@ -1000,7 +1072,8 @@ async fn daemon(
     out: &mut Output<'_>,
 ) -> Result<Exit> {
     use miocube_native::unix_local_api::{
-        CancellationToken, UnixDaemonConfig, default_socket_path, run_unix_daemon,
+        CancellationToken, UnixDaemonConfig, default_socket_path, run_unix_daemon, runtime_socket,
+        user_data_dir,
     };
 
     if endpoint.pipe.is_some() || endpoint.service_name.is_some() {
@@ -1011,12 +1084,12 @@ async fn daemon(
     let explicit_dir = endpoint.data_dir.is_some();
     let data_dir = endpoint
         .data_dir
-        .or_else(transport::user_data_dir)
+        .or_else(user_data_dir)
         .ok_or_else(|| CliError::usage("no home directory; use --data-dir"))?;
     let data_dir = std::path::absolute(data_dir)?;
     let socket_path = endpoint
         .socket
-        .or_else(|| (!explicit_dir).then(transport::runtime_socket).flatten())
+        .or_else(|| (!explicit_dir).then(runtime_socket).flatten())
         .unwrap_or_else(|| default_socket_path(&data_dir));
     let socket_path = std::path::absolute(socket_path)?;
     let mut interrupt = Interrupt::new()?;

@@ -87,7 +87,10 @@ impl MemberStandby {
             .filter(|connection| connection.alpn() == crate::native_network::FUSED_MEMBER_ALPN)
             .map(|connection| connection.remote_id())
             .collect();
-        let (cancel, ready) = resources.reserve_standby(&eligible, &live_fused);
+        // Live sessions deduplicate peers; only idle sessions consume slots.
+        let (fusion, _) = resources.member_fusion.as_ref().expect("standby endpoint");
+        let (cancel, ready) =
+            resources.reserve_standby(&eligible, &live_fused, fusion.standby_occupancy());
         for id in cancel {
             if let Some(handle) = self.pending.remove(&id) {
                 handle.abort();

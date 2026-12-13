@@ -1,57 +1,44 @@
 import init, { BrowserNetwork } from './pkg/miocube_browser.js';
 import { createPlayer } from './nsh.js';
 
-// A page has one lease at a time. Only &self calls can overlap. Observers
-// own their subscriptions and Web responses own their SDK request slots;
-// neither holds a borrow while waiting for an event.
+// One SDK owner per binding. The page owns dialogs, subscriptions and the
+// transition between bindings, never the borrow queue or the WASM destructor.
 class PageLease {
-  calls = new Set();
-  queue = [];
-  writing = false;
-  usingTerminal = false;
   refreshNumber = 0;
-  generation = {};
 
-  bind(handle) {
-    this.node = handle;
-    this.cancel = handle.cancellation_handle();
-    if (this.closing) this.cancel.cancel();
+  bind(node) {
+    this.generation = BrowserNetwork.node_owner(node);
+    this.node = node;
   }
 
-  run(action, { exclusive = false, session = false, observe = false } = {}) {
-    if (this.closing) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      if (exclusive) terminal?.wait?.interrupt();
-      this.queue.push({ action, exclusive, session, observe, generation: this.generation, resolve, reject });
-      this.admit();
-    });
-  }
-
-  admit() {
-    // Writers are FIFO. Short observations can pass a waiting writer while
-    // a shared exchange is still active, but never a live mutable borrow.
-    while (!this.closing && !this.writing && this.queue.length) {
-      let index = 0;
-      if (this.calls.size) {
-        index = this.queue.findIndex(job => job.exclusive || !(job.session && this.usingTerminal));
-        if (index >= 0 && this.queue[index].exclusive)
-          index = this.queue.findIndex(job => job.observe && !(job.session && this.usingTerminal));
-        if (index < 0) return;
-      }
-      const [job] = this.queue.splice(index, 1);
-      this.writing = job.exclusive;
-      if (job.session) this.usingTerminal = true;
-      const call = Promise.resolve().then(() => {
-        if (!this.closing && job.generation === this.generation) return job.action(this.node);
-      }).finally(() => {
-        this.calls.delete(call);
-        if (job.session) this.usingTerminal = false;
-        this.writing = false;
-        this.admit();
-      });
-      this.calls.add(call);
-      call.then(job.resolve, job.reject);
+  async run(method, action) {
+    const owner = this.generation;
+    if (!owner || this.closing) return;
+    try {
+      return await owner.run(method, action);
+    } catch (error) {
+      if (this.closing || owner !== this.generation) return;
+      message = failure(error);
+      repaint();
     }
+  }
+
+  // Never await close from inside a borrow of the same handle. Retire the
+  // old identity before acquiring the next Web Lock, including on failure.
+  transition(action) {
+    if (this.closing || this.opening) return this.opening;
+    this.opening = Promise.resolve().then(async () => {
+      if (this.closing) return;
+      try {
+        await action();
+      } catch (error) {
+        if (!this.closing) message = failure(error);
+      }
+      if (this.closing) return;
+      if (this.node) await this.run('state_snapshot', refresh);
+      else publish({});
+    }).finally(() => { this.opening = undefined; });
+    return this.opening;
   }
 
   dismiss() {
@@ -64,42 +51,37 @@ class PageLease {
     for (const id of ['picker', 'preview', 'share']) byId(id).close();
   }
 
-  // Called only under an exclusive borrow or after the final drain.
-  async release() {
-    this.generation = {};
-    this.watching = undefined;
+  release() {
+    const owner = this.generation;
+    this.node = this.generation = this.watching = this.fileWatch = undefined;
     this.ready = false;
+    this.refreshNumber++;
+    const closed = owner?.close();
     this.dismiss();
-    const { node, cancel } = this;
-    this.node = this.cancel = undefined;
-    terminal = forward = previousFiles = projection = this.fileWatch = undefined;
+    terminal = previousFiles = projection = undefined;
+    exchanges.clear();
     cancelAnimationFrame(paint);
     paint = undefined;
     message = '';
-    if (!node) return;
-    replaced = true;
-    try {
-      await node.close();
-    } finally {
-      cancel.free();
-      node.free();
-    }
+    if (owner) replaced = true;
+    return closed;
   }
 
   close(permanent = true) {
     if (permanent) this.stopped = true;
     if (!this.closing) {
-      this.closing = Promise.allSettled(this.calls).then(async () => {
-        await this.release();
+      // Mark retirement before invoking cancellation callbacks. A pending
+      // start can still acquire a handle; drain that binding as well.
+      this.closing = Promise.resolve().then(async () => {
+        await Promise.all([closed, this.opening]);
+        if (this.generation) await this.release();
         if (!this.stopped) {
           this.closing = undefined;
           message = '节点观察已中断，请重新打开。';
           publish({});
         }
       });
-      this.cancel?.cancel();
-      for (const job of this.queue.splice(0)) job.resolve();
-      this.dismiss();
+      const closed = this.release();
     }
     return this.closing;
   }
@@ -111,7 +93,7 @@ class PageLease {
     observer.then(() => {
       if (this.watching !== observer || this.closing) return;
       this.watching = undefined;
-      this.run(refresh, { observe: true });
+      this.run('state_snapshot', refresh);
     }, () => {
       if (this.watching !== observer || this.closing) return;
       return this.close(false);
@@ -119,13 +101,15 @@ class PageLease {
   }
 
   async result(action) {
+    const owner = this.generation;
+    const current = () => !this.closing && owner === this.generation;
     try {
       const outcome = await action();
-      if (!this.closing) message = outcome ?? '';
+      if (current()) message = outcome ?? '';
     } catch (error) {
-      if (!this.closing) message = failure(error);
+      if (current()) message = failure(error);
     }
-    if (!this.closing) await refresh(this.node);
+    if (current()) await refresh(this.node);
   }
 }
 
@@ -133,7 +117,9 @@ const lease = new PageLease();
 let replaced = false;
 let message = '';
 let terminal;
-let forward;
+// Only the latest submission to each peer/protocol panel may settle its row.
+const exchanges = new Map();
+let attachment = 0;
 let pending;
 let wake;
 let previousFiles;
@@ -156,6 +142,13 @@ let feed;
 let userSession;
 let submitting;
 let popupUnavailable = false;
+// A Show already on its way from WASM must still match the latest choice.
+const presentation = new Map();
+
+function shouldPresent(item) {
+  const policy = presentation.get(item.origin_device_id);
+  return !policy || (policy.enabled && !policy.hidden.has(item.card.app_name));
+}
 
 const cardKey = (origin, epoch, item) => origin + ':' + epoch + ':' + item;
 const requestKey = event => cardKey(event.origin_device_id, event.epoch, event.request_id);
@@ -247,6 +240,11 @@ function notificationCommand(raw, tag) {
       if (document.hidden) return;
       const { item, popup } = event;
       const key = cardKey(item.origin_device_id, item.epoch, item.card.item_id);
+      if (!shouldPresent(item)) {
+        closePopup(key);
+        cards.delete(key);
+        break;
+      }
       cards.set(key, item);
       if (popup === true) showPopup(key, tag);
       break;
@@ -293,6 +291,7 @@ function detachNotifications() {
   suspendNotifications();
   const previous = feed;
   feed = undefined;
+  presentation.clear();
   previous.free();
   feedChanged();
 }
@@ -313,7 +312,12 @@ function attachNotifications(node) {
   }
 }
 
-// Wave 3: synchronous NotificationHostStatus / NotificationFeedItemDto[].
+// The drawer checks this again after crossing the asynchronous UI queue.
+export function getNotificationSession() {
+  return document.hidden || lease.closing ? undefined : userSession;
+}
+
+// Synchronous NotificationHostStatus / NotificationFeedItemDto[].
 // Reading the reducer status first expires leases after a throttled tab.
 export function getNotificationStatus() {
   const status = feed ? JSON.parse(feed.status()) : {
@@ -327,11 +331,19 @@ export function getNotificationCards() {
   return structuredClone([...cards.values()]);
 }
 
-// NotificationPreferencesDto: {enabled, preview, allow_dismiss, allow_reply}.
+// A hidden display name applies to every match on this origin only.
 // Synchronous rejection means no subscription was opened.
 export function setNotificationPreferences(peer, prefs) {
   if (!feed || (!userSession && prefs.enabled)) throw new Error('notification feed unavailable');
   feed.set_preferences(peer, JSON.stringify(prefs));
+  presentation.set(peer, { enabled: prefs.enabled, hidden: new Set(prefs.hidden_app_names) });
+  for (const [key, item] of cards) {
+    if (item.origin_device_id === peer && !shouldPresent(item)) {
+      closePopup(key);
+      cards.delete(key);
+    }
+  }
+  feedChanged();
 }
 
 // NotificationIntent (snake_case). The drawer can also pass 'dismiss' or
@@ -402,9 +414,12 @@ function repaint() {
     paint = undefined;
     if (!projection || lease.closing) return;
     const tail = JSON.stringify({
-      message, replaced, offline: !navigator.onLine, forward,
+      message, replaced, offline: !navigator.onLine, forward: [...exchanges.values()],
       desktop: desktop?.projection() ?? { unavailable: desktopUnavailable() },
-      terminal: terminal && { peer: terminal.peer, workspace: terminal.workspace, output: terminal.output },
+      terminal: terminal && {
+        peer: terminal.peer, workspace: terminal.workspace, attachment: terminal.attachment,
+        output: terminal.output, accepted: terminal.accepted,
+      },
     });
     const prefix = projection === '{}' ? '{' : projection.slice(0, -1) + ',';
     const next = prefix + '"files":' + (previousFiles ?? 'null') + ',' + tail.slice(1);
@@ -425,11 +440,11 @@ function observeFiles(node) {
     if (lease.fileWatch !== watch || lease.closing) return;
     lease.fileWatch = undefined;
     if (document.hidden || !lease.ready) return;
-    requestAnimationFrame(() => lease.run(current => {
+    requestAnimationFrame(() => lease.run('file_status', current => {
       if (node !== current || lease.fileWatch) return;
       observeFiles(current);
       repaint();
-    }, { observe: true }));
+    }));
   }, () => {
     if (lease.fileWatch === watch && !lease.closing) lease.close(false);
   });
@@ -437,6 +452,7 @@ function observeFiles(node) {
 
 function failure(error) {
   const detail = String(error);
+  if (/service rule changed|stale.?revision/i.test(detail)) return '规则已更新，请检查后重新操作。';
   if (/already active|lock held/i.test(detail)) return '此身份已在另一个标签页使用。请先关闭该页，再重新打开。';
   if (/Web Locks required|not supported|storage unavailable/i.test(detail)) return '平台不支持所需存储或锁，请检查浏览器权限。';
   if (/disabled|not enabled/i.test(detail)) return '服务未启用，请在提供设备上开启。';
@@ -471,9 +487,19 @@ async function refresh(node) {
       terminal?.wait?.interrupt();
       if (terminal) await node.cancel_terminal(terminal.id).catch(() => {});
       if (!current()) return;
-      terminal = forward = undefined;
+      terminal = undefined;
+      exchanges.clear();
     }
     const scope = status.stage.startsWith('Guest') ? JSON.parse(node.guest_status())?.scope : null;
+    if (status.stage === 'GuestEnded') {
+      // Only a signed local decision has a delivery receipt. Failure to read
+      // its confirmations does not put the guest back online.
+      try {
+        status.departure = JSON.parse(node.guest_departure());
+      } catch {
+        message = '来宾访问已结束，暂时无法读取送达结果。请检查本站存储权限。';
+      }
+    }
     lease.ready = ready;
     if (!ready) {
       previousFiles = undefined;
@@ -497,7 +523,9 @@ async function open() {
 // Only an unadmitted identity can select a network. Close and await Web
 // Lock release before reopening the same SDK store. Never retry as "create".
 async function enter(node, kind, alias, link) {
-  if (!node || JSON.parse(node.state_snapshot()).status.network) throw new Error('network already selected');
+  if (!node) throw new Error('no node');
+  const empty = await lease.run('state_snapshot', current => !JSON.parse(current.state_snapshot()).status.network);
+  if (!empty || lease.closing) throw new Error('network already selected');
   await lease.release();
   if (lease.closing) return;
   const config = JSON.stringify(alias.trim() ? { host_device_name: alias.trim() } : {});
@@ -510,8 +538,8 @@ async function enter(node, kind, alias, link) {
     throw error;
   }
   if (lease.closing) return;
-  if (kind === 'guest') await lease.node.redeem_guest();
-  if (kind === 'join') await lease.node.request_join(false);
+  if (kind === 'guest') await lease.run('redeem_guest', current => current.redeem_guest());
+  if (kind === 'join') await lease.run('request_join', current => current.request_join(false));
 }
 
 const byId = id => document.getElementById(id);
@@ -606,19 +634,8 @@ async function inspect(node, passphrase, file) {
 
 async function setRule(node, { provider, service, revision, peer, allow }) {
   if (service === 'notifications' && !peer && allow) return '通知同步仅限成员设备。';
-  const { policies } = JSON.parse(await node.service_status());
-  const current = policies.find(row => row.provider === provider && row.service === service);
-  if ((current?.revision ?? null) !== revision) return '规则已更新，请检查后重新操作。';
-  const rule = current?.rule ?? { members: false, guests: false, allowed: [], denied: [] };
-  if (peer) {
-    rule.allowed = rule.allowed.filter(id => id !== peer);
-    rule.denied = rule.denied.filter(id => id !== peer);
-    (allow ? rule.allowed : rule.denied).push(peer);
-  } else {
-    rule.guests = allow;
-  }
-  if (lease.closing) return;
-  await node.set_service_rule(provider, service, revision, JSON.stringify(rule));
+  if (revision === undefined) return '规则版本缺失，请刷新后重试。';
+  await node.edit_service_rule(provider, service, revision, peer, allow);
   return '已在本地保存规则，其他设备同步后生效。';
 }
 
@@ -633,7 +650,7 @@ async function preview(node, { peer, url }) {
       if (previewOwner !== owner) return;
       previewOwner = undefined;
       if (owner.id && generation === lease.generation && !lease.closing)
-        lease.run(current => current.cancel_web_request(owner.id).catch(() => {}), { observe: true });
+        lease.run('cancel_web_request', current => current.cancel_web_request(owner.id).catch(() => {}));
     },
   };
   const active = () => previewOwner === owner && generation === lease.generation && !lease.closing && dialog.open;
@@ -677,7 +694,7 @@ async function preview(node, { peer, url }) {
       }
     };
     function schedule(delay) {
-      setTimeout(() => { if (active()) lease.run(drain, { observe: true }); }, delay);
+      setTimeout(() => { if (active()) lease.run('read_web_binary', drain); }, delay);
     }
     schedule(0);
   } catch (error) {
@@ -725,23 +742,27 @@ async function attach(node, { peer, workspace }) {
     workspace = JSON.parse(created).workspace;
   }
   if (lease.closing) return;
-  const { id } = JSON.parse(await node.attach_terminal(peer, workspace, 80, 24));
+  const { id, max_chunk_bytes } = JSON.parse(await node.attach_terminal(peer, workspace, 80, 24));
   if (lease.closing) return;
-  terminal = { peer, workspace, id, decoder: new TextDecoder(), output: '', inputs: 0 };
+  terminal = {
+    peer, workspace, id, attachment: ++attachment, maxBytes: max_chunk_bytes,
+    output: '', inputs: new Set(), turn: 0,
+  };
   drainTerminal(terminal);
 }
 
 async function drainTerminal(session) {
   while (session === terminal && !lease.closing && !session.detaching) {
-    await lease.run(async node => {
-      if (session !== terminal || session.detaching || lease.queue.some(job => job.exclusive)) return;
+    const turn = session.turn;
+    await lease.run('terminal_output', async node => {
+      if (session !== terminal || session.detaching || turn !== session.turn) return;
       await readTerminal(node, session);
     });
   }
 }
 
 async function readTerminal(node, session) {
-  const { id, decoder } = session;
+  const { id } = session;
   try {
     session.wait = node.terminal_wait();
     const raw = await node.terminal_output(session.wait, session.peer, id);
@@ -752,9 +773,9 @@ async function readTerminal(node, session) {
       await node.cancel_terminal(id);
       terminal = undefined;
       message = '终端连接已结束。';
-    } else if (event.message?.type === 'bytes') {
-      const chunk = decoder.decode(new Uint8Array(event.message.data), { stream: true });
-      terminal.output = (terminal.output + chunk).slice(-4096);
+    } else {
+      // The attachment owns incremental UTF-8 decoding and the bounded tail.
+      session.output = event.output;
     }
     repaint();
   } catch (error) {
@@ -771,9 +792,6 @@ async function readTerminal(node, session) {
 
 async function perform(node, [name, arg, second, third], file) {
   switch (name) {
-    case 'open': return open();
-    case 'create': return enter(node, name, arg);
-    case 'join': return enter(node, arg.startsWith('miocube://guest/') ? 'guest' : 'join', second, arg);
     case 'retry': await node.request_join(false); return '';
     case 'retryManual':
     case 'rejoin':
@@ -782,14 +800,29 @@ async function perform(node, [name, arg, second, third], file) {
       if (!lease.closing) await node.request_join(false);
       return '';
     case 'redeem': await node.redeem_guest(); break;
-    case 'endGuest': await node.end_guest(); break;
-    case 'alias': await node.set_device_display_name(arg); break;
+    case 'endGuest': {
+      const receipt = JSON.parse(await node.end_guest(arg));
+      if (!receipt.ended_locally || (arg && arg !== receipt.record)) return '未能核对本机退出决定。';
+      return receipt.delivery.every(row => row.saved)
+        ? '本机访问已结束，所有相关设备已确认保存。'
+        : '本机访问已结束，部分设备尚未确认保存。';
+    }
+    case 'alias':
+      await node.set_device_display_name(arg);
+      return '设备名称已保存，成员设备将在后续联系时同步。';
     case 'saved': await node.acknowledge_recovery_saved(); break;
     case 'export': {
       if (!arg) return '请先填写恢复卡口令。';
       const card = await node.export_recovery_in_worker(arg);
       if (lease.closing) return;
-      return download(new Blob([card], { type: 'text/plain' }), 'MioCube-恢复卡.txt');
+      const requested = download(new Blob([card], { type: 'text/plain' }), 'MioCube-恢复卡.txt');
+      if (!requested || lease.closing) return;
+      try {
+        await node.record_recovery_delivery(card);
+        return requested;
+      } catch {
+        return '已请求下载，但无法登记本次导出。请核对当前网络并重新导出。';
+      }
     }
     case 'inspect': return inspect(node, arg, file);
     case 'invite': return share(node.invitation());
@@ -803,8 +836,16 @@ async function perform(node, [name, arg, second, third], file) {
       return '已创建提案，请核对下方待确认操作。';
     case 'confirm': await node.confirm_device_operation(arg); break;
     case 'execute': await node.execute_device_operation(arg); break;
-    case 'requestConfirmation': await node.request_device_confirmation(arg.id, arg.peer); break;
-    case 'collect': await node.collect_device_result(arg.id, arg.peer); break;
+    case 'requestConfirmation':
+    case 'collect': {
+      const result = name === 'collect'
+        ? await node.collect_device_result(arg.id, arg.peer)
+        : await node.request_device_confirmation(arg.id, arg.peer);
+      const entry = JSON.parse(result);
+      if (entry.operation.id !== arg.id) return '操作不匹配，请重新读取。';
+      if (entry.stage === 'confirmed') return '已取回该操作的确认结果。';
+      return name === 'collect' ? '对方尚未确认，请稍后取回。' : '已请求对方确认，请稍后取回结果。';
+    }
     case 'sync': await node.sync_services(arg); break;
     case 'rule': return setRule(node, arg);
     case 'guest': {
@@ -828,30 +869,30 @@ async function perform(node, [name, arg, second, third], file) {
     case 'reject': if (!node.reject_file(arg)) return '接收请求已结束。'; break;
     case 'cancel': if (!node.cancel_file(arg)) return '该任务已无法取消。'; break;
     case 'check': await node.check_file_result(arg); break;
+    case 'abandon': await node.abandon_file(arg); return '已移除本机发送记录。';
+    case 'clearPartial': await node.clear_file_partial(arg); return '已清理本机半文件。';
     case 'download': return download(await node.received_file(arg), arg);
     case 'terminal': return attach(node, arg);
-    case 'input':
-      if (!terminal || terminal.peer !== arg.peer) return '终端未连接。';
-      await node.send_terminal(terminal.id, JSON.stringify({
-        type: 'bytes', data: Array.from(new TextEncoder().encode(arg.line + '\r')),
-      }));
-      break;
+    case 'input': {
+      const session = terminal;
+      try {
+        await node.send_terminal_line(session.id, arg.line);
+      } catch (error) {
+        if (/terminal input too large/i.test(String(error))) {
+          return '输入过长，含回车最多 ' + session.maxBytes + ' 字节。';
+        }
+        throw error;
+      }
+      if (session !== terminal || session.detaching || lease.closing) return;
+      session.accepted = Math.max(session.accepted ?? 0, arg.edit);
+      repaint();
+      return '';
+    }
     case 'detach':
       if (!terminal || terminal.peer !== arg) return '终端未连接。';
       try { await node.detach_terminal(terminal.id); }
       finally { terminal = undefined; }
       break;
-    case 'forward': {
-      const payload = new TextEncoder().encode(arg.input);
-      const size = Number(arg.size);
-      if (payload.length > 4096 || !Number.isInteger(size) || size < 1 || size > 4096) {
-        return '请求和响应均不能超过 4096 字节，响应至少 1 字节。';
-      }
-      const bytes = await node.forward_exchange(arg.peer, arg.protocol, arg.target, payload, size);
-      if (lease.closing) return;
-      forward = { peer: arg.peer, protocol: arg.protocol, text: new TextDecoder().decode(bytes) };
-      break;
-    }
     case 'web': return preview(node, arg);
     case 'openDesktopStream': return openDesktopStream(node, arg);
     case 'closeDesktopStream':
@@ -862,20 +903,75 @@ async function perform(node, [name, arg, second, third], file) {
   return '操作完成。';
 }
 
+function forward({ peer, protocol, target, input, size }) {
+  const key = peer + ':' + protocol;
+  const row = { peer, protocol, target, state: 'pending' };
+  exchanges.set(key, row);
+  repaint();
+  const settle = result => {
+    if (lease.closing || exchanges.get(key) !== row) return;
+    Object.assign(row, result);
+    repaint();
+  };
+  const payload = new TextEncoder().encode(input);
+  const tcp = protocol === 'tcp';
+  if (payload.length > 4096) return settle({ state: 'error', error: '请求最多 4096 字节。' });
+  if (tcp && (!/^\d+$/.test(size) || Number(size) > 4096)) {
+    return settle({ state: 'error', error: '请填写 0–4096 的响应字节数。' });
+  }
+  return lease.run('forward_exchange', async node => {
+    try {
+      const bytes = await node.forward_exchange(peer, protocol, target, payload, tcp ? Number(size) : undefined);
+      settle({
+        state: 'received', bytes: bytes.byteLength, truncated: bytes.byteLength > 4096,
+        text: new TextDecoder().decode(bytes.subarray(0, 4096)),
+      });
+    } catch (error) {
+      const detail = /response too large/i.test(String(error)) ? '回复超过单次交换上限。'
+        : /timeout|timed out|deadline/i.test(String(error)) ? '等待回复超时。' : failure(error);
+      settle({ state: 'error', error: detail });
+    }
+  });
+}
+
 const expires = seconds => BigInt(Math.floor(Date.now() / 1000) + seconds);
 
-// Default to exclusive: every entry here is an audited SDK &self call.
-const shared = new Set([
-  'export', 'send', 'resume', 'accept', 'reject', 'cancel', 'check', 'download', 'invite', 'inspect',
-  'terminal', 'input', 'detach', 'forward', 'web', 'openDesktopStream', 'closeDesktopStream',
-]);
-const terminalCommands = new Set(['terminal', 'input']);
+// Translate workbench verbs to SDK calls. The SDK classifies the borrow.
+const methods = {
+  retry: 'request_join', retryManual: 'new_manual_attempt', rejoin: 'new_rejoin_attempt',
+  redeem: 'redeem_guest', endGuest: 'end_guest', alias: 'set_device_display_name',
+  saved: 'acknowledge_recovery_saved', export: 'export_recovery_in_worker', inspect: 'status',
+  invite: 'invitation', precode: 'precode_invitation', decide: 'approve_admission',
+  propose: 'propose_device_operation', confirm: 'confirm_device_operation', execute: 'execute_device_operation',
+  requestConfirmation: 'request_device_confirmation', collect: 'collect_device_result',
+  sync: 'sync_services', rule: 'edit_service_rule', guest: 'issue_service_guest', revoke: 'revoke_guest',
+  receive: 'enable_files', send: 'send_file', resume: 'continue_file', accept: 'approve_file',
+  reject: 'reject_file', cancel: 'cancel_file', check: 'check_file_result', download: 'received_file',
+  abandon: 'abandon_file', clearPartial: 'clear_file_partial', terminal: 'attach_terminal',
+  input: 'send_terminal_line', detach: 'detach_terminal', web: 'begin_web_response',
+  openDesktopStream: 'open_desktop_stream_cancellable', closeDesktopStream: 'state_snapshot',
+};
 
 export async function dispatch(command) {
   await sdk;
   if (lease.closing) return;
   const args = JSON.parse(command);
   const [name, arg] = args;
+  if (name === 'open') {
+    void lease.transition(open);
+    return;
+  }
+  if (!lease.generation || lease.opening) return;
+  if (name === 'create' || name === 'join') {
+    void lease.transition(() => name === 'create'
+      ? enter(lease.node, name, arg)
+      : enter(lease.node, arg.startsWith('miocube://guest/') ? 'guest' : 'join', args[2], arg));
+    return;
+  }
+  if (name === 'forward') {
+    void forward(arg);
+    return;
+  }
   const purpose = name === 'send' ? '发送到 ' + arg
     : { resume: '重选原文件继续发送', inspect: '本地核验恢复卡' }[name];
   const generation = lease.generation;
@@ -890,21 +986,35 @@ export async function dispatch(command) {
       session.detaching = true;
       session.wait?.interrupt();
     } else {
-      if (session.inputs >= 16 || arg.line.length > 16384) {
-        message = '终端输入过长或队列已满，请稍后重试。';
+      if (arg.attachment !== session.attachment || session.inputs.has(arg.edit) ||
+          session.accepted >= arg.edit) return;
+      if (session.inputs.size >= 16) {
+        message = '终端输入队列已满，请稍后重试。';
         return repaint();
       }
-      session.inputs++;
+      session.inputs.add(arg.edit);
     }
   }
-  lease.run(node => {
+  if (session && name !== 'input') {
+    session.turn++;
+    session.wait?.interrupt();
+  }
+  if (name === 'terminal') {
+    if (lease.attaching) return;
+    lease.attaching = true;
+  }
+  if (name === 'closeDesktopStream' && desktop?.peer === arg) desktop.opening?.cancel();
+  const method = name === 'decide' && !args[3] ? 'reject_admission'
+    : name === 'receive' && !arg ? 'disable_files' : methods[name];
+  lease.run(method, node => {
     if (name === 'input' || name === 'detach') {
       if (session !== terminal || (name === 'input' && session.detaching)) return;
     }
     return lease.result(() => perform(node, args, file));
-  }, { exclusive: !shared.has(name), session: terminalCommands.has(name),
-    observe: name === 'detach' || name === 'closeDesktopStream' })
-    .finally(() => { if (name === 'input') session.inputs--; });
+  }).finally(() => {
+    if (name === 'input') session.inputs.delete(arg.edit);
+    if (name === 'terminal') lease.attaching = false;
+  });
 }
 
 const opus = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
@@ -1128,7 +1238,7 @@ class DesktopViewer {
   }
 
   notice(text) {
-    byId('desktop-notice').textContent = text;
+    byId('desktop-notice').textContent = text || (this.viewOnly ? '仅观看' : '');
     this.reveal();
   }
 
@@ -1175,7 +1285,7 @@ class DesktopViewer {
     this.pcm?.port.close();
     this.audioContext?.close().catch(() => {});
     this.canvas.width = 0;
-    if (reason) lease.run(() => lease.result(() => reason));
+    if (reason) lease.run('state_snapshot', () => lease.result(() => reason));
   }
 
   receive(event, data) {
@@ -1183,14 +1293,25 @@ class DesktopViewer {
       case 'ready':
         this.audioEpoch = BigInt(event.ready.audio_epoch);
         this.setAudio(event.ready.audio_state);
+        this.setInputs(event.ready.inputs);
         this.resetVideo(event.ready);
         break;
+      case 'inputs_changed':
+        this.clearInput();
+        this.setInputs(event.caps);
+        if (!event.caps.relative_pointer && document.pointerLockElement === this.canvas) {
+          document.exitPointerLock();
+        }
+        if (this.viewOnly) this.notice('对端已停止输入控制，当前仅可观看。');
+        else this.present();
+        break;
       case 'input_granted':
+        this.setInputs(event.caps);
         clearTimeout(this.receiptTimer);
         this.receiptTimer = undefined;
         this.grant = event.stamp;
         if (this.paused || this.recovering || !this.last || !document.hasFocus()) return this.release();
-        this.caps = event.caps;
+        this.caps = this.viewOnly ? {} : event.caps;
         byId('lock-pointer').disabled = !this.caps.relative_pointer;
         byId('ime-toggle').disabled = !this.caps.text_commit;
         break;
@@ -1204,6 +1325,21 @@ class DesktopViewer {
       case 'audio_reset':
         this.audioEpoch = BigInt(event.audio_epoch);
         this.silence();
+        break;
+      case 'audio_interrupted':
+        if (!this.muted && this.audioAvailable && BigInt(event.audio_epoch) === this.audioEpoch) {
+          this.silence();
+          this.audioInterrupted = true;
+          this.soundLabel();
+          this.notice('音频传输中断，画面仍可观看。');
+        }
+        break;
+      case 'audio_recovered':
+        if (this.audioInterrupted && BigInt(event.audio_epoch) === this.audioEpoch) {
+          this.audioInterrupted = false;
+          this.soundLabel();
+          this.notice('音频传输已恢复。');
+        }
         break;
       case 'audio_state': this.setAudio(event.state); break;
       case 'audio': this.decodeAudio(event, data); break;
@@ -1283,7 +1419,7 @@ class DesktopViewer {
             this.notice('');
             this.status = this.canvas.width + ' × ' + this.canvas.height + ' · ' + format.codec.toUpperCase();
             byId('desktop-stats').textContent = this.status;
-            lease.run(refresh, { observe: true });
+            lease.run('state_snapshot', refresh);
           }
           this.frames++;
           this.retries = 0;
@@ -1339,6 +1475,13 @@ class DesktopViewer {
     this.handle.request_keyframe();
   }
 
+  setInputs(caps) {
+    // The SDK validates the negotiated ceiling. Video resets and focus
+    // changes must not restore a retired input capability.
+    this.viewOnly ||= !(caps.absolute_pointer || caps.relative_pointer || caps.keyboard ||
+      caps.native_touch || caps.text_commit || caps.sas);
+  }
+
   present() {
     if (!this.last || !this.handle || this.grant || this.receiptTimer || this.paused ||
         !document.hasFocus() || this.recovering || this.receipts >= 3) return;
@@ -1353,14 +1496,18 @@ class DesktopViewer {
 
   setAudio(state) {
     this.audioAvailable = capabilities.opus && state !== 'unavailable';
-    if (!this.audioAvailable || state === 'disabled_by_viewer') this.mute();
+    if (!this.audioAvailable) {
+      this.audioInterrupted = false;
+      this.silence();
+    }
     this.soundLabel();
   }
 
   soundLabel() {
     const button = byId('sound');
-    button.disabled = !this.audioAvailable || !this.handle || this.soundStarting;
-    button.textContent = !this.audioAvailable ? '无音频' : this.muted ? '开启声音' : '静音';
+    button.disabled = (!this.audioAvailable && this.muted) || !this.handle || this.soundStarting;
+    button.textContent = !this.audioAvailable ? (this.muted ? '无音频' : '无音频 · 关闭声音')
+      : this.muted ? '开启声音' : this.audioInterrupted ? '音频中断 · 关闭声音' : '静音';
   }
 
   silence() {
@@ -1375,6 +1522,7 @@ class DesktopViewer {
     this.soundGeneration++;
     const notify = !this.muted && this.handle && desktop === this;
     this.muted = true;
+    this.audioInterrupted = false;
     this.silence();
     this.audioContext?.suspend().catch(() => {});
     this.soundLabel();
@@ -1405,6 +1553,7 @@ class DesktopViewer {
         this.pcm.onprocessorerror = () => { if (desktop === this) this.mute(); };
         this.pcm.connect(ctx.destination);
       }
+      if (!this.audioAvailable) return;
       this.handle.update_settings('{"type":"update_settings","audio_enabled":true}');
       this.muted = false;
     } catch {
@@ -1480,11 +1629,11 @@ class DesktopViewer {
     this.notice('正在连接远程桌面…');
     click('disconnect', () => {
       this.close();
-      lease.run(refresh, { observe: true });
+      lease.run('state_snapshot', refresh);
     });
     click('minimize', () => {
       this.hide();
-      lease.run(refresh, { observe: true });
+      lease.run('state_snapshot', refresh);
     });
     click('keyframe', () => this.handle?.request_keyframe());
     click('sound', () => this.toggleSound());
@@ -1584,7 +1733,7 @@ class DesktopViewer {
 
   send(type, data) {
     this.flushMotion();
-    if (!this.grant || !this.handle) return;
+    if (!this.grant || !this.handle || (this.viewOnly && type !== 'release_input')) return;
     try {
       if (type === 'pointer') this.handle.pointer(data.x, data.y);
       else this.handle.send_input(JSON.stringify({ type, data }));
@@ -1672,6 +1821,7 @@ class DesktopViewer {
     this.on(canvas, 'focus', () => this.present());
     for (const phase of ['down', 'move', 'up', 'cancel']) {
       this.on(canvas, 'pointer' + phase, event => {
+        if (this.viewOnly) return;
         if (phase === 'down') canvas.focus();
         if (event.pointerType === 'mouse') {
           if (phase === 'down' && !locked()) canvas.setPointerCapture(event.pointerId);
@@ -1684,7 +1834,7 @@ class DesktopViewer {
     }
     // Mouse events include chord transitions that pointerdown/up omit.
     this.on(canvas, 'mousemove', event => {
-      if (!this.grant) return;
+      if (!this.grant || this.viewOnly) return;
       if (locked()) {
         this.queueMotion('relative', fixed(event.movementX), fixed(event.movementY));
       } else {
@@ -1696,7 +1846,7 @@ class DesktopViewer {
       this.on(canvas, down ? 'mousedown' : 'mouseup', event => {
         prevent(event);
         const button = ['left', 'middle', 'right', 'x1', 'x2'][event.button];
-        if (!this.grant || !button || (!down && !this.buttons.has(button))) return;
+        if (this.viewOnly || !this.grant || !button || (!down && !this.buttons.has(button))) return;
         if (!locked()) {
           const pos = this.point(event, !down);
           if (!pos) return;
@@ -1731,7 +1881,13 @@ class DesktopViewer {
     }
     this.on(canvas, 'wheel', event => {
       prevent(event);
-      if (!this.grant || (!locked() && !this.point(event, false))) return;
+      if (this.viewOnly || !this.grant) return;
+      if (!locked()) {
+        const pos = this.point(event, false);
+        if (!pos) return;
+        this.send('pointer', pos);
+        if (!this.grant) return;
+      }
       const step = [1 / 100, 1 / 3, 1][event.deltaMode];
       this.send('wheel', {
         delta_x: this.caps.horizontal_scroll ? fixed(event.deltaX * step) : 0,
@@ -1741,7 +1897,7 @@ class DesktopViewer {
     const field = byId('desktop-ime');
     this.on(field, 'compositionend', event => {
       field.value = '';
-      if (!event.data || !this.grant) return;
+      if (!event.data || !this.grant || !this.caps.text_commit) return;
       if (new TextEncoder().encode(event.data).length > 1024) return this.notice('每次最多提交 1024 字节。');
       this.send('text_commit', { geometry_generation: this.grant.geometry_generation, tx: '0', text: event.data });
     });
@@ -1782,12 +1938,12 @@ async function start() {
   byId('startup').textContent = '';
   await sdk;
   probe.then(support => { capabilities = support; repaint(); });
-  await lease.run(() => lease.result(open), { exclusive: true });
+  await lease.transition(open);
   if (lease.closing) return;
   window.__miocubeWebHost = Object.freeze({
     ready: true, get capabilities() { return capabilities; },
     get nodeReady() { return Boolean(lease.node && !lease.closing); },
-    getNotificationStatus, getNotificationCards, setNotificationPreferences,
+    getNotificationSession, getNotificationStatus, getNotificationCards, setNotificationPreferences,
     sendNotificationIntent, requestBrowserNotificationPermission, onNotificationFeedChange,
     desktopStream: Object.freeze({
       open: peer => dispatch(JSON.stringify(['openDesktopStream', peer])),
@@ -1801,16 +1957,11 @@ async function start() {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return suspendNotifications();
-  lease.run(node => {
-    if (node && lease.ready && JSON.parse(node.state_snapshot()).status.stage === 'Complete') {
-      attachNotifications(node);
-    }
-    observeFiles(node);
-    repaint();
-  }, { observe: true });
+  // Expiry timers may have been throttled while this tab was hidden.
+  lease.run('state_snapshot', refresh);
 });
-window.addEventListener('offline', () => lease.run(refresh, { observe: true }));
-window.addEventListener('online', () => lease.run(refresh, { observe: true }));
+window.addEventListener('offline', () => lease.run('state_snapshot', refresh));
+window.addEventListener('online', () => lease.run('state_snapshot', refresh));
 window.addEventListener('beforeunload', suspendNotifications);
 window.addEventListener('pagehide', closeNode, { once: true });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });

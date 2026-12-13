@@ -7,8 +7,8 @@ use crate::{
     channel_stream::{BoundChannel, ReplacementDenied, ReplacementSlot},
     data_stream::DataStream,
     forwarding::{
-        self, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, ServeRule, ServeRuleError,
-        ServeWhitelist, TcpMode,
+        self, ChannelReady, ChannelRequest, Exchange, MemberTcpOpen, Protocol, ServeProtocol,
+        ServeRule, ServeRuleError, ServeWhitelist, TcpMode,
     },
     native_client::{ClientError, NativeClient, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
@@ -64,9 +64,25 @@ struct Listener {
     listen: SocketAddr,
     cancel: CancellationToken,
     join: JoinHandle<()>,
+    outcome: tokio::sync::watch::Receiver<Option<io::Result<()>>>,
     counters: Arc<Mutex<ListenerCounters>>,
 }
 impl Listener {
+    async fn stopped(
+        mut outcome: tokio::sync::watch::Receiver<Option<io::Result<()>>>,
+    ) -> io::Result<()> {
+        // Cancellation is also used to stop child flows. Only the listener
+        // worker can say whether accept ended normally.
+        let result = outcome
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| io::Error::other("forward listener exited without an outcome"))?;
+        match result.as_ref().unwrap() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    }
+
     fn active(&self) -> bool {
         !self.cancel.is_cancelled() && !self.join.is_finished()
     }
@@ -99,7 +115,7 @@ enum ChannelOpen {
     Decline(ChannelReady),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServeConfig {
     rules: ServeWhitelist,
@@ -148,18 +164,6 @@ fn new_serve_rule(protocol: Protocol, target: SocketAddr, label: Option<&str>) -
     );
     rule.enabled = true;
     rule
-}
-
-impl Default for ServeConfig {
-    fn default() -> Self {
-        Self {
-            rules: ServeWhitelist::default(),
-            // First-time rule configuration is usable without a separate
-            // enable step. An empty whitelist never authorizes a target.
-            tcp_enabled: true,
-            udp_enabled: true,
-        }
-    }
 }
 
 impl ServeConfig {
@@ -872,9 +876,7 @@ impl NativeForwarding {
         let result = async {
             let mut stream = tokio::time::timeout(Duration::from_secs(10), connection.stream(false)).await??;
             let open: forwarding::Open = tokio::time::timeout(Duration::from_secs(10), stream.read_control()).await??;
-            if open.channel.is_some() {
-                return Err("business channel requires a paired carrier".into());
-            }
+            open.validate(protocol)?;
             let owner = match self.claim(peer, protocol, open.target, Some(receiver), receiver.cancel.child_token()) {
                 Ok(owner) => owner,
                 Err(denial) => {
@@ -894,7 +896,10 @@ impl NativeForwarding {
                         Protocol::Tcp => {
                             let socket = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(open.target)).await??;
                             stream.write_control(&forwarding::Ready { connected: true }).await?;
-                            tcp_bridge(socket, stream).await?;
+                            match open.tcp_response_bytes {
+                                Some(bytes) => forwarding::serve_tcp_exchange(stream, socket, bytes).await?,
+                                None => tcp_bridge(socket, stream).await?,
+                            }
                             // Preserve final bytes until the consumer releases its reader.
                             tokio::time::timeout(IDLE, connection.wait_for_drain()).await?;
                             Ok(())
@@ -1421,21 +1426,19 @@ impl NativeClient {
             .remove(id);
     }
 
-    /// One bounded request/response, using the same provider and wire as the
-    /// browser operation. A local application listener is optional for SDK use.
+    /// TCP returns exactly the requested bytes after the provider delivers
+    /// the request and its EOF. UDP returns one whole datagram, even if empty.
     pub async fn forward_exchange(
         &self,
         address: EndpointAddr,
-        protocol: Protocol,
+        operation: Exchange,
         target: SocketAddr,
         payload: &[u8],
-        response_bytes: usize,
     ) -> Result<Vec<u8>, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        if payload.len() > forwarding::MAX_EXCHANGE || response_bytes > forwarding::MAX_EXCHANGE {
-            return Err("forward exchange too large".into());
-        }
+        operation.validate(payload)?;
+        let protocol = operation.protocol();
         let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
         let owner = client_runtime.forwarding.claim(
             peer,
@@ -1451,7 +1454,7 @@ impl NativeClient {
                 let resources = &client_runtime.resources;
                 let forwarding = &client_runtime.forwarding;
                 let contact = resources.dial_service(address.clone(), protocol.into()).await?;
-                if protocol == Protocol::Tcp && contact.is_member() {
+                if let Exchange::Tcp { response_bytes } = operation && contact.is_member() {
                     let carrier = contact.channel(MemberService::TcpChannel, None).await?;
                     forwarding.attach(&owner, carrier.0.clone())?;
                     let channel = forwarding.outgoing_channel(&owner, &carrier.2)?;
@@ -1460,8 +1463,8 @@ impl NativeClient {
                 }
                 let connection = contact.open(protocol.into()).await?;
                 client_runtime.forwarding.attach(&owner, connection.clone())?;
-                let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
-                Ok(forwarding::exchange(stream, protocol, payload, response_bytes).await?)
+                let stream = connection.stream(true).await?;
+                Ok(forwarding::exchange(stream, target, payload, operation).await?)
             } => result,
         }
     }
@@ -1509,6 +1512,17 @@ impl NativeClient {
             allowed_peers: None,
         })
         .await
+    }
+
+    pub(crate) fn serve_rule_summaries(&self) -> Vec<miocube_types::host_ipc::ServeRuleSummary> {
+        let runtime = self.runtime();
+        let web = runtime.web.provider_enabled();
+        let state = runtime.forwarding.state.lock().unwrap();
+        state.serve.rules.summaries(|protocol| match protocol {
+            ServeProtocol::Tcp => state.serve.tcp_enabled,
+            ServeProtocol::Udp => state.serve.udp_enabled,
+            ServeProtocol::WebTcp => web,
+        })
     }
 
     pub fn serve_whitelist(&self) -> ServeWhitelist {
@@ -1575,10 +1589,9 @@ impl NativeClient {
             .unwrap()
             .listeners
             .get(&id)
-            .filter(|listener| listener.active())
-            .map(|listener| listener.cancel.clone());
-        if let Some(stopped) = stopped {
-            stopped.cancelled().await;
+            .map(|listener| listener.outcome.clone());
+        if let Some(outcome) = stopped {
+            Listener::stopped(outcome).await?;
         }
         Ok(())
     }
@@ -1637,19 +1650,23 @@ impl NativeClient {
             return Err("forward unavailable or denied".into());
         }
         let id = allocate_service_handle(&client_runtime.forwarding.handles)?;
-        // Also wake observers if the worker is aborted before its first poll.
+        let (finished, outcome) = tokio::sync::watch::channel(None);
+        // Stop child flows even if the worker is aborted.
         let stop_on_exit = cancel.clone().drop_guard();
         let join = tokio::spawn(async move {
             let _stop_on_exit = stop_on_exit;
             let mut tasks = JoinSet::new();
             let mut udp_peers = BTreeMap::<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>::new();
-            loop {
+            let result = loop {
                 tokio::select! {
                     biased;
-                    _ = child_cancel.cancelled() => break,
+                    _ = child_cancel.cancelled() => break Ok(()),
                     result = tasks.join_next(), if !tasks.is_empty() => { if let Some(Ok(Some(peer))) = result { udp_peers.remove(&peer); } },
                     result = socket.accept() => {
-                        let Ok(input) = result else { break };
+                        let input = match result {
+                            Ok(input) => input,
+                            Err(error) => break Err(error),
+                        };
                         let input = match input {
                             Accepted::DroppedDatagram => {
                                 worker_counters.lock().unwrap().dropped_datagrams += 1;
@@ -1733,7 +1750,8 @@ impl NativeClient {
                         });
                     }
                 }
-            }
+            };
+            finished.send_replace(Some(result));
             child_cancel.cancel();
             while tasks.join_next().await.is_some() {}
         });
@@ -1746,6 +1764,7 @@ impl NativeClient {
                 listen,
                 cancel,
                 join,
+                outcome,
                 counters,
             },
         );
@@ -1855,6 +1874,9 @@ mod tests {
         // The signed ACL alone authorizes neither an absent target nor a
         // configured target that has no grant for this peer.
         assert!(provider.serve_whitelist().rules().is_empty());
+        for service in provider.forwarding_status()["services"].as_array().unwrap() {
+            assert_eq!(service["master_enabled"], false);
+        }
         // Deny the final rename, not the edit: the candidate must not leak
         // into the live whitelist or into a later successful commit.
         let config_path = provider
@@ -2017,7 +2039,8 @@ mod tests {
                 },
             )
             .await?;
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        // WSL2 can drop large IPv4 loopback replies before the bridge sees them.
+        let socket = UdpSocket::bind("[::1]:0").await?;
         let target = socket.local_addr()?;
         provider
             .update_serve_config(ServeEdit::Add {
@@ -2027,8 +2050,24 @@ mod tests {
                 allowed_peers: BTreeSet::from([peer]),
             })
             .await?;
+        let udp_rule = || {
+            provider
+                .serve_rule_summaries()
+                .into_iter()
+                .find(|r| {
+                    r.protocol == miocube_types::host_ipc::ServeRuleProtocol::Udp
+                        && r.target == target
+                })
+                .unwrap()
+        };
+        let mut saved = udp_rule();
+        assert!(saved.enabled && !saved.master_enabled);
+        provider.set_forwarding_master(Protocol::Udp, true).await?;
+        saved.master_enabled = true;
+        assert_eq!(udp_rule(), saved);
+        let rules = provider.serve_whitelist();
         let exchange =
-            consumer.forward_exchange(provider.address(), Protocol::Udp, target, b"live", 1);
+            consumer.forward_exchange(provider.address(), Exchange::Udp, target, b"live");
         tokio::pin!(exchange);
         let mut bytes = [0; 8];
         let (count, _) = tokio::select! {
@@ -2050,6 +2089,37 @@ mod tests {
                 .await?
                 .is_err()
         );
+        // Reinstalling the saved rule restores the same target. Empty UDP
+        // replies are real packets; large ones must never be truncated.
+        provider.set_serve_whitelist(rules).await?;
+        for size in [0, 1, 4097, forwarding::MAX_EXCHANGE + 1] {
+            let response = vec![b'x'; size];
+            let answer = async {
+                let (count, from) = socket.recv_from(&mut bytes).await?;
+                assert_eq!(&bytes[..count], b"probe");
+                socket.send_to(&response, from).await
+            };
+            let call =
+                consumer.forward_exchange(provider.address(), Exchange::Udp, target, b"probe");
+            let (sent, result) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(answer, call)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("UDP exchange after rule restore timed out: {size} bytes"));
+            assert_eq!(sent?, size);
+            if size > forwarding::MAX_EXCHANGE {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            } else {
+                assert_eq!(result?, response);
+            }
+        }
         Ok(())
     }
 
@@ -2061,10 +2131,9 @@ mod tests {
         let error = consumer
             .forward_exchange(
                 provider.address(),
-                Protocol::Tcp,
+                Exchange::Tcp { response_bytes: 1 },
                 target.local_addr()?,
                 b"denied",
-                1,
             )
             .await
             .unwrap_err();
@@ -2175,6 +2244,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listener_outcome_survives_worker_exit_and_multiple_observers() {
+        let (finished, outcome) = tokio::sync::watch::channel(None);
+        finished.send_replace(Some(Err(io::ErrorKind::ConnectionAborted.into())));
+        drop(finished);
+        for observer in [outcome.clone(), outcome] {
+            assert_eq!(
+                Listener::stopped(observer).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn listener_activity_excludes_cancelled_and_finished_workers() {
         let mut listener = Listener {
             peer: VerifyingKey::from_bytes(iroh::SecretKey::generate().public().as_bytes())
@@ -2184,6 +2266,7 @@ mod tests {
             listen: "127.0.0.1:1235".parse().unwrap(),
             cancel: CancellationToken::new(),
             join: tokio::spawn(std::future::pending()),
+            outcome: tokio::sync::watch::channel(None).1,
             counters: Arc::new(Mutex::new(ListenerCounters::default())),
         };
         assert!(listener.active());

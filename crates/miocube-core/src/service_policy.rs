@@ -9,6 +9,13 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use miocube_types::host_ipc::GuestPhase;
+use miocube_types::{
+    DigestId, NodeId, VerifyingKeyId,
+    host_ipc::{
+        GuestDepartureDelivery, GuestDepartureReceipt, GuestDepartureTarget, LocalApiErrorCode,
+        LocalApiOfferSelector, SubnetOfferCandidate,
+    },
+};
 use p2panda_auth::Access;
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -23,15 +30,16 @@ use crate::{
         },
         ip_pool::{
             ConflictClaim, Ipv4Cidr, Ipv6Cidr, PeerVirtualIpAssignment, VirtualNetworkPool,
-            derive_site_id, resolve_network_vips,
+            derive_site_id, resolve_network_vips, suggest_conflict_claim,
         },
         packet::VnProto,
         route_table::{SubnetApproval, SubnetOfferRecord},
     },
 };
 
-pub const POLICY_ALPN: &[u8] = b"miocube/service-policy/1";
+pub const POLICY_ALPN: &[u8] = b"miocube/service-policy/2";
 pub const GUEST_ALPN: &[u8] = b"miocube/guest-invitation/1";
+/// Service ledger budget only; not a limit on management proofs or history.
 pub const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 // A single signed update can observe a full frontier of 4,096 digests.
@@ -66,6 +74,8 @@ pub struct GuestInvitation {
     pub token: [u8; 32],
 }
 impl GuestInvitation {
+    pub const LINK: &str = "miocube://guest/";
+
     pub fn id(&self) -> Hash {
         Hash::digest(&self.record)
     }
@@ -82,7 +92,7 @@ impl GuestInvitation {
     }
     pub fn text(&self) -> Result<String, PolicyError> {
         let bytes = Zeroizing::new(self.encode()?);
-        let mut link = String::from("miocube://guest/");
+        let mut link = String::from(Self::LINK);
         URL_SAFE_NO_PAD.encode_string(bytes.as_slice(), &mut link);
         Ok(link)
     }
@@ -94,7 +104,7 @@ impl GuestInvitation {
         let bytes = if let Some(value) = std::str::from_utf8(bytes)
             .ok()
             .map(str::trim)
-            .and_then(|s| s.strip_prefix("miocube://guest/"))
+            .and_then(|s| s.strip_prefix(Self::LINK))
         {
             URL_SAFE_NO_PAD
                 .decode_vec(value, &mut decoded)
@@ -587,6 +597,12 @@ impl RuleHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuleTarget {
+    Peer(VerifyingKey),
+    Guests,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuleStatus {
     pub provider: VerifyingKey,
@@ -614,6 +630,56 @@ pub struct GuestStatus {
     pub expires: u64,
     pub guest: Option<VerifyingKey>,
     pub ended: bool,
+}
+
+/// A management row is not a local guest session. A bound grant may be
+/// ineffective under the current ACL without having expired or ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationPhase {
+    Pending,
+    Active,
+    Inactive,
+    Ended,
+    Expired,
+}
+
+#[derive(Serialize)]
+pub struct GuestInventoryRow<'a> {
+    #[serde(flatten)]
+    pub grant: &'a GuestStatus,
+    pub phase: InvitationPhase,
+    pub can_revoke: bool,
+}
+
+/// Only a local, signed exit can be retried. Delivery acknowledgements
+/// belong to this exact decision and each distinct target, not to the grant.
+pub struct GuestExit {
+    record: Vec<u8>,
+    receipt: GuestDepartureReceipt,
+}
+
+impl GuestExit {
+    pub fn record(&self) -> &[u8] {
+        &self.record
+    }
+
+    pub fn receipt(&self) -> &GuestDepartureReceipt {
+        &self.receipt
+    }
+
+    /// Call only after a positive save acknowledgement on the authenticated
+    /// peer's exchange. A lost response leaves that target unconfirmed.
+    pub fn acknowledge(&mut self, peer: NodeId) -> Result<(), PolicyError> {
+        let target = self
+            .receipt
+            .delivery
+            .iter_mut()
+            .find(|entry| entry.node == peer)
+            .ok_or(PolicyError::Rejected)?;
+        target.saved = true;
+        Ok(())
+    }
 }
 
 /// Effective state of the local guest for this invitation, including its scope.
@@ -1411,39 +1477,50 @@ pub enum ServiceDeniedReason {
 }
 
 impl ServiceAccess {
-    /// Resolve both directions against the same signed provider rule. A missing
-    /// legacy declaration or rule cannot grant notification access.
-    pub fn notification_access(
-        &self,
-        scope: crate::notifications::NotificationScope,
-        user_consented: bool,
-    ) -> Option<crate::notifications::NotificationAccess> {
-        use crate::notifications::{Direction, NotificationAccess};
+    /// Recheck signed policy for an existing subscription. This alone
+    /// cannot authorize a new subscription or a queued OS invocation.
+    pub fn notification_permitted(&self, scope: crate::notifications::NotificationScope) -> bool {
+        use crate::notifications::Direction;
         let service = Service::Notifications;
-        let peer = VerifyingKey::from_bytes(scope.peer.as_bytes()).ok()?;
+        let Ok(peer) = VerifyingKey::from_bytes(scope.peer.as_bytes()) else {
+            return false;
+        };
         let (provider, recipient) = match scope.direction {
             Direction::Provide => (self.local, peer),
             Direction::Receive => (peer, self.local),
         };
-        if !user_consented
-            || peer == self.local
-            || !self.member(provider)
-            || !self.member(recipient)
-            || !self
+        self.ledger.anchor == Some(self.auth.anchor())
+            && peer != self.local
+            && self.member(provider)
+            && self.member(recipient)
+            && self
                 .current_declaration(provider, service)
                 .is_some_and(|d| d.capable && d.enabled)
-            || !self
+            && self
                 .ledger
                 .rule(provider, service)
                 .rule
                 .allows_member(recipient)
+    }
+
+    /// The bridge must be ready and supply this user's actual preference
+    /// for the peer and direction. The service switch is not consent.
+    pub fn notification_access(
+        &self,
+        scope: crate::notifications::NotificationScope,
+        preferences: Option<&miocube_types::notifications::NotificationPreferencesDto>,
+    ) -> Option<crate::notifications::NotificationAccess> {
+        let preferences = preferences?;
+        if !crate::notifications::valid_preferences(preferences)
+            || !self.notification_permitted(scope)
         {
             return None;
         }
-        Some(NotificationAccess {
+        Some(crate::notifications::NotificationAccess {
             network: self.ledger.anchor?.into(),
             local: miocube_types::NodeId::from_bytes(*self.local.as_bytes()),
             scope,
+            preferences: preferences.clone(),
         })
     }
 
@@ -1574,7 +1651,7 @@ impl ServiceAccess {
         enabled: bool,
     ) -> Result<serde_json::Value, PolicyError> {
         let mut policies = self.ledger.policies();
-        let mut guests = self.ledger.guests();
+        let mut guests: Vec<_> = self.guest_inventory_at(now()).collect();
         let service = invitation
             .map(GuestInvitation::details)
             .transpose()?
@@ -1583,7 +1660,7 @@ impl ServiceAccess {
             let scope = invitation.details()?;
             let provider = scope.provider;
             policies.retain(|p| p.provider == provider && p.service == scope.service);
-            guests.retain(|g| g.invitation == invitation.id());
+            guests.retain(|g| g.grant.invitation == invitation.id());
             provider
         } else {
             self.local
@@ -1597,19 +1674,72 @@ impl ServiceAccess {
             "policy":self.ledger.rule(provider, service)}],"declarations":declarations,"policies":policies,"guests":guests}),
         )
     }
-    /// Host inventory includes unbound and ended invitations. Activity belongs
-    /// to the signed grant, even when another issuer authorized the same peer.
+    /// Evaluate all invitations at one wall-clock instant (Unix seconds).
+    /// Adapters retain their own visibility scope; eligibility is not visibility.
+    pub fn guest_inventory_at(&self, current: u64) -> impl Iterator<Item = GuestInventoryRow<'_>> {
+        let admin = self.auth.is_daily_administrator(self.local);
+        self.ledger.guests.values().map(move |entry| {
+            let grant = &entry.status;
+            let phase = if grant.ended {
+                InvitationPhase::Ended
+            } else if current >= grant.expires {
+                InvitationPhase::Expired
+            } else if grant.guest.is_none() {
+                InvitationPhase::Pending
+            } else if self.ledger.invitation_live(entry, &self.auth, current) {
+                InvitationPhase::Active
+            } else {
+                InvitationPhase::Inactive
+            };
+            let can_revoke = !matches!(phase, InvitationPhase::Ended | InvitationPhase::Expired)
+                && (admin || self.local == grant.provider)
+                && self.member(grant.provider);
+            GuestInventoryRow {
+                grant,
+                phase,
+                can_revoke,
+            }
+        })
+    }
+
     pub fn managed_guests(&self) -> impl Iterator<Item = (&GuestStatus, bool)> {
-        let current = now();
-        self.ledger
-            .guests
-            .values()
-            .filter(move |entry| entry.issued_or_provided_by(self.local))
-            .map(move |entry| {
-                let active = entry.status.guest.is_some()
-                    && self.ledger.invitation_live(entry, &self.auth, current);
-                (&entry.status, active)
-            })
+        self.guest_inventory_at(now())
+            .filter(|row| row.grant.issuer == self.local || row.grant.provider == self.local)
+            .map(|row| (row.grant, row.phase == InvitationPhase::Active))
+    }
+
+    pub fn local_guest_exit(&self, invitation: Hash) -> Option<GuestExit> {
+        let entry = self.ledger.guests.get(&invitation)?;
+        if entry.status.guest != Some(self.local) {
+            return None;
+        }
+        let record = self.ledger.guest_end_record(invitation)?;
+        if !ServiceLedger::is_guest_end(&record, self.local) {
+            return None;
+        }
+        use GuestDepartureTarget::*;
+        let target = |key: VerifyingKey, role| GuestDepartureDelivery {
+            target: role,
+            node: NodeId::from_bytes(*key.as_bytes()),
+            saved: false,
+        };
+        let grant = &entry.status;
+        let delivery = if grant.issuer == grant.provider {
+            vec![target(grant.issuer, IssuerAndProvider)]
+        } else {
+            vec![
+                target(grant.issuer, Issuer),
+                target(grant.provider, Provider),
+            ]
+        };
+        Some(GuestExit {
+            receipt: GuestDepartureReceipt {
+                ended_locally: true,
+                record: DigestId::from_bytes(*Hash::digest(&record).as_bytes()),
+                delivery,
+            },
+            record,
+        })
     }
 
     pub fn managed_guest(&self, invitation: Hash) -> Option<&GuestStatus> {
@@ -1819,6 +1949,27 @@ impl ServiceAccess {
         )
     }
 
+    /// Recompute under the writer. Physical overlap is a local availability
+    /// issue, never a reason to sign a different network-wide assignment.
+    pub fn automatic_virtual_ip_claim(&self) -> Result<Option<ConflictClaim>, PolicyError> {
+        let anchor = self.network_anchor()?;
+        let members: Vec<_> = self.auth.nodes().into_iter().map(|(key, _)| key).collect();
+        let assignments = self.ledger.virtual_ip_assignments(&members);
+        let local = assignments.get(&self.local).ok_or(PolicyError::Rejected)?;
+        if !local.local_vips(|_| false).conflicts.needs_claim() {
+            return Ok(None);
+        }
+        suggest_conflict_claim(
+            &anchor,
+            &self.ledger.virtual_network_pool(),
+            &members,
+            &self.ledger.virtual_ip_conflict_claims(),
+            self.local,
+        )
+        .map(Some)
+        .ok_or(PolicyError::Rejected)
+    }
+
     pub fn sign_claim_virtual_ip_conflict(
         &self,
         key: &SigningKey,
@@ -1880,6 +2031,22 @@ impl ServiceAccess {
                 label,
             },
         )
+    }
+
+    /// Check the exact signed offer both before probing and under the
+    /// commit lock. This path can never produce an advertisement.
+    pub fn reconfirm_subnet_offer(&self, offer_id: Hash) -> Result<SubnetOfferRecord, PolicyError> {
+        self.ledger
+            .subnet_offers()
+            .into_iter()
+            .find(|offer| {
+                offer.offer_id == offer_id
+                    && offer.provider == self.local
+                    && !offer.withdrawn
+                    && !offer.conflicted
+                    && offer.approval.is_some()
+            })
+            .ok_or(PolicyError::Rejected)
     }
 
     pub fn sign_withdraw_subnet_offer(
@@ -2151,6 +2318,41 @@ impl ServiceLedger {
             rule: history.map(|h| (*h.reduced).clone()).unwrap_or_default(),
         }
     }
+    /// A single-item edit always names the revision that was displayed.
+    /// None means no signed rule was observed, never "use the latest".
+    /// author() independently rechecks the full parent set at signing.
+    pub fn edit_rule(
+        &self,
+        provider: VerifyingKey,
+        service: Service,
+        observed: Option<Hash>,
+        target: RuleTarget,
+        allowed: bool,
+    ) -> Result<ServiceAction, PolicyError> {
+        let current = self.rule(provider, service);
+        if current.revision != observed {
+            return Err(PolicyError::StaleRevision);
+        }
+        let mut rule = current.rule;
+        match target {
+            RuleTarget::Peer(peer) => {
+                rule.set_peer_allowed(peer, allowed);
+                if !service.guest_supported() {
+                    rule.guests = false;
+                }
+            }
+            RuleTarget::Guests => rule.guests = allowed,
+        }
+        let command = ServiceAction::SetRule {
+            provider,
+            service,
+            previous: observed,
+            rule,
+        };
+        command.validate_guest_scope()?;
+        Ok(command)
+    }
+
     /// Earliest outstanding signed deadline. Recompute on policy change,
     /// after waking, and when the host detects a wall-clock adjustment.
     pub fn next_guest_expiry(&self, current: u64) -> Option<u64> {
@@ -2755,8 +2957,10 @@ impl ServiceLedger {
                     && self.virtual_network.member(record.provider)
                     && !record.withdrawn
                 {
-                    record.approval =
-                        effective_approval(offer.approvals.frontier.values()).cloned();
+                    let versions = &offer.approvals.frontier;
+                    record.approval = effective_approval(versions.values()).cloned();
+                    record.conflicted =
+                        record.approval.is_none() && versions.values().any(Option::is_some);
                 }
                 record
             })
@@ -2799,6 +3003,42 @@ impl ServiceLedger {
             }
         }
         records
+    }
+
+    /// Use the same visible logical IDs and ambiguity rule at lookup and
+    /// commit. Exact retries after resolution operate on the digest directly.
+    pub fn resolve_subnet_offer(
+        &self,
+        selector: &LocalApiOfferSelector,
+        provider: Option<VerifyingKeyId>,
+    ) -> Result<Hash, LocalApiErrorCode> {
+        let offers = self.subnet_offers();
+        let prefixes: BTreeMap<_, _> = offers
+            .iter()
+            .filter_map(|offer| Some((offer.approval.as_ref()?.route_id.as_str(), offer.prefix)))
+            .collect();
+        let candidates = offers.iter().map(|offer| {
+            let route_id = offer
+                .approval
+                .as_ref()
+                .map(|approval| approval.route_id.as_str())
+                .or(offer.site_label.as_deref())
+                .filter(|id| {
+                    prefixes
+                        .get(id)
+                        .is_none_or(|prefix| *prefix == offer.prefix)
+                })
+                .map_or_else(|| offer.offer_id.to_hex(), str::to_owned);
+            SubnetOfferCandidate {
+                id: DigestId::from_bytes(*offer.offer_id.as_bytes()),
+                route_id,
+                provider: VerifyingKeyId::from_bytes(*offer.provider.as_bytes()),
+                withdrawn: offer.withdrawn,
+            }
+        });
+        selector
+            .resolve(provider, candidates)
+            .map(|id| Hash::from_bytes(*id.as_bytes()))
     }
 
     /// Capture the observed service DAG heads for a signed administrator demotion.
@@ -4513,7 +4753,11 @@ mod tests {
             user_session: miocube_types::notifications::NotificationCounter(1),
             generation: miocube_types::notifications::NotificationCounter(1),
         };
-        assert!(access.notification_access(scope, true).is_none());
+        let consent = miocube_types::notifications::NotificationPreferencesDto {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(access.notification_access(scope, Some(&consent)).is_none());
         let mut rule = ServiceRule::default();
         rule.set_peer_allowed(other.verifying_key(), true);
         for cmd in [
@@ -4540,8 +4784,14 @@ mod tests {
                 .merge(anchor, &access.auth, &[record])
                 .unwrap();
         }
-        assert!(access.notification_access(scope, false).is_none());
-        assert!(access.notification_access(scope, true).is_some());
+        assert!(access.notification_permitted(scope));
+        assert!(access.notification_access(scope, None).is_none());
+        assert!(
+            access
+                .notification_access(scope, Some(&Default::default()))
+                .is_none()
+        );
+        assert!(access.notification_access(scope, Some(&consent)).is_some());
         assert!(
             access
                 .notification_access(
@@ -4549,7 +4799,7 @@ mod tests {
                         direction: Direction::Receive,
                         ..scope
                     },
-                    true
+                    Some(&consent)
                 )
                 .is_none()
         );
@@ -4804,6 +5054,24 @@ mod tests {
         );
         assert_eq!(access.ledger.next_guest_expiry(expires - 1), Some(expires));
         assert_eq!(access.ledger.next_guest_expiry(expires), None);
+        let manager = ServiceAccess {
+            local: provider.verifying_key(),
+            ..access.clone()
+        };
+        let rows = |time| {
+            manager
+                .guest_inventory_at(time)
+                .map(|row| (row.grant.invitation, (row.phase, row.can_revoke)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            rows(expires - 1)[&inv_b_id],
+            (InvitationPhase::Active, true)
+        );
+        assert_eq!(rows(expires)[&inv_a_id], (InvitationPhase::Ended, false));
+        assert_eq!(rows(expires)[&inv_b_id], (InvitationPhase::Expired, false));
+        assert!(access.local_guest_exit(inv_a_id).is_none());
+        assert!(access.local_guest_exit(inv_b_id).is_none());
         let expired = access.local_guest_status_at(&inv_b, expires).unwrap();
         assert_eq!(expired.phase, GuestPhase::Expired);
         assert_eq!(expired.to_json()["stage"], "GuestExpired");
@@ -4811,6 +5079,36 @@ mod tests {
             access.local_guest_status_at(&inv_a, expires).unwrap().phase,
             GuestPhase::Ended
         );
+        let exit = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &guest,
+                ServiceAction::EndGuest {
+                    invitation: inv_b_id,
+                },
+            )
+            .unwrap();
+        access.ledger = access
+            .ledger
+            .merge(anchor, &access.auth, &[exit.clone()])
+            .unwrap();
+        let mut retry = access.local_guest_exit(inv_b_id).unwrap();
+        let receipt = retry.receipt();
+        assert_eq!(receipt.delivery.len(), 1);
+        assert_eq!(
+            receipt.delivery[0].target,
+            GuestDepartureTarget::IssuerAndProvider
+        );
+        assert!(!receipt.delivery[0].saved);
+        assert_eq!(receipt.record.as_bytes(), Hash::digest(&exit).as_bytes());
+        assert_eq!(retry.record(), exit.as_slice());
+        assert!(retry.acknowledge(NodeId::from_bytes([0; 32])).is_err());
+        retry
+            .acknowledge(NodeId::from_bytes(*provider.verifying_key().as_bytes()))
+            .unwrap();
+        assert!(retry.receipt().delivery[0].saved);
     }
 }
 
@@ -6574,6 +6872,247 @@ mod virtual_network_tests {
                 .contains(&offer_id)
         );
         assert_eq!(copied.virtual_network_pool(), pool);
+    }
+
+    #[test]
+    fn editing_one_peer_requires_the_displayed_revision_at_edit_and_signing() {
+        let mut network = Network::new();
+        let provider = network.provider.verifying_key();
+        let target = RuleTarget::Peer(network.admin.verifying_key());
+        let edit = |ledger: &ServiceLedger, revision, target| {
+            ledger.edit_rule(provider, Service::Files, revision, target, true)
+        };
+        let old = edit(&network.ledger, None, target).unwrap();
+        let other = network.peer.verifying_key();
+        let record = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                edit(&network.ledger, None, RuleTarget::Peer(other)).unwrap(),
+            )
+            .unwrap();
+        let revision = network.append(record);
+        assert!(matches!(
+            edit(&network.ledger, None, target),
+            Err(PolicyError::StaleRevision)
+        ));
+        assert!(matches!(
+            network
+                .ledger
+                .author(network.anchor, &network.auth, &network.admin, old),
+            Err(PolicyError::StaleRevision)
+        ));
+        let record = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.admin,
+                edit(&network.ledger, Some(revision), target).unwrap(),
+            )
+            .unwrap();
+        network.append(record);
+        let rule = network.ledger.rule(provider, Service::Files).rule;
+        assert!(rule.allows_member(other));
+        assert!(rule.allows_member(network.admin.verifying_key()));
+    }
+
+    #[test]
+    fn a_bare_digest_cannot_shadow_another_visible_site() {
+        let mut network = Network::new();
+        let key = network.provider.clone();
+        let provider = key.verifying_key();
+        let owner = Some(VerifyingKeyId::from_bytes(*provider.as_bytes()));
+        let mut publish = |label| {
+            let ad = network
+                .access(&key)
+                .sign_subnet_offer(
+                    &key,
+                    provider,
+                    "192.168.10.0/24".parse().unwrap(),
+                    Some(label),
+                    None,
+                    1,
+                    None,
+                )
+                .unwrap();
+            network.append(ad)
+        };
+        let a = publish("branch".into());
+        let b = publish(a.to_hex());
+        let bare = LocalApiOfferSelector::Bare(a.to_hex());
+        assert!(matches!(
+            network.ledger.resolve_subnet_offer(&bare, owner),
+            Err(LocalApiErrorCode::AmbiguousPeer)
+        ));
+        let exact = LocalApiOfferSelector::Exact(DigestId::from_bytes(*a.as_bytes()));
+        assert_eq!(
+            network.ledger.resolve_subnet_offer(&exact, owner).unwrap(),
+            a
+        );
+        let withdraw = network
+            .access(&key)
+            .sign_withdraw_subnet_offer(&key, provider, a)
+            .unwrap();
+        network.append(withdraw);
+        assert!(network.access(&key).reconfirm_subnet_offer(a).is_err());
+        assert_eq!(
+            network.ledger.resolve_subnet_offer(&bare, owner).unwrap(),
+            b
+        );
+    }
+
+    #[test]
+    fn revocation_retains_the_offer_but_not_an_installable_route() {
+        use crate::virtual_network::route_table::{ConsentState, RouteMode};
+        let mut network = Network::new();
+        let prefix = "192.168.10.0/24".parse().unwrap();
+        let site = derive_site_id(&network.anchor, "office");
+        let admin = network.admin.clone();
+        let provider = network.provider.verifying_key();
+        let publish = network
+            .access(&network.provider)
+            .sign_subnet_offer(
+                &network.provider,
+                provider,
+                prefix,
+                Some("office".into()),
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let offer = network.append(publish);
+        let approve = |network: &Network| {
+            network
+                .access(&admin)
+                .sign_approve_subnet_offer(&admin, offer, "office".into(), site, 1)
+                .unwrap()
+        };
+        let saved = LocalRouteAcceptance {
+            enabled: true,
+            via6: true,
+            accepted_prefix: Some(prefix),
+            accepted_site_id: Some(site),
+        };
+        let state = |ledger: &ServiceLedger| {
+            let table = SubnetRoutingTable::from_ledger(
+                ledger,
+                &BTreeMap::from([("office".into(), saved)]),
+                &Default::default(),
+                &BTreeSet::from([offer]),
+                &ledger.virtual_network_pool(),
+                true,
+            );
+            saved.state(table.route("office"))
+        };
+        network.append(approve(&network));
+        assert_eq!(
+            state(&network.ledger),
+            ConsentState::Matching(RouteMode::Via6)
+        );
+        let revoke = network
+            .access(&admin)
+            .sign_revoke_subnet_offer(&admin, offer)
+            .unwrap();
+        network.append(revoke);
+        let reopened =
+            ServiceLedger::replay(network.anchor, &network.auth, network.ledger.records()).unwrap();
+        assert_eq!(state(&reopened), ConsentState::Dormant(RouteMode::Via6));
+        assert_eq!(
+            reopened.subnet_offers()[0].site_label.as_deref(),
+            Some("office")
+        );
+        assert!(
+            network
+                .access(&network.provider)
+                .reconfirm_subnet_offer(offer)
+                .is_err()
+        );
+        network.append(approve(&network));
+        assert_eq!(
+            state(&network.ledger),
+            ConsentState::Matching(RouteMode::Via6)
+        );
+        let withdraw = network
+            .access(&network.provider)
+            .sign_withdraw_subnet_offer(&network.provider, provider, offer)
+            .unwrap();
+        network.append(withdraw);
+        assert!(
+            network
+                .access(&network.provider)
+                .reconfirm_subnet_offer(offer)
+                .is_err()
+        );
+        assert_eq!(network.ledger.subnet_offers().len(), 1);
+    }
+
+    #[test]
+    fn named_primary_conflict_can_be_revoked_but_not_reconfirmed() {
+        use miocube_types::virtual_network::SubnetOfferApproval;
+        let mut network = Network::new();
+        let prefix = "192.168.10.0/24".parse().unwrap();
+        let site = derive_site_id(&network.anchor, "office");
+        let mut ids = Vec::new();
+        for key in [&network.provider, &network.peer] {
+            let ad = network
+                .access(key)
+                .sign_subnet_offer(
+                    key,
+                    key.verifying_key(),
+                    prefix,
+                    Some("office".into()),
+                    None,
+                    1,
+                    None,
+                )
+                .unwrap();
+            ids.push((Hash::digest(&ad), ad));
+        }
+        let [(a, left), (b, right)]: [_; 2] = ids.try_into().unwrap();
+        network.append(left);
+        network.append(right);
+        let admin = network.access(&network.admin);
+        let approve = |id| {
+            admin
+                .sign_approve_subnet_offer(&network.admin, id, "office".into(), site, 1)
+                .unwrap()
+        };
+        let first = approve(a);
+        let second = approve(b);
+        for order in [[first.clone(), second.clone()], [second, first]] {
+            let ledger = admin
+                .ledger
+                .merge(network.anchor, &network.auth, &order)
+                .unwrap();
+            for offer in ledger.subnet_offers() {
+                let decision = offer.decision(&ledger);
+                assert_eq!(decision.approval, SubnetOfferApproval::Conflicted);
+                assert!(decision.has_raw_approval);
+            }
+            network.ledger = ledger;
+            assert!(
+                network
+                    .access(&network.provider)
+                    .reconfirm_subnet_offer(a)
+                    .is_err()
+            );
+            let revoke = network
+                .access(&network.admin)
+                .sign_revoke_subnet_offer(&network.admin, b)
+                .unwrap();
+            network.append(revoke);
+            let owner = network.access(&network.provider);
+            assert_eq!(owner.reconfirm_subnet_offer(a).unwrap().prefix, prefix);
+            assert!(owner.reconfirm_subnet_offer(b).is_err());
+            assert!(network.ledger.subnet_offers().iter().any(|offer| {
+                offer.offer_id == b
+                    && offer.decision(&network.ledger).approval == SubnetOfferApproval::Revoked
+            }));
+        }
     }
 
     #[test]

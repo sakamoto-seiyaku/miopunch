@@ -43,6 +43,7 @@ pub fn prepare_launch(launch: &LaunchConfig) -> Result<bool, String> {
             Some(ipc::HostLaunch {
                 executable: executable.as_path(),
                 data_dir,
+                host: launch.share_host(),
             }),
         )?;
         return Ok(true);
@@ -149,6 +150,7 @@ pub fn start_receiver(worker: &'static crate::node::Worker) -> Result<(), String
         .name("miocube-share-handoff".into())
         .spawn(move || {
             server.serve_with_temporary_sources(
+                || worker.share_host(),
                 || {
                     let state = worker.state.lock().expect("onboarding view state");
                     if state.stage != crate::node::Stage::Ready
@@ -158,7 +160,7 @@ pub fn start_receiver(worker: &'static crate::node::Worker) -> Result<(), String
                     }
                     Ok(state.scope.share_owner())
                 },
-                |request, temporary_owner| {
+                |request, temporary_owner, requested_host| {
                     let incoming = IncomingSelection {
                         paths: request.paths,
                         temporary_owner,
@@ -167,7 +169,7 @@ pub fn start_receiver(worker: &'static crate::node::Worker) -> Result<(), String
                     worker
                         .submit(
                             worker.observed_scope(),
-                            crate::node::Action::ExternalShare(incoming, done),
+                            crate::node::Action::ExternalShare(incoming, requested_host, done),
                         )
                         .map_err(|_| "MioCube 节点已退出".to_owned())?;
                     result
@@ -236,6 +238,7 @@ fn handoff(operation: &ShareOperation, foreground: bool) -> Result<(), String> {
         foreground.then_some(ipc::HostLaunch {
             executable: executable.as_path(),
             data_dir: None,
+            host: ipc::ShareHost::Default,
         })
     };
     let mut temporary = None;

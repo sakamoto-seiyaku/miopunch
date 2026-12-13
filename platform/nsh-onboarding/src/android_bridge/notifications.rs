@@ -66,6 +66,7 @@ fn command_session(command: &Command) -> Counter {
         | Command::ClearScope { user_session, .. }
         | Command::Pending { user_session, .. }
         | Command::Result { user_session, .. }
+        | Command::InvocationChecked { user_session, .. }
         | Command::Invoke { user_session, .. }
         | Command::Navigate { user_session, .. } => *user_session,
     }
@@ -129,8 +130,8 @@ struct Feed {
 }
 
 impl Feed {
-    // All persistent UI state is the current set, not a replay queue. Pending,
-    // Result and Navigate are consumed once by the interactive workbench.
+    // Cards are a snapshot. Action settlements belong to the authenticated
+    // session, independent of both cards and best-effort navigation.
     fn apply(&mut self, command: Command) -> Option<String> {
         match &command {
             Command::Show { item, popup, .. } => {
@@ -163,16 +164,20 @@ impl Feed {
             } => {
                 self.cards
                     .retain(|(peer, id, _), _| peer != origin_device_id || id != epoch);
-                self.effects.retain(|effect| {
-                    !matches!(effect,
-                    Command::Pending { epoch: id, origin_device_id: peer, .. }
-                    | Command::Result { epoch: id, origin_device_id: peer, .. }
-                    if id == epoch && peer == origin_device_id)
-                });
                 serde_json::to_string(&command).ok()
             }
-            Command::Invoke { .. } => serde_json::to_string(&command).ok(),
-            Command::Pending { .. } | Command::Result { .. } | Command::Navigate { .. } => {
+            Command::Invoke { .. } => {
+                let Event::CheckInvocation { invocation, .. } = command.invocation_check()? else {
+                    return None;
+                };
+                let mut payload = serde_json::to_value(&command).ok()?;
+                payload["invoke"]["check"] = serde_json::to_value(invocation).ok()?;
+                Some(payload.to_string())
+            }
+            Command::Pending { .. }
+            | Command::Result { .. }
+            | Command::InvocationChecked { .. } => None,
+            Command::Navigate { .. } => {
                 if self.effects.len() == 256 {
                     self.effects.pop_front();
                 }
@@ -180,6 +185,108 @@ impl Feed {
                 None
             }
         }
+    }
+}
+
+// Admission and settlement share the 256-request budget. Keep only the
+// correlation fields while an Act waits for its native request ID.
+#[cfg(feature = "host-runtime")]
+struct Actions {
+    submitted: VecDeque<Command>,
+    reserved: usize,
+    receipts: miocube_native::native_notifications::NotificationReceipts,
+}
+
+#[cfg(feature = "host-runtime")]
+impl Actions {
+    fn new(user: Counter) -> Self {
+        Self {
+            submitted: VecDeque::new(),
+            reserved: 0,
+            receipts: miocube_native::native_notifications::NotificationReceipts::new(user),
+        }
+    }
+
+    fn submit(&mut self, event: Event, send: impl FnOnce(Event) -> bool) -> bool {
+        let Event::Intent {
+            user_session,
+            origin_device_id,
+            epoch,
+            item_id,
+            revision,
+            intent: NotificationIntent::Act { action_id, .. },
+        } = &event
+        else {
+            return send(event);
+        };
+        if self.reserved >= 256 {
+            return false;
+        }
+        // This local key is used only if ClearScope wins before the core
+        // assigned a request. It is never sent as a member request ID.
+        let local = Command::Pending {
+            user_session: *user_session,
+            origin_device_id: *origin_device_id,
+            epoch: *epoch,
+            item_id: *item_id,
+            revision: *revision,
+            request_id: *action_id,
+        };
+        if !send(event) {
+            return false;
+        }
+        self.submitted.push_back(local);
+        self.reserved += 1;
+        true
+    }
+
+    fn observe(&mut self, command: &Command) -> bool {
+        match command {
+            Command::Pending {
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                ..
+            } => {
+                if let Some(i) = self.submitted.iter().position(|local| {
+                    matches!(local, Command::Pending {
+                        origin_device_id: peer, epoch: scope, item_id: item, revision: rev, ..
+                    } if (peer, scope, item, rev) == (origin_device_id, epoch, item_id, revision))
+                }) {
+                    self.submitted.remove(i);
+                }
+            }
+            Command::ClearScope {
+                origin_device_id,
+                epoch,
+                ..
+            } => {
+                // The native gate may retire a scope before consuming Act.
+                // Settle those local submissions through the same clear rule.
+                self.submitted.retain(|local| {
+                    if matches!(local, Command::Pending {
+                        origin_device_id: peer, epoch: scope, ..
+                    } if (peer, scope) == (origin_device_id, epoch))
+                    {
+                        return !self.receipts.observe(local);
+                    }
+                    true
+                });
+            }
+            _ => {}
+        }
+        self.receipts.observe(command)
+    }
+
+    fn drain(&mut self) -> Vec<Command> {
+        let effects = self.receipts.drain();
+        let settled = effects
+            .iter()
+            .filter(|c| matches!(c, Command::Result { .. }))
+            .count();
+        self.reserved = self.reserved.saturating_sub(settled);
+        effects
     }
 }
 
@@ -198,7 +305,7 @@ pub use host::{
 };
 
 #[cfg(all(target_os = "android", feature = "host-runtime"))]
-pub(super) use host::{bind, can_invoke, current, event};
+pub(super) use host::{bind, current, event};
 
 #[cfg(all(target_os = "android", feature = "host-runtime"))]
 mod host {
@@ -207,8 +314,8 @@ mod host {
     use miocube_native::{
         native_client::NativeClient,
         native_notifications::{NativeNotifications, Suspension},
-        service_policy::Service,
     };
+    use miocube_types::notifications::NotificationInvocationDecision as Decision;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
 
@@ -218,6 +325,7 @@ mod host {
         native: Arc<NativeNotifications>,
         events: mpsc::Sender<Event>,
         feed: Feed,
+        actions: Actions,
     }
 
     static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
@@ -274,6 +382,7 @@ mod host {
             native: native.clone(),
             events: handle.events,
             feed: Feed::default(),
+            actions: Actions::new(user),
         });
         runtime().spawn(forward(lease_generation, user, handle.commands));
         Some(user)
@@ -297,6 +406,11 @@ mod host {
                     break;
                 };
                 if android_host_snapshot().client_for(generation).is_none() {
+                    break;
+                }
+                // Only submit() can originate Act. Its slot is retained until
+                // the drawer actually takes the final result.
+                if !session.actions.observe(&command) {
                     break;
                 }
                 session.feed.apply(command)
@@ -333,21 +447,40 @@ mod host {
                 .is_some_and(|s| s.matches(generation, user))
     }
 
-    // Only called on Android's notification worker. Re-read the provider's
-    // committed peer rule after queueing and before invoking an OS handle.
-    pub(crate) fn can_invoke(generation: u64, user: Counter, recipient: &str) -> bool {
-        let Some(client) = android_host_snapshot().client_for(generation) else {
-            return false;
+    fn check(generation: u64, user: Counter, key: &str) -> Decision {
+        let Ok(invocation) = serde_json::from_str(key) else {
+            return Decision::Denied;
         };
-        if !current(generation, user, true) {
-            return false;
-        }
-        let allowed = runtime().block_on(async {
-            let rule = client.service_rule_status(Service::Notifications);
-            matches!(tokio::time::timeout(std::time::Duration::from_millis(250), rule).await,
-                Ok(Ok(policy)) if recipient.parse().is_ok_and(|peer| policy.rule.allows_member(peer)))
-        });
-        allowed && current(generation, user, true)
+        let Some(client) = android_host_snapshot().client_for(generation) else {
+            return Decision::Denied;
+        };
+        let active = ACTIVE.lock().unwrap();
+        let Some(session) = active.as_ref().filter(|s| {
+            s.matches(generation, user) && Arc::ptr_eq(&s.native, client.notifications())
+        }) else {
+            return Decision::Denied;
+        };
+        session.native.check_invocation(user, invocation)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_miocube_onboarding_AndroidNotificationBridge_checkInvocation(
+        mut env: nsh::jni::JNIEnv,
+        _: nsh::jni::objects::JClass,
+        lease: i64,
+        user: i64,
+        key: nsh::jni::objects::JString,
+    ) -> i64 {
+        crate::android_bridge::jni_boundary(&mut env, 0, |env| {
+            let Some(key) = crate::android_bridge::nullable_string(env, &key)? else {
+                return Ok(0);
+            };
+            Ok(match check(lease as u64, Counter(user as u64), &key) {
+                Decision::Allowed { remaining_ms } => i64::from(remaining_ms.get()),
+                Decision::Stale => -1,
+                Decision::Denied => 0,
+            })
+        })
     }
 
     pub(crate) fn event(generation: u64, json: &str) -> bool {
@@ -375,11 +508,29 @@ mod host {
         if !current(generation, user, matches!(event, Event::Post { .. })) {
             return false;
         }
-        ACTIVE
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|s| s.matches(generation, user) && s.events.try_send(event).is_ok())
+        let mut active = ACTIVE.lock().unwrap();
+        let Some(session) = active.as_mut().filter(|s| s.matches(generation, user)) else {
+            return false;
+        };
+        if let Event::Intent {
+            origin_device_id,
+            epoch,
+            item_id,
+            revision,
+            intent: NotificationIntent::Act { .. },
+            ..
+        } = &event
+            && session
+                .feed
+                .cards
+                .get(&(*origin_device_id, *epoch, *item_id))
+                .is_none_or(|card| card.item.card.revision != *revision)
+        {
+            return false;
+        }
+        session
+            .actions
+            .submit(event, |event| session.events.try_send(event).is_ok())
     }
 
     pub fn notification_view(generation: u64) -> Option<NotificationView> {
@@ -387,6 +538,8 @@ mod host {
         let mut active = ACTIVE.lock().unwrap();
         let session = active.as_mut().filter(|s| s.matches(generation, s.user))?;
         let now = Instant::now();
+        let mut effects = session.actions.drain();
+        effects.extend(session.feed.effects.drain(..));
         Some(NotificationView {
             user_session: session.user,
             items: session
@@ -395,7 +548,7 @@ mod host {
                 .values()
                 .filter_map(|card| card.snapshot(now))
                 .collect(),
-            effects: session.feed.effects.drain(..).collect(),
+            effects,
         })
     }
 }
@@ -486,6 +639,128 @@ pub(super) mod java {
 mod tests {
     use super::*;
     use miocube_types::notifications::NotificationCardDto;
+
+    #[cfg(feature = "host-runtime")]
+    #[test]
+    fn clear_keeps_the_first_terminal_receipt_until_drawer_read() {
+        use miocube_types::notifications::NotificationActionOutcomeDto as Outcome;
+        let user_session = Counter(7);
+        let origin_device_id = NodeId::from_bytes([1; 32]);
+        let epoch = NotificationId([2; 16]);
+        let request_id = NotificationId([3; 16]);
+        let submit = |actions: &mut Actions| {
+            assert!(actions.submit(
+                Event::Intent {
+                    user_session,
+                    origin_device_id,
+                    epoch,
+                    item_id: NotificationId([4; 16]),
+                    revision: Counter(1),
+                    intent: NotificationIntent::Act {
+                        action_id: NotificationId([5; 16]),
+                        action: miocube_types::notifications::NotificationAction::Dismiss
+                    }
+                },
+                |_| true
+            ));
+        };
+        let mut receipts = Actions::new(user_session);
+        submit(&mut receipts);
+        let mut feed = Feed::default();
+        for command in [
+            Command::Pending {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                item_id: NotificationId([4; 16]),
+                revision: Counter(1),
+            },
+            Command::Result {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome: Outcome::Unknown,
+            },
+            Command::ClearScope {
+                user_session,
+                origin_device_id,
+                epoch,
+            },
+            Command::Result {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome: Outcome::Dispatched,
+            },
+        ] {
+            assert!(receipts.observe(&command));
+            feed.apply(command);
+        }
+        assert!(matches!(
+            receipts.drain().as_slice(),
+            [
+                Command::Pending { .. },
+                Command::Result {
+                    outcome: Outcome::Unknown,
+                    ..
+                }
+            ]
+        ));
+        assert!(receipts.drain().is_empty() && feed.effects.is_empty());
+        assert_eq!(receipts.reserved, 0);
+        let mut early = Actions::new(user_session);
+        submit(&mut early);
+        assert!(early.observe(&Command::ClearScope {
+            user_session,
+            origin_device_id,
+            epoch
+        }));
+        assert!(matches!(
+            early.drain().as_slice(),
+            [
+                Command::Pending { .. },
+                Command::Result {
+                    outcome: Outcome::Unknown,
+                    ..
+                }
+            ]
+        ));
+        assert!(early.drain().is_empty());
+        assert!(Actions::new(Counter(8)).drain().is_empty());
+    }
+
+    #[test]
+    fn invoke_check_contains_only_the_original_key() {
+        use miocube_types::notifications::{NotificationAction, NotificationInvocation};
+        let command = Command::Invoke {
+            user_session: Counter(7),
+            recipient_device_id: NodeId::from_bytes([1; 32]),
+            epoch: NotificationId([2; 16]),
+            request_id: NotificationId([3; 16]),
+            item_id: NotificationId([4; 16]),
+            action_id: NotificationId([5; 16]),
+            lifetime: Counter(6),
+            revision: Counter(7),
+            remaining_ms: 2000,
+            action: NotificationAction::Reply {
+                text: "private response".into(),
+            },
+        };
+        let Some(Event::CheckInvocation { invocation, .. }) = command.invocation_check() else {
+            panic!()
+        };
+        let raw = Feed::default().apply(command).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let key = &data["invoke"]["check"];
+        assert!(!key.to_string().contains("private response"));
+        assert_eq!(
+            serde_json::from_value::<NotificationInvocation>(key.clone()).unwrap(),
+            invocation
+        );
+    }
 
     #[test]
     fn permission_planes_are_independent() {

@@ -23,6 +23,26 @@ def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs)
 
 
+class LinuxDeliveryTargets(unittest.TestCase):
+    def test_gate_checks_the_shipped_linux_entry(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import build_nsh_linux as linux
+
+        plan = linux.cache.linux_delivery_targets
+        self.assertEqual(set(plan("debug", False)), {"miocube"})
+        self.assertIn("miocube-cli", plan("debug", False)["miocube"])
+        with self.assertRaisesRegex(ValueError, "requires miocube"):
+            linux.stage(None, {"miocube-client": Path("offline")}, ARCH)
+        self.assertEqual(set(plan("debug", True)), {"miocube", GUI})
+        gate = dict(linux.cache.gate_steps())["nsh-linux-gui"]
+        self.assertEqual(gate, plan("check", True)[GUI])
+        self.assertIn("linux-gui", gate)
+        self.assertIn("--lib", gate)
+        self.assertNotIn("--bins", gate)
+        self.assertEqual(plan("debug", True)[GUI], ["rustc", "--crate-type", "bin", *gate[1:]])
+
+
 class LinuxPackages(unittest.TestCase):
     def setUp(self):
         base = ROOT / ".artifacts"

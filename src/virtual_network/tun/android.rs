@@ -55,6 +55,23 @@ pub struct AndroidObservation {
     pub snapshot: Option<AndroidNetworkInventory>,
 }
 
+impl AndroidObservation {
+    /// The bridge captures both numbers before enumeration, independently of
+    /// the JSON body. Missing bodies and decode failures retire the old sample;
+    /// a successful empty inventory is authoritative. Never stamp at delivery.
+    pub fn from_sample<E>(
+        wifi_epoch: u64,
+        sequence: u64,
+        sample: Option<Result<AndroidNetworkInventory, E>>,
+    ) -> Self {
+        Self {
+            wifi_epoch,
+            sequence,
+            snapshot: sample.and_then(Result::ok),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AndroidNetworkInventory {
     pub interfaces: Vec<AndroidLinkSnapshot>,
@@ -145,6 +162,8 @@ pub trait AndroidVpnHost: Send + Sync {
     fn reconfigure_tun(&self, spec: &AndroidTunSpec) -> io::Result<AndroidTunLease>;
     /// Release service-side state. Safe before establishment and after onRevoke.
     fn close_tun(&self, lease_generation: u64) -> io::Result<()>;
+    /// Return Ok(from_sample(...)) even on a dated failure. Err means no
+    /// trustworthy capture stamp; it must not overwrite a newer push.
     fn network_inventory(&self) -> io::Result<AndroidObservation>;
     /// Synchronous netwatch store only. Must not reenter the registry.
     fn publish_interfaces(&self, links: Option<Vec<AndroidLinkSnapshot>>);
@@ -1300,6 +1319,27 @@ mod tests {
         assert_eq!(host.refreshes.load(Ordering::Relaxed), refreshes);
         assert!(current_binding(&pin, None));
         bind().unwrap();
+        // Null outer payload and malformed body share ordering with successes.
+        for sample in [None, Some(Err("malformed"))] {
+            let stamp = host.capture(None);
+            let failure = AndroidObservation::from_sample(stamp.wifi_epoch, stamp.sequence, sample);
+            publish_android_observation(failure);
+            assert!(cached_inventory().is_err());
+            assert!(!current_binding(&pin, None));
+            assert_eq!(host.links.lock().unwrap().last(), Some(&None));
+            let stale = host.capture(None);
+            host.publish(Some(snapshot.clone()));
+            publish_android_observation(AndroidObservation::from_sample::<()>(
+                stale.wifi_epoch,
+                stale.sequence,
+                None,
+            ));
+            assert!(current_binding(&pin, None));
+            assert_eq!(
+                network_inventory().unwrap().physical_prefixes,
+                snapshot.physical_prefixes
+            );
+        }
         let lease = active_generation();
         let mut delayed = snapshot.clone();
         delayed.identity = Some((lease, "stale".into(), 98));

@@ -29,9 +29,10 @@ use miocube_types::{
         LocalApiAccessTier, LocalApiErrorCode, LocalApiHostMode, LocalApiRequest, LocalApiResponse,
     },
     virtual_network::{
-        OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
-        SubnetRouteViewDto, SubnetRuleDto, VirtualIpRuleDto, VirtualNetworkProto,
-        VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+        LocalVipConflict, OverlayProbeState, SubnetAcceptMode, SubnetApprovalAction,
+        SubnetOfferApproval, SubnetRouteBlockReason, SubnetRouteViewDto, SubnetRuleDto,
+        VirtualIpRuleDto, VirtualNetworkProto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
+        VirtualNetworkStatusDto,
     },
 };
 use p2panda_core::VerifyingKey;
@@ -408,12 +409,10 @@ mod android_vpn {
             lan.send_to(b"late", original).await.unwrap();
             send(24011);
             no_lan_udp(&lan, &mesh.a_tun, "old reply or unconfirmed network").await;
-            let confirmed = b
-                .advertise_virtual_network_route(LAN_PREFIX.into(), None, Some(ROUTE.into()))
-                .await
-                .unwrap();
-            assert_eq!(confirmed.offers[0].offer_id, approved.offers[0].offer_id);
-            assert!(confirmed.offers[0].provider_online);
+            let original = approved.offers[0].offer_id;
+            assert_eq!(b.test_reconfirm_vn_offer(original).await.unwrap(), original);
+            let confirmed = b.list_virtual_network_routes().await.unwrap();
+            assert!(offer_in(&confirmed, original).1.provider_online);
             let offline = a
                 .list_virtual_network_routes()
                 .await
@@ -429,6 +428,37 @@ mod android_vpn {
                 b"fresh",
             )
             .await;
+
+            // The UI captured the old row. Synchronize its withdrawal before
+            // the action's first poll without changing Wi-Fi again.
+            let delayed = b.test_reconfirm_vn_offer(original);
+            a.withdraw_virtual_network_offer(*original.as_bytes())
+                .await
+                .unwrap();
+            b.sync_services(a.address()).await.unwrap();
+            assert!(delayed.await.is_err());
+            let routes = b.list_virtual_network_routes().await.unwrap();
+            let (row, old) = offer_in(&routes, original);
+            assert_eq!(old.approval, SubnetOfferApproval::Withdrawn);
+            assert_eq!(row.offers.len(), 1);
+            assert_eq!(
+                routes
+                    .iter()
+                    .flat_map(|r| &r.offers)
+                    .filter(|o| o.provider == key_id(mesh.b_id))
+                    .count(),
+                1
+            );
+            let replacement = b
+                .advertise_virtual_network_offer(LAN_PREFIX.into(), None, Some(ROUTE.into()), None)
+                .await
+                .unwrap();
+            assert_ne!(replacement, original);
+            assert!(b.test_reconfirm_vn_offer(original).await.is_err());
+            let routes = b.list_virtual_network_routes().await.unwrap();
+            let (row, new) = offer_in(&routes, replacement);
+            assert_eq!(new.approval, SubnetOfferApproval::Pending);
+            assert_eq!(row.offers.len(), 2);
         })
         .await;
     }
@@ -618,6 +648,7 @@ impl<'a> Mesh<'a> {
                         && a.local_conflict_unresolved
                         && b.local_conflict_unresolved
                     {
+                        assert!(a.can_claim_conflict_ip() && b.can_claim_conflict_ip());
                         self.a
                             .claim_virtual_network_conflict_ip(None, None)
                             .await
@@ -1705,7 +1736,7 @@ async fn standalone_rejects_enable_before_persistence_and_retires_a_live_exit() 
 }
 
 #[cfg(not(target_os = "android"))]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawal_retires_them() {
     with_nodes(Admission::Member, async |a, b| {
         let (tun, pending) = install_write_gated_tun(a).await;
@@ -1715,6 +1746,15 @@ async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawa
         mesh.l3_allow().await;
         mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
         let connection = ping_connection(a, b).await;
+        let udp = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        let ports = (24_053, udp.local_addr().unwrap().port());
+        let release = a.test_hold_vn_queue(b.address().id).unwrap();
+        mesh.a_tun
+            .inject_outbound(udp4(vip.v4, LAN, ports, b"queue full"))
+            .unwrap();
+        no_lan_udp(&udp, &mesh.a_tun, "L3 queue refusal").await;
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
+        release();
         let kept = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
         let denied = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
         let (mut tcp, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &kept).await;
@@ -1723,8 +1763,6 @@ async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawa
         let (mut other, mut closed) = TunTcp::connect(&mesh.a_tun, vip.v4, &denied).await;
         other.echo(&mut closed, b"deny").await;
 
-        let udp = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-        let ports = (24_053, udp.local_addr().unwrap().port());
         let send = |payload: &[u8]| {
             mesh.a_tun
                 .inject_outbound(udp4(vip.v4, LAN, ports, payload))
@@ -1777,8 +1815,25 @@ async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawa
                     ..l3_rule(mesh.b_id, mesh.a_id, ROUTE)
                 });
             }
+            // Stop the actual LAN byte between assembly under g and admission
+            // under g'. Both runs change the session, only one denies its target.
+            let (assembled, reached) = tokio::sync::oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            b.test_before_tcp_reply(move || {
+                let _ = assembled.send(());
+                tokio::task::block_in_place(|| paused.recv_timeout(READY)).unwrap();
+            });
+            if additive {
+                lan.write_all(b"K").await.unwrap();
+            } else {
+                closed.write_all(b"D").await.unwrap();
+            }
+            within(PACKET, "assembled reply before admission", reached)
+                .await
+                .unwrap();
             b.test_hold_vn_confirmations(true);
             b.set_subnet_acl(mesh.b_id, acl.clone()).await.unwrap();
+            resume.send(()).unwrap();
             if !additive {
                 expect_lan_closed(&mut closed).await;
             }
@@ -1803,6 +1858,13 @@ async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawa
             });
             b.test_hold_vn_confirmations(false);
             mesh.await_provider(route).await;
+            if additive {
+                let byte = tcp.receive().await;
+                assert_eq!((byte.seq, byte.ack), (tcp.ack, tcp.seq));
+                assert_eq!(byte.data, b"K");
+                tcp.ack = tcp.ack.wrapping_add(1);
+                tcp.send(TCP_ACK, &[]);
+            }
             tcp.echo(&mut lan, b"same stream").await;
             tcp.keepalive(&[]).await;
             assert_eq!(request(b"same tuple").await, source);
@@ -3171,6 +3233,7 @@ async fn attaching_a_second_provider_requires_matching_offer_and_approval() {
         let a_tun = install_tun(a, true).await;
         let b_tun = install_tun(b, true).await;
         let mesh = Mesh::start_with_tuns(a, b, a_tun, b_tun).await;
+        mesh.ready(DEFAULT_POOL).await;
         let primary = mesh.approve_lan().await;
         let ordinary = a
             .advertise_virtual_network_offer(LAN_PREFIX.into(), None, None, None)
@@ -3205,6 +3268,40 @@ async fn attaching_a_second_provider_requires_matching_offer_and_approval() {
         assert_eq!(backup.approval, SubnetOfferApproval::Approved);
         assert_eq!(backup.provider, key_id(mesh.a_id));
         assert_eq!(offer_in(&routes, ordinary).0.route_id, ordinary_id);
+
+        // B publishes the primary locally. Its own offer must not keep
+        // a consumer /96 alive when A's backup loses approval.
+        let site = TunRoute::V6(route.via6_prefix.parse().unwrap());
+        let enabled = b
+            .accept_virtual_network_route(ROUTE.into(), SubnetAcceptMode::Via6, None)
+            .await
+            .unwrap();
+        assert!(enabled.installed && mesh.b_tun.installed_routes().contains(&site));
+        a.revoke_virtual_network_offer(*back.as_bytes())
+            .await
+            .unwrap();
+        b.sync_services(a.address()).await.unwrap();
+        within(READY, "local-only route removed", async {
+            while mesh.b_tun.installed_routes().contains(&site) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let routes = b.list_virtual_network_routes().await.unwrap();
+        let alone = offer_in(&routes, primary.offers[0].offer_id).0;
+        assert!(alone.local_accepted && !alone.installed);
+        assert_eq!(alone.primary_provider, Some(key_id(mesh.b_id)));
+        assert_eq!(alone.active_provider, None);
+        approve(back, Some(ROUTE.into())).await.unwrap();
+        b.sync_services(a.address()).await.unwrap();
+        within(READY, "approved backup restores consumer route", async {
+            while !mesh.b_tun.installed_routes().contains(&site) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let routes = b.list_virtual_network_routes().await.unwrap();
+        assert!(offer_in(&routes, back).0.installed);
     })
     .await;
 }
@@ -3370,6 +3467,133 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
 }
 
 #[tokio::test]
+async fn dormant_acceptance_survives_reopen_and_can_be_cancelled_before_reapproval() {
+    with_owned_nodes(Admission::Member, async |owner, peer, dir| {
+        let a = owner.as_ref().unwrap();
+        let b = peer.as_ref().unwrap();
+        let mesh = Mesh::start(a, b, true).await;
+        mesh.ready(DEFAULT_POOL).await;
+        let route = mesh.approve_lan().await;
+        let offer = *route.offers[0].offer_id.as_bytes();
+        let site = TunRoute::V6(route.via6_prefix.parse().unwrap());
+        mesh.accept_lan(SubnetAcceptMode::Via6).await;
+        a.revoke_virtual_network_offer(offer).await.unwrap();
+        within(READY, "dormant route removed", async {
+            while mesh.a_tun.installed_routes().contains(&site) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        a.set_virtual_network_enabled(false).await.unwrap();
+        owner.take().unwrap().close().await.unwrap();
+        *owner = Some(
+            NativeClient::open(dir.join("owner"), LOOPBACK)
+                .await
+                .unwrap(),
+        );
+        let a = owner.as_ref().unwrap();
+        let tun = install_tun(a, false).await;
+        a.set_virtual_network_enabled(true).await.unwrap();
+        let routes = a.list_virtual_network_routes().await.unwrap();
+        let dormant = offer_in(&routes, route.offers[0].offer_id).0;
+        assert_eq!(dormant.route_id, ROUTE);
+        assert_eq!(dormant.accept_mode, Some(SubnetAcceptMode::Via6));
+        assert!(!dormant.local_accepted && !dormant.installed);
+        let receipt = a
+            .unaccept_virtual_network_route_view(ROUTE.into())
+            .await
+            .unwrap();
+        assert_eq!(receipt.accept_mode, None);
+        a.approve_virtual_network_offer(offer, None, None)
+            .await
+            .unwrap();
+        let routes = a.list_virtual_network_routes().await.unwrap();
+        let restored = offer_in(&routes, route.offers[0].offer_id).0;
+        assert_eq!(restored.accept_mode, None);
+        assert!(!restored.local_accepted && !restored.installed);
+        assert!(!tun.installed_routes().contains(&site));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn digest_and_route_name_are_ambiguous_for_both_withdrawal_entry_points() {
+    with_owned_nodes(Admission::Member, async |owner, _, dir| {
+        let a = Arc::new(owner.take().unwrap());
+        let _tun = install_tun(&a, true).await;
+        a.set_virtual_network_enabled(true).await.unwrap();
+        let first = a
+            .advertise_virtual_network_offer(LAN_PREFIX.into(), None, Some(ROUTE.into()), None)
+            .await
+            .unwrap();
+        let name = first.to_string();
+        let second = a
+            .advertise_virtual_network_offer(LAN_PREFIX.into(), None, Some(name.clone()), None)
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        let server = LocalApiServer::new_with_client(
+            a.clone(),
+            dir.join("owner"),
+            LocalApiHostMode::Standalone,
+            None,
+            LeaseRegistry::new(),
+        );
+        let replies = call(
+            &server,
+            LocalApiAccessTier::Admin,
+            vec![LocalApiRequest::WithdrawSubnetRouteBy {
+                offer: miocube_types::host_ipc::LocalApiOfferSelector::Bare(name.clone()),
+                provider: None,
+            }],
+        )
+        .await;
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [LocalApiResponse::Error {
+                    code: LocalApiErrorCode::AmbiguousPeer,
+                    ..
+                }]
+            ),
+            "{replies:?}"
+        );
+        let err = a
+            .withdraw_virtual_network_route(name.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("multiple subnet offers"), "{err}");
+        let routes = a.list_virtual_network_routes().await.unwrap();
+        for id in [first, second] {
+            assert_eq!(
+                offer_in(&routes, id).1.approval,
+                SubnetOfferApproval::Pending
+            );
+        }
+        let routes = a
+            .withdraw_virtual_network_offer(*first.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            offer_in(&routes, first).1.approval,
+            SubnetOfferApproval::Withdrawn
+        );
+        assert_eq!(
+            offer_in(&routes, second).1.approval,
+            SubnetOfferApproval::Pending
+        );
+        let routes = a.withdraw_virtual_network_route(name).await.unwrap();
+        assert_eq!(
+            offer_in(&routes, second).1.approval,
+            SubnetOfferApproval::Withdrawn
+        );
+        drop(a);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_reused_route_name_does_not_inherit_the_old_prefix_grant() {
     with_nodes(Admission::Member, async |a, b| {
         let mesh = Mesh::start(a, b, true).await;
@@ -3410,7 +3634,9 @@ async fn a_reused_route_name_does_not_inherit_the_old_prefix_grant() {
         assert_eq!(id, ROUTE);
         b.sync_services(a.address()).await.unwrap();
         let routes = a.list_virtual_network_routes().await.unwrap();
-        assert!(!offer_in(&routes, new).0.local_accepted);
+        let replaced = offer_in(&routes, new).0;
+        assert!(!replaced.local_accepted && !replaced.installed);
+        assert_eq!(replaced.accept_mode, Some(SubnetAcceptMode::BareIpv4));
         mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
         assert!(
             b.get_virtual_network_acl(None)
@@ -3507,7 +3733,22 @@ async fn revoking_one_hidden_approval_resolves_concurrent_primary_conflict() {
         for id in [left, right] {
             let (r, o) = offer_in(&hidden, id);
             assert_eq!(r.primary_provider, None);
-            assert_ne!(o.approval, SubnetOfferApproval::Approved);
+            assert_eq!(o.approval, SubnetOfferApproval::Conflicted);
+            assert!(o.has_raw_approval);
+            assert_eq!(o.approval_action(true), Some(SubnetApprovalAction::Revoke));
+            assert_eq!(o.approval_action(false), None);
+            assert_eq!(
+                r.blocked_reason,
+                Some(SubnetRouteBlockReason::ApprovalConflict)
+            );
+            for check in [&r.bare_ipv4_preflight, &r.via6_preflight] {
+                assert!(
+                    check
+                        .blockers()
+                        .iter()
+                        .any(|b| b.reason == SubnetRouteBlockReason::ApprovalConflict)
+                );
+            }
         }
         a.revoke_virtual_network_offer(*right.as_bytes())
             .await
@@ -3521,6 +3762,57 @@ async fn revoking_one_hidden_approval_resolves_concurrent_primary_conflict() {
             offer_in(&restored, right).1.approval,
             SubnetOfferApproval::Revoked
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_a_live_allocation_collision_can_be_claimed_automatically() {
+    use miocube_core::virtual_network::ip_pool::derive_raw_vips;
+
+    with_nodes(Admission::Member, async |a, b| {
+        let node = a.status().await.node;
+        let anchor = node.anchor;
+        let local = node.node_id;
+        let other = b.status().await.node.node_id;
+        let status = a
+            .set_virtual_network_pool("100.80.0.0/24".into(), None)
+            .await
+            .unwrap();
+        let pool = VirtualNetworkPool {
+            ipv4: status.pool.ipv4_cidr.parse().unwrap(),
+            ipv6_ula: status.pool.ipv6_ula_cidr.parse().unwrap(),
+        };
+        let other_v4 = derive_raw_vips(&anchor, &pool, other, 0).0;
+        let salt = (0..=u16::MAX as u32)
+            .find(|salt| derive_raw_vips(&anchor, &pool, local, *salt).0 == other_v4)
+            .unwrap();
+        let collision = a
+            .claim_virtual_network_ip_salt(Some(salt), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            collision.local_conflicts.ipv4,
+            Some(LocalVipConflict::AllocationCollision)
+        );
+        assert_eq!(collision.local_ipv4, None);
+        assert!(collision.local_ipv6.is_some() && collision.can_claim_conflict_ip());
+        let resolved = a
+            .claim_virtual_network_conflict_ip(None, None)
+            .await
+            .unwrap();
+        assert!(!resolved.local_conflicts.any() && !resolved.can_claim_conflict_ip());
+        assert_ne!(resolved.local_ipv4.unwrap(), other_v4.to_string());
+        // A second click based on the previous projection cannot sign another claim.
+        assert!(
+            a.claim_virtual_network_conflict_ip(None, None)
+                .await
+                .is_err()
+        );
+        b.sync_services(a.address()).await.unwrap();
+        let peer = b.virtual_network_status().await;
+        assert!(!peer.local_conflicts.any());
+        assert_eq!(peer.local_ipv4, Some(other_v4.to_string()));
     })
     .await;
 }
@@ -3589,6 +3881,22 @@ async fn check_physical_prefixes(a: &NativeClient, b: &NativeClient) {
                     assert_eq!(peer.ipv6.is_some(), peer_v6);
                     assert_eq!(status.local_conflict_unresolved, !local_v4 || !local_v6);
                     assert_eq!(
+                        status.local_conflicts.ipv4,
+                        (!local_v4).then_some(LocalVipConflict::PhysicalOverlap)
+                    );
+                    assert_eq!(
+                        status.local_conflicts.ipv6,
+                        (!local_v6).then_some(LocalVipConflict::PhysicalOverlap)
+                    );
+                    assert!(status.can_manage_local && !status.can_claim_conflict_ip());
+                    if !local_v4 {
+                        assert!(
+                            a.claim_virtual_network_conflict_ip(None, None)
+                                .await
+                                .is_err()
+                        );
+                    }
+                    assert_eq!(
                         peer.conflict_unresolved,
                         overlap == &remote4 || overlap == &remote6
                     );
@@ -3626,6 +3934,9 @@ async fn check_physical_prefixes(a: &NativeClient, b: &NativeClient) {
     )
     .await;
     let live = a.virtual_network_status().await;
+    assert!(!live.local_conflicts.any());
+    assert_eq!(live.local_ipv4, Some(local.v4.to_string()));
+    assert_eq!(live.local_ipv6, Some(local.v6.to_string()));
     assert!(
         live.pool_overlay_warnings
             .iter()
@@ -4019,6 +4330,40 @@ mod unix_permissions {
         };
         assert_eq!(snapshot.provider, me);
         assert_eq!(snapshot.subnet_rules.len(), 1);
+        // A workbench can name its own key explicitly. Read from a different
+        // connection, delete by that key and read again via the implicit form.
+        let read = Req::VirtualNetworkAcl { provider: Some(me) };
+        let Resp::VirtualNetworkAcl { snapshot: explicit } = as_uid(&socket, RO, read).await else {
+            panic!("missing local ACL by key")
+        };
+        assert_eq!(explicit, snapshot);
+        for remove in [
+            Req::SetVirtualIpRule {
+                provider: Some(me),
+                peer: remote,
+                selector: selector(None),
+                effect: None,
+            },
+            Req::SetSubnetRule {
+                provider: Some(me),
+                peer: remote,
+                route_id: "local-site".into(),
+                selector: selector(None),
+                sub_prefix: None,
+                effect: None,
+            },
+        ] {
+            assert!(matches!(
+                as_uid(&socket, OP, remove).await,
+                Resp::VirtualNetworkAcl { .. }
+            ));
+        }
+        let read = Req::VirtualNetworkAcl { provider: None };
+        let Resp::VirtualNetworkAcl { snapshot } = as_uid(&socket, RO, read).await else {
+            panic!("missing local ACL after deletion")
+        };
+        assert_eq!(snapshot.provider, me);
+        assert!(snapshot.virtual_ip_rules.is_empty() && snapshot.subnet_rules.is_empty());
         for enabled in [true, false] {
             let Resp::SubnetRouteAcceptance { route } = as_uid(&socket, OP, accept(enabled)).await
             else {

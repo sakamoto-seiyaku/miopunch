@@ -3,13 +3,6 @@ use super::*;
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
-    #[wasm_bindgen(catch, js_name = saveNode)]
-    async fn save_with_receipt(
-        token: u32,
-        previous: JsValue,
-        next: String,
-        receipt: &str,
-    ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = saveReplica)]
     async fn save_replica(
         token: u32,
@@ -119,6 +112,9 @@ impl BrowserGate {
         let (mut saved, mut write) = self.write_node().await?;
         let before = saved.clone();
         let result = edit(&mut saved)?;
+        if !before.records.same_version(&saved.records) && !saved.pending.is_empty() {
+            saved = saved.settle_pending()?;
+        }
         let shared = before.records.same_version(&saved.records);
         if shared && before.metadata()? == saved.metadata()? {
             return Ok(result);
@@ -127,7 +123,10 @@ impl BrowserGate {
         saved.validate_migration()?;
         let version = &mut write.version;
         // Never infer a prefix from a length or an anchor alone.
-        if saved.migration.is_none()
+        // Retry, abort and retirement reopen a paused source without
+        // starting a node. Fold its journal into one self-contained snapshot.
+        if saved.replacement_source.is_none()
+            && saved.migration.is_none()
             && before.migration.is_none()
             && !before.records.is_empty()
             && (!version.version_is_snapshot || version.previous.len() > 256 * 1024)
@@ -157,7 +156,7 @@ impl BrowserGate {
             let raw = serde_json::to_string(&saved).map_err(error)?;
             saved.check_snapshot_size(raw.len())?;
             if !version.version_is_snapshot || raw != version.previous.as_ref() {
-                version.persist(&saved, raw, None, None).await?;
+                version.persist(&saved, raw, None).await?;
             }
         }
         Ok(result)
@@ -239,16 +238,11 @@ impl NodeVersion<'_> {
         &mut self,
         next: &SavedNode,
         raw: String,
-        receipt: Option<&str>,
         switch: Option<files::PreparedSwitch<'_>>,
     ) -> Result<(), JsValue> {
         let other_state_bytes = next.other_state_bytes(raw.len());
         let previous = JsValue::from_str(&self.previous);
-        if let Some(receipt) = receipt {
-            save_with_receipt(self.lease, previous, raw.clone(), receipt).await?;
-        } else {
-            save_node(self.lease, previous, raw.clone()).await?;
-        }
+        save_node(self.lease, previous, raw.clone()).await?;
         // No await between the durable commit and either runtime publication.
         if let Some(switch) = switch {
             switch.publish();
@@ -301,25 +295,26 @@ impl NodeVersion<'_> {
 
     pub(in crate::network) async fn commit(mut self, next: &SavedNode) -> Result<(), JsValue> {
         let _guard = self.gate.2.lock().await;
-        self.persist(next, encode_saved(next)?, None, None).await
+        let settled = next.settle_pending()?;
+        self.persist(&settled, encode_saved(&settled)?, None).await
     }
 }
 
 impl NodeWrite<'_> {
     pub(in crate::network) async fn commit(&mut self, next: &SavedNode) -> Result<(), JsValue> {
+        let settled = next.settle_pending()?;
         self.version
-            .persist(next, encode_saved(next)?, None, None)
+            .persist(&settled, encode_saved(&settled)?, None)
             .await
     }
 
     pub(in crate::network) async fn switch(
         &mut self,
         next: &SavedNode,
-        receipt: Option<&str>,
         files: files::PreparedSwitch<'_>,
     ) -> Result<(), JsValue> {
         self.version
-            .persist(next, encode_saved(next)?, receipt, Some(files))
+            .persist(next, encode_saved(next)?, Some(files))
             .await
     }
 }
@@ -327,39 +322,22 @@ impl NodeWrite<'_> {
 impl BrowserNetwork {
     pub(in crate::network) async fn refresh_service_snapshot(&mut self) -> Result<(), JsValue> {
         self.lease.as_ref().ok_or_else(rejected)?;
-        let (saved, version) = self.gate.snapshot().await?;
-        self.saved = saved;
-        self.committed = version.previous;
+        self.saved = self.gate.snapshot().await?.0;
         Ok(())
     }
 
     pub(in crate::network) async fn commit(&mut self, next: SavedNode) -> Result<(), JsValue> {
-        self.commit_node(next, None).await
-    }
-
-    pub(in crate::network) async fn commit_node(
-        &mut self,
-        next: SavedNode,
-        receipt: Option<&str>,
-    ) -> Result<(), JsValue> {
-        let lease = self.lease.as_ref().ok_or_else(rejected)?.0;
-        let _guard = self.gate.2.lock().await;
-        let (other_state_bytes, version_is_snapshot) = {
-            let state = self.gate.0.lock().unwrap();
-            (state.other_state_bytes, state.version_is_snapshot)
-        };
-        let mut version = NodeVersion {
-            gate: &self.gate,
-            lease,
-            previous: self.committed.clone(),
-            other_state_bytes,
-            version_is_snapshot,
-        };
-        version
-            .persist(&next, encode_saved(&next)?, receipt, None)
+        self.lease.as_ref().ok_or_else(rejected)?;
+        self.gate
+            .update_saved_owned(move |current| {
+                if !Arc::ptr_eq(&current.revision, &next.revision) {
+                    return Err(error("browser node changed during edit"));
+                }
+                *current = next;
+                Ok(())
+            })
             .await?;
-        self.committed = version.previous;
-        self.saved = next;
+        self.saved = self.gate.service_snapshot()?.as_ref().clone();
         Ok(())
     }
 }
@@ -404,6 +382,7 @@ impl SavedNode {
                 .admission_history
                 .iter()
                 .chain(node.rotation_history.iter())
+                .chain(node.decision_pages.iter())
                 .flat_map(|page| page.records.iter());
             for record in node.records.iter().chain(staged) {
                 remaining = remaining

@@ -1527,12 +1527,15 @@ fn retained_actions(task: &FileTaskStatus) -> Vec<TaskAction> {
     }
     let mut actions = Vec::new();
     if task.direction == "send" {
+        // The source is retired. Remove only this task, never cancel its siblings.
+        if task.error == Some(FileError::RestartRequired) && task.state == FileState::Paused {
+            return vec![TaskAction::Abandon];
+        }
         if task.can_check_saved
             && matches!(task.state, FileState::Paused | FileState::ResultUnconfirmed)
         {
             actions.push(TaskAction::CheckSaved);
-        } else if task.state == FileState::Paused && task.error != Some(FileError::RestartRequired)
-        {
+        } else if task.state == FileState::Paused {
             if matches!(
                 task.error,
                 Some(FileError::SourceFailed | FileError::IntegrityMismatch)
@@ -1734,6 +1737,17 @@ mod tests {
             can_check_saved: false,
             transport: None,
         }
+    }
+
+    #[test]
+    fn retiring_a_share_item_keeps_completed_siblings_independent() {
+        let mut paused = sample_task("a", FileState::Paused, 512, 2048);
+        paused.error = Some(FileError::RestartRequired);
+        let saved = sample_task("b", FileState::Complete, 2048, 2048);
+        assert!(retained_actions(&paused) == [TaskAction::Abandon]);
+        assert!(retained_actions(&saved) == [TaskAction::Remove]);
+        paused.direction = "receive".into();
+        assert!(retained_actions(&paused) == [TaskAction::ClearPartial]);
     }
 
     #[cfg(any(not(target_os = "android"), feature = "host-runtime"))]

@@ -25,7 +25,7 @@ use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
 
 pub use crate::management_auth::ManagementRecord;
-use crate::node_control_backup::{ADMISSION_RETENTION, admission_evictions};
+use crate::node_control_backup::{ADMISSION_RETENTION, admission_commit};
 
 /// Active entries occupy slots but are never candidates for eviction.
 pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = ADMISSION_RETENTION as i64;
@@ -427,6 +427,17 @@ impl ManagementStore {
             return Err(StoreError::WrongAnchor);
         }
 
+        // Device proofs are resumable, but never part of the authority view.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS device_proof_pages (
+                revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope BLOB NOT NULL, binding BLOB NOT NULL,
+                first_record INTEGER NOT NULL, complete INTEGER NOT NULL,
+                originals BLOB NOT NULL, UNIQUE(scope, first_record)
+             )",
+        )
+        .execute(&mut *tx)
+        .await?;
         let snapshot =
             sqlx::query("SELECT applied_count, state FROM management_view WHERE singleton = 1")
                 .fetch_one(&mut *tx)
@@ -711,7 +722,9 @@ impl ManagementStore {
 
     /// Called within the writer's transaction. Only load retention metadata
     /// under pressure; never pull bearer tokens or signed history into the plan.
-    async fn prune_admission_results(db: &mut sqlx::SqliteConnection) -> Result<i64, StoreError> {
+    pub(crate) async fn prune_admission_results(
+        db: &mut sqlx::SqliteConnection,
+    ) -> Result<(), StoreError> {
         let (code_count, delivery_count): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM precodes), (SELECT count(*) FROM admission_deliveries)",
         )
@@ -720,7 +733,7 @@ impl ManagementStore {
         if code_count <= MAX_RETAINED_TERMINAL_PRECODES
             && delivery_count <= MAX_TERMINAL_ADMISSION_HISTORY
         {
-            return Ok(delivery_count);
+            return Ok(());
         }
         let codes: Vec<(i64, bool)> = sqlx::query_as(
             "SELECT p.rowid, (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?
@@ -756,8 +769,7 @@ impl ManagementStore {
             .iter()
             .map(|&(_, code, finished)| (code, finished))
             .collect::<Vec<_>>();
-        let evict = admission_evictions(&codes, &deliveries);
-        let remaining = delivery_count - evict.deliveries.len() as i64;
+        let evict = admission_commit(&codes, &deliveries).map_err(|_| StoreError::AdmissionFull)?;
         for index in evict.deliveries {
             sqlx::query("DELETE FROM admission_deliveries WHERE rowid=?")
                 .bind(rows[index].0)
@@ -774,14 +786,20 @@ impl ManagementStore {
                 .execute(&mut *db)
                 .await?;
         }
-        Ok(remaining)
+        Ok(())
     }
 
     async fn prune_terminal_admission(
         db: &mut sqlx::SqliteConnection,
         protected_generation_request: Option<[u8; 16]>,
     ) -> Result<(), StoreError> {
-        Self::prune_admission_results(db).await?;
+        // Opening an existing inventory or finishing an old request is not
+        // new admission. Independently issued live codes can exceed the
+        // portable limit. Keep them readable; export still checks verify_shape.
+        match Self::prune_admission_results(db).await {
+            Ok(()) | Err(StoreError::AdmissionFull) => {}
+            Err(error) => return Err(error),
+        }
 
         // Prune orphaned/oldest admission rejections no longer linked to a
         // retained delivery or the active local admission attempt.
@@ -869,10 +887,8 @@ impl ManagementStore {
         .execute(&mut *tx)
         .await?;
         let inserted = result.rows_affected() != 0;
-        if inserted
-            && Self::prune_admission_results(&mut tx).await? > MAX_TERMINAL_ADMISSION_HISTORY
-        {
-            return Err(StoreError::AdmissionFull);
+        if inserted {
+            Self::prune_admission_results(&mut tx).await?;
         }
         tx.commit().await?;
         if inserted {
@@ -1973,6 +1989,77 @@ mod tests {
         assert!(recovered.authorization().header_by_hash(rejected).is_none());
         assert!(recovered.unapplied_records().await.unwrap().is_empty());
         recovered.close().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_chain_releases_only_its_waiters_before_member_delta_and_reopen() {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let outsider = SigningKey::generate();
+        let (anchor, original) = genesis(&root, &admin);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("management.sqlite");
+        let mut store = ManagementStore::open(&path, anchor).await.unwrap();
+        store.ingest(&original).await.unwrap();
+        store.apply_ready().await.unwrap();
+        let child = |signer: &SigningKey, parent| {
+            let header = Header::<ManagementExtension>::builder().build(
+                signer,
+                ManagementExtension {
+                    version: 1,
+                    log_id: rand::random(),
+                    group: GroupsExtensionArgs {
+                        group_id: anchor.root,
+                        action: GroupAction::Add {
+                            member: GroupMember::Individual(SigningKey::generate().verifying_key()),
+                            access: Access::read(),
+                        },
+                        dependencies: vec![parent],
+                    },
+                },
+            );
+            ManagementRecord::new(header.encode(), None)
+        };
+        let rejected = child(&outsider, anchor.genesis);
+        let blocked = child(&admin, Hash::digest(rejected.header()));
+        let grandchild = child(&admin, Hash::digest(blocked.header()));
+        let parent = child(&admin, anchor.genesis);
+        let valid = child(&admin, Hash::digest(parent.header()));
+        let valid_id = store.ingest(&valid).await.unwrap();
+        store.ingest(&grandchild).await.unwrap();
+        store.ingest(&blocked).await.unwrap();
+        store.ingest(&rejected).await.unwrap();
+        assert_eq!(store.apply_ready().await.unwrap(), 0);
+        store.close().await;
+
+        let mut store = ManagementStore::open(&path, anchor).await.unwrap();
+        assert_eq!(
+            store.retained_ids().await.unwrap().pending,
+            std::collections::BTreeSet::from([valid_id])
+        );
+        let base = store.authorization_arc();
+        let mut remote = (*base).clone();
+        remote
+            .accept_record(parent.header(), parent.body())
+            .unwrap();
+        let delta = vec![parent.into_parts()];
+        store
+            .apply_member_delta(&base, &delta, Arc::new(remote))
+            .await
+            .unwrap();
+        assert_eq!(store.applied_count(), 3);
+        assert!(store.retained_ids().await.unwrap().pending.is_empty());
+        store.close().await;
+        let reopened = ManagementStore::open(&path, anchor).await.unwrap();
+        assert_eq!(reopened.get_record(valid_id).await.unwrap(), Some(valid));
+        let budget: (i64, i64) = sqlx::query_as(
+            "SELECT records, bytes FROM management_pending_budget WHERE singleton=1",
+        )
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+        assert_eq!(budget, (0, 0));
+        reopened.close().await;
     }
 
     #[tokio::test]

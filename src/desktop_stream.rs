@@ -57,18 +57,19 @@ use crate::{
     native_member_services::{MemberService, ServiceDatagramSender, ServiceTransport},
     path_selection::MemberPathKind,
     resources::ResourceEndpoint,
-    service_policy::{Service, ServiceAccess, ServiceAction, ServiceRule},
+    service_policy::{Service, ServiceAccess, ServiceAction, ServiceDeclaration, ServiceRule},
 };
 
 pub use crate::desktop_stream_wire::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AUDIO_RESET_BACKLOG,
     AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioCaptureKind,
-    AudioFrame, AudioHostState, AudioResetReason, AudioStreamHeader, ClientHello, Codec,
-    CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame,
-    HostDisplayMode, InputCapabilities, InputPacket, InputSequence, InputStamp, KeyframeReason,
-    MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton, PROTOCOL_VERSION,
-    PointerDatagram, Rotation, ServerReady, StreamIssue, StreamSettings, TargetFps, TextCommit,
-    TouchContact, TouchFrame, TouchPhase, TouchTool, VideoCaptureKind, encode_dimensions_for_cap,
+    AudioFrame, AudioHostState, AudioResetReason, AudioSourceSequence, AudioStreamHeader,
+    ClientHello, Codec, CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology, EncodeResolutionCap,
+    Frame, HostDisplayMode, InputCapabilities, InputPacket, InputSequence, InputStamp,
+    KeyframeReason, MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton,
+    PROTOCOL_VERSION, PointerDatagram, Rotation, ServerReady, StreamIssue, StreamSettings,
+    TargetFps, TextCommit, TouchContact, TouchFrame, TouchPhase, TouchTool, VideoCaptureKind,
+    VideoProfile, encode_dimensions_for_cap,
 };
 
 pub mod audio_engine;
@@ -96,8 +97,8 @@ pub use viewer_overlay::{
     present_params, source_crop_rect,
 };
 pub use viewer_prefs::{
-    AUDIO_VOLUME_STEPS, VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsPatch, ViewerPrefsStore,
-    clamp_audio_volume_percent, save_viewer_prefs,
+    AUDIO_VOLUME_STEPS, VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsEditId, ViewerPrefsEdits,
+    ViewerPrefsPatch, ViewerPrefsStore, clamp_audio_volume_percent, save_viewer_prefs,
 };
 
 mod playback_status;
@@ -136,8 +137,8 @@ pub fn recover_host_audio_mute(_directory: &std::path::Path) -> io::Result<bool>
 }
 #[cfg(windows)]
 pub(crate) use windows_capture_host::{
-    CapturePipelineInputs, CaptureTelemetry, SpawnedCapturePipeline, spawn_capture_pipeline,
-    spawn_offered_pipeline,
+    CapturePipelineInputs, CaptureTelemetry, DisplayRecovery, SpawnedCapturePipeline,
+    spawn_capture_pipeline, spawn_offered_pipeline,
 };
 #[cfg(windows)]
 pub use windows_capture_host::{
@@ -386,6 +387,7 @@ pub enum ViewerMediaEvent {
     EpochReset {
         media_epoch: u64,
         reason: Option<MediaResetReason>,
+        rotation: Rotation,
         codec: Codec,
         encoder_name: Option<String>,
         width: u32,
@@ -1062,6 +1064,21 @@ impl<T: Into<HostStreamItem>> CaptureFrames for mpsc::Receiver<io::Result<T>> {
     }
 }
 
+/// A session-scoped, monotonic ceiling. Coalescing cannot undo an input loss.
+#[derive(Clone)]
+pub struct HostInputAvailability(watch::Sender<InputCapabilities>);
+
+impl HostInputAvailability {
+    pub fn restrict(&self, available: InputCapabilities) {
+        self.0.send_if_modified(|current| {
+            let next = current.intersection(available);
+            let changed = next != *current;
+            *current = next;
+            changed
+        });
+    }
+}
+
 pub struct HostSession {
     control_tx: DataWriter,
     control_out_tx: audio_session::HostControlSender,
@@ -1072,6 +1089,7 @@ pub struct HostSession {
     session_id: u64,
     offer: ClientHello,
     granted: InputCapabilities,
+    availability: HostInputAvailability,
     audio_capture: AudioCaptureKind,
     initial_settings: StreamSettings,
     settings_tx: watch::Sender<StreamSettings>,
@@ -1146,11 +1164,17 @@ impl HostSession {
         &self.offer
     }
 
-    pub fn select_codec(&mut self, available: &[Codec]) -> io::Result<Codec> {
-        let codec = self.offer.select_codec(available)?;
-        self.initial_settings.codec = codec;
+    pub fn select_profile(
+        &mut self,
+        supports: impl FnMut(VideoProfile) -> bool,
+    ) -> io::Result<StreamSettings> {
+        self.initial_settings = self.offer.select_profile(supports)?;
         self.settings_tx.send_replace(self.initial_settings);
-        Ok(codec)
+        Ok(self.initial_settings)
+    }
+
+    pub fn input_availability(&self) -> HostInputAvailability {
+        self.availability.clone()
     }
 
     pub fn set_audio_capture(&mut self, kind: AudioCaptureKind) {
@@ -1301,10 +1325,14 @@ impl HostSession {
             }
         };
         wire::validate_first(capture.codec, &first_frame)?;
-        if capture.codec != self.initial_settings.codec {
+        if capture.codec != self.initial_settings.codec
+            || capture
+                .fps
+                .is_some_and(|fps| fps != self.initial_settings.target_fps)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "capture changed codec before the handshake",
+                "capture does not match the negotiated startup profile",
             ));
         }
         *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.clone());
@@ -1320,7 +1348,10 @@ impl HostSession {
         } else {
             (self.initial_audio_state, 1, self.initial_host_muted)
         };
-        let handshake = HostHandshake::Ready(HostReady {
+        let mut availability = self.availability.0.subscribe();
+        let negotiated = self.granted.intersection(*availability.borrow_and_update());
+        let mut live_inputs = wire::LiveInputs::new(negotiated);
+        let ready = HostReady {
             version: PROTOCOL_VERSION,
             session_id: self.session_id,
             media_epoch: 1,
@@ -1328,7 +1359,9 @@ impl HostSession {
             rotation: capture.rotation,
             video_capture: capture.video_capture,
             audio_capture: self.audio_capture,
-            inputs: self.granted,
+            inputs: negotiated,
+            resolution_cap: self.initial_settings.resolution_cap,
+            target_fps: self.initial_settings.target_fps,
             datagrams: self.offer.datagrams,
             codec: capture.codec,
             encoder_name: capture.encoder_name,
@@ -1340,7 +1373,9 @@ impl HostSession {
             audio_state: ready_audio_state,
             audio_epoch: ready_audio_epoch,
             host_muted: ready_host_muted,
-        });
+        };
+        self.offer.validate_ready(&ready)?;
+        let handshake = HostHandshake::Ready(ready);
         let session_done = self.session_done.clone();
         let mut raw_control_tx = self.control_tx;
         tokio::select! {
@@ -1433,7 +1468,7 @@ impl HostSession {
         let mut control_rx = self.control_rx;
 
         let replies = self.control_out_tx.clone();
-        let caps = self.granted;
+        let _availability_owner = self.availability;
         let offer = self.offer;
         let mut owner = InputOwner {
             sink: input,
@@ -1449,6 +1484,19 @@ impl HostSession {
                     biased;
                     _ = control_cancel.cancelled() => break Ok(()),
                     _ = control_done.cancelled() => break Ok(()),
+                    changed = availability.changed() => {
+                        changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        let available = *availability.borrow_and_update();
+                        if let Some(update) = live_inputs.restrict(available) {
+                            lease_deadline = None;
+                            let old = control_fence.revoke();
+                            owner.release()?;
+                            if let Some(stamp) = old {
+                                replies.try_input_reply(HostControl::Released { stamp })?;
+                            }
+                            replies.try_input_reply(update)?;
+                        }
+                    }
                     _ = control_release.notified() => {
                         lease_deadline = None;
                         owner.release()?;
@@ -1470,8 +1518,9 @@ impl HostSession {
                         Ok(None) => break Ok(()),
                         Ok(Some(ViewerControl::Presented { media_epoch, sequence })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
-                            if let Some(stamp) = control_fence.mark_presented(media_epoch, sequence) {
-                                replies.try_input_reply(HostControl::InputGranted { stamp, caps })?;
+                            if live_inputs.current() != InputCapabilities::default()
+                                && let Some(stamp) = control_fence.mark_presented(media_epoch, sequence) {
+                                replies.try_input_reply(HostControl::InputGranted { stamp, caps: live_inputs.current() })?;
                             }
                         }
                         Ok(Some(ViewerControl::RequestKeyframe { media_epoch, .. })) => {
@@ -1530,7 +1579,7 @@ impl HostSession {
                         }
                         Ok(Some(ViewerControl::Input(packet))) => {
                             deadline = Instant::now() + CONTROL_IDLE;
-                            if !control_fence.accept(&packet, caps, true)? {
+                            if !control_fence.accept(&packet, live_inputs.current(), true)? {
                                 continue;
                             }
                             if packet.event == ViewerEvent::ReleaseInput {
@@ -1610,7 +1659,7 @@ impl HostSession {
                         Err(error) => break Err(remote_stream_error(error)),
                     },
                     packet = control_fence.next_motion(), if offer.datagrams => {
-                        if control_fence.accept(&packet, caps, false)? {
+                        if control_fence.accept(&packet, live_inputs.current(), false)? {
                             owner.apply(packet.event)?;
                         }
                     },
@@ -2026,16 +2075,17 @@ impl VideoGeneration<'_> {
             .encoder_status
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .clone()
+            .ok_or_else(|| io::Error::other("missing active capture at video reset"))?;
         let reset = HostControl::MediaReset {
             geometry_generation: self.header.media_epoch,
-            rotation: encoder.as_ref().map(|c| c.rotation).unwrap_or_default(),
+            rotation: encoder.rotation,
             media_epoch: self.header.media_epoch,
             reason,
             codec: self.header.codec,
             width: self.header.width,
             height: self.header.height,
-            encoder_name: encoder.and_then(|c| c.encoder_name),
+            encoder_name: encoder.encoder_name,
         };
         let queued = self.control.send(self.cancel, self.done, reset).await?;
         if queued && let Some(callback) = on_epoch_switch {
@@ -2557,7 +2607,8 @@ impl VideoControlMailbox {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.activity = true;
         match control {
-            HostControl::InputGranted { .. }
+            HostControl::InputsChanged { .. }
+            | HostControl::InputGranted { .. }
             | HostControl::Released { .. }
             | HostControl::KeepAlive
             | HostControl::AudioReset { .. }
@@ -2772,6 +2823,7 @@ impl ViewerVideo {
         ViewerMediaEvent::EpochReset {
             media_epoch: self.current_media_epoch(),
             reason: Some(reason),
+            rotation: self.rotation,
             codec: self.codec,
             encoder_name: self.encoder_name.clone(),
             width: self.width,
@@ -2845,7 +2897,7 @@ impl ViewerVideo {
                                 return Ok(self.epoch_reset(reason));
                             }
                         }
-                        Ok(HostControl::InputGranted{..}) | Ok(HostControl::Released{..}) | Ok(HostControl::KeepAlive)
+                        Ok(HostControl::InputsChanged{..}) | Ok(HostControl::InputGranted{..}) | Ok(HostControl::Released{..}) | Ok(HostControl::KeepAlive)
                         | Ok(HostControl::AudioReset { .. })
                         | Ok(HostControl::AudioState { .. }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
@@ -2962,6 +3014,9 @@ impl ViewerVideo {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ViewerCapabilities {
     pub codecs: Vec<Codec>,
+    /// Measured startup combinations. A strict desktop viewer may request
+    /// just its current settings by leaving this empty.
+    pub profiles: Vec<VideoProfile>,
     pub strict_codec: bool,
     pub inputs: InputCapabilities,
     pub opus_48k_stereo: bool,
@@ -2978,6 +3033,7 @@ impl ViewerCapabilities {
         );
         Self {
             codecs,
+            profiles: Vec::new(),
             strict_codec: true,
             inputs: InputCapabilities::WINDOWS,
             opus_48k_stereo: true,
@@ -2986,14 +3042,126 @@ impl ViewerCapabilities {
     }
 }
 
+/// Receiver-side decision only. IPC egress may retain a decodable prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoAdmission {
+    Ignore,
+    Replace,
+    Append,
+    Recover,
+}
+
+pub struct ViewerGop {
+    generation: u64,
+    waiting: bool,
+}
+
+impl ViewerGop {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            waiting: true,
+        }
+    }
+
+    pub fn reset(&mut self, generation: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        *self = Self::new(generation);
+        true
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Pass the typed media generation and frame before packing JNI metadata.
+    /// The adapter owns queue/age budgets and discards only video on recovery.
+    pub fn admit(
+        &mut self,
+        generation: u64,
+        codec: Codec,
+        frame: &Frame,
+        congested: bool,
+    ) -> VideoAdmission {
+        let random_access = frame.random_access;
+        if generation != self.generation || (self.waiting && !random_access) {
+            return VideoAdmission::Ignore;
+        }
+        if (random_access && wire::validate_first(codec, frame).is_err())
+            || (!random_access && congested)
+        {
+            self.waiting = true;
+            return VideoAdmission::Recover;
+        }
+        if random_access {
+            self.waiting = false;
+            return VideoAdmission::Replace;
+        }
+        VideoAdmission::Append
+    }
+}
+
+/// Transport submission and an observed input grant are distinct facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputReadiness {
+    Released,
+    Submitted,
+    Granted(InputStamp),
+}
+
+/// A single retry per real presentation or focus reacquisition, including
+/// transports where a successful send means only local queue admission.
+#[derive(Default)]
+pub struct PresentationRetry {
+    pending: Option<(u64, u64, std::time::Instant)>,
+}
+
+impl PresentationRetry {
+    pub fn presented(&mut self, epoch: u64, sequence: u64, now: std::time::Instant) -> ViewerEvent {
+        self.pending = Some((epoch, sequence, now + Duration::from_millis(500)));
+        ViewerEvent::Presented {
+            media_epoch: epoch,
+            sequence,
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn retry(
+        &mut self,
+        epoch: u64,
+        readiness: InputReadiness,
+        now: std::time::Instant,
+    ) -> Option<ViewerEvent> {
+        let (media_epoch, sequence, due) = self.pending?;
+        if epoch != media_epoch || readiness != InputReadiness::Submitted {
+            self.release();
+            return None;
+        }
+        if now < due {
+            return None;
+        }
+        self.release();
+        Some(ViewerEvent::Presented {
+            media_epoch,
+            sequence,
+        })
+    }
+}
+
 pub struct ViewerInput {
     writer: SharedWriter,
     datagrams: Option<ServiceDatagramSender>,
     viewer_audio_enabled: watch::Sender<bool>,
     audio_slot: Arc<audio_session::LatestAudioSlot>,
-    grant: watch::Receiver<Option<InputStamp>>,
+    grant: watch::Receiver<(InputCapabilities, Option<InputStamp>)>,
     stamp: Option<InputStamp>,
-    caps: InputCapabilities,
+    retired: Option<InputStamp>,
+    submitted: Option<u64>,
     seq: u64,
     barrier: u64,
     epoch: SharedVideoEpoch,
@@ -3022,17 +3190,33 @@ impl ViewerInput {
     }
 
     pub fn capabilities(&self) -> InputCapabilities {
-        self.caps
+        self.grant.borrow().0
+    }
+
+    pub fn readiness(&self) -> InputReadiness {
+        if self.capabilities() == InputCapabilities::default() {
+            InputReadiness::Released
+        } else if let Some(stamp) = self.input_stamp() {
+            InputReadiness::Granted(stamp)
+        } else if self
+            .submitted
+            .is_some_and(|e| self.epoch.lock().unwrap().allows_input(e))
+        {
+            InputReadiness::Submitted
+        } else {
+            InputReadiness::Released
+        }
     }
 
     pub fn input_stamp(&self) -> Option<InputStamp> {
         if self.grant.has_changed().is_err() {
             return None;
         }
-        self.stamp.filter(|s| {
-            self.epoch.lock().unwrap().allows_input(s.media_epoch)
-                && Some(*s) == *self.grant.borrow()
-        })
+        let stamp = self.grant.borrow().1?;
+        (self.submitted == Some(stamp.media_epoch)
+            && self.retired != Some(stamp)
+            && self.epoch.lock().unwrap().allows_input(stamp.media_epoch))
+        .then_some(stamp)
     }
 
     fn awaiting_bootstrap(&self, media_epoch: u64) -> bool {
@@ -3041,8 +3225,12 @@ impl ViewerInput {
     }
 
     pub fn next_input_seq(&self) -> Option<u64> {
-        self.input_stamp()?;
-        self.seq.checked_add(1)
+        let stamp = self.input_stamp()?;
+        if self.stamp == Some(stamp) {
+            self.seq.checked_add(1)
+        } else {
+            Some(1)
+        }
     }
 
     pub async fn send_pointer_fallback(&mut self, x: u16, y: u16) -> io::Result<()> {
@@ -3143,21 +3331,16 @@ impl ViewerInput {
                     .await
                     .map_err(remote_stream_error)?;
                 drop(writer);
-                if self.input_stamp().is_none() {
+                self.submitted = Some(media_epoch);
+                if self.input_stamp().is_none()
+                    && self.capabilities() != InputCapabilities::default()
+                {
                     // Never queue a user event waiting for a future grant.
-                    let grant = self
-                        .grant
-                        .wait_for(|s| s.is_some_and(|s| s.media_epoch == media_epoch));
-                    if let Ok(Ok(new)) =
-                        tokio::time::timeout(Duration::from_millis(400), grant).await
-                    {
-                        if self.stamp != *new {
-                            self.stamp = *new;
-                            self.seq = 0;
-                            self.barrier = 0;
-                            self.last_pointer = None;
-                        }
-                    }
+                    let retired = self.retired;
+                    let grant = self.grant.wait_for(|(_, s)| {
+                        s.is_some_and(|s| s.media_epoch == media_epoch && Some(s) != retired)
+                    });
+                    let _ = tokio::time::timeout(Duration::from_millis(400), grant).await;
                 }
                 return Ok(());
             }
@@ -3183,10 +3366,16 @@ impl ViewerInput {
             },
             other => {
                 drop(writer);
-                if matches!(other, ViewerEvent::Button { .. })
-                    && let Some((x, y)) = self.last_pointer.take()
+                if other == ViewerEvent::ReleaseInput {
+                    let result = self.send_input(other, false).await;
+                    self.submitted = None;
+                    return result;
+                }
+                if self.stamp == self.input_stamp()
+                    && self.capabilities().allows(&other)
+                    && let Some(pointer) = other.reliable_pointer_before(self.last_pointer)
                 {
-                    self.send_pointer_fallback(x, y).await?;
+                    self.send_input(pointer, false).await?;
                 }
                 return self.send_input(other, true).await;
             }
@@ -3203,8 +3392,14 @@ impl ViewerInput {
         let Some(stamp) = self.input_stamp() else {
             return Ok(());
         };
-        if !self.caps.allows(&event) {
+        if !self.capabilities().allows(&event) {
             return Ok(());
+        }
+        if self.stamp != Some(stamp) {
+            self.stamp = Some(stamp);
+            self.seq = 0;
+            self.barrier = 0;
+            self.last_pointer = None;
         }
         let seq = self
             .seq
@@ -3263,6 +3458,10 @@ impl ViewerInput {
                 self.datagrams = None;
             }
         }
+        let positioned = matches!(
+            packet.event,
+            ViewerEvent::Pointer { .. } | ViewerEvent::RelativePointer { .. }
+        );
         writer
             .tx
             .write_control(&ViewerControl::Input(packet))
@@ -3272,12 +3471,15 @@ impl ViewerInput {
         drop(writer);
         self.seq = seq;
         self.barrier = seq;
-        self.last_pointer = None;
+        if positioned || release {
+            self.last_pointer = None;
+        }
         if release {
             self.stamp = None;
+            self.retired = Some(stamp);
             let _ = tokio::time::timeout(
                 Duration::from_millis(400),
-                self.grant.wait_for(|s| *s != Some(stamp)),
+                self.grant.wait_for(|(_, s)| *s != Some(stamp)),
             )
             .await;
         }
@@ -3288,6 +3490,14 @@ impl ViewerInput {
 struct ViewerChannels {
     media: mpsc::Sender<IncomingMedia>,
     audio: Arc<audio_session::LatestAudioSlot>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StreamSuspension {
+    Running,
+    Draining,
+    Suspended,
 }
 
 pub(crate) struct Provider {
@@ -3354,12 +3564,22 @@ impl Drop for SessionLease {
     }
 }
 
+fn stream_declaration(access: &ServiceAccess) -> Option<ServiceDeclaration> {
+    access
+        .ledger
+        .declaration(access.local, Service::DesktopStream)
+}
+
+/// Switching off detaches the provider without losing its capability. On Linux
+/// a saved ON switch still needs an eligible session or a restored provider.
+pub(crate) fn stream_capable(access: &ServiceAccess) -> bool {
+    stream_declaration(access).map_or(cfg!(windows), |declaration| {
+        declaration.capable && (!cfg!(target_os = "linux") || !declaration.enabled)
+    })
+}
+
 fn persisted_master_enabled(access: &ServiceAccess) -> bool {
-    access.member(access.local)
-        && access
-            .ledger
-            .declaration(access.local, Service::DesktopStream)
-            .is_some_and(|declaration| declaration.enabled)
+    access.member(access.local) && stream_declaration(access).is_some_and(|d| d.enabled)
 }
 
 fn persisted_allowed_members(access: &ServiceAccess) -> BTreeSet<VerifyingKey> {
@@ -3462,6 +3682,16 @@ impl Provider {
         let _ = self.drain_active().await;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn suspension(&self) -> StreamSuspension {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match (state.suspended, state.active.is_some()) {
+            (false, _) => StreamSuspension::Running,
+            (true, true) => StreamSuspension::Draining,
+            (true, false) => StreamSuspension::Suspended,
+        }
+    }
+
     /// Keep the installed provider and its policy, but close admission before
     /// revoking the current viewer. Reopening needs no policy write.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3470,7 +3700,7 @@ impl Provider {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .suspended = suspended;
-        if suspended {
+        if suspended && self.suspension() == StreamSuspension::Draining {
             self.drain_active().await?;
         }
         Ok(())
@@ -3503,6 +3733,15 @@ impl Provider {
                 tokio::time::timeout_at(deadline, released.changed()).await,
                 Ok(Ok(()))
             ) {
+                if self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active
+                    .is_none()
+                {
+                    return Ok(());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "桌面串流尚未完成清理，请稍后重试",
@@ -3815,6 +4054,7 @@ impl Provider {
                 session_id: hello.session_id,
                 granted: InputCapabilities::default(),
                 audio_capture: AudioCaptureKind::None,
+                availability: HostInputAvailability(watch::channel(hello.inputs).0),
                 offer: hello,
                 initial_settings,
                 settings_tx,
@@ -3928,9 +4168,11 @@ impl NativeClient {
                 return Err("desktop sharing requires a member node".into());
             }
             let service = Service::DesktopStream;
+            let capable =
+                host.is_some() || stream_declaration(access).map_or(cfg!(windows), |d| d.capable);
             let action = access
-                .declaration_change(service, enabled, enabled)
-                .or_else(|| access.refresh_declaration(service, enabled, enabled));
+                .declaration_change(service, capable, enabled)
+                .or_else(|| access.refresh_declaration(service, capable, enabled));
             let installed = if enabled {
                 Some(host.clone().map(|provider| InstalledHost { provider }))
             } else {
@@ -4132,6 +4374,11 @@ impl NativeClient {
             session_id,
             settings,
             codecs: capabilities.codecs,
+            profiles: if capabilities.profiles.is_empty() && capabilities.strict_codec {
+                vec![settings.into()]
+            } else {
+                capabilities.profiles
+            },
             strict_codec: capabilities.strict_codec,
             inputs: capabilities.inputs,
             opus_48k_stereo: capabilities.opus_48k_stereo,
@@ -4172,8 +4419,8 @@ impl NativeClient {
             width: ready.width,
             height: ready.height,
         })));
-        let (grant_tx, grant) = watch::channel(None);
-        let caps = ready.inputs;
+        let (grant_tx, grant) = watch::channel((ready.inputs, None));
+        let mut live_inputs = wire::LiveInputs::new(ready.inputs);
         let video_control_mailbox = VideoControlMailbox::new();
         let audio_control = Arc::new(audio_session::AudioControlMailbox::default());
         let (viewer_audio_enabled_tx, viewer_audio_enabled_rx) =
@@ -4206,11 +4453,20 @@ impl NativeClient {
                         res = control_rx.read_control_limited::<HostControl>(wire::HOST_CONTROL_BYTES) => res,
                     };
                     match incoming {
+                        Ok(HostControl::InputsChanged { caps }) => {
+                            if let Err(error) = live_inputs.apply(caps, None) {
+                                demux_audio_cancel.cancel();
+                                demux_video_mailbox.push_error(error);
+                                break;
+                            }
+                            grant_tx.send_replace((caps, None));
+                            demux_video_mailbox.note_activity();
+                        }
                         Ok(HostControl::InputGranted {
                             stamp,
                             caps: granted,
                         }) => {
-                            if stamp.session_id != session_id || !stamp.valid() || granted != caps {
+                            if stamp.session_id != session_id || !stamp.valid() {
                                 demux_audio_cancel.cancel();
                                 demux_video_mailbox.push_error(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -4219,12 +4475,18 @@ impl NativeClient {
                                 break;
                             }
                             if demux_epoch.lock().unwrap().allows_input(stamp.media_epoch) {
-                                grant_tx.send_replace(Some(stamp));
+                                if let Err(error) = live_inputs.apply(granted, Some(stamp)) {
+                                    demux_audio_cancel.cancel();
+                                    demux_video_mailbox.push_error(error);
+                                    break;
+                                }
+                                grant_tx.send_replace((granted, Some(stamp)));
                             }
                             demux_video_mailbox.note_activity();
                         }
                         Ok(HostControl::Released { stamp }) => {
-                            grant_tx.send_if_modified(|s| {
+                            live_inputs.release(stamp);
+                            grant_tx.send_if_modified(|(_, s)| {
                                 if *s == Some(stamp) {
                                     *s = None;
                                     true
@@ -4243,8 +4505,11 @@ impl NativeClient {
                                     video.retire(old);
                                 }
                             }
-                            grant_tx.send_if_modified(|s| {
-                                if s.is_some_and(|stamp| stamp.media_epoch < media_epoch) {
+                            grant_tx.send_if_modified(|(_, s)| {
+                                if let Some(stamp) = *s
+                                    && stamp.media_epoch < media_epoch
+                                {
+                                    live_inputs.release(stamp);
                                     *s = None;
                                     true
                                 } else {
@@ -4353,7 +4618,8 @@ impl NativeClient {
             audio_slot,
             grant,
             stamp: None,
-            caps,
+            retired: None,
+            submitted: None,
             seq: 0,
             barrier: 0,
             epoch,

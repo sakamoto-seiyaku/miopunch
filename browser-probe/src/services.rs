@@ -3,14 +3,15 @@
 use super::*;
 use crate::notifications::{BrowserNotifications, NodeCounters, Runtime as NotificationRuntime};
 use crate::service_policy::{
-    GuestInvitation, LocalGuestStatus, Service, ServiceAccess, ServiceAction, ServiceLedger,
-    ServiceRule,
+    GuestExit, GuestInvitation, LocalGuestStatus, RuleTarget, Service, ServiceAccess,
+    ServiceAction, ServiceLedger, ServiceRule,
 };
 use crate::service_protocol::{
     GuestRequest, MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle,
     next_member_sync_peer, read_guest, write_guest,
 };
 use futures_util::FutureExt;
+use miocube_types::host_ipc::GuestDepartureReceipt;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -92,6 +93,13 @@ impl SavedNode {
             Err(_) => Some(GuestPhase::Pending),
         }
     }
+    fn guest_exit(&self) -> Result<Option<GuestExit>, JsValue> {
+        let Some(invitation) = &self.guest else {
+            return Ok(None);
+        };
+        Ok(self.service_access()?.local_guest_exit(invitation.id()))
+    }
+
     fn with_service_record(&self, bytes: Vec<u8>) -> Result<Self, JsValue> {
         let access = self.service_access()?;
         let ledger = access
@@ -129,15 +137,26 @@ impl SavedNode {
         incoming: &ServiceBundle,
     ) -> Result<(Self, Option<Arc<ManagementAuth>>, Option<std::io::Error>), JsValue> {
         let identical = self.records.iter().eq(incoming.management.iter());
-        if identical && incoming.services.is_empty() && !self.records.is_empty() {
+        if identical
+            && self.pending.is_empty()
+            && incoming.services.is_empty()
+            && !self.records.is_empty()
+        {
             return Ok((self.clone(), self.management_view()?, None));
         }
         let anchor = self.invitation()?.anchor;
-        let (records, auth, ledger, policy_error) = self
+        let crate::service_protocol::ReconciledHistory {
+            management: records,
+            pending,
+            auth,
+            ledger,
+            policy_error,
+        } = self
             .service_bundle()
-            .reconcile_verified(anchor, incoming)
+            .reconcile_with_pending(anchor, incoming, self.pending.clone())
             .map_err(error)?;
         let mut next = self.clone();
+        next.pending = pending;
         if !next.records.iter().eq(records.iter()) {
             next.records = records.into();
             next.records.remember_verified(anchor, auth);
@@ -156,7 +175,14 @@ impl SavedNode {
             return MemberSync::management(self.records.to_vec());
         }
         MemberSync::new(
-            self.service_bundle(),
+            ServiceBundle {
+                management: self.records.to_vec(),
+                services: if mode == MemberSyncMode::Full {
+                    self.services.to_vec()
+                } else {
+                    Vec::new()
+                },
+            },
             self.device_naming.names.for_members(members),
             mode,
         )
@@ -168,7 +194,7 @@ impl SavedNode {
     ) -> Result<(Self, Vec<(VerifyingKey, Access)>, Option<std::io::Error>), JsValue> {
         let (mut next, auth, policy_error) = self.reconcile_service_bundle(&incoming.bundle)?;
         let members = auth.ok_or_else(rejected)?.nodes();
-        if policy_error.is_none() && incoming.mode() == MemberSyncMode::Full {
+        if policy_error.is_none() && incoming.mode().carries_names() {
             next.device_naming
                 .names
                 .merge_members(&members, incoming.device_names);
@@ -694,13 +720,7 @@ impl BrowserServices {
                         .map_err(error)?;
                     let _close = RequestConnection(Some(connection.clone()));
                     service
-                        .sync_member(
-                            &connection,
-                            &gate,
-                            &files,
-                            MemberSyncMode::Management,
-                            deadline,
-                        )
+                        .sync_member(&connection, &gate, &files, MemberSyncMode::Names, deadline)
                         .await?;
                     check_removal.remove(&target);
                     Ok(())
@@ -757,7 +777,16 @@ impl BrowserServices {
                 })?;
             let control = Arc::new(control).retain_control();
             let _close = RequestConnection(Some(control.clone()));
-            RemovalNotice::request(&control, grant).await.map_err(error)
+            let request = grant.as_bytes()[..16].try_into().unwrap();
+            RemovalNotice::request(
+                &control,
+                saved.invitation()?.anchor,
+                grant,
+                saved.decision_page(holder, 1, Some(request)),
+                |page| gate.save_decision_page(page),
+            )
+            .await
+            .map_err(error)
         });
         let notice = tokio::select! {
             biased;
@@ -768,7 +797,7 @@ impl BrowserServices {
             return Ok(false);
         };
         let removed = gate
-            .update_saved(|saved| {
+            .update_saved_owned(move |saved| {
                 if saved.authorization != Some(grant) {
                     return Ok(false);
                 }
@@ -782,10 +811,12 @@ impl BrowserServices {
                 let management = notice
                     .verify(&auth, grant, saved.identity(), holder)
                     .map_err(error)?;
-                let (next, policy_error) = saved.with_service_bundle(&ServiceBundle {
+                let decision = Hash::digest(&management.last().ok_or_else(rejected)?.0);
+                let (mut next, policy_error) = saved.with_service_bundle(&ServiceBundle {
                     management,
                     services: Vec::new(),
                 })?;
+                next.clear_decision_page(holder, 1, decision);
                 if let Some(policy_error) = policy_error {
                     return Err(error(policy_error));
                 }
@@ -1221,7 +1252,8 @@ impl BrowserNetwork {
     }
 
     pub async fn service_status(&self) -> Result<String, JsValue> {
-        let saved = self.gate.service_snapshot()?;
+        // A foreground read can beat a throttled background expiry timer.
+        let saved = self.gate.read_membership()?.saved;
         let access = saved.service_access()?;
         let clipboard_guest = saved
             .guest
@@ -1284,6 +1316,36 @@ impl BrowserNetwork {
             .guest
             .map_or_else(|| "null".into(), |guest| guest.to_json().to_string()))
     }
+    /// Edit one principal at the displayed revision; None for peer means guests.
+    pub async fn edit_service_rule(
+        &mut self,
+        provider: String,
+        service: String,
+        expected_revision: Option<String>,
+        peer: Option<String>,
+        allowed: bool,
+    ) -> Result<String, JsValue> {
+        self.require_device_ready()?;
+        let provider = provider.parse().map_err(error)?;
+        let service = serde_json::from_value(serde_json::Value::String(service)).map_err(error)?;
+        let observed = expected_revision
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(error)?;
+        let target = match peer {
+            Some(id) => RuleTarget::Peer(id.parse().map_err(error)?),
+            None => RuleTarget::Guests,
+        };
+        self.commit_rule(move |saved| {
+            saved
+                .service_access()?
+                .ledger
+                .edit_rule(provider, service, observed, target, allowed)
+                .map_err(error)
+        })
+        .await
+    }
+
     pub async fn set_service_rule(
         &mut self,
         provider: String,
@@ -1291,7 +1353,6 @@ impl BrowserNetwork {
         previous: Option<String>,
         rule: String,
     ) -> Result<String, JsValue> {
-        let files = self.files.current();
         self.require_device_ready()?;
         let service: Service =
             serde_json::from_value(serde_json::Value::String(service)).map_err(error)?;
@@ -1305,16 +1366,7 @@ impl BrowserNetwork {
             previous: previous.map(|id| id.parse()).transpose().map_err(error)?,
             rule,
         };
-        let record = self
-            .gate
-            .update_saved(|saved| {
-                let (next, record) = saved.with_service_action(action)?;
-                *saved = next;
-                Ok(record)
-            })
-            .await?;
-        files.enforce_access();
-        Ok(Hash::digest(record).to_string())
+        self.commit_rule(move |_| Ok(action)).await
     }
     pub async fn sync_services(&mut self, target: String) -> Result<String, JsValue> {
         self.require_device_ready()?;
@@ -1492,7 +1544,14 @@ impl BrowserNetwork {
         let invitation = invitation.parse().map_err(error)?;
         let record = self
             .gate
-            .update_saved(|saved| {
+            .update_saved_owned(move |saved| {
+                if !saved
+                    .service_access()?
+                    .guest_inventory_at(crate::service_policy::now())
+                    .any(|row| row.grant.invitation == invitation && row.can_revoke)
+                {
+                    return Err(rejected());
+                }
                 let (next, record) =
                     saved.with_service_action(ServiceAction::EndGuest { invitation })?;
                 *saved = next;
@@ -1502,48 +1561,68 @@ impl BrowserNetwork {
         files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }
-    pub async fn end_guest(&mut self) -> Result<String, JsValue> {
+    pub fn guest_departure(&self) -> Result<String, JsValue> {
+        let saved = self.gate.service_snapshot()?;
+        let Some(exit) = saved.guest_exit()? else {
+            return Ok("null".into());
+        };
+        let (_, _, receipt) = guest_confirmations(&saved, &exit)?;
+        serde_json::to_string(&receipt).map_err(error)
+    }
+
+    /// Reuse only the verified local decision. A retry from the ended page
+    /// cannot authorize a fresh decision for a different invitation.
+    pub async fn end_guest(&mut self, expected_record: Option<String>) -> Result<String, JsValue> {
         let files = self.files.current();
-        self.refresh_service_snapshot().await?;
-        let invitation = self.saved.guest.clone().ok_or_else(rejected)?;
-        let ended = self
-            .saved
-            .service_access()?
-            .ledger
-            .guests()
-            .into_iter()
-            .find(|g| g.invitation == invitation.id())
-            .is_some_and(|g| g.ended);
-        if !ended {
-            let next = self
-                .saved
-                .with_service_action(ServiceAction::EndGuest {
-                    invitation: invitation.id(),
-                })?
-                .0;
-            self.commit(next).await?;
-            files.enforce_access();
-        }
-        let record = self
-            .saved
-            .service_access()?
-            .ledger
-            .guest_end_record(invitation.id())
-            .ok_or_else(rejected)?;
-        let mut targets = vec![invitation.issuer.id];
-        if invitation.provider.id != invitation.issuer.id {
-            targets.push(invitation.provider.id);
-        }
-        let mut results = Vec::new();
-        for target in targets {
-            let result = async {
+        let mut exit = self
+            .gate
+            .update_saved_owned(move |saved| {
+                let exit = match saved.guest_exit()? {
+                    Some(exit) => {
+                        if expected_record.is_some_and(|id| id != exit.receipt().record.to_string())
+                        {
+                            return Err(rejected());
+                        }
+                        exit
+                    }
+                    None => {
+                        if expected_record.is_some()
+                            || saved.guest_phase() != Some(GuestPhase::Active)
+                        {
+                            return Err(rejected());
+                        }
+                        let invitation = saved.guest.as_ref().ok_or_else(rejected)?.id();
+                        let (next, _) =
+                            saved.with_service_action(ServiceAction::EndGuest { invitation })?;
+                        *saved = next;
+                        saved.guest_exit()?.ok_or_else(rejected)?
+                    }
+                };
+                Ok(exit)
+            })
+            .await?;
+        files.enforce_access();
+        let saved = self.gate.service_snapshot()?;
+        // Presentation storage failure must not stop delivery to either peer.
+        let cache = guest_confirmations(&saved, &exit);
+        let mut receipt = match &cache {
+            Ok((_, _, previous)) => previous.clone(),
+            Err(_) => exit.receipt().clone(),
+        };
+        let mut persisted = Ok(());
+        for row in receipt.delivery.clone() {
+            if row.saved {
+                continue;
+            }
+            let target = iroh_base::EndpointId::from_bytes(row.node.as_bytes()).map_err(error)?;
+            let deliver = async {
                 let connection = self.connect_guest(target).await?;
                 let _close = RequestConnection(Some(connection.clone()));
                 let exchange = connection.open_control_exchange().await.map_err(error)?;
                 write_guest(
                     &exchange,
                     &GuestRequest::End {
-                        record: record.clone(),
+                        record: exit.record().to_vec(),
                     },
                 )
                 .await
@@ -1554,17 +1633,69 @@ impl BrowserNetwork {
                     return Err(error("guest exit was not acknowledged as saved"));
                 }
                 Ok::<_, JsValue>(())
+            };
+            if matches!(
+                n0_future::time::timeout(self.caller_budget, deliver).await,
+                Ok(Ok(()))
+            ) {
+                exit.acknowledge(row.node).map_err(error)?;
+                receipt = saved
+                    .membership_stage(saved.guest_phase())
+                    .guest_departure(Some(&exit), Some(&receipt), [row.node])
+                    .ok_or_else(rejected)?;
+                if let Ok((store, key, _)) = &cache {
+                    persisted =
+                        store.set_item(key, &serde_json::to_string(&receipt).map_err(error)?);
+                }
             }
-            .await;
-            results.push(serde_json::json!({"node":target.to_string(),"saved":result.is_ok()}));
         }
-        Ok(serde_json::json!({"ended_locally":true,"delivery":results}).to_string())
+        cache?;
+        persisted?;
+        serde_json::to_string(&receipt).map_err(error)
     }
     pub async fn refresh_service_state(&mut self) -> Result<(), JsValue> {
         self.refresh_service_snapshot().await
     }
 }
+// This presentation cache never supplies a decision, target or credential.
+// Reconstruct those from the leased ledger even if the cache is missing.
+fn guest_confirmations(
+    saved: &SavedNode,
+    exit: &GuestExit,
+) -> Result<(web_sys::Storage, String, GuestDepartureReceipt), JsValue> {
+    let store = web_sys::window()
+        .ok_or_else(|| error("missing browser window"))?
+        .local_storage()?
+        .ok_or_else(|| error("guest receipt storage unavailable"))?;
+    let key = format!("miocube-guest-departure:{}", saved.identity());
+    let previous = store
+        .get_item(&key)?
+        .and_then(|raw| serde_json::from_str::<GuestDepartureReceipt>(&raw).ok());
+    let receipt = saved
+        .membership_stage(saved.guest_phase())
+        .guest_departure(Some(exit), previous.as_ref(), [])
+        .ok_or_else(rejected)?;
+    Ok((store, key, receipt))
+}
+
 impl BrowserNetwork {
+    async fn commit_rule(
+        &self,
+        edit: impl FnOnce(&SavedNode) -> Result<ServiceAction, JsValue> + 'static,
+    ) -> Result<String, JsValue> {
+        let files = self.files.current();
+        let record = self
+            .gate
+            .update_saved_owned(move |saved| {
+                let (next, record) = saved.with_service_action(edit(saved)?)?;
+                *saved = next;
+                Ok(record)
+            })
+            .await?;
+        files.enforce_access();
+        Ok(Hash::digest(record).to_string())
+    }
+
     async fn connect_guest(
         &self,
         target: iroh_base::EndpointId,

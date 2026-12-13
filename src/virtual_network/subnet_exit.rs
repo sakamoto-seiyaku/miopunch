@@ -651,12 +651,17 @@ impl SubnetExit {
         })
     }
 
-    pub(super) fn accepts_reply(&self, meta: &SnatFlowMeta) -> bool {
-        self.leases
-            .get(&meta.offer_id)
-            .and_then(|lease| lease.sessions.get(&meta.peer))
-            == Some(&meta.session_generation)
-            && self.permits_target(meta.offer_id, (meta.dst_ipv4, meta.proto, meta.dst_port))
+    /// The caller holds VN state throughout authorization and queue admission.
+    /// A replacement socket for the same tuple cannot inherit a pending reply.
+    pub(super) fn reply_generation(&self, reply: &LanReplyPacket) -> Option<u64> {
+        let meta = &reply.meta;
+        let generation = *self.leases.get(&meta.offer_id)?.sessions.get(&meta.peer)?;
+        if !self.permits_target(meta.offer_id, (meta.dst_ipv4, meta.proto, meta.dst_port))
+            || (meta.proto == super::VnProto::Tcp && reply.live_generation() != Some(generation))
+        {
+            return None;
+        }
+        Some(generation)
     }
 
     #[cfg(target_os = "android")]
@@ -926,10 +931,13 @@ mod tests {
                 socket.send_to(b"response", from).await.unwrap();
                 let reply = rx.recv().await.unwrap();
                 assert!(reply.inner_ip_packet.ends_with(b"response"));
-                reply.meta
+                reply
             })
             .await
             .unwrap()
+        };
+        let accepts = |exit: &SubnetExit, reply: &LanReplyPacket| {
+            exit.reply_generation(reply) == Some(reply.meta.session_generation)
         };
         let old = round_trip(&mut exit, &mut replies).await;
         let peer6 = "fd12:3456:789a:1::5".parse().unwrap();
@@ -962,31 +970,34 @@ mod tests {
         assert_eq!(view.parsed().src, IpAddr::V6(alias));
         assert_eq!(view.parsed().dst, IpAddr::V6(peer6));
         assert_eq!(&view.transport()[8..], b"response");
-        assert!(exit.accepts_reply(&old));
+        assert!(accepts(&exit, &old));
         interfaces.lock().unwrap()[0].physical.interface_name = "renamed".into();
         reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
-        assert!(!exit.accepts_reply(&old));
+        assert!(!accepts(&exit, &old));
 
         *interfaces.lock().unwrap() = vec![lan().into()];
         reconcile(&mut exit, &offers);
         let live = round_trip(&mut exit, &mut replies).await;
         exit.revoke(RevocationScope::Offer(id, old_generation));
-        assert!(exit.accepts_reply(&live));
-        assert!(!exit.accepts_reply(&old));
+        assert!(accepts(&exit, &live));
+        assert!(!accepts(&exit, &old));
         let current = round_trip(&mut exit, &mut replies).await;
-        assert!(exit.accepts_reply(&current));
+        assert!(accepts(&exit, &current));
         let pin = &pins[&id.to_hex()];
-        assert!(!exit.binding_failed(pin, &old).requires_revocation());
+        assert!(!exit.binding_failed(pin, &old.meta).requires_revocation());
         assert!(exit.ready(id));
-        assert!(exit.binding_failed(pin, &current).requires_revocation());
+        assert!(
+            exit.binding_failed(pin, &current.meta)
+                .requires_revocation()
+        );
         assert!(!exit.ready(id));
         assert_eq!(exit.active_flow_count(), 0);
-        assert!(!exit.accepts_reply(&current));
+        assert!(!accepts(&exit, &current));
         reconcile(&mut exit, &offers);
         let restored = round_trip(&mut exit, &mut replies).await;
-        assert!(exit.accepts_reply(&restored));
-        assert!(!exit.accepts_reply(&current));
+        assert!(accepts(&exit, &restored));
+        assert!(!accepts(&exit, &current));
         interfaces.lock().unwrap().clear();
         // Publication must not reuse the previous reconciliation snapshot.
         let error = exit.provider.publication_pin(lan().cidr, None).unwrap_err();
@@ -1003,8 +1014,8 @@ mod tests {
         );
         reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
-        assert!(!exit.accepts_reply(&live));
-        assert!(!exit.accepts_reply(&restored));
+        assert!(!accepts(&exit, &live));
+        assert!(!accepts(&exit, &restored));
     }
 
     #[test]

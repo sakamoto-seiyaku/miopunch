@@ -661,6 +661,37 @@ mod tests {
     }
 
     #[test]
+    fn private_snapshot_reopens_at_the_member_contact_byte_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.contacts.json");
+        let open = || {
+            let gate = crate::admission_gate::AdmissionGate::new(
+                iroh::SecretKey::from_bytes(&[7; 32]).public(),
+                crate::admission_proof::AdmissionScope::new([1; 32], 1),
+                None,
+            );
+            crate::member_contacts::MemberContacts::open(
+                dir.path().to_owned(),
+                gate,
+                Default::default(),
+            )
+        };
+        let mut bytes = b"[]".to_vec();
+        bytes.resize(64 * 1024, b' ');
+        write_private_atomic(&path, &bytes).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        open().unwrap();
+        // An oversized foreign image is still refused by the reader. Route
+        // selection, not the generic atomic writer, must keep it within budget.
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(open().err().unwrap().kind(), io::ErrorKind::InvalidData);
+        write_private_atomic(&path, b"[]").unwrap();
+        open().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn write_private_new_atomic_publishes_once_and_cleans_up_temp_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("backup.json");

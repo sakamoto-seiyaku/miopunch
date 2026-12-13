@@ -1,7 +1,7 @@
 //! Bounded WebSocket ownership for the Web service; no general socket tunnel.
 use super::{
-    ClientError, DataStream, EndpointAddr, FlowOwner, MAX_FLOWS, MemberService, NativeClient,
-    NativeWeb, RequestHead, ResponseHead, ServiceTransport, connection_nominated_headers,
+    ClientError, DataStream, EndpointAddr, FlowOwner, MAX_FLOWS, NativeClient, NativeWeb,
+    RequestHead, ResponseHead, ServiceTransport, connection_nominated_headers,
     should_forward_header, web,
 };
 use crate::web::WebSocketMessage;
@@ -259,8 +259,7 @@ impl NativeClient {
             biased;
             _ = owner.cancel.cancelled() => return Err("WebSocket opening cancelled".into()),
             result = async {
-                let connection = client_runtime.web.connecting
-                    .connect(&client_runtime.resources, address, MemberService::Web).await?;
+                let connection = client_runtime.web.contact(&client_runtime.resources, &owner, address).await?;
                 client_runtime.web.attach(&owner, connection.clone())?;
                 let (stream, ready) = web::open_socket_on_stream(connection.stream(true).await?, url, headers).await?;
                 Ok::<_, ClientError>((connection, stream, ready))
@@ -346,15 +345,18 @@ impl NativeClient {
             &slot.cancel,
             &slot.outgoing,
             client_runtime.web.socket_joined(identifier),
+            || {
+                let mut state = client_runtime.web.state.lock().unwrap();
+                if state
+                    .sockets
+                    .get(&identifier)
+                    .is_some_and(|s| Arc::ptr_eq(s, &slot))
+                {
+                    state.sockets.remove(&identifier);
+                }
+            },
         )
         .await;
-        client_runtime
-            .web
-            .state
-            .lock()
-            .unwrap()
-            .sockets
-            .remove(&identifier);
         closed?;
         Ok(json!({"closed":true,"failed":*slot.outcome.lock().unwrap() != Some(true)}))
     }
@@ -363,6 +365,69 @@ impl NativeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoning_polled_close_retires_each_socket_before_owner_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = NativeClient::create_with_resources(
+            temp.path().join("client"),
+            std::net::Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig::with_defaults(crate::resources::ResourceTable {
+                revision: 1,
+                resources: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        let runtime = client.runtime();
+        let web = &runtime.web;
+        for id in 1..=MAX_FLOWS as u64 + 1 {
+            let cancel = CancellationToken::new();
+            let owner = FlowOwner {
+                runtime: web.clone(),
+                submitted: n0_future::time::Instant::now(),
+                id,
+                cancel: cancel.clone(),
+            };
+            let (outgoing, mut messages) = mpsc::channel(1);
+            let slot = Arc::new(SocketSlot {
+                outgoing,
+                incoming: Mutex::new(mpsc::channel(1).1),
+                cancel: cancel.clone(),
+                outcome: Arc::default(),
+            });
+            {
+                let mut state = web.state.lock().unwrap();
+                state.flows.insert(
+                    id,
+                    super::super::Flow {
+                        peer: VerifyingKey::from_bytes(client.address().id.as_bytes()).unwrap(),
+                        provider: false,
+                        origin: None,
+                        connection: None,
+                        cancel: cancel.clone(),
+                        completed: false,
+                        phase: "socket_duplex",
+                    },
+                );
+                state.sockets.insert(id, slot);
+            }
+            let key = id.to_string();
+            let close = client.close_web_socket(&key);
+            assert_eq!(web.status()["socket_handles"], 1);
+            assert!(futures_util::FutureExt::now_or_never(close).is_none());
+            assert!(matches!(
+                messages.try_recv(),
+                Ok(WebSocketMessage::Close { .. })
+            ));
+            assert!(cancel.is_cancelled());
+            assert_eq!(web.status()["socket_handles"], 0);
+            drop(owner);
+            assert_eq!(web.status()["active_flows"], 0);
+        }
+        drop(runtime);
+        client.close().await.unwrap();
+    }
 
     #[test]
     fn socket_upgrade_strips_connection_nominated_and_handshake_headers() {

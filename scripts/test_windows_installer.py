@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,13 @@ class WindowsInstallerTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.store = Path(temporary.name)
         self.bundle = self.store / "debug"
-        self.required = [*installer.BINARIES, *("media-runtime/" + n for n in installer.MEDIA)]
+        # Independent x64 release fixture: changing just the builder must not
+        # silently update the files exercised by the installer tests.
+        self.required = [
+            "MioCube-Onboarding.exe", "miocube.exe", "wintun.dll", "WINTUN-LICENSE.txt",
+            "media-runtime/miocube_ffmpeg_bridge.dll", "media-runtime/avcodec-62.dll",
+            "media-runtime/avutil-60.dll", "media-runtime/swscale-9.dll", "media-runtime/swresample-6.dll",
+        ]
         for name in [*self.required, "media-runtime/licenses/notice.txt", ".active", "other.dll"]:
             path = self.bundle / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +57,15 @@ class WindowsInstallerTest(unittest.TestCase):
             installer.build(self.bundle, "1.0.0", store=self.store)
         self.assertFalse((self.store / "runs").exists())
 
+    def test_optional_license_cannot_substitute_for_a_required_dll(self):
+        media = self.bundle / "media-runtime"
+        (media / "licenses/notice.txt").unlink()
+        manifest = installer.release_manifest(self.bundle, "1.2.3")
+        self.assertCountEqual([row["path"] for row in manifest["files"]], self.required)
+        (media / "avcodec-62.dll").rename(media / "avcodec-63.dll")
+        with self.assertRaisesRegex(ValueError, "missing media-runtime/avcodec-62.dll"):
+            installer.release_manifest(self.bundle, "1.2.3")
+
     def test_unsafe_inputs(self):
         for version in ("1.0", "01.2.3", "0.0.65536", "../0.1.0"):
             with self.assertRaises(ValueError):
@@ -78,6 +94,9 @@ class WindowsInstallerTest(unittest.TestCase):
                 execute = lines.index("nsExec::ExecToStack $HelperCommand")
                 self.assertTrue(lines[execute - 1].startswith("StrCpy $HelperCommand "))
                 self.assertIn(f"internal-installer {action} ", lines[execute - 1])
+                self.assertIn(r'--data-dir "$APPDATA\MioCube"', lines[execute - 1])
+                self.assertEqual(body.count("nsExec::"), 1)
+                self.assertNotIn("start-service", body.lower())
                 self.assertEqual(lines[execute + 1], f"!insertmacro FinishTransaction {action}")
                 self.assertIn('shell32::SHChangeNotify(i 0x1000, i 0x5, w "$SMPROGRAMS", p 0)',
                               lines[execute + 2])
@@ -106,6 +125,14 @@ class WindowsInstallerTest(unittest.TestCase):
         create, remove = shortcut.split("} elseif (Test-Path -LiteralPath $link) {", 1)
         self.assertIn("[LinkProperties]::Write($link, $v.aumid, $v.activator)", create)
         self.assertIn("[IO.File]::Delete($link)", remove.split("}", 1)[0])
+
+    def test_makensis_rejects_missing_staged_dll_independently(self):
+        (self.bundle / "media-runtime/avcodec-62.dll").unlink()
+        result = subprocess.run([installer.MAKENSIS, "-V2", f"-DPAYLOAD={self.bundle}",
+                                 f"-DOUTPUT={self.store / 'setup.exe'}", "-DVERSION=1.2.3",
+                                 installer.SCRIPT], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing FFmpeg payload: media-runtime/avcodec-62.dll", result.stdout + result.stderr)
 
     def test_makensis_pe_and_receipt(self):
         receipt = installer.build(self.bundle, "1.2.3", store=self.store)

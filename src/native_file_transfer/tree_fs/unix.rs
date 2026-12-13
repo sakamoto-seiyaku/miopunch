@@ -95,10 +95,17 @@ pub(in super::super) fn remove_owned(
 }
 pub(in super::super) fn publish(
     parent: &File,
-    _root: &File,
+    root: &File,
     temp: &str,
     name: &str,
 ) -> io::Result<()> {
+    // Unix renames the source name, not the held handle. Check it again
+    // after the inventory walk and the durable publication intent.
+    let named = fs::statat(parent, component(temp)?, AtFlags::SYMLINK_NOFOLLOW)?;
+    let held = fs::fstat(root)?;
+    if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino) {
+        return Err(io::Error::other("staging directory replaced"));
+    }
     #[cfg(any(
         target_os = "linux",
         target_os = "android",

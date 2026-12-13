@@ -765,6 +765,9 @@ impl TreeSink {
     fn directory_chain(&self, mut id: u64) -> Result<Vec<&CreatedEntry>, FileError> {
         let mut path = Vec::new();
         while id != 0 {
+            if path.len() >= usize::from(file_transfer::MAX_TREE_DEPTH) {
+                return Err(FileError::InvalidFile);
+            }
             let item = self
                 .entries
                 .get(usize::try_from(id - 1).map_err(|_| FileError::InvalidFile)?)
@@ -834,8 +837,52 @@ impl TreeSink {
         Ok(())
     }
 
+    // A verified body proves what arrived, not what the directory contains.
+    // Key by parent index and exact name; each parent is reopened relative to
+    // the pinned root and checked against its registered object identity.
+    fn verify_inventory(&self, cancel: &CancellationToken) -> Result<(), FileError> {
+        let expected = self.entries.iter().map(|entry| {
+            let size = match entry.kind {
+                TreeKind::Directory => None,
+                TreeKind::File { size, .. } => Some(size),
+            };
+            ((entry.parent, entry.name.clone()), (entry.identity, size))
+        });
+        let mut inventory = file_transfer::TreeInventory::new(expected)?;
+        let mut remaining = self.entries.len() as u64;
+        let directories = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.directory())
+            .map(|(index, _)| index as u64 + 1);
+        for parent in std::iter::once(0).chain(directories) {
+            if cancel.is_cancelled() {
+                return Err(FileError::Interrupted);
+            }
+            let dir = self.directory(parent)?;
+            let names =
+                fs::names_bounded(&dir, remaining).map_err(|_| FileError::IntegrityMismatch)?;
+            remaining -= names.len() as u64;
+            for name in names {
+                if cancel.is_cancelled() {
+                    return Err(FileError::Interrupted);
+                }
+                let child =
+                    fs::open_child(&dir, &name).map_err(|_| FileError::IntegrityMismatch)?;
+                let metadata = child.metadata().map_err(storage_error)?;
+                fs::check_object(&metadata).map_err(|_| FileError::IntegrityMismatch)?;
+                let identity = file_identity(&child).map_err(storage_error)?;
+                let size = metadata.is_file().then_some(metadata.len());
+                inventory.observe(&(parent, name), &(identity, size))?;
+            }
+        }
+        inventory.finish()
+    }
+
     pub fn publish(
         &mut self,
+        cancel: &CancellationToken,
         mut before: impl FnMut(&Path) -> Result<(), FileError>,
     ) -> Result<String, FileError> {
         let location = self.location()?;
@@ -854,6 +901,7 @@ impl TreeSink {
         stage
             .check_name(&stage.name)
             .map_err(|_| FileError::SaveFailed)?;
+        self.verify_inventory(cancel)?;
         let mut published = None;
         for candidate in
             super::publication_names(&original, self.max_name, super::NATIVE_NAME_UNITS, || {
@@ -866,6 +914,9 @@ impl TreeSink {
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(storage_error(error)),
+            }
+            if cancel.is_cancelled() {
+                return Err(FileError::Interrupted);
             }
             before(&destination)?;
             match fs::publish(&stage.parent, &stage.root, &stage.name, &candidate) {
@@ -898,6 +949,17 @@ impl TreeSink {
     }
 }
 impl FileSink for TreeSink {
+    fn verify_tree(&mut self) -> FileFuture<'_, ()> {
+        // The full check runs in publish, under the same blocking owner as
+        // before_publish and rename. Never carry a stale "verified" flag.
+        Box::pin(async move {
+            if self.current.is_some() || self.pending.is_some() {
+                return Err(FileError::IntegrityMismatch);
+            }
+            Ok(())
+        })
+    }
+
     fn begin_entry(&mut self, entry: &TreeEntry) -> Result<(), FileError> {
         fs::component(&entry.name).map_err(|_| FileError::InvalidFile)?;
         if super::NATIVE_NAME_UNITS.len(&entry.name) > self.max_name {
@@ -1046,7 +1108,7 @@ impl FileSink for TreeSink {
         })
     }
     fn save(&mut self) -> FileFuture<'_, String> {
-        Box::pin(async move { self.publish(|_| Ok(())) })
+        Box::pin(async move { self.publish(&CancellationToken::new(), |_| Ok(())) })
     }
     fn local_path(&self) -> Option<&Path> {
         (self.publication == super::Publication::Durable).then_some(&self.destination)
@@ -1161,6 +1223,94 @@ mod tests {
             Some(FileError::InvalidFile)
         );
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn publication_checks_the_actual_tree_before_writing_intent_hot_and_cold() {
+        for reopen in [false, true] {
+            let dest = tempdir().unwrap();
+            let profile = tempdir().unwrap();
+            let journal = journal::Journal::open(profile.path()).unwrap();
+            let id = NativeFiles::new_task_id();
+            let mut sink = TreeSink::new(dest.path(), "folder")
+                .unwrap()
+                .with_manifest(journal.tree(&id));
+            sink.retain();
+            sink.begin_entry(&TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "empty".into(),
+                kind: TreeKind::Directory,
+            })
+            .unwrap();
+            sink.finish_entry().await.unwrap();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                unreachable!()
+            };
+            let foreign = path.0.join("empty/notes.txt");
+            std::fs::write(&foreign, b"foreign").unwrap();
+            let prefix = hex::encode(Sha256::digest([]));
+            if reopen {
+                drop(sink);
+                let checkpoint = ReceiveCheckpoint {
+                    identity: file_transfer::TaskIdentity {
+                        offer: FileOffer {
+                            id: id.clone(),
+                            name: "folder".into(),
+                            tree_entries: Some(1),
+                            selected_destination: false,
+                            size: 0,
+                            sha256: prefix.clone(),
+                        },
+                        attempts: 1,
+                        peer: iroh::SecretKey::generate().public().to_string(),
+                        guest_grant: None,
+                    },
+                    offset: 0,
+                    prefix,
+                    next_entry: 2,
+                    current_offset: None,
+                };
+                sink = TreeSink::reopen(path.0, identity, journal.tree(&id), &checkpoint)
+                    .await
+                    .unwrap()
+                    .0;
+            } else {
+                sink.resume(0, &prefix).await.unwrap();
+            }
+            assert_eq!(
+                sink.publish(&CancellationToken::new(), |_| panic!("unexpected intent")),
+                Err(FileError::IntegrityMismatch)
+            );
+            assert!(!dest.path().join("folder").exists());
+            assert!(sink.discard().await.is_err());
+            assert_eq!(std::fs::read(foreign).unwrap(), b"foreign");
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_publication_rejects_missing_or_replaced_children() {
+        let dest = tempdir().unwrap();
+        let mut sink = TreeSink::new(dest.path(), "folder").unwrap();
+        sink.begin_entry(&TreeEntry {
+            id: 1,
+            parent: 0,
+            name: "file".into(),
+            kind: TreeKind::File {
+                size: 0,
+                sha256: hex::encode(Sha256::digest([])),
+            },
+        })
+        .unwrap();
+        sink.finish_entry().await.unwrap();
+        let child = sink.partial_path().unwrap().join("file");
+        std::fs::rename(&child, dest.path().join("detached")).unwrap();
+        assert_eq!(sink.save().await, Err(FileError::IntegrityMismatch));
+        std::fs::write(&child, []).unwrap();
+        assert_eq!(sink.save().await, Err(FileError::IntegrityMismatch));
+        drop(sink);
+        assert!(child.is_file());
+        assert!(!dest.path().join("folder").exists());
     }
 
     #[test]

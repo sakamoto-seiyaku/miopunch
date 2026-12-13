@@ -169,10 +169,10 @@ pub(super) struct NativeStream {
     kind: NativeKind,
 }
 
+#[derive(Clone, Copy)]
 enum NativeKind {
     Terminal,
     Forward,
-    File,
 }
 
 impl NativeStream {
@@ -206,21 +206,11 @@ impl NativeStream {
 impl Drop for NativeStream {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
-        if matches!(self.kind, NativeKind::File) {
-            let _ = self.client.cancel_file(&id);
-        } else {
-            // Covers abrupt cancellation of the LocalAPI task itself. On EOF
-            // and explicit close the pump awaits the same cleanup before return.
-            let client = self.client.clone();
-            let kind = if matches!(self.kind, NativeKind::Terminal) {
-                NativeKind::Terminal
-            } else {
-                NativeKind::Forward
-            };
-            tokio::spawn(async move {
-                stop_native(&client, &id, &kind, false).await;
-            });
-        }
+        let client = self.client.clone();
+        let kind = self.kind;
+        tokio::spawn(async move {
+            stop_native(&client, &id, &kind, false).await;
+        });
     }
 }
 
@@ -234,9 +224,6 @@ async fn stop_native(client: &NativeClient, id: &str, kind: &NativeKind, gracefu
         }
         NativeKind::Forward => {
             let _ = client.stop_forwarding(id).await;
-        }
-        NativeKind::File => {
-            let _ = client.cancel_file(id);
         }
     }
 }
@@ -503,6 +490,20 @@ struct Download {
     ready: ReadBatch,
 }
 
+/// The stable task ID is for display only. Both observations and teardown
+/// use the capability issued synchronously with this send, even after a retry.
+struct UploadAttempt {
+    id: String,
+    files: Arc<crate::native_file_transfer::NativeFiles>,
+    attempt: file_transfer::SendAttempt,
+}
+
+impl Drop for UploadAttempt {
+    fn drop(&mut self) {
+        self.files.tasks.cancel_attempt(&self.attempt);
+    }
+}
+
 enum Resource {
     Terminal(TerminalSession),
     Forward {
@@ -511,7 +512,7 @@ enum Resource {
     },
     Upload(Upload),
     SendingFile {
-        owner: NativeStream,
+        owner: UploadAttempt,
         new_offer: Option<file_transfer::FileOffer>,
         reported: Option<(u64, tokio::time::Instant)>,
         outcome: Option<LocalApiUploadOutcome>,
@@ -579,16 +580,16 @@ impl Resource {
     async fn stop(&mut self, graceful: bool) {
         match self {
             Self::Terminal(session) => session.stop(graceful).await,
-            Self::Forward { owner, .. } | Self::SendingFile { owner, .. } => {
-                owner.stop(graceful).await
-            }
-            Self::Upload(_) | Self::Download(_) => {}
+            Self::Forward { owner, .. } => owner.stop(graceful).await,
+            Self::Upload(_) | Self::SendingFile { .. } | Self::Download(_) => {}
         }
     }
 
     fn open_meta(&self) -> StreamOpenMeta {
         match self {
-            Self::Terminal(_) => StreamOpenMeta::Terminal,
+            Self::Terminal(session) => StreamOpenMeta::Terminal {
+                workspace: session.retained.clone(),
+            },
             Self::Forward { entry, .. } => StreamOpenMeta::Forward {
                 entry: entry.clone(),
             },
@@ -633,9 +634,9 @@ impl Resource {
                 outcome,
                 ..
             } => loop {
-                let runtime = owner.client.runtime();
-                let revision = runtime.files.tasks.revision();
-                let Some(task) = runtime.files.tasks.status_for(owner.id()) else {
+                let tasks = &owner.files.tasks;
+                let revision = tasks.revision();
+                let Some(task) = tasks.attempt_status(&owner.attempt) else {
                     *outcome = Some(LocalApiUploadOutcome::Unconfirmed {
                         detail: "File transfer task disappeared.".into(),
                     });
@@ -646,7 +647,7 @@ impl Resource {
                     return Ok(Output::Complete(None));
                 }
                 let now = tokio::time::Instant::now();
-                let changed = runtime.files.tasks.changed_since(revision);
+                let changed = tasks.changed_since(revision);
                 if let Some((bytes, deadline)) = *reported {
                     if bytes == task.bytes {
                         changed.await;
@@ -671,7 +672,7 @@ impl Resource {
                     .client
                     .wait_forwarding_stopped(owner.id())
                     .await
-                    .map_err(failed("could not observe foreground forward"))?;
+                    .map_err(failed("foreground forwarding listener failed"))?;
                 Ok(Output::Complete(None))
             }
             Self::Upload(_) => std::future::pending().await,
@@ -716,16 +717,24 @@ impl Resource {
         }
         upload.flush_batch().await?;
         let source = upload.source.take().expect("upload spool");
-        let (id, new_offer) = match &mut upload.target {
+        // Sealing can be slow. Only fence the actual SDK handoff against
+        // migration, so the attempt and its task table cannot be separated.
+        let (owner, new_offer) = match &mut upload.target {
             UploadTarget::Resume { task_id } => {
                 let UploadWriter::Resume(spool) = source else {
                     unreachable!("resume uses ordinary staging")
                 };
-                client
-                    .continue_file_from_source(task_id, upload.size, Staged::from(spool))
+                let _transition = client.migration.transition.lock().await;
+                let attempt = client
+                    .continue_file_from_source_attempt(task_id, upload.size, Staged::from(spool))
                     .await
                     .map_err(failed("could not resume the file transfer"))?;
-                (std::mem::take(task_id), None)
+                let owner = UploadAttempt {
+                    id: std::mem::take(task_id),
+                    files: client.runtime().files.clone(),
+                    attempt,
+                };
+                (owner, None)
             }
             UploadTarget::Send {
                 peer,
@@ -747,7 +756,8 @@ impl Resource {
                     })
                 })
                 .await?;
-                let id = client
+                let _transition = client.migration.transition.lock().await;
+                let (id, attempt) = client
                     .start_sealed_file(commands::endpoint(*peer)?, name.clone(), sealed)
                     .await
                     .map_err(failed("could not start the peer file transfer"))?;
@@ -759,11 +769,16 @@ impl Resource {
                     selected_destination: false,
                     tree_entries: None,
                 };
-                (id, Some(offer))
+                let owner = UploadAttempt {
+                    id,
+                    files: client.runtime().files.clone(),
+                    attempt,
+                };
+                (owner, Some(offer))
             }
         };
         *self = Self::SendingFile {
-            owner: NativeStream::new(client.clone(), id, NativeKind::File),
+            owner,
             new_offer,
             reported: None,
             outcome: None,
@@ -831,8 +846,10 @@ const COMMAND_RUNNER: &str = concat!(
     r#"encoded=; while IFS= read -r line && [ "$line" != . ]; do encoded+="$line"; done; "#,
     r#"command=$(printf %s "$encoded" | base64 -d; printf .); unset encoded; "#,
     r#"stdin_records() { while IFS= read -r line && [ "$line" != . ]; do "#,
-    r#"printf %s "$line" || return; done; }; "#,
-    r#"exec 3<&0; /bin/sh -c "${command%.}" < <(stdin_records <&3 | base64 -d) 3<&-; "#,
+    // Each line is a complete record. A persistent decoder can buffer short
+    // writes until the next block or EOF, even if the record is padded.
+    r#"base64 -d <<< "$line" || return; done; }; "#,
+    r#"exec 3<&0; /bin/sh -c "${command%.}" < <(stdin_records <&3) 3<&-; "#,
     r#"status=$?; printf '\036%s:%s\037' "$1" "$status"; "#,
     // Keep the tmux pane alive until LocalAPI acknowledges the exit by ending it.
     "exec /bin/sleep infinity",
@@ -853,25 +870,6 @@ async fn terminal_records(client: &NativeClient, id: &str, bytes: &[u8]) -> ApiR
         send_terminal_input(client, id, TerminalInput::Bytes { data: line }).await?;
     }
     Ok(())
-}
-
-// The PTY record boundary is not a base64 boundary. Carry at most two
-// bytes into the next input, so only the EOF record can introduce padding.
-#[derive(Default)]
-struct CommandInput {
-    tail: Zeroizing<Vec<u8>>,
-}
-
-impl CommandInput {
-    fn push(&mut self, data: &[u8]) -> Zeroizing<Vec<u8>> {
-        let mut complete = Zeroizing::new(Vec::with_capacity(self.tail.len() + data.len()));
-        complete.extend_from_slice(&self.tail);
-        complete.extend_from_slice(data);
-        let end = complete.len() / 3 * 3;
-        self.tail = Zeroizing::new(complete[end..].to_vec());
-        complete.truncate(end);
-        complete
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -940,6 +938,7 @@ impl CommandOutput {
 struct TerminalSession {
     owner: NativeStream,
     workspace: Option<WorkspaceGuard>,
+    retained: Option<String>,
     command: Option<CommandOutput>,
 }
 
@@ -1047,20 +1046,9 @@ impl TerminalSession {
         }
     }
 
-    fn stdin_eof(&self, carry: &mut CommandInput) -> InputWrite {
-        let client = self.owner.client.clone();
-        let id = self.owner.id().to_owned();
-        let tail = std::mem::take(&mut carry.tail);
-        Box::pin(async move {
-            terminal_records(&client, &id, &tail).await?;
-            send_terminal_input(
-                &client,
-                &id,
-                TerminalInput::Bytes {
-                    data: b".\n".to_vec(),
-                },
-            )
-            .await
+    fn stdin_eof(&self) -> InputWrite {
+        self.write(TerminalInput::Bytes {
+            data: b".\n".to_vec(),
         })
     }
 
@@ -1070,7 +1058,7 @@ impl TerminalSession {
         Box::pin(async move { send_terminal_input(&client, &id, message).await })
     }
 
-    fn input(&self, bytes: &[u8], carry: &mut CommandInput) -> InputWrite {
+    fn input(&self, bytes: &[u8]) -> InputWrite {
         if self.command.is_none() {
             return self.write(TerminalInput::Bytes {
                 data: bytes.to_vec(),
@@ -1078,7 +1066,7 @@ impl TerminalSession {
         }
         let client = self.owner.client.clone();
         let id = self.owner.id().to_owned();
-        let complete = carry.push(bytes);
+        let complete = Zeroizing::new(bytes.to_vec());
         Box::pin(async move { terminal_records(&client, &id, &complete).await })
     }
 }
@@ -1218,12 +1206,11 @@ impl LocalApiServer {
             // Keep at most one terminal write outstanding while still
             // draining remote output. An EOF record goes behind any data.
             let mut stdin_closed = transport_eof;
-            let mut carry = CommandInput::default();
             let mut resize_id = None;
             let mut queued = None;
             let mut input = match &resource {
                 Resource::Terminal(session) if stdin_closed && session.command.is_some() => {
-                    Some(session.stdin_eof(&mut carry))
+                    Some(session.stdin_eof())
                 }
                 _ => None,
             };
@@ -1234,7 +1221,7 @@ impl LocalApiServer {
                         stream,
                         LocalApiEvent::FileUploadStarted {
                             stream_id,
-                            task_id: owner.id().to_owned(),
+                            task_id: owner.id.clone(),
                         },
                     )
                     .await?;
@@ -1284,7 +1271,7 @@ impl LocalApiServer {
                                     Resource::Terminal(session) if session.command.is_some() => {
                                         if !stdin_closed {
                                             stdin_closed = true;
-                                            input = Some(session.stdin_eof(&mut carry));
+                                            input = Some(session.stdin_eof());
                                         }
                                         continue;
                                     }
@@ -1318,7 +1305,7 @@ impl LocalApiServer {
                                     if stdin_closed || frame.payload().len() > terminal::MAX_BYTES {
                                         return Ok(StreamEnd::error(Code::InvalidArgument));
                                     }
-                                    input = Some(session.input(frame.payload(), &mut carry));
+                                    input = Some(session.input(frame.payload()));
                                 } else if let Err(Failure(code, _)) = resource.input(frame, &active.client).await {
                                     return Ok(StreamEnd::error(code));
                                 }
@@ -1346,7 +1333,7 @@ impl LocalApiServer {
                                     {
                                         if !stdin_closed {
                                             stdin_closed = true;
-                                            input = Some(session.stdin_eof(&mut carry));
+                                            input = Some(session.stdin_eof());
                                         }
                                         Ok(())
                                     }
@@ -1396,11 +1383,7 @@ impl LocalApiServer {
         let graceful = matches!(&result, Ok(StreamEnd::Closed { error: None, .. }));
         let upload = match &mut resource {
             Resource::SendingFile { owner, outcome, .. } => {
-                let task_id = owner.id().to_owned();
-                // Do not cancel a paused task or discard its retained source.
-                if outcome.is_some() {
-                    owner.disarm();
-                }
+                let task_id = owner.id.clone();
                 Some(LocalApiEvent::FileUploadOutcome {
                     stream_id,
                     task_id,
@@ -1532,7 +1515,7 @@ impl LocalApiServer {
                     }
                 };
                 let attached = client
-                    .attach_terminal(address, workspace, *cols, *rows)
+                    .attach_terminal(address, workspace.clone(), *cols, *rows)
                     .await
                     .map_err(failed("could not attach the remote terminal workspace"))?;
                 let mut session = TerminalSession {
@@ -1542,8 +1525,18 @@ impl LocalApiServer {
                         NativeKind::Terminal,
                     ),
                     workspace: guard,
+                    retained: None,
                     command: None,
                 };
+                session.retained = terminal::retained_workspace(&attached, command.is_some())
+                    .map_err(|_| error(Code::Internal, "missing attached terminal workspace"))?;
+                if session
+                    .retained
+                    .as_ref()
+                    .is_some_and(|name| *name != workspace)
+                {
+                    return Err(error(Code::Conflict, "attached terminal workspace changed"));
+                }
                 if let Some(command) = command {
                     session.start_command(command).await?;
                 }
@@ -1951,28 +1944,103 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn one_shot_stdin_uses_one_decoder_across_irregular_reads() {
-        let data: Vec<_> = (0..1_048_577).map(|i| i as u8).collect();
-        let mut carry = CommandInput::default();
-        let mut encoded = String::new();
-        let mut rest = data.as_slice();
-        for len in [1, 2, 767, 768, 769, 16_384].into_iter().cycle() {
-            if rest.is_empty() {
-                break;
+    #[tokio::test]
+    async fn a_delayed_upload_reads_its_own_result_and_cannot_stop_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::native_pairing::test_delivery::issuer(&dir.path().join("node"))
+            .await
+            .unwrap();
+        let files = client.runtime().files.clone();
+        let id = "1".repeat(32);
+        let task = file_transfer::FileTaskStatus::new(
+            id.clone(),
+            "send",
+            "peer".into(),
+            "example".into(),
+            9,
+        );
+        let (_, first) = files.tasks.begin_send_attempt(task).unwrap();
+        let sending = |attempt| Resource::SendingFile {
+            owner: UploadAttempt {
+                id: id.clone(),
+                files: files.clone(),
+                attempt,
+            },
+            new_offer: None,
+            reported: None,
+            outcome: None,
+        };
+        let mut delayed = sending(first);
+        files.tasks.finish(&id, &Err(FileError::Paused));
+        let (cancel, next) = files.tasks.begin_resume_attempt(&id).unwrap();
+        assert!(matches!(
+            delayed.next_output().await.unwrap(),
+            Output::Complete(None)
+        ));
+        assert!(matches!(
+            &delayed,
+            Resource::SendingFile {
+                outcome: Some(LocalApiUploadOutcome::Paused { .. }),
+                ..
             }
-            let (input, next) = rest.split_at(len.min(rest.len()));
-            rest = next;
-            for chunk in carry.push(input).chunks(768) {
-                let record = STANDARD.encode(chunk);
-                assert!(record.len() <= 1024 && !record.contains('='));
-                encoded.push_str(&record);
+        ));
+        drop(delayed);
+        assert!(!cancel.is_cancelled());
+        drop(sending(next));
+        assert!(cancel.is_cancelled());
+        drop(files);
+        client.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_shot_echoes_short_binary_records_before_eof_and_reports_exit() {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt as _;
+
+        // Pipes already have the desired terminal settings. Run the actual
+        // wrapper without stty, with stdin still open while waiting for echo.
+        let mut child = tokio::process::Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                COMMAND_RUNNER
+                    .strip_prefix("stty icanon -echo -opost || exit; ")
+                    .unwrap(),
+                "miocube-cli",
+                "nonce",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut marker = [0; 9];
+            output.read_exact(&mut marker).await.unwrap();
+            assert_eq!(&marker, b"\x1enonce:R\x1f");
+            let command = STANDARD.encode("cat; exit 7");
+            input
+                .write_all(format!("{command}\n.\n").as_bytes())
+                .await
+                .unwrap();
+            for bytes in [&b"\0"[..], b"\xff\n", &[0x91; 768]] {
+                let record = format!("{}\n", STANDARD.encode(bytes));
+                input.write_all(record.as_bytes()).await.unwrap();
+                let mut echo = vec![0; bytes.len()];
+                output.read_exact(&mut echo).await.unwrap();
+                assert_eq!(echo, bytes);
             }
-        }
-        encoded.push_str(&STANDARD.encode(&*carry.tail));
-        assert_eq!(STANDARD.decode(encoded).unwrap(), data);
-        assert_eq!(COMMAND_RUNNER.matches("base64 -d").count(), 2);
-        assert!(COMMAND_RUNNER.contains("stdin_records <&3 | base64 -d"));
+            input.write_all(b".\n").await.unwrap();
+            output.read_exact(&mut marker).await.unwrap();
+            assert_eq!(&marker, b"\x1enonce:7\x1f");
+        })
+        .await
+        .expect("command waited for more stdin");
+        child.kill().await.unwrap();
     }
 
     #[test]

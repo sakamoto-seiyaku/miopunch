@@ -5,7 +5,7 @@ use super::revocation_teardown::{
 use crate::common::{grant_member_service, spawn_local_relay_config};
 use miocube_native::{
     native_client::NativeClient,
-    native_notifications::{NotificationBridgeHandle as Bridge, Suspension},
+    native_notifications::{NotificationBridgeHandle as Bridge, NotificationReceipts, Suspension},
     service_policy::{self, GuestInvitation, Service, ServiceRule},
 };
 use miocube_types::{
@@ -16,8 +16,9 @@ use miocube_types::{
         NotificationClickTarget as Target, NotificationCounter as N,
         NotificationDirection as Direction, NotificationFeedItemDto as Item,
         NotificationHostCommand as Command, NotificationHostEvent as Event, NotificationId,
-        NotificationIntent as Intent, NotificationPostDto, NotificationPreferencesDto,
-        NotificationPreviewPolicy as Preview, NotificationSourceKind,
+        NotificationIntent as Intent, NotificationInvocation,
+        NotificationInvocationDecision as Decision, NotificationPostDto,
+        NotificationPreferencesDto, NotificationPreviewPolicy as Preview, NotificationSourceKind,
     },
 };
 use std::{io, net::Ipv4Addr, time::Duration};
@@ -69,10 +70,17 @@ pub(super) async fn subscribe(a: &NativeClient, b: &NativeClient, source: &Bridg
 }
 
 pub(super) async fn post(source: &Bridge, lifetime: u64, revision: u64, text: &str) {
-    publish(source, lifetime, revision, text, false).await;
+    publish(source, lifetime, revision, text, false, "org.example.chat").await;
 }
 
-async fn publish(source: &Bridge, lifetime: u64, revision: u64, text: &str, sensitive: bool) {
+async fn publish(
+    source: &Bridge,
+    lifetime: u64,
+    revision: u64,
+    text: &str,
+    sensitive: bool,
+    app: &str,
+) {
     source
         .events
         .send(Event::Post {
@@ -80,7 +88,7 @@ async fn publish(source: &Bridge, lifetime: u64, revision: u64, text: &str, sens
             post: NotificationPostDto {
                 lifetime: N(lifetime),
                 revision: N(revision),
-                app_id: "org.example.chat".into(),
+                app_id: app.into(),
                 app_name: "Chat".into(),
                 title: Some("Alex".into()),
                 preview: Some(text.into()),
@@ -178,12 +186,12 @@ fn act(item: &Item, action: Action) -> Intent {
     }
 }
 
-async fn invoke(
+async fn dequeue_invocation(
     source: &mut Bridge,
     sink: &mut Bridge,
     item: &Item,
     action: Action,
-) -> NotificationId {
+) -> NotificationInvocation {
     intent(sink, item, act(item, action.clone())).await;
     let Command::Pending {
         request_id,
@@ -196,6 +204,11 @@ async fn invoke(
     assert_eq!(item_id, item.card.item_id);
     let (updated, popup) = show(sink).await;
     assert!(!popup && updated.card.actions.iter().all(|a| a.kind != action.kind()));
+    let command = next(source).await;
+    let Some(Event::CheckInvocation { invocation, .. }) = command.invocation_check() else {
+        panic!("missing check identity")
+    };
+    assert_eq!(invocation.item_id, item_id);
     let Command::Invoke {
         user_session,
         epoch,
@@ -204,7 +217,7 @@ async fn invoke(
         lifetime,
         action: actual,
         ..
-    } = next(source).await
+    } = command
     else {
         panic!("missing invocation")
     };
@@ -215,7 +228,42 @@ async fn invoke(
     );
     assert_eq!(lifetime, N(1));
     assert_eq!(actual, action);
-    request_id
+    invocation
+}
+
+async fn invoke(
+    source: &mut Bridge,
+    sink: &mut Bridge,
+    item: &Item,
+    action: Action,
+) -> NotificationId {
+    let invocation = dequeue_invocation(source, sink, item, action).await;
+    for first in [true, false] {
+        source
+            .events
+            .send(Event::CheckInvocation {
+                user_session: source.user_session,
+                invocation,
+            })
+            .await
+            .unwrap();
+        let Command::InvocationChecked {
+            user_session,
+            invocation: checked,
+            decision,
+        } = next(source).await
+        else {
+            panic!("missing execution decision")
+        };
+        assert_eq!(user_session, source.user_session);
+        assert_eq!(checked, invocation);
+        if first {
+            assert!(matches!(decision, Decision::Allowed { .. }));
+        } else {
+            assert_eq!(decision, Decision::Stale);
+        }
+    }
+    invocation.request_id
 }
 
 async fn denied(client: &NativeClient, provider: &NativeClient) {
@@ -227,6 +275,114 @@ async fn denied(client: &NativeClient, provider: &NativeClient) {
         error.downcast_ref::<io::Error>().map(io::Error::kind),
         Some(io::ErrorKind::PermissionDenied)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_switch_and_acl_do_not_replace_current_private_consent() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = admitted_peer(&a, root.path(), "b", resources).await;
+    let original = attach(&a);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+        .await
+        .unwrap();
+    preferences(&original, &b, Direction::Provide, Preview::Always).await;
+    a.close().await.unwrap();
+    let a = NativeClient::open(root.path().join("owner"), Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let source = attach(&a);
+    let mut sink = attach(&b);
+    assert!(original.events.is_closed() && a.notification_status().enabled);
+    b.sync_services(a.address()).await.unwrap();
+    post(&source, 1, 1, "Before consent").await;
+    denied(&b, &a).await;
+    preferences(&sink, &a, Direction::Receive, Preview::Always).await;
+    source
+        .events
+        .send(Event::Preferences {
+            user_session: source.user_session,
+            peer: id(&b),
+            direction: Direction::Provide,
+            preferences: NotificationPreferencesDto {
+                enabled: true,
+                preview: Preview::Never,
+                app_blocklist: vec!["org.blocked".into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    wait_for(WAIT, "both private choices", || {
+        a.notification_status().active_subscriptions == 1
+            && b.notification_status().active_subscriptions == 1
+    })
+    .await;
+    post(&source, 1, 2, "Old update").await;
+    publish(&source, 2, 1, "Excluded", false, "org.blocked").await;
+    post(&source, 3, 1, "Allowed").await;
+    let (item, _) = show(&mut sink).await;
+    assert!(item.card.title.is_none() && item.card.preview.is_none());
+    assert!(item.card.actions.is_empty());
+    remove(&source, 3).await;
+    hidden(&mut sink, &item).await;
+    assert_eq!(b.notification_status().visible_cards, 0);
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_invocations_require_the_original_revision_consent_and_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = admitted_peer(&a, root.path(), "b", resources).await;
+    let mut source = attach(&a);
+    let mut sink = attach(&b);
+    a.enable_notifications().await.unwrap();
+    let revision =
+        grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+            .await
+            .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+    let check = |session, invocation| a.notifications().check_invocation(session, invocation);
+    post(&source, 1, 1, "Original").await;
+    let (item, _) = show(&mut sink).await;
+    let old = dequeue_invocation(&mut source, &mut sink, &item, Action::Dismiss).await;
+    post(&source, 1, 2, "Updated").await;
+    assert_eq!(check(source.user_session, old), Decision::Stale);
+    let (updated, _) = show(&mut sink).await;
+    let changed = dequeue_invocation(&mut source, &mut sink, &updated, Action::Dismiss).await;
+    preferences(&source, &b, Direction::Provide, Preview::Never).await;
+    assert_eq!(check(source.user_session, changed), Decision::Stale);
+    let replacement = attach(&a);
+    assert_eq!(check(source.user_session, changed), Decision::Denied);
+    let mut sink = attach(&b);
+    source = replacement;
+    subscribe(&a, &b, &source, &sink).await;
+    post(&source, 1, 1, "New session").await;
+    let (new, _) = show(&mut sink).await;
+    assert_ne!(item.epoch, new.epoch);
+    assert_eq!(check(source.user_session, old), Decision::Stale);
+    let revoked = dequeue_invocation(&mut source, &mut sink, &new, Action::Dismiss).await;
+    a.set_service_rule(
+        a.status().await.node.node_id,
+        Service::Notifications,
+        Some(revision),
+        ServiceRule::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!matches!(
+        check(source.user_session, revoked),
+        Decision::Allowed { .. }
+    ));
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -378,7 +534,7 @@ async fn live_cards_clicks_single_use_actions_and_withdrawal() {
     assert!(otp.card.actions.iter().all(|a| a.kind != Kind::Reply));
     remove(&source, 2).await;
     hidden(&mut sink, &otp).await;
-    publish(&source, 3, 1, "Lunch?", true).await;
+    publish(&source, 3, 1, "Lunch?", true, "org.example.chat").await;
     let (sensitive, _) = show(&mut sink).await;
     assert!(sensitive.card.title.is_none() && sensitive.card.preview.is_none());
     assert!(sensitive.card.actions.iter().all(|a| a.kind != Kind::Reply));
@@ -439,6 +595,7 @@ async fn locked_bridges_retire_even_with_always_and_old_callbacks_cannot_resume(
     assert!(source.events.is_closed());
     cleared(&mut sink, &item).await;
     source = attach(&a);
+    denied(&b, &a).await;
     subscribe(&a, &b, &source, &sink).await;
     post(&source, 1, 1, "New session").await;
     let (item, _) = show(&mut sink).await;
@@ -446,6 +603,108 @@ async fn locked_bridges_retire_even_with_always_and_old_callbacks_cannot_resume(
     let replacement = b.notifications().attach_bridge();
     cleared(&mut sink, &item).await;
     assert!(replacement.user_session > sink.user_session && sink.events.is_closed());
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+async fn unread_unknown(sink: &mut Bridge, item: &Item, cleared_first: bool) {
+    let mut receipts = NotificationReceipts::new(sink.user_session);
+    let mut other = NotificationReceipts::new(N(sink.user_session.0 + 1));
+    let pending = next(sink).await;
+    let Command::Pending { request_id, .. } = pending else {
+        panic!("missing pending")
+    };
+    if !cleared_first {
+        let (update, popup) = show(sink).await;
+        assert_eq!(update.card.item_id, item.card.item_id);
+        assert!(!popup);
+    }
+    let result = next(sink).await;
+    assert_eq!(
+        result,
+        Command::Result {
+            user_session: sink.user_session,
+            origin_device_id: item.origin_device_id,
+            epoch: item.epoch,
+            request_id,
+            outcome: Outcome::Unknown,
+        }
+    );
+    for command in [&pending, &result] {
+        assert!(receipts.observe(command) && other.observe(command));
+    }
+    if !cleared_first {
+        let clear = next(sink).await;
+        assert_eq!(
+            clear,
+            Command::ClearScope {
+                user_session: sink.user_session,
+                origin_device_id: item.origin_device_id,
+                epoch: item.epoch,
+            }
+        );
+        assert!(receipts.observe(&clear));
+    }
+    let mut late = result.clone();
+    if let Command::Result { outcome, .. } = &mut late {
+        *outcome = Outcome::Dispatched;
+    }
+    assert!(receipts.observe(&late));
+    assert_eq!(receipts.drain(), vec![pending, result]);
+    assert!(receipts.observe(&late));
+    assert!(receipts.drain().is_empty() && other.drain().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_action_write_fences_dequeued_frames_and_keeps_unread_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = admitted_peer(&a, root.path(), "b", resources).await;
+    let mut source = attach(&a);
+    let mut sink = attach(&b);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+        .await
+        .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+    for (lifetime, started) in [(1, false), (2, true)] {
+        post(&source, lifetime, 1, "Visible").await;
+        let (item, _) = show(&mut sink).await;
+        let (reached, resume, retired) = b
+            .notifications()
+            .test_pause_notification_write(id(&a), started)
+            .unwrap();
+        intent(&sink, &item, act(&item, Action::Dismiss)).await;
+        timeout(WAIT, reached.cancelled()).await.unwrap();
+        let reconnect = b.notifications().test_interrupt_receive(id(&a)).unwrap();
+        wait_for(WAIT, "paused writer interrupted", || {
+            b.notification_status().active_subscriptions == 0
+        })
+        .await;
+        assert_eq!(retired.is_cancelled(), started);
+        unread_unknown(&mut sink, &item, false).await;
+        if !started {
+            // The UI's second intent reached the gate after ClearScope.
+            intent(&sink, &item, act(&item, Action::Dismiss)).await;
+            unread_unknown(&mut sink, &item, true).await;
+        }
+        resume.cancel();
+        reconnect.cancel();
+        if !started {
+            let (restored, popup) = show(&mut sink).await;
+            assert_eq!(restored.epoch, item.epoch);
+            assert_eq!(restored.card.item_id, item.card.item_id);
+            assert!(!popup && restored.card.actions.is_empty());
+        } else {
+            assert_eq!(b.notification_status().visible_cards, 0);
+        }
+        assert!(matches!(
+            source.commands.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+    }
     b.close().await.unwrap();
     a.close().await.unwrap();
     relay.shutdown().await.unwrap();
@@ -468,7 +727,7 @@ async fn replacement_silently_intersects_live_cards_without_replaying_reply_or_o
     let (keep, _) = show(&mut sink).await;
     post(&source, 2, 1, "Gone").await;
     show(&mut sink).await;
-    let pending = invoke(
+    let pending = dequeue_invocation(
         &mut source,
         &mut sink,
         &keep,
@@ -478,12 +737,17 @@ async fn replacement_silently_intersects_live_cards_without_replaying_reply_or_o
     let release = b.notifications().test_interrupt_receive(id(&a)).unwrap();
     assert!(matches!(next(&mut sink).await, Command::Result {
         request_id, outcome: Outcome::Unknown, ..
-    } if request_id == pending));
+    } if request_id == pending.request_id));
     cleared(&mut sink, &keep).await;
     wait_for(WAIT, "provider interruption", || {
         a.notification_status().active_subscriptions == 0
     })
     .await;
+    assert_eq!(
+        a.notifications()
+            .check_invocation(source.user_session, pending),
+        Decision::Stale
+    );
     remove(&source, 2).await;
     post(&source, 3, 1, "Offline").await;
     release.cancel();
@@ -494,6 +758,11 @@ async fn replacement_silently_intersects_live_cards_without_replaying_reply_or_o
         (keep.epoch, keep.card.item_id)
     );
     assert!(matched.remaining_ms <= keep.remaining_ms);
+    assert_eq!(
+        a.notifications()
+            .check_invocation(source.user_session, pending),
+        Decision::Stale
+    );
     // The logical scope stays put; the second replacement must advance the
     // carrier generation again, or neither side can validate this LiveSet.
     let second = b.notifications().test_interrupt_receive(id(&a)).unwrap();

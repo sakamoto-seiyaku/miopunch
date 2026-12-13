@@ -7,10 +7,20 @@ internal const val MAX_TRACKED = 1024
 internal const val CARD_MS = 300_000L
 internal const val ACTION_MS = 60_000L
 
+// Binder may block while the listener, screen or node changes. Never attach a
+// native user until this snapshot is complete and its original owner is live.
+internal fun <T> afterNotificationBaseline(
+    current: () -> Boolean, baseline: () -> T, publish: (T) -> Unit,
+) {
+    if (!current()) return
+    val snapshot = baseline()
+    if (current()) publish(snapshot)
+}
+
 internal fun captureAllowed(
     own: String, source: String, op: String?, marked: Boolean, mirrorId: Boolean,
     sameProfile: Boolean, ongoing: Boolean, clearable: Boolean, excluded: Boolean,
-): Boolean = source.isNotBlank() && source != own && op != own && !marked && !mirrorId &&
+): Boolean = source.isNotBlank() && source != own && !op.isNullOrBlank() && op != own && !marked && !mirrorId &&
     sameProfile && !ongoing && clearable && !excluded
 
 // Check both complete fields before applying byte limits.
@@ -138,14 +148,14 @@ internal class NotificationHandles<R : Any>(val lease: Long, val session: Long) 
         fun consumeReply(): R? = reply.also { reply = null }
     }
 
-    private val suppressed = mutableSetOf<String>()
+    private val suppressed = mutableMapOf<String, Long>()
     private val entries = mutableMapOf<String, Entry<R>>()
     private var next = 0L
     private var closed = false
 
-    fun suppress(key: String) {
+    fun suppress(key: String, posted: Long = 0) {
         check(!closed && suppressed.size < MAX_TRACKED)
-        suppressed.add(key)
+        suppressed[key] = posted
     }
 
     fun keys() = entries.keys.toTypedArray()
@@ -167,6 +177,7 @@ internal class NotificationHandles<R : Any>(val lease: Long, val session: Long) 
     }
 
     fun remove(key: String, posted: Long): Entry<R>? {
+        if (posted < (suppressed[key] ?: 0L)) return null
         suppressed.remove(key)
         val current = entries[key] ?: return null
         if (posted < current.posted) return null

@@ -51,7 +51,6 @@ use crate::{
         agent_bridge::{AgentBridgeHub, ServiceSasDispatcher},
         collab_bridge::{
             CollabAttachment, CollabClient, CollabConn, CollabHub, CollabSubsystemHandler,
-            start_companion_drag,
         },
         collab_clipboard::{
             CompanionClipboardBackend, CompanionClipboardRunner, CompanionRemoteClipboardBridge,
@@ -400,6 +399,117 @@ async fn admitted_file_peers(
 }
 
 #[tokio::test]
+async fn conn1_accepts_all_five_companion_sources_before_the_first_read() -> Result<(), ClientError>
+{
+    use super::collab_files::TestFileSession;
+    use crate::{file_transfer::FileState, native_client::FileShareItemOutcome};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (relay, client, peer) = admitted_file_peers(root).await?;
+    let inbox = root.join("inbox");
+    std::fs::create_dir(&inbox)?;
+    peer.enable_files(&inbox).await?;
+    peer.set_local_service_peer_rule(Service::Files, client.status().await.node.node_id, true)
+        .await?;
+    client.sync_services(peer.address()).await?;
+    let target = peer.address().id.to_string();
+    let client = Arc::new(client);
+    let shutdown = CancellationToken::new();
+    let leases = LeaseRegistry::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeBatchTest".into()), Some(root.into()))?,
+        AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        }))),
+        leases.clone(),
+        None,
+        Arc::default(),
+        shutdown.clone(),
+    );
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(client.clone())).await;
+    let (control, conn) = hub
+        .connect_control_duplex(1001, 1, shutdown.clone())
+        .await?;
+    let release = CancellationToken::new();
+    let mut storage = LocalFsFileStorageBackend::new(None);
+    storage.wait_for_source = Some(release.clone());
+    let storage = Arc::new(storage);
+    let session = TestFileSession::start(hub.file_data_hub(), &leases, storage.clone()).await;
+    let mut paths = Vec::new();
+    for index in 0..5u8 {
+        let path = root.join(format!("item-{index}.txt"));
+        std::fs::write(&path, [index])?;
+        paths.push(path);
+    }
+    let request = UserControlRequest::SubmitFileShare {
+        peer: target.clone(),
+        paths: paths.clone(),
+    };
+    assert!(!matches!(
+        control.call(request.clone()).await?,
+        UserControlResponse::Ok
+    ));
+    assert!(client.file_shares().is_empty());
+    storage.authorize_share_paths(&target, &paths)?;
+    let result = control.call(request).await?;
+    assert!(matches!(result, UserControlResponse::Ok), "{result:?}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.file_tasks().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let groups = client.file_shares();
+    assert_eq!(groups.len(), 1);
+    let items = &groups[0].items;
+    assert_eq!(items.len(), 5);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item.outcome, FileShareItemOutcome::Queued { .. }))
+            .count(),
+        1
+    );
+    let ids = items
+        .iter()
+        .map(|item| &item.task_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 5);
+    release.cancel();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let tasks = client.file_tasks();
+            if tasks.len() == 5 && tasks.iter().all(|task| task.state.terminal()) {
+                for task in tasks {
+                    assert!(ids.contains(&task.id));
+                    assert_eq!(task.state, FileState::Complete, "{task:?}");
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(peer.file_tasks().len(), 5);
+    for (index, path) in paths.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(inbox.join(path.file_name().unwrap()))?,
+            [index as u8]
+        );
+    }
+    session.stop().await;
+    control.disconnect();
+    shutdown.cancel();
+    conn.await??;
+    drop(client);
+    host.shutdown().await;
+    peer.close().await?;
+    drop(relay);
+    Ok(())
+}
+
+#[tokio::test]
 async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientError> {
     let temp = tempfile::tempdir()?;
     let shutdown = CancellationToken::new();
@@ -730,12 +840,29 @@ async fn connect_collab_pair(
     mpsc::Receiver<CollabControl>,
     tokio::task::JoinHandle<()>,
 ) {
-    connect_collab_with_caps(
-        hub,
+    let pair = connect_collab_with_caps(
+        hub.clone(),
         cancel,
         vec![CAP_CLIPBOARD_V1.into(), CAP_FILE_DRAG_V1.into()],
     )
-    .await
+    .await;
+    if pair
+        .0
+        .conn()
+        .capabilities()
+        .iter()
+        .any(|cap| cap == CAP_FILE_DRAG_V1)
+    {
+        pair.0.conn().publish_drag_ready(true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hub.drag_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    pair
 }
 
 async fn connect_collab_with_caps(
@@ -2613,12 +2740,7 @@ async fn negotiated_capabilities_and_late_attachment_snapshot_match_handlers() {
     hub.register_handler(CountingSubsystem::new());
     let cancel = CancellationToken::new();
     let (client, _inbox, server_task) = connect_collab_pair(Arc::clone(&hub), cancel.clone()).await;
-    let (client, drag) = start_companion_drag::<()>(client, || {
-        panic!("a clipboard-only attachment must not start a drag adapter")
-    })
-    .await
-    .unwrap();
-    assert!(drag.is_none());
+    assert!(!hub.drag_ready());
     assert_eq!(client.conn().capabilities(), &[CAP_CLIPBOARD_V1.to_owned()]);
     let receiver = hub.subscribe();
     assert_eq!(
@@ -2632,7 +2754,7 @@ async fn negotiated_capabilities_and_late_attachment_snapshot_match_handlers() {
 }
 
 #[tokio::test]
-async fn failed_companion_drag_start_detaches_conn3_and_allows_reattach() {
+async fn late_drag_start_failure_preserves_clipboard_and_retries_on_same_conn3() {
     let hub = Arc::new(CollabHub::new());
     let clipboard = CountingSubsystem::new();
     hub.register_handler(clipboard.clone());
@@ -2648,40 +2770,43 @@ async fn failed_companion_drag_start_detaches_conn3_and_allows_reattach() {
     ));
 
     let conn1 = CancellationToken::new();
-    let (client, _inbox, server) = connect_collab_pair(hub.clone(), conn1.child_token()).await;
-    let failed_bridge = client.bridge_id();
-    assert!(input.has_drag_host());
-    assert_eq!(*clipboard.attaches.lock().unwrap(), [failed_bridge]);
-
-    let error = start_companion_drag::<()>(client, || {
-        Err(std::io::Error::other(
-            "injected edge thread startup failure",
-        ))
-    })
-    .await
-    .err()
-    .expect("an advertised adapter startup failure must end the session");
-    assert!(
-        error
-            .to_string()
-            .contains("file drag backend failed to start")
-    );
-    tokio::time::timeout(Duration::from_secs(2), server)
-        .await
-        .expect("service must observe the disconnect")
-        .unwrap();
-    assert!(hub.active().is_none());
+    let (client, _inbox, server) = connect_collab_with_caps(
+        hub.clone(),
+        conn1.child_token(),
+        vec![CAP_CLIPBOARD_V1.into(), CAP_FILE_DRAG_V1.into()],
+    )
+    .await;
+    let bridge = client.bridge_id();
     assert!(!input.has_drag_host());
-    assert_eq!(*clipboard.detaches.lock().unwrap(), [failed_bridge]);
-    assert!(!conn1.is_cancelled());
-
-    let (client, _inbox, server) = connect_collab_pair(hub.clone(), conn1.child_token()).await;
-    let (client, backend) = start_companion_drag(client, || Ok(())).await.unwrap();
-    assert!(backend.is_some());
-    assert_ne!(client.bridge_id(), failed_bridge);
-    assert!(input.has_drag_host());
-    client.close("test_complete").await;
+    publish_clipboard_baseline(&hub, &client, 1).await;
+    client.conn().publish_drag_ready(false).await.unwrap();
+    let check = || {
+        client.conn().call(
+            |req_id| CollabControl::ClipboardCheckSelectionRequest {
+                req_id,
+                entry_id: 1,
+            },
+            Duration::from_secs(2),
+        )
+    };
+    assert!(matches!(
+        check().await.unwrap(),
+        CollabControl::ClipboardCheckSelectionResponse { result: Ok(()), .. }
+    ));
+    assert!(!input.has_drag_host());
+    assert!(hub.clipboard_ready());
+    for ready in [true, true, false, true] {
+        client.conn().publish_drag_ready(ready).await.unwrap();
+        check().await.unwrap();
+        assert_eq!(input.has_drag_host(), ready);
+        assert!(hub.clipboard_ready());
+        assert_eq!(hub.active().unwrap().bridge_id, bridge);
+        assert!(clipboard.detaches.lock().unwrap().is_empty());
+    }
+    conn1.cancel();
     server.await.unwrap();
+    assert!(!input.has_drag_host());
+    assert_eq!(*clipboard.detaches.lock().unwrap(), [bridge]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

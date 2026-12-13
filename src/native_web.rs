@@ -69,6 +69,7 @@ impl Drop for WebOwner {
     }
 }
 struct FlowOwner {
+    submitted: n0_future::time::Instant,
     runtime: Arc<NativeWeb>,
     id: u64,
     cancel: CancellationToken,
@@ -236,6 +237,7 @@ impl NativeWeb {
         let cancel = flow.cancel.clone();
         state.flows.insert(id, flow);
         Ok(FlowOwner {
+            submitted: n0_future::time::Instant::now(),
             runtime: self.clone(),
             id,
             cancel,
@@ -799,6 +801,18 @@ impl NativeClient {
     }
 }
 impl NativeWeb {
+    async fn contact(
+        &self,
+        resources: &crate::resources::ResourceEndpoint,
+        owner: &FlowOwner,
+        address: EndpointAddr,
+    ) -> Result<ServiceTransport, ClientError> {
+        let deadline = resources.contact_deadline_from(owner.submitted);
+        self.connecting
+            .connect_until(resources, address, MemberService::Web, deadline)
+            .await
+    }
+
     async fn stream_response(
         runtime: Arc<Self>,
         resources: Arc<crate::resources::ResourceEndpoint>,
@@ -811,7 +825,7 @@ impl NativeWeb {
             biased;
             _ = owner.cancel.cancelled() => Err("Web request cancelled".into()),
             result = async {
-                let connection = runtime.connecting.connect(&resources, address, MemberService::Web).await?;
+                let connection = runtime.contact(&resources, &owner, address).await?;
                 runtime.attach(&owner, connection.clone())?;
                 runtime.phase(&owner, "streaming_response");
                 let (response, mut body) = web::begin_response(connection.stream(true).await?, request, connection.is_member()).await?;
@@ -837,7 +851,7 @@ impl NativeWeb {
             biased;
             _ = owner.cancel.cancelled() => Err("Web request cancelled".into()),
             result = async {
-                let connection = runtime.connecting.connect(&resources, address, MemberService::Web).await?;
+                let connection = runtime.contact(&resources, &owner, address).await?;
                 runtime.attach(&owner, connection.clone())?;
                 runtime.phase(&owner, "exchanging_response");
                 let response = web::request_on_stream(connection.stream(true).await?, request, connection.is_member()).await?;
@@ -881,11 +895,13 @@ mod tests {
         });
 
         let provider_owner = FlowOwner {
+            submitted: n0_future::time::Instant::now(),
             runtime: web.clone(),
             id: 1,
             cancel: provider_cancel.clone(),
         };
         let consumer_owner = FlowOwner {
+            submitted: n0_future::time::Instant::now(),
             runtime: web.clone(),
             id: 2,
             cancel: consumer_cancel.clone(),
@@ -995,6 +1011,7 @@ mod tests {
         for id in 1..=200u64 {
             let cancel = CancellationToken::new();
             let owner = FlowOwner {
+                submitted: n0_future::time::Instant::now(),
                 runtime: web.clone(),
                 id,
                 cancel: cancel.clone(),

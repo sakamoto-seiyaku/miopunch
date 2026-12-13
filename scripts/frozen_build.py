@@ -96,7 +96,24 @@ def capture_depfiles(root, artifacts, output, expected, top, report):
                     selected[name] = expected[name]
     dependencies = {"depfiles": depfiles, "selectedRepositoryInputs": selected}
     (output / "selected-dependency-inputs.json").write_text(json.dumps(dependencies, indent=2) + "\n")
-    report.update(selectedRepositoryInputCount=len(selected), selectedDepfileCount=len(depfiles))
+    report.update(selectedRepositoryInputCount=len(selected), selectedDepfileCount=len(depfiles),
+                  selectedDependencyInputsSHA256=sha256(output / "selected-dependency-inputs.json"))
+
+
+def validate_receipt_sources(root, output, report, required):
+    """Check both inventories against the receipt and today's full input set."""
+    def inventory(name, key):
+        data = (output / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != report.get(key):
+            raise RuntimeError(f"unverified frozen inventory: {name}")
+        return json.loads(data)
+
+    expected = inventory("inputs.json", "inputsSHA256")
+    selected = inventory("selected-dependency-inputs.json", "selectedDependencyInputsSHA256")["selectedRepositoryInputs"]
+    if not selected or any(expected.get(name) != digest for name, digest in selected.items()):
+        raise RuntimeError("selected compiler inputs do not match frozen inputs")
+    validate_inputs(root, expected, required)
+    return selected
 
 
 def run_cargo(root, output, arguments, environment, report):
@@ -132,12 +149,13 @@ def frozen_receipt(root, output, expected, report):
         create_artifact_directory(output, active, store=root / ".artifacts")
         try:
             (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
+            report["inputsSHA256"] = sha256(output / "inputs.json")
             with tarfile.open(output / "source.tar.gz", "w:gz") as archive:
                 for name in sorted(expected):
                     archive.add(root / name, arcname=name)
             with cache_lease(target) as before:
                 report["diskBefore"] = before
-                yield
+                yield active
                 report["diskAfter"] = disk_state(target)
             if report["cargoExit"] != 0:
                 raise RuntimeError("frozen build did not complete Cargo successfully")

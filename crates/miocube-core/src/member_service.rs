@@ -203,6 +203,46 @@ impl MemberService {
     }
 }
 
+/// Poll incoming streams separately from dispatched work on a local executor.
+/// Classification must complete pairing before returning work. Timeouts and
+/// excess ready items drop only the affected opening (including its fence).
+pub async fn receive_members<T, O, H>(
+    connection: &MemberConnection,
+    budget: Duration,
+    mut classify: impl FnMut(iroh::endpoint::IncomingMemberStream) -> O,
+    mut dispatch: impl FnMut(T) -> H,
+) where
+    O: Future<Output = Option<T>>,
+    H: Future<Output = ()>,
+{
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let mut ingress = crate::channel_stream::MemberIngress::default();
+    let mut opening = FuturesUnordered::new();
+    let mut handlers = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            _ = connection.closed() => break,
+            _ = handlers.next(), if !handlers.is_empty() => {
+                if let Some(work) = ingress.handler_finished() {
+                    handlers.push(dispatch(work));
+                }
+            }
+            result = opening.next(), if !opening.is_empty() => {
+                if let Some(Ok(Some(work))) = result
+                    && let Ok(Some(work)) = ingress.classified(work, handlers.len())
+                {
+                    handlers.push(dispatch(work));
+                }
+            }
+            result = connection.incoming_bi(), if ingress.can_open(opening.len()) => {
+                let Ok(incoming) = result else { break };
+                opening.push(n0_future::time::timeout(budget, classify(incoming)));
+            }
+        }
+    }
+}
+
 /// Product ping is finite, including its payload and final send acknowledgement.
 pub async fn serve_ping(mut stream: MemberStream, budget: Duration) -> io::Result<()> {
     n0_future::time::timeout(budget, async {
@@ -330,6 +370,63 @@ pub(crate) mod tests {
             outgoing.unwrap(),
             incoming.unwrap().unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn file_pair_dispatches_while_ninety_nine_pings_are_still_running() {
+        use crate::channel_stream::{BoundChannel, Pairings};
+        let (a, b, client, server) = pair_with_receive_window(None).await;
+        let pairs = Pairings::new(&server);
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let fault = Default::default();
+        let (started, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let serving = receive_members(
+            &server,
+            IO,
+            |incoming| async {
+                let (service, stream) =
+                    MemberService::classify(incoming.accept_unclassified().await.ok()?)
+                        .await
+                        .ok()?;
+                if !service.paired() {
+                    return Some((service, Some(stream), None));
+                }
+                let pair = pairs
+                    .match_stream(
+                        service,
+                        stream,
+                        #[cfg(feature = "nat-lab-test-hooks")]
+                        &fault,
+                    )
+                    .await
+                    .ok()??;
+                Some((service, None, Some(pair)))
+            },
+            |(service, stream, pair)| {
+                let started = started.clone();
+                async move {
+                    started.send(service).unwrap();
+                    pending::<()>().await;
+                    drop((stream, pair));
+                }
+            },
+        );
+        let run = async {
+            let mut held = Vec::new();
+            for _ in 0..99 {
+                held.push(MemberService::Ping.open(&client).await.unwrap());
+                assert_eq!(ready.recv().await, Some(MemberService::Ping));
+            }
+            let _pair = BoundChannel::open_member(&client, MemberService::FileChannel, None)
+                .await
+                .unwrap();
+            assert_eq!(ready.recv().await, Some(MemberService::FileChannel));
+        };
+        tokio::select! {
+            _ = serving => panic!("member session ended"),
+            result = timeout(IO, run) => result.unwrap(),
+        }
+        tokio::join!(a.close(), b.close());
     }
 
     #[tokio::test]

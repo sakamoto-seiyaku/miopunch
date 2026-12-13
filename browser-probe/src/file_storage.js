@@ -182,11 +182,49 @@ function segmentWriter(sink, offset) {
     };
 }
 
+// This structured-cloneable capability is committed with the deletion intent.
+// Only its exact members may disappear during recovery, never a new sibling.
+export async function sink_claim(sink) {
+    if (sink.file.kind !== 'directory') return sink.file;
+    const parts = await segments(sink.file);
+    for (const part of parts) {
+        const {size, lastModified} = await part.handle.getFile();
+        Object.assign(part, {size, lastModified});
+    }
+    return {root: sink.file, parts};
+}
+
+async function remainingParts(dir, claim) {
+    if (!Array.isArray(claim?.parts)) throw new Error('missing deletion inventory');
+    const expected = new Map(claim.parts.map(part => [part.name, part]));
+    const remaining = await segments(dir);
+    for (const part of remaining) {
+        const saved = expected.get(part.name);
+        if (!saved || !await part.handle.isSameEntry(saved.handle))
+            throw new Error('partial segment replaced');
+        const {size, lastModified} = await part.handle.getFile();
+        if (size !== saved.size || lastModified !== saved.lastModified)
+            throw new Error('partial segment changed');
+        expected.delete(part.name);
+    }
+    return remaining;
+}
+
 async function removePartial(sink) {
     const file = await ownedFile(sink.partialDir, sink.temporary, sink.file);
     if (!file) return;
-    if (file.kind === 'directory') await trimSegments(file, 0);
-    await sink.partialDir.removeEntry(sink.temporary);
+    if (file.kind === 'directory') {
+        if (sink.deleting) {
+            const remaining = await remainingParts(file, sink.claim);
+            for (const {name, handle} of remaining.reverse()) {
+                if (await ownedFile(file, name, handle)) await file.removeEntry(name);
+            }
+        } else {
+            await trimSegments(file, 0);
+        }
+    }
+    if (await ownedFile(sink.partialDir, sink.temporary, sink.file))
+        await sink.partialDir.removeEntry(sink.temporary);
 }
 
 let supportsSync;
@@ -316,7 +354,8 @@ async function ownedFile(directory, name, handle) {
     return file;
 }
 
-export async function sink_reopen(namespace, id, handle) {
+export async function sink_reopen(namespace, id, capability, deleting = false) {
+    const handle = deleting ? capability?.root ?? capability : capability;
     const dir = await directory(namespace);
     const partialDir = await directory(namespace, 'file-partials');
     const temporary = '.partial-' + id;
@@ -325,7 +364,7 @@ export async function sink_reopen(namespace, id, handle) {
     if (handle.name !== temporary)
         throw new DOMException('partial name changed', 'InvalidStateError');
     return {namespace, dir, partialDir, file, temporary, destinationOwned: false,
-        writer: null, saved: false, cancelled: false, saving: null};
+        deleting, claim: deleting ? capability : null, writer: null, saved: false, cancelled: false, saving: null};
 }
 
 export function sink_handle(sink) { return sink.file; }
@@ -442,8 +481,15 @@ async function commit(sink, name) {
     }
 }
 
+export function sink_release_unpublished_name(sink) {
+    if (!sink.saving && !sink.destinationOwned && !sink.saved) release(sink);
+}
+
 export function sink_save(sink, basename) {
-    sink.saving = commit(sink, basename);
+    sink.saving = commit(sink, basename).then(saved => {
+        if (!saved) sink.saving = null;
+        return saved;
+    });
     return sink.saving;
 }
 

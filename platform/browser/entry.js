@@ -13,8 +13,7 @@ let lastStatusText;
 
 class Generation {
   #node;
-  calls = new Set();
-  barrier = Promise.resolve();
+  #owner;
 
   get active() {
     return current === this && !!this.#node && !this.closing;
@@ -24,6 +23,7 @@ class Generation {
     await ready;
     if (this.closing) return snapshot();
     this.#node = await create(JSON.stringify(configuration), invitation);
+    this.#owner = BrowserNetwork.node_owner(this.#node);
     if (!this.closing) {
       this.observe(JSON.parse(this.#node.state_snapshot()));
       this.displayFiles();
@@ -35,47 +35,38 @@ class Generation {
     if (this.active) displayFiles(this, this.#node.file_status());
   }
 
-  // Shared calls can overlap. A mutable WASM borrow waits for both kinds
-  // and blocks later borrows, but never waits for a subscription to fire.
-  run(action, mutable = false) {
+  run(method, action) {
     if (!this.active) return Promise.reject(new Error('Node is closing.'));
-    const previous = mutable ? Promise.allSettled(this.calls) : this.barrier;
-    const call = previous.then(() => {
-      if (!this.active) throw new Error('Node is closing.');
-      return action(this.#node);
-    }).finally(() => this.calls.delete(call));
-    this.calls.add(call);
-    // Keep only completion, not the result (which may be a recovery card).
-    if (mutable) this.barrier = call.then(() => {}, () => {});
-    return call;
+    return this.#owner.run(method, action);
   }
 
   observe(projection) {
     renderSnapshot(projection);
     // Rust owns the subscription until SDK close. End the page wait first
     // so an idle cursor cannot deadlock the drain.
-    const update = this.#node.observe_state(projection.cursor);
+    const update = this.run('observe_state', node => node.observe_state(projection.cursor));
     const stopped = new Promise(resolve => { this.stopObservation = resolve; });
     this.observation = Promise.race([update, stopped]).then(next => {
-      if (this.active) return this.run(() => this.observe(JSON.parse(next)));
+      if (this.active) this.observe(JSON.parse(next));
     }).catch(error => { if (this.active) failure(error); });
   }
 
   async release() {
     clearTimeout(fileRefresh);
     this.stopObservation?.();
-    await Promise.allSettled([this.starting, ...this.calls, this.observation]);
-    if (this.#node) {
-      await this.#node.close();
-      this.#node.free();
-      this.#node = undefined;
+    await Promise.allSettled([this.starting]);
+    try {
+      await this.#owner?.close();
+      await Promise.allSettled([this.observation]);
+    } finally {
+      this.#node = this.#owner = undefined;
+      current = undefined;
+      renderSnapshot();
+      fileTasks.hidden = true;
+      fileList.replaceChildren();
+      lastFileSnapshot = undefined;
+      fileMessage.textContent = '';
     }
-    current = undefined;
-    renderSnapshot();
-    fileTasks.hidden = true;
-    fileList.replaceChildren();
-    lastFileSnapshot = undefined;
-    fileMessage.textContent = '';
     return snapshot();
   }
 }
@@ -129,7 +120,7 @@ function displayFiles(generation, snapshot) {
   lastFileSnapshot = snapshot;
   fileList.replaceChildren();
   enableFiles.hidden = enabled || !tasks.some(task => task.direction === 'receive' && task.state === 'paused');
-  const fileAction = action => runFileAction(generation, action).catch(error => fileFailure(generation, error));
+  const fileAction = (method, ...args) => runFileAction(generation, method, ...args).catch(error => fileFailure(generation, error));
   for (const task of tasks.reverse()) {
     const row = document.createElement('li');
     row.dataset.task = task.id;
@@ -144,7 +135,7 @@ function displayFiles(generation, snapshot) {
     if (task.error && taskErrors[task.error]) row.append(` — ${taskErrors[task.error]}`);
     if (task.receipt) row.append(` — Saved as ${task.receipt.saved_name}`);
     if (task.direction === 'send' && task.can_check_saved && ['paused', 'result_unconfirmed'].includes(task.state)) {
-      appendFileAction(row, 'Check saved result', () => fileAction(network => network.check_file_result(task.id)));
+      appendFileAction(row, 'Check saved result', () => fileAction('check_file_result', task.id));
     } else if (task.direction === 'send' && task.state === 'paused' && task.error !== 'restart_required') {
       const needsSource = ['source_failed', 'integrity_mismatch'].includes(task.error);
       const button = document.createElement('button');
@@ -158,18 +149,18 @@ function displayFiles(generation, snapshot) {
         row.append(source);
         button.onclick = () => source.click();
         source.onchange = () => {
-          if (source.files[0]) fileAction(network => network.continue_file(task.id, source.files[0]));
+          if (source.files[0]) fileAction('continue_file', task.id, source.files[0]);
         };
-        appendFileAction(row, 'Check original task', () => fileAction(network => network.check_file_result(task.id)));
+        appendFileAction(row, 'Check original task', () => fileAction('check_file_result', task.id));
       } else {
-        button.onclick = () => fileAction(network => network.continue_file(task.id));
+        button.onclick = () => fileAction('continue_file', task.id);
       }
     }
     if (task.direction === 'receive' && task.state === 'paused') {
-      appendFileAction(row, 'Clear partial file', () => fileAction(network => network.clear_file_partial(task.id)));
+      appendFileAction(row, 'Clear partial file', () => fileAction('clear_file_partial', task.id));
     } else if (task.direction === 'send' && ['paused', 'result_unconfirmed', 'complete'].includes(task.state)) {
       appendFileAction(row, task.state === 'complete' ? 'Remove record' : 'Abandon',
-        () => fileAction(network => network.abandon_file(task.id)));
+        () => fileAction('abandon_file', task.id));
     }
     fileList.append(row);
   }
@@ -188,15 +179,15 @@ function fileFailure(generation, error) {
 }
 
 function refreshFiles(generation) {
-  generation.run(() => generation.displayFiles()).catch(error => fileFailure(generation, error));
+  generation.run('file_status', () => generation.displayFiles()).catch(error => fileFailure(generation, error));
 }
 
-function runFileAction(generation, action, mutable = false) {
-  return generation.run(async node => {
+function runFileAction(generation, method, ...args) {
+  return generation.run(method, async node => {
     fileMessage.textContent = '';
-    try { await action(node); }
+    try { await node[method](...args); }
     finally { generation.displayFiles(); }
-  }, mutable);
+  });
 }
 
 const ready = (async () => {
@@ -232,13 +223,13 @@ function close() {
 function command(method) {
   return async (...args) => {
     if (!current) throw new Error('No active node.');
-    return current.run(node => node[method](...args), true);
+    return current.run(method, node => node[method](...args));
   };
 }
 
 async function enableReceiving() {
   if (!current) throw new Error('No active node.');
-  return runFileAction(current, node => node.enable_files(), true);
+  return runFileAction(current, 'enable_files');
 }
 
 // The SDK itself owns the actual Web Lock and transactional IndexedDB state.

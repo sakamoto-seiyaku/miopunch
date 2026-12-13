@@ -47,7 +47,15 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn sink_open(namespace: &str, id: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
-    async fn sink_reopen(namespace: &str, id: &str, handle: &JsValue) -> Result<JsValue, JsValue>;
+    async fn sink_reopen(
+        namespace: &str,
+        id: &str,
+        handle: &JsValue,
+        deleting: bool,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn sink_claim(sink: &JsValue) -> Result<JsValue, JsValue>;
+    fn sink_release_unpublished_name(sink: &JsValue);
     #[wasm_bindgen(catch)]
     async fn sink_occupied(sink: &JsValue) -> Result<JsValue, JsValue>;
     fn sink_revision() -> f64;
@@ -379,6 +387,14 @@ impl FileSink for BrowserSink {
             Ok(saved)
         })
     }
+    fn publication_committed(&self) -> bool {
+        self.published.is_some()
+    }
+    fn release_unpublished_name(&mut self) {
+        if let Some(sink) = &self.handle {
+            sink_release_unpublished_name(sink);
+        }
+    }
     fn local_path(&self) -> Option<&Path> {
         self.published.as_deref()
     }
@@ -430,6 +446,7 @@ pub(super) struct NetworkFiles {
     channel_budget: Arc<ChannelContext>,
     channels: Arc<FileChannels<Connection>>,
     tasks: FileTasks,
+    unrestored: BTreeSet<String>,
     cancel: tokio_util::sync::CancellationToken,
     work: Rc<FileWork>,
     connections: RefCell<Vec<Connection>>,
@@ -768,6 +785,7 @@ impl NetworkFiles {
             channel_budget,
             channels: Default::default(),
             tasks: FileTasks::default(),
+            unrestored: BTreeSet::new(),
             cancel,
             work,
             connections: RefCell::default(),
@@ -777,7 +795,8 @@ impl NetworkFiles {
     }
 
     async fn open(mut self) -> Result<Rc<Self>, JsValue> {
-        let records = self.journal.records().await?;
+        let (records, quarantined) = self.journal.records().await?;
+        self.tasks = FileTasks::with_quarantined_sends(quarantined);
         self.restore(records).await;
         Ok(Rc::new(self))
     }
@@ -829,6 +848,9 @@ impl NetworkFiles {
                         tasks
                             .restore(&record, None, handle.is_null())
                             .map_err(error)?;
+                        if checkpoint.restart_required {
+                            return Ok(());
+                        }
                         paused_sends.insert(
                             id.clone(),
                             RetainedSend {
@@ -869,9 +891,17 @@ impl NetworkFiles {
             }
             .await;
             if recovered.is_err() {
+                self.unrestored.insert(id.clone());
                 journal::log_quarantined(&id, "could not restore journal record or its local file");
             }
         }
+    }
+
+    fn retains_send(&self, id: &str, peer: &str, grant: Option<Hash>) -> Option<bool> {
+        if self.unrestored.contains(id) {
+            return None;
+        }
+        self.tasks.retains_send(id, peer, grant)
     }
 
     async fn abandon(self: &Rc<Self>, id: &str) -> Result<(), FileError> {
@@ -1048,7 +1078,7 @@ impl NetworkFiles {
             if checkpoint.identity.offer != *offer || checkpoint.identity.peer != peer {
                 return Err(FileError::Rejected);
             }
-            let handle = sink_reopen(&self.namespace, &offer.id, &handle)
+            let handle = sink_reopen(&self.namespace, &offer.id, &handle, false)
                 .await
                 .map_err(|_| FileError::SaveFailed)?;
             if handle.is_null() {
@@ -1162,6 +1192,10 @@ impl NetworkFiles {
             );
             return;
         }
+        let _permit = match self.channels.admit_scoped() {
+            Ok(permit) => permit,
+            Err(reason) => return stop_receive_transport(&connection, reason),
+        };
         if let Ok(mut stream) = connection.stream(false).await {
             match file_transfer::accept_guest_files(
                 &mut stream,
@@ -1190,10 +1224,8 @@ impl NetworkFiles {
         stream: ChannelStream,
         origin: ChannelOrigin,
     ) {
-        if self.connections.borrow().len() >= 16 {
-            stop_receive_transport(&connection, FileError::Busy);
-            return;
-        }
+        // A registered storage owner may still need a replacement carrier.
+        // FileChannels accounts for openings and new work after classification.
         self.connections.borrow_mut().push(connection.clone());
         let service = self.clone();
         self.work.spawn(async move {
@@ -1224,7 +1256,7 @@ impl NetworkFiles {
                                     if grant.is_some() {
                                         return None;
                                     }
-                                    service.tasks.retains_send(task, &peer.to_string(), None)
+                                    service.retains_send(task, &peer.to_string(), None)
                                 })
                                 .await
                             }
@@ -1339,6 +1371,9 @@ impl NetworkFiles {
                     && record.identity().guest_grant == guest_grant =>
             {
                 match record {
+                    journal::Record::Saved {
+                        identity, receipt, ..
+                    } => ReceiveCleanup::Saved { identity, receipt },
                     journal::Record::Cleared { staging: None, .. } => ReceiveCleanup::Cleared,
                     journal::Record::Cleared { .. } => ReceiveCleanup::Clearing,
                     journal::Record::Publishing { .. } | journal::Record::Receive { .. }
@@ -1357,12 +1392,14 @@ impl NetworkFiles {
                             return ReceiveCleanup::Clearing;
                         };
                         match self.reconcile_paused(id, false).await {
-                            Ok(journal::Record::Receive { .. } | journal::Record::Saved { .. }) => {
-                                ReceiveCleanup::Untracked
-                            }
+                            Ok(journal::Record::Receive { .. }) => ReceiveCleanup::Untracked,
+                            Ok(journal::Record::Saved {
+                                identity, receipt, ..
+                            }) => ReceiveCleanup::Saved { identity, receipt },
                             _ => ReceiveCleanup::Clearing,
                         }
                     }
+                    journal::Record::Publishing { .. } => ReceiveCleanup::Publishing,
                     _ => ReceiveCleanup::Untracked,
                 }
             }
@@ -1393,7 +1430,7 @@ impl NetworkFiles {
                 {
                     return None;
                 }
-                self.tasks.retains_send(task, &peer, guest_grant)
+                self.retains_send(task, &peer, guest_grant)
             })
             .await
         else {
@@ -1723,7 +1760,17 @@ impl BrowserNetwork {
 
     pub fn file_status(&self) -> String {
         let files = self.files.current();
-        serde_json::json!({"enabled":files.enabled.get(), "tasks":files.tasks.status(),
+        let tasks: Vec<_> = files
+            .tasks
+            .status()
+            .into_iter()
+            .map(|task| {
+                let mut row = serde_json::json!(task);
+                row["retained_actions"] = serde_json::json!(files.tasks.retained_actions(&task.id));
+                row
+            })
+            .collect();
+        serde_json::json!({"enabled":files.enabled.get(), "tasks":tasks,
             "chunk_bytes":CHUNK_BYTES,"active_limit":ACTIVE_TASKS,"history_limit":file_transfer::TASK_HISTORY}).to_string()
     }
     pub async fn abandon_file(&self, task: String) -> Result<(), JsValue> {
@@ -1862,6 +1909,9 @@ impl BrowserNetwork {
             .tasks
             .status_for(&task)
             .ok_or_else(|| error(FileError::UnknownTask))?;
+        if status.error == Some(FileError::RestartRequired) {
+            return Err(error(FileError::RestartRequired));
+        }
         let target: iroh::EndpointId = status.peer.parse().map_err(error)?;
         if !files.permits(target, false) {
             return Err(error(FileError::AccessRevoked));
@@ -1909,11 +1959,12 @@ impl BrowserNetwork {
                     }
                     file_transfer::ContinueFrom::Unconfirmed => Some(FileError::ResultUnconfirmed),
                     file_transfer::ContinueFrom::RestartRequired => {
-                        service.tasks.update(&task, |status| {
-                            status.error = Some(FileError::RestartRequired);
-                            status.can_check_saved = false;
-                        });
-                        Some(FileError::Paused)
+                        drop(replacement);
+                        let result = service
+                            .settle_send(retained, true, Err(FileError::Paused))
+                            .await;
+                        service.tasks.finish(&task, &result);
+                        return;
                     }
                     file_transfer::ContinueFrom::Partial => {
                         retained.commit_possible = false;
@@ -2102,6 +2153,20 @@ impl NetworkFiles {
                 }
                 self.paused_sends.borrow_mut().insert(id, retained);
             }
+            file_transfer::AfterSend::RestartRequired(checkpoint) => {
+                drop(retained);
+                if let Some(checkpoint) = checkpoint {
+                    self.journal
+                        .write(
+                            journal::Record::Send {
+                                checkpoint,
+                                source: (),
+                            },
+                            &JsValue::NULL,
+                        )
+                        .await?;
+                }
+            }
             file_transfer::AfterSend::Remove => self.journal.remove(&id).await?,
             file_transfer::AfterSend::Done => {}
         }
@@ -2243,6 +2308,7 @@ mod migration_tests {
                             bytes: 16,
                             resumed: 0,
                             commit_possible: false,
+                            restart_required: false,
                         },
                         source: (),
                     },

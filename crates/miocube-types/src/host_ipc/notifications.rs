@@ -103,8 +103,19 @@ pub struct NotificationPreferencesDto {
     pub preview: NotificationPreviewPolicy,
     pub app_blocklist: Vec<String>,
     pub app_allowlist: Option<Vec<String>>,
+    /// Receive only, scoped to this peer. Display names can be shared by
+    /// multiple apps; stable source app identifiers never cross devices.
+    pub hidden_app_names: Vec<String>,
     pub allow_dismiss: bool,
     pub allow_reply: bool,
+}
+
+impl NotificationPreferencesDto {
+    /// Apply the origin's receive preferences before spending a popup slot
+    /// or publishing a Show. Hiding locally never dismisses the original.
+    pub fn should_present(&self, card: &NotificationCardDto) -> bool {
+        self.enabled && !self.hidden_app_names.contains(&card.app_name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -239,6 +250,31 @@ pub enum NotificationIntent {
     },
 }
 
+/// Key for a pending, already consumed provider action. The private bridge
+/// binds the user session and runtime; never send OS handles or reply text here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationInvocation {
+    pub recipient_device_id: NodeId,
+    pub epoch: NotificationId,
+    pub item_id: NotificationId,
+    pub lifetime: NotificationCounter,
+    pub revision: NotificationCounter,
+    pub action_id: NotificationId,
+    pub kind: NotificationActionKind,
+    pub request_id: NotificationId,
+}
+
+/// One execution check, not an OS outcome. Only the original live gate can
+/// grant it, once, and never extend the original deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotificationInvocationDecision {
+    Allowed { remaining_ms: std::num::NonZeroU32 },
+    Stale,
+    Denied,
+}
+
 /// Bind the bridge to the authenticated session before dispatching any event.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -270,6 +306,11 @@ pub enum NotificationHostEvent {
         item_id: NotificationId,
         revision: NotificationCounter,
         intent: NotificationIntent,
+    },
+    /// Recheck after dequeue, immediately before dispatching to the OS.
+    CheckInvocation {
+        user_session: NotificationCounter,
+        invocation: NotificationInvocation,
     },
     Outcome {
         user_session: NotificationCounter,
@@ -306,9 +347,11 @@ pub enum NotificationHostCommand {
         revision: NotificationCounter,
         request_id: NotificationId,
     },
+    /// A queued request alone does not authorize an OS operation.
     Invoke {
         user_session: NotificationCounter,
         recipient_device_id: NodeId,
+        item_id: NotificationId,
         action_id: NotificationId,
         remaining_ms: u32,
         epoch: NotificationId,
@@ -316,6 +359,11 @@ pub enum NotificationHostCommand {
         lifetime: NotificationCounter,
         revision: NotificationCounter,
         action: NotificationAction,
+    },
+    InvocationChecked {
+        user_session: NotificationCounter,
+        invocation: NotificationInvocation,
+        decision: NotificationInvocationDecision,
     },
     Result {
         user_session: NotificationCounter,
@@ -328,6 +376,40 @@ pub enum NotificationHostCommand {
         user_session: NotificationCounter,
         target: NotificationClickTarget,
     },
+}
+
+impl NotificationHostCommand {
+    /// Preserve the original invocation identity across a delayed bridge.
+    pub fn invocation_check(&self) -> Option<NotificationHostEvent> {
+        let Self::Invoke {
+            user_session,
+            recipient_device_id,
+            item_id,
+            action_id,
+            epoch,
+            request_id,
+            lifetime,
+            revision,
+            action,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(NotificationHostEvent::CheckInvocation {
+            user_session: *user_session,
+            invocation: NotificationInvocation {
+                recipient_device_id: *recipient_device_id,
+                epoch: *epoch,
+                item_id: *item_id,
+                lifetime: *lifetime,
+                revision: *revision,
+                action_id: *action_id,
+                kind: action.kind(),
+                request_id: *request_id,
+            },
+        })
+    }
 }
 
 macro_rules! private_debug {
@@ -349,6 +431,29 @@ private_debug!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hiding_by_display_name_is_per_origin_and_covers_all_namesakes() {
+        let mut first = NotificationPreferencesDto {
+            enabled: true,
+            ..Default::default()
+        };
+        let other = first.clone();
+        first.hidden_app_names.push("App".into());
+        for n in [1, 2] {
+            let card = NotificationCardDto {
+                item_id: NotificationId([n; 16]),
+                revision: NotificationCounter(1),
+                app_name: "App".into(),
+                title: None,
+                preview: None,
+                actions: vec![],
+            };
+            assert!(!first.should_present(&card));
+            assert!(other.should_present(&card));
+        }
+    }
+
     #[test]
     fn disabled_without_status_and_private_payloads_stay_private() {
         let status: NotificationHostStatus = serde_json::from_str("{}").unwrap();
@@ -360,6 +465,7 @@ mod tests {
         let cmd = NotificationHostCommand::Invoke {
             user_session: NotificationCounter(1),
             recipient_device_id: NodeId::from_bytes([1; 32]),
+            item_id: NotificationId([5; 16]),
             action_id: NotificationId([2; 16]),
             remaining_ms: 100,
             epoch: NotificationId([3; 16]),
@@ -369,6 +475,21 @@ mod tests {
             action,
         };
         assert!(!format!("{cmd:?}").contains("private"));
+        let check = cmd.invocation_check().unwrap();
+        let json = serde_json::to_string(&check).unwrap();
+        assert!(!json.contains("private"));
+        let NotificationHostEvent::CheckInvocation {
+            user_session,
+            invocation,
+        } = serde_json::from_str(&json).unwrap()
+        else {
+            panic!("expected invocation check");
+        };
+        assert_eq!(user_session, NotificationCounter(1));
+        assert_eq!(invocation.item_id, NotificationId([5; 16]));
+        assert_eq!(invocation.kind, NotificationActionKind::Reply);
+        assert_eq!(invocation.epoch, NotificationId([3; 16]));
+        assert_eq!(invocation.request_id, NotificationId([4; 16]));
         assert_eq!(
             serde_json::from_slice::<NotificationHostCommand>(&serde_json::to_vec(&cmd).unwrap())
                 .unwrap(),

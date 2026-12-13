@@ -25,7 +25,7 @@ use iroh::{
         PathStats, RecvStream, SendStream, StreamControl,
     },
 };
-use miocube_types::host_ipc::ThroughputObservation;
+use miocube_types::host_ipc::{ThroughputObservation, ThroughputProvenance};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -130,6 +130,7 @@ pub struct LinkThroughputSample {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkThroughputResult {
+    pub provenance: ThroughputProvenance,
     pub mode: LinkThroughputMode,
     pub streams: u8,
     pub bytes: u64,
@@ -1080,8 +1081,17 @@ impl LinkThroughputResult {
         }
     }
 
+    fn observe(&mut self, bytes: u64, elapsed_ms: u64, provenance: ThroughputProvenance) {
+        self.provenance = provenance;
+        self.bytes = bytes;
+        self.elapsed_ms = elapsed_ms;
+        self.mb_per_sec = decimal_mb_per_sec(bytes, elapsed_ms.max(1));
+        self.mbps = self.mb_per_sec * 8.0;
+    }
+
     fn empty(mode: LinkThroughputMode) -> Self {
         Self {
+            provenance: ThroughputProvenance::NoSample,
             mode,
             streams: mode.streams(),
             bytes: 0,
@@ -1166,9 +1176,9 @@ impl LinkThroughputRun {
         let interfaces = runtime.resources.endpoint().interfaces_state();
         let mut tracker: Option<PathTracker> = None;
 
-        let outcome: Result<(u64, u64, LinkThroughputStopReason), (Failure, Option<String>)> = async {
+        let outcome: Result<LinkThroughputStopReason, (Failure, Option<String>)> = async {
             if cancel.is_cancelled() {
-                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                return Ok(LinkThroughputStopReason::ManualStop);
             }
             runtime
                 .require_ready()
@@ -1188,7 +1198,7 @@ impl LinkThroughputRun {
             .transpose()
             .map_err(|_| (Failure::NotConnected, Some("无法建立成员会话".into())))?
             else {
-                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                return Ok(LinkThroughputStopReason::ManualStop);
             };
 
             if mode.is_channel() {
@@ -1204,7 +1214,7 @@ impl LinkThroughputRun {
             .transpose()
             .map_err(|_| (Failure::PeerUnavailable, Some("无法打开测速控制流".into())))?
             else {
-                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                return Ok(LinkThroughputStopReason::ManualStop);
             };
             let mut control_pending = PendingStream(Some(control.control()));
             let (ctrl_send, ctrl_recv) = control.streams();
@@ -1215,7 +1225,7 @@ impl LinkThroughputRun {
                 .transpose()
                 .map_err(|_| (Failure::PeerUnavailable, Some("发送测速请求失败".into())))?
             else {
-                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                return Ok(LinkThroughputStopReason::ManualStop);
             };
             let Some(reply) = race_cancel(
                 &cancel,
@@ -1226,7 +1236,7 @@ impl LinkThroughputRun {
             .transpose()
             .map_err(|_| (Failure::PeerUnavailable, Some("读取对端测速应答失败".into())))?
             else {
-                return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                return Ok(LinkThroughputStopReason::ManualStop);
             };
 
             let stop_senders = cancel.child_token();
@@ -1262,7 +1272,7 @@ impl LinkThroughputRun {
                         )
                     })?
                     else {
-                        return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                        return Ok(LinkThroughputStopReason::ManualStop);
                     };
                     for (channel, transport, pair) in channels {
                         let stop = stop_senders.clone();
@@ -1293,7 +1303,7 @@ impl LinkThroughputRun {
                             "裸 TCP 建连未完成即手动停止（对端可能位于 NAT 或防火墙后不可直连）"
                                 .into(),
                         );
-                        return Ok((0, 0, LinkThroughputStopReason::ManualStop));
+                        return Ok(LinkThroughputStopReason::ManualStop);
                     };
                     result.observation = Some(ThroughputObservation::RawTcp);
                     for socket in sockets {
@@ -1310,8 +1320,6 @@ impl LinkThroughputRun {
             }
 
             // Continuous 1Hz loop driven by receiver-side authoritative ticks.
-            let mut prev_bytes = 0u64;
-            let mut prev_elapsed_ms = 0u64;
             let mut stop_reason = LinkThroughputStopReason::Completed;
 
             let worker_failure = |detail: String| {
@@ -1374,13 +1382,12 @@ impl LinkThroughputRun {
                         tick_deadline = Instant::now() + tick_timeout;
                         match event {
                             Ok(Ok(ControlEvent::Tick { received_bytes, elapsed_ms })) => {
-                                if received_bytes < prev_bytes || elapsed_ms < prev_elapsed_ms {
+                                if !valid_final_sample((received_bytes, elapsed_ms), (result.bytes, result.elapsed_ms)) {
                                     continue;
                                 }
-                                let interval_bytes = received_bytes - prev_bytes;
-                                let interval_ms = elapsed_ms.saturating_sub(prev_elapsed_ms).max(1);
-                                prev_bytes = received_bytes;
-                                prev_elapsed_ms = elapsed_ms;
+                                let interval_bytes = received_bytes - result.bytes;
+                                let interval_ms = elapsed_ms.saturating_sub(result.elapsed_ms).max(1);
+                                result.observe(received_bytes, elapsed_ms, ThroughputProvenance::LastTick);
 
                                 let observation = match &mut tracker {
                                     Some(tracker) => tracker.observe(&classify, &interfaces),
@@ -1429,8 +1436,9 @@ impl LinkThroughputRun {
                             }
                             Ok(Ok(ControlEvent::Summary { received_bytes, elapsed_ms })) => {
                                 let actual = (received_bytes, elapsed_ms);
-                                if valid_final_sample(actual, (prev_bytes, prev_elapsed_ms)) {
-                                    break Ok(actual);
+                                if valid_final_sample(actual, (result.bytes, result.elapsed_ms)) {
+                                    result.observe(received_bytes, elapsed_ms, ThroughputProvenance::ConfirmedSummary);
+                                    break Ok(());
                                 }
                                 break Err((Failure::PeerUnavailable, "对端测速汇总与已确认数据不一致"));
                             }
@@ -1449,18 +1457,18 @@ impl LinkThroughputRun {
             };
 
             match summary {
-                Ok((bytes, elapsed_ms)) => {
+                Ok(()) => {
                     if let Err(detail) = senders.stop_and_drain().await
                         && stop_reason != LinkThroughputStopReason::ManualStop
                     {
                         return Err(worker_failure(detail));
                     }
                     control_pending.0 = None;
-                    Ok((bytes, elapsed_ms, stop_reason))
+                    Ok(stop_reason)
                 }
                 Err((_, detail)) if stop_reason == LinkThroughputStopReason::ManualStop => {
                     result.detail = Some(format!("已手动停止，最终结果未确认：{detail}"));
-                    Ok((prev_bytes, prev_elapsed_ms, stop_reason))
+                    Ok(stop_reason)
                 }
                 Err((failure, detail)) => Err((failure, Some(detail.into()))),
             }
@@ -1472,11 +1480,7 @@ impl LinkThroughputRun {
         }
 
         match outcome {
-            Ok((bytes, elapsed_ms, stop_reason)) => {
-                result.bytes = bytes;
-                result.elapsed_ms = elapsed_ms.max(1);
-                result.mb_per_sec = decimal_mb_per_sec(bytes, result.elapsed_ms);
-                result.mbps = result.mb_per_sec * 8.0;
+            Ok(stop_reason) => {
                 result.stop_reason = stop_reason;
             }
             Err((failure, detail)) => {
@@ -1488,7 +1492,9 @@ impl LinkThroughputRun {
 
         let mut report = serde_json::json!({
             "event": "link-throughput",
-            "result": if result.failure.is_none() { "ok" } else { "failed" },
+            "result": if result.failure.is_some() { "failed" }
+                else if result.provenance == ThroughputProvenance::ConfirmedSummary { "ok" }
+                else { "unconfirmed" },
             "peer": peer,
             "detail": {
                 "mode": mode.as_str(),
@@ -1499,6 +1505,7 @@ impl LinkThroughputRun {
                 "mbps": (result.mbps * 100.0).round() / 100.0,
                 "observation": result.observation,
                 "stopReason": result.stop_reason.as_str(),
+                "provenance": result.provenance,
                 "failure": result.failure.map(LinkThroughputFailure::as_str),
                 "failureDetail": result.detail,
             },
@@ -2134,6 +2141,7 @@ pub(crate) mod tests {
         assert_eq!(summary["event"], "link-throughput");
         let detail = &summary["detail"];
         assert_eq!(detail["bytes"], result.bytes);
+        assert_eq!(detail["provenance"], serde_json::json!(result.provenance));
         assert_eq!(detail["observation"], serde_json::json!(result.observation));
         if result.mode.is_raw_tcp() {
             for row in rows {
@@ -2216,6 +2224,7 @@ pub(crate) mod tests {
         let stopped = pending.await;
         assert_eq!(stopped.stop_reason, LinkThroughputStopReason::ManualStop);
         assert_eq!((stopped.bytes, stopped.failure), (0, None));
+        assert_eq!(stopped.provenance, ThroughputProvenance::NoSample);
 
         let other = client
             .reserve_link_throughput(client.address().id, LinkThroughputMode::RawTcp1)
@@ -2468,6 +2477,7 @@ pub(crate) mod tests {
         assert_eq!(second.failure, Some(LinkThroughputFailure::Busy));
         let first = first_task.await.unwrap();
         assert_eq!(first.failure, None);
+        assert_eq!(first.provenance, ThroughputProvenance::ConfirmedSummary);
 
         // 4. Raw TCP unauthorized / bad-token probe cannot inject bytes or claim a session,
         // and dropping the control stream closes the listener and releases the slot.
@@ -2618,6 +2628,18 @@ pub(crate) mod tests {
 
     #[test]
     fn final_sample_must_confirm_previous_ticks() {
+        let mut sample = LinkThroughputResult::empty(LinkThroughputMode::Channel1);
+        sample.observe(128, 30, ThroughputProvenance::LastTick);
+        let tick = miocube_types::host_ipc::ThroughputResultDto::from(&sample);
+        assert!(valid_final_sample(
+            (128, 30),
+            (sample.bytes, sample.elapsed_ms)
+        ));
+        sample.observe(128, 30, ThroughputProvenance::ConfirmedSummary);
+        let confirmed = miocube_types::host_ipc::ThroughputResultDto::from(&sample);
+        assert_eq!(tick.bytes, confirmed.bytes);
+        assert_eq!(tick.provenance, ThroughputProvenance::LastTick);
+        assert_eq!(confirmed.provenance, ThroughputProvenance::ConfirmedSummary);
         assert!(valid_final_sample((0, 0), (0, 0)));
         assert!(valid_final_sample((128, 30), (64, 20)));
         assert!(!valid_final_sample((63, 30), (64, 20)));

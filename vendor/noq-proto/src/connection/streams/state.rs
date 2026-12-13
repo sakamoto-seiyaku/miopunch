@@ -739,7 +739,10 @@ impl StreamsState {
     /// The caller publishes this event only on qualification of a second
     /// comparable direct path, rather than on every RTT sample.
     pub(crate) fn split_existing_business(&mut self, original: PathId, spare: PathId) {
-        if self.business_occupancy.get(&original).copied().unwrap_or(0) < 2
+        // A split hint cannot reinstate a path excluded by this publication.
+        if !self.business_paths.contains(&original)
+            || !self.business_paths.contains(&spare)
+            || self.business_occupancy.get(&original).copied().unwrap_or(0) < 2
             || self.business_occupancy.contains_key(&spare)
         {
             return;
@@ -1574,6 +1577,25 @@ mod tests {
         assert!(streams.open_bi_with_reserve(1).is_none());
         assert_eq!(streams.open(Dir::Bi).unwrap().index(), 101);
         assert!(streams.open(Dir::Bi).is_none());
+    }
+
+    #[test]
+    fn pair_can_complete_with_ninety_nine_live_single_streams() {
+        let conn_state = ConnState::established();
+        let mut state = make(Side::Client);
+        state.enable_bi_control_reserve();
+        state.received_max_streams(Dir::Bi, 102).unwrap();
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        for _ in 0..99 {
+            streams.open_single_business().unwrap();
+        }
+        assert_eq!(streams.open_paired_data().unwrap().index(), 99);
+        assert!(streams.open_single_business().is_none());
+        assert_eq!(streams.open(Dir::Bi).unwrap().index(), 100);
+        assert_eq!(streams.remaining_bi(), 1);
     }
 
     #[test]
@@ -2513,6 +2535,18 @@ mod tests {
             "a retired route's lease is assigned even if the filtered path list is unchanged"
         );
         let seventh = open(&mut sender, &mut pending);
+        assert_eq!(sender.business_routes[&seventh].path, Some(paths[1]));
+
+        // Losing split eligibility does not require the QUIC path to close.
+        let evicted = sender.set_business_paths(Some(paths[0]), &paths[..1], None);
+        assert_eq!(evicted, [paths[1]]);
+        sender.split_existing_business(paths[0], paths[1]);
+        assert!(!sender.has_business_on_path(paths[1]));
+        for id in [second, seventh] {
+            assert_eq!(sender.business_routes[&id].path, None);
+        }
+        sender.set_business_paths(Some(paths[0]), &paths[..2], None);
+        sender.split_existing_business(paths[0], paths[1]);
         assert_eq!(sender.business_routes[&seventh].path, Some(paths[1]));
 
         for id in [second, third, sixth, seventh] {

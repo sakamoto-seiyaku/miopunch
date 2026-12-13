@@ -533,6 +533,7 @@ struct State {
     // The active writer permits at most one chunk of read-ahead. Recovery
     // retains existing bytes but never reads new application data.
     uploading: bool,
+    upload_generation: u64,
     sent: u64,
     replay_capacity: usize,
     local_fin: bool,
@@ -625,7 +626,11 @@ enum UploadStep {
 struct ActiveUpload<'a>(&'a BusinessChannel);
 impl Drop for ActiveUpload<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().uploading = false;
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.uploading = false;
+            state.upload_generation = state.upload_generation.wrapping_add(1);
+        }
         self.0.signals.read.notify_waiters();
     }
 }
@@ -650,6 +655,57 @@ impl Drop for BusinessChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn portable_recovery_limit_also_bounds_lost_ready() {
+        use crate::{forwarding::ChannelPolicy, node_backup::PortableTransport};
+        use n0_future::time::{Duration, Instant};
+        let source = PortableTransport {
+            business_channel: ChannelPolicy { recovery_ms: 1500 },
+            congestion_control: Some(iroh::endpoint::CongestionControl::Cubic),
+        };
+        let restored = source.resolve(None, None).unwrap();
+        let context = ChannelContext::new(restored.business_channel).unwrap();
+        assert_eq!(context.status()["policy"]["recovery_ms"], 1500);
+        let channel = BusinessChannel::file_transfer(context);
+        let long = Instant::now() + Duration::from_secs(60);
+        let limit = channel.opening_deadline(long);
+        assert!(limit <= Instant::now() + Duration::from_millis(1500));
+        assert_eq!(channel.begin_recovery(), limit);
+        let short = Instant::now() + Duration::from_millis(100);
+        assert_eq!(channel.opening_deadline(short), short);
+        assert_eq!(channel.opening_deadline(long), short);
+        assert_eq!(channel.begin_recovery(), short);
+    }
+
+    #[tokio::test]
+    async fn notification_frame_never_straddles_carrier_admission() {
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::new(context, ChannelClass::Notifications));
+        let (mut writer, _reader) = BusinessChannel::direct_io(channel.clone());
+        let frame = Bytes::from_static(&[0, 0, 0, 2, b'{', b'}']);
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.uploading = true;
+            state.replay_capacity = frame.len() - 1;
+        }
+        let mut blocked = Box::pin(writer.write_bytes(frame.clone()));
+        assert!(futures_util::poll!(blocked.as_mut()).is_pending());
+        assert_eq!(channel.unconfirmed_bytes(), 0);
+        drop(ActiveUpload(&channel));
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.uploading = true;
+            state.replay_capacity = frame.len();
+        }
+        assert_eq!(
+            blocked.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        writer.write_bytes(frame.clone()).await.unwrap();
+        drop(ActiveUpload(&channel));
+        assert_eq!(channel.unconfirmed_bytes(), frame.len());
+    }
 
     #[test]
     fn notifications_do_not_borrow_forwarding_counters() {
@@ -1804,19 +1860,34 @@ impl BusinessChannel {
 
     /// All retries after the same interruption share the original window.
     pub fn begin_recovery(&self) -> n0_future::time::Instant {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .recovery_deadline
-            .get_or_insert_with(|| {
-                #[cfg(feature = "nat-lab-test-hooks")]
-                self.hooks
-                    .recovery_windows
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                n0_future::time::Instant::now()
-                    + std::time::Duration::from_millis(self.budget.policy.recovery_ms)
-            })
+        self.recovery_limit(None)
+    }
+
+    fn recovery_limit(
+        &self,
+        contact: Option<n0_future::time::Instant>,
+    ) -> n0_future::time::Instant {
+        let mut state = self.state.lock().unwrap();
+        let deadline = state.recovery_deadline.get_or_insert_with(|| {
+            #[cfg(feature = "nat-lab-test-hooks")]
+            self.hooks
+                .recovery_windows
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            n0_future::time::Instant::now() + self.budget.policy.recovery_window()
+        });
+        if let Some(contact) = contact {
+            *deadline = (*deadline).min(contact);
+        }
+        *deadline
+    }
+
+    /// Losing the first Ready starts recovery before an application is
+    /// exposed. Its shorter contact budget also applies to reconciliation.
+    pub(crate) fn opening_deadline(
+        &self,
+        contact: n0_future::time::Instant,
+    ) -> n0_future::time::Instant {
+        self.recovery_limit(Some(contact))
     }
 
     /// Open and carry one application object. Only a lost Ready or an interrupted
@@ -1914,11 +1985,10 @@ impl BusinessChannel {
         network: impl Future<Output = Result<(), ChannelFailure>>,
     ) -> Result<Vec<u8>, ChannelFailure> {
         use tokio::io::AsyncReadExt;
-        if payload.len() > crate::forwarding::MAX_EXCHANGE
-            || expected > crate::forwarding::MAX_EXCHANGE
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "exchange too large").into());
+        crate::forwarding::Exchange::Tcp {
+            response_bytes: expected,
         }
+        .validate(payload)?;
         // The directions have independent lifetimes: stopping local request
         // reads must release a blocked writer while responses are drained.
         let (mut request, read) = tokio::io::duplex(CHUNK_BYTES);
@@ -2088,6 +2158,15 @@ impl BusinessChannel {
         stream: ChannelStream,
         transport: &impl ChannelTransport,
     ) -> Result<(), ChannelError> {
+        self.carry_ready(stream, transport, || {}).await
+    }
+
+    pub(crate) async fn carry_ready(
+        &self,
+        stream: ChannelStream,
+        transport: &impl ChannelTransport,
+        ready: impl FnOnce(),
+    ) -> Result<(), ChannelError> {
         let (mut data_send, mut data_recv) = stream.data;
         let (mut control_send, mut control_recv) = stream.control.into_quic_parts();
         let mut fence = stream.fence;
@@ -2135,17 +2214,23 @@ impl BusinessChannel {
                     }
                     Ok(())
                 };
-                let remaining = self
-                    .begin_recovery()
-                    .saturating_duration_since(n0_future::time::Instant::now());
+                let deadline = self.begin_recovery();
+                let remaining = deadline.saturating_duration_since(n0_future::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ChannelError::RecoveryExpired);
+                }
                 tokio::select! {
                     result = n0_future::time::timeout(remaining, reconcile) =>
                         result.map_err(|_| ChannelError::RecoveryExpired)?,
                     error = stopped(&fence.data, transport) => Err(error),
                     error = stopped(&fence.control, transport) => Err(error),
                 }?;
+                if n0_future::time::Instant::now() >= deadline {
+                    return Err(ChannelError::RecoveryExpired);
+                }
                 self.state.lock().unwrap().recovery_deadline = None;
             }
+            ready();
 
             tokio::select! {
                 result = async {
@@ -2215,9 +2300,8 @@ impl BusinessChannel {
                 .try_into()
                 .unwrap_or(usize::MAX);
             if self.class == ChannelClass::Notifications {
-                state.replay_capacity = state
-                    .replay_capacity
-                    .min(self.class.upload_batch_bytes() * 2);
+                let frame = self.class.upload_batch_bytes();
+                state.replay_capacity = state.replay_capacity.clamp(frame, frame * 2);
             }
             state.uploading = true;
         }
@@ -2670,7 +2754,21 @@ pub struct ChannelWriter {
 }
 
 impl ChannelWriter {
+    /// Notifications transfer one encoded frame atomically. The subscription
+    /// owns queued work; once handed off, only the channel replays byte tails.
+    /// A blocked frame must not start on a replacement carrier.
     pub async fn write_bytes(&mut self, mut bytes: Bytes) -> io::Result<()> {
+        let generation = if self.channel.class == ChannelClass::Notifications {
+            let Some((prefix, body)) = bytes.split_first_chunk::<4>() else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if crate::notifications::frame_length(*prefix) != Ok(body.len()) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Some(self.channel.state.lock().unwrap().upload_generation)
+        } else {
+            None
+        };
         while !bytes.is_empty() {
             let notified = self.channel.signals.read.notified();
             tokio::pin!(notified);
@@ -2680,6 +2778,9 @@ impl ChannelWriter {
                 if self.finished || state.local_fin || state.send_aborted || state.carrier_closed {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
+                if generation.is_some_and(|generation| generation != state.upload_generation) {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
                 if !state.uploading || state.end() != state.sent {
                     0
                 } else {
@@ -2687,7 +2788,7 @@ impl ChannelWriter {
                         .replay_capacity
                         .saturating_sub(state.pending.len())
                         .min(self.channel.class.upload_batch_bytes());
-                    if available > 0 {
+                    if available > 0 && (generation.is_none() || available >= bytes.len()) {
                         let take = bytes.len().min(available);
                         let piece = bytes.split_to(take);
                         {

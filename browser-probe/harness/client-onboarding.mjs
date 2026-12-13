@@ -221,6 +221,16 @@ async function pageLifecycle({context, page}, configuration) {
       if (delayed.status.recovery_saved) throw new Error('missing old recovery projection');
       await miocube.acknowledgeRecoverySaved();
 
+      // A shared read in progress must finish before an exclusive edit.
+      const readStarted = Promise.withResolvers();
+      const finishRead = Promise.withResolvers();
+      const originalRequests = prototype.admission_requests;
+      prototype.admission_requests = async function () {
+        prototype.admission_requests = originalRequests;
+        readStarted.resolve();
+        await finishRead.promise;
+        return originalRequests.call(this);
+      };
       const entered = Promise.withResolvers();
       const resume = Promise.withResolvers();
       const events = [];
@@ -258,7 +268,13 @@ async function pageLifecycle({context, page}, configuration) {
         }
       });
       observer.observe(status, {childList: true});
+      const read = miocube.admissionRequests();
+      await readStarted.promise;
       const file = miocube.enableFiles();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (prototype.enable_files === enable_files) throw new Error('writer bypassed shared read');
+      finishRead.resolve();
+      await read;
       await entered.promise;
       const first = miocube.close();
       const second = miocube.close();

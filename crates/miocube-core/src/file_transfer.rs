@@ -5,11 +5,11 @@ pub use miocube_types::files::{FileError, FileReceipt};
 use miocube_types::host_ipc::{FileStateDto, FileTaskStatusDto};
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -31,8 +31,8 @@ pub mod channel;
 #[path = "file_transfer/persistence.rs"]
 mod persistence;
 pub use persistence::{
-    Identity as TaskIdentity, ReceiptJournal, ReceiveCheckpoint, Record as TaskRecord,
-    SendCheckpoint, SettledSend,
+    Identity as TaskIdentity, ReceiptJournal, ReceiveCheckpoint, ReceivedFile,
+    Record as TaskRecord, SendCheckpoint, SettledSend,
 };
 
 pub const FILE_ALPN: &[u8] = b"miocube/file/1";
@@ -135,6 +135,56 @@ pub fn is_basename(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Win32 lexical constraints only. Protocol length and directory policy
+/// remain with the caller; a cross-platform offer need not be a Windows name.
+pub fn is_windows_component(name: &str) -> bool {
+    if !is_basename(name) {
+        return false;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.contains(['<', '>', '"', '|', '?', '*']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+/// Reserve each temporary backing file before the first write. The returned
+/// permits belong to the staged selection until its last reader is gone.
+/// Direct saves do not use this path. Directory totals are not file sizes.
+pub fn reserve_staging<R>(
+    file_sizes: impl IntoIterator<Item = u64>,
+    mut reserve_file: impl FnMut(u64) -> Result<R, FileError>,
+) -> Result<Vec<R>, FileError> {
+    file_sizes
+        .into_iter()
+        .map(|size| {
+            if size > miocube_types::host_ipc::MAX_STAGED_FILE_BYTES {
+                return Err(FileError::InvalidFile);
+            }
+            reserve_file(size)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -294,6 +344,10 @@ pub enum ReceiveCleanup {
     Clearing,
     Publishing,
     Cleared,
+    Saved {
+        identity: TaskIdentity,
+        receipt: FileReceipt,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -526,8 +580,23 @@ impl FileRequest {
                 let access = facts.and_then(|cleanup| match cleanup {
                     ReceiveCleanup::Cleared => Err(FileError::RestartRequired),
                     ReceiveCleanup::Clearing | ReceiveCleanup::Publishing => Err(FileError::Busy),
-                    ReceiveCleanup::Untracked => Ok(()),
+                    ReceiveCleanup::Untracked => Ok(None),
+                    ReceiveCleanup::Saved { identity, receipt } => {
+                        match tasks.saved_result(offer, peer, guest_grant, identity, receipt) {
+                            ReceiveResult::Saved { receipt } => Ok(Some(receipt)),
+                            ReceiveResult::Pending => Err(FileError::Busy),
+                            _ => Err(FileError::UnknownTask),
+                        }
+                    }
                 });
+                let access = match access {
+                    Ok(Some(receipt)) => {
+                        let _ = stream.write_control(&Reply::Saved { receipt }).await;
+                        let _ = stream.finish();
+                        return None;
+                    }
+                    other => other.map(|_| ()),
+                };
                 (offer, ReceiveMode::Retained, access)
             }
             Self::FollowUp(FileFollowUp::CheckResult { offer }) => {
@@ -538,6 +607,9 @@ impl FileRequest {
                         ReceiveResult::Pending
                     }
                     Ok(ReceiveCleanup::Untracked) => tasks.receive_result(offer, peer, guest_grant),
+                    Ok(ReceiveCleanup::Saved { identity, receipt }) => {
+                        tasks.saved_result(offer, peer, guest_grant, identity, receipt)
+                    }
                 };
                 let _ = stream.write_control(&outcome).await;
                 let _ = stream.finish();
@@ -604,6 +676,35 @@ pub async fn source_digest(source: &mut impl FileSource, size: u64) -> Result<St
 }
 
 pub async fn source_hash(source: &mut impl FileSource, size: u64) -> Result<Sha256, FileError> {
+    hash_source(source, size, None).await
+}
+
+/// Prove the complete candidate, including the already delivered prefix.
+/// A recorded second digest is mandatory regardless of the new source adapter.
+pub async fn verify_reselection(
+    offer: &FileOffer,
+    expected_blake3: Option<[u8; 32]>,
+    source: &mut (impl FileSource + ?Sized),
+    size: u64,
+) -> Result<(), FileError> {
+    if offer.tree_entries.is_some() || offer.size != size {
+        return Err(FileError::IntegrityMismatch);
+    }
+    let mut extra = expected_blake3.map(|_| blake3::Hasher::new());
+    let hash = hash_source(source, size, extra.as_mut()).await?;
+    if hex::encode(hash.finalize()) != offer.sha256
+        || extra.map(|hash| *hash.finalize().as_bytes()) != expected_blake3
+    {
+        return Err(FileError::IntegrityMismatch);
+    }
+    Ok(())
+}
+
+async fn hash_source(
+    source: &mut (impl FileSource + ?Sized),
+    size: u64,
+    mut extra: Option<&mut blake3::Hasher>,
+) -> Result<Sha256, FileError> {
     let mut hash = Sha256::new();
     let mut offset = 0;
     loop {
@@ -613,6 +714,9 @@ pub async fn source_hash(source: &mut impl FileSource, size: u64) -> Result<Sha2
             return Err(FileError::SourceFailed);
         }
         hash.update(&bytes);
+        if let Some(extra) = &mut extra {
+            extra.update(&bytes);
+        }
         offset += length as u64;
         if offset == size {
             return Ok(hash);
@@ -677,7 +781,49 @@ pub fn update_tree_digest(hash: &mut Sha256, entry: &TreeEntry) {
     hash.update(record);
 }
 
+/// Consume the expected inventory as the adapter walks real directory handles.
+/// Include empty directories. Values are adapter-verified type and object/version
+/// identities, not just file lengths. Never use foreign entries for cleanup.
+pub struct TreeInventory<K, V>(BTreeMap<K, V>);
+
+impl<K: Ord, V: Eq> TreeInventory<K, V> {
+    pub fn new(expected: impl IntoIterator<Item = (K, V)>) -> Result<Self, FileError> {
+        let mut entries = BTreeMap::new();
+        for (key, value) in expected {
+            if entries.len() as u64 >= MAX_TREE_ENTRIES || entries.insert(key, value).is_some() {
+                return Err(FileError::IntegrityMismatch);
+            }
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn observe(&mut self, key: &K, actual: &V) -> Result<(), FileError> {
+        if self.0.get(key) != Some(actual) {
+            return Err(FileError::IntegrityMismatch);
+        }
+        self.0.remove(key);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), FileError> {
+        if !self.0.is_empty() {
+            return Err(FileError::IntegrityMismatch);
+        }
+        Ok(())
+    }
+}
+
 pub trait FileSink {
+    /// Walk staging before recording Publishing. An adapter with an atomic
+    /// inventory check inside save_checkpoint must explicitly attest to it.
+    fn verify_tree(&mut self) -> FileFuture<'_, ()> {
+        Box::pin(async { Err(FileError::UnsupportedDirectory) })
+    }
+
+    /// End only a reservation whose save never started. Called after joining
+    /// any in-flight save and before retaining the staging object.
+    fn release_unpublished_name(&mut self) {}
+
     /// Namespace publication is irreversible. Only the original journal
     /// intent can settle this task if durability or receipt persistence fails.
     fn publication_committed(&self) -> bool {
@@ -704,7 +850,9 @@ pub trait FileSink {
         _checkpoint: &'a ReceiveCheckpoint,
         _receipt: &'a FileReceipt,
     ) -> FileFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        // Only durable receives call this method. Missing storage support
+        // is not an acknowledgement of the publication intent.
+        Box::pin(async { Err(FileError::SaveFailed) })
     }
     fn save(&mut self) -> FileFuture<'_, String>;
     fn save_checkpoint<'a>(
@@ -734,6 +882,7 @@ pub struct PartialFile<S> {
     tree_digest: Sha256,
     tree_depths: TreeDepths,
     tree_valid: bool,
+    publication_pending: bool,
     next_entry: u64,
     current_entry: Option<(TreeEntry, u64)>,
     durable: Option<DurableReceive>,
@@ -757,6 +906,7 @@ impl<S> PartialFile<S> {
             tree_digest: Sha256::new(),
             tree_depths: TreeDepths::new(),
             tree_valid: true,
+            publication_pending: false,
             next_entry: 1,
             current_entry: None,
             durable: None,
@@ -962,6 +1112,7 @@ impl UploadObserver for SendProgress<'_> {
                         bytes: offset,
                         resumed: offset,
                         commit_possible: false,
+                        restart_required: false,
                     })
                     .await?;
             }
@@ -1156,7 +1307,8 @@ where
         }
         ReceiveResult::RestartRequired if resume => {
             tasks.update(&offer.id, |status| {
-                status.error = Some(FileError::RestartRequired)
+                status.error = Some(FileError::RestartRequired);
+                status.can_check_saved = false;
             });
             Err(FileError::Paused)
         }
@@ -1262,6 +1414,8 @@ fn after_result_check(
 
 pub enum AfterSend {
     Keep(Option<SendCheckpoint>),
+    /// Drop the source now. Only the task and its restart verdict survive.
+    RestartRequired(Option<SendCheckpoint>),
     Remove,
     Done,
 }
@@ -1394,6 +1548,14 @@ pub async fn run_receive<S: FileSink>(
     resume: bool,
 ) -> Result<FileReceipt, FileError> {
     let id = partial.offer.id.clone();
+    if partial.publication_pending {
+        tasks.update(&id, |status| status.state = FileState::Paused);
+        connection.abort(
+            stop_code(FileError::Interrupted),
+            b"file publication pending",
+        );
+        return Err(FileError::Paused);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     if partial.receipt.is_none()
@@ -1409,11 +1571,14 @@ pub async fn run_receive<S: FileSink>(
     tasks.transport(&id, Some(connection));
     let result = {
         let work = async {
+            if let Some(receipt) = &partial.receipt {
+                return Ok(receipt.clone());
+            }
             let verified = partial
                 .durable
                 .as_mut()
                 .is_some_and(|durable| std::mem::take(&mut durable.verified_on_open));
-            if resume && partial.receipt.is_none() && !verified {
+            if resume && !verified {
                 let offset = partial.sink_offset();
                 let prefix = hex::encode(partial.hash.clone().finalize());
                 partial.sink.resume(offset, &prefix).await?;
@@ -1478,7 +1643,7 @@ pub async fn run_receive<S: FileSink>(
         result
     };
     tasks.clear_transport(&id);
-    if result == Err(FileError::Interrupted) && partial.durable.is_some() {
+    if result.is_err() && partial.durable.is_some() {
         match partial.sink.saved_during_close().await {
             Ok(Some(saved_name)) => {
                 let receipt = FileReceipt {
@@ -1489,6 +1654,9 @@ pub async fn run_receive<S: FileSink>(
                 };
                 partial.receipt = Some(receipt.clone());
                 result = Ok(receipt);
+            }
+            Ok(None) if !partial.sink.publication_committed() => {
+                partial.sink.release_unpublished_name();
             }
             Ok(None) => {}
             Err(reason) => result = Err(reason),
@@ -1503,13 +1671,15 @@ pub async fn run_receive<S: FileSink>(
         };
         if let Err(reason) = persisted {
             tracing::warn!(?reason, "file receipt persistence failed after publication");
-            if partial.sink.publication_committed() {
-                partial.receipt = None;
-                result = Err(reason);
-            }
+            // Successful save is itself proof of publication, even for
+            // adapters without a separate post-rename failure state.
+            partial.publication_pending = true;
+            partial.receipt = None;
+            result = Err(reason);
         }
     }
-    if result.is_err() && partial.sink.publication_committed() {
+    if result.is_err() && (partial.publication_pending || partial.sink.publication_committed()) {
+        partial.publication_pending = true;
         // Do not send a terminal failure or replace Publishing with a
         // checkpoint for a staging name that no longer belongs to us.
         tasks.update(&id, |status| {
@@ -1621,7 +1791,9 @@ pub async fn discard_partial<S: FileSink>(
 ) {
     // A concurrent cancellation can have retained a reference while the
     // receive owner was publishing. It cannot turn a pending intent into Failed.
-    if partial.receipt.is_none() && partial.sink.publication_committed() {
+    if partial.publication_pending
+        || (partial.receipt.is_none() && partial.sink.publication_committed())
+    {
         return;
     }
     let id = partial.offer.id.clone();
@@ -1658,7 +1830,9 @@ pub async fn reject_owned_partial<S: FileSink>(
         tasks.fail_receive(&offer.id, reason);
         return false;
     }
-    let remove = partial.receipt.is_none();
+    let remove = partial.receipt.is_none()
+        && !partial.publication_pending
+        && !partial.sink.publication_committed();
     discard_partial(partial, tasks, reason).await;
     remove
 }
@@ -1733,6 +1907,7 @@ async fn save_file<S: FileSink>(
     }
     if let Some(count) = partial.offer.tree_entries {
         receive_tree(stream, partial, count, tasks, &mut progress).await?;
+        partial.sink.verify_tree().await?;
     } else {
         receive_plain(stream, partial, tasks, &mut progress).await?;
     }
@@ -1963,6 +2138,75 @@ impl FileState {
     }
 }
 
+/// Validate and take one entire selection before any worker acquires a task
+/// slot. Each lane is sequential; different lanes can use ACTIVE_TASKS slots.
+pub struct ShareBatch<T> {
+    items: Vec<T>,
+    families: Vec<String>,
+}
+
+impl<T> ShareBatch<T> {
+    pub fn admit(items: Vec<T>, describe: impl Fn(&T) -> (&str, &str)) -> Result<Self, FileError> {
+        if items.is_empty() {
+            return Err(FileError::InvalidFile);
+        }
+        let mut ids = BTreeSet::new();
+        let mut families = Vec::with_capacity(items.len());
+        let mut serialize = false;
+        for item in &items {
+            let (id, name) = describe(item);
+            if !is_lowercase_hex(id, 32)
+                || !ids.insert(id)
+                || !is_basename(name)
+                || name.encode_utf16().count() > MAX_BASENAME
+            {
+                return Err(FileError::InvalidFile);
+            }
+            // Inserting even the widest numeric suffix can truncate the stem.
+            serialize |= name.len() + 23 > MAX_BASENAME;
+            let name = name.to_lowercase();
+            let (mut stem, extension) = stem_extension(&name);
+            while let Some((base, n)) = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+                if n.parse::<u64>().is_err() {
+                    break;
+                }
+                stem = base;
+            }
+            families.push(format!("{stem}{extension}"));
+        }
+        if serialize {
+            families.fill(String::new());
+        }
+        Ok(Self { items, families })
+    }
+
+    pub fn items(&self) -> &[T] {
+        &self.items
+    }
+
+    pub fn into_lanes(self) -> Vec<VecDeque<(usize, T)>> {
+        let mut indices = BTreeMap::new();
+        let mut lanes = Vec::new();
+        for (index, (family, item)) in self.families.into_iter().zip(self.items).enumerate() {
+            let lane = *indices.entry(family).or_insert_with(|| {
+                lanes.push(VecDeque::new());
+                lanes.len() - 1
+            });
+            lanes[lane].push_back((index, item));
+        }
+        lanes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedAction {
+    Resume,
+    CheckSaved,
+    Abandon,
+    ClearPartial,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileTaskStatus {
     pub id: String,
@@ -2003,6 +2247,32 @@ impl FileTaskStatus {
             can_check_saved: false,
             transport: None,
         }
+    }
+
+    /// Retire the copy held by a share after successful local removal.
+    /// Keep a drop's already settled result; hidden rows must not pin history.
+    pub fn retire_share_item(&mut self, drop_result: bool) {
+        if drop_result && (self.state.terminal() || self.can_check_saved) {
+            return;
+        }
+        self.state = FileState::Cancelled;
+        self.error = Some(FileError::Cancelled);
+        self.can_check_saved = false;
+        self.receipt = None;
+        self.local_path = None;
+        self.transport = None;
+    }
+
+    fn removable(&self) -> bool {
+        self.state == FileState::Paused || (self.direction == "send" && self.state.terminal())
+    }
+
+    /// Whether a retained send still has any use for an open source.
+    pub fn retain_source(&self) -> bool {
+        self.direction == "send"
+            && (self.state.active()
+                || matches!(self.state, FileState::Paused | FileState::ResultUnconfirmed))
+            && self.error != Some(FileError::RestartRequired)
     }
 
     /// The completed receive location on this node, if the adapter has one.
@@ -2148,8 +2418,17 @@ struct FileActivity {
     cut: Box<dyn Fn(bool) + Send + Sync>,
 }
 
+/// Identity of one execution, independent of the reusable task id.
+/// The final snapshot outlives removal, eviction and later resumes.
+#[derive(Clone)]
+pub struct SendAttempt {
+    id: String,
+    settled: Arc<OnceLock<FileTaskStatus>>,
+}
+
 struct Entry {
     status: FileTaskStatus,
+    attempt: Option<SendAttempt>,
     cancel: CancellationToken,
     connection: Option<FileActivity>,
     touched: n0_future::time::Instant,
@@ -2161,6 +2440,34 @@ struct Entry {
     guest_grant: Option<p2panda_core::Hash>,
 }
 impl Entry {
+    fn bind_attempt(&mut self) -> SendAttempt {
+        let attempt = SendAttempt {
+            id: self.status.id.clone(),
+            settled: Arc::default(),
+        };
+        self.attempt = Some(attempt.clone());
+        attempt
+    }
+
+    fn owns(&self, attempt: &SendAttempt) -> bool {
+        self.status.id == attempt.id
+            && self
+                .attempt
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.settled, &attempt.settled))
+    }
+
+    fn send_checkpoint(&self, offer: &FileOffer, commit_possible: bool) -> SendCheckpoint {
+        let restart_required = self.status.error == Some(FileError::RestartRequired);
+        SendCheckpoint {
+            identity: self.identity(offer),
+            bytes: self.status.bytes,
+            resumed: self.status.resumed_bytes,
+            commit_possible: commit_possible && !restart_required,
+            restart_required,
+        }
+    }
+
     fn identity(&self, offer: &FileOffer) -> TaskIdentity {
         TaskIdentity {
             guest_grant: self.guest_grant,
@@ -2186,6 +2493,7 @@ pub enum TestReply {
 struct TaskSignals {
     changes: tokio::sync::watch::Sender<u64>,
     receipts: tokio::sync::watch::Sender<u64>,
+    quarantined: BTreeSet<String>,
 }
 
 impl TaskSignals {
@@ -2520,12 +2828,7 @@ impl FileTasks {
                 entry.status.id == id && entry.status.direction == direction && matches(entry)
             })
             .ok_or(FileError::UnknownTask)?;
-        let eligible = if receive {
-            entry.status.state == FileState::Paused
-        } else {
-            entry.status.state == FileState::Paused || entry.status.state.terminal()
-        };
-        if !eligible || entry.receive_owner || entry.removing {
+        if !entry.status.removable() || entry.receive_owner || entry.removing {
             return Err(FileError::Busy);
         }
         entry.removing = true;
@@ -2534,6 +2837,29 @@ impl FileTasks {
             tasks: self,
             id: id.to_owned(),
         })
+    }
+
+    pub fn retained_actions(&self, id: &str) -> Vec<RetainedAction> {
+        let entries = self.0.lock().unwrap();
+        let Some(entry) = entries.iter().find(|e| e.status.id == id) else {
+            return Vec::new();
+        };
+        let status = &entry.status;
+        if entry.receive_owner || entry.removing || !status.removable() {
+            return Vec::new();
+        }
+        if status.direction == "receive" {
+            return vec![RetainedAction::ClearPartial];
+        }
+        let mut actions = Vec::new();
+        if status.retain_source() && status.state == FileState::Paused {
+            actions.push(RetainedAction::Resume);
+        }
+        if status.can_check_saved && status.retain_source() {
+            actions.push(RetainedAction::CheckSaved);
+        }
+        actions.push(RetainedAction::Abandon);
+        actions
     }
 
     pub fn paused_receives(&self) -> Vec<TaskIdentity> {
@@ -2551,12 +2877,27 @@ impl FileTasks {
             .collect()
     }
 
+    /// Construct before restoring healthy records. Keys come from the storage
+    /// index, never the untrusted body. A repaired journal rebuilds this set.
+    pub fn with_quarantined_sends(ids: impl IntoIterator<Item = String>) -> Self {
+        let mut tasks = Self::default();
+        tasks.1.quarantined = ids.into_iter().collect();
+        tasks
+    }
+
     pub fn retains_send(&self, id: &str, peer: &str, guest_grant: Option<Hash>) -> Option<bool> {
         let entries = self.0.lock().unwrap();
-        match entries.iter().find(|entry| {
-            entry.status.id == id && entry.status.peer == peer && entry.status.direction == "send"
-        }) {
-            Some(entry) if entry.guest_grant == guest_grant => Some(true),
+        if self.1.quarantined.contains(id) {
+            return None;
+        }
+        match entries.iter().find(|entry| entry.status.id == id) {
+            Some(entry)
+                if entry.status.peer == peer
+                    && entry.status.direction == "send"
+                    && entry.guest_grant == guest_grant =>
+            {
+                Some(true)
+            }
             // A different invitation proves neither absence nor authority.
             Some(_) => None,
             None => Some(false),
@@ -2615,13 +2956,17 @@ impl FileTasks {
             .unwrap()
             .iter()
             .find(|entry| entry.status.id == offer.id)
-            .map(|entry| SendCheckpoint {
-                identity: entry.identity(offer),
-                bytes: entry.status.bytes,
-                resumed: entry.status.resumed_bytes,
-                commit_possible,
-            })
+            .map(|entry| entry.send_checkpoint(offer, commit_possible))
             .ok_or(FileError::UnknownTask)
+    }
+
+    /// Persist the negative resume verdict even when lookup skipped upload.
+    pub fn restart_checkpoint(&self, offer: &FileOffer) -> Result<SendCheckpoint, FileError> {
+        let checkpoint = self.send_checkpoint(offer, false)?;
+        if !checkpoint.restart_required {
+            return Err(FileError::Busy);
+        }
+        Ok(checkpoint)
     }
 
     /// Both upload and explicit lookup end here. Keep the active task slot
@@ -2666,21 +3011,20 @@ impl FileTasks {
         if *result == Err(FileError::Paused)
             || durable && commit_possible && *result == Err(FileError::ResultUnconfirmed)
         {
-            if let Some(entry) = self
-                .0
-                .lock()
-                .unwrap()
+            let mut entries = self.0.lock().unwrap();
+            let entry = entries
                 .iter_mut()
-                .find(|entry| entry.status.id == offer.id)
-            {
-                entry.retained_send = true;
-                entry.status.can_check_saved = durable && commit_possible;
-                self.1.publish();
-            }
-            let checkpoint = durable
-                .then(|| self.send_checkpoint(offer, commit_possible))
-                .transpose()?;
-            return Ok(AfterSend::Keep(checkpoint));
+                .find(|e| e.status.id == offer.id)
+                .ok_or(FileError::UnknownTask)?;
+            entry.retained_send = true;
+            let checkpoint = durable.then(|| entry.send_checkpoint(offer, commit_possible));
+            entry.status.can_check_saved = checkpoint.as_ref().is_some_and(|c| c.commit_possible);
+            self.1.publish();
+            return Ok(if entry.status.error == Some(FileError::RestartRequired) {
+                AfterSend::RestartRequired(checkpoint)
+            } else {
+                AfterSend::Keep(checkpoint)
+            });
         }
         Ok(if durable {
             AfterSend::Remove
@@ -2714,7 +3058,9 @@ impl FileTasks {
                 status.bytes = checkpoint.bytes;
                 status.resumed_bytes = checkpoint.resumed;
                 status.can_check_saved = checkpoint.commit_possible;
-                status.error = if checkpoint.commit_possible {
+                status.error = if checkpoint.restart_required {
+                    Some(FileError::RestartRequired)
+                } else if checkpoint.commit_possible {
                     status.state = FileState::ResultUnconfirmed;
                     Some(FileError::ResultUnconfirmed)
                 } else {
@@ -2820,6 +3166,37 @@ impl FileTasks {
         Ok(cancel)
     }
 
+    pub fn begin_send_attempt(
+        &self,
+        status: FileTaskStatus,
+    ) -> Result<(CancellationToken, SendAttempt), FileError> {
+        if status.direction != "send" || status.state != FileState::Preparing {
+            return Err(FileError::InvalidFile);
+        }
+        let mut entries = self.0.lock().unwrap();
+        let cancel = Self::insert(&mut entries, status, None, None, false)?;
+        let attempt = entries.back_mut().expect("inserted send").bind_attempt();
+        self.1.publish();
+        Ok((cancel, attempt))
+    }
+
+    pub fn attempt_status(&self, attempt: &SendAttempt) -> Option<FileTaskStatus> {
+        let entries = self.0.lock().unwrap();
+        attempt
+            .settled
+            .get()
+            .cloned()
+            .or_else(|| entries.iter().find(|e| e.owns(attempt)).map(Self::snapshot))
+    }
+
+    pub fn cancel_attempt(&self, attempt: &SendAttempt) -> bool {
+        let mut entries = self.0.lock().unwrap();
+        let Some(entry) = entries.iter_mut().find(|e| e.owns(attempt)) else {
+            return false;
+        };
+        self.stop_entry(entry, FileError::Cancelled) != FileStop::Unchanged
+    }
+
     pub async fn check_saved_before_resume<T, Open>(
         &self,
         offer: &FileOffer,
@@ -2841,10 +3218,24 @@ impl FileTasks {
             _ = cancel.cancelled() => Err(self.stop_reason(&offer.id)),
             outcome = lookup_result(&mut open, offer, Instant::now() + budget) => Ok(outcome),
         };
-        after_result_check(outcome, commit_possible, check_only)
+        let next = after_result_check(outcome, commit_possible, check_only);
+        if next == ContinueFrom::RestartRequired {
+            self.update(&offer.id, |status| {
+                status.error = Some(FileError::RestartRequired);
+                status.can_check_saved = false;
+            });
+        }
+        next
     }
 
     pub fn begin_resume(&self, id: &str) -> Result<CancellationToken, FileError> {
+        self.begin_resume_attempt(id).map(|(cancel, _)| cancel)
+    }
+
+    pub fn begin_resume_attempt(
+        &self,
+        id: &str,
+    ) -> Result<(CancellationToken, SendAttempt), FileError> {
         let mut entries = self.0.lock().unwrap();
         if entries
             .iter()
@@ -2873,7 +3264,7 @@ impl FileTasks {
         entry.status.error = None;
         entry.touched = Instant::now();
         self.1.publish();
-        Ok(entry.cancel.clone())
+        Ok((entry.cancel.clone(), entry.bind_attempt()))
     }
 
     fn insertion_slot(entries: &VecDeque<Entry>, id: &str) -> Result<Option<usize>, FileError> {
@@ -2914,6 +3305,7 @@ impl FileTasks {
         let cancel = CancellationToken::new();
         entries.push_back(Entry {
             status,
+            attempt: None,
             cancel: cancel.clone(),
             connection: None,
             touched: n0_future::time::Instant::now(),
@@ -3085,6 +3477,45 @@ impl FileTasks {
         peer: &str,
     ) -> Result<ReceiveReservation<'_>, FileError> {
         self.reserve_receive(offer, peer, false, ReceiveMode::Direct, None)
+    }
+
+    fn saved_result(
+        &self,
+        offer: &FileOffer,
+        peer: &str,
+        guest_grant: Option<Hash>,
+        identity: TaskIdentity,
+        receipt: FileReceipt,
+    ) -> ReceiveResult {
+        if identity.attempts == 0
+            || identity.peer != peer
+            || identity.guest_grant != guest_grant
+            || identity.offer != *offer
+        {
+            return ReceiveResult::Unknown;
+        }
+        let Ok(receipt) = checked_receipt(offer, receipt) else {
+            return ReceiveResult::Unknown;
+        };
+        let entries = self.0.lock().unwrap();
+        if let Some(entry) = entries.iter().find(|e| e.status.id == offer.id) {
+            if entry.status.direction != "receive"
+                || entry.status.peer != peer
+                || entry.offer.as_ref() != Some(offer)
+                || entry.guest_grant != guest_grant
+            {
+                return ReceiveResult::Unknown;
+            }
+            if entry.removing || entry.receive_owner || entry.status.state.active() {
+                return ReceiveResult::Pending;
+            }
+            if entry.status.state != FileState::Complete
+                || entry.status.receipt.as_ref() != Some(&receipt)
+            {
+                return ReceiveResult::Unknown;
+            }
+        }
+        ReceiveResult::Saved { receipt }
     }
 
     /// This is a read-only, scoped lookup: a missing, evicted or different
@@ -3263,6 +3694,9 @@ impl FileTasks {
         }
         entry.connection = None;
         entry.touched = n0_future::time::Instant::now();
+        if let Some(attempt) = entry.attempt.take() {
+            let _ = attempt.settled.set(status.clone());
+        }
     }
 
     fn finish_receive(
@@ -3340,6 +3774,10 @@ impl FileTasks {
             .iter_mut()
             .find(|entry| entry.status.id == id)
             .ok_or(FileError::UnknownTask)?;
+        Ok(self.stop_entry(entry, reason))
+    }
+
+    fn stop_entry(&self, entry: &mut Entry, reason: FileError) -> FileStop {
         if entry.status.state.active() && !entry.cancel.is_cancelled() {
             let action = if entry.status.direction == "receive"
                 && !(entry.receive_owner && entry.status.state == FileState::AwaitingApproval)
@@ -3357,9 +3795,9 @@ impl FileTasks {
             // terminal state only after its I/O and partial cleanup finish.
             entry.status.state = FileState::Cancelling;
             self.1.publish();
-            return Ok(action);
+            return action;
         }
-        Ok(FileStop::Unchanged)
+        FileStop::Unchanged
     }
 
     /// Technical host control: interrupt only this task's current transport.
@@ -3648,6 +4086,20 @@ mod storage_tests {
             let mut offer = offer();
             offer.size = size as u64;
             offer.sha256 = expected;
+            let proof = Some(*blake3::hash(&source.0).as_bytes());
+            verify_reselection(&offer, proof, &mut source, size as u64)
+                .await
+                .unwrap();
+            assert_eq!(
+                verify_reselection(&offer, Some([0; 32]), &mut source, size as u64).await,
+                Err(FileError::IntegrityMismatch)
+            );
+            source.0[0] ^= 1;
+            assert_eq!(
+                verify_reselection(&offer, proof, &mut source, size as u64).await,
+                Err(FileError::IntegrityMismatch)
+            );
+            source.0[0] ^= 1;
             for start in [0, size.min(65536)] {
                 let prefix = source.0[..start].to_vec();
                 let mut partial = PartialFile::new(offer.clone(), "peer".into(), Source(prefix));
@@ -3676,6 +4128,195 @@ mod storage_tests {
                 assert_eq!(sent.unwrap(), saved);
                 assert_eq!(partial.sink.0, source.0);
             }
+        }
+    }
+
+    #[test]
+    fn settled_upload_does_not_observe_or_cancel_the_next_resume() {
+        let tasks = FileTasks::default();
+        let offer = offer();
+        let status = FileTaskStatus::new(
+            offer.id.clone(),
+            "send",
+            "peer".into(),
+            offer.name.clone(),
+            offer.size,
+        );
+        let (_, first) = tasks.begin_send_attempt(status).unwrap();
+        tasks.update(&offer.id, |s| s.error = Some(FileError::IntegrityMismatch));
+        tasks.finish(&offer.id, &Err(FileError::Paused));
+        let (cancel, second) = tasks.begin_resume_attempt(&offer.id).unwrap();
+        assert!(!tasks.cancel_attempt(&first));
+        assert!(!cancel.is_cancelled());
+        let receipt = FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        tasks.finish(&offer.id, &Ok(receipt.clone()));
+        tasks
+            .begin_removal(&offer.id, None, false)
+            .unwrap()
+            .finish();
+        assert_eq!(
+            tasks.attempt_status(&first).unwrap().error,
+            Some(FileError::IntegrityMismatch)
+        );
+        assert_eq!(
+            tasks.attempt_status(&second).unwrap().receipt,
+            Some(receipt)
+        );
+    }
+
+    #[test]
+    fn quarantine_and_restart_are_distinct_from_abandonment() {
+        let offer = offer();
+        let tasks = FileTasks::with_quarantined_sends(["a".repeat(32)]);
+        assert_eq!(tasks.retains_send(&"a".repeat(32), "sender", None), None);
+        let peer = iroh::SecretKey::generate().public().to_string();
+        let record = TaskRecord::<(), (), ()>::Send {
+            checkpoint: SendCheckpoint {
+                identity: TaskIdentity {
+                    offer: offer.clone(),
+                    peer: peer.clone(),
+                    attempts: 1,
+                    guest_grant: None,
+                },
+                bytes: 0,
+                resumed: 0,
+                commit_possible: false,
+                restart_required: true,
+            },
+            source: (),
+        };
+        tasks.restore(&record, None, true).unwrap();
+        assert_eq!(tasks.retains_send(&offer.id, &peer, None), Some(true));
+        assert_eq!(tasks.retained_actions(&offer.id), [RetainedAction::Abandon]);
+        assert!(matches!(
+            tasks.begin_resume(&offer.id),
+            Err(FileError::RestartRequired)
+        ));
+        assert!(!tasks.status_for(&offer.id).unwrap().retain_source());
+        tasks
+            .begin_removal(&offer.id, None, false)
+            .unwrap()
+            .finish();
+        assert_eq!(tasks.retains_send(&offer.id, &peer, None), Some(false));
+    }
+
+    #[test]
+    fn export_handoff_and_receipt_lookup_outlive_task_history() {
+        let offer = offer();
+        let identity = TaskIdentity {
+            offer: offer.clone(),
+            peer: "sender".into(),
+            attempts: 1,
+            guest_grant: None,
+        };
+        let receipt = FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        let saved = TaskRecord::<(), (), _>::Saved {
+            identity: identity.clone(),
+            receipt: receipt.clone(),
+            location: "private",
+        };
+        let tasks = FileTasks::default();
+        tasks.restore(&saved, None, false).unwrap();
+        assert!(!saved.evictable_after_export(|_| false));
+        let job = saved.received_file().unwrap();
+        assert!(saved.evictable_after_export(|key| *key == job.identity));
+        for n in 0..TASK_HISTORY {
+            let id = n.to_string();
+            tasks
+                .begin(FileTaskStatus::new(
+                    id.clone(),
+                    "send",
+                    "peer".into(),
+                    "failed".into(),
+                    1,
+                ))
+                .unwrap();
+            tasks.finish(&id, &Err(FileError::SourceFailed));
+        }
+        assert!(tasks.status_for(&offer.id).is_none());
+        assert_eq!(job.location, "private");
+        assert!(
+            matches!(tasks.saved_result(&offer, "sender", None, identity.clone(), receipt.clone()), ReceiveResult::Saved { receipt: found } if found == receipt)
+        );
+        assert!(matches!(
+            tasks.saved_result(&offer, "other", None, identity, receipt),
+            ReceiveResult::Unknown
+        ));
+    }
+
+    #[test]
+    fn selection_admission_preserves_indices_and_retires_abandoned_items() {
+        let items: Vec<_> = ["a", "b", "c", "d", "A (2)"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| (format!("{i:032x}"), name.to_string()))
+            .collect();
+        let batch = ShareBatch::admit(items, |(id, name)| (id, name)).unwrap();
+        assert_eq!(batch.items().len(), 5);
+        let lanes = batch.into_lanes();
+        assert_eq!(lanes.len(), 4);
+        assert_eq!(lanes[0][1].0, 4);
+        let mut row = FileTaskStatus::new("0".into(), "send", "peer".into(), "a".into(), 0);
+        row.state = FileState::Paused;
+        assert!(!row.state.terminal());
+        row.retire_share_item(false);
+        assert!(row.state.terminal());
+    }
+
+    #[test]
+    fn clear_partial_is_available_only_to_the_unowned_paused_receive() {
+        let tasks = FileTasks::default();
+        let offer = offer();
+        begin(&tasks, &offer);
+        tasks.finish(&offer.id, &Err(FileError::Paused));
+        assert_eq!(
+            tasks.retained_actions(&offer.id),
+            [RetainedAction::ClearPartial]
+        );
+        let removal = tasks.begin_receive_removal(&offer.id, None).unwrap();
+        assert!(tasks.retained_actions(&offer.id).is_empty());
+        removal.finish();
+        assert!(tasks.retained_actions(&offer.id).is_empty());
+    }
+
+    #[test]
+    fn tree_inventory_requires_exact_coverage_and_identity() {
+        let inventory = || TreeInventory::new([("empty", 1), ("file", 2)]).unwrap();
+        let mut tree = inventory();
+        tree.observe(&"file", &2).unwrap();
+        assert_eq!(tree.finish(), Err(FileError::IntegrityMismatch));
+        assert!(inventory().observe(&"notes", &3).is_err());
+        assert!(inventory().observe(&"file", &3).is_err());
+        let mut tree = inventory();
+        tree.observe(&"file", &2).unwrap();
+        tree.observe(&"empty", &1).unwrap();
+        tree.finish().unwrap();
+    }
+
+    #[test]
+    fn staging_charges_each_file_and_rolls_back_partial_reservations() {
+        use miocube_types::host_ipc::MAX_STAGED_FILE_BYTES as LIMIT;
+        let owner = Arc::new(());
+        for (size, error) in [(LIMIT + 1, FileError::InvalidFile), (1, FileError::Busy)] {
+            let result = reserve_staging([LIMIT, size], |n| {
+                if n == LIMIT {
+                    Ok(owner.clone())
+                } else {
+                    Err(FileError::Busy)
+                }
+            });
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(Arc::strong_count(&owner), 1);
         }
     }
 
@@ -4071,6 +4712,7 @@ mod storage_tests {
                 bytes: offer.size,
                 resumed: 0,
                 commit_possible: true,
+                restart_required: false,
             },
             source: (),
         };
@@ -4229,7 +4871,7 @@ mod storage_tests {
     }
 
     #[tokio::test]
-    async fn receipt_journal_failure_defers_only_recoverable_publications() {
+    async fn receipt_journal_failure_always_defers_durable_publications() {
         use tokio::io::AsyncReadExt;
         #[derive(Clone)]
         struct LocalTransport;
@@ -4286,26 +4928,14 @@ mod storage_tests {
             let mut stream = FileStream::from_data(stream);
             let result =
                 run_receive(&mut stream, &mut partial, &tasks, &LocalTransport, false).await;
-            if journaled {
-                assert_eq!(result, Err(FileError::Paused));
-                assert!(partial.receipt.is_none());
-                discard_partial(&mut partial, &tasks, FileError::Cancelled).await;
-                let status = tasks.status_for(&offer.id).unwrap();
-                assert_eq!(status.state, FileState::Paused);
-                assert!(status.receipt.is_none());
-                drop(stream);
-                assert_eq!(reply.read(&mut [0]).await.unwrap(), 0);
-                continue;
-            }
-            assert_eq!(result, Ok(receipt.clone()));
-            assert_eq!(partial.receipt, Some(receipt.clone()));
-            let mut length = [0; 4];
-            reply.read_exact(&mut length).await.unwrap();
-            let mut encoded = vec![0; u32::from_be_bytes(length) as usize];
-            reply.read_exact(&mut encoded).await.unwrap();
-            assert!(
-                matches!(serde_json::from_slice::<Reply>(&encoded).unwrap(), Reply::Saved { receipt: saved } if saved == receipt)
-            );
+            assert_eq!(result, Err(FileError::Paused));
+            assert!(partial.receipt.is_none());
+            discard_partial(&mut partial, &tasks, FileError::Cancelled).await;
+            let status = tasks.status_for(&offer.id).unwrap();
+            assert_eq!(status.state, FileState::Paused);
+            assert!(status.receipt.is_none());
+            drop(stream);
+            assert_eq!(reply.read(&mut [0]).await.unwrap(), 0);
         }
     }
 

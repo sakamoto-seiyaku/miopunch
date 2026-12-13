@@ -68,6 +68,9 @@ impl StagingStatus {
 }
 
 pub(super) struct StagedSelection {
+    // Shared by the writer, IDataObject and every IStream clone. Released
+    // only after the final owner has attempted directory cleanup.
+    _reservations: Vec<crate::spool_file::SpoolReservation>,
     directory: PathBuf,
     status: Mutex<StagingStatus>,
     ready: Condvar,
@@ -78,6 +81,7 @@ pub(super) struct StagedSelection {
 impl StagedSelection {
     pub(super) fn receive(
         save: SaveDrop,
+        reservations: Vec<crate::spool_file::SpoolReservation>,
         lifetime: Arc<ApartmentLifetime>,
         cancel: CancellationToken,
         extraction: Arc<Extraction>,
@@ -90,6 +94,7 @@ impl StagedSelection {
         fs::create_dir(&directory)?;
         lifetime.note_activity();
         let staged = Arc::new(Self {
+            _reservations: reservations,
             directory,
             status: Mutex::new(StagingStatus::new(None)),
             ready: Condvar::new(),
@@ -578,6 +583,7 @@ mod tests {
         fs::write(root.join("ready.txt"), b"ready").unwrap();
         assert_eq!(staged_bytes(&root), Some(16));
         let staged = StagedSelection {
+            _reservations: Vec::new(),
             directory: root,
             status: Mutex::new(StagingStatus::new(None)),
             ready: Condvar::new(),
@@ -618,6 +624,7 @@ mod tests {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let staged = StagedSelection {
+            _reservations: Vec::new(),
             directory: root,
             status: Mutex::new(StagingStatus::new(None)),
             ready: Condvar::new(),
@@ -660,6 +667,7 @@ mod tests {
         fs::write(&outside, b"secret").unwrap();
 
         let staged = Arc::new(StagedSelection {
+            _reservations: Vec::new(),
             directory: root.clone(),
             status: Mutex::new(StagingStatus::new(Some(true))),
             ready: Condvar::new(),
@@ -670,14 +678,21 @@ mod tests {
             }),
         });
 
-        for bad in ["", "../outside.txt", r"nested\..\outside.txt", r"C:\Windows\win.ini"] {
+        for bad in [
+            "",
+            "../outside.txt",
+            r"nested\..\outside.txt",
+            r"C:\Windows\win.ini",
+        ] {
             let stream = staged.stream(bad, 16);
             let mut buf = [0u8; 16];
             let mut got = u32::MAX;
-            let hr = unsafe {
-                stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got))
-            };
-            assert_eq!(hr, STG_E_ACCESSDENIED, "path {bad:?} must preserve STG_E_ACCESSDENIED");
+            let hr =
+                unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)) };
+            assert_eq!(
+                hr, STG_E_ACCESSDENIED,
+                "path {bad:?} must preserve STG_E_ACCESSDENIED"
+            );
             assert_eq!(got, 0);
         }
 
@@ -685,9 +700,7 @@ mod tests {
         let valid = staged.stream(r"nested\ok.txt", 12);
         let mut buf = [0u8; 12];
         let mut got = 0u32;
-        let hr = unsafe {
-            valid.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got))
-        };
+        let hr = unsafe { valid.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)) };
         assert_eq!(hr, S_OK);
         assert_eq!(&buf[..got as usize], b"hello-staged");
         drop(valid);
@@ -734,6 +747,7 @@ mod tests {
         let (state, _exit_guard) = super::super::register_apartment(tid, &stopping);
 
         let staged = Arc::new(StagedSelection {
+            _reservations: Vec::new(),
             directory: root,
             status: Mutex::new(StagingStatus::new(Some(true))),
             ready: Condvar::new(),
@@ -749,14 +763,15 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let mut got = 0u32;
-        let hr = unsafe {
-            stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got))
-        };
+        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got)) };
         assert_eq!(hr, S_OK);
         assert_eq!(&buf[..got as usize], &payload);
 
         let after = state.last_progress_at();
-        assert!(after > before, "FileStream::Read must advance progress timestamp");
+        assert!(
+            after > before,
+            "FileStream::Read must advance progress timestamp"
+        );
         let since_progress = Instant::now().saturating_duration_since(after);
         assert!(!super::super::post_drop_timed_out(
             since_progress,

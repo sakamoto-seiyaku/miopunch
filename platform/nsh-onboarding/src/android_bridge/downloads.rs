@@ -222,9 +222,13 @@ impl DownloadExportState {
 
     fn unfinished_uri(&self) -> Option<&str> {
         match self {
-            Self::Reserved { pending_uri, .. } | Self::Copied { pending_uri, .. } => {
-                Some(pending_uri)
+            Self::Failed {
+                stage: Stage::Checkpoint,
+                pending_uri: Some(pending_uri),
+                ..
             }
+            | Self::Reserved { pending_uri, .. }
+            | Self::Copied { pending_uri, .. } => Some(pending_uri),
             _ => None,
         }
     }
@@ -259,7 +263,7 @@ impl Checkpoints {
         Ok(())
     }
 
-    fn load(&self) -> io::Result<ExportRecords> {
+    fn load(&self, sources: &mut BTreeMap<String, Value>) -> io::Result<ExportRecords> {
         fs::create_dir_all(&self.0)?;
         #[cfg(unix)]
         fs::File::open(self.0.parent().unwrap())?.sync_all()?;
@@ -270,13 +274,13 @@ impl Checkpoints {
             let id = entry.file_name().into_string().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Downloads task ID")
             })?;
-            let state = Self::read(&entry.path(), &id);
+            let state = Self::read(&entry.path(), &id, sources);
             records.insert(id, state);
         }
         Ok(records)
     }
 
-    fn read(dir: &Path, id: &str) -> State {
+    fn read(dir: &Path, id: &str, sources: &mut BTreeMap<String, Value>) -> State {
         let read = |name: &str| -> Option<Value> {
             let value: Value = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
             (value["id"] == id).then_some(value)
@@ -287,6 +291,7 @@ impl Checkpoints {
         if let Some(record) = read("state.json")
             && let Ok(state) = State::from_json(&record["export"])
             && record["export"] == state.to_json()
+            && valid_source(id, &record["source"])
         {
             let publication_uri = match &state {
                 State::Published { uri, .. } => Some(uri),
@@ -294,13 +299,14 @@ impl Checkpoints {
                 _ => None,
             };
             if last_confirmed_uri.is_none() || publication_uri == last_confirmed_uri.as_ref() {
+                sources.insert(id.to_owned(), record["source"].clone());
                 return state;
             }
         }
         State::PublicationUnknown { last_confirmed_uri }
     }
 
-    fn save(&self, id: &str, state: &State) -> io::Result<()> {
+    fn save(&self, id: &str, source: &Value, state: &State) -> io::Result<()> {
         if id.is_empty()
             || !id
                 .bytes()
@@ -329,7 +335,10 @@ impl Checkpoints {
         if let State::Published { uri, .. } = state {
             write("confirmed.json", json!({"id": id, "uri": uri}))?;
         }
-        write("state.json", json!({"id": id, "export": state.to_json()}))?;
+        write(
+            "state.json",
+            json!({"id": id, "source": source, "export": state.to_json()}),
+        )?;
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         Ok(())
@@ -417,19 +426,53 @@ pub(crate) fn snapshot(views: &ExportViews, tasks: &[FileTaskStatus]) -> ExportR
         .collect()
 }
 
-fn private_source(task: &FileTaskStatus, root: Option<&Path>) -> Result<PathBuf, String> {
-    let receipt = task.receipt.as_ref().expect("complete task receipt");
-    if receipt.size > i64::MAX as u64 {
+// Keep the full Saved identity, not just the visible row. A mismatched
+// checkpoint is never authority to publish a different receipt under this ID.
+fn valid_source(id: &str, source: &Value) -> bool {
+    #[cfg(feature = "host-runtime")]
+    if serde_json::from_value::<miocube_native::file_transfer::ReceivedFile<PathBuf>>(
+        source.clone(),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let identity = &source["identity"];
+    let offer = &identity["offer"];
+    let receipt = &source["receipt"];
+    offer["id"] == id
+        && receipt["id"] == id
+        && identity["attempts"].as_u64().is_some_and(|n| n > 0)
+        && identity["peer"].is_string()
+        && offer["name"].is_string()
+        && offer["tree_entries"].is_null()
+        && offer["sha256"].is_string()
+        && offer["sha256"] == receipt["sha256"]
+        && offer["size"].is_u64()
+        && offer["size"] == receipt["size"]
+        && receipt["saved_name"].is_string()
+        && source["location"].is_string()
+}
+
+fn private_source(source: &Value, root: Option<&Path>) -> Result<(PathBuf, u64), String> {
+    let receipt = &source["receipt"];
+    let bytes = receipt["size"].as_u64().ok_or("Missing receipt size")?;
+    if bytes > i64::MAX as u64 {
         return Err("Export size exceeds Android Long".into());
     }
+    let name = receipt["saved_name"]
+        .as_str()
+        .ok_or("Missing receipt name")?;
     #[cfg(feature = "host-runtime")]
-    if !miocube_native::file_transfer::is_basename(&receipt.saved_name) {
+    if !miocube_native::file_transfer::is_basename(name) {
         return Err("Invalid receipt file name".into());
     }
-    let path = task
-        .saved_receive_path()
-        .ok_or("Missing private receipt path")?;
-    if path.file_name().and_then(|s| s.to_str()) != Some(receipt.saved_name.as_str())
+    let path = Path::new(
+        source["location"]
+            .as_str()
+            .ok_or("Missing private receipt path")?,
+    );
+    if path.file_name().and_then(|s| s.to_str()) != Some(name)
         || !path
             .symlink_metadata()
             .map_err(|e| e.to_string())?
@@ -441,7 +484,7 @@ fn private_source(task: &FileTaskStatus, root: Option<&Path>) -> Result<PathBuf,
     if !root.is_some_and(|root| path.starts_with(root)) {
         return Err("Receipt path outside private files".into());
     }
-    Ok(path)
+    Ok((path, bytes))
 }
 
 pub(super) struct CopyJob {
@@ -456,6 +499,7 @@ pub(crate) struct ExportWorker<'a, F: Fn() -> u64 + ?Sized = dyn Fn() -> u64 + '
     private: Option<PathBuf>,
     views: ExportViews,
     records: ExportRecords,
+    sources: BTreeMap<String, Value>,
     copying: BTreeMap<String, String>,
     loaded: bool,
     reconciled: bool,
@@ -476,6 +520,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
             private: private.and_then(|path| path.canonicalize().ok()),
             views,
             records: BTreeMap::new(),
+            sources: BTreeMap::new(),
             copying: BTreeMap::new(),
             loaded: false,
             reconciled: false,
@@ -484,6 +529,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn poll(&mut self, store: &mut impl MediaStore, tasks: &[FileTaskStatus]) {
         let mut ready = Vec::new();
         self.schedule(store, tasks, &mut ready);
@@ -493,19 +539,99 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
         }
     }
 
-    pub(super) fn schedule(
+    #[cfg(test)]
+    fn schedule(
         &mut self,
         store: &mut impl MediaStore,
         tasks: &[FileTaskStatus],
         ready: &mut Vec<CopyJob>,
     ) {
-        let mut jobs: BTreeMap<_, _> = tasks
+        let mut incoming = BTreeMap::new();
+        for task in tasks.iter().filter(|task| is_download_task(task)) {
+            let receipt = task.receipt.as_ref().unwrap();
+            let source = json!({
+                "location": task.local_path,
+                "receipt": receipt,
+                "identity": {
+                    "peer": task.peer, "attempts": task.attempts,
+                    "offer": {"name": task.name, "id": task.id, "size": task.size, "sha256": receipt.sha256}
+                }
+            });
+            incoming.insert(task.id.clone(), source);
+        }
+        self.dispatch(store, tasks, incoming, |_| {}, ready);
+    }
+
+    #[cfg(all(feature = "host-runtime", target_os = "android"))]
+    pub(super) fn schedule_exports(
+        &mut self,
+        store: &mut impl MediaStore,
+        client: &miocube_native::native_client::NativeClient,
+        ready: &mut Vec<CopyJob>,
+    ) -> u64 {
+        let (revision, files) = client.pending_file_exports();
+        if self.shutdown.load(Ordering::Acquire) {
+            return revision;
+        }
+        let mut incoming = BTreeMap::new();
+        let mut unreadable = Vec::new();
+        for file in &files {
+            match serde_json::to_value(file) {
+                Ok(value) => {
+                    incoming.insert(file.identity.offer.id.clone(), value);
+                }
+                Err(error) => {
+                    // Without a reopenable location, retain the native Saved
+                    // owner. Do not acknowledge or reserve an unusable source.
+                    unreadable.push((
+                        file.identity.offer.id.clone(),
+                        State::Failed {
+                            stage: Stage::ReadSource,
+                            error: crate::sanitize_diagnostic_text(&error.to_string()),
+                            pending_uri: None,
+                            cleanup_attempted: false,
+                        },
+                    ));
+                }
+            }
+        }
+        let history = client.received_files().1;
+        self.dispatch(
+            store,
+            &history,
+            incoming,
+            |id| {
+                if let Some(file) = files.iter().find(|f| f.identity.offer.id == id)
+                    && let Err(error) = client.acknowledge_file_export(file)
+                {
+                    eprintln!("MioCube Downloads handoff: {error:?}");
+                }
+            },
+            ready,
+        );
+        let mut views = self.views.lock().unwrap();
+        for (id, failed) in unreadable {
+            views.entry(id).or_insert(failed);
+        }
+        revision
+    }
+
+    fn dispatch(
+        &mut self,
+        store: &mut impl MediaStore,
+        tasks: &[FileTaskStatus],
+        incoming: BTreeMap<String, Value>,
+        mut acknowledge: impl FnMut(&str),
+        ready: &mut Vec<CopyJob>,
+    ) {
+        let mut visible: std::collections::BTreeSet<_> = tasks
             .iter()
-            .filter(|task| is_download_task(task))
-            .map(|task| (task.id.clone(), Some(task)))
+            .filter(|t| is_download_task(t))
+            .map(|t| t.id.clone())
             .collect();
+        visible.extend(incoming.keys().cloned());
         if !self.loaded {
-            match self.checkpoints.load() {
+            match self.checkpoints.load(&mut self.sources) {
                 Ok(records) => {
                     self.views.lock().unwrap().clear();
                     self.records = records;
@@ -515,7 +641,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                     // A partial inventory proves neither absence nor orphanhood.
                     eprintln!("MioCube Downloads checkpoint inventory: {error}");
                     let mut views = self.views.lock().unwrap();
-                    for id in jobs.keys() {
+                    for id in &visible {
                         views.insert(
                             id.clone(),
                             State::PublicationUnknown {
@@ -528,13 +654,14 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
             }
         }
         self.records.retain(|id, state| {
-            if jobs.contains_key(id) || !matches!(state, State::Published { .. }) {
+            if visible.contains(id) || !matches!(state, State::Published { .. }) {
                 return true;
             }
             let active = self.checkpoints.0.join(id);
             active.try_exists().unwrap_or(true) && self.checkpoints.retire(id).is_err()
         });
-        for id in jobs.keys() {
+        self.sources.retain(|id, _| self.records.contains_key(id));
+        for id in &visible {
             if self.records.contains_key(id)
                 || id.is_empty()
                 || !id
@@ -545,7 +672,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
             }
             let dir = self.checkpoints.archive().join(id);
             if dir.try_exists().unwrap_or(true) {
-                let state = match Checkpoints::read(&dir, id) {
+                let state = match Checkpoints::read(&dir, id, &mut self.sources) {
                     state @ (State::Published { .. } | State::PublicationUnknown { .. }) => state,
                     _ => State::PublicationUnknown {
                         last_confirmed_uri: None,
@@ -554,12 +681,38 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 self.records.insert(id.clone(), state);
             }
         }
+        for (id, source) in incoming {
+            if !self.records.contains_key(&id) {
+                self.sources.insert(id.clone(), source.clone());
+                if !self.checkpoint(&id, State::PrivateReceived { retry: None }) {
+                    self.sources.remove(&id);
+                    continue;
+                }
+            }
+            if self.sources.get(&id) == Some(&source)
+                && valid_source(&id, &source)
+                && !matches!(self.records[&id], State::PublicationUnknown { .. })
+            {
+                acknowledge(&id);
+            } else if self
+                .sources
+                .get(&id)
+                .is_some_and(|previous| previous != &source)
+            {
+                self.records.insert(
+                    id,
+                    State::PublicationUnknown {
+                        last_confirmed_uri: None,
+                    },
+                );
+            }
+        }
         {
             let mut views = self.views.lock().unwrap();
-            views.retain(|id, _| jobs.contains_key(id));
-            for id in jobs.keys() {
+            views.retain(|id, _| visible.contains(id));
+            for id in &visible {
                 if let Some(record) = self.records.get(id) {
-                    views.entry(id.clone()).or_insert_with(|| record.clone());
+                    views.insert(id.clone(), record.clone());
                 }
             }
         }
@@ -569,14 +722,11 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 Err(error) => eprintln!("MioCube Downloads startup reconciliation: {error}"),
             }
         }
-        // Copied is self-contained, including when the transfer has disappeared.
-        for (id, state) in &self.records {
-            if state.unfinished_uri().is_some() {
-                jobs.entry(id.clone()).or_insert(None);
-            }
-        }
+        // History only controls presentation. All work, including a retry
+        // before the first URI, is enumerated from the export journal.
+        let jobs: Vec<_> = self.records.keys().cloned().collect();
         // Confirm durable copies first. No copy's data path holds this owner.
-        for id in jobs.keys() {
+        for id in &jobs {
             if self.shutdown.load(Ordering::Acquire) {
                 return;
             }
@@ -584,7 +734,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 self.confirm(store, id);
             }
         }
-        for (id, task) in jobs {
+        for id in jobs {
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -595,21 +745,11 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
             if self.copying.contains_key(&id) {
                 continue;
             }
-            match self.records.get(&id) {
-                Some(
-                    State::Published { .. }
-                    | State::PublicationUnknown { .. }
-                    | State::Failed { .. },
-                ) => continue,
-                Some(State::Copied { .. }) => continue,
-                Some(State::PrivateReceived { .. } | State::Reserved { .. }) => {
-                    self.prepare(store, &id, task, ready)
-                }
-                None => {
-                    if self.checkpoint(&id, State::PrivateReceived { retry: None }) {
-                        self.prepare(store, &id, task, ready);
-                    }
-                }
+            if matches!(
+                self.records[&id],
+                State::PrivateReceived { .. } | State::Reserved { .. }
+            ) {
+                self.prepare(store, &id, ready);
             }
         }
     }
@@ -645,7 +785,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
     }
 
     fn checkpoint(&mut self, id: &str, state: State) -> bool {
-        let result = self.checkpoints.save(id, &state);
+        let result = self.checkpoints.save(id, &self.sources[id], &state);
         let view = match &result {
             Ok(()) => {
                 self.records.insert(id.to_owned(), state.clone());
@@ -662,10 +802,17 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                     ));
                     self.records[id].clone()
                 } else {
-                    let failed = checkpoint_error(error);
-                    if !matches!(self.records.get(id), Some(State::Reserved { .. })) {
-                        self.records.insert(id.to_owned(), failed.clone());
+                    // Keep the durable Reserved for crash recovery, but fence
+                    // this owner from replaying a completed copy on every wake.
+                    let mut failed = checkpoint_error(error);
+                    if let State::Failed { pending_uri, .. } = &mut failed {
+                        *pending_uri = self
+                            .records
+                            .get(id)
+                            .and_then(State::unfinished_uri)
+                            .map(str::to_owned);
                     }
+                    self.records.insert(id.to_owned(), failed.clone());
                     failed
                 }
             }
@@ -674,13 +821,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
         result.is_ok()
     }
 
-    fn prepare(
-        &mut self,
-        store: &mut impl MediaStore,
-        id: &str,
-        task: Option<&FileTaskStatus>,
-        ready: &mut Vec<CopyJob>,
-    ) {
+    fn prepare(&mut self, store: &mut impl MediaStore, id: &str, ready: &mut Vec<CopyJob>) {
         let (reservation, retry) = match self.records.get(id).cloned() {
             Some(State::Reserved {
                 pending_uri,
@@ -693,13 +834,8 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
         if retry.as_ref().is_some_and(|r| r.waiting((self.now)())) {
             return;
         }
-        let source = task
-            .ok_or_else(|| "Private receipt is no longer available".to_owned())
-            .and_then(|task| {
-                let path = private_source(task, self.private.as_deref())?;
-                Ok((task, path))
-            });
-        let (task, path) = match source {
+        let source = &self.sources[id];
+        let (path, bytes) = match private_source(source, self.private.as_deref()) {
             Ok(source) => source,
             Err(error) => {
                 self.fail_before_publish(
@@ -712,10 +848,12 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 return;
             }
         };
-        let bytes = task.receipt.as_ref().expect("complete task receipt").size;
+        let name = source["identity"]["offer"]["name"]
+            .as_str()
+            .expect("validated offer");
         let (pending_uri, _) = match reservation {
             Some(pair) => pair,
-            None => match store.reserve(id, &task.name) {
+            None => match store.reserve(id, name) {
                 Ok((uri, name)) => {
                     if !self.checkpoint(
                         id,
@@ -765,7 +903,6 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
     pub(super) fn retry_delay(&self) -> Option<u64> {
         let now = (self.now)();
         let mut delay = (!self.reconciled).then_some(2);
-        let visible = self.views.lock().unwrap();
         for (id, state) in &self.records {
             if self.copying.contains_key(id)
                 || (self.copying.len() >= 64 && !matches!(state, State::Copied { .. }))
@@ -773,7 +910,7 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 continue;
             }
             let retry = match state {
-                State::PrivateReceived { retry } if visible.contains_key(id) => retry,
+                State::PrivateReceived { retry } => retry,
                 State::Reserved { retry, .. } => retry,
                 State::Copied { confirmation, .. } => confirmation,
                 _ => continue,
@@ -1082,6 +1219,94 @@ pub(crate) mod tests {
                 self.pending.remove(uri);
             }
         }
+    }
+
+    #[test]
+    fn pre_reservation_retries_survive_eviction_and_reopen() {
+        for missing in [false, true] {
+            let profile = Profile::new();
+            let original = profile.task("first");
+            let mut store = ScriptedStore {
+                reserve_error: Some(PreparationError::Transient("busy".into())),
+                ..Default::default()
+            };
+            let stop = AtomicBool::new(false);
+            let mut worker = ExportWorker::new(
+                &profile.0,
+                Some(&profile.0),
+                Default::default(),
+                &stop,
+                &|| 100,
+            );
+            worker.poll(&mut store, std::slice::from_ref(&original));
+            let others: Vec<_> = (0..64)
+                .map(|id| profile.task(&format!("other{id}")))
+                .collect();
+            worker.poll(&mut store, &others);
+            assert_eq!(worker.retry_delay(), Some(2));
+            drop(worker);
+            if missing {
+                fs::remove_file(original.saved_receive_path().unwrap()).unwrap();
+            }
+            let mut worker = ExportWorker::new(
+                &profile.0,
+                Some(&profile.0),
+                Default::default(),
+                &stop,
+                &|| 102,
+            );
+            worker.poll(&mut store, &[]);
+            if missing {
+                assert!(matches!(
+                    worker.records["first"],
+                    State::Failed {
+                        stage: Stage::ReadSource,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(worker.records["first"], State::Published { .. }));
+            }
+            worker.poll(&mut store, &[]);
+            assert_eq!(store.public.len(), if missing { 64 } else { 65 });
+            assert_eq!(store.copies, store.public.len());
+        }
+    }
+
+    #[test]
+    fn copied_checkpoint_failure_blocks_dispatch_until_reopen() {
+        let profile = Profile::new();
+        let tasks = [profile.task("a"), profile.task("b")];
+        let mut store = ScriptedStore::default();
+        let stop = AtomicBool::new(false);
+        let views = ExportViews::default();
+        let mut worker =
+            ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &stop, &|| 100);
+        let mut jobs = vec![];
+        worker.schedule(&mut store, &tasks[..1], &mut jobs);
+        let job = jobs.pop().unwrap();
+        let fault = profile.checkpoint("a").with_file_name("checkpoint.tmp");
+        fs::create_dir(&fault).unwrap();
+        let result = store.copy(&job.uri, &job.path, job.bytes);
+        worker.complete(&mut store, job, result);
+        for _ in 0..3 {
+            worker.poll(&mut store, &tasks);
+        }
+        assert!(matches!(
+            snapshot(&views, &tasks)["a"],
+            State::Failed {
+                stage: Stage::Checkpoint,
+                ..
+            }
+        ));
+        assert_eq!((store.copies, store.public.len()), (2, 1));
+        assert!(!store.probes.iter().any(|u| u == FIRST_URI));
+        drop(worker);
+        fs::remove_dir(fault).unwrap();
+        ExportWorker::new(&profile.0, Some(&profile.0), views, &stop, &|| 101)
+            .poll(&mut store, &[]);
+        assert_eq!(store.public[FIRST_URI], CONTENT);
+        assert_eq!((store.reservations, store.copies), (2, 3));
     }
 
     #[test]

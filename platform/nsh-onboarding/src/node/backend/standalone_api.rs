@@ -22,7 +22,7 @@ use miocube_native::{
 #[cfg(any(windows, test))]
 use miocube_types::host_ipc::{
     FileTaskStatusDto, LocalApiErrorCode as Code, LocalApiRequest as Request,
-    LocalApiResponse as Response, LocalApiStage as ApiStage,
+    LocalApiResponse as Response, LocalApiStage as ApiStage, NodeRunId,
 };
 #[cfg(not(target_os = "android"))]
 use miocube_types::virtual_network::VirtualNetworkStatusDto;
@@ -87,6 +87,13 @@ pub(super) async fn perform_virtual_network(
                 .transpose()
                 .map_err(|_| "IPv6 地址格式无效。")?;
             Box::pin(client.claim_virtual_network_conflict_ip(ipv4, ipv6)).await?;
+        }
+        #[cfg(target_os = "android")]
+        Action::ReconfirmSubnetRoute {
+            selection,
+            offer_id,
+        } => {
+            Box::pin(client.reconfirm_selected_subnet(selection, offer_id)).await?;
         }
         Action::AdvertiseSubnetRoute {
             #[cfg(target_os = "android")]
@@ -195,7 +202,7 @@ pub(in super::super) struct StandaloneHost {
     view: Arc<Mutex<Snapshot>>,
     // Only the controller owns the published client. Requests can borrow a
     // generation, with a token that is revoked before its runtime retires.
-    live: Mutex<Option<(Weak<NativeClient>, CancellationToken)>>,
+    live: Mutex<Option<(Weak<NativeClient>, NodeRunId, CancellationToken)>>,
 }
 
 #[cfg(any(windows, test))]
@@ -213,17 +220,17 @@ enum Operation {
 
 #[cfg(any(windows, test))]
 impl StandaloneHost {
-    pub(super) fn publish(&self, client: &Arc<NativeClient>) {
-        let previous = self
-            .live
-            .lock()
-            .unwrap()
-            .replace((Arc::downgrade(client), CancellationToken::new()));
+    pub(super) fn publish(&self, client: &Arc<NativeClient>, run_id: NodeRunId) {
+        let previous = self.live.lock().unwrap().replace((
+            Arc::downgrade(client),
+            run_id,
+            CancellationToken::new(),
+        ));
         debug_assert!(previous.is_none(), "retire before replacing the client");
     }
 
     pub(super) fn unpublish(&self) {
-        if let Some((_, cancel)) = self.live.lock().unwrap().take() {
+        if let Some((_, _, cancel)) = self.live.lock().unwrap().take() {
             cancel.cancel();
         }
     }
@@ -250,10 +257,11 @@ impl StandaloneHost {
 impl LocalApiHostHooks for StandaloneHost {
     fn node(&self) -> LocalApiHostNode {
         let live = self.live.lock().unwrap();
-        if let Some((client, cancel)) = live.as_ref()
+        if let Some((client, run_id, cancel)) = live.as_ref()
             && let Some(client) = client.upgrade()
         {
             return LocalApiHostNode::Running(LocalApiLiveClient {
+                run_id: *run_id,
                 client,
                 cancel: cancel.clone(),
             });
@@ -287,6 +295,9 @@ impl LocalApiHostHooks for StandaloneHost {
             LocalApiFileOperation::Cancel(task) => Request::FileCancel {
                 task_id: task.to_owned(),
             },
+            LocalApiFileOperation::Abandon(task) => Request::FileAbandon {
+                task_id: task.to_owned(),
+            },
             LocalApiFileOperation::Resume(task) => Request::FileResume {
                 task_id: task.to_owned(),
             },
@@ -313,7 +324,7 @@ impl Controller {
             live: Mutex::default(),
         });
         if let Some(client) = &self.client {
-            host.publish(client);
+            host.publish(client, self.run_id.expect("installed standalone node"));
         }
         self.standalone_host = Some(host.clone());
         (host, incoming)
@@ -448,6 +459,10 @@ impl Controller {
             }
             Request::FileCancel { task_id } => {
                 file_decision(self.local_api_client()?.cancel_file(task_id))
+            }
+            Request::FileAbandon { task_id } => {
+                super::host_features::abandon_file(self.local_api_client()?, task_id)
+                    .map_err(Response::from)
             }
             Request::FileResume { task_id } => {
                 self.local_api_client()?
@@ -761,7 +776,7 @@ mod tests {
                 let response = companion.poll.wait().await;
                 assert!(matches!(
                     &response,
-                    Ok((UserControlResponse::UiSnapshot { snapshot }, None))
+                    Ok((UserControlResponse::UiSnapshot { snapshot }, None, _))
                         if snapshot.stage == ServiceNodeStage::Guest(phase)
                 ));
                 companion.finish_poll(response).await;
@@ -891,6 +906,12 @@ mod tests {
             panic!("no CLI client")
         };
         let identity = first.client.address().id;
+        assert_eq!(node.run_id, Some(first.run_id));
+        let Response::Status { snapshot } = api.handle_request(&admin(), Request::Status).await
+        else {
+            panic!("expected running status")
+        };
+        assert_eq!(snapshot.run_id, Some(first.run_id));
         let cursor = first.client.state_snapshot().await.unwrap().cursor;
         assert!(Arc::ptr_eq(node.client.as_ref().unwrap(), &first.client));
 
@@ -922,6 +943,7 @@ mod tests {
             panic!("expected CLI status")
         };
         assert_eq!(snapshot.stage, ApiStage::Down);
+        assert!(snapshot.run_id.is_none());
 
         assert!(matches!(
             dispatch(&mut node, &api, &mut calls, Request::Up).await,
@@ -932,6 +954,8 @@ mod tests {
         };
         assert!(!Arc::ptr_eq(&first.client, &second.client));
         assert_eq!(second.client.address().id, identity);
+        assert_ne!(second.run_id, first.run_id);
+        assert_eq!(node.run_id, Some(second.run_id));
         assert!(!second.cancel.is_cancelled());
         assert!(Arc::ptr_eq(node.client.as_ref().unwrap(), &second.client));
         assert_eq!(node.state.lock().unwrap().stage, Stage::Ready);
@@ -994,6 +1018,26 @@ mod tests {
         assert!(
             receipt.take().is_none(),
             "clear also invalidates older snapshot clones"
+        );
+
+        node.refresh().await;
+        let result = node.features.wait().await;
+        node.finish_feature(result);
+        assert_eq!(
+            node.state.lock().unwrap().precodes.as_ref().unwrap()[0].id,
+            receipt.id
+        );
+        node.perform(Action::RevokePrecode { id: receipt.id })
+            .await
+            .unwrap();
+        assert!(node.state.lock().unwrap().precodes.is_none());
+        node.refresh().await;
+        let result = node.features.wait().await;
+        node.finish_feature(result);
+        let rows = node.state.lock().unwrap().precodes.clone().unwrap();
+        assert_eq!(
+            rows[0].state,
+            miocube_types::host_ipc::PrecodeState::Revoked
         );
 
         node.close().await.unwrap();

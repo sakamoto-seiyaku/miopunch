@@ -212,26 +212,16 @@ def build_native(native, release, copy):
         env.update(CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang),
                    CC_aarch64_linux_android=str(clang), AR_aarch64_linux_android=str(native["ar"]))
         manifest = ROOT / "platform/nsh-onboarding/Cargo.toml"
-        summary = run(sys.executable, ROOT / "scripts/cargo_cache.py", "run", "--",
-                      "rustc", "--locked", "--offline", "--manifest-path", manifest,
-                      "--target", TARGET, "--lib", "--crate-type=cdylib",
-                      *(("--release",) if release else ()),
-                      "--", "-C", f"link-arg=-Wl,-z,max-page-size={android_package.PAGE_SIZE}",
-                      env=env, stdout=subprocess.PIPE, text=True).stdout
-        print(summary.rstrip(), flush=True)
-        receipt = Path(json.loads(summary)["receipt"])
-        artifacts = set()
-        with receipt.with_name("cargo.jsonl").open() as messages:
-            for line in messages:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if record.get("reason") == "compiler-artifact" and record["target"]["name"] == "miocube_onboarding":
-                    artifacts.update(Path(path) for path in record["filenames"] if path.endswith(".so"))
-        if len(artifacts) != 1:
-            raise ValueError(f"Cargo did not emit exactly one MioCube cdylib; see {receipt}")
-        run(native["strip"], "--strip-debug", "-o", copy, artifacts.pop())
+        # Both paths live inside the caller's active run and temporary
+        # deployment directory. Never strip the immutable pin in place.
+        pinned = copy.with_name("unstripped.so")
+        run(sys.executable, ROOT / "scripts/cargo_cache.py", "run",
+            "--pin-cdylib", "miocube_onboarding", pinned, "--",
+            "rustc", "--locked", "--offline", "--manifest-path", manifest,
+            "--target", TARGET, "--lib", "--crate-type=cdylib",
+            *(("--release",) if release else ()),
+            "--", "-C", f"link-arg=-Wl,-z,max-page-size={android_package.PAGE_SIZE}", env=env)
+        run(native["strip"], "--strip-debug", "-o", copy, pinned)
 
 
 def build(args, tools, out):
@@ -293,8 +283,7 @@ def main():
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         out = ARTIFACTS / "runs" / f"android-apk-{stamp}"
         with ExitStack() as active:
-            pin_artifact.create_artifact_directory(out, active)
-            pin_artifact.prune_runs()
+            pin_artifact.create_artifact_directory(out, active, store=ARTIFACTS)
             if pin_artifact.artifact_bytes(ARTIFACTS) >= 6 * 1024**3:
                 raise ValueError("The shared .artifacts store already meets or exceeds its 6 GiB limit")
             build(args, tools, out)

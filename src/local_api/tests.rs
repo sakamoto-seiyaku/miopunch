@@ -43,6 +43,25 @@ pub(crate) async fn join_invitation() -> crate::native_client::ClientInvitation 
     .unwrap()
 }
 
+#[tokio::test]
+async fn portable_invitation_is_the_join_credential_not_a_launcher_alias() {
+    let invitation = join_invitation().await;
+    let text = invitation.text().unwrap();
+    let join = |text: String, precode| Request::Join {
+        credential: text.into(),
+        precode,
+        alias: None,
+    };
+    let parsed = LocalApiInitialization::parse(&join(text.clone(), false)).unwrap();
+    assert_eq!(
+        parsed.invitation.unwrap().encode().unwrap(),
+        invitation.encode().unwrap()
+    );
+    assert!(LocalApiInitialization::parse(&join(text.clone(), true)).is_err());
+    let launcher = text.replacen("miocube://", "miocube-onboarding://", 1);
+    assert!(LocalApiInitialization::parse(&join(launcher, false)).is_err());
+}
+
 pub(crate) async fn onboarding_requests() -> [Request; 2] {
     [
         Request::Init {
@@ -282,7 +301,11 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
             Response::Ok
         ));
     }
-    status(&mut client, Stage::Down).await;
+    let suspended = status(&mut client, Stage::Down).await;
+    assert_eq!(
+        suspended.configuration_identity().unwrap(),
+        LocalApiNodeIdentity::RequiresOfflineRead
+    );
     assert!(matches!(
         connect_and_call(&mut client, Request::Up).await.unwrap(),
         Response::Ok
@@ -666,6 +689,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"file_reject","task_id":"x"}"#,
         r#"{"op":"file_cancel","task_id":"x"}"#,
         r#"{"op":"file_resume","task_id":"x"}"#,
+        r#"{"op":"file_abandon","task_id":"x"}"#,
         r#"{"op":"stream_resize","stream_id":1,"cols":80,"rows":24}"#,
         r#"{"op":"stream_close","stream_id":1}"#,
     ];
@@ -685,6 +709,8 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"leave_network","confirm":false}"#,
         r#"{"op":"reapply_after_removal"}"#,
         r#"{"op":"admin_action","action":{"kind":"custody_status"}}"#,
+        r#"{"op":"admin_action","action":{"kind":"replacement_status"}}"#,
+        r#"{"op":"admin_action","action":{"kind":"finalize_replacement","receipt":"invalid"}}"#,
         r#"{"op":"links","peer":"a","throughput":true}"#,
     ];
     let tier = Arc::new(AtomicUsize::new(0));
@@ -727,6 +753,159 @@ async fn per_request_authentication_and_privilege_boundaries() {
     );
     drop(client);
     finish(task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paused_source_requires_its_qualified_receipt_even_after_restart() -> Result<(), ClientError>
+{
+    use crate::native_pairing::test_delivery::{issuer, local_resources};
+    use LocalApiAdminAction as Action;
+    use LocalApiReplacementStatus as Status;
+
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("source");
+    let source = issuer(&profile).await?;
+    let invitation = source
+        .issue_precode(crate::service_policy::now() + 300, Some(1))
+        .await?;
+    let peer = NativeClient::join_with_resources(
+        temp.path().join("peer"),
+        &invitation,
+        Ipv4Addr::LOCALHOST,
+        local_resources(),
+    )
+    .await?;
+    assert_eq!(
+        peer.request_admission(&invitation).await?,
+        AdmissionStage::Complete
+    );
+    let path = temp.path().join("backup");
+    let passphrase = "test-passphrase";
+    source.prepare_node_replacement(&path, passphrase).await?;
+    let stopped =
+        || LocalApiServer::new_down(profile.clone(), None, local_frame::LeaseRegistry::new());
+    let request = |action| Request::AdminAction { action };
+    let inspect = async |server: &LocalApiServer| {
+        let reply = server
+            .handle_request(&context(Admin), request(Action::ReplacementStatus))
+            .await;
+        let Response::AdminAction {
+            result: LocalApiAdminResult::ReplacementStatus { replacement },
+        } = reply
+        else {
+            panic!("expected replacement status: {reply:?}")
+        };
+        replacement
+    };
+    let server = stopped();
+    let Status::SourcePaused { package_id } = inspect(&server).await else {
+        panic!("source was not paused")
+    };
+    for (action, expected) in [
+        (
+            Action::AbortReplacement {
+                package_id,
+                target_not_activated: false,
+            },
+            Code::ConfirmationRequired,
+        ),
+        (
+            Action::AbortReplacement {
+                package_id: DigestId::from_bytes([0; 32]),
+                target_not_activated: true,
+            },
+            Code::Conflict,
+        ),
+        (
+            Action::FinalizeReplacement {
+                receipt: "malformed".to_owned().into(),
+            },
+            Code::InvalidArgument,
+        ),
+    ] {
+        assert!(matches!(
+            server.handle_request(&context(Admin), request(action)).await,
+            Response::Error { code, .. } if code == expected
+        ));
+    }
+    assert!(profile.join("node.key").is_file());
+    assert!(!profile.join("replacement.retired").exists());
+    let destination = temp.path().join("target");
+    let target = Arc::new(
+        NativeClient::restore_node_replacement_from(
+            &path,
+            &destination,
+            Ipv4Addr::LOCALHOST,
+            passphrase,
+        )
+        .await?,
+    );
+    let restored = LocalApiServer::new_unconfigured(
+        destination.clone(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    // Supply the actual peer explicitly so the test controls when qualification occurs.
+    restored.state.write().await.node = Node::Running(restored.generation(target.clone()));
+    assert!(
+        matches!(inspect(&restored).await, Status::TargetQualifying { package_id: id } if id == package_id)
+    );
+    target.complete_node_replacement(peer.address()).await?;
+    let Status::TargetReady { receipt, .. } = inspect(&restored).await else {
+        panic!("no verified receipt")
+    };
+    restored.shutdown().await;
+    drop(target);
+    let reopened = LocalApiServer::new_with_client(
+        Arc::new(NativeClient::open(&destination, Ipv4Addr::LOCALHOST).await?),
+        destination,
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let Status::TargetReady { receipt: saved, .. } = inspect(&reopened).await else {
+        panic!("receipt missing after restart")
+    };
+    assert_eq!(saved.as_str(), receipt.as_str());
+    let mut invalid: crate::node_backup::ReplacementReceipt = serde_json::from_str(&saved)?;
+    invalid.signature[0] ^= 1;
+    assert!(matches!(
+        server
+            .handle_request(
+                &context(Admin),
+                request(Action::FinalizeReplacement {
+                    receipt: serde_json::to_string(&invalid)?.into(),
+                })
+            )
+            .await,
+        Response::Error {
+            code: Code::Conflict,
+            ..
+        }
+    ));
+    assert!(profile.join("node.key").is_file());
+    for source in [server, stopped()] {
+        let reply = source
+            .handle_request(
+                &context(Admin),
+                request(Action::FinalizeReplacement {
+                    receipt: saved.clone(),
+                }),
+            )
+            .await;
+        assert!(matches!(reply, Response::AdminAction {
+            result: LocalApiAdminResult::ReplacementStatus {
+                replacement: Status::SourceRetired { package_id: id }
+            }
+        } if id == package_id));
+        assert!(profile.join("replacement.retired").is_file());
+        assert!(!profile.join("node.key").exists());
+    }
+    reopened.shutdown().await;
+    peer.close().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1031,6 +1210,88 @@ async fn uds_pair_cancel_distinguishes_unpublished_and_saved_before_ack() -> Res
 }
 
 #[tokio::test]
+async fn pairing_retry_and_reapplication_stay_on_the_original_run() -> Result<(), ClientError> {
+    use crate::native_pairing::test_delivery::{
+        BlockedDelivery, EXTRA_HINT, LocalReceiver, issuer,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
+    let node = tmp.path().join("node");
+    let _receiver = LocalReceiver::new(node.clone());
+    let server = Arc::new(LocalApiServer::new_unconfigured(
+        tmp.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut pipe, worker) = connect(server.clone(), |_| Ok(context(Admin)));
+    let Response::PairingStarted { pairing_text } =
+        connect_and_call(&mut pipe, Request::PairStart { alias: None }).await?
+    else {
+        panic!("expected pairing")
+    };
+    let info = crate::invitation_pairing::PairingInfo::decode(pairing_text.as_bytes())?;
+    let delivery = BlockedDelivery::publish(&issuer, &pairing_text).await?;
+    let applicant = delivery.node;
+    let original = fs::read(node.join("client.invitation"))?;
+    drop(delivery); // Drop the pre-SAVE barrier without closing the listener.
+    EXTRA_HINT
+        .scope("192.0.2.1:4444".parse()?, async {
+            assert_ne!(issuer.invitation().await?.encode()?, original);
+            issuer.deliver_pairing(&info).await
+        })
+        .await?;
+    assert_eq!(fs::read(node.join("client.invitation"))?, original);
+    let first = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let Response::Status { snapshot } =
+                connect_and_call(&mut pipe, Request::Status).await.unwrap()
+            else {
+                panic!("expected status")
+            };
+            if snapshot.stage == Stage::WaitingApproval {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert_eq!(first.node_id, Some(applicant));
+    let old = issuer.requests().await?.remove(0);
+    issuer.reject(&old).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let reply = connect_and_call(&mut pipe, Request::Status).await.unwrap();
+            if matches!(reply, Response::Status { snapshot } if snapshot.stage == Stage::Rejected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert!(issuer.requests().await?.is_empty());
+    // Simulate the HostControl path, which only commits a fresh attempt.
+    server
+        .active()
+        .await?
+        .client
+        .new_saved_manual_attempt()
+        .await?;
+    assert_pairing_resumed(&mut pipe, applicant, &issuer).await;
+    assert_ne!(issuer.requests().await?[0].request_id, old.request_id);
+    assert_eq!(
+        status(&mut pipe, Stage::WaitingApproval).await.run_id,
+        first.run_id
+    );
+    drop(pipe);
+    finish(worker).await;
+    server.shutdown().await;
+    Arc::try_unwrap(issuer).ok().unwrap().close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_receipt_cannot_take_a_successor_and_failed_open_stays_down()
 -> Result<(), ClientError> {
     use crate::native_pairing::test_delivery::{
@@ -1142,6 +1403,11 @@ async fn cold_start_down_up_and_recovery_persistence() {
     ));
     let running = status(&mut client, Stage::Running).await;
     assert_eq!(running.alias.as_deref(), Some("Living room"));
+    assert!(running.run_id.is_some());
+    assert_eq!(
+        status(&mut client, Stage::Running).await.run_id,
+        running.run_id
+    );
     assert_eq!(
         running.pending_actions,
         [LocalApiPendingAction::RecoveryCardExport]
@@ -1254,9 +1520,12 @@ async fn cold_start_down_up_and_recovery_persistence() {
         connect_and_call(&mut client, Request::Down).await.unwrap(),
         Response::Ok
     ));
+    let paused = status(&mut client, Stage::Down).await;
+    assert_eq!(paused.node_id, running.node_id);
+    assert_eq!(paused.run_id, None);
     assert_eq!(
-        status(&mut client, Stage::Down).await.node_id,
-        running.node_id
+        paused.configuration_identity().unwrap(),
+        LocalApiNodeIdentity::Configured(running.node_id.unwrap())
     );
     assert!(matches!(
         connect_and_call(&mut client, Request::Up).await.unwrap(),
@@ -1266,6 +1535,8 @@ async fn cold_start_down_up_and_recovery_persistence() {
     assert!(running.node_id.is_some());
     assert_eq!(reopened.node_id, running.node_id);
     assert_eq!(reopened.network_id, running.network_id);
+    assert!(reopened.run_id.is_some());
+    assert_ne!(reopened.run_id, running.run_id);
     assert!(reopened.pending_actions.is_empty());
 
     drop(client);
@@ -1522,6 +1793,9 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     assert!(!saved.supported && saved.enabled);
     assert_eq!(saved.active, Some(false));
     assert_eq!(saved.peer_rules.get(&peer), Some(&true));
+    let eligible = row(&client, &dir, SessionKind::X11).await;
+    assert!(eligible.supported && eligible.enabled);
+    assert_eq!(eligible.active, Some(false));
     assert!(client.restore_desktop_stream_host(host()).await.unwrap());
     let active = row(&client, &dir, SessionKind::Headless).await;
     assert!(active.supported && active.enabled);
@@ -1533,6 +1807,10 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     let off = row(&client, &dir, SessionKind::X11).await;
     assert!(off.supported && !off.enabled);
     assert_eq!(off.active, Some(false));
+    let detached = row(&client, &dir, SessionKind::Headless).await;
+    assert!(detached.supported && !detached.enabled);
+    assert_eq!(detached.active, Some(false));
+    assert_eq!(detached.peer_rules.get(&peer), Some(&true));
     client.close().await.unwrap();
 }
 
@@ -1584,6 +1862,8 @@ async fn serve_remote_target_lifecycle_and_diagnostics_over_duplex() {
     assert_eq!(
         entries,
         vec![LocalApiServeEntryDto {
+            enabled: true,
+            master_enabled: false,
             target: target.clone(),
             label: Some("demo".to_owned()),
             allowed_peers: vec![peer],
@@ -1780,6 +2060,14 @@ async fn serve_restart_keeps_only_committed_rules_and_master_switches() {
     fs::remove_dir(&path).unwrap();
     assert!(native.serve_whitelist().rules().is_empty());
 
+    // Adding a target does not turn its protocol on. Both masters must be
+    // on before exercising the post-commit failures and explicit shutdown.
+    for protocol in [
+        crate::forwarding::Protocol::Tcp,
+        crate::forwarding::Protocol::Udp,
+    ] {
+        native.set_forwarding_master(protocol, true).await.unwrap();
+    }
     // The directory flush follows rename; the rule must survive that failure.
     #[cfg(unix)]
     let sync = crate::native_files::faults::Fault::DirectorySync.inject(&node_dir);
@@ -1909,6 +2197,7 @@ async fn assert_serve_configuration(
         panic!("expected all three Serve rules");
     };
     assert!(tcp.enabled && !disabled.enabled && udp.enabled);
+    assert!(tcp.master_enabled && disabled.master_enabled && !udp.master_enabled);
     assert!(
         features
             .serve_rules
@@ -1958,6 +2247,10 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
         .await
         .unwrap();
     assert!(!native.files_enabled());
+    native
+        .set_forwarding_master(Protocol::Tcp, true)
+        .await
+        .unwrap();
     native
         .set_forwarding_master(Protocol::Udp, false)
         .await
@@ -2437,6 +2730,41 @@ async fn peer_and_acl_capabilities_wait_for_the_rejoined_provider() -> Result<()
         check(&server, &observer, id, Some((fresh, enabled)), permission).await;
         previous = Some(fresh);
     }
+    let read = async || {
+        commands::query_remote_acl(&observer)
+            .await
+            .unwrap()
+            .services
+            .into_iter()
+            .find(|row| {
+                row.provider.as_bytes() == id.as_bytes() && row.service == AclService::DesktopInput
+            })
+            .unwrap()
+    };
+    let original = read().await;
+    let changed = provider
+        .set_service_rule(
+            id,
+            DesktopInput,
+            original.saved_revision.map(crate::protocol_types::digest),
+            ServiceRule::default(),
+        )
+        .await?;
+    observer.sync_services(provider.address()).await?;
+    let node = profile.path().join("node");
+    assert!(matches!(
+        host_features::call(observer.clone(), &node, original.edit(true)).await,
+        Err(Failure(Code::Conflict, _))
+    ));
+    let fresh = read().await;
+    assert_eq!(
+        fresh.saved_revision,
+        Some(DigestId::from_bytes(*changed.as_bytes()))
+    );
+    assert!(!fresh.allowed);
+    host_features::call(observer.clone(), &node, fresh.edit(true)).await?;
+    assert!(read().await.allowed);
+
     provider.close().await?;
     server.shutdown().await;
     Ok(())
@@ -2998,8 +3326,13 @@ impl LocalApiHostHooks for FileHost {
         unreachable!("the fixture only exposes file streams")
     }
 
-    fn files<'a>(&'a self, _: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a> {
-        unreachable!("the fixture only exposes file streams")
+    fn files<'a>(&'a self, operation: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a> {
+        Box::pin(async move {
+            let LocalApiFileOperation::Abandon(id) = operation else {
+                panic!("unexpected file request")
+            };
+            host_features::abandon_file(&self.live.client, id).unwrap_or_else(Response::from)
+        })
     }
 
     fn stage_cli_receive_into<'a>(
@@ -3123,6 +3456,7 @@ async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
     )
     .with_host_hooks(Arc::new(FileHost {
         live: Active {
+            run_id: NodeRunId(rand::random()),
             client: sender.clone(),
             cancel: CancellationToken::new(),
         },
@@ -3256,7 +3590,36 @@ async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
                 let other = reserve(SIZE).unwrap();
                 full();
                 if name == "abandon" {
-                    sender.abandon_file(&task_id).unwrap();
+                    receiver.clear_file_partial(&task_id).await.unwrap();
+                    sender.continue_file(&task_id).await.unwrap();
+                    assert_eq!(wait(&task_id).await, FileState::Paused);
+                    let status = sender.runtime().files.tasks.status_for(&task_id).unwrap();
+                    assert_eq!(
+                        status.error,
+                        Some(crate::file_transfer::FileError::RestartRequired)
+                    );
+                    // Confirmation releases the source even before the record is forgotten.
+                    let free = reserve(SIZE).unwrap();
+                    full();
+                    let forget = || Request::FileAbandon {
+                        task_id: task_id.clone(),
+                    };
+                    let (mut control, worker) =
+                        connect(server.clone(), |_| Ok(windows_operator_context()));
+                    assert!(matches!(
+                        connect_and_call(&mut control, forget()).await.unwrap(),
+                        Response::Ok
+                    ));
+                    assert!(matches!(
+                        connect_and_call(&mut control, forget()).await.unwrap(),
+                        Response::Error {
+                            code: Code::NotFound,
+                            ..
+                        }
+                    ));
+                    assert!(sender.runtime().files.tasks.status_for(&task_id).is_none());
+                    drop((free, control));
+                    finish(worker).await;
                 } else {
                     let replacement = dir.join("replacement");
                     fs::write(&replacement, vec![0; bytes.len()]).unwrap();
@@ -3304,6 +3667,7 @@ async fn managed_downloads_require_a_verified_companion_receipt() {
     let (native, peer) = native_fixture(profile.path()).await;
     let host = Arc::new(FileHost {
         live: Active {
+            run_id: NodeRunId(rand::random()),
             client: native.clone(),
             cancel: CancellationToken::new(),
         },
@@ -3523,7 +3887,25 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     };
     let server = serve(client.clone());
     let initial = host_features::read_host_features(&client, &node_dir, false, false).await;
-    assert!(initial.precodes.as_ref().unwrap().is_empty());
+    async fn inventory_page(client: &NativeClient) -> ApiResult<PrecodePage> {
+        let run_id = NodeRunId([1; 16]);
+        let query = PrecodeQuery {
+            run_id,
+            cursor: None,
+        };
+        assert!(matches!(
+            host_features::list_precodes(client, NodeRunId([2; 16]), query).await,
+            Err(Failure(Code::Conflict, _))
+        ));
+        host_features::list_precodes(client, run_id, query).await
+    }
+    let before_page = inventory_page(&client).await?;
+    assert!(before_page.entries.is_empty());
+    let archive =
+        host_features::prepare_host_backup(&client, "test-passphrase".to_owned().into()).await?;
+    let backup = crate::node_backup::NodeBackup::import_encrypted(&archive, "test-passphrase")?;
+    assert_eq!(backup.node.settings.contact.relays.len(), 17);
+    assert_eq!(backup.node.identity(), provider);
     assert!(initial.guests.as_ref().unwrap().is_empty());
     assert!(matches!(
         server.handle_request(&context(Operator), precode_request()).await,
@@ -3545,7 +3927,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
 
     let reopened = NativeClient::open(&node_dir, bind).await?;
     let after = host_features::read_host_features(&reopened, &node_dir, false, false).await;
-    assert_eq!(after.precodes, initial.precodes);
+    assert_eq!(inventory_page(&reopened).await?, before_page);
     assert_eq!(after.guests, initial.guests);
     config.defaults.resources.truncate(16);
     reopened
@@ -3672,7 +4054,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     }
 
     let inventory = host_features::read_host_features(&client, &node_dir, false, false).await;
-    let precodes = inventory.precodes.unwrap();
+    let precodes = inventory_page(&client).await?.entries;
     assert_eq!(precodes.len(), 1);
     let code = &precodes[0];
     assert_eq!(code.id, precode_id);
@@ -4092,10 +4474,12 @@ async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResu
     ));
     let state = host_features::read_host_features(&native, &node_dir, true, false).await;
     assert!(!state.serve_rules[0].enabled);
-    // CLI ServeList retains the entry even when the richer host summary is off.
+    // The disabled row retains its independent protocol switch.
     assert!(matches!(
         connect_and_call(&mut pipe, Request::ServeList).await.unwrap(),
-        Response::Serve { entries } if entries[0].target == target && entries[0].allowed_peers == vec![peer]
+        Response::Serve { entries } if entries[0].target == target
+            && entries[0].allowed_peers == vec![peer]
+            && !entries[0].enabled && entries[0].master_enabled == rule.master_enabled
     ));
     host_features::call(
         native.clone(),

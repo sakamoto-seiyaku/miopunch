@@ -260,15 +260,7 @@ impl FileLink {
             }
         }
         let _pending = Pending(self, id);
-        // Finishing can hash a multi-GiB file; its lifetime is the connection's.
-        let long = matches!(
-            &message,
-            FileDataControl::FinishStream { .. }
-                | FileDataControl::VerifyTreeFile { .. }
-                | FileDataControl::PublishTree { .. }
-                | FileDataControl::TrimPartial { .. }
-                | FileDataControl::RecoverLegacyPage { last: true, .. }
-        );
+        let storage = storage_barrier(&message);
         let exchange = async {
             self.send(control(Some(id), message)).await?;
             tokio::select! {
@@ -277,7 +269,7 @@ impl FileLink {
                 res = rx => res.map_err(|_| IpcError::NoInteractiveCompanion),
             }
         };
-        let response = if long {
+        let response = if storage {
             exchange.await?
         } else {
             tokio::time::timeout(RPC_TIMEOUT, exchange)
@@ -2137,6 +2129,20 @@ impl CompanionReceiveSink {
 }
 
 impl FileSink for CompanionReceiveSink {
+    fn verify_tree(&mut self) -> FileFuture<'_, ()> {
+        // The user process performs the handle walk in publish_tree, immediately
+        // before writing the rename intent. Never attest a different attachment.
+        Box::pin(async move {
+            self.require_attachment()?;
+            if self.current.is_some()
+                || self.offer.tree_entries != Some((self.tree_paths.len() - 1) as u64)
+            {
+                return Err(FileError::IntegrityMismatch);
+            }
+            Ok(())
+        })
+    }
+
     fn begin_entry(&mut self, entry: &crate::file_transfer::TreeEntry) -> Result<(), FileError> {
         self.begin_tree_entry(entry)
     }
@@ -2631,6 +2637,31 @@ struct LegacyRecovery {
     entries: Vec<serde_json::Value>,
 }
 
+// Both ends agree on which operations wait on a task-owned writer or
+// durable storage. The request queue never waits for a barrier to finish.
+fn storage_barrier(message: &FileDataControl) -> bool {
+    use FileDataControl::*;
+    matches!(
+        message,
+        SyncReceive { .. }
+            | CheckpointReceive { .. }
+            | ConfirmTrim { .. }
+            | AbortStream { .. }
+            | FinishStream { .. }
+            | VerifyTreeFile { .. }
+            | PublishTree { .. }
+            | TrimPartial { .. }
+            | CleanupPartial { .. }
+            | RecoverLegacyPage { last: true, .. }
+    )
+}
+
+struct BarrierResult {
+    key: String,
+    writers: HashMap<u64, ReceiveJob>,
+    result: Result<(), IpcError>,
+}
+
 struct CompanionCommands {
     storage: Arc<dyn CompanionFileStorageBackend>,
     link: Arc<FileLink>,
@@ -2640,7 +2671,7 @@ struct CompanionCommands {
     legacy: HashMap<String, LegacyRecovery>,
     shares: HashMap<String, usize>,
     jobs: JoinSet<()>,
-    verification: JoinSet<(String, Result<(), IpcError>)>,
+    verification: JoinSet<BarrierResult>,
 }
 
 impl CompanionCommands {
@@ -2658,7 +2689,7 @@ impl CompanionCommands {
         }
     }
 
-    // A long verification owns its task until its reply has entered the FIFO.
+    // The barrier owns the writer until its reply has entered the FIFO.
     // Queued commands for other tasks may pass it, never commands for this task.
     fn task_key<'a>(&'a self, message: &'a FileDataControl) -> Option<&'a str> {
         use FileDataControl::*;
@@ -2689,7 +2720,7 @@ impl CompanionCommands {
         use FileDataControl::*;
         let cancel = self.link.cancel.clone();
         let permits = Arc::new(Semaphore::new(crate::file_transfer::ACTIVE_TASKS));
-        let mut finishing = HashMap::<u64, String>::new();
+        let mut borrowed = HashMap::<u64, String>::new();
         let mut busy = HashSet::<String>::new();
         let mut waiting = VecDeque::<Request>::new();
         loop {
@@ -2699,7 +2730,13 @@ impl CompanionCommands {
             let ready = waiting.iter().position(|(_, message)| match message {
                 FileDataControl::AbortStream { stream_id, .. }
                 | FileDataControl::FinishStream { stream_id, .. }
-                    if finishing.contains_key(stream_id) =>
+                | FileDataControl::SyncReceive { stream_id, .. }
+                | FileDataControl::CheckpointReceive {
+                    stream_id: Some(stream_id),
+                    ..
+                }
+                | FileDataControl::OpenReceiveStream { stream_id, .. }
+                    if borrowed.contains_key(stream_id) =>
                 {
                     false
                 }
@@ -2712,10 +2749,11 @@ impl CompanionCommands {
                     biased;
                     _ = cancel.cancelled() => return Ok(()),
                     Some(result) = self.verification.join_next(), if !self.verification.is_empty() => {
-                        let (key, result) = result.map_err(io::Error::other)?;
-                        busy.remove(&key);
-                        finishing.retain(|_, task| *task != key);
-                        result?;
+                        let finished = result.map_err(io::Error::other)?;
+                        finished.result?;
+                        busy.remove(&finished.key);
+                        borrowed.retain(|_, task| *task != finished.key);
+                        self.receives.extend(finished.writers);
                         continue;
                     }
                     Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
@@ -2731,30 +2769,55 @@ impl CompanionCommands {
                     },
                 }
             };
-            let long = match &message {
-                FinishStream { blake3_hex, .. } => required_blake3(blake3_hex.as_deref()).is_ok(),
-                VerifyTreeFile { .. }
-                | PublishTree { .. }
-                | TrimPartial { .. }
-                | RecoverLegacyPage { last: true, .. } => true,
-                _ => false,
-            };
-            if long && let Some(key) = self.task_key(&message).map(str::to_owned) {
+            if storage_barrier(&message)
+                && let Some(key) = self.task_key(&message).map(str::to_owned)
+            {
                 if busy.len() >= COLLAB_MAX_INFLIGHT_RPCS {
-                    return Err(protocol("too many pending file verifications"));
+                    return Err(protocol("too many pending file barriers"));
                 }
                 let mut worker = Self::new(self.storage.clone(), self.link.clone());
-                if let FinishStream { stream_id, .. } = &message {
-                    finishing.insert(*stream_id, key.clone());
+                let writers: Vec<_> = self
+                    .receives
+                    .iter()
+                    .filter(|(_, job)| job.task == key)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for stream in writers {
+                    borrowed.insert(stream, key.clone());
                     worker
                         .receives
-                        .insert(*stream_id, self.receives.remove(stream_id).unwrap());
+                        .insert(stream, self.receives.remove(&stream).unwrap());
                 }
-                if matches!(
+                let stop_reads = matches!(
                     message,
-                    PublishTree { .. } | FinishStream { .. } | TrimPartial { .. }
-                ) {
-                    self.stop_partial_reads(&key).await;
+                    PublishTree { .. }
+                        | FinishStream { .. }
+                        | TrimPartial { .. }
+                        | CleanupPartial { .. }
+                );
+                if stop_reads {
+                    self.trims.retain(|_, read| read.task != key);
+                    let reads: Vec<_> = self
+                        .partial_reads
+                        .iter()
+                        .filter(|(_, job)| job.task == key)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for stream in reads {
+                        worker
+                            .partial_reads
+                            .insert(stream, self.partial_reads.remove(&stream).unwrap());
+                    }
+                }
+                if let ConfirmTrim { stream_id, .. } = &message
+                    && self
+                        .trims
+                        .get(stream_id)
+                        .is_some_and(|read| read.task == key)
+                {
+                    worker
+                        .trims
+                        .insert(*stream_id, self.trims.remove(stream_id).unwrap());
                 }
                 if matches!(message, RecoverLegacyPage { .. })
                     && let Some(pending) = self.legacy.remove(&key)
@@ -2769,12 +2832,34 @@ impl CompanionCommands {
                         _ = worker.link.cancel.clone().cancelled_owned() => Ok(()),
                         result = async {
                             let _permit = permits.acquire().await.map_err(io::Error::other)?;
+                            if stop_reads {
+                                worker.stop_partial_reads(&key).await;
+                            }
                             worker.execute(id, message).await
                         } => result,
                     };
-                    (key, result)
+                    BarrierResult {
+                        key,
+                        writers: std::mem::take(&mut worker.receives),
+                        result,
+                    }
                 });
             } else {
+                if matches!(message, OpenReceiveStream { .. })
+                    && self.receives.len() + borrowed.len() >= MAX_STREAMS
+                    && let Some(id) = id
+                {
+                    self.reply(
+                        id,
+                        Error {
+                            request_id: id,
+                            code: "FILE_IO_FAILED".into(),
+                            message: "too many pending receive streams".into(),
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
                 self.execute(id, message).await?;
             }
         }
@@ -3272,9 +3357,6 @@ impl CompanionCommands {
                 offset,
             } => {
                 let path = PathBuf::from(relative_path);
-                if self.receives.len() >= MAX_STREAMS {
-                    return Err(io::Error::other("too many pending receive streams"));
-                }
                 if self.receives.contains_key(&stream_id)
                     || self
                         .receives
@@ -3815,35 +3897,7 @@ use crate::{
     native_file_transfer::tree_fs,
 };
 
-fn valid_component(name: &str) -> bool {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.ends_with(['.', ' '])
-        || name.contains(['\\', '/', ':', '<', '>', '"', '|', '?', '*'])
-        || name.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap()
-        .trim_end()
-        .to_ascii_uppercase();
-    !(matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|port| {
-            matches!(
-                port,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        }))
-}
+use crate::file_transfer::is_windows_component as valid_component;
 
 fn relative_components(path: &Path) -> io::Result<Vec<&str>> {
     let invalid_path = || invalid("expected a safe, non-empty relative file path");
@@ -4204,10 +4258,16 @@ fn write_publication_intent(task: &File, intent: &PublicationIntent) -> io::Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TreeObject {
+    Directory(FileKey),
+    File(tree_fs::FileVersion),
+}
+
 struct PartialTask {
     root: PathBuf,
     tree: bool,
-    tree_objects: Arc<HashMap<PathBuf, Option<tree_fs::FileVersion>>>,
+    tree_objects: Arc<HashMap<PathBuf, TreeObject>>,
     files: HashMap<PathBuf, PartialPlan>,
 }
 
@@ -4219,6 +4279,10 @@ pub struct LocalFsFileStorageBackend {
     pause_receive_dir: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(test)]
     pause_finish: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    pub(super) wait_for_source: Option<CancellationToken>,
+    #[cfg(test)]
+    pause_flush: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     partials: Mutex<HashMap<String, PartialTask>>,
     sources: Arc<ShareSources>,
 }
@@ -4240,6 +4304,10 @@ impl LocalFsFileStorageBackend {
             pause_receive_dir: None,
             #[cfg(test)]
             pause_finish: None,
+            #[cfg(test)]
+            wait_for_source: None,
+            #[cfg(test)]
+            pause_flush: None,
             partials: Mutex::default(),
             sources: Arc::default(),
         }
@@ -4370,6 +4438,10 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
     ) -> FileStorageCall<'a, (u64, FileDataReader)> {
         Box::pin(async move {
             let source = self.sources.entry(share, entry)?;
+            #[cfg(test)]
+            if let Some(release) = &self.wait_for_source {
+                release.cancelled().await;
+            }
             if let Some(tree_entry) = tree_entry {
                 relative_components(path)?;
                 let tree = source
@@ -4451,14 +4523,14 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
             let task_dir = task_component(task)?;
             let path: PathBuf = relative_components(path)?.into_iter().collect();
             let relative = path.clone();
-            filesystem(move || {
+            let key = filesystem(move || {
                 let anchor = open_absolute(&root, true)?;
                 let tree = walk_dirs(&anchor, &[PARTIAL_DIR, &task_dir, "tree"], true)?;
                 let parts = relative_components(&relative)?;
                 let _opened = walk_dirs(&tree, &parts, true)?;
                 #[cfg(unix)]
                 _opened.sync_all()?;
-                Ok(())
+                storage_fs::key(&_opened)
             })
             .await?;
             let mut partials = self.partials.lock().unwrap();
@@ -4466,7 +4538,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 .get_mut(task)
                 .filter(|task| task.tree)
                 .ok_or_else(|| invalid("unknown receive tree"))?;
-            Arc::make_mut(&mut task.tree_objects).insert(path, None);
+            Arc::make_mut(&mut task.tree_objects).insert(path, TreeObject::Directory(key));
             Ok(())
         })
     }
@@ -4508,7 +4580,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 .get_mut(task)
                 .filter(|task| task.tree)
                 .ok_or_else(|| invalid("unknown receive tree"))?;
-            Arc::make_mut(&mut task.tree_objects).insert(path, Some(version));
+            Arc::make_mut(&mut task.tree_objects).insert(path, TreeObject::File(version));
             Ok(())
         })
     }
@@ -4830,6 +4902,15 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                     },
                 );
             let writer: FileDataWriter = Box::new(DurableFile {
+                #[cfg(test)]
+                pause: self.pause_flush.clone().filter(|_| task_id == "large").map(
+                    |(entered, resume)| {
+                        Box::pin(async move {
+                            entered.notify_one();
+                            resume.notified().await;
+                        }) as Pin<Box<dyn Future<Output = ()> + Send>>
+                    },
+                ),
                 file: tokio::fs::File::from_std(file),
                 sync,
                 syncing: None,
@@ -4893,10 +4974,49 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
         Box::pin(async move {
             let task = task_component(task_id)?;
             let root = self.task_root(task_id)?;
+            let registered = self
+                .partials
+                .lock()
+                .unwrap()
+                .get(task_id)
+                .filter(|partial| partial.tree)
+                .map(|partial| (partial.tree_objects.clone(), partial.files.clone()));
             filesystem(move || {
                 let root = open_absolute(&root, true)?;
                 match storage_fs::directory(&root, PARTIAL_DIR, false) {
-                    Ok(partial) => storage_fs::cleanup(&partial, &task),
+                    Ok(partial) => {
+                        // A failed publish must not turn a foreign entry into
+                        // an owned partial. Include unfinished, pinned writers
+                        // only for cleanup, never in the publication inventory.
+                        match walk_dirs(&partial, &[&task, "tree"], false) {
+                            Ok(tree) => {
+                                let (mut verified, unfinished) = registered
+                                    .ok_or_else(|| integrity("no inventory for staged tree"))?;
+                                for (path, plan) in unfinished {
+                                    if verified.contains_key(&path) {
+                                        continue;
+                                    }
+                                    let parts = relative_components(&path)?;
+                                    let (name, dirs) = parts.split_last().unwrap();
+                                    let parent = walk_dirs(&tree, dirs, false)?;
+                                    let file = storage_fs::open_entry(&parent, name)?;
+                                    if storage_fs::partial_key(&file)? != plan.key {
+                                        return Err(integrity("staged file was replaced"));
+                                    }
+                                    let version = tree_fs::FileVersion::from_handle(
+                                        &file,
+                                        &file.metadata()?,
+                                    )?;
+                                    Arc::make_mut(&mut verified)
+                                        .insert(path, TreeObject::File(version));
+                                }
+                                verify_tree_inventory(&tree, &verified, &CancellationToken::new())?;
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error),
+                        }
+                        storage_fs::cleanup(&partial, &task)
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error),
                 }
@@ -4921,6 +5041,8 @@ async fn filesystem<T: Send + 'static>(
 }
 
 struct DurableFile {
+    #[cfg(test)]
+    pause: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     file: tokio::fs::File,
     sync: Arc<File>,
     syncing: Option<tokio::task::JoinHandle<io::Result<()>>>,
@@ -4948,6 +5070,11 @@ impl AsyncWrite for DurableFile {
         }
         if self.syncing.is_none() {
             ready!(Pin::new(&mut self.file).poll_flush(cx))?;
+            #[cfg(test)]
+            if let Some(pause) = &mut self.pause {
+                ready!(pause.as_mut().poll(cx));
+                self.pause = None;
+            }
             let sync = self.sync.clone();
             let offset = self.offset;
             self.syncing = Some(tokio::task::spawn_blocking(move || {
@@ -5086,40 +5213,40 @@ fn verify_file_blake3(
 
 fn verify_tree_inventory(
     root: &File,
-    objects: &HashMap<PathBuf, Option<tree_fs::FileVersion>>,
+    objects: &HashMap<PathBuf, TreeObject>,
     cancel: &CancellationToken,
 ) -> io::Result<()> {
+    let mismatch = |_| integrity("staged tree differs from verified inventory");
+    let mut inventory = crate::file_transfer::TreeInventory::new(
+        objects.iter().map(|(path, object)| (path.clone(), *object)),
+    )
+    .map_err(mismatch)?;
     let mut directories = vec![(PathBuf::new(), root.try_clone()?)];
-    let mut count = 0;
     while let Some((path, directory)) = directories.pop() {
         for name in tree_fs::names(&directory)? {
             if cancel.is_cancelled() {
                 return Err(stream_closed());
             }
             let path = path.join(&name);
-            let expected = objects
-                .get(&path)
-                .ok_or_else(|| integrity("unexpected staged tree entry"))?;
             let entry = storage_fs::open_entry(&directory, &name)?;
             let metadata = entry.metadata()?;
-            match expected {
-                None if metadata.is_dir() => directories.push((path, entry)),
-                Some(version)
-                    if metadata.is_file()
-                        && storage_fs::partial_key(&entry).is_ok()
-                        && tree_fs::FileVersion::from_handle(&entry, &metadata)? == *version =>
-                {
-                    ()
-                }
-                _ => return Err(integrity("staged tree entry changed after verification")),
+            if metadata.is_dir() {
+                inventory
+                    .observe(&path, &TreeObject::Directory(storage_fs::key(&entry)?))
+                    .map_err(mismatch)?;
+                directories.push((path, entry));
+            } else if metadata.is_file() {
+                storage_fs::partial_key(&entry)?;
+                let version = tree_fs::FileVersion::from_handle(&entry, &metadata)?;
+                inventory
+                    .observe(&path, &TreeObject::File(version))
+                    .map_err(mismatch)?;
+            } else {
+                return Err(integrity("unexpected staged entry type"));
             }
-            count += 1;
         }
     }
-    if count != objects.len() {
-        return Err(integrity("staged receive tree is incomplete"));
-    }
-    Ok(())
+    inventory.finish().map_err(mismatch)
 }
 
 fn publish_partial(
@@ -5730,7 +5857,7 @@ mod tests {
             (hub, session)
         }
 
-        async fn start(
+        pub(in crate::windows_service) async fn start(
             hub: &Arc<ServiceFileDataHub>,
             registry: &LeaseRegistry,
             storage: Arc<LocalFsFileStorageBackend>,
@@ -5827,6 +5954,86 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().len(), 9);
         read(3).confirm(expected, &cancel).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn dirty_flush_is_a_barrier_only_for_its_own_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let mut storage = LocalFsFileStorageBackend::new(Some(dir.path().into()));
+        storage.pause_flush = Some((entered.clone(), resume.clone()));
+        let hub = Arc::new(ServiceFileDataHub::new());
+        let session = Session::start(&hub, &LeaseRegistry::new(), Arc::new(storage)).await;
+        tokio::time::timeout(WAIT, async {
+            let link = hub.link().unwrap();
+            let sync = |stream_id, task: &str, name: &str, offset| FileDataControl::SyncReceive {
+                stream_id,
+                task_id: task.into(),
+                relative_path: name.into(),
+                offset,
+                close: false,
+            };
+            let mut large = hub
+                .open_receive_stream("large", Path::new("one"), 1, 0)
+                .await
+                .unwrap();
+            large.writer.write_all(b"a").await.unwrap();
+            let first = link.call(hub.next_id(), sync(large.stream_id, "large", "one", 1));
+            tokio::pin!(first);
+            tokio::select! {
+                result = &mut first => panic!("flush completed early: {result:?}"),
+                _ = entered.notified() => {}
+            }
+            // Even a malformed later offset must not be decided ahead of the dirty flush.
+            let later = link.call(hub.next_id(), sync(large.stream_id, "large", "one", 0));
+            tokio::pin!(later);
+            let independent = async {
+                let mut small = hub
+                    .open_receive_stream("small", Path::new("two"), 1, 0)
+                    .await
+                    .unwrap();
+                small.writer.write_all(b"b").await.unwrap();
+                let stream_id = small.stream_id;
+                assert_eq!(
+                    link.call(hub.next_id(), sync(stream_id, "small", "two", 1))
+                        .await
+                        .unwrap(),
+                    FileDataControl::ReceiveSynced {
+                        stream_id,
+                        offset: 1
+                    }
+                );
+                small.writer.shutdown().await.unwrap();
+                let digest = blake3::hash(b"b").to_hex().to_string();
+                let saved = hub
+                    .finish_receive_stream(stream_id, Some(&digest))
+                    .await
+                    .unwrap();
+                assert_eq!(fs::read(saved).unwrap(), b"b");
+            };
+            tokio::select! {
+                biased;
+                result = &mut later => panic!("same task crossed its barrier: {result:?}"),
+                _ = independent => {}
+            }
+            resume.notify_one();
+            assert!(matches!(
+                first.await.unwrap(),
+                FileDataControl::ReceiveSynced { offset: 1, .. }
+            ));
+            assert!(later.await.is_err());
+            large.writer.shutdown().await.unwrap();
+            let digest = blake3::hash(b"a").to_hex().to_string();
+            let saved = hub
+                .finish_receive_stream(large.stream_id, Some(&digest))
+                .await
+                .unwrap();
+            assert_eq!(fs::read(saved).unwrap(), b"a");
+        })
+        .await
+        .unwrap();
+        session.stop().await;
     }
 
     #[tokio::test]
@@ -6072,6 +6279,17 @@ mod tests {
             total_bytes += size;
         }
 
+        let foreign = dir
+            .path()
+            .join(PARTIAL_DIR)
+            .join(task)
+            .join("tree/sub/notes.txt");
+        fs::write(&foreign, b"foreign").unwrap();
+        assert!(storage.publish_tree(task, name, &cancel).await.is_err());
+        assert!(!dir.path().join(name).exists());
+        assert!(storage.cleanup_partial(task).await.is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+        fs::remove_file(foreign).unwrap();
         let saved = storage.publish_tree(task, name, &cancel).await.unwrap();
         assert!(storage.partials.lock().unwrap().is_empty());
         assert_eq!(saved, dir.path().join(name));

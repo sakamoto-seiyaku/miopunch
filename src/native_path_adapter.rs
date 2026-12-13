@@ -876,16 +876,17 @@ impl NativeCandidate {
             PreparedNative::Udp(PreparedUdpPath::Direct(path)) => path.candidate.take(),
             _ => None,
         };
-        let active_tcp = match &mut self.prepared {
-            PreparedNative::Tcp(path) => path.active.take(),
-            _ => None,
+        // Preserve the actual observation through bilateral commit, including
+        // checks after retain has consumed the candidate.
+        let (generation, active_tcp) = match &mut self.prepared {
+            PreparedNative::Tcp(path) => (path.network_validity(), path.active.take()),
+            PreparedNative::Udp(_) => (original.udp_network_generation(), None),
         };
         let route = self.route.clone();
         let kind = self.kind;
         let owns_path = self.owns_path;
         let local_socket = self.local_socket;
         let qualification = self.qualification.clone();
-        let generation = original.udp_network_generation();
         let adapter = self.adapter.clone();
         let state = Arc::new(Mutex::new(Some(self)));
         let current_state = state.clone();

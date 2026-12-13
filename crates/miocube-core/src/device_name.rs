@@ -61,10 +61,7 @@ fn statement(revision: u64, name: &str) -> Vec<u8> {
     bytes
 }
 
-pub fn with_display_name(
-    mut value: serde_json::Value,
-    name: Option<&str>,
-) -> serde_json::Value {
+pub fn with_display_name(mut value: serde_json::Value, name: Option<&str>) -> serde_json::Value {
     if let Some(name) = name {
         value["display_name"] = serde_json::json!(name);
     }
@@ -77,9 +74,17 @@ pub struct DeviceNames(BTreeMap<VerifyingKey, DeviceName>);
 /// Signed display names and this device's local naming choice.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DeviceNaming {
-    #[serde(rename = "device_names", default, skip_serializing_if = "DeviceNames::is_empty")]
+    #[serde(
+        rename = "device_names",
+        default,
+        skip_serializing_if = "DeviceNames::is_empty"
+    )]
     pub names: DeviceNames,
-    #[serde(rename = "explicit_device_alias", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "explicit_device_alias",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     explicit_alias: bool,
 }
 
@@ -229,6 +234,18 @@ impl DeviceNames {
         )
     }
 
+    /// Compare only authenticated snapshots from this peer and membership
+    /// episode. A failed send is not evidence that the peer has our revision.
+    pub fn changes_for_members(&self, members: &[(VerifyingKey, Access)], known: &Self) -> Self {
+        let mut changes = self.for_members(members);
+        changes.0.retain(|id, record| {
+            known
+                .record(*id)
+                .is_none_or(|old| (record.revision, &record.name) > (old.revision, &old.name))
+        });
+        changes
+    }
+
     pub fn merge_members(&mut self, members: &[(VerifyingKey, Access)], mut names: Self) {
         for (id, _) in members {
             if let Some(name) = names.0.remove(id)
@@ -244,5 +261,29 @@ impl DeviceNames {
         self.0
             .iter()
             .all(|(id, name)| *id == name.device && name.valid())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_offline_rename_survives_until_the_peer_knows_the_signed_revision() {
+        let a = SigningKey::generate();
+        let b = SigningKey::generate();
+        let members = [
+            (a.verifying_key(), Access::read()),
+            (b.verifying_key(), Access::read()),
+        ];
+        let mut local = DeviceNames::default();
+        local.set_local(&a, "A").unwrap();
+        local.set_local(&b, "B").unwrap();
+        let mut known = local.clone();
+        local.set_local(&a, "B").unwrap();
+        let changes = local.changes_for_members(&members, &known);
+        assert!(changes.record(b.verifying_key()).is_none());
+        assert_eq!(changes.name(a.verifying_key()), Some("B"));
+        known.merge_members(&members, changes);
+        assert!(local.changes_for_members(&members, &known).is_empty());
     }
 }

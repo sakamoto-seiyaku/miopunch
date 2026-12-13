@@ -293,7 +293,7 @@ async fn reconcile_rotations(
             continue;
         }
         retry = true;
-        let Ok(plan) = node.lock().await.rotation_reconciliation_plan(true).await else {
+        let Ok(plan) = node.lock().await.rotation_reconciliation_plan().await else {
             continue;
         };
         retry = !plan.is_empty();
@@ -303,8 +303,14 @@ async fn reconcile_rotations(
             .filter(|peer| resources.contact_ready(*peer, ContactClass::Rotation));
         if let Some(peer) = next_member_sync_peer(peers, last) {
             last = Some(peer);
-            let _ =
-                reconcile_peer(node, resources, peer, &plan[&peer], ContactClass::Rotation).await;
+            for batch in plan[&peer].chunks(crate::admission_rotation_wire::MAX_QUERY_PROPOSALS) {
+                if !matches!(
+                    reconcile_peer(node, resources, peer, batch, ContactClass::Rotation).await,
+                    Ok(ProbeOutcome::Miss)
+                ) {
+                    break;
+                }
+            }
         }
     }
 }

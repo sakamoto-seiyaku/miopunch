@@ -158,6 +158,7 @@ async fn observe_with_source(
         };
         let local_addr = stream.local_addr()?;
         if stream.peer_addr()? != destination
+            || local_addr.ip() != source.ip()
             || local_addr.port() != listener.port()
             || endpoint.is_closed()
             || !generation.is_current()
@@ -392,12 +393,8 @@ mod tests {
         assert_eq!(parsed, SocketAddr::V4(v4));
 
         // IPv6 with non-zero reserved byte and coexisting MAPPED-ADDRESS
-        let v6 = std::net::SocketAddrV6::new(
-            "2001:db8::99".parse::<Ipv6Addr>().unwrap(),
-            44321,
-            0,
-            0,
-        );
+        let v6 =
+            std::net::SocketAddrV6::new("2001:db8::99".parse::<Ipv6Addr>().unwrap(), 44321, 0, 0);
         let mut attrs_v6 = Vec::new();
         append_attr(&mut attrs_v6, 0x0001, &encode_mapped_v4(v4));
         append_attr(&mut attrs_v6, 0x0020, &encode_xor_mapped_v6(v6, &tx, 0xff));

@@ -405,16 +405,23 @@ impl Planning {
             return;
         };
         let deadline = Instant::now() + first.config.round_timeout;
+        let revision = first.authorization_revision();
         let result = async {
-            let hello = Hello::decode(
-                &time::timeout_at(
+            let hello = revision
+                .read_hello(
+                    &stream,
                     deadline.min(Instant::now() + first.control_timeout()),
-                    receive(&stream),
                 )
-                .await??,
-            )?;
+                .await?;
             self.family(hello.family)?
-                .respond_until(&stream, Some(activity), kind, deadline, Some(hello))
+                .respond_until(
+                    &stream,
+                    Some(activity),
+                    kind,
+                    deadline,
+                    revision,
+                    Some(hello),
+                )
                 .await
         }
         .await;
@@ -521,7 +528,9 @@ impl FamilyPlanning {
         } else {
             tokio::select! { biased;
                 _ = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-                result = self.respond_until(&exchange, None, kind, deadline, None) => result?,
+                result = self.respond_until(
+                    &exchange, None, kind, deadline, self.authorization_revision(), None,
+                ) => result?,
             }
         }
         self.traversal()
@@ -697,8 +706,20 @@ impl FamilyPlanning {
             .ok_or_else(|| denied("current member authorization required for enhanced UDP"))
     }
 
+    fn authorization_revision(&self) -> RoundRevision {
+        RoundRevision(
+            self.endpoint
+                .inner
+                .static_config
+                .admission
+                .as_ref()
+                .and_then(|policy| policy.member_udp_revision(&self.connection)),
+        )
+    }
+
     async fn round_scope(
         &self,
+        revision: RoundRevision,
         authorization: LearningScope,
         deadline: Instant,
     ) -> io::Result<RoundScope> {
@@ -715,15 +736,19 @@ impl FamilyPlanning {
                 )
             }))
             .collect::<Vec<_>>();
-        let (binding, destination) = super::physical::observer_binding(
+        let binding = super::physical::observer_binding(
             &self.endpoint.inner,
             self.family,
             observers,
             None,
             deadline,
-        )
-        .await?;
+        );
+        let (binding, destination) = tokio::select! { biased;
+            error = revision.revoked() => return Err(error),
+            result = binding => result?,
+        };
         Ok(RoundScope {
+            revision,
             binding,
             authorization,
             generation: self
@@ -740,6 +765,7 @@ impl FamilyPlanning {
                 "UDP network changed",
             ));
         }
+        scope.revision.check()?;
         if scope.authorization != self.scope()? {
             return Err(denied("member scope changed during UDP coordination"));
         }
@@ -757,16 +783,16 @@ impl FamilyPlanning {
         scope: &RoundScope,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        let mut revision = self
-            .endpoint
-            .inner
-            .static_config
-            .admission
-            .as_ref()
-            .and_then(|policy| policy.member_udp_revision(&self.connection));
         self.check_scope(scope)?;
-        let scope_changed =
-            async { wait_for_revocation(revision.as_mut(), || self.check_scope(scope)).await };
+        let scope_changed = async {
+            if scope.revision.0.is_some() {
+                return Err(scope.revision.revoked().await);
+            }
+            loop {
+                time::sleep(Duration::from_millis(10)).await;
+                self.check_scope(scope)?;
+            }
+        };
         tokio::select! { biased;
             _ = self.endpoint.inner.wait_for_binding_loss(&scope.generation) => Err(io::ErrorKind::Interrupted.into()),
             _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
@@ -809,9 +835,10 @@ impl FamilyPlanning {
             _ = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
             _ = time::sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
             scope = async {
+                let revision = self.authorization_revision();
                 let authorization = self.scope()?;
                 check_pacing()?;
-                self.round_scope(authorization, deadline).await
+                self.round_scope(revision, authorization, deadline).await
             } => scope?,
         };
         check_pacing()?;
@@ -943,6 +970,7 @@ impl FamilyPlanning {
         activity: Option<&Activity>,
         kind: StreamKind,
         deadline: Instant,
+        revision: RoundRevision,
         hello: Option<Hello>,
     ) -> io::Result<()> {
         let started = Instant::now();
@@ -958,17 +986,14 @@ impl FamilyPlanning {
             let hello = if let Some(hello) = hello {
                 hello
             } else {
-                Hello::decode(
-                    &time::timeout_at(
-                        deadline.min(started + self.control_timeout()),
-                        receive(&stream),
-                    )
-                    .await??,
-                )?
+                revision
+                    .read_hello(stream, deadline.min(started + self.control_timeout()))
+                    .await?
             };
             if hello.family != self.family {
                 return Err(invalid("UDP round family changed"));
             }
+            revision.check()?;
             let scope = self.scope()?;
             hello.check(&scope)?;
             let mut deadline = deadline.min(started + hello.budget);
@@ -993,7 +1018,7 @@ impl FamilyPlanning {
             if !needed() {
                 return Err(busy());
             }
-            let scope = self.round_scope(scope, deadline).await?;
+            let scope = self.round_scope(revision, scope, deadline).await?;
             if !needed() {
                 return Err(busy());
             }
@@ -1406,35 +1431,64 @@ fn cooldown_deadline(
     (current && now < deadline).then_some(deadline)
 }
 
-async fn wait_for_revocation<T>(
-    revision: Option<&mut watch::Receiver<u64>>,
-    check: impl Fn() -> io::Result<()>,
-) -> io::Result<T> {
-    if let Some(revision) = revision {
-        // A closed channel is also loss of authorization evidence.
-        let _ = revision.changed().await;
-        return Err(denied("UDP authorization revision changed"));
+// Never advance this receiver: every stage and retained plan must compare
+// against the same subscription, even if permission was restored in between.
+#[derive(Debug, Clone)]
+struct RoundRevision(Option<watch::Receiver<u64>>);
+
+impl RoundRevision {
+    fn check(&self) -> io::Result<()> {
+        if let Some(rx) = &self.0
+            && !matches!(rx.has_changed(), Ok(false))
+        {
+            return Err(denied("UDP authorization revision changed"));
+        }
+        Ok(())
     }
-    loop {
-        time::sleep(Duration::from_millis(10)).await;
-        check()?;
+
+    async fn revoked(&self) -> io::Error {
+        let Some(mut rx) = self.0.clone() else {
+            return pending().await;
+        };
+        // Closing the authority also invalidates the round.
+        let _ = rx.changed().await;
+        denied("UDP authorization revision changed")
+    }
+
+    async fn read_hello(&self, stream: &ControlExchange, deadline: Instant) -> io::Result<Hello> {
+        tokio::select! { biased;
+            error = self.revoked() => Err(error),
+            result = time::timeout_at(deadline, receive(stream)) => Hello::decode(&result??),
+        }
     }
 }
 
 #[tokio::test]
 async fn revision_and_closed_authority_cancel_without_polling() {
-    let (tx, mut rx) = watch::channel(0);
+    let (tx, rx) = watch::channel(0);
+    let round = RoundRevision(Some(rx));
+    round.check().unwrap();
     tx.send_replace(1);
-    assert!(
-        wait_for_revocation::<()>(Some(&mut rx), || panic!("unexpected poll"))
-            .await
-            .is_err()
+    tx.send_replace(2);
+    let next_stage = round.clone();
+    assert_eq!(
+        round.revoked().await.kind(),
+        io::ErrorKind::PermissionDenied
     );
+    assert_eq!(
+        next_stage.check().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let fresh = RoundRevision(Some(tx.subscribe()));
+    fresh.check().unwrap();
     drop(tx);
-    assert!(
-        wait_for_revocation::<()>(Some(&mut rx), || panic!("unexpected poll"))
-            .await
-            .is_err()
+    assert_eq!(
+        fresh.revoked().await.kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        fresh.check().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
     );
 }
 
@@ -1489,6 +1543,7 @@ fn ordered(result: io::Result<UdpMappingSequence>) -> io::Result<Option<UdpMappi
 
 #[derive(Debug, Clone)]
 struct RoundScope {
+    revision: RoundRevision,
     authorization: LearningScope,
     binding: std::net::SocketAddr,
     generation: ObservationValidity,

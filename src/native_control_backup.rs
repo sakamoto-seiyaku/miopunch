@@ -12,8 +12,7 @@ use crate::{
     native_network::NativeNetwork,
     node_control_backup::{
         AdmissionLedger, CompletionReceipt, JoinRequest, MaterialGeneration, NativeRotationState,
-        PendingAdmissionReceipt, RetainedRotation, RetainedRotationAck, RetainedRotationMaterial,
-        SavedApproval, SavedCode,
+        RetainedRotation, RetainedRotationAck, RetainedRotationMaterial, SavedApproval, SavedCode,
     },
 };
 
@@ -132,6 +131,9 @@ pub(crate) async fn export(
             generation: u64::try_from(row.try_get::<i64, _>("generation")?)?,
         });
     }
+    for (receipt, contact) in node.store.pending_admission_receipts().await? {
+        admission.register_receipt(receipt, contact)?;
+    }
     admission.verify_shape()?;
 
     let mut rotation = NativeRotationState {
@@ -187,12 +189,6 @@ pub(crate) async fn export(
         }
     }
     rotation.materials.sort_by_key(|m| m.generation);
-    for (receipt, contact) in node.store.pending_admission_receipts().await? {
-        rotation.pending_receipts.push(PendingAdmissionReceipt {
-            receipt: receipt.encode().to_vec(),
-            contact,
-        });
-    }
     rotation.verify_cryptographic(node.anchor)?;
     Ok((admission, rotation))
 }
@@ -269,15 +265,13 @@ pub(crate) async fn import(
             .execute(&mut *tx)
             .await?;
     }
-    for entry in &rotation.pending_receipts {
+    for entry in &admission.pending_receipts {
         let contact = serde_json::to_string(&entry.contact)?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)",
-        )
-        .bind(entry.receipt.as_slice())
-        .bind(contact)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)")
+            .bind(entry.receipt.as_slice())
+            .bind(contact)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     for material in &rotation.materials {
@@ -347,7 +341,6 @@ mod tests {
                 generation: 1,
                 bytes: secret.saved_bytes().to_vec(),
             }],
-            pending_receipts: Vec::new(),
         }
     }
 
@@ -424,9 +417,9 @@ mod tests {
             .unwrap();
 
         let (admission, rotation) = export(&node).await.unwrap();
-        assert_eq!(rotation.pending_receipts.len(), 1);
-        assert_eq!(rotation.pending_receipts[0].receipt, receipt.encode());
-        assert_eq!(rotation.pending_receipts[0].contact, contact);
+        assert_eq!(admission.pending_receipts.len(), 1);
+        assert_eq!(admission.pending_receipts[0].receipt, receipt.encode());
+        assert_eq!(admission.pending_receipts[0].contact, contact);
 
         let target_store =
             ManagementStore::open(target_dir.join("management.sqlite3"), node.anchor)

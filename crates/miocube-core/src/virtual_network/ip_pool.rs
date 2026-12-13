@@ -3,10 +3,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
 
+use miocube_types::virtual_network::{LocalVipConflict, LocalVipConflicts};
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
@@ -232,6 +233,33 @@ pub struct PeerVirtualIpAssignment {
     pub conflict_unresolved: bool,
 }
 
+/// Physical precedence is local; it never changes the signed allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalVips {
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub conflicts: LocalVipConflicts,
+}
+
+impl PeerVirtualIpAssignment {
+    pub fn local_vips(&self, overlaps: impl Fn(IpAddr) -> bool) -> LocalVips {
+        let conflict = |ip: Option<IpAddr>| match ip {
+            None => Some(LocalVipConflict::AllocationCollision),
+            Some(ip) if overlaps(ip) => Some(LocalVipConflict::PhysicalOverlap),
+            Some(_) => None,
+        };
+        let conflicts = LocalVipConflicts {
+            ipv4: conflict(self.ipv4.map(IpAddr::V4)),
+            ipv6: conflict(self.ipv6.map(IpAddr::V6)),
+        };
+        LocalVips {
+            ipv4: self.ipv4.filter(|_| conflicts.ipv4.is_none()),
+            ipv6: self.ipv6.filter(|_| conflicts.ipv6.is_none()),
+            conflicts,
+        }
+    }
+}
+
 fn candidates(
     anchor: &NetworkAnchor,
     pool: &VirtualNetworkPool,
@@ -415,6 +443,12 @@ mod tests {
         );
         for assignment in collided.values() {
             assert_eq!(assignment.ipv4, None);
+            let local = assignment.local_vips(|_| true);
+            assert!(local.conflicts.needs_claim());
+            assert_eq!(
+                local.conflicts.ipv6,
+                Some(LocalVipConflict::PhysicalOverlap)
+            );
             assert!(assignment.ipv6.is_some() && assignment.conflict_unresolved);
         }
         let claim = suggest_conflict_claim(&anchor, &pool, &[a, b], &claims, a).unwrap();
@@ -422,6 +456,11 @@ mod tests {
         claims.insert(a, claim);
         let resolved = resolve_network_vips(&anchor, &pool, &[a, b], &claims);
         assert_ne!(resolved[&a].ipv4, resolved[&b].ipv4);
+        let local = resolved[&a].local_vips(|ip| ip.is_ipv4());
+        assert!(!local.conflicts.needs_claim());
+        assert_eq!(local.ipv4, None);
+        assert_eq!(local.ipv6, resolved[&a].ipv6);
+        assert_eq!(resolved[&a].local_vips(|_| false).ipv4, resolved[&a].ipv4);
         assert!(resolved.values().all(|entry| !entry.conflict_unresolved));
     }
 

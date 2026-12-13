@@ -62,6 +62,22 @@ pub(crate) fn confirm_client_invitation(
     publish(directory, INVITATION, &invitation.encode()?)
 }
 
+/// Commit a contact change without the destructive rejected-application
+/// restart marker. The sole destination writer replays this intent on open.
+pub(crate) fn renew_client_invitation(
+    directory: &Path,
+    invitation: &crate::client_invitation::ClientInvitation,
+) -> Result<(), NodeError> {
+    if target_validated(directory)?
+        || committed_switch(directory)?
+        || directory.join(RESTART).try_exists()?
+    {
+        return Err(NodeError::InvalidData);
+    }
+    crate::native_files::write_private_atomic(&directory.join(INVITATION), &invitation.encode()?)?;
+    Ok(())
+}
+
 pub(crate) fn restart_client_invitation(
     directory: &Path,
     invitation: &crate::client_invitation::ClientInvitation,

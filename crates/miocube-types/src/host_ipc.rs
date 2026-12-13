@@ -86,6 +86,11 @@ pub const USER_VIEWER_VIDEO_CAPACITY: usize = 2;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryExportOrigin(pub [u8; 16]);
 
+/// Fresh opaque identifier per installed node runtime, including same-node
+/// restarts. Equality, not ordering, fences pending UI work and cached reads.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct NodeRunId(pub [u8; 16]);
+
 /// Owned RPC secret. Debug output is redacted and every owned copy is wiped,
 /// including a request dropped while queued or during connection cancellation.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -236,6 +241,9 @@ pub enum UserControlRequest {
     },
     RevokePrecode {
         id: DigestId,
+    },
+    ListPrecodes {
+        query: PrecodeQuery,
     },
 
     // Onboarding, identity, pairing, and device management
@@ -414,6 +422,9 @@ pub enum UserControlRequest {
         provider: String,
         scope: String,
         allowed: bool,
+        /// Explicit null means the observed frontier was empty, not "use latest".
+        #[serde(deserialize_with = "Option::deserialize")]
+        expected_revision: Option<DigestId>,
     },
     // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
     /// ReadOnly. Query the local virtual-network status.
@@ -584,6 +595,9 @@ pub enum UserControlResponse {
         id: DigestId,
         invitation_text: LocalApiSecret,
     },
+    Precodes {
+        page: PrecodePage,
+    },
     /// Machine-readable error for new operations; legacy RPCs keep `Error`.
     CodedError {
         code: String,
@@ -687,6 +701,17 @@ pub struct RemoteAclServiceSummary {
     pub saved_revision: Option<DigestId>,
 }
 
+impl RemoteAclServiceSummary {
+    pub fn edit(&self, allowed: bool) -> UserControlRequest {
+        UserControlRequest::SetRemoteProviderPolicy {
+            provider: self.provider.to_string(),
+            scope: self.service.as_str().to_owned(),
+            allowed,
+            expected_revision: self.saved_revision,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteAclSnapshot {
     pub subject: NodeId,
@@ -708,6 +733,8 @@ pub struct ServeRuleSummary {
     pub protocol: ServeRuleProtocol,
     pub target: std::net::SocketAddr,
     pub enabled: bool,
+    /// Saved protocol switch, independent of this rule and runtime reachability.
+    pub master_enabled: bool,
     pub allowed_peers: Vec<NodeId>,
 }
 
@@ -764,6 +791,89 @@ pub struct PrecodeSummary {
     pub state: PrecodeState,
 }
 
+/// Start with no cursor. Each continuation is scoped to the same runtime
+/// and ordered, caller-visible inventory (including notes and use counts).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrecodeQuery {
+    pub run_id: NodeRunId,
+    pub cursor: Option<PrecodeCursor>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrecodeCursor {
+    pub revision: DigestId,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrecodePage {
+    pub run_id: NodeRunId,
+    pub revision: DigestId,
+    pub entries: Vec<PrecodeSummary>,
+    pub next_offset: Option<usize>,
+}
+
+impl PrecodePage {
+    pub fn next_query(&self) -> Option<PrecodeQuery> {
+        self.next_offset.map(|offset| PrecodeQuery {
+            run_id: self.run_id,
+            cursor: Some(PrecodeCursor {
+                revision: self.revision,
+                offset,
+            }),
+        })
+    }
+}
+
+impl PrecodeQuery {
+    /// Call after checking access on every request. Never silently truncate
+    /// an oversized entry or mix pages from different views.
+    pub fn page(
+        &self,
+        run_id: NodeRunId,
+        revision: DigestId,
+        entries: &[PrecodeSummary],
+    ) -> Result<PrecodePage, LocalApiErrorCode> {
+        use LocalApiErrorCode::{Conflict, Internal, InvalidArgument};
+
+        if self.run_id != run_id || self.cursor.is_some_and(|c| c.revision != revision) {
+            return Err(Conflict);
+        }
+        let offset = match self.cursor {
+            None => 0,
+            Some(c) if c.offset > 0 && c.offset < entries.len() => c.offset,
+            Some(_) => return Err(InvalidArgument),
+        };
+        let mut page = PrecodePage {
+            run_id,
+            revision,
+            entries: Vec::new(),
+            next_offset: Some(usize::MAX),
+        };
+        // Reserve the longest possible cursor, then count escaped JSON and commas.
+        let mut encoded = serde_json::to_vec(&page).map_err(|_| Internal)?;
+        let mut remaining = frame::INVENTORY_PAGE_BYTES - encoded.len();
+        for entry in &entries[offset..] {
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, entry).map_err(|_| Internal)?;
+            let size = encoded.len() + usize::from(!page.entries.is_empty());
+            if size > remaining {
+                if page.entries.is_empty() {
+                    return Err(InvalidArgument);
+                }
+                page.next_offset = Some(offset + page.entries.len());
+                return Ok(page);
+            }
+            remaining -= size;
+            page.entries.push(entry.clone());
+        }
+        page.next_offset = None;
+        Ok(page)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GuestSummary {
     /// Stable invitation ID, also used to revoke this grant after binding.
@@ -788,13 +898,14 @@ pub struct HostFeaturesSnapshot {
     pub remote_acl: Option<RemoteAclSnapshot>,
     pub serve_rules: Vec<ServeRuleSummary>,
     pub forward_rules: Option<Vec<ForwardRuleSummary>>,
-    pub precodes: Option<Vec<PrecodeSummary>>,
     pub guests: Option<Vec<GuestSummary>>,
 }
 
 /// Runtime metadata describing the Session 0 Host Service and attached Session N Agent.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRuntimeSnapshot {
+    /// Shared with LocalAPI; absent when no node runtime is installed.
+    pub run_id: Option<NodeRunId>,
     pub service_name: String,
     pub service_pid: u32,
     pub active_log_path: Option<PathBuf>,
@@ -994,6 +1105,76 @@ mod tests {
     use crate::files::FileReceipt;
 
     #[test]
+    fn remote_edits_require_the_observed_frontier_even_when_empty() {
+        let mut row = RemoteAclServiceSummary {
+            provider: NodeId::from_bytes([1; 32]),
+            service: AclService::Files,
+            supported: Some(true),
+            enabled: None,
+            allowed: false,
+            saved_revision: None,
+        };
+        for observed in [None, Some(DigestId::from_bytes([7; 32]))] {
+            row.saved_revision = observed;
+            let mut wire = serde_json::to_value(row.edit(true)).unwrap();
+            assert_eq!(wire["expected_revision"], serde_json::json!(observed));
+            let request = serde_json::from_value::<UserControlRequest>(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+            wire.as_object_mut().unwrap().remove("expected_revision");
+            assert!(serde_json::from_value::<UserControlRequest>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn precode_pages_bound_escaped_bytes_and_reject_mixed_snapshots() {
+        let run_id = NodeRunId([1; 16]);
+        let revision = DigestId::from_bytes([2; 32]);
+        let entries: Vec<_> = (0..16_384u32)
+            .map(|n| PrecodeSummary {
+                id: DigestId::from_bytes(n.to_be_bytes().repeat(8).try_into().unwrap()),
+                redeemer: NodeId::from_bytes([3; 32]),
+                note: Some("\\".repeat(256)),
+                expires_at_unix_ms: u64::MAX,
+                max_uses: None,
+                saved_uses: Some(0),
+                count_trusted: true,
+                state: PrecodeState::Active,
+            })
+            .collect();
+        let mut query = PrecodeQuery {
+            run_id,
+            cursor: None,
+        };
+        let mut seen = 0;
+        loop {
+            let page = query.page(run_id, revision, &entries).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= frame::INVENTORY_PAGE_BYTES);
+            assert!(!page.entries.is_empty());
+            let end = seen + page.entries.len();
+            assert_eq!(page.entries, entries[seen..end]);
+            seen = end;
+            let Some(next) = page.next_query() else { break };
+            assert_eq!(page.next_offset, Some(seen));
+            query = next;
+        }
+        assert_eq!(seen, entries.len());
+        assert!(query.cursor.is_some());
+        assert_eq!(
+            query.page(NodeRunId([9; 16]), revision, &entries),
+            Err(LocalApiErrorCode::Conflict)
+        );
+        assert_eq!(
+            query.page(run_id, DigestId::from_bytes([9; 32]), &entries),
+            Err(LocalApiErrorCode::Conflict)
+        );
+        query.cursor.as_mut().unwrap().offset = usize::MAX;
+        assert_eq!(
+            query.page(run_id, revision, &entries),
+            Err(LocalApiErrorCode::InvalidArgument)
+        );
+    }
+
+    #[test]
     fn clipboard_projection_excludes_inventory_and_detached_peers() {
         let mut status: ClipboardStatus = serde_json::from_value(serde_json::json!({
             "capability": {"backend":"test","read":true,"write":true,
@@ -1088,6 +1269,7 @@ mod tests {
                 "running": false, "interface_name": null, "mtu": 1280,
                 "pool": {"ipv4_cidr": "100.64.0.0/10", "ipv6_ula_cidr": "fd12:3456:789a::/48", "is_custom": false},
                 "local_ipv4": null, "local_ipv6": null, "local_conflict_unresolved": false,
+                "local_conflicts": {"ipv4":null, "ipv6":null},
                 "peers": [], "routes": [], "local_physical_subnets": [],
                 "active_conntrack_flows": 0, "active_snat_flows": 0,
                 "can_edit_pool": false, "can_manage_routes": false,
@@ -1179,7 +1361,10 @@ mod tests {
             protocol: "tcp".into(),
         };
         for meta in [
-            StreamOpenMeta::Terminal,
+            StreamOpenMeta::Terminal {
+                workspace: Some("mio-interactive".into()),
+            },
+            StreamOpenMeta::Terminal { workspace: None },
             StreamOpenMeta::Upload,
             StreamOpenMeta::Download { receipt },
             StreamOpenMeta::Forward { entry },

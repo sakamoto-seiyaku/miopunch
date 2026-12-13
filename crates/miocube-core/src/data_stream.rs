@@ -641,6 +641,88 @@ impl DataReader {
 pub(crate) mod tests {
     use super::*;
 
+    /// Both endpoints see real record framing, including partial reads and
+    /// EOF. The tiny duplex buffers force multiple polls per record.
+    fn local_pair(capacity: usize) -> (DataStream, DataStream) {
+        let (client, read, write) = DataStream::local(capacity);
+        let peer = DataStream {
+            send: DataWriter {
+                inner: Some(Writer::Local(Some(write))),
+                finished: None,
+                terminated: false,
+            },
+            recv: DataReader(Reader::Local(Some(read)), ReadRecord::default()),
+        };
+        (client, peer)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_target_write_failure_after_ready_never_completes_an_exchange() {
+        use crate::forwarding::{Exchange, Open, Ready, exchange, serve_tcp_exchange};
+        for response_bytes in [0, 1] {
+            let (client, mut server) = local_pair(2);
+            let (socket, mut target) = tokio::io::duplex(1);
+            target.write_all(b"!").await.unwrap();
+            let serve = async {
+                let open = server.read_control::<Open>().await.unwrap();
+                assert_eq!(open.tcp_response_bytes, Some(response_bytes));
+                server
+                    .write_control(&Ready { connected: true })
+                    .await
+                    .unwrap();
+                drop(target);
+                serve_tcp_exchange(server, socket, response_bytes).await
+            };
+            let request = exchange(
+                client,
+                "127.0.0.1:99".parse().unwrap(),
+                b"request",
+                Exchange::Tcp { response_bytes },
+            );
+            let (result, served) = tokio::join!(request, serve);
+            assert!(served.is_err());
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_detached_record_cannot_acknowledge_a_full_terminal_queue() {
+        use crate::terminal::{self, TerminalOutput};
+        let (client, mut peer) = local_pair(2);
+        let (_input, outgoing) = tokio::sync::mpsc::channel(1);
+        let (incoming, mut records) = terminal::output_queue();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let consume = terminal::consume_on_stream(
+            client,
+            std::future::pending(),
+            &cancel,
+            outgoing,
+            incoming,
+            true,
+        );
+        let send = async {
+            for n in 0..terminal::QUEUE_CAPACITY {
+                peer.write_chunk(&[1, n as u8]).await.unwrap();
+            }
+            // Truncate the last record after its length prefix.
+            let Some(Writer::Local(Some(wire))) = &mut peer.send.inner else {
+                unreachable!()
+            };
+            wire.write_u32(1).await.unwrap();
+            peer.finish().unwrap();
+            assert!(peer.read_chunk_or_end().await.unwrap().is_none());
+        };
+        let (completed, ()) = tokio::join!(consume, send);
+        assert!(!completed);
+        for n in 0..terminal::QUEUE_CAPACITY {
+            assert!(
+                matches!(records.recv().await, Some(TerminalOutput::Bytes { data }) if data == [n as u8])
+            );
+        }
+        assert!(records.recv().await.is_none());
+    }
+
     #[test]
     fn short_writes_and_partial_drain_do_not_reset_oldest_delta() {
         let mut flight = DeltaFlight::default();

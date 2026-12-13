@@ -103,8 +103,7 @@ impl ServiceScope {
                     || saved
                         .service_access()
                         .ok()
-                        .and_then(|access| access.notification_access(*scope, true))
-                        .is_none()
+                        .is_none_or(|access| !access.notification_permitted(*scope))
                 {
                     cancel.cancel();
                 }
@@ -491,6 +490,9 @@ impl ServiceDialer {
                     self.dials.hold_web.set(None);
                     std::future::pending::<()>().await;
                 }
+                if Instant::now() >= attempt.deadline {
+                    return Err(Failure::Unavailable(ConnectError::DeadlineExceeded));
+                }
                 let contact = if guest {
                     ServiceContact::Legacy(
                         self.coordinator
@@ -764,7 +766,14 @@ impl ServiceDialer {
                         .as_ref()
                         .map(|r| r.maintenance.path_retry_base_ms)
                         .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms);
-                    n0_future::time::sleep(Duration::from_millis(retry)).await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ConnectError::Cancelled.into()),
+                        _ = n0_future::time::sleep_until(at) => {
+                            return Err(crate::business_channel::RecoveryExpired.into());
+                        }
+                        _ = n0_future::time::sleep(Duration::from_millis(retry)) => {}
+                    }
                 }
             }
         }
@@ -1082,7 +1091,13 @@ pub(super) fn receive_members(
     clipboard: &std::rc::Rc<clipboard_host::BrowserClipboard>,
     budget: Duration,
 ) {
-    use crate::shared_member_relay::{ATTACH, OFFER, read_operation};
+    use crate::shared_member_relay::{ATTACH, OFFER, RELEASE_IDLE, read_operation};
+
+    enum Work {
+        Relay(u8, MemberStream),
+        Single(MemberService, MemberStream),
+        File(ChannelHandle, BoundChannel),
+    }
     incoming.install_active(
         FUSED_MEMBER_ALPN,
         32,
@@ -1107,139 +1122,117 @@ pub(super) fn receive_members(
             let clipboard = clipboard.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let _relay_registration = relay_registration;
-                use futures_util::{StreamExt, stream::FuturesUnordered};
                 let relay_paths = relay.maintain(
                     &connection,
                     budget,
                     || !has_direct(&connection),
                     |address| validate_relay_path(&endpoint, &gate, &connection, budget, address),
                 );
-                let business = async {
-                    let mut handlers = FuturesUnordered::new();
-                    let pairs = Arc::new(Pairings::new(&connection));
-                    loop {
-                        let incoming = tokio::select! {
-                            _ = connection.closed() => break,
-                            _ = handlers.next(), if !handlers.is_empty() => continue,
-                            incoming = connection.incoming_bi(), if handlers.len() < 100 => {
-                                match incoming { Ok(incoming) => incoming, Err(_) => break }
-                            }
-                        };
-                        let connection = connection.clone();
-                        let gate = gate.clone();
-                        let endpoint = endpoint.clone();
-                        let relay = relay.clone();
-                        let files = files.clone();
-                        let clipboard = clipboard.clone();
-                        let pairs = pairs.clone();
-                        handlers.push(async move {
-                            let opening = n0_future::time::Instant::now();
-                            let Ok(Ok(mut stream)) =
-                                n0_future::time::timeout(budget, incoming.accept_unclassified())
-                                    .await
-                            else {
-                                return;
-                            };
-                            if stream.is_relay() {
-                                match read_operation(&mut stream).await {
-                                    Ok(ATTACH) => {
-                                        let _ = relay.attach(&connection, stream).await;
-                                    }
-                                    Ok(OFFER) if !has_direct(&connection) => {
-                                        if let Ok(address) =
-                                            relay.receive_offer(&connection, stream).await
-                                        {
-                                            validate_relay_path(
-                                                &endpoint,
-                                                &gate,
-                                                &connection,
-                                                budget,
-                                                address,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                return;
-                            }
-                            let Ok(Ok((service, stream))) = n0_future::time::timeout(
-                                budget.saturating_sub(opening.elapsed()),
-                                MemberService::classify(stream),
-                            )
-                            .await
-                            else {
-                                return;
-                            };
-                            if matches!(
-                                service,
-                                MemberService::DesktopStreamMedia
-                                    | MemberService::DesktopStreamAudio
-                            ) {
-                                desktop_stream::receive(&connection, service, stream).await;
-                                return;
-                            }
-                            let allowed = gate
-                                .service_snapshot()
-                                .ok()
-                                .and_then(|saved| saved.service_access().ok())
-                                .is_some_and(|access| {
-                                    let Ok(peer) =
-                                        VerifyingKey::from_bytes(connection.remote_id().as_bytes())
-                                    else {
-                                        return false;
-                                    };
-                                    match service {
-                                        MemberService::Ping | MemberService::FileChannel => {
-                                            access.member(peer)
-                                        }
-                                        MemberService::Clipboard => {
-                                            crate::clipboard::permitted(&access, peer)
-                                        }
-                                        _ => false,
-                                    }
-                                });
-                            if !allowed {
-                                let code = if service == MemberService::FileChannel {
-                                    use crate::file_transfer::{self, FileError};
-                                    file_transfer::channel::member_stop_code(
-                                        file_transfer::stop_code(FileError::Rejected),
-                                    )
-                                } else {
-                                    1
+                let pairs = Pairings::new(&connection);
+                let business = crate::member_service::receive_members(
+                    &connection,
+                    budget,
+                    |incoming| async {
+                        let mut stream = incoming.accept_unclassified().await.ok()?;
+                        if stream.is_relay() {
+                            return Some(Work::Relay(
+                                read_operation(&mut stream).await.ok()?,
+                                stream,
+                            ));
+                        }
+                        let (service, stream) = MemberService::classify(stream).await.ok()?;
+                        let allowed = gate
+                            .service_snapshot()
+                            .ok()
+                            .and_then(|saved| saved.service_access().ok())
+                            .is_some_and(|access| {
+                                let Ok(peer) =
+                                    VerifyingKey::from_bytes(connection.remote_id().as_bytes())
+                                else {
+                                    return false;
                                 };
-                                stream.control().abort(code.into());
-                                return;
+                                match service {
+                                    MemberService::Ping
+                                    | MemberService::FileChannel
+                                    | MemberService::DesktopStreamMedia
+                                    | MemberService::DesktopStreamAudio => access.member(peer),
+                                    MemberService::Clipboard => {
+                                        crate::clipboard::permitted(&access, peer)
+                                    }
+                                    _ => false,
+                                }
+                            });
+                        if !allowed {
+                            let code = if service == MemberService::FileChannel {
+                                use crate::file_transfer::{self, FileError};
+                                file_transfer::channel::member_stop_code(file_transfer::stop_code(
+                                    FileError::Rejected,
+                                ))
+                            } else {
+                                1
+                            };
+                            stream.control().abort(code.into());
+                            return None;
+                        }
+                        if service == MemberService::FileChannel {
+                            let (handle, stream) =
+                                pairs.match_stream(service, stream).await.ok()??;
+                            Some(Work::File(handle, stream))
+                        } else {
+                            Some(Work::Single(service, stream))
+                        }
+                    },
+                    |work| async {
+                        match work {
+                            Work::Relay(ATTACH, stream) => {
+                                let _ = relay.attach(&connection, stream).await;
                             }
-                            if service == MemberService::Ping {
+                            Work::Relay(RELEASE_IDLE, stream) => {
+                                let _ = relay.release_idle(&connection, stream).await;
+                            }
+                            Work::Relay(OFFER, stream) if !has_direct(&connection) => {
+                                if let Ok(address) = relay.receive_offer(&connection, stream).await
+                                {
+                                    validate_relay_path(
+                                        &endpoint,
+                                        &gate,
+                                        &connection,
+                                        budget,
+                                        address,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Work::Relay(..) => {}
+                            Work::File(handle, stream) => {
+                                let transport =
+                                    ServiceConnection::paired(connection.clone(), handle);
+                                let origin = stream.carrier_origin();
+                                files.receive_member(transport, stream, origin);
+                            }
+                            Work::Single(MemberService::Ping, stream) => {
                                 let _ = crate::member_service::serve_ping(
                                     stream,
                                     Duration::from_secs(5),
                                 )
                                 .await;
-                                return;
                             }
-                            if service == MemberService::FileChannel {
-                                let Ok(Ok(Some((handle, stream)))) = n0_future::time::timeout(
-                                    budget.saturating_sub(opening.elapsed()),
-                                    pairs.match_stream(service, stream),
-                                )
-                                .await
-                                else {
-                                    return;
-                                };
-                                let transport = ServiceConnection::paired(connection, handle);
-                                let origin = stream.carrier_origin();
-                                files.receive_member(transport, stream, origin);
-                            } else if service == MemberService::Clipboard {
-                                let transport = ServiceConnection::member(connection, stream);
-                                if transport.track(&gate, service.legacy_alpn()).is_ok() {
+                            Work::Single(MemberService::Clipboard, stream) => {
+                                let transport =
+                                    ServiceConnection::member(connection.clone(), stream);
+                                if transport
+                                    .track(&gate, MemberService::Clipboard.legacy_alpn())
+                                    .is_ok()
+                                {
                                     let _ = clipboard.run(transport).await;
                                 }
                             }
-                        });
-                    }
-                };
+                            Work::Single(service, stream) => {
+                                desktop_stream::receive(&connection, service, stream).await;
+                            }
+                        }
+                    },
+                );
                 tokio::select! { _ = business => {}, _ = relay_paths => {} }
             });
         }

@@ -8,11 +8,12 @@ case "${1:---user}" in
     *) echo "usage: uninstall.sh [--user|--system]" >&2; exit 2 ;;
 esac
 state=$prefix/lib/miocube-tar
+replay_entry=lib/miocube-tar/uninstall.sh
 
 validate_path() {
     case "$1" in
         *..*) exit 1 ;;
-        bin/miocube|bin/MioCube-Onboarding|lib/miocube-tar/uninstall.sh|lib/systemd/system/"$unit"|share/systemd/user/"$unit"|share/applications/miocube.desktop|share/doc/miocube/*|share/icons/hicolor/*/apps/miocube*) ;;
+        bin/miocube|bin/MioCube-Onboarding|"$replay_entry"|lib/systemd/system/"$unit"|share/systemd/user/"$unit"|share/applications/miocube.desktop|share/doc/miocube/*|share/icons/hicolor/*/apps/miocube*) ;;
         *) echo "Unexpected manifest path: $1" >&2; exit 1 ;;
     esac
 }
@@ -27,6 +28,11 @@ stage_dir() {
 remove_owned() {
     while read -r inode crc size path; do
         validate_path "$path"
+        if [ "$path" = "$replay_entry" ]; then
+            [ "$2" = entry ] || continue
+        else
+            [ "$2" = payload ] || continue
+        fi
         dest=$prefix/$path
         if [ -f "$dest" ] && [ ! -L "$dest" ]; then
             actual=$(stat -c '%d:%i' "$dest")
@@ -83,7 +89,7 @@ recover() {
     for journal in manifest publishing; do
         if [ -f "$state/$journal" ]; then
             pending=$state/$journal
-            remove_owned "$pending"
+            remove_owned "$pending" payload
         fi
     done
     if [ -f "$state/plan" ]; then
@@ -100,6 +106,13 @@ recover() {
         } <"$state/plan"
     fi
     if [ -f "$pending" ]; then sync_removals "$pending"; fi
+    # Keep both the advertised command and its ownership journal until
+    # every payload filesystem has acknowledged removal.
+    for journal in manifest publishing; do
+        if [ -f "$state/$journal" ]; then
+            remove_owned "$state/$journal" entry
+        fi
+    done
     rm -f "$state/list" "$state/next" "$state/plan" "$state/records" "$state/publishing" "$state/manifest"
     sync -f "$state"
     rmdir "$state" 2>/dev/null || echo "Preserving nonempty directory: $state" >&2

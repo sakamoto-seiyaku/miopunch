@@ -2271,6 +2271,7 @@ mod windows_backend {
 
     /// Real Windows Session N backend powering `--desktop-agent`.
     pub struct WindowsAgentBackend {
+        _display_recovery: Option<crate::desktop_stream::DisplayRecovery>,
         data_dir: PathBuf,
         runtime: tokio::runtime::Handle,
         media: Arc<WindowsMedia>,
@@ -2305,6 +2306,9 @@ mod windows_backend {
                 // Match WindowsInput's hook marker so agent-injected controls
                 // cannot cancel an incoming route or be recaptured as local input.
                 input_marker: 0x4d69_6f43 ^ std::process::id() as usize,
+                _display_recovery: (session_id != 0)
+                    .then(|| crate::desktop_stream::DisplayRecovery::start(&data_dir))
+                    .transpose()?,
                 data_dir,
                 runtime,
                 media,
@@ -2488,7 +2492,17 @@ mod windows_backend {
                 } = spawn_offered_pipeline(
                     factory(false),
                     Some(factory(true)),
-                    candidates,
+                    candidates
+                        .into_iter()
+                        .map(|codec| {
+                            crate::desktop_stream::VideoProfile::from(
+                                crate::desktop_stream::StreamSettings {
+                                    codec,
+                                    ..initial_settings
+                                },
+                            )
+                        })
+                        .collect(),
                     CapturePipelineInputs {
                         initial_settings,
                         evidence: None,
@@ -2504,7 +2518,7 @@ mod windows_backend {
                     },
                 )?;
 
-                let ((topology, capture), worker_done) =
+                let ((topology, capture, _profile), worker_done) =
                     await_capture_ready(&stream_cancel, ready, worker_done).await?;
 
                 let events = AgentDesktopEvents::new(req.egress.clone());

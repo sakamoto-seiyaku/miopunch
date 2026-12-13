@@ -1287,9 +1287,105 @@ impl SilenceTracker {
     }
 }
 
+/// One clock and one partial frame per open capture. The slice passed to
+/// the encoder never spans a published idle heartbeat.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct CaptureFramer {
+    samples: Vec<f32>,
+    audible_packet: bool,
+    last_us: Option<u64>,
+    silence: SilenceTracker,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureFramer {
+    pub(super) fn reset(&mut self) {
+        self.samples.clear();
+        self.audible_packet = false;
+        self.last_us = None;
+        self.silence.reset();
+    }
+
+    pub(super) fn idle(&mut self, now_us: u64) -> bool {
+        let last = self.last_us.replace(now_us).unwrap_or(now_us);
+        let elapsed = Duration::from_micros(now_us.saturating_sub(last));
+        if self.silence.observe_idle(elapsed) != SilenceDecision::Heartbeat {
+            return false;
+        }
+        self.samples.clear();
+        self.audible_packet = false;
+        true
+    }
+
+    pub(super) fn packet(
+        &mut self,
+        now_us: u64,
+        mut pcm: &[f32],
+        silent: bool,
+        mut emit: impl FnMut(SilenceDecision, &[f32]) -> bool,
+    ) {
+        self.last_us = Some(now_us);
+        while !pcm.is_empty() {
+            let count = pcm
+                .len()
+                .min(AUDIO_FRAME_INTERLEAVED_SAMPLES - self.samples.len());
+            self.samples.extend_from_slice(&pcm[..count]);
+            self.audible_packet |= !silent;
+            pcm = &pcm[count..];
+            if self.samples.len() == AUDIO_FRAME_INTERLEAVED_SAMPLES {
+                let action = self.silence.observe_frame(
+                    &self.samples,
+                    !self.audible_packet,
+                    Duration::from_millis(AUDIO_FRAME_MS as u64),
+                );
+                let more = emit(action, &self.samples);
+                self.samples.clear();
+                self.audible_packet = false;
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_heartbeat_cuts_partial_pcm_but_continuous_packets_join() {
+        for cut in [false, true] {
+            let mut framer = CaptureFramer::default();
+            let a = [0.1; 960];
+            let b = [0.0; 960];
+            framer.packet(0, &a, false, |_, _| unreachable!());
+            if cut {
+                let beats: Vec<_> = (1..=40).filter(|tick| framer.idle(tick * 25_000)).collect();
+                assert_eq!(beats, [20, 30, 40]);
+            }
+            let mut output = Vec::new();
+            framer.packet(if cut { 1_010_000 } else { 10_000 }, &b, true, |_, pcm| {
+                output.extend_from_slice(pcm);
+                true
+            });
+            if cut {
+                assert!(output.is_empty());
+                framer.packet(1_020_000, &a, false, |action, pcm| {
+                    assert_eq!(action, SilenceDecision::Encode);
+                    output.extend_from_slice(pcm);
+                    true
+                });
+                assert_eq!(output, [b, a].concat());
+            } else {
+                assert_eq!(output, [a, b].concat());
+            }
+            framer.packet(2_000_000, &a, false, |_, _| unreachable!());
+            framer.reset();
+            framer.packet(0, &b, true, |_, _| unreachable!());
+        }
+    }
 
     fn constant_frame(left: f32, right: f32) -> Vec<f32> {
         let mut out = Vec::with_capacity(AUDIO_FRAME_INTERLEAVED_SAMPLES);

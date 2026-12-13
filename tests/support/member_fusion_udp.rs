@@ -845,12 +845,14 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
         Cancel,
         Network,
         Revoke,
+        Toggle,
         Timeout,
     }
     for (stop, kind) in [
         (Stop::Cancel, ErrorKind::Interrupted),
         (Stop::Network, ErrorKind::Interrupted),
         (Stop::Revoke, ErrorKind::PermissionDenied),
+        (Stop::Toggle, ErrorKind::PermissionDenied),
         (Stop::Timeout, ErrorKind::TimedOut),
     ] {
         let stun = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -889,6 +891,8 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
         )
         .await;
         let token = CancellationToken::new();
+        let mut original =
+            OriginalStream::open(&pair.connections[0], &pair.connections[1], 1).await;
         // The timeout case must expire before STUN's own three-second timeout.
         let budget = match stop {
             Stop::Timeout => Duration::from_millis(2500),
@@ -930,6 +934,13 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
                 Stop::Cancel => token.cancel(),
                 Stop::Network => pair.endpoints[0].network_change().await,
                 Stop::Revoke => pair.nodes[0].udp_connector().set_udp_enabled(false),
+                Stop::Toggle => {
+                    // Neither the caller nor the peer gets a scheduling turn
+                    // between writes on this current-thread runtime.
+                    let connector = pair.nodes[0].udp_connector();
+                    connector.set_udp_enabled(false);
+                    connector.set_udp_enabled(true);
+                }
                 Stop::Timeout => {}
             }
         })
@@ -961,6 +972,26 @@ async fn enhanced_round_classifies_and_releases_interrupted_observation() {
                 .iter()
                 .all(|connection| relay_is_selected(connection, &pair.url))
         );
+        if matches!(stop, Stop::Toggle) {
+            let next = coordinate_once(&pair, 0, Instant::now() + BUSINESS_LIMIT);
+            let answer = async {
+                let first = reply_one_stun(&stun).await;
+                pair.nodes[0].udp_connector().set_udp_enabled(true);
+                let second = reply_one_stun(&stun).await;
+                assert_ne!(first, second);
+                assert!(expected.contains(&first) && expected.contains(&second));
+            };
+            let (plan, ()) = time::timeout(BUSINESS_LIMIT, async { tokio::join!(next, answer) })
+                .await
+                .expect("the next round must reclaim both observation slots");
+            let peer = paired_plan(&pair, 0, &plan).await;
+            assert_eq!(plan.local_samples().len(), 1);
+            assert_eq!(peer.local_samples().len(), 1);
+        }
+        time::timeout(BUSINESS_LIMIT, original.round_trip(2))
+            .await
+            .expect("the original business stream survived the interrupted round");
+        drop(original);
         if matches!(stop, Stop::Revoke) {
             let error = pair.connections[1]
                 .coordinate_udp_plan(

@@ -5,12 +5,15 @@ use crate::{
     data_stream::DataStream,
     device_name::DeviceNames,
     management_auth::{ManagementAuth, NetworkAnchor},
+    management_record::{HistoryPrefix, HistoryRecord, MAX_PAGE_BYTES, raw_records_page},
     service_policy::{GuestInvitation, MAX_RECORDS, ServiceLedger},
 };
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
 
+/// Ordered complete originals, not a pending queue or a service ledger.
+/// Page limits apply during transfer, never to the entire applied history.
 pub type ManagementRecords = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 #[derive(Serialize, Deserialize)]
 pub enum GuestRequest {
@@ -30,7 +33,7 @@ pub async fn write_guest(
     exchange
         .send_message(
             iroh::endpoint::ControlMessageFormat::LengthPrefixed32 {
-                maximum: 16 * 1024 * 1024,
+                maximum: MAX_PAGE_BYTES,
             },
             &bytes,
         )
@@ -42,7 +45,7 @@ pub async fn read_guest<T: serde::de::DeserializeOwned>(
 ) -> io::Result<T> {
     let bytes = exchange
         .recv_message(iroh::endpoint::ControlMessageFormat::LengthPrefixed32 {
-            maximum: 16 * 1024 * 1024,
+            maximum: MAX_PAGE_BYTES,
         })
         .await
         .map_err(io::Error::other)?;
@@ -165,10 +168,19 @@ impl ServiceBundle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemberSyncMode {
     Full,
     Management,
+    /// Routine member contact with signed names, without service policies.
+    Names,
+}
+
+impl MemberSyncMode {
+    pub fn carries_names(self) -> bool {
+        matches!(self, Self::Names | Self::Full)
+    }
 }
 
 #[derive(Clone)]
@@ -199,32 +211,39 @@ impl MemberSyncMembership {
     }
 }
 
-/// The admitted member exchange carries management history in either mode.
-/// Explicit service synchronization also shares service policies and names.
+/// Every admitted member exchange carries management history.
+/// Only Full includes services. Both Names and Full carry signed names.
 #[derive(Serialize, Deserialize)]
 pub struct MemberSync {
     #[serde(flatten)]
     pub bundle: ServiceBundle,
     #[serde(default, skip_serializing_if = "DeviceNames::is_empty")]
     pub device_names: DeviceNames,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    management_only: bool,
+    mode: MemberSyncMode,
 }
 
-// A distinct outer shape makes old receivers reject a paged transfer before
-// they can mistake its first page for a complete history.
+// Single bundles are complete. Paged exchanges end only at a service tail;
+// no page of originals can be mistaken for the final commit candidate.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum MemberSyncWire {
+    Prefix {
+        member_sync_prefix: usize,
+        mode: MemberSyncMode,
+    },
+    Originals {
+        member_sync_originals: usize,
+        mode: MemberSyncMode,
+    },
     Offer {
         member_sync_offer: Vec<Hash>,
-        management_only: bool,
+        mode: MemberSyncMode,
     },
     Page {
         member_sync_page: MemberSync,
         continues: bool,
     },
-    Legacy(MemberSync),
+    Single(MemberSync),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -291,6 +310,50 @@ async fn verify_additions(
     }
 }
 
+// A known signed header is not evidence that the peer supplied its complete
+// body. Validate that binding before discarding duplicates from direct frames.
+fn additions(auth: &ManagementAuth, page: ManagementRecords) -> io::Result<ManagementRecords> {
+    let mut additions = Vec::new();
+    for (bytes, body) in page {
+        if let Some(header) = auth.header_by_hash(Hash::digest(&bytes)) {
+            crate::management_auth::validate_complete_header(
+                header.as_ref().clone(),
+                body.as_deref(),
+                auth.anchor(),
+            )
+            .map_err(|_| rejected())?;
+        } else {
+            additions.push((bytes, body));
+        }
+    }
+    Ok(additions)
+}
+
+// Both transfer directions use the same binary envelope. A single original
+// may exceed the scheduling target, but never the hard frame bound.
+fn page_fits(size: usize, record: &(Vec<u8>, Option<Vec<u8>>)) -> Option<usize> {
+    let next = size.saturating_add(8).saturating_add(record.byte_len());
+    (size == 4 || next <= history::TARGET_BYTES).then_some(next)
+}
+
+// If the receiver is ahead, compare just the sender's range. A different
+// ordering or fork falls back to asking for actual missing IDs.
+fn verified_prefix(auth: &ManagementAuth, count: usize) -> HistoryPrefix {
+    use crate::management_auth::{history_seed, history_step};
+
+    if count >= auth.headers().len() {
+        return HistoryPrefix::from_verified(auth);
+    }
+    HistoryPrefix {
+        count: count as u64,
+        revision: auth.headers()[..count]
+            .iter()
+            .fold(history_seed(auth.anchor()), |prev, h| {
+                history_step(prev, Hash::digest(h))
+            }),
+    }
+}
+
 impl MemberSync {
     pub fn management(records: ManagementRecords) -> Self {
         Self::new(
@@ -319,26 +382,26 @@ impl MemberSync {
         let mut sync = Self {
             bundle,
             device_names,
-            management_only: false,
+            mode,
         };
-        sync.restrict(mode);
+        if mode != MemberSyncMode::Full {
+            sync.bundle.services.clear();
+        }
+        if !mode.carries_names() {
+            sync.device_names = DeviceNames::default();
+        }
         sync
     }
 
     pub fn mode(&self) -> MemberSyncMode {
-        if self.management_only {
-            MemberSyncMode::Management
-        } else {
-            MemberSyncMode::Full
-        }
+        self.mode
     }
 
-    fn restrict(&mut self, mode: MemberSyncMode) {
-        if mode == MemberSyncMode::Management {
-            self.management_only = true;
-            self.bundle.services.clear();
-            self.device_names = DeviceNames::default();
+    fn check_reply(&self, reply: Self) -> io::Result<Self> {
+        if self.mode != reply.mode {
+            return Err(rejected());
         }
+        Ok(reply)
     }
 
     pub(crate) async fn exchange(
@@ -348,21 +411,21 @@ impl MemberSync {
     ) -> io::Result<Self> {
         let mut stream = DataStream::open(connection).await?;
         self.write(&mut stream).await?;
-        let mut reply = Self::read(&mut stream, anchor).await?;
-        // Older responders return the full bundle regardless of the flag.
-        reply.restrict(self.mode());
-        Ok(reply)
+        self.check_reply(Self::read(&mut stream, anchor).await?)
     }
 
-    fn validate_service_tail(&self) -> io::Result<()> {
-        if self.bundle.services.len() > MAX_RECORDS {
-            return Err(rejected());
-        }
-        if self.management_only
-            && (!self.bundle.services.is_empty() || !self.device_names.is_empty())
+    fn validate_mode(&self) -> io::Result<()> {
+        if self.bundle.services.len() > MAX_RECORDS
+            || (self.mode != MemberSyncMode::Full && !self.bundle.services.is_empty())
+            || (!self.mode.carries_names() && !self.device_names.is_empty())
         {
             return Err(rejected());
         }
+        Ok(())
+    }
+
+    fn validate_service_tail(&self) -> io::Result<()> {
+        self.validate_mode()?;
         let empty_tail = serde_json::to_vec(&MemberSyncWire::Page {
             member_sync_page: Self {
                 bundle: ServiceBundle {
@@ -370,7 +433,7 @@ impl MemberSync {
                     services: Vec::new(),
                 },
                 device_names: self.device_names.clone(),
-                management_only: self.management_only,
+                mode: self.mode,
             },
             continues: false,
         })?;
@@ -400,7 +463,7 @@ impl MemberSync {
                             services: remaining.to_vec(),
                         },
                         device_names: self.device_names.clone(),
-                        management_only: self.management_only,
+                        mode: self.mode,
                     },
                     continues: false,
                 })?;
@@ -408,7 +471,7 @@ impl MemberSync {
                     return write_bundle_bytes(&final_bytes, stream).await;
                 }
             }
-            if remaining.is_empty() || self.management_only {
+            if remaining.is_empty() || self.mode != MemberSyncMode::Full {
                 return Err(rejected());
             }
             let mut count = 0usize;
@@ -432,7 +495,7 @@ impl MemberSync {
                             services: remaining[..count].to_vec(),
                         },
                         device_names: DeviceNames::default(),
-                        management_only: self.management_only,
+                        mode: self.mode,
                     },
                     continues: true,
                 })?;
@@ -449,67 +512,75 @@ impl MemberSync {
         }
     }
 
-    pub async fn write(&self, stream: &mut DataStream) -> io::Result<()> {
+    fn single_frame(&self) -> io::Result<Option<Vec<u8>>> {
         self.validate_service_tail()?;
-        let raw_management_bytes: usize = self
-            .bundle
-            .management
+        let records = &self.bundle.management;
+        if records.len() > POLICY_PAGE_RECORDS {
+            return Ok(None);
+        }
+        let raw = records
             .iter()
             .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
-            .sum();
-        let raw_service_bytes: usize = self.bundle.services.iter().map(Vec::len).sum();
-        if self.bundle.management.len() <= MAX_RECORDS
-            && raw_management_bytes.saturating_add(raw_service_bytes) <= MAX_BUNDLE_BYTES / 2
-        {
-            let bytes = serde_json::to_vec(self)?;
-            if bytes.len() <= MAX_BUNDLE_BYTES {
-                return write_bundle_bytes(&bytes, stream).await;
-            }
+            .chain(self.bundle.services.iter().map(Vec::len))
+            .sum::<usize>();
+        if raw > history::TARGET_BYTES / 2 {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(self)?;
+        Ok((bytes.len() <= history::TARGET_BYTES).then_some(bytes))
+    }
+
+    /// One-way transfer. The frame preceding the raw pages declares their
+    /// total record count, leaving the full binary page budget for originals.
+    pub async fn write(&self, stream: &mut DataStream) -> io::Result<()> {
+        if let Some(bytes) = self.single_frame()? {
+            return write_bundle_bytes(&bytes, stream).await;
         }
         let mut remaining = self.bundle.management.as_slice();
-        while !remaining.is_empty() {
-            let (count, bytes) =
-                crate::management_record::encode_history_page(remaining, |records| {
-                    serde_json::to_vec(&MemberSyncWire::Page {
-                        member_sync_page: MemberSync {
-                            bundle: ServiceBundle {
-                                management: records.to_vec(),
-                                services: Vec::new(),
-                            },
-                            device_names: DeviceNames::default(),
-                            management_only: self.management_only,
-                        },
-                        continues: true,
-                    })
-                    .map_err(io::Error::other)
-                })?;
-            write_bundle_bytes(&bytes, stream).await?;
-            remaining = &remaining[count..];
+        if !remaining.is_empty() {
+            let start = MemberSyncWire::Originals {
+                member_sync_originals: remaining.len(),
+                mode: self.mode,
+            };
+            write_bundle_bytes(&serde_json::to_vec(&start)?, stream).await?;
+            while !remaining.is_empty() {
+                let mut count = 0;
+                let mut size = 4;
+                for record in remaining.iter().take(POLICY_PAGE_RECORDS) {
+                    let Some(next) = page_fits(size, record) else {
+                        break;
+                    };
+                    size = next;
+                    count += 1;
+                }
+                let (count, bytes) = raw_records_page(&remaining[..count], 0)?;
+                write_bundle_bytes(&bytes, stream).await?;
+                remaining = &remaining[count..];
+            }
         }
         self.write_service_tail(stream).await
     }
 
     pub async fn write_resuming(&self, stream: &mut DataStream) -> io::Result<()> {
-        const TARGET_RECORDS: usize = 128;
-        const TARGET_BYTES: usize = 1024 * 1024;
-        self.validate_service_tail()?;
-        let raw_management_bytes: usize = self
-            .bundle
-            .management
-            .iter()
-            .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
-            .sum();
-        let raw_service_bytes: usize = self.bundle.services.iter().map(Vec::len).sum();
-        if self.bundle.management.len() <= TARGET_RECORDS
-            && raw_management_bytes.saturating_add(raw_service_bytes) <= TARGET_BYTES / 2
-        {
-            let bytes = serde_json::to_vec(self)?;
-            if bytes.len() <= TARGET_BYTES {
-                return write_bundle_bytes(&bytes, stream).await;
-            }
+        if let Some(bytes) = self.single_frame()? {
+            return write_bundle_bytes(&bytes, stream).await;
         }
-        self.write_offers(stream, self.bundle.management.iter())
-            .await
+        let records = &self.bundle.management;
+        let mut skip = 0;
+        if !records.is_empty() {
+            let probe = MemberSyncWire::Prefix {
+                member_sync_prefix: records.len(),
+                mode: self.mode,
+            };
+            write_bundle_bytes(&serde_json::to_vec(&probe)?, stream).await?;
+            // A peer can decline its own originals, never grant admission.
+            let (anchor, prefix): (NetworkAnchor, HistoryPrefix) = read_bundle(stream).await?;
+            if anchor.genesis != Hash::digest(&records[0].0) {
+                return Err(rejected());
+            }
+            skip = prefix.matched_len(anchor, records);
+        }
+        self.write_offers(stream, records[skip..].iter()).await
     }
 
     /// Management-only, paged path after a negotiated revision miss. Borrow
@@ -537,10 +608,9 @@ impl MemberSync {
                 let Some(&record) = remaining.peek() else {
                     break;
                 };
-                let next = size + 8 + record.0.len() + record.1.as_ref().map_or(0, Vec::len);
-                if next > 1024 * 1024 && !page.is_empty() {
+                let Some(next) = page_fits(size, record) else {
                     break;
-                }
+                };
                 if next > MAX_BUNDLE_BYTES {
                     return Err(rejected());
                 }
@@ -555,7 +625,7 @@ impl MemberSync {
             write_bundle_bytes(
                 &serde_json::to_vec(&MemberSyncWire::Offer {
                     member_sync_offer: ids.clone(),
-                    management_only: self.management_only,
+                    mode: self.mode,
                 })?,
                 stream,
             )
@@ -570,6 +640,9 @@ impl MemberSync {
             }
             if requested.next().is_some() {
                 return Err(rejected());
+            }
+            if missing.is_empty() {
+                continue;
             }
             write_bundle_bytes(
                 &crate::management_record::encode_raw_records(&missing)?,
@@ -597,7 +670,7 @@ impl MemberSync {
     {
         let mut stream = DataStream::open(connection).await?;
         self.write_resuming(&mut stream).await?;
-        let mut reply = Self::read_resuming(
+        let reply = Self::read_resuming(
             &mut stream,
             anchor,
             self.bundle.management.clone(),
@@ -605,8 +678,7 @@ impl MemberSync {
             persist,
         )
         .await?;
-        reply.restrict(self.mode());
-        Ok(reply)
+        self.check_reply(reply)
     }
 
     pub async fn read(stream: &mut DataStream, anchor: NetworkAnchor) -> io::Result<Self> {
@@ -682,32 +754,72 @@ impl MemberSync {
         {
             return Err(rejected());
         }
+        let resumable = known.is_some();
         let mut auth = known.or_else(|| anchor.map(ManagementAuth::new).map(Arc::new));
         let mut management = local;
         let mut wire = read_bundle(stream).await?;
         let mut resume_mode = None;
-        loop {
-            let MemberSyncWire::Offer {
-                member_sync_offer: ids,
-                management_only,
-            } = wire
-            else {
-                break;
-            };
-            let verified = auth.take().ok_or_else(rejected)?;
-            if ids.is_empty()
-                || ids.len() > MAX_RECORDS
+        if let MemberSyncWire::Prefix {
+            member_sync_prefix: count,
+            mode,
+        } = wire
+        {
+            if !resumable || count == 0 {
+                return Err(rejected());
+            }
+            let verified = auth.as_ref().ok_or_else(rejected)?;
+            let prefix = verified_prefix(verified, count);
+            write_bundle_bytes(&serde_json::to_vec(&(verified.anchor(), prefix))?, stream).await?;
+            resume_mode = Some(mode);
+            wire = read_bundle(stream).await?;
+        }
+        if let MemberSyncWire::Originals {
+            member_sync_originals: mut remaining,
+            mode,
+        } = wire
+        {
+            if remaining == 0 || resume_mode.is_some() {
+                return Err(rejected());
+            }
+            while remaining != 0 {
+                let verified = auth.take().ok_or_else(rejected)?;
+                let bytes = read_bundle_bytes(stream).await?;
+                let page = crate::management_record::decode_raw_records(&bytes)?;
+                if page.is_empty() || page.len() > remaining.min(POLICY_PAGE_RECORDS) {
+                    return Err(rejected());
+                }
+                remaining -= page.len();
+                let page = additions(&verified, page)?;
+                let (verified, page) = verify_additions(verified, page).await?;
+                auth = Some(verified);
+                management.extend(page);
+            }
+            resume_mode = Some(mode);
+            wire = read_bundle(stream).await?;
+            if !matches!(wire, MemberSyncWire::Page { .. }) {
+                return Err(rejected());
+            }
+        }
+        while let MemberSyncWire::Offer {
+            member_sync_offer: ids,
+            mode,
+        } = wire
+        {
+            if !resumable
+                || ids.is_empty()
+                || ids.len() > POLICY_PAGE_RECORDS
                 || ids
                     .iter()
                     .copied()
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
                     != ids.len()
-                || resume_mode.is_some_and(|mode| mode != management_only)
+                || resume_mode.is_some_and(|expected| expected != mode)
             {
                 return Err(rejected());
             }
-            resume_mode = Some(management_only);
+            let verified = auth.as_ref().ok_or_else(rejected)?;
+            resume_mode = Some(mode);
             let missing: Vec<_> = ids
                 .into_iter()
                 .filter(|id| !verified.contains_operation(*id))
@@ -719,6 +831,11 @@ impl MemberSync {
                 stream,
             )
             .await?;
+            if missing.is_empty() {
+                wire = read_bundle(stream).await?;
+                continue;
+            }
+            let verified = auth.take().ok_or_else(rejected)?;
             let bytes = read_bundle_bytes(stream).await?;
             let page = crate::management_record::decode_raw_records(&bytes)?;
             if page.len() != missing.len() {
@@ -733,9 +850,7 @@ impl MemberSync {
             }
             let (verified, page) = verify_additions(verified, page).await?;
             auth = Some(verified);
-            if !page.is_empty() {
-                persist(page.clone()).await?;
-            }
+            persist(page.clone()).await?;
             management.extend(page);
             write_bundle_bytes(
                 &serde_json::to_vec(&SavedManagement { saved: true })?,
@@ -744,82 +859,58 @@ impl MemberSync {
             .await?;
             wire = read_bundle(stream).await?;
         }
-        let (mut sync, mut continues) = match wire {
-            MemberSyncWire::Legacy(sync) if resume_mode.is_none() => (sync, false),
-            MemberSyncWire::Legacy(_) => return Err(rejected()),
-            MemberSyncWire::Page {
-                member_sync_page,
-                continues,
-            } if anchor.is_some() => (member_sync_page, continues),
-            MemberSyncWire::Page { .. } | MemberSyncWire::Offer { .. } => return Err(rejected()),
-        };
-        if sync.bundle.management.len() > MAX_RECORDS || sync.bundle.services.len() > MAX_RECORDS {
-            return Err(rejected());
-        }
-        if resume_mode
-            .is_some_and(|mode| mode != sync.management_only || !sync.bundle.management.is_empty())
-        {
-            return Err(rejected());
-        }
-        let mut services = Vec::new();
-        let mut in_service_pages = resume_mode.is_some();
-        loop {
-            let has_management = !sync.bundle.management.is_empty();
-            if in_service_pages && has_management {
-                return Err(rejected());
-            }
-            if continues && !sync.device_names.is_empty() {
-                return Err(rejected());
-            }
-            if has_management {
-                if continues && !sync.bundle.services.is_empty() {
+        let mut sync = match wire {
+            MemberSyncWire::Single(mut sync) if resume_mode.is_none() => {
+                if sync.bundle.management.len() > POLICY_PAGE_RECORDS
+                    || sync.bundle.services.len() > MAX_RECORDS
+                {
                     return Err(rejected());
                 }
                 if let Some(view) = auth.take() {
-                    sync.bundle
-                        .management
-                        .retain(|(header, _)| !view.contains_operation(Hash::digest(header)));
-                    let (verified, page) = verify_additions(view, sync.bundle.management).await?;
+                    let page = additions(&view, sync.bundle.management)?;
+                    let (verified, page) = verify_additions(view, page).await?;
                     auth = Some(verified);
                     sync.bundle.management = page;
                 }
-            }
-            if services.len() + sync.bundle.services.len() > MAX_RECORDS {
-                return Err(rejected());
-            }
-            if !continues {
-                break;
-            }
-            if has_management {
                 management.append(&mut sync.bundle.management);
-            } else {
-                if sync.management_only || sync.bundle.services.is_empty() {
-                    return Err(rejected());
+                sync
+            }
+            MemberSyncWire::Page { .. } if anchor.is_some() => {
+                let mut services = Vec::new();
+                loop {
+                    let MemberSyncWire::Page {
+                        member_sync_page: mut page,
+                        continues,
+                    } = wire
+                    else {
+                        return Err(rejected());
+                    };
+                    if resume_mode.is_some_and(|mode| mode != page.mode)
+                        || !page.bundle.management.is_empty()
+                        || services.len() + page.bundle.services.len() > MAX_RECORDS
+                    {
+                        return Err(rejected());
+                    }
+                    if continues
+                        && (page.mode != MemberSyncMode::Full
+                            || page.bundle.services.is_empty()
+                            || !page.device_names.is_empty())
+                    {
+                        return Err(rejected());
+                    }
+                    services.append(&mut page.bundle.services);
+                    if !continues {
+                        page.bundle.services = services;
+                        break page;
+                    }
+                    resume_mode = Some(page.mode);
+                    wire = read_bundle(stream).await?;
                 }
-                in_service_pages = true;
-                services.append(&mut sync.bundle.services);
             }
-            let MemberSyncWire::Page {
-                member_sync_page: next,
-                continues: more,
-            } = read_bundle(stream).await?
-            else {
-                return Err(rejected());
-            };
-            if next.mode() != sync.mode()
-                || next.bundle.management.len() > MAX_RECORDS
-                || next.bundle.services.len() > MAX_RECORDS
-            {
-                return Err(rejected());
-            }
-            sync = next;
-            continues = more;
-        }
-        management.append(&mut sync.bundle.management);
-        services.append(&mut sync.bundle.services);
+            _ => return Err(rejected()),
+        };
         sync.bundle.management = management;
-        sync.bundle.services = services;
-        sync.restrict(sync.mode());
+        sync.validate_mode()?;
         Ok((sync, auth))
     }
 }
@@ -838,6 +929,17 @@ pub struct ServiceMerge {
     pub bundle: ServiceBundle,
     pub policy_error: Option<io::Error>,
 }
+
+/// A single commit candidate. Local waiters that became ready are part of
+/// management, never attributed to the remote delta or its page receipts.
+pub struct ReconciledHistory {
+    pub management: ManagementRecords,
+    pub pending: ManagementRecords,
+    pub auth: ManagementAuth,
+    pub ledger: ServiceLedger,
+    pub policy_error: Option<io::Error>,
+}
+
 impl ServiceBundle {
     pub fn merged(&self, anchor: NetworkAnchor, incoming: &Self) -> io::Result<Self> {
         let result = self.reconcile(anchor, incoming)?;
@@ -869,9 +971,21 @@ impl ServiceBundle {
         ServiceLedger,
         Option<io::Error>,
     )> {
+        let next = self.reconcile_with_pending(anchor, incoming, Vec::new())?;
+        Ok((next.management, next.auth, next.ledger, next.policy_error))
+    }
+
+    /// Verify the incoming history independently, then settle the local
+    /// queue before evaluating either service history against the final view.
+    pub fn reconcile_with_pending(
+        &self,
+        anchor: NetworkAnchor,
+        incoming: &Self,
+        pending: ManagementRecords,
+    ) -> io::Result<ReconciledHistory> {
         let remote =
             ManagementAuth::replay_records(anchor, &incoming.management).map_err(|_| rejected())?;
-        let (management, auth) = if incoming.management.starts_with(&self.management) {
+        let (mut management, mut auth) = if incoming.management.starts_with(&self.management) {
             (incoming.management.clone(), remote)
         } else {
             let mut management = self.management.clone();
@@ -890,25 +1004,42 @@ impl ServiceBundle {
                 ManagementAuth::replay_records(anchor, &management).map_err(|_| rejected())?;
             (management, auth)
         };
+        let mut pending = pending;
+        if !pending.is_empty() {
+            let settled = crate::pending_management::settle_after_bundle(&auth, pending)
+                .map_err(|_| rejected())?;
+            management.extend(settled.applied);
+            auth = settled.auth;
+            pending = settled.pending;
+        }
         let current =
             ServiceLedger::replay(anchor, &auth, &self.services).map_err(|_| rejected())?;
-        if incoming.services.len() > MAX_RECORDS {
-            return Ok((management, auth, current, Some(rejected())));
-        }
-        if incoming.services.is_empty() {
-            return Ok((management, auth, current, None));
-        }
-        let (ledger, error) = current.reconcile(anchor, &auth, &incoming.services);
-        Ok((management, auth, ledger, error.map(|_| rejected())))
+        let (ledger, policy_error) = if incoming.services.len() > MAX_RECORDS {
+            (current, Some(rejected()))
+        } else if incoming.services.is_empty() {
+            (current, None)
+        } else {
+            let (ledger, error) = current.reconcile(anchor, &auth, &incoming.services);
+            (ledger, error.map(|_| rejected()))
+        };
+        Ok(ReconciledHistory {
+            management,
+            pending,
+            auth,
+            ledger,
+            policy_error,
+        })
     }
 
     pub fn verify(&self, anchor: NetworkAnchor) -> io::Result<(ManagementAuth, ServiceLedger)> {
         Self::verify_parts(anchor, &self.management, &self.services)
     }
 
-    pub(crate) fn verify_parts(
+    /// Replay complete ordered originals without charging a pending or
+    /// transport-page budget. Only service records use the ledger count cap.
+    pub fn verify_parts(
         anchor: NetworkAnchor,
-        management: &ManagementRecords,
+        management: &[(Vec<u8>, Option<Vec<u8>>)],
         services: &[Vec<u8>],
     ) -> io::Result<(ManagementAuth, ServiceLedger)> {
         if services.len() > MAX_RECORDS {
@@ -923,7 +1054,7 @@ impl ServiceBundle {
             .write(stream)
             .await
     }
-    /// Read a bounded legacy bundle. Paged histories use read_verified.
+    /// Read a single bounded bundle. Paged histories require read_verified.
     pub async fn read(stream: &mut DataStream) -> io::Result<Self> {
         Ok(MemberSync::read_with_anchor(stream, None).await?.bundle)
     }
@@ -933,7 +1064,7 @@ impl ServiceBundle {
     }
 }
 
-const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUNDLE_BYTES: usize = MAX_PAGE_BYTES;
 #[cfg(feature = "miocube-test-hooks")]
 #[doc(hidden)]
 pub const TEST_MAX_BUNDLE_BYTES: usize = MAX_BUNDLE_BYTES;
@@ -1006,6 +1137,7 @@ mod tests {
         };
         let reader = async {
             let mut received = Vec::new();
+            let mut announced = false;
             loop {
                 let mut bytes = Vec::new();
                 loop {
@@ -1017,6 +1149,23 @@ mod tests {
                     bytes.resize(start + length as usize, 0);
                     wire.read_exact(&mut bytes[start..]).await.unwrap();
                 }
+                if !announced {
+                    assert!(matches!(
+                        serde_json::from_slice(&bytes).unwrap(),
+                        MemberSyncWire::Originals {
+                            member_sync_originals,
+                            mode: MemberSyncMode::Full,
+                        } if member_sync_originals == records.len()
+                    ));
+                    announced = true;
+                    continue;
+                }
+                if received.len() < records.len() {
+                    let page = crate::management_record::decode_raw_records(&bytes).unwrap();
+                    assert!(!page.is_empty() && page.len() <= POLICY_PAGE_RECORDS);
+                    received.extend(page);
+                    continue;
+                }
                 let MemberSyncWire::Page {
                     member_sync_page,
                     continues,
@@ -1024,8 +1173,7 @@ mod tests {
                 else {
                     panic!("missing page");
                 };
-                assert!(member_sync_page.bundle.management.len() <= MAX_RECORDS);
-                received.extend(member_sync_page.bundle.management);
+                assert!(member_sync_page.bundle.management.is_empty());
                 if !continues {
                     assert_eq!(member_sync_page.bundle.services, vec![vec![3]]);
                     break;
@@ -1128,6 +1276,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_way_binary_history_preserves_signed_bodies_regardless_of_digit_width() {
+        let root = p2panda_core::SigningKey::generate();
+        let admin = p2panda_core::SigningKey::generate();
+        for byte in [0, 255] {
+            let body = vec![byte; 4 * 1024 * 1024];
+            let (anchor, record) = crate::management_auth::fixtures::create(
+                &root,
+                admin.verifying_key(),
+                [1; 16],
+                Some(&body),
+            );
+            let bundle = ServiceBundle {
+                management: vec![record.into_parts()],
+                services: Vec::new(),
+            };
+            let (mut sending, mut wire, _unused) = DataStream::local(128 * 1024);
+            let (mut receiving, _unused, mut input) = DataStream::local(128 * 1024);
+            let writer = async {
+                bundle.write(&mut sending).await?;
+                sending.finish()
+            };
+            let relay = async {
+                tokio::io::copy(&mut wire, &mut input).await?;
+                input.shutdown().await
+            };
+            let (_, _, received) = tokio::try_join!(
+                writer,
+                relay,
+                ServiceBundle::read_verified(&mut receiving, anchor)
+            )
+            .unwrap();
+            assert_eq!(received.management, bundle.management);
+            let (auth, _) = received.verify(anchor).unwrap();
+            let mut damaged = received.management;
+            damaged[0].1 = None;
+            assert!(additions(&auth, damaged).is_err());
+        }
+    }
+
+    async fn transfer_known_prefix(sync: &MemberSync, base: Arc<ManagementAuth>) -> MemberSync {
+        let (mut sending, mut outgoing, mut sender_input) = DataStream::local(4096);
+        let (mut receiving, mut feedback, mut receiver_input) = DataStream::local(4096);
+        let writer = async {
+            sync.write_resuming(&mut sending).await?;
+            sending.finish()
+        };
+        let up = async {
+            tokio::io::copy(&mut outgoing, &mut receiver_input).await?;
+            receiver_input.shutdown().await
+        };
+        let down = async {
+            let bytes = tokio::io::copy(&mut feedback, &mut sender_input).await?;
+            sender_input.shutdown().await?;
+            Ok::<_, io::Error>(bytes)
+        };
+        let reader = async {
+            let delta = MemberSync::read_delta(&mut receiving, base.clone(), |_| async {
+                panic!("known originals cannot require persistence")
+            })
+            .await?;
+            receiving.finish()?;
+            Ok::<_, io::Error>(delta)
+        };
+        let (_, _, bytes, delta) = tokio::try_join!(writer, up, down, reader).unwrap();
+        let prefix = (base.anchor(), HistoryPrefix::from_verified(&base));
+        assert_eq!(bytes, serde_json::to_vec(&prefix).unwrap().len() as u64 + 8);
+        assert!(delta.matches_base(&base));
+        assert!(delta.sync.bundle.management.is_empty());
+        delta.sync
+    }
+
+    #[tokio::test]
+    async fn known_prefix_still_delivers_the_full_rule_or_only_signed_names() {
+        use crate::service_policy::{RuleTarget, Service};
+        let (anchor, records, _, admin) =
+            crate::admission_history_wire::test_fixtures::signed_history();
+        let base = Arc::new(ManagementAuth::replay_records(anchor, &records).unwrap());
+        let provider = admin.verifying_key();
+        let mut names = DeviceNames::default();
+        names.set_local(&admin, "New name").unwrap();
+        let ledger = ServiceLedger::for_network(anchor);
+        let action = ledger
+            .edit_rule(provider, Service::Files, None, RuleTarget::Guests, true)
+            .unwrap();
+        let rule = ledger.author(anchor, &base, &admin, action).unwrap();
+        let bundle = ServiceBundle {
+            management: records,
+            services: vec![rule],
+        };
+        let full = MemberSync::new(bundle.clone(), names.clone(), MemberSyncMode::Full);
+        let received = transfer_known_prefix(&full, base.clone()).await;
+        let saved = ledger
+            .merge(anchor, &base, &received.bundle.services)
+            .unwrap();
+        assert!(saved.rule(provider, Service::Files).rule.guests);
+
+        let routine = MemberSync::new(bundle.clone(), names.clone(), MemberSyncMode::Names);
+        let received = transfer_known_prefix(&routine, base.clone()).await;
+        assert_eq!(received.mode(), MemberSyncMode::Names);
+        assert!(received.bundle.services.is_empty());
+        let mut visible = DeviceNames::default();
+        visible.merge_members(&base.nodes(), received.device_names);
+        assert_eq!(visible.name(provider), Some("New name"));
+        let management = MemberSync::new(bundle, names, MemberSyncMode::Management);
+        assert!(management.device_names.is_empty());
+        assert!(management.bundle.services.is_empty());
+    }
+
+    #[test]
+    fn bundle_settles_waiters_even_when_the_service_tail_is_rejected() {
+        let (anchor, records, _, _) =
+            crate::admission_history_wire::test_fixtures::signed_history();
+        let local = ServiceBundle {
+            management: records[..1].to_vec(),
+            services: Vec::new(),
+        };
+        let mut remote = local.clone();
+        let pending = vec![records[2].clone()];
+        let waiting = local
+            .reconcile_with_pending(anchor, &remote, pending.clone())
+            .unwrap();
+        assert_eq!(waiting.pending, pending);
+        remote.management.push(records[1].clone());
+        remote.services.push(vec![0]);
+        let next = local
+            .reconcile_with_pending(anchor, &remote, waiting.pending)
+            .unwrap();
+        assert!(next.policy_error.is_some());
+        assert!(next.pending.is_empty());
+        assert_eq!(next.management, records[..3]);
+        assert!(next.auth.contains_operation(Hash::digest(&records[2].0)));
+    }
+
+    #[tokio::test]
     async fn borrowed_management_pages_send_only_the_missing_original() {
         let (_, _, mut records) = signed_genesis();
         let wanted = records[0].clone();
@@ -1154,7 +1436,7 @@ mod tests {
         assert!(matches!(
             serde_json::from_slice::<MemberSyncWire>(&offer).unwrap(),
             MemberSyncWire::Offer {
-                management_only: true,
+                mode: MemberSyncMode::Management,
                 ..
             }
         ));
@@ -1340,7 +1622,11 @@ mod tests {
                     member_sync_page: MemberSync {
                         bundle,
                         device_names: names,
-                        management_only,
+                        mode: if management_only {
+                            MemberSyncMode::Management
+                        } else {
+                            MemberSyncMode::Full
+                        },
                     },
                     continues,
                 })

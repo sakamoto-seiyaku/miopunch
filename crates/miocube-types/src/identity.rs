@@ -14,7 +14,8 @@ pub struct NodeId([u8; 32]);
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct VerifyingKeyId([u8; 32]);
 
-/// Opaque identifier of a signed record.
+/// Opaque identifier of a signed record. Parsing accepts either hex case,
+/// but success does not disambiguate a bare route name from an offer digest.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DigestId([u8; 32]);
 

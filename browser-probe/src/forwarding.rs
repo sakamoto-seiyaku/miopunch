@@ -1,7 +1,7 @@
 //! Bounded browser access to a Native provider; no host socket/listener claims.
-use super::*;
 use super::member_services::ServiceConnection as Connection;
-use crate::forwarding::{self, Protocol};
+use super::*;
+use crate::forwarding::{self, Exchange, Protocol};
 use futures_util::FutureExt;
 use std::{
     cell::{Cell, RefCell},
@@ -25,8 +25,12 @@ struct ExchangeOwner {
 }
 impl ExchangeOwner {
     fn attach(&self, connection: &Connection) {
-        self.runtime.active.borrow_mut().get_mut(&self.id)
-            .expect("live exchange owner").1 = Some(connection.clone());
+        self.runtime
+            .active
+            .borrow_mut()
+            .get_mut(&self.id)
+            .expect("live exchange owner")
+            .1 = Some(connection.clone());
     }
 
     async fn member_tcp(
@@ -35,18 +39,31 @@ impl ExchangeOwner {
         dialer: &super::member_services::ServiceDialer,
         address: EndpointAddr,
         target: std::net::SocketAddr,
-        (connection, stream, request): (Connection, crate::channel_stream::ChannelStream, forwarding::ChannelRequest),
+        (connection, stream, request): (
+            Connection,
+            crate::channel_stream::ChannelStream,
+            forwarding::ChannelRequest,
+        ),
         payload: &[u8],
         expected: usize,
     ) -> Result<Vec<u8>, crate::business_channel::ChannelFailure> {
         use crate::business_channel::{BusinessChannel, ChannelClass};
         let channel = BusinessChannel::new(host.channel_budget.clone(), ChannelClass::Forwarding);
         let address = &address;
-        let network = channel.carry_tcp(target, forwarding::TcpMode::Exchange, connection, stream, request, |at, previous| async move {
-            let (next, stream, request) = dialer.reconnect_tcp(address, at, &self.cancel, &previous).await?;
-            self.attach(&next);
-            Ok((next, stream, request))
-        });
+        let network = channel.carry_tcp(
+            target,
+            forwarding::TcpMode::Exchange,
+            connection,
+            stream,
+            request,
+            |at, previous| async move {
+                let (next, stream, request) = dialer
+                    .reconnect_tcp(address, at, &self.cancel, &previous)
+                    .await?;
+                self.attach(&next);
+                Ok((next, stream, request))
+            },
+        );
         channel.exchange_tcp(payload, expected, network).await
     }
 }
@@ -126,37 +143,55 @@ impl BrowserNetwork {
         protocol: String,
         target: String,
         payload: Vec<u8>,
-        response_bytes: u32,
+        response_bytes: Option<u32>,
     ) -> Result<Vec<u8>, JsValue> {
         self.require_device_ready()?;
         self.check_store().await?;
-        if payload.len() > forwarding::MAX_EXCHANGE
-            || response_bytes as usize > forwarding::MAX_EXCHANGE
-        {
-            return Err(error("forward exchange too large"));
-        }
         let protocol: Protocol =
             serde_json::from_value(serde_json::Value::String(protocol)).map_err(error)?;
+        let operation = match (protocol, response_bytes) {
+            (Protocol::Tcp, Some(n)) => Exchange::Tcp {
+                response_bytes: n as usize,
+            },
+            (Protocol::Udp, None) => Exchange::Udp,
+            _ => return Err(error("response_bytes is required only for TCP")),
+        };
+        operation.validate(&payload).map_err(error)?;
         let target = target.parse().map_err(error)?;
         let peer = peer.parse().map_err(error)?;
         let owner = self.forwarding.claim()?;
         let work = async {
-            let connection = if protocol == Protocol::Tcp {
+            let connection = if let Exchange::Tcp { response_bytes } = operation {
                 let address = self.service_target_address(peer)?;
                 let dialer = self.service_dialer();
-                let (connection, pair) = dialer.tcp_channel(
-                    address.clone(), n0_future::time::Instant::now() + self.caller_budget,
-                    owner.cancel.clone(), None,
-                ).await.map_err(|failure| match failure {
-                    crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
-                    | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => error(cause),
-                })?;
+                let (connection, pair) = dialer
+                    .tcp_channel(
+                        address.clone(),
+                        n0_future::time::Instant::now() + self.caller_budget,
+                        owner.cancel.clone(),
+                        None,
+                    )
+                    .await
+                    .map_err(|failure| match failure {
+                        crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
+                        | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => {
+                            error(cause)
+                        }
+                    })?;
                 owner.attach(&connection);
                 if let Some((stream, request)) = pair {
-                    return owner.member_tcp(
-                        self, &dialer, address, target, (connection, stream, request), &payload,
-                        response_bytes as usize,
-                    ).await.map_err(error);
+                    return owner
+                        .member_tcp(
+                            self,
+                            &dialer,
+                            address,
+                            target,
+                            (connection, stream, request),
+                            &payload,
+                            response_bytes,
+                        )
+                        .await
+                        .map_err(error);
                 }
                 connection
             } else {
@@ -164,8 +199,8 @@ impl BrowserNetwork {
                 owner.attach(&connection);
                 connection
             };
-            let stream = forwarding::open_on_stream(connection.stream(true).await.map_err(error)?, target).await.map_err(error)?;
-            forwarding::exchange(stream, protocol, &payload, response_bytes as usize)
+            let stream = connection.stream(true).await.map_err(error)?;
+            forwarding::exchange(stream, target, &payload, operation)
                 .await
                 .map_err(error)
         }

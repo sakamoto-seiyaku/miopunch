@@ -187,6 +187,11 @@ struct Store {
     cleared: Mutex<Probes>,
     probe_changed: tokio::sync::Notify,
     records: Mutex<BTreeMap<String, (SystemTime, Record)>>,
+    quarantined: BTreeSet<String>,
+    // Rebuild acknowledgements on each open from the independent Downloads
+    // journal. An empty set after a crash only retains more receipts.
+    #[cfg(any(target_os = "android", test))]
+    exported: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -215,6 +220,7 @@ impl Journal {
         }
         paths.sort_unstable_by_key(|(terminal, _)| !*terminal);
         let mut stale = Vec::new();
+        let mut quarantined = BTreeSet::new();
         for (terminal, path) in paths {
             let stem = path.file_stem().and_then(|name| name.to_str());
             if !terminal
@@ -224,15 +230,28 @@ impl Journal {
                 stale.push(id.to_owned());
                 continue;
             }
-            let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
-            record.validate().map_err(io::Error::other)?;
-            let id = record.identity().offer.id.clone();
-            if stem != Some(id.as_str())
-                || terminal != matches!(record, Record::Sent(_))
-                || records.contains_key(&id)
-            {
-                return Err(io::Error::other("invalid file task record name"));
+            let key = stem
+                .filter(|id| file_transfer::is_lowercase_hex(id, 32))
+                .ok_or_else(|| io::Error::other("invalid file task record name"))?;
+            if quarantined.contains(key) {
+                continue;
             }
+            let bytes = fs::read(&path)?;
+            let decoded = serde_json::from_slice::<Record>(&bytes)
+                .ok()
+                .filter(|record| {
+                    record.identity().offer.id == key
+                        && terminal == matches!(record, Record::Sent(_))
+                        && record.validate().is_ok()
+                });
+            let Some(mut record) = decoded else {
+                // A damaged .sent may supersede a perfectly readable .json.
+                // Neither file may be pruned, overwritten or used as proof of absence.
+                tracing::warn!(id = key, "file task quarantined until journal repair");
+                quarantined.insert(key.to_owned());
+                continue;
+            };
+            let id = key.to_owned();
             let valid_location = match &record {
                 Record::Sent(_) => true,
                 Record::Send {
@@ -357,6 +376,9 @@ impl Journal {
             probe_changed: Default::default(),
             directory,
             records: Mutex::new(records),
+            quarantined,
+            #[cfg(any(target_os = "android", test))]
+            exported: Mutex::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
             probe: Mutex::default(),
         }));
@@ -371,6 +393,71 @@ impl Journal {
     #[cfg(test)]
     pub fn records(&self) -> Vec<Record> {
         self.sorted_records(true)
+    }
+
+    pub(super) fn quarantined(&self) -> impl Iterator<Item = String> + '_ {
+        self.0.quarantined.iter().cloned()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn pending_exports(&self) -> Vec<file_transfer::ReceivedFile<PathBuf>> {
+        let records = self.0.records.lock().unwrap();
+        let exported = self.0.exported.lock().unwrap();
+        records
+            .iter()
+            .filter(|(id, _)| !exported.contains(*id))
+            .filter_map(|(_, (_, record))| {
+                let file = record.received_file()?;
+                Some(file_transfer::ReceivedFile {
+                    identity: file.identity,
+                    receipt: file.receipt,
+                    location: file.location.0,
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn acknowledge_export(
+        &self,
+        file: &file_transfer::ReceivedFile<PathBuf>,
+    ) -> Result<(), FileError> {
+        let id = &file.identity.offer.id;
+        let records = self.0.records.lock().unwrap();
+        let Some((
+            _,
+            Record::Saved {
+                identity,
+                receipt,
+                location,
+            },
+        )) = records.get(id)
+        else {
+            return Err(FileError::UnknownTask);
+        };
+        if identity.offer.tree_entries.is_some()
+            || identity != &file.identity
+            || receipt != &file.receipt
+            || location.0 != file.location
+        {
+            return Err(FileError::IntegrityMismatch);
+        }
+        self.0.exported.lock().unwrap().insert(id.clone());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn evictable_after_export(&self, record: &Record) -> bool {
+        record.evictable_after_export(|identity| {
+            self.0.exported.lock().unwrap().contains(&identity.offer.id)
+        })
+    }
+
+    fn evictable(&self, record: &Record) -> bool {
+        #[cfg(target_os = "android")]
+        return self.evictable_after_export(record);
+        #[cfg(not(target_os = "android"))]
+        record.evictable()
     }
 
     pub fn restorable(&self) -> Vec<Record> {
@@ -422,6 +509,22 @@ impl Journal {
     ) -> file_transfer::ReceiveCleanup {
         use file_transfer::ReceiveCleanup;
         match self.0.records.lock().unwrap().get(&offer.id) {
+            Some((
+                _,
+                Record::Saved {
+                    identity, receipt, ..
+                },
+            )) => ReceiveCleanup::Saved {
+                identity: identity.clone(),
+                receipt: receipt.clone(),
+            },
+            Some((_, Record::Publishing { checkpoint, .. }))
+                if checkpoint.identity.offer == *offer
+                    && checkpoint.identity.peer == peer
+                    && checkpoint.identity.guest_grant == guest_grant =>
+            {
+                ReceiveCleanup::Publishing
+            }
             Some((_, Record::Cleared { identity, staging }))
                 if identity.offer == *offer
                     && identity.peer == peer
@@ -712,9 +815,21 @@ impl Journal {
     }
 
     pub fn write(&self, record: Record) -> Result<(), FileError> {
+        if matches!(record, Record::Saved { .. }) {
+            record.validate()?;
+        }
         let _writer = self.0.writer.lock().unwrap();
         let records = self.0.records.lock().unwrap();
         let id = record.identity().offer.id.clone();
+        if self.0.quarantined.contains(&id) {
+            return Err(FileError::SaveFailed);
+        }
+        #[cfg(target_os = "android")]
+        if let Some((_, saved @ Record::Saved { .. })) = records.get(&id)
+            && !self.evictable(saved)
+        {
+            return Err(FileError::Busy);
+        }
         if !records.contains_key(&id)
             && records
                 .values()
@@ -724,7 +839,7 @@ impl Journal {
         {
             let oldest = records
                 .iter()
-                .filter(|(_, (_, record))| record.evictable())
+                .filter(|(_, (_, record))| self.evictable(record))
                 .min_by_key(|(_, (modified, _))| *modified)
                 .map(|(key, _)| key.clone())
                 .ok_or(FileError::Busy)?;
@@ -732,6 +847,8 @@ impl Journal {
             drop(records);
             self.remove_file(&oldest, &old)?;
             self.0.records.lock().unwrap().remove(&oldest);
+            #[cfg(any(target_os = "android", test))]
+            self.0.exported.lock().unwrap().remove(&oldest);
         } else {
             drop(records);
         }
@@ -754,12 +871,12 @@ impl Journal {
             } => Some(identity.peer.clone()),
             _ => None,
         };
-        let old = self
-            .0
-            .records
-            .lock()
-            .unwrap()
-            .insert(id.clone(), (SystemTime::now(), record));
+        let old = {
+            let mut records = self.0.records.lock().unwrap();
+            #[cfg(any(target_os = "android", test))]
+            self.0.exported.lock().unwrap().remove(&id);
+            records.insert(id.clone(), (SystemTime::now(), record))
+        };
         if let Some(peer) = probe
             && !matches!(old, Some((_, Record::Cleared { staging: None, .. })))
         {
@@ -778,11 +895,20 @@ impl Journal {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), FileError> {
+        if self.0.quarantined.contains(id) {
+            return Err(FileError::SaveFailed);
+        }
         let _writer = self.0.writer.lock().unwrap();
         let record = self.0.records.lock().unwrap().get(id).cloned();
         if let Some((_, record)) = record {
+            #[cfg(target_os = "android")]
+            if matches!(record, Record::Saved { .. }) && !self.evictable(&record) {
+                return Err(FileError::Busy);
+            }
             self.remove_file(id, &record)?;
             self.0.records.lock().unwrap().remove(id);
+            #[cfg(any(target_os = "android", test))]
+            self.0.exported.lock().unwrap().remove(id);
             if let Record::Cleared {
                 identity,
                 staging: None,
@@ -1344,7 +1470,7 @@ mod tests {
                     "offer": {"id": TASK, "name": "saved.txt", "size": 5, "sha256": "00".repeat(32)},
                     "peer": peer, "attempts": 1
                 },
-                "bytes": 3, "resumed": 1, "commit_possible": false
+                "bytes": 3, "resumed": 1, "commit_possible": false, "restart_required": false
             },
             "source": {
                 "path": null,
@@ -1406,6 +1532,93 @@ mod tests {
     }
 
     #[test]
+    fn broken_receipt_quarantines_its_key_instead_of_reviving_the_checkpoint() {
+        let profile = tempfile::tempdir().unwrap();
+        let journal = Journal::open(profile.path()).unwrap();
+        let (_, _, publication) = publishing_file(profile.path());
+        let Record::Publishing { checkpoint, .. } = publication else {
+            unreachable!()
+        };
+        let peer = &checkpoint.identity.peer;
+        let paused = Record::Send {
+            source: Source {
+                address: iroh::EndpointAddr::new(peer.parse().unwrap()),
+                path: None,
+                blake3: None,
+            },
+            checkpoint: SendCheckpoint {
+                identity: checkpoint.identity.clone(),
+                bytes: 0,
+                resumed: 0,
+                commit_possible: false,
+                restart_required: false,
+            },
+        };
+        journal.write(paused.clone()).unwrap();
+        let healthy = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut other = paused.clone();
+        if let Record::Send { checkpoint, .. } = &mut other {
+            checkpoint.identity.offer.id = healthy.into();
+        }
+        journal.write(other).unwrap();
+        let broken = journal.path(TASK).with_extension("sent");
+        fs::write(&broken, b"{broken").unwrap();
+        drop(journal);
+
+        let journal = Journal::open(profile.path()).unwrap();
+        let tasks = file_transfer::FileTasks::with_quarantined_sends(journal.quarantined());
+        for record in journal.restorable() {
+            tasks.restore(&record, None, true).unwrap();
+        }
+        assert!(tasks.status_for(TASK).is_none());
+        assert_eq!(tasks.retains_send(TASK, peer, None), None);
+        assert_eq!(tasks.retains_send(healthy, peer, None), Some(true));
+        assert_eq!(
+            tasks.retains_send("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", peer, None),
+            Some(false)
+        );
+        assert_eq!(journal.write(paused), Err(FileError::SaveFailed));
+        assert_eq!(fs::read(broken).unwrap(), b"{broken");
+        assert!(journal.path(TASK).is_file());
+    }
+
+    #[test]
+    fn private_file_handoff_rechecks_the_exact_saved_source_after_reopen() {
+        let profile = tempfile::tempdir().unwrap();
+        let journal = Journal::open(profile.path()).unwrap();
+        let (staging, saved, publication) = publishing_file(profile.path());
+        journal.write(publication).unwrap();
+        std::fs::rename(staging, &saved).unwrap();
+        drop(journal);
+        let reopened = Journal::open(profile.path()).unwrap();
+        let file = reopened.pending_exports().pop().unwrap();
+        let record = reopened.records().pop().unwrap();
+        assert!(!reopened.evictable_after_export(&record));
+        assert_eq!(file.location, saved);
+        assert_eq!(fs::read(&file.location).unwrap(), BODY);
+        let mut wrong = file.clone();
+        wrong.location = profile.path().join("other.txt");
+        assert_eq!(
+            reopened.acknowledge_export(&wrong),
+            Err(FileError::IntegrityMismatch)
+        );
+        assert_eq!(reopened.pending_exports().len(), 1);
+        reopened.acknowledge_export(&file).unwrap();
+        assert!(reopened.pending_exports().is_empty());
+        assert!(reopened.evictable_after_export(&record));
+        drop(reopened);
+        let reopened = Journal::open(profile.path()).unwrap();
+        assert!(!reopened.evictable_after_export(&record));
+        assert_eq!(reopened.pending_exports().len(), 1);
+        reopened.acknowledge_export(&file).unwrap();
+        let result = reopened.cleanup(&file.identity.offer, &file.identity.peer, None);
+        assert!(
+            matches!(result, file_transfer::ReceiveCleanup::Saved { identity, receipt }
+            if identity == file.identity && receipt == file.receipt)
+        );
+    }
+
+    #[test]
     fn history_evicts_a_settled_send_without_reviving_its_unpruned_checkpoint() {
         let profile = tempfile::tempdir().unwrap();
         let journal = Journal::open(profile.path()).unwrap();
@@ -1433,6 +1646,7 @@ mod tests {
                     bytes: 0,
                     resumed: 0,
                     commit_possible: false,
+                    restart_required: false,
                 },
             }
         };
@@ -1639,7 +1853,7 @@ mod tests {
         };
         let identity = TaskIdentity {
             offer: offer.clone(),
-            peer: "peer".into(),
+            peer: iroh::SecretKey::generate().public().to_string(),
             guest_grant: None,
             attempts: 1,
         };

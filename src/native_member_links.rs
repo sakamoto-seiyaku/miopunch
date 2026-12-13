@@ -196,6 +196,17 @@ impl NativeClient {
         }
     }
 
+    /// Own a manual session at the host; an IPC waiter is not a Ping round.
+    pub async fn ping_member_rounds(
+        &self,
+        peer: EndpointId,
+        cancel: &tokio_util::sync::CancellationToken,
+        publish: impl FnMut(MemberPing),
+    ) {
+        crate::maintenance_policy::run_ping_rounds(cancel, || self.ping_member(peer), publish)
+            .await;
+    }
+
     /// Send the normal business Ping to a member and report the observed phases.
     pub async fn ping_member(&self, peer: EndpointId) -> MemberPing {
         let runtime = self.runtime();

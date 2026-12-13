@@ -35,6 +35,8 @@ class MirrorDismissReceiver : BroadcastReceiver() {
 
 internal object AndroidNotificationBridge {
     // Shared with android_bridge::notifications::NotificationPermissionState.
+    @JvmStatic external fun checkInvocation(lease: Long, session: Long, key: String): Long
+
     private const val GRANTED = 1
     private const val CONNECTED = 2
     private const val POST = 4
@@ -162,21 +164,31 @@ internal object AndroidNotificationBridge {
             NativeAndroidBridge.nativeNotificationCurrent(current.lease, previous.session, false)
         ) return
         previous?.close()
-        val session = NativeAndroidBridge.nativeNotificationSession(current.lease, flags)
-        if (session <= 0) return
-        val source = listener?.takeIf { flags and (GRANTED or CONNECTED) == (GRANTED or CONNECTED) }
-        val next = Session(current, fence, session, flags, source)
+        NativeAndroidBridge.nativeNotificationDetach(current.lease)
+        val source = listener?.takeIf {
+            flags and (GRANTED or CONNECTED or LOCKED or UNSUPPORTED) == (GRANTED or CONNECTED)
+        }
+        fun live() = owner === current && current.fence.get() == fence &&
+            NativeAndroidBridge.nativeHostState(current.lease) == "running" &&
+            (source == null || listener === source) && permissionFlags(current.app) == flags &&
+            owner === current && current.fence.get() == fence
         try {
-            next.capture?.baseline()
-            if (owner !== current || current.fence.get() != fence) {
-                next.close()
-                return
+            afterNotificationBaseline(::live, { source?.baseline().orEmpty() }) { baseline ->
+                val session = NativeAndroidBridge.nativeNotificationSession(current.lease, flags)
+                if (session <= 0) return@afterNotificationBaseline
+                if (!live() || !NativeAndroidBridge.nativeNotificationCurrent(current.lease, session, false)) {
+                    NativeAndroidBridge.nativeNotificationDetach(current.lease)
+                    return@afterNotificationBaseline
+                }
+                val next = Session(current, fence, session, flags, source, baseline)
+                active = next
+                worker.postDelayed(next.checkpoint, 1000)
             }
-            active = next
-            worker.postDelayed(next.checkpoint, 1000)
         } catch (_: Exception) {
-            next.close()
             NativeAndroidBridge.nativeNotificationDetach(current.lease)
+            if (owner === current && current.fence.get() == fence) {
+                worker.postDelayed({ if (current.fence.get() == fence) sync(current) }, 1000)
+            }
         }
     }
 
@@ -201,7 +213,7 @@ internal object AndroidNotificationBridge {
     fun command(lease: Long, session: Long, json: String?) {
         val received = SystemClock.elapsedRealtime()
         val current = owner?.takeIf { it.lease == lease } ?: return
-        // Commands may arrive while the worker is still building the baseline.
+        // A newly attached native session may post before sync returns.
         if (current.pending.incrementAndGet() > 256) {
             current.pending.decrementAndGet()
             invalidate(current)
@@ -227,14 +239,14 @@ internal object AndroidNotificationBridge {
 
     private class Session(
         val host: Owner, val fence: Long, val session: Long, val flags: Int,
-        val source: MioCubeNotificationListener?,
+        val source: MioCubeNotificationListener?, baseline: Map<String, Long>,
     ) {
         private val app = host.app
         private val manager = checkNotNull(app.getSystemService(NotificationManager::class.java))
         private val mirrors = mutableMapOf<MirrorKey, Mirror>()
         val ranking = AtomicBoolean()
         val capture = source?.let {
-            NotificationCapture(it, host.lease, session, { current(capturing = true) }, ::emit)
+            NotificationCapture(it, host.lease, session, baseline, { current(capturing = true) }, ::emit)
         }
 
         fun valid() = owner === host && host.fence.get() == fence && active === this

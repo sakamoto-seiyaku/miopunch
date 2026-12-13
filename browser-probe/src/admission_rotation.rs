@@ -2,10 +2,10 @@
 use super::*;
 use crate::admission_rotation_wire::{
     ADMISSION_ROTATION_ALPN, COMPLETION_QUERY, CommitConsent, CommitDecision, CompletionQuery,
-    PROPOSAL_DOMAIN, ProbeOutcome, Proposal, ROTATION_DELIVERY_ALPN, RotationExchange,
-    RotationHistory, RotationProgress, RotationStage, SavedRotation, Signed, TakeoverSearch,
-    decode, encode, retained_members, rotation_deadline, send_history, verify_ack, verify_proposal,
-    wire_io,
+    MAX_QUERY_PROPOSALS, PROPOSAL_DOMAIN, ProbeOutcome, Proposal, ROTATION_DELIVERY_ALPN,
+    Reconciliation, RotationExchange, RotationHistory, RotationProgress, RotationStage,
+    SavedRotation, Signed, TakeoverSearch, decode, encode, retained_members, rotation_deadline,
+    send_history, verify_ack, verify_proposal, wire_io,
 };
 use crate::node_control_backup::NativeRotationState;
 use crate::recovery_card::RecoveryCard;
@@ -110,7 +110,7 @@ impl SavedNode {
     }
 
     fn pending_profile_for(&self, auth: &ManagementAuth, peer: VerifyingKey) -> Option<u8> {
-        if self.approvals.iter().any(|approval| {
+        if self.admission.approvals.iter().any(|approval| {
             approval.applicant == peer
                 && !approval.complete
                 && approval
@@ -181,6 +181,19 @@ impl SavedNode {
             self.authorization = Some(grant);
         }
         Ok(())
+    }
+
+    fn reconciliation(&self) -> Result<Reconciliation, JsValue> {
+        self.rotation
+            .as_ref()
+            .ok_or_else(rejected)?
+            .reconciliation(
+                self.invitation()?.anchor,
+                self.generation,
+                self.identity(),
+                self.native_rotation.high_water,
+            )
+            .map_err(error)
     }
 
     fn current_rotation(&self) -> Result<Option<SavedRotation>, JsValue> {
@@ -327,6 +340,7 @@ impl SavedNode {
         proposal: &Proposal,
         existing: Option<SavedRotation>,
     ) -> Result<(), JsValue> {
+        let local = self.identity();
         if let Some(old) = existing {
             if old.signed == signed {
                 return Ok(());
@@ -334,7 +348,7 @@ impl SavedNode {
             self.rotation
                 .as_mut()
                 .unwrap()
-                .replace(old, signed, proposal)
+                .replace(local, old, signed, proposal)
                 .map_err(error)?;
         } else {
             self.rotation = Some(RotationState::new(signed, None));
@@ -534,7 +548,7 @@ async fn receive_payload(
     exchange: &RotationExchange,
     peer: VerifyingKey,
     profile: Option<u8>,
-    queried: Option<[u8; 32]>,
+    queried: Option<(&CompletionQuery<'_>, [u8; 32])>,
 ) -> Result<(), JsValue> {
     let deadline = exchange.deadline;
     let offer =
@@ -542,13 +556,13 @@ async fn receive_payload(
     let (binding, expected, base_generation) = gate
         .update_saved(|saved| {
             let anchor = saved.invitation()?.anchor;
-            if let Some(binding) = queried {
+            if let Some((query, binding)) = queried {
                 gate.check_rotation_contact(saved, connection, peer, None)?;
                 offer.check_query_hit(anchor, binding).map_err(error)?;
-                let current = saved.current_rotation()?.ok_or_else(rejected)?;
-                if current.proposal_hash != binding {
-                    return Err(rejected());
-                }
+                saved
+                    .reconciliation()?
+                    .selected(saved.rotation_auth()?.as_ref(), peer, query, binding)
+                    .map_err(error)?;
             }
             let proposal = verify_proposal(anchor, &offer.proposal).map_err(error)?;
             if !proposal.retained.contains(peer.as_bytes())
@@ -671,12 +685,36 @@ async fn receive_payload(
             gate.check_rotation_contact(saved, connection, peer, profile)?;
 
             let existing = saved.current_rotation()?;
-            if let Some(binding) = queried
-                && !existing
-                    .as_ref()
-                    .is_some_and(|r| r.proposal_hash == binding)
-            {
-                return Err(rejected());
+            if let Some((query, binding)) = queried {
+                let reconciliation = saved.reconciliation()?;
+                let auth = saved.rotation_auth()?;
+                let selected = reconciliation
+                    .selected(&auth, peer, query, binding)
+                    .map_err(error)?;
+                if selected.signed != signed {
+                    return Err(rejected());
+                }
+                let (_, staged) = saved
+                    .rotation_credential(selected.proposal.generation)
+                    .ok_or_else(rejected)?;
+                let settled = reconciliation
+                    .settle(
+                        &auth,
+                        peer,
+                        query,
+                        binding,
+                        completion.ok_or_else(rejected)?,
+                        &staged,
+                    )
+                    .map_err(error)?;
+                saved.native_rotation.high_water = settled.high_water;
+                // All remaining staged slots are siblings of this winner.
+                saved.complete_rotation(
+                    &settled.winner.signed,
+                    settled.winner.completion.ok_or_else(rejected)?,
+                    None,
+                )?;
+                return Ok(None);
             }
             if let Some(completion) = completion {
                 if profile.is_some() {
@@ -813,10 +851,9 @@ async fn query_completion(
     gate: &BrowserGate,
     connection: &ControlOwner,
     peer: VerifyingKey,
-    binding: [u8; 32],
+    proposals: &[[u8; 32]],
 ) -> Result<ProbeOutcome, JsValue> {
-    let proposals = [binding];
-    let query = CompletionQuery::new(&proposals).map_err(error)?;
+    let query = CompletionQuery::new(proposals).map_err(error)?;
     gate.check_rotation_contact(gate.installed().await?.as_ref(), connection, peer, None)?;
     let deadline = rotation_deadline(connection);
     let wire = RotationExchange {
@@ -826,7 +863,9 @@ async fn query_completion(
         deadline,
     };
     wire.write_fixed(&query.header()).await.map_err(error)?;
-    wire.write_fixed(&binding).await.map_err(error)?;
+    for binding in proposals {
+        wire.write_fixed(binding).await.map_err(error)?;
+    }
     let mut available = [0];
     wire.read_fixed(&mut available).await.map_err(error)?;
     if !CompletionQuery::available(available[0]).map_err(error)? {
@@ -837,24 +876,25 @@ async fn query_completion(
     query.check_binding(selected).map_err(error)?;
     let saved = gate.installed().await?;
     gate.check_rotation_contact(&saved, connection, peer, None)?;
-    let rotation = saved.current_rotation()?.ok_or_else(rejected)?;
-    let ack = saved
-        .rotation
-        .as_ref()
-        .and_then(|r| r.acknowledgements.get(&saved.identity()))
-        .ok_or_else(rejected)?;
-    if rotation.proposal_hash != selected
-        || verify_ack(ack, &rotation).map_err(error)? != *saved.identity().as_bytes()
-    {
-        return Err(rejected());
-    }
+    let reconciliation = saved.reconciliation()?;
+    let rotation = reconciliation
+        .selected(saved.rotation_auth()?.as_ref(), peer, &query, selected)
+        .map_err(error)?;
     let (scope, secret) = saved
         .rotation_credential(rotation.proposal.generation)
         .ok_or_else(rejected)?;
     let _proof = crate::admission_proof::prove_client(connection, &scope, &secret)
         .await
         .map_err(error)?;
-    receive_payload(gate, connection, &wire, peer, None, Some(selected)).await?;
+    receive_payload(
+        gate,
+        connection,
+        &wire,
+        peer,
+        None,
+        Some((&query, selected)),
+    )
+    .await?;
     let _ = n0_future::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
         connection.revocation_handle().closed(),
@@ -1166,6 +1206,51 @@ impl RotationRuntime {
                 }
             }
         });
+        // Reopening must resume lookup even if nobody pushes a decision.
+        // Rotate through bounded batches independently of material deliveries.
+        let query_gate = gate.clone();
+        let query_endpoint = network.endpoint.clone();
+        let query_cancel = cancel.clone();
+        let mut query_changes = gate.subscribe();
+        self.spawn(async move {
+            let mut cursor = 0usize;
+            loop {
+                query_changes.borrow_and_update();
+                let batches = query_gate.service_snapshot().and_then(|saved| {
+                    if saved.replacement_pending() || saved.rotation.as_ref()
+                        .is_none_or(|state| state.completion.is_some())
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let queries = saved.reconciliation()?
+                        .queries(saved.rotation_auth()?.as_ref()).map_err(error)?;
+                    let mut batches = Vec::new();
+                    for (peer, bindings) in queries {
+                        for chunk in bindings.chunks(MAX_QUERY_PROPOSALS) {
+                            batches.push((peer, chunk.to_vec()));
+                        }
+                    }
+                    Ok(batches)
+                }).unwrap_or_default();
+                if batches.is_empty() {
+                    tokio::select! {
+                        _ = query_cancel.cancelled() => break,
+                        result = query_changes.changed() => if result.is_err() { break; },
+                    }
+                    continue;
+                }
+                let (peer, bindings) = &batches[cursor % batches.len()];
+                cursor = cursor.wrapping_add(1);
+                tokio::select! {
+                    _ = query_cancel.cancelled() => break,
+                    _ = probe_takeover_peer(&query_gate, &query_endpoint, budget, *peer, bindings) => {},
+                }
+                tokio::select! {
+                    _ = query_cancel.cancelled() => break,
+                    _ = sleep(interval) => {},
+                }
+            }
+        });
         let endpoint = network.endpoint.clone();
         let mut changes = gate.subscribe();
         self.spawn(async move {
@@ -1289,57 +1374,58 @@ impl BrowserNetwork {
     }
 }
 
-impl BrowserNetwork {
-    async fn probe_takeover_peer(
-        &self,
-        peer: VerifyingKey,
-        proposal: [u8; 32],
-    ) -> Result<ProbeOutcome, JsValue> {
-        let id = EndpointId::from_bytes(peer.as_bytes()).map_err(error)?;
-        let address = self.gate.service_snapshot()?.service_address_for(id)?;
-        if address.addrs.is_empty() {
-            return Ok(ProbeOutcome::Unreachable);
-        }
-        let deadline = Instant::now() + self.caller_budget;
-        let open = async {
-            use iroh::endpoint::{ConnectWithOptsError, ConnectingError, ConnectionError};
-            let connecting = match self
-                .endpoint
-                .connect_control_with_opts(
-                    address,
-                    ROTATION_DELIVERY_ALPN,
-                    iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline),
-                )
-                .await
-            {
-                Ok(connecting) => connecting,
-                Err(
-                    ConnectWithOptsError::NoAddress { .. }
-                    | ConnectWithOptsError::AttemptTimedOut { .. },
-                ) => return Ok(None),
-                Err(cause) => return Err(error(cause)),
-            };
-            match connecting.await {
-                Ok(connection) => Ok(Some(Arc::new(connection).retain_control())),
-                Err(
-                    ConnectingError::AttemptTimedOut { .. }
-                    | ConnectingError::ConnectionError {
-                        source: ConnectionError::TimedOut,
-                        ..
-                    },
-                ) => Ok(None),
-                Err(cause) => Err(error(cause)),
-            }
-        };
-        let connection = match n0_future::time::timeout(self.caller_budget, open).await {
-            Ok(Ok(Some(connection))) => connection,
-            Ok(Err(cause)) => return Err(cause),
-            Err(_) | Ok(Ok(None)) => return Ok(ProbeOutcome::Unreachable),
-        };
-        let _close = RequestConnection(Some(connection.clone()));
-        query_completion(&self.gate, &connection, peer, proposal).await
+async fn probe_takeover_peer(
+    gate: &BrowserGate,
+    endpoint: &RestrictedEndpoint,
+    budget: Duration,
+    peer: VerifyingKey,
+    proposals: &[[u8; 32]],
+) -> Result<ProbeOutcome, JsValue> {
+    let id = EndpointId::from_bytes(peer.as_bytes()).map_err(error)?;
+    let address = gate.service_snapshot()?.service_address_for(id)?;
+    if address.addrs.is_empty() {
+        return Ok(ProbeOutcome::Unreachable);
     }
+    let deadline = Instant::now() + budget;
+    let open = async {
+        use iroh::endpoint::{ConnectWithOptsError, ConnectingError, ConnectionError};
+        let connecting = match endpoint
+            .connect_control_with_opts(
+                address,
+                ROTATION_DELIVERY_ALPN,
+                iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline),
+            )
+            .await
+        {
+            Ok(connecting) => connecting,
+            Err(
+                ConnectWithOptsError::NoAddress { .. }
+                | ConnectWithOptsError::AttemptTimedOut { .. },
+            ) => return Ok(None),
+            Err(cause) => return Err(error(cause)),
+        };
+        match connecting.await {
+            Ok(connection) => Ok(Some(Arc::new(connection).retain_control())),
+            Err(
+                ConnectingError::AttemptTimedOut { .. }
+                | ConnectingError::ConnectionError {
+                    source: ConnectionError::TimedOut,
+                    ..
+                },
+            ) => Ok(None),
+            Err(cause) => Err(error(cause)),
+        }
+    };
+    let connection = match n0_future::time::timeout(budget, open).await {
+        Ok(Ok(Some(connection))) => connection,
+        Ok(Err(cause)) => return Err(cause),
+        Err(_) | Ok(Ok(None)) => return Ok(ProbeOutcome::Unreachable),
+    };
+    let _close = RequestConnection(Some(connection.clone()));
+    query_completion(gate, &connection, peer, proposals).await
+}
 
+impl BrowserNetwork {
     async fn activate_rotation_confirmation(
         &mut self,
         expected: Option<[u8; 16]>,
@@ -1378,12 +1464,21 @@ impl BrowserNetwork {
                 let proposal = lookup.binding();
                 use futures_util::{StreamExt, stream};
                 let network = &*self;
-                let mut probes =
-                    stream::iter(lookup.peers().to_vec())
-                        .map(|peer| async move {
-                            (peer, network.probe_takeover_peer(peer, proposal).await)
-                        })
-                        .buffer_unordered(4);
+                let mut probes = stream::iter(lookup.peers().to_vec())
+                    .map(|peer| async move {
+                        (
+                            peer,
+                            probe_takeover_peer(
+                                &network.gate,
+                                &network.endpoint,
+                                network.caller_budget,
+                                peer,
+                                &[proposal],
+                            )
+                            .await,
+                        )
+                    })
+                    .buffer_unordered(4);
                 let mut failure = None;
                 while let Some((peer, result)) = probes.next().await {
                     match result {

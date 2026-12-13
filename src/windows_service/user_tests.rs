@@ -387,6 +387,7 @@ impl MockViewerOpener {
         let (audio_tx, audio_rx) = mpsc::channel(32);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let info = UserViewerOpenInfo {
+            rotation: crate::desktop_stream::Rotation::R90,
             session_id: 77,
             media_epoch: 1,
             audio_epoch: 1,
@@ -420,7 +421,6 @@ impl MockViewerOpener {
         });
         let session = ProxiedViewerSession {
             inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
-            rotation: Default::default(),
             video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
             audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
             info,
@@ -1298,6 +1298,7 @@ async fn conn1_finish_survives_a_full_mailbox_and_later_sample_flood() {
             observation: observation(2),
         };
         let result = ThroughputResultDto {
+            provenance: miocube_types::host_ipc::ThroughputProvenance::ConfirmedSummary,
             mode,
             streams: mode.streams(),
             bytes: 50_000_000,
@@ -2166,10 +2167,10 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
     });
     let session = ProxiedViewerSession {
         inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
-        rotation: Default::default(),
         video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
         audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
         info: UserViewerOpenInfo {
+            rotation: crate::desktop_stream::Rotation::R90,
             session_id: 88,
             media_epoch: 1,
             audio_epoch: 1,
@@ -2264,6 +2265,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
     let _ = video_tx
         .send(Ok(ViewerMediaEvent::EpochReset {
             media_epoch: 2,
+            rotation: crate::desktop_stream::Rotation::R180,
             reason: None,
             codec: Codec::H264,
             encoder_name: None,
@@ -2297,6 +2299,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
             match video.next_event().await.expect("viewer media event") {
                 ViewerMediaEvent::EpochReset {
                     media_epoch: 2,
+                    rotation: crate::desktop_stream::Rotation::R180,
                     encoder_name: None,
                     width: 1280,
                     height: 720,
@@ -2446,6 +2449,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
         ));
         let opened = UserViewerServerMessage::Opened {
             info: Box::new(UserViewerOpenInfo {
+                rotation: crate::desktop_stream::Rotation::R90,
                 session_id: 44,
                 media_epoch: 1,
                 audio_epoch: 1,
@@ -2461,7 +2465,6 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
         let opened = super::user_protocol::ViewerOpened {
             version: crate::desktop_stream::PROTOCOL_VERSION,
             inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
-            rotation: Default::default(),
             video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
             audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
             response: opened,
@@ -2489,6 +2492,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
         for notice in [
             UserViewerServerMessage::EpochReset {
                 media_epoch: 3,
+                rotation: crate::desktop_stream::Rotation::R180,
                 reason: None,
                 codec: Codec::H264,
                 encoder_name: None,
@@ -3015,6 +3019,7 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
     let shutdown = CancellationToken::new();
     let host = ServiceNodeHost::new(data_dir, agent_hub, leases, shutdown);
     let runtime = ServiceRuntimeSnapshot {
+        run_id: None,
         service_name: "MioCubeFileIoTest".to_owned(),
         service_pid: 4242,
         active_log_path: None,
@@ -3253,6 +3258,7 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     rule.allowed_peers.insert(consumer);
     whitelist.add(rule)?;
     viewer.set_serve_whitelist(whitelist).await?;
+    viewer.set_forwarding_master(Protocol::Tcp, true).await?;
     let UserControlResponse::ForwardStarted { entry } = control
         .call(UserControlRequest::StartForward {
             peer: miocube_types::NodeId::from_bytes(*peer.as_bytes()),
@@ -3296,8 +3302,21 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
             user_session: session
         }))
     );
+    // No receipt yet: the desktop suspension is already committed. A
+    // normal refresh must not resume it or stand in for the copy owner.
+    assert!(matches!(
+        exit.await?,
+        UserControlResponse::CodedError { code, .. } if code == "busy"
+    ));
+    let _ = control_snapshot(&control).await?;
+    assert_eq!(client.notification_status().receive, Capability::Suspended);
     lane.confirm_cleared();
-    assert!(matches!(exit.await?, UserControlResponse::Ok));
+    assert!(matches!(
+        control
+            .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
+            .await?,
+        UserControlResponse::Ok
+    ));
     assert_eq!(client.notification_status().visible_cards, 0);
     assert_eq!(client.notification_status().active_subscriptions, 0);
     assert_eq!(client.notification_status().receive, Capability::Suspended);
@@ -3442,13 +3461,205 @@ async fn guest_provider_and_member(
     Ok((Arc::new(client), member))
 }
 
-async fn pairing_snapshot(control: &UserControlClient) -> Result<ServiceUiSnapshot, ClientError> {
+async fn control_snapshot(control: &UserControlClient) -> Result<ServiceUiSnapshot, ClientError> {
     let UserControlResponse::UiSnapshot { snapshot } =
         control.call(UserControlRequest::GetUiSnapshot).await?
     else {
         panic!("expected companion snapshot")
     };
     Ok(*snapshot)
+}
+
+#[tokio::test]
+async fn conn1_replays_saved_invitation_and_drives_only_the_new_attempt_after_disconnect()
+-> Result<(), ClientError> {
+    use super::user_protocol::{DeviceConfirmation, PingAction, SessionReply, SessionRequest};
+    use crate::native_pairing::test_delivery::{BlockedDelivery, LocalReceiver, issuer};
+
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path().canonicalize()?;
+    let receiver = base.join("receiver");
+    let node = receiver.join("node");
+    let _local = LocalReceiver::new(node.clone());
+    let shutdown = CancellationToken::new();
+    let hub = |dir| {
+        UserBridgeHub::with_service_node_host(
+            ServiceConfig::new(None, Some(dir)).unwrap(),
+            new_test_agent_hub(),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            shutdown.clone(),
+        )
+    };
+    let source = hub(base.join("source"));
+    let target = hub(receiver);
+    let issuer = Arc::new(issuer(&base.join("issuer")).await?);
+    let source_host = source.service_node_host().unwrap();
+    source_host.set_external_client(Some(issuer.clone())).await;
+    let (admin, source_conn) = source
+        .connect_control_duplex(5090, 1, shutdown.clone())
+        .await?;
+    let (control, conn) = target
+        .connect_control_duplex(5091, 1, shutdown.clone())
+        .await?;
+    let UserControlResponse::Code { code } =
+        admin.call(UserControlRequest::CreateInvitation).await?
+    else {
+        panic!("missing ordinary invitation")
+    };
+    assert!(code.starts_with(miocube_core::client_invitation::LINK));
+    let invitation = miocube_core::client_invitation::ClientInvitation::decode(code.as_bytes())?;
+    assert_eq!(invitation.address().id, issuer.address().id);
+
+    let UserControlResponse::Code { code } = control
+        .call(UserControlRequest::StartPairing { alias: None })
+        .await?
+    else {
+        panic!("missing pairing code")
+    };
+    let delivery = BlockedDelivery::publish(&issuer, &code).await?;
+    let original = std::fs::read(node.join("client.invitation"))?;
+    drop(delivery);
+    assert!(matches!(
+        admin
+            .call(UserControlRequest::DeliverInvitation { pairing_text: code })
+            .await?,
+        UserControlResponse::Message { .. }
+    ));
+    assert_eq!(std::fs::read(node.join("client.invitation"))?, original);
+    let wait = |stage| {
+        let control = &control;
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = control_snapshot(control).await.unwrap();
+                    if snapshot.stage == stage {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let first = wait(ServiceNodeStage::WaitingApproval).await;
+    let old = issuer.requests().await?.remove(0);
+    issuer.reject(&old).await?;
+    let rejected = wait(ServiceNodeStage::Rejected).await;
+    assert_eq!(first.runtime.run_id, rejected.runtime.run_id);
+    assert!(issuer.requests().await?.is_empty());
+    assert!(matches!(
+        control.call(UserControlRequest::RetryAdmission).await?,
+        UserControlResponse::Ok
+    ));
+    control.disconnect();
+    conn.await??;
+    let requests = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let rows = issuer.requests().await.unwrap();
+            if !rows.is_empty() {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert_eq!(requests.len(), 1);
+    assert_ne!(requests[0].request_id, old.request_id);
+    assert_eq!(requests[0].applicant, old.applicant);
+    issuer.approve(&requests[0]).await?;
+    let applicant = target.service_node_host().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !applicant
+            .active_client()
+            .unwrap()
+            .status()
+            .await
+            .member_ready()
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await?;
+    assert_eq!(target.runtime_snapshot().run_id, first.runtime.run_id);
+
+    let SessionReply::Snapshot {
+        snapshot,
+        sample: Some(before),
+    } = admin.session(SessionRequest::Snapshot).await?
+    else {
+        panic!("missing sampled view")
+    };
+    let run_id = snapshot.runtime.run_id.unwrap();
+    let peer = NodeId::from_bytes(*old.applicant.as_bytes());
+    let ping = |action| SessionRequest::Ping {
+        run_id,
+        peer,
+        token: 1,
+        action,
+    };
+    let runtime = issuer.runtime();
+    let stalled = runtime.node.lock().await;
+    assert!(matches!(
+        admin.session(ping(PingAction::Start)).await?,
+        SessionReply::Ping { latest: None, .. }
+    ));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::time::resume();
+    assert!(matches!(
+        admin.session(ping(PingAction::Start)).await?,
+        SessionReply::Ping { latest: None, .. }
+    ));
+    drop(stalled);
+    let reading = tokio::time::timeout(Duration::from_secs(65), async {
+        loop {
+            if let SessionReply::Ping {
+                latest: Some(reading),
+                ..
+            } = admin.session(ping(PingAction::Latest)).await.unwrap()
+            {
+                break reading;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert!(reading.sample > before);
+    admin.session(ping(PingAction::Stop)).await?;
+    assert!(
+        matches!(admin.session(ping(PingAction::Start)).await, Err(ControlAckError::Rejected { code, .. }) if code == "conflict")
+    );
+    let SessionReply::Snapshot {
+        sample: Some(after),
+        ..
+    } = admin.session(SessionRequest::Snapshot).await?
+    else {
+        panic!("missing sampled view")
+    };
+    assert!(after > reading.sample);
+    let list = SessionRequest::Device {
+        run_id,
+        action: DeviceConfirmation::List,
+    };
+    assert!(matches!(
+        admin.session(list.clone()).await?,
+        SessionReply::Device { .. }
+    ));
+    source_host.set_external_client(None).await;
+    source_host.set_external_client(Some(issuer.clone())).await;
+    assert_ne!(source.runtime_snapshot().run_id, Some(run_id));
+    assert!(
+        matches!(admin.session(list).await, Err(ControlAckError::Rejected { code, .. }) if code == "conflict")
+    );
+    admin.disconnect();
+    shutdown.cancel();
+    source_conn.await??;
+    applicant.shutdown().await;
+    source_host.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -3486,7 +3697,7 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             control.call(UserControlRequest::CancelPairing).await?,
             UserControlResponse::Ok
         ));
-        let fresh = pairing_snapshot(&control).await?;
+        let fresh = control_snapshot(&control).await?;
         assert_eq!(fresh.stage, ServiceNodeStage::New);
         assert!(fresh.pairing_code.is_none());
 
@@ -3494,7 +3705,7 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             panic!("expected successor pairing")
         };
         let delivery = BlockedDelivery::publish(&issuer, &code).await?;
-        let pairing = pairing_snapshot(&control).await?;
+        let pairing = control_snapshot(&control).await?;
         assert_eq!(pairing.stage, ServiceNodeStage::Pairing);
         assert!(pairing.pairing_code.is_some());
         if fail_open {
@@ -3504,7 +3715,7 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             delivery.acknowledge().await?;
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let snapshot = pairing_snapshot(&control).await.unwrap();
+                    let snapshot = control_snapshot(&control).await.unwrap();
                     match snapshot.stage {
                         ServiceNodeStage::Paused => break,
                         ServiceNodeStage::Pairing | ServiceNodeStage::Starting => {
@@ -3523,7 +3734,7 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             ));
             delivery.cancelled().await;
         }
-        let paused = pairing_snapshot(&control).await?;
+        let paused = control_snapshot(&control).await?;
         assert_eq!(paused.stage, ServiceNodeStage::Paused);
         assert!(paused.pairing_code.is_none());
         assert_eq!(paused.last_error.is_some(), fail_open);
@@ -3632,7 +3843,7 @@ async fn cli_pipe_and_companion_agree_after_either_cancels_before_save_reply()
         }
         delivery.cancelled().await;
         status(&mut reader, LocalApiStage::Down).await;
-        let paused = pairing_snapshot(&control).await?;
+        let paused = control_snapshot(&control).await?;
         assert_eq!(paused.stage, ServiceNodeStage::Paused);
         assert!(paused.pairing_code.is_none());
         assert!(matches!(
@@ -3640,7 +3851,7 @@ async fn cli_pipe_and_companion_agree_after_either_cancels_before_save_reply()
             Response::Ok
         ));
         assert_pairing_resumed(&mut reader, node, &issuer).await;
-        let pending = pairing_snapshot(&control).await?;
+        let pending = control_snapshot(&control).await?;
         assert_eq!(pending.stage, ServiceNodeStage::WaitingApproval);
         assert!(pending.pairing_code.is_none());
         drop(cli);
@@ -3989,6 +4200,10 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     let base = temp.path().join("service");
     let node_dir = base.join("node");
     let (client, member) = guest_provider_and_member(temp.path()).await?;
+    // Admission alone doesn't publish a Files row. Sync a signed declaration
+    // without creating a rule so the first edit observes an empty revision.
+    member.disable_files().await?;
+    client.sync_services(member.address()).await?;
     let member_key = member.status().await.node.node_id;
     let member_id = NodeId::from_bytes(*member_key.as_bytes());
     let provider = member_key.to_string();
@@ -4194,14 +4409,26 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     files.ended = true;
     assert_eq!(conn1_guest_rows(&control).await?, expected);
 
+    let read_policy = || async {
+        let UserControlResponse::RemoteAcl { snapshot } = control
+            .call(UserControlRequest::QueryRemoteProviderPolicies)
+            .await
+            .unwrap()
+        else {
+            panic!("expected provider ACL")
+        };
+        snapshot
+            .services
+            .into_iter()
+            .find(|row| row.provider == member_id && row.service == AclService::Files)
+            .expect("missing synchronized member Files policy")
+    };
+    let original = read_policy().await;
+    assert_eq!(original.enabled, Some(false));
+    assert_eq!(original.saved_revision, None);
+    assert!(!original.allowed);
     assert!(matches!(
-        control
-            .call(UserControlRequest::SetRemoteProviderPolicy {
-                provider: provider.clone(),
-                scope: "files".into(),
-                allowed: true,
-            })
-            .await?,
+        control.call(original.edit(true)).await?,
         UserControlResponse::Ok
     ));
     assert!(
@@ -4209,14 +4436,17 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         UserControlResponse::RemoteProviderPolicies { policies } if policies.iter().any(|entry|
             entry.provider == provider && entry.scope == "files" && entry.allowed))
     );
-    assert!(matches!(
+    let latest = read_policy().await;
+    assert_eq!(
         control
-            .call(UserControlRequest::SetRemoteProviderPolicy {
-                provider: provider.clone(),
-                scope: "files".into(),
-                allowed: false,
-            })
-            .await?,
+            .call(original.edit(false))
+            .await?
+            .local_api_error_code(),
+        Some(LocalApiErrorCode::Conflict)
+    );
+    assert_eq!(read_policy().await.saved_revision, latest.saved_revision);
+    assert!(matches!(
+        control.call(latest.edit(false)).await?,
         UserControlResponse::Ok
     ));
     use miocube_types::host_ipc::{AclService, ForwardProtocol};
@@ -4381,8 +4611,9 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         .await?;
     client.mark_recovery_exported().await?;
     client.acknowledge_recovery_saved().await?;
-    // Include a signed original whose body alone expands past one MCIP frame
-    // in the encrypted portable format. Do not pad the envelope after sealing.
+    // Backup v2 base64-encodes the original and then the ciphertext (4/3 twice).
+    // Size the signed body itself to cross one MCIP frame, without padding.
+    const BODY_BYTES: usize = crate::local_frame::MAX_FRAME_BYTES * 9 / 16 + 1;
     let (identity, originals) = {
         let runtime = client.runtime();
         let mut node = runtime.node.lock().await;
@@ -4394,7 +4625,7 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
             ),
             None,
             [42; 16],
-            Some(&vec![255; 2_200_000]),
+            Some(&vec![255; BODY_BYTES]),
         );
         node.commit_management_record(record).await?;
         (node.status().node_id, node.store.applied_records().await?)
@@ -4505,7 +4736,33 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
             .iter()
             .any(|row| row.service == AclService::Notifications)
     );
-    let precodes = features.precodes.as_ref().unwrap();
+    let run_id = snapshot.runtime.run_id.unwrap();
+    let inventory = |run_id| UserControlRequest::ListPrecodes {
+        query: miocube_types::host_ipc::PrecodeQuery {
+            run_id,
+            cursor: None,
+        },
+    };
+    assert!(
+        !serde_json::to_value(features)?
+            .as_object()
+            .unwrap()
+            .contains_key("precodes")
+    );
+    assert_eq!(
+        control
+            .call(inventory(miocube_types::host_ipc::NodeRunId([0; 16])))
+            .await?
+            .local_api_error_code(),
+        Some(miocube_types::host_ipc::LocalApiErrorCode::Conflict)
+    );
+    let UserControlResponse::Precodes { page } = control.call(inventory(run_id)).await? else {
+        panic!("missing independently paged inventory");
+    };
+    assert_eq!(page.run_id, run_id);
+    assert!(page.next_query().is_none());
+    let revision = page.revision;
+    let precodes = page.entries;
     assert_eq!(precodes[0].id, id);
     assert_eq!(precodes[0].note.as_deref(), Some("Temporary setup"));
     assert_eq!(precodes[0].state, PrecodeState::Active);
@@ -4566,18 +4823,12 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
     assert!(!encoded.contains(invitation_text.as_str()));
     assert!(!encoded.contains(passphrase));
     assert!(!encoded.contains(user_path.to_str().unwrap()));
-    assert_eq!(
-        snapshot
-            .runtime
-            .features
-            .as_ref()
-            .unwrap()
-            .precodes
-            .as_ref()
-            .unwrap()[0]
-            .state,
-        PrecodeState::Revoked
-    );
+    assert_eq!(snapshot.runtime.run_id, Some(run_id));
+    let UserControlResponse::Precodes { page } = control.call(inventory(run_id)).await? else {
+        panic!("missing revoked inventory");
+    };
+    assert_ne!(page.revision, revision);
+    assert_eq!(page.entries[0].state, PrecodeState::Revoked);
 
     control.disconnect();
     shutdown.cancel();
@@ -4586,8 +4837,8 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
 
     let saved = crate::node_backup::NodeBackup::import_encrypted(&encrypted_fixture, passphrase)?;
     assert_eq!(saved.node.identity(), identity);
-    assert_eq!(saved.node.records.len(), originals.len());
-    for ((header, body), original) in saved.node.records.iter().zip(&originals) {
+    assert_eq!(saved.node.history.records.len(), originals.len());
+    for ((header, body), original) in saved.node.history.records.iter().zip(&originals) {
         assert_eq!(header, &original.header);
         assert!(body == &original.body);
     }

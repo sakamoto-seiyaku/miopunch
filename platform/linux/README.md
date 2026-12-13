@@ -76,6 +76,11 @@ Use `~/.local/lib/miocube-tar/uninstall.sh --user` or
 file identity and content before removal. Changed files, node data and
 operator settings survive.
 
+If syncing removal of the package files fails, fix the filesystem error
+and repeat the same uninstall command with the same scope. The installed
+script and its manifest stay in place until those removals are synced.
+You do not need to extract the archive again.
+
 ## Desktop, socket and permissions
 
 The CLI and companion prefer the user runtime socket, then

@@ -114,6 +114,8 @@ struct Ping {
     last: Option<MemberPingDto>,
     connection: &'static str,
     error_seq: Option<u64>,
+    sample: Option<u64>,
+    control_error: Option<String>,
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -153,6 +155,8 @@ impl Snapshot {
                 last: None,
                 connection: "",
                 error_seq: None,
+                sample: None,
+                control_error: None,
             },
         );
     }
@@ -362,6 +366,15 @@ impl Snapshot {
         }
     }
 
+    #[cfg(all(feature = "host-runtime", any(windows, test, target_os = "android")))]
+    pub(crate) fn ping_control_error(&mut self, peer: EndpointId, message: String) {
+        if let Some(ping) = self.pings.get_mut(&node_id(peer))
+            && ping.active_run.is_some()
+        {
+            ping.control_error = Some(sanitize_diagnostic_text(&message));
+        }
+    }
+
     /// Records a Ping round, refreshing the link list only when the host
     /// provided one. Returns whether the current probe should continue.
     #[cfg(feature = "host-runtime")]
@@ -389,6 +402,14 @@ impl Snapshot {
             self.pings.remove(&node_id(peer));
             return false;
         }
+        // Polls and completed probes share the host sample clock. A newer
+        // poll may replace the paths, but never consumes a Ping observation.
+        if self.pings[&node_id(peer)]
+            .sample
+            .is_some_and(|sample| sample >= seq)
+        {
+            return true;
+        }
         if let Some(current) = current.filter(|_| seq >= self.current_seq) {
             self.current_seq = seq;
             self.current = Some(MemberLinksDto::from(&current));
@@ -401,6 +422,8 @@ impl Snapshot {
         else {
             return false;
         };
+        ping.sample = Some(seq);
+        ping.control_error = None;
         ping.error_seq = if result.failure.is_some() {
             Some(diagnostics::next_error_seq())
         } else {
@@ -792,6 +815,8 @@ impl Controller {
                 last: None,
                 connection: "",
                 error_seq: None,
+                sample: None,
+                control_error: None,
             },
         );
         if let Some((_, previous)) = self.running.insert(peer, (run_id, task)) {
@@ -811,6 +836,7 @@ impl Controller {
             && ping.active_run.take().is_some()
             && let Some((_, handle)) = self.running.remove(&peer)
         {
+            ping.control_error = None;
             handle.abort();
         }
     }
@@ -1455,7 +1481,21 @@ fn peer_path_line(
 }
 
 fn peer_ping_line(state: &node::Snapshot, peer: NodeId) -> String {
-    match state.links.pings.get(&peer) {
+    let ping = state.links.pings.get(&peer);
+    if let Some(Ping {
+        control_error: Some(reason),
+        last,
+        connection,
+        ..
+    }) = ping
+    {
+        let last = last
+            .as_ref()
+            .map(|p| format!(" · 上次实测：{}", ping_message(p, connection)))
+            .unwrap_or_default();
+        return format!("Ping 控制请求未确认：{reason}{last}");
+    }
+    match ping {
         Some(Ping {
             last: Some(result),
             connection,
@@ -1577,12 +1617,28 @@ fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
             };
             let detail = latest
                 .as_ref()
-                .map(|sample| format!(" · {}", format_sample_detail(sample)))
-                .unwrap_or_default();
+                .map(|sample| {
+                    format!(
+                        " · {} · 最后采样 · 最终汇总未确认",
+                        format_sample_detail(sample)
+                    )
+                })
+                .unwrap_or_else(|| " · 无实收样本".into());
             format!("测速({}){status}{detail}", throughput_label(*mode))
         }
         Some(Throughput::Finished(result)) => {
+            use miocube_types::host_ipc::ThroughputProvenance::*;
             let label = throughput_label(result.mode);
+            let source = match result.provenance {
+                NoSample => "无实收样本",
+                LastTick => "最后采样 · 最终汇总未确认",
+                ConfirmedSummary => "最终汇总已确认",
+            };
+            let stop_suffix = match result.stop_reason {
+                LinkThroughputStopReasonDto::SafetyCapReached => " · 达 5 分钟上限",
+                LinkThroughputStopReasonDto::ManualStop => " · 已手动停止",
+                LinkThroughputStopReasonDto::Completed | LinkThroughputStopReasonDto::Failed => "",
+            };
             if let Some(failure) = result.failure {
                 let reason = result
                     .detail
@@ -1601,7 +1657,9 @@ fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
                         }
                         .to_owned()
                     });
-                format!("测速({label})失败：{reason}")
+                format!("测速({label})失败：{reason}{stop_suffix} · {source}")
+            } else if result.provenance == NoSample {
+                format!("测速({label})：{source}{stop_suffix}")
             } else {
                 let detail = format_throughput_detail(
                     result.mb_per_sec,
@@ -1610,13 +1668,7 @@ fn throughput_line(state: &Snapshot, peer: NodeId) -> String {
                     result.bytes,
                     result.observation,
                 );
-                let stop_suffix = match result.stop_reason {
-                    LinkThroughputStopReasonDto::SafetyCapReached => " · 达 5 分钟上限",
-                    LinkThroughputStopReasonDto::ManualStop => " · 已手动停止",
-                    LinkThroughputStopReasonDto::Completed
-                    | LinkThroughputStopReasonDto::Failed => "",
-                };
-                format!("测速({label})：{detail}{stop_suffix}")
+                format!("测速({label})：{detail}{stop_suffix} · {source}")
             }
         }
         None => String::new(),
@@ -1813,6 +1865,8 @@ pub(crate) mod tests {
                 last: None,
                 connection: "",
                 error_seq: None,
+                sample: None,
+                control_error: None,
             },
         );
 
@@ -1882,6 +1936,8 @@ pub(crate) mod tests {
                 last: None,
                 connection: "",
                 error_seq: None,
+                sample: None,
+                control_error: None,
             },
         );
 
@@ -1946,15 +2002,67 @@ pub(crate) mod tests {
         view.set_test_ping_running(peer, 3);
         assert!(view.begin_throughput(network, other, 4, LinkThroughputMode::Channel1));
 
-        let failed = make_ping_err(network, 1, "control request timed out");
-        assert!(view.apply_ping_round(network, peer, 3, failed.clone(), 2, None));
+        view.ping_control_error(peer, "control request timed out".into());
+        assert!(view.pings[&node_id(peer)].last.is_none());
+        assert!(view.pings[&node_id(peer)].control_error.is_some());
         assert_eq!(view.current, Some(MemberLinksDto::from(&current)));
         assert_eq!(view.current_seq, 1);
         assert_eq!(view.throughput_run_id(node_id(other)), Some(4));
+        view.refresh(4, Some(current.clone()), None);
+        let completed = make_ping_ok(network, 1, 5);
+        assert!(view.apply_ping_round(
+            network,
+            peer,
+            3,
+            completed.clone(),
+            3,
+            Some(make_links(network, peer, None))
+        ));
+        assert!(view.apply_ping_round(
+            network,
+            peer,
+            3,
+            make_ping_err(network, 2, "stale"),
+            2,
+            None
+        ));
         assert_eq!(
             view.pings[&node_id(peer)].last.as_ref(),
-            Some(&MemberPingDto::from(&failed))
+            Some(&MemberPingDto::from(&completed))
         );
+        assert!(view.pings[&node_id(peer)].control_error.is_none());
+        assert_eq!(view.current, Some(MemberLinksDto::from(&current)));
+    }
+
+    #[test]
+    fn manual_stop_keeps_receiver_evidence_separate_from_the_stop_reason() {
+        use miocube_types::host_ipc::ThroughputProvenance::*;
+        let peer = node_id(test_peer(1));
+        let mut state = Snapshot::default();
+        for (provenance, label) in [
+            (LastTick, "最后采样 · 最终汇总未确认"),
+            (ConfirmedSummary, "最终汇总已确认"),
+            (NoSample, "无实收样本"),
+        ] {
+            state.throughput.insert(
+                peer,
+                Throughput::Finished(ThroughputResultDto {
+                    provenance,
+                    mode: LinkThroughputMode::Channel1,
+                    streams: 1,
+                    bytes: 0,
+                    elapsed_ms: 0,
+                    mb_per_sec: 0.0,
+                    mbps: 0.0,
+                    observation: None,
+                    stop_reason: LinkThroughputStopReasonDto::ManualStop,
+                    failure: None,
+                    detail: None,
+                }),
+            );
+            let line = throughput_line(&state, peer);
+            assert!(line.contains(label) && line.contains("已手动停止") && !line.contains("失败"));
+        }
     }
 
     #[tokio::test]
@@ -2106,6 +2214,7 @@ pub(crate) mod tests {
             }
             assert!(view.lock().unwrap().links.throughput_running(node_id(peer)));
             let result = ThroughputResultDto {
+                provenance: miocube_types::host_ipc::ThroughputProvenance::ConfirmedSummary,
                 mode,
                 streams: 1,
                 bytes: 42_000,

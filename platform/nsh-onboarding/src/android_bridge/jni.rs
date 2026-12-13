@@ -370,23 +370,43 @@ fn close_vpn(generation: u64) -> Result<(), String> {
 use miocube_native::virtual_network::tun::android::{AndroidNetworkInventory, AndroidObservation};
 
 #[cfg(feature = "host-runtime")]
-fn parse_inventory(json: &str) -> Result<AndroidObservation, String> {
-    let value: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let wifi_epoch = value["wifi_epoch"].as_u64().ok_or("Missing Wi-Fi epoch")?;
-    let sequence = value["sequence"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or("Missing inventory sequence")?;
-    let snapshot = value.get("snapshot").ok_or("Missing network snapshot")?;
-    Ok(AndroidObservation {
-        wifi_epoch,
-        sequence,
-        snapshot: if snapshot.is_null() {
-            None
-        } else {
-            Some(parse_snapshot(snapshot, wifi_epoch)?)
-        },
-    })
+fn parse_inventory(
+    epoch: i64,
+    sequence: i64,
+    json: Option<&str>,
+) -> Result<AndroidObservation, String> {
+    if epoch < 0 || sequence <= 0 {
+        return Err("Invalid inventory order".into());
+    }
+    let sample = json.map(|body| {
+        let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        parse_snapshot(&value, epoch as u64)
+    });
+    Ok(AndroidObservation::from_sample(
+        epoch as u64,
+        sequence as u64,
+        sample,
+    ))
+}
+
+#[cfg(all(test, feature = "host-runtime"))]
+#[test]
+fn inventory_order_survives_absent_and_malformed_payloads() {
+    for body in [None, Some("{"), Some("{}")] {
+        let observation = parse_inventory(0, 7, body).unwrap();
+        assert_eq!((observation.wifi_epoch, observation.sequence), (0, 7));
+        assert!(observation.snapshot.is_none());
+    }
+    let empty = r#"{"physical_prefixes":[],"overlay_prefixes":[],"local_ips":[],"wifi_subnets":[],"interfaces":[]}"#;
+    assert!(
+        parse_inventory(0, 8, Some(empty))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .interfaces
+            .is_empty()
+    );
+    assert!(parse_inventory(0, 0, None).is_err());
 }
 
 #[cfg(feature = "host-runtime")]
@@ -564,18 +584,21 @@ fn parse_snapshot(value: &Value, wifi_epoch: u64) -> Result<AndroidNetworkInvent
 
 #[cfg(feature = "host-runtime")]
 fn read_network_inventory() -> Result<AndroidObservation, String> {
-    let json: String = with_bridge(|env, class| {
+    let (order, body) = with_bridge(|env, class| {
+        let order = env.new_long_array(2)?;
         let value = env
             .call_static_method(
                 class,
-                "readNetworkInventoryJson",
-                "()Ljava/lang/String;",
-                &[],
+                "readNetworkInventory",
+                "([J)Ljava/lang/String;",
+                &[JValue::Object(order.as_ref())],
             )?
             .l()?;
-        Ok(env.get_string(&JString::from(value))?.into())
+        let mut stamp = [0; 2];
+        env.get_long_array_region(&order, 0, &mut stamp)?;
+        Ok((stamp, nullable_string(env, &JString::from(value))?))
     })?;
-    parse_inventory(&json)
+    parse_inventory(order[0], order[1], body.as_deref())
 }
 
 #[cfg(feature = "host-runtime")]
@@ -942,20 +965,18 @@ mod host {
         let mut completion = None;
         let mut oldest = true;
         while !EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-            let (revision, tasks) = client.received_files();
+            let owner = client.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let mut store = AndroidDownloads;
                 if let Some((job, result)) = completion {
                     worker.complete(&mut store, job, result);
                 }
-                if !EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-                    worker.schedule(&mut store, &tasks, &mut queued);
-                }
+                let revision = worker.schedule_exports(&mut store, &owner, &mut queued);
                 let retry = worker.retry_delay();
-                (worker, queued, retry)
+                (worker, queued, retry, revision)
             })
             .await;
-            let Ok((owner, pending, retry)) = result else {
+            let Ok((owner, pending, retry, revision)) = result else {
                 break;
             };
             worker = owner;
@@ -1771,16 +1792,17 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeOnNetworkChanged(
     mut env: JNIEnv,
     _: JClass,
+    epoch: jlong,
+    sequence: jlong,
     json: JString,
 ) {
     jni_boundary(&mut env, (), |env| {
         #[cfg(not(feature = "host-runtime"))]
-        let _ = (env, json);
+        let _ = (env, epoch, sequence, json);
         #[cfg(feature = "host-runtime")]
         {
-            if let Some(json) = nullable_string(env, &json)?
-                && let Ok(observation) = parse_inventory(&json)
-            {
+            let body = nullable_string(env, &json)?;
+            if let Ok(observation) = parse_inventory(epoch, sequence, body.as_deref()) {
                 miocube_native::virtual_network::tun::android::publish_android_observation(
                     observation,
                 );
@@ -2110,6 +2132,31 @@ mod projection {
         with_bridge(|env, class| env.call_static_method(class, "hostCodecs", "()I", &[])?.i())
     }
 
+    pub(crate) fn projection_profile(
+        codec: i32,
+        width: i32,
+        height: i32,
+        fps: i32,
+        bitrate: i32,
+    ) -> bool {
+        with_bridge(|env, class| {
+            env.call_static_method(
+                class,
+                "hostProfile",
+                "(IIIII)Z",
+                &[
+                    JValue::Int(codec),
+                    JValue::Int(width),
+                    JValue::Int(height),
+                    JValue::Int(fps),
+                    JValue::Int(bitrate),
+                ],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
+
     pub(crate) fn projection_options() -> Result<(), String> {
         with_bridge(|env, class| {
             env.call_static_method(class, "hostOptions", "()V", &[])?
@@ -2353,16 +2400,19 @@ mod projection {
         mut env: JNIEnv,
         _: JClass,
         id: jlong,
-        seq: jint,
+        generation: jlong,
         pts: jlong,
         buffer: JByteBuffer,
         len: jint,
     ) -> jboolean {
         jni_boundary(&mut env, JNI_FALSE, |env| {
+            if generation <= 0 || pts < 0 {
+                return Ok(JNI_FALSE);
+            }
             if len == 0 && buffer.is_null() {
                 return Ok(java_bool(host::audio(
                     id,
-                    seq as u32,
+                    generation as u64,
                     pts as u64,
                     Vec::new(),
                 )));
@@ -2371,7 +2421,12 @@ mod projection {
             let Some(data) = payload(env, &buffer, len, limit)? else {
                 return Ok(JNI_FALSE);
             };
-            Ok(java_bool(host::audio(id, seq as u32, pts as u64, data)))
+            Ok(java_bool(host::audio(
+                id,
+                generation as u64,
+                pts as u64,
+                data,
+            )))
         })
     }
 
@@ -2380,10 +2435,13 @@ mod projection {
         mut env: JNIEnv,
         _: JClass,
         id: jlong,
+        generation: jlong,
         active: jboolean,
     ) {
         jni_boundary(&mut env, (), |_| {
-            host::audio_state(id, active == JNI_TRUE);
+            if generation > 0 {
+                host::audio_state(id, generation as u64, active == JNI_TRUE);
+            }
             Ok(())
         });
     }

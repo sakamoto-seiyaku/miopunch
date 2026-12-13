@@ -14,7 +14,7 @@ use crate::management_auth::NetworkAnchor;
 pub const MAX_CONTACT_ADDRESSES: usize = 32;
 
 pub const MAX_INVITATION_BYTES: usize = 32 * 1024;
-const LINK: &str = "miocube://invite/";
+pub const LINK: &str = "miocube://invite/";
 
 /// Explicit relay hints shared by native and browser invitation recipients.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -27,14 +27,18 @@ impl BootstrapContact {
         if self.relays.len() > 16 {
             return Err(invalid());
         }
-        for value in &self.relays {
-            let url: RelayUrl = value.parse().map_err(|_| invalid())?;
-            if !valid_relay(&url) {
-                return Err(invalid());
-            }
-        }
-        Ok(())
+        validate_relays(&self.relays)
     }
+}
+
+pub(crate) fn validate_relays(relays: &[String]) -> io::Result<()> {
+    for value in relays {
+        let url: RelayUrl = value.parse().map_err(|_| invalid())?;
+        if !valid_relay(&url) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn valid_relay(url: &RelayUrl) -> bool {
@@ -195,6 +199,21 @@ impl ClientInvitation {
         value.validate()?;
         Ok(value)
     }
+    /// Only the application launch adapter accepts the host-specific scheme.
+    /// Clipboard, QR and CLI all use text() unchanged.
+    pub fn from_launch_link(link: &str) -> io::Result<Self> {
+        let link = link.trim();
+        let encoded = link
+            .strip_prefix(LINK)
+            .or_else(|| link.strip_prefix("miocube-onboarding://invite/"))
+            .ok_or_else(invalid)?;
+        if encoded.len() > MAX_INVITATION_BYTES * 2 - LINK.len() {
+            return Err(invalid());
+        }
+        let canonical = Zeroizing::new(format!("{LINK}{encoded}"));
+        Self::decode(canonical.as_bytes())
+    }
+
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() > MAX_INVITATION_BYTES * 2 {
             return Err(invalid());
@@ -459,6 +478,35 @@ mod tests {
             };
             assert!(contact.validate().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn ordinary_copy_and_qr_use_the_same_portable_link() {
+        let contact = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let mut material = [0; 96];
+        material[..32].copy_from_slice(contact.as_bytes());
+        material[64..].copy_from_slice(contact.as_bytes());
+        let ordinary = ClientInvitation::new(
+            material,
+            EndpointAddr::new(contact),
+            None,
+            BootstrapContact::default(),
+        )
+        .unwrap();
+        let text = ordinary.text().unwrap();
+        assert!(text.starts_with(LINK));
+        let decoded = ClientInvitation::decode(text.as_bytes()).unwrap();
+        assert_eq!(decoded.material_bytes().unwrap(), material);
+        assert!(decoded.precode_bytes().unwrap().is_none());
+        let launch = text.replacen(LINK, "miocube-onboarding://invite/", 1);
+        assert_eq!(
+            ClientInvitation::from_launch_link(&launch)
+                .unwrap()
+                .text()
+                .unwrap(),
+            text
+        );
+        assert!(ClientInvitation::from_launch_link("miocube://pair/invalid").is_err());
     }
 
     #[test]

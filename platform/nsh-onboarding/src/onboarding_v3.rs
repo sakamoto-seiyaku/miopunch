@@ -453,22 +453,6 @@ fn joining(state: Signal<Snapshot>, stage: Stage, send: Dispatch, p: UiPalette) 
             .child(local_identity(state, p))
             .child(rename(state, send.clone(), p));
     }
-    if stage == Stage::Contacting {
-        body = body.child(when(
-            move || state.with(|s| s.runtime_mode.is_service_attached()),
-            move || {
-                let send = send.clone();
-                action_button(
-                    "重试联系",
-                    ButtonVariant::Secondary,
-                    true,
-                    move || send(Action::Retry),
-                    p,
-                )
-                .self_start()
-            },
-        ));
-    }
     body.into_element()
 }
 
@@ -646,23 +630,35 @@ fn exceptional(ui: Ui, stage: Stage, send: Dispatch, p: UiPalette) -> AnyElement
                 )
             })
         }
-        Stage::Rejected => gallery_header(UiIcon::Warning, "加入申请未获批准", None, p)
-            .child(inline_note(
-                "管理员已拒绝本次申请。重新申请将发起一次新的请求。",
-                Tone::Red,
-                p,
-            ))
-            .child(
-                action_button(
-                    "重新申请",
-                    ButtonVariant::Secondary,
-                    true,
-                    move || send(Action::Retry),
-                    p,
-                )
-                .self_start(),
-            )
-            .into_element(),
+        Stage::Rejected => dynamic(move || {
+            let attached = state.with(|s| s.runtime_mode.is_service_attached());
+            let can_retry = !attached
+                || state.with(|s| {
+                    s.service_access_tier
+                        == Some(miocube_types::host_ipc::LocalApiAccessTier::Admin)
+                });
+            let daemon = attached && cfg!(all(target_os = "linux", feature = "linux-gui"));
+            let detail = if !can_retry {
+                "管理员已拒绝本次申请。请由本机管理员重新申请。"
+            } else if daemon {
+                "管理员已拒绝本次申请。请在同一守护进程上运行 miocube reapply 重新申请。"
+            } else {
+                "管理员已拒绝本次申请。重新申请会发起新请求，宿主将自动联系管理员。"
+            };
+            let send = send.clone();
+            gallery_header(UiIcon::Warning, "加入申请未获批准", None, p)
+                .child(inline_note(detail, Tone::Red, p))
+                .child((can_retry && !daemon).then(|| {
+                    action_button(
+                        "重新申请",
+                        ButtonVariant::Secondary,
+                        true,
+                        move || send(Action::Retry),
+                        p,
+                    )
+                    .self_start()
+                }))
+        }),
         Stage::Removed => {
             let retry = send.clone();
             gallery_header(
@@ -847,9 +843,8 @@ pub(super) fn invitation_code(
     qr: QrCallbacks,
     p: UiPalette,
 ) -> View {
-    let shareable = code.replacen("miocube://invite/", "miocube-onboarding://invite/", 1);
-    let render = qr.image.and_then(|image| image(&shareable));
-    let shareable = miocube_types::host_ipc::LocalApiSecret::from(shareable);
+    let render = qr.image.and_then(|image| image(code));
+    let shareable = miocube_types::host_ipc::LocalApiSecret::from(code.to_owned());
     let copied = signal(None::<Result<(), &'static str>>);
     surface_box(p)
         .items_start()

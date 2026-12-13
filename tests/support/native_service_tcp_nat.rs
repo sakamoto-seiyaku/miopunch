@@ -7,6 +7,7 @@ async fn restricted_contact_delivers_the_first_native_reply_through_tcp() {
 }
 
 use super::*;
+use miocube_native::forwarding::Exchange;
 
 #[path = "tcp_binding_observer.rs"]
 mod tcp_binding_observer;
@@ -94,6 +95,10 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
         )
         .await
         .unwrap();
+        provider
+            .enable_forwarding(Protocol::Tcp, vec![target])
+            .await
+            .unwrap();
         let hint = if disabled {
             if ipv6 {
                 "[::1]:9".parse().unwrap()
@@ -115,7 +120,12 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
         };
         let contact = iroh::EndpointAddr::new(provider.address().id)
             .with_addrs([iroh::TransportAddr::Custom(TcpTransport::address(hint))]);
-        let call = consumer.forward_exchange(contact, Protocol::Tcp, target, b"first request", 11);
+        let call = consumer.forward_exchange(
+            contact,
+            Exchange::Tcp { response_bytes: 11 },
+            target,
+            b"first request",
+        );
         if disabled {
             assert!(
                 timeout(Duration::from_secs(8), call)
@@ -183,6 +193,10 @@ pub(super) async fn simultaneous_first_reply(
     )
     .await
     .unwrap();
+    client
+        .enable_forwarding(Protocol::Tcp, vec![target])
+        .await
+        .unwrap();
     wait_file(&root.join(format!("contact-{role}"))).await;
     let contact: iroh::EndpointAddr =
         serde_json::from_slice(&std::fs::read(root.join(format!("contact-{role}"))).unwrap())
@@ -248,7 +262,12 @@ pub(super) async fn simultaneous_first_reply(
         std::fs::write(root.join(format!("examined-{role}")), []).unwrap();
     };
     let (reply, _, _) = tokio::join!(
-        client.forward_exchange(contact, Protocol::Tcp, target, b"first request", 11),
+        client.forward_exchange(
+            contact,
+            Exchange::Tcp { response_bytes: 11 },
+            target,
+            b"first request",
+        ),
         serve,
         inspect
     );

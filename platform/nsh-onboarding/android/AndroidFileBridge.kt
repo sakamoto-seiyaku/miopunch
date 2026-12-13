@@ -298,6 +298,9 @@ internal object AndroidFileBridge {
             if (!staging.isAbsolute || !source.exists() || !source.isFile ||
                 privateRoots.none { source.toPath().startsWith(it.canonicalFile.toPath()) }
             ) throw DownloadFailure("Invalid private receipt file")
+            // Replaying Reserved must not truncate the same pending row if
+            // the private source has already changed length since handoff.
+            if (source.length() != expectedBytes) throw DownloadFailure("Private receipt length changed")
 
             var bytes = 0L
             val token = HostService.workToken()

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Regression checks for the verification driver."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -159,12 +161,42 @@ print("test result: ok. 1 passed")
                 self.assertTrue(result["passed"])
                 self.assertEqual(result["summary"], "test result: ok. 1 passed")
 
-    def test_shard_timeout_records_deadline(self):
-        with TemporaryDirectory() as directory, patch.object(verify, "INTEGRATION_TIMEOUT", 0.1):
-            worker = script(Path(directory) / "worker", "import time; time.sleep(10)")
-            result = verify.run_shard("slow", worker, ["slow"], Path(directory) / "slow", worker)
-            self.assertEqual((result["exit"], result["timeoutSeconds"]), (124, 0.1))
-            self.assertIn("timed out", Path(result["stderr"]).read_text())
+    def test_shard_timeout_kills_same_group_udp_listener(self):
+        with TemporaryDirectory() as directory, patch.object(verify, "INTEGRATION_TIMEOUT", 1):
+            root = Path(directory)
+            worker = script(root / "worker", """
+import os, socket, time
+if os.fork() == 0:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.bind(("127.0.0.1", 0))
+    print("READY", listener.getsockname()[1], flush=True)
+time.sleep(10)
+""")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control, ThreadPoolExecutor(1) as pool:
+                control.bind(("127.0.0.1", 0))
+                control.settimeout(4)
+                other = script(root / "other", f"""
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.sendto(b"ready", {control.getsockname()!r})
+    assert sock.recv(32) == b"continue"
+print("test other ... ok")
+""")
+                with patch.object(verify, "INTEGRATION_TIMEOUT", 6):
+                    independent = pool.submit(verify.run_shard, "other", other, ["other"], root / "ok", other)
+                    ready, address = control.recvfrom(32)
+                    self.assertEqual(ready, b"ready")
+                try:
+                    result = verify.run_shard("slow", worker, ["slow"], root / "slow", worker)
+                finally:
+                    control.sendto(b"continue", address)
+                self.assertTrue(independent.result()["passed"])
+            self.assertEqual((result["exit"], result["timeoutSeconds"]), (124, 1))
+            self.assertIn("timed out after 1s", Path(result["stderr"]).read_text())
+            ready, port = Path(result["stdout"]).read_text().split()
+            self.assertEqual(ready, "READY")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+                listener.bind(("127.0.0.1", int(port)))
 
 
 GRAPHS = ("regular", "rtc-probe", "replica-test-hooks", "replica-test-hooks,rtc-probe")

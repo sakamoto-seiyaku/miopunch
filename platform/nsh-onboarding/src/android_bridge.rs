@@ -79,24 +79,6 @@ mod notification_jni {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeNotificationCanInvoke(
-        mut env: JNIEnv,
-        _: JClass,
-        lease: jlong,
-        session: jlong,
-        recipient: JString,
-    ) -> jboolean {
-        jni_boundary(&mut env, JNI_FALSE, |env| {
-            #[cfg(feature = "host-runtime")]
-            return Ok(nullable_string(env, &recipient)?.is_some_and(|peer| {
-                notifications::can_invoke(lease as u64, NotificationCounter(session as u64), &peer)
-            }) as jboolean);
-            #[cfg(not(feature = "host-runtime"))]
-            Ok(JNI_FALSE)
-        })
-    }
-
-    #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeNotificationEvent(
         mut env: JNIEnv,
         _: JClass,

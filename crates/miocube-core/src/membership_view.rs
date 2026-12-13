@@ -1,4 +1,8 @@
 //! A read of one applied revision. No storage, transport or lifecycle operations.
+use miocube_types::{
+    NodeId,
+    host_ipc::{GuestDepartureReceipt, MemberRoleDto, ServiceDeviceDto, ServiceJoinRequestDto},
+};
 use p2panda_auth::Access;
 use p2panda_core::VerifyingKey;
 
@@ -51,7 +55,73 @@ pub enum MembershipStage {
     Ready,
 }
 
+/// The host observes durable attempts for the lifetime of the runtime.
+/// Replacing a request joins the old contact task before starting the new one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionWork {
+    Unchanged,
+    Stop,
+    Contact([u8; 16]),
+}
+
 impl MembershipStage {
+    pub fn admission_work(
+        self,
+        attempt: Option<AdmissionAttempt>,
+        running: Option<[u8; 16]>,
+    ) -> AdmissionWork {
+        let desired = attempt
+            .filter(|attempt| {
+                matches!(
+                    self,
+                    Self::Contacting | Self::AwaitingApproval | Self::Joining
+                ) && !matches!(
+                    attempt.progress,
+                    ApplicationProgress::Complete | ApplicationProgress::Rejected
+                )
+            })
+            .map(|attempt| attempt.request_id);
+        if desired == running {
+            AdmissionWork::Unchanged
+        } else {
+            desired.map_or(AdmissionWork::Stop, AdmissionWork::Contact)
+        }
+    }
+
+    /// Build a cumulative read model from a verified local EndGuest only.
+    /// A later missed acknowledgement cannot undo an earlier confirmed save.
+    pub fn guest_departure(
+        self,
+        exit: Option<&crate::service_policy::GuestExit>,
+        previous: Option<&GuestDepartureReceipt>,
+        saved: impl IntoIterator<Item = NodeId>,
+    ) -> Option<GuestDepartureReceipt> {
+        if self != Self::Guest(GuestPhase::Ended) {
+            return None;
+        }
+        Some(Self::merge_guest_delivery(exit?.receipt(), previous, saved))
+    }
+
+    fn merge_guest_delivery(
+        current: &GuestDepartureReceipt,
+        previous: Option<&GuestDepartureReceipt>,
+        saved: impl IntoIterator<Item = NodeId>,
+    ) -> GuestDepartureReceipt {
+        let prior = previous.filter(|p| p.ended_locally && p.record == current.record);
+        let mut receipt = current.clone();
+        for node in saved {
+            if let Some(row) = receipt.delivery.iter_mut().find(|row| row.node == node) {
+                row.saved = true;
+            }
+        }
+        if let Some(prior) = prior {
+            for row in &mut receipt.delivery {
+                row.saved |= prior.delivery.iter().any(|p| p.node == row.node && p.saved);
+            }
+        }
+        receipt
+    }
+
     pub fn is_ready(self) -> bool {
         matches!(self, Self::Ready | Self::Guest(GuestPhase::Active))
     }
@@ -155,7 +225,58 @@ pub struct MembershipView {
     pub pending_admissions: Vec<PendingAdmissionView>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HostMembership {
+    pub cursor: u64,
+    pub administrator: bool,
+    pub devices: Vec<ServiceDeviceDto>,
+    pub requests: Vec<ServiceJoinRequestDto>,
+}
+
 impl MembershipView {
+    /// Pass the result of authorizing ListRequests on this connection, not
+    /// an inferred network role. Link observations only annotate known IDs.
+    pub fn host_snapshot(
+        &self,
+        can_list_requests: bool,
+        online: impl Fn(VerifyingKey) -> bool,
+    ) -> HostMembership {
+        let devices = self
+            .members
+            .iter()
+            .map(|member| ServiceDeviceDto {
+                id: member.id.to_string(),
+                name: member.display_name.clone(),
+                current: member.current,
+                role: if member.administrator {
+                    MemberRoleDto::Administrator
+                } else {
+                    MemberRoleDto::Member
+                },
+                online: member.current || online(member.id),
+            })
+            .collect();
+        let requests =
+            if can_list_requests && self.stage == MembershipStage::Ready && self.administrator {
+                self.pending_admissions
+                    .iter()
+                    .map(|row| ServiceJoinRequestDto {
+                        id: row.id(),
+                        applicant: row.applicant.to_string(),
+                        name: row.display_name.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        HostMembership {
+            cursor: self.cursor,
+            administrator: self.administrator,
+            devices,
+            requests,
+        }
+    }
+
     pub fn project(
         facts: MembershipFacts<'_, impl IntoIterator<Item = (VerifyingKey, [u8; 16])>>,
         scope: ViewScope,
@@ -220,6 +341,71 @@ mod tests {
     };
 
     #[test]
+    fn only_a_new_committed_attempt_restarts_contact() {
+        let attempt = |id, progress| {
+            Some(AdmissionAttempt {
+                request_id: [id; 16],
+                progress,
+            })
+        };
+        assert_eq!(
+            MembershipStage::Rejected
+                .admission_work(attempt(1, ApplicationProgress::Rejected), Some([1; 16])),
+            AdmissionWork::Stop
+        );
+        let new = attempt(2, ApplicationProgress::Created);
+        assert_eq!(
+            MembershipStage::Contacting.admission_work(new, None),
+            AdmissionWork::Contact([2; 16])
+        );
+        assert_eq!(
+            MembershipStage::Contacting.admission_work(new, Some([2; 16])),
+            AdmissionWork::Unchanged
+        );
+    }
+
+    #[test]
+    fn guest_retry_keeps_confirmed_peers_without_inventing_an_expiry_receipt() {
+        use miocube_types::{
+            DigestId,
+            host_ipc::{GuestDepartureDelivery, GuestDepartureTarget},
+        };
+        let first = NodeId::from_bytes([1; 32]);
+        let second = NodeId::from_bytes([2; 32]);
+        let receipt = GuestDepartureReceipt {
+            ended_locally: true,
+            record: DigestId::from_bytes([3; 32]),
+            delivery: vec![
+                GuestDepartureDelivery {
+                    target: GuestDepartureTarget::Issuer,
+                    node: first,
+                    saved: false,
+                },
+                GuestDepartureDelivery {
+                    target: GuestDepartureTarget::Provider,
+                    node: second,
+                    saved: false,
+                },
+            ],
+        };
+        let initial = MembershipStage::merge_guest_delivery(&receipt, None, [first]);
+        assert!(initial.delivery[0].saved && !initial.delivery[1].saved);
+        let retry = MembershipStage::merge_guest_delivery(&receipt, Some(&initial), [second]);
+        assert!(retry.delivery.iter().all(|row| row.saved));
+        let mut other = retry.clone();
+        other.record = DigestId::from_bytes([4; 32]);
+        assert_eq!(
+            MembershipStage::merge_guest_delivery(&receipt, Some(&other), []),
+            receipt
+        );
+        assert!(
+            MembershipStage::Guest(GuestPhase::Expired)
+                .guest_departure(None, Some(&retry), [])
+                .is_none()
+        );
+    }
+
+    #[test]
     fn only_a_ready_administrator_sees_the_saved_request() {
         use MembershipStage::*;
         let local = SigningKey::generate().verifying_key();
@@ -253,6 +439,12 @@ mod tests {
                 assert_eq!(view.stage, expected, "{stage:?}");
                 assert!(view.administrator);
                 if expected == Ready && scope != ViewScope::Members {
+                    let snapshot = view.host_snapshot(true, |_| false);
+                    assert_eq!(snapshot.cursor, 7);
+                    assert!(snapshot.administrator);
+                    assert_eq!(snapshot.requests[0].applicant, applicant.to_string());
+                    assert_eq!(snapshot.requests[0].id, request_id([1; 16]));
+                    assert!(view.host_snapshot(false, |_| false).requests.is_empty());
                     assert_eq!(view.pending_admissions.len(), 1);
                     assert_eq!(view.pending_admissions[0].applicant, applicant);
                     assert_eq!(view.pending_admissions[0].request_id, [1; 16]);

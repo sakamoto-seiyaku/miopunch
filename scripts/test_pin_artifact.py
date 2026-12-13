@@ -1,4 +1,5 @@
 """Immutable pins must reuse bytes without sharing Cargo's mutable inode."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import tempfile
@@ -99,10 +100,49 @@ class ArtifactPinTests(unittest.TestCase):
                 dst = store / f"runs/run-{idx}/bin"
                 pin_artifact(src, dst, store=store, min_free=0, keep_runs=3)
                 os.utime(dst.parent, (1000 + idx, 1000 + idx))
-            pins.prune_runs(store=store, keep_runs=3)
             self.assertTrue(tool_pin.exists())
             remaining = sorted(p.name for p in (store / "runs").iterdir())
             self.assertEqual(remaining, ["run-2", "run-3", "run-4"])
+            self.assertEqual(pins.prune_runs(store=store, keep_runs=1)["removedRuns"], 2)
+            self.assertTrue(tool_pin.exists())
+
+    def test_existing_input_and_first_pin_are_protected_until_last_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            source = store / "runs/old/pkg/sdk"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"source")
+            dest = store / "runs/new/sdk"
+            with ExitStack() as stack:
+                pins.hold_run(source, stack, store=store)
+                pins.hold_run(dest.parent, stack, store=store, publish=True)
+                pin_artifact(source, dest, store=store, min_free=0, keep_runs=1)
+                pins.prune_runs(store=store, keep_runs=0)
+                self.assertEqual(source.read_bytes(), dest.read_bytes())
+            self.assertEqual(pins.prune_runs(store=store, keep_runs=0)["removedRuns"], 2)
+
+    def test_publication_reserves_one_slot_and_skips_other_active_runs(self):
+        for mode in ("direct", "first-pin", "bundle"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, ExitStack() as other:
+                store = Path(directory)
+                runs = store / "runs"
+                pins.create_artifact_directory(runs / "busy", other, store=store)
+                (runs / "busy/file").write_text("active")
+                source = store / "source"
+                for index, name in enumerate("ABCD"):
+                    run = runs / name
+                    with ExitStack() as active:
+                        if mode != "first-pin":
+                            pins.create_artifact_directory(run, active, store=store)
+                        if mode == "direct":
+                            (run / "classes.dex").write_text(name)
+                        else:
+                            source.write_text(name)
+                            pin_artifact(source, run / "bin", store=store, min_free=0)
+                    os.utime(run, (index, index))
+                    self.assertEqual({p.name for p in runs.iterdir()},
+                                     set("ABCD"[max(0, index-2):index+1]) | {"busy"})
+                self.assertEqual((runs / "busy/file").read_text(), "active")
 
 
 if __name__ == "__main__":

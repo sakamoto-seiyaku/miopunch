@@ -193,6 +193,13 @@ impl Drop for EndpointOwner {
 /// Browser node ownership of selected member sessions and pending dials.
 pub struct MemberFusionEndpoint(Arc<EndpointOwner>);
 impl MemberFusionEndpoint {
+    /// Idle sessions currently occupying this endpoint's standby pool.
+    /// Use live peer identities separately for deduplication. This snapshot
+    /// excludes pending dials and does not reserve a place for a new one.
+    pub fn standby_occupancy(&self) -> usize {
+        self.0.fusion.standby.occupancy()
+    }
+
     /// Return this endpoint identity.
     pub fn id(&self) -> EndpointId {
         self.0.endpoint.id()
@@ -467,7 +474,8 @@ impl MemberConnection {
         stream.finish_opening();
         Ok(stream)
     }
-    /// Accept a stream before consuming its activity tag.
+    /// Accept a stream before consuming its activity tag. Poll independently
+    /// of dispatched services: the next stream can complete a pending pair.
     pub async fn incoming_bi(&self) -> io::Result<IncomingMemberStream> {
         let (send, recv) = self
             .0

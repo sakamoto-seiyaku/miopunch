@@ -461,6 +461,7 @@ impl BrowserNetwork {
     ) -> Result<String, JsValue> {
         #[cfg(feature = "miocube-test-hooks")]
         let pressure = self.web.next_socket_writer.take();
+        let submitted = n0_future::time::Instant::now();
         self.require_device_ready()?;
         self.check_store().await?;
         if self.web.sockets.borrow().len() >= MAX_OPERATIONS
@@ -475,7 +476,7 @@ impl BrowserNetwork {
         let dialer = self.service_dialer();
         let mut owner = self.web.claim()?;
         let cancel = owner.cancel.clone();
-        let attempt = dialer.submit(&cancel);
+        let attempt = self.web_attempt(submitted, cancel.clone());
         let (stream, ready) = {
             let opening = async {
                 let (connection, stream) =
@@ -570,9 +571,17 @@ impl BrowserNetwork {
             &socket.cancel,
             &socket.outgoing,
             self.web.socket_joined(identifier),
+            || {
+                let mut sockets = self.web.sockets.borrow_mut();
+                if sockets
+                    .get(&identifier)
+                    .is_some_and(|s| Rc::ptr_eq(s, &socket))
+                {
+                    sockets.remove(&identifier);
+                }
+            },
         )
         .await;
-        self.web.sockets.borrow_mut().remove(&identifier);
         closed.map_err(error)?;
         Ok(
             serde_json::json!({"closed":true,"failed":socket.outcome.get() != Some(true)})
@@ -582,6 +591,16 @@ impl BrowserNetwork {
 }
 
 impl BrowserNetwork {
+    fn web_attempt(
+        &self,
+        submitted: n0_future::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::connection_coordinator::AttemptContext {
+        let deadline =
+            crate::connection_budget::contact_deadline_from(submitted, self.caller_budget, None);
+        crate::connection_coordinator::AttemptContext::new(deadline, cancel)
+    }
+
     async fn prepare_web_request(
         &self,
         peer: String,
@@ -609,6 +628,7 @@ impl BrowserNetwork {
         ) -> LocalBoxFuture<'static, Result<T, JsValue>>
         + 'static,
     ) -> Result<PreparedRequest<T>, JsValue> {
+        let submitted = n0_future::time::Instant::now();
         self.require_device_ready()?;
         self.check_store().await?;
         if request.len() > web::MAX_REQUEST_BODY * 2 + web::MAX_HEADERS {
@@ -625,7 +645,7 @@ impl BrowserNetwork {
         let mut owner = runtime.claim()?;
         let id = owner.id;
         let cancel = owner.cancel.clone();
-        let attempt = dialer.submit(&cancel);
+        let attempt = self.web_attempt(submitted, cancel.clone());
         let stopping = cancel.clone();
         let exchange = async move {
             let work = async {

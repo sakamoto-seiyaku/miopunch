@@ -117,7 +117,7 @@ pub(super) async fn run(root: &Path, client: &NativeClient, role: &str, visitor:
     } else {
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        crate::common::grant_member_forward(
+        enable_member_target(
             client,
             Protocol::Tcp,
             target,

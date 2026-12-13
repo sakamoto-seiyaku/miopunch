@@ -136,7 +136,12 @@ the SDK's configurable contact resources and forbids frames and external scripts
 No service worker silently swaps the SDK while a node is active.
 
 `release.json` identifies the verified WASM build receipt or stamp, source
-package hash, current input hashes and every shipped file. Packaging verifies
+package hash, input hashes and every shipped file. Read `source_current` with
+`source_verification`: `workspace-stamp` compares the current workspace inputs
+with the incremental build stamp; `frozen-inputs` verifies the original frozen
+input manifest (including `Cargo.lock`) and the selected repository dependencies
+again before publication. A frozen input mismatch requires a new build receipt.
+The selected dependency list alone does not establish freshness. Packaging verifies
 and reuses those SDK outputs; it invokes neither Cargo nor wasm-bindgen, and
 excludes the development-only `BrowserNode` probe (`probe-demo` feature).
 

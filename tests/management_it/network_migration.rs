@@ -223,9 +223,28 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     assert_eq!(status.node.anchor, destination.status().await.node.anchor);
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
-    mover.close().await.unwrap();
+    let rejected = dir.path().join("premature-replacement");
+    let error = mover
+        .prepare_node_replacement(&rejected, "test-passphrase")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("old-network departure"));
+    assert!(!rejected.exists());
+    assert!(
+        !source_path
+            .join("migration-target/replacement.source")
+            .exists()
+    );
     let mover = host.open(&source_path, Ipv4Addr::LOCALHOST).await.unwrap();
     assert_migration_host(&mover, &attached).await;
+    assert_eq!(
+        mover.migration_progress().unwrap().source_exit,
+        miocube_native::native_client::SourceExit::GenesisConfirmationRequired
+    );
+    assert_eq!(
+        mover.ping(destination.address()).await.unwrap()["reply"],
+        "PONG"
+    );
     let status = mover.status().await;
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
@@ -472,6 +491,119 @@ async fn retry_migrated_export_over_uds(
     shutdown.cancel();
     daemon.await.unwrap().unwrap();
     assert_eq!(fs::read(marker).unwrap(), pause);
+}
+
+#[tokio::test]
+async fn expired_migration_reopens_and_only_an_explicit_fresh_code_spends_a_use() {
+    use miocube_native::{
+        native_client::{NativeClient, SourceExit},
+        service_policy::now,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let source = NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, resources.clone())
+        .await
+        .unwrap();
+    let destination = NativeClient::create_with_resources(
+        dir.path().join("destination"),
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await
+    .unwrap();
+    for node in [&source, &destination] {
+        node.export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
+        node.acknowledge_recovery_saved().await.unwrap();
+    }
+    let identity = source.status().await.node;
+    let expires = now() + 3;
+    let old = destination.issue_precode(expires, Some(1)).await.unwrap();
+    destination.close().await.unwrap();
+    // Confirm while valid, but keep the sole redeemer offline until expiry.
+    assert!(now() < expires);
+    source.begin_network_migration(&old).await.unwrap();
+    let old_request = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(attempt) = source.migration_progress().unwrap().admission {
+                break attempt.request_id;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    while now() <= expires {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let destination = NativeClient::open(dir.path().join("destination"), Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let fresh = destination.issue_precode(expiry(), Some(1)).await.unwrap();
+    assert!(source.begin_network_migration(&old).await.is_err());
+    source.close().await.unwrap();
+    let source = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let progress = source.migration_progress().unwrap();
+    assert_eq!(progress.admission.unwrap().request_id, old_request);
+    assert!(!progress.switched);
+    assert_eq!(source.status().await.node.anchor, identity.anchor);
+    source.issue_precode(expiry(), Some(1)).await.unwrap();
+    assert_eq!(destination.precode_uses(&old).await.unwrap(), 0);
+    assert_eq!(destination.precode_uses(&fresh).await.unwrap(), 0);
+
+    let renewed = source.begin_network_migration(&fresh).await.unwrap();
+    let request = renewed.admission.unwrap().request_id;
+    assert_ne!(request, old_request);
+    assert_eq!(renewed.destination, progress.destination);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let current = source.migration_progress().unwrap();
+            assert_eq!(current.admission.unwrap().request_id, request);
+            if current.switched {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(source.status().await.node.node_id, identity.node_id);
+    assert_eq!(source.status().await.node.anchor, progress.destination);
+    assert!(source.begin_network_migration(&old).await.is_err());
+    // There is no old-network peer to acknowledge the signed departure.
+    let confirmed = source.confirm_migration_source_exit(None).await.unwrap();
+    assert!(matches!(
+        confirmed.source_exit,
+        SourceExit::PendingDelivery { .. }
+    ));
+    let archive = dir.path().join("undelivered");
+    let error = source
+        .prepare_node_replacement(&archive, "test-passphrase")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("old-network departure"));
+    assert!(!archive.exists());
+    let source = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert_eq!(
+        source.migration_progress().unwrap().source_exit,
+        confirmed.source_exit
+    );
+    assert_eq!(
+        source.ping(destination.address()).await.unwrap()["reply"],
+        "PONG"
+    );
+    assert_eq!(destination.precode_uses(&old).await.unwrap(), 0);
+    assert_eq!(destination.precode_uses(&fresh).await.unwrap(), 1);
+    source.close().await.unwrap();
+    destination.close().await.unwrap();
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]

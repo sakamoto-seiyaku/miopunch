@@ -118,6 +118,29 @@ impl<T: Serialize> Timeline<T> {
     }
 }
 
+impl Timeline<QueuePoint> {
+    /// Each point is one encoded access unit offered to the handoff, including
+    /// rejected units. The receiver window and experiment limit are external.
+    pub(super) fn write_attempt(self, path: &Path, capacity: usize) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Attempt {
+            scope: &'static str,
+            handoff_capacity: usize,
+            truncated: bool,
+            points: Vec<QueuePoint>,
+        }
+        write_json(
+            path,
+            &Attempt {
+                scope: "entire sender attempt",
+                handoff_capacity: capacity,
+                truncated: self.truncated,
+                points: self.points,
+            },
+        )
+    }
+}
+
 pub(super) struct Sample {
     bytes: Vec<u8>,
     packet_lengths: Vec<usize>,

@@ -125,6 +125,15 @@ struct State {
     completed: u64,
     failed: u64,
 }
+/// Both failures are post-retirement: neither reopens terminal admission.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TerminalCleanupError {
+    #[error("terminal owners did not settle")]
+    OwnersPending,
+    #[error("terminal attachment process settlement unproven")]
+    ProcessUnconfirmed,
+}
+
 pub(crate) struct NativeTerminal {
     handles: Arc<std::sync::atomic::AtomicU64>,
     state: Mutex<State>,
@@ -400,12 +409,16 @@ impl NativeTerminal {
         }
     }
     pub async fn close(&self) -> Result<(), ClientError> {
-        self.state.lock().unwrap().closed = true;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.enabled = false;
+        }
         self.cancel_all();
         self.state.lock().unwrap().attachments.clear();
         tokio::time::timeout(Duration::from_secs(7), self.joined(None))
             .await
-            .map_err(|_| "terminal owners did not settle")?;
+            .map_err(|_| TerminalCleanupError::OwnersPending)?;
         let mut tasks = self.tasks.lock().await;
         while tasks.join_next().await.is_some() {}
         let state = self.state.lock().unwrap();
@@ -413,7 +426,7 @@ impl NativeTerminal {
             backend.live_clients.load(Ordering::Acquire) != 0
                 || backend.cleanup_unknown.load(Ordering::Acquire)
         }) {
-            return Err("terminal attachment process settlement unproven".into());
+            return Err(TerminalCleanupError::ProcessUnconfirmed.into());
         }
         Ok(())
     }
@@ -992,6 +1005,8 @@ impl NativeClient {
         owner.completed = result.is_ok();
         result
     }
+    /// The returned workspace belongs to this confirmed attachment. Pass this
+    /// receipt to terminal::retained_workspace before publishing a LocalAPI handle.
     pub async fn attach_terminal(
         &self,
         address: EndpointAddr,
@@ -1042,7 +1057,7 @@ impl NativeClient {
             .channel = Some(carrier.2.id.clone());
         let id = owner.id;
         let (sender, outgoing) = mpsc::channel(terminal::QUEUE_CAPACITY);
-        let (incoming, receiver) = mpsc::channel(terminal::QUEUE_CAPACITY);
+        let (incoming, receiver) = terminal::output_queue();
         let outcome = Arc::new(Mutex::new(None));
         let slot = Arc::new(Attachment {
             peer: VerifyingKey::from_bytes(address.id.as_bytes())?,

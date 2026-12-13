@@ -14,6 +14,9 @@ pub const IPC_VERSION: u16 = 1;
 /// Maximum permitted payload length per frame (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Compact JSON budget per inventory page, excluding the control RPC envelope.
+pub const INVENTORY_PAGE_BYTES: usize = 256 * 1024;
+
 /// Maximum permitted payload length for the initial pre-authentication `Hello`
 /// handshake frame (64 KiB), preventing unauthenticated peers from forcing
 /// multi-megabyte buffer reservations before role/session checks.

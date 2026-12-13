@@ -1393,10 +1393,49 @@ impl PartialEq for ObservationValidity {
 impl Eq for ObservationValidity {}
 
 impl ObservationValidity {
-    /// Whether the exact endpoint socket/network generation is still current.
+    /// Whether the original observation is still valid. A route-scoped token
+    /// tracks its selected source and destination, not every endpoint change.
+    /// Keep that token through confirmation instead of sampling a new epoch.
     pub fn is_current(&self) -> bool {
         *self.generation.lock().expect("poisoned") == self.observed_generation
     }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+#[test]
+fn route_validity_survives_an_unrelated_family_but_not_source_loss() {
+    use netwatch::interfaces::{Interface, InterfaceSpec, State};
+
+    let mut state = State::fake();
+    let mut bindings = network::Bindings::new(state.clone());
+    let route = bindings
+        .capture_route(
+            "192.168.0.189".parse().unwrap(),
+            Some("127.0.0.1:9000".parse().unwrap()),
+            &state,
+            &tokio::sync::Notify::new(),
+        )
+        .unwrap();
+    let candidate = route.clone();
+    let mapped = MappedAddrs::default();
+    let v6 = Interface::from_spec(InterfaceSpec {
+        name: "v6".into(),
+        is_up: true,
+        addrs: vec!["2001:db8::1/64".parse().unwrap()],
+        ..Default::default()
+    });
+    state.interfaces.insert(v6.name().to_owned(), v6);
+    let change = bindings
+        .update(state.clone(), true, false, std::iter::empty(), &mapped)
+        .unwrap();
+    assert_eq!(change.families, [false, true]);
+    assert!(candidate.is_current());
+
+    state.interfaces.remove("wifi0");
+    bindings
+        .update(state, true, false, std::iter::empty(), &mapped)
+        .unwrap();
+    assert!(!candidate.is_current());
 }
 
 impl UdpObservation {

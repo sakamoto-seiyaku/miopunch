@@ -132,11 +132,20 @@ pub struct CapturedAudioPacket {
     pub pcm_f32: Vec<f32>,
     /// `true` when WASAPI flagged `AUDCLNT_BUFFERFLAGS_SILENT`.
     pub silent: bool,
-    /// Monotonic capture timestamp in microseconds since capture opened.
+    /// Monotonic time of the packet or idle observation, in microseconds
+    /// since this capture opened. A replacement device starts a new clock.
     pub capture_us: u64,
 }
 
 impl CapturedAudioPacket {
+    #[cfg(any(windows, test))]
+    fn record_idle(&mut self, capture_us: u64) {
+        self.pcm_f32.clear();
+        // A timeout has no WASAPI buffer, not even a flagged silent one.
+        self.silent = false;
+        self.capture_us = capture_us;
+    }
+
     #[cfg(any(windows, test))]
     fn fill(&mut self, sample_count: usize, bytes: Option<&[u8]>, capture_us: u64) {
         self.pcm_f32.clear();
@@ -417,10 +426,14 @@ mod win32 {
                     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-                    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                    AUDIO_VOLUME_NOTIFICATION_DATA, AUDIOCLIENT_ACTIVATION_PARAMS,
+                    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE,
-                    EDataFlow, ERole, Endpoints::IAudioEndpointVolume,
+                    EDataFlow, ERole,
+                    Endpoints::{
+                        IAudioEndpointVolume, IAudioEndpointVolumeCallback,
+                        IAudioEndpointVolumeCallback_Impl,
+                    },
                     IActivateAudioInterfaceAsyncOperation,
                     IActivateAudioInterfaceCompletionHandler,
                     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
@@ -444,7 +457,7 @@ mod win32 {
                 Variant::VT_BLOB,
             },
         },
-        core::{Error, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement, s, w},
+        core::{Error, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement, s, w},
     };
 
     use crate::audio_mute_store::{AudioMuteError, MuteEndpointBackend};
@@ -1163,7 +1176,9 @@ mod win32 {
                 .then_some(packet))
         }
 
-        /// Overwrite a reusable packet on success. A timeout leaves it unchanged.
+        /// On success, report either PCM (`true`) or an idle tick (`false`,
+        /// no samples). Both update `capture_us` on the same clock. A framer
+        /// must retire any partial frame before emitting an idle heartbeat.
         pub fn capture_next_into(
             &mut self,
             timeout: Duration,
@@ -1176,6 +1191,7 @@ mod win32 {
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || !self.sample_event.wait(remaining)? {
+                    packet.record_idle(self.started_at.elapsed().as_micros() as u64);
                     return Ok(false);
                 }
             }
@@ -1732,6 +1748,89 @@ mod win32 {
         }
     }
 
+    const MUTE_CONTEXT: GUID = GUID::from_u128(0xe4ee3002_778c4708_873ef934_b8231e0a);
+
+    #[implement(IAudioEndpointVolumeCallback)]
+    struct EndpointMuteNotifier {
+        unmuted: Arc<AtomicBool>,
+    }
+
+    impl IAudioEndpointVolumeCallback_Impl for EndpointMuteNotifier_Impl {
+        fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+            // SAFETY: Core Audio owns the notification for this call only.
+            // Never call COM, touch the journal or block on the callback thread.
+            if let Some(data) = unsafe { data.as_ref() }
+                && data.guidEventContext != MUTE_CONTEXT
+                && !data.bMuted.as_bool()
+            {
+                self.unmuted.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    struct EndpointMuteWatch {
+        volume: IAudioEndpointVolume,
+        callback: IAudioEndpointVolumeCallback,
+        unmuted: Arc<AtomicBool>,
+        _com: ComMtaGuard,
+    }
+
+    impl EndpointMuteWatch {
+        fn register(device_id: &str) -> AudioWasapiResult<Self> {
+            let com = ComMtaGuard::init()?;
+            let enumerator = create_device_enumerator()?;
+            let volume = Win32MuteEndpoint::activate_volume(&enumerator, device_id)?;
+            let unmuted = Arc::new(AtomicBool::new(false));
+            let callback: IAudioEndpointVolumeCallback = EndpointMuteNotifier {
+                unmuted: Arc::clone(&unmuted),
+            }
+            .into();
+            // SAFETY: Both interfaces stay alive through unregistration.
+            unsafe { volume.RegisterControlChangeNotify(&callback) }.map_err(|err| {
+                map_wasapi_error("IAudioEndpointVolume::RegisterControlChangeNotify", err)
+            })?;
+            Ok(Self {
+                volume,
+                callback,
+                unmuted,
+                _com: com,
+            })
+        }
+    }
+
+    impl Drop for EndpointMuteWatch {
+        fn drop(&mut self) {
+            // SAFETY: Same registration, on the owning control thread before COM teardown.
+            let _ = unsafe { self.volume.UnregisterControlChangeNotify(&self.callback) };
+        }
+    }
+
+    #[test]
+    fn endpoint_notification_latches_external_unmute_only() {
+        let unmuted = Arc::new(AtomicBool::new(false));
+        let callback: IAudioEndpointVolumeCallback = EndpointMuteNotifier {
+            unmuted: Arc::clone(&unmuted),
+        }
+        .into();
+        for (context, muted, expected) in [
+            (MUTE_CONTEXT, true, false),
+            (MUTE_CONTEXT, false, false),
+            (GUID::zeroed(), true, false),
+            (GUID::zeroed(), false, true),
+            (GUID::zeroed(), true, true),
+        ] {
+            let mut data = AUDIO_VOLUME_NOTIFICATION_DATA {
+                guidEventContext: context,
+                bMuted: muted.into(),
+                ..Default::default()
+            };
+            // SAFETY: Local callback; the notification outlives this call.
+            unsafe { callback.OnNotify(&mut data).unwrap() };
+            assert_eq!(unmuted.load(Ordering::Acquire), expected);
+        }
+    }
+
     /// Stateless Win32 Core Audio endpoint mute helper (`IMMDeviceEnumerator` +
     /// `IAudioEndpointVolume`). Each call scopes COM MTA on the calling thread.
     #[derive(Clone, Copy, Debug, Default)]
@@ -1777,8 +1876,8 @@ mod win32 {
             let _com = ComMtaGuard::init()?;
             let enumerator = create_device_enumerator()?;
             let volume = Self::activate_volume(&enumerator, device_id)?;
-            // SAFETY: Valid `IAudioEndpointVolume` pointer; null event context GUID is valid.
-            unsafe { volume.SetMute(muted, std::ptr::null()) }
+            // SAFETY: Valid interface and event context for the duration of SetMute.
+            unsafe { volume.SetMute(muted, &MUTE_CONTEXT) }
                 .map_err(|err| map_wasapi_error("IAudioEndpointVolume::SetMute", err))
         }
 
@@ -1805,6 +1904,15 @@ mod win32 {
 
         fn is_muted(&mut self, device_id: &str) -> Result<bool, AudioMuteError> {
             Self::get_mute(device_id).map_err(|err| map_endpoint_mute_error(device_id, false, err))
+        }
+
+        fn watch_unmute(
+            &mut self,
+            device_id: &str,
+        ) -> Result<Box<dyn Fn() -> bool>, AudioMuteError> {
+            let watch = EndpointMuteWatch::register(device_id)
+                .map_err(|err| map_endpoint_mute_error(device_id, false, err))?;
+            Ok(Box::new(move || watch.unmuted.load(Ordering::Acquire)))
         }
 
         fn set_muted(&mut self, device_id: &str, muted: bool) -> Result<(), AudioMuteError> {
@@ -1861,20 +1969,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_reuses_storage_and_silence_replaces_previous_audio() {
+    fn capture_distinguishes_idle_ticks_from_silent_pcm_without_reallocating() {
         let mut packet = CapturedAudioPacket {
-            pcm_f32: Vec::with_capacity(4),
+            pcm_f32: Vec::with_capacity(960),
             silent: true,
             capture_us: 0,
         };
         let ptr = packet.pcm_f32.as_ptr();
-        packet.fill(2, Some(&0.5_f32.to_ne_bytes().repeat(2)), 1);
-        assert_eq!(packet.pcm_f32, [0.5, 0.5]);
+        packet.fill(960, Some(&0.1_f32.to_ne_bytes().repeat(960)), 10_000);
+        assert_eq!(packet.pcm_f32, [0.1; 960]);
         assert!(!packet.silent);
-        packet.fill(4, None, 2);
-        assert_eq!(packet.pcm_f32, [0.0; 4]);
+        for tick in 1..=40 {
+            let now = 10_000 + tick * 25_000;
+            packet.record_idle(now);
+            assert_eq!(packet.capture_us, now);
+            assert_eq!(packet.frames(), 0);
+            assert!(!packet.silent);
+        }
+        packet.fill(960, None, 1_020_000);
+        assert_eq!(packet.pcm_f32, [0.0; 960]);
         assert!(packet.silent);
-        assert_eq!(packet.capture_us, 2);
+        assert_eq!(packet.capture_us, 1_020_000);
+        packet.record_idle(1_045_000);
+        assert!(!packet.silent);
         assert_eq!(packet.pcm_f32.as_ptr(), ptr);
     }
 

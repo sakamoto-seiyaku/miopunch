@@ -860,14 +860,50 @@ pub mod release {
     pub const CLI: &str = "miocube.exe";
     pub const MANIFEST: &str = "manifest.json";
     pub const UNINSTALL: &str = "Uninstall.exe";
-    const ROOT_FILES: [&str; 4] = [HOST, CLI, "wintun.dll", "WINTUN-LICENSE.txt"];
-    const MEDIA: [&str; 5] = [
-        "media-runtime/miocube_ffmpeg_bridge.dll",
-        "media-runtime/avcodec-62.dll",
-        "media-runtime/avutil-60.dll",
-        "media-runtime/swscale-9.dll",
-        "media-runtime/swresample-6.dll",
-    ];
+    const INSTALLER: &str = include_str!("../../packaging/windows/miocube.nsi");
+
+    fn required_payload(script: &str) -> Result<Vec<&str>> {
+        let mut files = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut bridges = 0;
+        let mut ffmpeg = false;
+        for line in script.lines().map(str::trim) {
+            let Some(declaration) = line.strip_prefix("!insertmacro RequirePayload") else {
+                continue;
+            };
+            let invalid = || Error::other(format!("invalid required payload: {line}"));
+            let (role, path) = declaration
+                .strip_suffix('"')
+                .and_then(|value| value.split_once(" \""))
+                .ok_or_else(invalid)?;
+            let name = match role {
+                " Root" => path,
+                " Bridge" | " FFmpeg" => {
+                    bridges += usize::from(role == " Bridge");
+                    ffmpeg |= role == " FFmpeg";
+                    path.strip_prefix("media-runtime/").ok_or_else(invalid)?
+                }
+                _ => return Err(invalid()),
+            };
+            let (stem, extension) = name.split_once('.').ok_or_else(invalid)?;
+            if stem.is_empty()
+                || extension.is_empty()
+                || !stem
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                || !extension.bytes().all(|c| c.is_ascii_alphanumeric())
+                || !safe_component(name)
+                || !seen.insert(path.to_ascii_lowercase())
+            {
+                return Err(invalid());
+            }
+            files.push(path);
+        }
+        if bridges != 1 || !ffmpeg || !files.contains(&HOST) || !files.contains(&CLI) {
+            return Err(Error::other("incomplete Windows payload declarations"));
+        }
+        Ok(files)
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
     #[serde(deny_unknown_fields)]
@@ -957,10 +993,11 @@ pub mod release {
             if self.arch != "x64" {
                 return Err(Error::other("expected x64 package"));
             }
+            let required = required_payload(INSTALLER)?;
             let mut seen = BTreeSet::new();
             for entry in &self.files {
                 let name = entry.path.as_str();
-                if !(ROOT_FILES.contains(&name) || name.starts_with("media-runtime/"))
+                if !(required.contains(&name) || name.starts_with("media-runtime/"))
                     || !name.split('/').all(safe_component)
                     || !seen.insert(name.to_ascii_lowercase())
                     || entry.size == 0
@@ -973,7 +1010,7 @@ pub mod release {
                     return Err(Error::other(format!("invalid manifest entry: {name}")));
                 }
             }
-            for name in ROOT_FILES.into_iter().chain(MEDIA) {
+            for name in required {
                 if !self.files.iter().any(|entry| entry.path == name) {
                     return Err(Error::other(format!("required file missing: {name}")));
                 }
@@ -1077,8 +1114,7 @@ pub mod release {
         if directory {
             name == "media-runtime"
         } else {
-            ROOT_FILES.contains(&name)
-                || MEDIA.contains(&name)
+            required_payload(INSTALLER).is_ok_and(|files| files.contains(&name))
                 || matches!(
                     name,
                     ".wintun-owner.json"
@@ -1209,24 +1245,62 @@ pub mod release {
         })
     }
 
-    pub fn verify_status(exit: i32, status: &serde_json::Value, node: Option<&str>) -> bool {
-        let snapshot = &status["snapshot"];
-        status["status"] == "status"
-            && snapshot["host_mode"] == "windows_service"
-            && match node {
-                Some(id) => {
-                    exit == 0
-                        && snapshot["stage"]
-                            .as_str()
-                            .is_some_and(|s| !s.is_empty() && s != "unconfigured")
-                        && snapshot["node_id"] == id
+    use miocube_types::host_ipc::{
+        LocalApiHostMode, LocalApiNodeIdentity, LocalApiResponse, LocalApiStage,
+    };
+
+    /// A Down reply proves the host is responsive, not that it has no identity.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ServiceObservation {
+        pub identity: LocalApiNodeIdentity,
+        pub down: bool,
+    }
+
+    pub fn observe_status(exit: i32, status: &serde_json::Value) -> Result<ServiceObservation> {
+        let LocalApiResponse::Status { snapshot } = serde_json::from_value(status.clone())? else {
+            return Err(Error::other("expected status from service"));
+        };
+        let identity = snapshot
+            .configuration_identity()
+            .map_err(|code| Error::other(format!("cannot verify node identity: {code:?}")))?;
+        let expected = if identity == LocalApiNodeIdentity::Unconfigured {
+            3
+        } else {
+            0
+        };
+        if snapshot.host_mode != LocalApiHostMode::WindowsService || exit != expected {
+            return Err(Error::other("service mode or CLI exit code mismatch"));
+        }
+        Ok(ServiceObservation {
+            identity,
+            down: snapshot.stage == LocalApiStage::Down,
+        })
+    }
+
+    impl ServiceObservation {
+        /// Before Switch compare against a controlled, stopped profile. Down
+        /// without a live ID must resolve to an actual configured node.
+        pub fn verify_offline(self, saved: Option<&str>) -> Result<()> {
+            let matches = match self.identity {
+                LocalApiNodeIdentity::Unconfigured => saved.is_none(),
+                LocalApiNodeIdentity::Configured(id) => saved == Some(id.to_string().as_str()),
+                LocalApiNodeIdentity::RequiresOfflineRead => {
+                    saved.is_some_and(|id| id.parse::<miocube_types::NodeId>().is_ok())
                 }
-                None => {
-                    exit == 3
-                        && snapshot["stage"] == "unconfigured"
-                        && snapshot["node_id"].is_null()
-                }
+            };
+            if matches {
+                Ok(())
+            } else {
+                Err(Error::other("configured node ID mismatch"))
             }
+        }
+    }
+
+    pub fn verify_status(exit: i32, status: &serde_json::Value, node: Option<&str>) -> bool {
+        observe_status(exit, status).is_ok_and(|observed| {
+            observed.identity != LocalApiNodeIdentity::RequiresOfflineRead
+                && observed.verify_offline(node).is_ok()
+        })
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1404,6 +1478,30 @@ pub mod release {
         })
     }
 
+    /// Persistent service intent, separate from replacement/retirement state.
+    /// The caller holds the node lease or has stopped and pinned the profile.
+    pub fn node_paused(node_dir: &Path) -> Result<bool> {
+        match fs::symlink_metadata(node_dir.join("service.paused")) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(Error::other("invalid service pause marker")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_node_paused(node_dir: &Path, paused: bool) -> Result<()> {
+        if node_paused(node_dir)? == paused {
+            return Ok(());
+        }
+        let marker = node_dir.join("service.paused");
+        if paused {
+            crate::native_files::write_private_new_atomic(&marker, b"down\n")
+        } else {
+            fs::remove_file(marker)?;
+            crate::native_files::sync_directory(node_dir)
+        }
+    }
+
     /// Return only the public ID. Never pass key material to the installer.
     #[cfg(windows)]
     pub fn offline_node_id(data: &Path) -> Result<Option<String>> {
@@ -1520,17 +1618,61 @@ pub mod release {
 
         #[test]
         fn unconfigured_is_not_a_healthy_upgrade() {
+            let id = miocube_types::NodeId::from_bytes([7; 32]).to_string();
             let mut status = serde_json::json!({"status":"status","snapshot":{
-                "host_mode":"windows_service","stage":"unconfigured","node_id":null
+                "host_mode":"windows_service","stage":"unconfigured","node_id":null,
+                "access_tier":"admin","active_services":[],"pending_actions":[]
             }});
             assert!(verify_status(3, &status, None));
-            assert!(!verify_status(3, &status, Some("old")));
-            status["snapshot"]["stage"] = "online".into();
-            status["snapshot"]["node_id"] = "old".into();
-            assert!(verify_status(0, &status, Some("old")));
+            assert!(!verify_status(3, &status, Some(&id)));
+            status["snapshot"]["stage"] = "down".into();
+            let paused = observe_status(0, &status).unwrap();
+            assert!(paused.down);
+            assert!(paused.verify_offline(None).is_err());
+            paused.verify_offline(Some(&id)).unwrap();
+            assert!(!verify_status(0, &status, None));
+            assert!(!verify_status(0, &status, Some(&id)));
+            status["snapshot"]["node_id"] = id.clone().into();
+            assert!(verify_status(0, &status, Some(&id)));
+            status["snapshot"]["stage"] = "starting".into();
+            assert!(observe_status(0, &status).is_err());
+            status["snapshot"]["stage"] = "running".into();
+            assert!(verify_status(0, &status, Some(&id)));
             assert!(!verify_status(0, &status, Some("different")));
             status["snapshot"]["host_mode"] = "standalone".into();
-            assert!(!verify_status(0, &status, Some("old")));
+            assert!(!verify_status(0, &status, Some(&id)));
+        }
+
+        #[test]
+        fn paused_intent_survives_reopen_until_explicit_up() {
+            let profile = tempfile::tempdir().unwrap();
+            let root = profile.path();
+            assert!(!node_paused(root).unwrap());
+            set_node_paused(root, true).unwrap();
+            set_node_paused(root, true).unwrap();
+            assert!(node_paused(root).unwrap());
+            set_node_paused(root, false).unwrap();
+            assert!(!node_paused(root).unwrap());
+        }
+
+        #[test]
+        fn reject_invalid_installer_declarations() {
+            for bad in [
+                "Root \"../escape.exe\"",
+                "Bridge \"media-runtime/second.dll\"",
+                "Root \"MIOCUBE.exe\"",
+            ] {
+                assert!(
+                    required_payload(&format!("{INSTALLER}\n!insertmacro RequirePayload {bad}"))
+                        .is_err()
+                );
+            }
+            assert!(
+                required_payload(
+                    &INSTALLER.replace("RequirePayload Bridge", "RequirePayload FFmpeg")
+                )
+                .is_err()
+            );
         }
 
         #[test]
@@ -1591,7 +1733,11 @@ pub mod release {
                 arch: "x64".into(),
                 files: Vec::new(),
             };
-            for name in ROOT_FILES.into_iter().chain(MEDIA).chain([nested]) {
+            for name in required_payload(INSTALLER)
+                .unwrap()
+                .into_iter()
+                .chain([nested])
+            {
                 fs::write(root.join(name), b"abc").unwrap();
                 manifest.files.push(ReleaseFile {
                     path: name.into(),
@@ -1656,9 +1802,9 @@ pub mod release {
             let root = temp.path().join("MioCube");
             let backup = temp.path().join("previous");
             fs::create_dir_all(root.join("media-runtime")).unwrap();
-            for name in ROOT_FILES
+            for name in required_payload(INSTALLER)
+                .unwrap()
                 .into_iter()
-                .chain(MEDIA)
                 .chain([".wintun-owner.json", "media-runtime/ffmpeg-receipt.json"])
             {
                 fs::write(root.join(name), b"old").unwrap();
@@ -1705,6 +1851,15 @@ pub mod release {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             let manifest = install_fixture(root);
+            assert_eq!(ReleaseManifest::read(root).unwrap(), manifest);
+            let dll = required_payload(INSTALLER)
+                .unwrap()
+                .into_iter()
+                .find(|path| path.starts_with("media-runtime/") && path.ends_with(".dll"))
+                .unwrap();
+            fs::remove_file(root.join(dll)).unwrap();
+            assert!(manifest.verify(root, false).is_err());
+            fs::write(root.join(dll), b"abc").unwrap();
             let nested = "media-runtime/licenses/notice.txt";
             fs::write(root.join(nested), b"abd").unwrap();
             assert!(manifest.verify(root, false).is_err());
@@ -1718,9 +1873,9 @@ pub mod release {
             let mut manifest = ReleaseManifest {
                 version: "1.0.0".into(),
                 arch: "x64".into(),
-                files: ROOT_FILES
+                files: required_payload(INSTALLER)
+                    .unwrap()
                     .into_iter()
-                    .chain(MEDIA)
                     .map(|name| ReleaseFile {
                         path: name.into(),
                         size: 1,
@@ -1732,10 +1887,18 @@ pub mod release {
             let mut file = manifest.files.pop().unwrap();
             assert!(manifest.validate().is_err());
             manifest.files.push(file.clone());
+            let duplicate = manifest
+                .files
+                .iter()
+                .find(|f| f.path.starts_with("media-runtime/"))
+                .unwrap()
+                .path
+                .to_ascii_uppercase()
+                .replace("MEDIA-RUNTIME/", "media-runtime/");
             for bad in [
                 "media-runtime/../host",
                 "media-runtime/aux.txt",
-                "media-runtime/AVUTIL-60.DLL",
+                duplicate.as_str(),
                 "media-runtime/x:ads",
             ] {
                 file.path = bad.into();

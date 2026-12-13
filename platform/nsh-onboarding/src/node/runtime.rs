@@ -366,6 +366,21 @@ fn start_worker(
                     };
                     loop {
                         super::view_updates().send_replace(());
+                        #[cfg(any(windows, test, feature = "linux-gui"))]
+                        if node.commands.exit_only() {
+                            // Do not reconnect or refresh an already suspended service.
+                            match driver.next(&mut node.commands).await {
+                                Event::Dispatch(Dispatch::Shutdown(super::Action::Quit(done))) => {
+                                    let result = node.quit().await.map_err(|error| error.to_string());
+                                    if driver.finish_shutdown(&mut node.commands, done, result) {
+                                        break;
+                                    }
+                                }
+                                Event::Closed => break,
+                                _ => unreachable!("only exit can be admitted during cleanup"),
+                            }
+                            continue;
+                        }
                         #[cfg(windows)]
                         let viewer_active = node.viewer_active();
                         tokio::select! {
@@ -493,7 +508,7 @@ fn start_worker(
                                     }
                                     Event::Completed(result) => node.finish_job(result),
                                     Event::Dispatch(Dispatch::Owner(action)) => node.perform(action).await,
-                                    #[cfg(any(windows, test))]
+                                    #[cfg(any(windows, test, feature = "linux-gui"))]
                                     Event::Dispatch(Dispatch::Shutdown(super::Action::Quit(done))) => {
                                         #[cfg(windows)]
                                         {
@@ -503,10 +518,17 @@ fn start_worker(
                                             }
                                         }
                                         let result = node.quit().await.map_err(|error| error.to_string());
+                                        // Publish the new scope before acknowledging a refusal;
+                                        // an immediate retry must see the reopened command epoch.
+                                        if result.is_err() && !node.commands.exit_only() {
+                                            node.change(|state| state.scope = node.commands.epoch());
+                                        }
                                         if driver.finish_shutdown(&mut node.commands, done, result) {
                                             break;
                                         }
-                                        node.change(|state| state.scope = node.commands.epoch());
+                                        if node.commands.exit_only() {
+                                            continue;
+                                        }
                                         Ok(())
                                     }
                                     Event::Dispatch(Dispatch::Shutdown(_)) => unreachable!(),
@@ -612,6 +634,7 @@ mod tests {
 
     struct Control {
         generation: AtomicU8,
+        exit_errors: Mutex<std::collections::VecDeque<&'static str>>,
         writes: mpsc::UnboundedSender<(String, bool, oneshot::Sender<()>)>,
         features: mpsc::UnboundedSender<PendingFeature>,
     }
@@ -672,14 +695,17 @@ mod tests {
                         let generation = self.generation.load(Ordering::Acquire);
                         UserControlResponse::UiSnapshot {
                             snapshot: Box::new(ServiceUiSnapshot {
-                                runtime,
+                                runtime: ServiceRuntimeSnapshot {
+                                    run_id: Some(miocube_types::host_ipc::NodeRunId(
+                                        [generation / 2; 16],
+                                    )),
+                                    ..runtime
+                                },
                                 stage: ServiceNodeStage::Ready,
                                 node_id: Some("local".into()),
                                 network_anchor: Some(miocube_types::NetworkId {
                                     root: miocube_types::VerifyingKeyId::from_bytes([1; 32]),
-                                    genesis: miocube_types::DigestId::from_bytes(
-                                        [generation / 2; 32],
-                                    ),
+                                    genesis: miocube_types::DigestId::from_bytes([7; 32]),
                                 }),
                                 display_name: Some(generation.to_string()),
                                 ..Default::default()
@@ -696,8 +722,15 @@ mod tests {
                         }
                     }
                     UserControlRequest::SetRemoteProviderPolicy {
-                        provider, allowed, ..
+                        provider,
+                        allowed,
+                        expected_revision,
+                        ..
                     } => {
+                        assert_eq!(
+                            expected_revision,
+                            Some(miocube_types::DigestId::from_bytes([9; 32]))
+                        );
                         let (release, response) = oneshot::channel();
                         let stale = !allowed && provider == NodeId::from_bytes([1; 32]).to_string();
                         self.writes.send((provider, allowed, release)).unwrap();
@@ -714,7 +747,15 @@ mod tests {
                     UserControlRequest::PrepareEncryptedBackup { .. } => {
                         self.delay(Feature::Backup).await
                     }
-                    UserControlRequest::SuspendDesktopAppsForTrayExit => UserControlResponse::Ok,
+                    UserControlRequest::SuspendDesktopAppsForTrayExit => {
+                        match self.exit_errors.lock().unwrap().pop_front() {
+                            Some(code) => UserControlResponse::CodedError {
+                                code: code.into(),
+                                message: "exit not acknowledged".into(),
+                            },
+                            None => UserControlResponse::Ok,
+                        }
+                    }
                     _ => UserControlResponse::Error {
                         message: "unexpected RPC".into(),
                     },
@@ -785,10 +826,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_progresses_during_remote_acl_and_retires_old_network_waiters() {
+    async fn only_precommit_refusal_reopens_the_command_loop() {
+        let host = Arc::new(Control {
+            generation: AtomicU8::new(0),
+            exit_errors: Mutex::new(["permission_denied", "busy"].into()),
+            writes: unbounded_channel().0,
+            features: unbounded_channel().0,
+        });
+        let (worker, _, stop) = start_control(host, "MioCubeQuitTest").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let quit = async || {
+                let (done, reply) = oneshot::channel();
+                worker
+                    .submit(worker.observed_scope(), Action::Quit(done))
+                    .unwrap();
+                reply.await.unwrap()
+            };
+            wait_for_snapshot(&worker, "0").await;
+            assert!(quit().await.is_err());
+            assert!(!worker.state.lock().unwrap().exit_pending);
+            worker
+                .submit(worker.observed_scope(), Action::QueryRemoteProviderPolicies)
+                .unwrap();
+            wait_for_snapshot(&worker, "1").await;
+            assert!(quit().await.is_err());
+            assert!(worker.state.lock().unwrap().exit_pending);
+            let (receipt, reply) = oneshot::channel();
+            worker
+                .submit(
+                    worker.observed_scope(),
+                    Action::PrepareRecoveryFile {
+                        passphrase: String::from("test-passphrase").into(),
+                        receipt,
+                    },
+                )
+                .unwrap();
+            assert!(reply.await.unwrap().is_err());
+            quit().await.unwrap();
+        })
+        .await
+        .expect("cleanup retry must reach the original control connection");
+        stop.await;
+    }
+
+    #[tokio::test]
+    async fn worker_progresses_during_remote_acl_and_retires_old_run_waiters() {
         let (writes, mut started) = unbounded_channel();
         let host = Arc::new(Control {
             generation: AtomicU8::new(0),
+            exit_errors: Mutex::default(),
             writes,
             features: unbounded_channel().0,
         });
@@ -801,6 +887,7 @@ mod tests {
                         provider,
                         service: AclService::Clipboard,
                         allowed,
+                        expected_revision: Some(miocube_types::DigestId::from_bytes([9; 32])),
                     },
                 )
                 .unwrap();
@@ -826,7 +913,7 @@ mod tests {
             let (provider, allowed, old) = started.recv().await.unwrap();
             assert_eq!((provider, allowed), (a.to_string(), false));
 
-            // A new network must not inherit either the queue or its busy key.
+            // A new run on the same network must not inherit either the queue or its busy key.
             write(a, false);
             write(b, false);
             let (provider, allowed, barrier) = started.recv().await.unwrap();
@@ -885,10 +972,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_retires_feature_waiters_before_publishing_a_new_identity() {
+    async fn worker_retires_feature_waiters_when_only_the_run_changes() {
         let (features, mut started) = unbounded_channel();
         let host = Arc::new(Control {
             generation: AtomicU8::new(0),
+            exit_errors: Mutex::default(),
             writes: unbounded_channel().0,
             features,
         });
@@ -1001,123 +1089,46 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_feed {
     use super::*;
-    use crate::node::linux_companion::{NotificationDesktop, NotificationSession};
-    use crate::notifications_v3::{Feed, event_session};
-    use miocube_types::notifications::{
-        NotificationCounter, NotificationHostCommand, NotificationHostEvent,
+    use crate::notifications_v3::Feed;
+    use miocube_native::linux_notifications::{
+        Desktop, NotificationMailbox, NotificationMount, NotificationSession,
     };
-    use std::sync::{
-        Weak,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::mpsc;
+    use miocube_types::notifications::NotificationHostEvent;
 
-    struct Mailbox {
-        owner: Weak<Mutex<Snapshot>>,
-        monitor: bool,
-        session: NotificationCounter,
-        events: mpsc::Sender<NotificationHostEvent>,
-        commands: mpsc::Receiver<NotificationHostCommand>,
-    }
-
-    static CURRENT: Mutex<Option<Mailbox>> = Mutex::new(None);
-    static MONITOR: AtomicBool = AtomicBool::new(false);
+    static MAILBOX: NotificationMailbox<Mutex<Snapshot>> = NotificationMailbox::new();
 
     pub(crate) fn monitoring() -> bool {
-        MONITOR.load(Ordering::Acquire)
+        MAILBOX.monitoring()
     }
 
     pub(crate) fn set_monitoring(enabled: bool) {
-        MONITOR.store(enabled, Ordering::Release);
-        CURRENT.lock().unwrap().take();
+        MAILBOX.set_monitoring(enabled);
     }
 
     pub(crate) fn retire(owner: &Arc<Mutex<Snapshot>>) {
-        CURRENT
-            .lock()
-            .unwrap()
-            .take_if(|m| m.owner.ptr_eq(&Arc::downgrade(owner)));
+        MAILBOX.retire(owner);
     }
 
-    pub(crate) async fn probe(owner: &Arc<Mutex<Snapshot>>) -> Option<(NotificationDesktop, bool)> {
-        let monitor = monitoring();
-        if CURRENT.lock().unwrap().as_ref().is_some_and(|m| {
-            m.owner.ptr_eq(&Arc::downgrade(owner)) && m.monitor == monitor && !m.events.is_closed()
-        }) {
-            return None;
-        }
-        let desktop = NotificationDesktop::probe(monitor).await;
-        (monitor == monitoring()).then_some((desktop, monitor))
-    }
-
-    pub(crate) fn attach(
+    pub(crate) async fn probe(
         owner: &Arc<Mutex<Snapshot>>,
-        mut feed: NotificationSession,
-        monitor: bool,
-    ) {
-        let (events, mut input) = mpsc::channel(64);
-        let (output, commands) = mpsc::channel(128);
-        let mut current = CURRENT.lock().unwrap();
-        if monitoring() != monitor {
-            return;
-        }
-        *current = Some(Mailbox {
-            owner: Arc::downgrade(owner),
-            monitor,
-            session: feed.user_session,
-            events,
-            commands,
-        });
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = output.closed() => break,
-                    command = feed.recv() => {
-                        let Some(command) = command else { break };
-                        if output.try_send(command).is_err() {
-                            break;
-                        }
-                    }
-                    event = input.recv() => {
-                        let Some(event) = event else { break };
-                        if feed.submit(event).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            // The UI can be asleep during a lock. Discard undrained private
-            // commands here, even if it never polls the retired receiver.
-            drop(output);
-            drop(input);
-            CURRENT.lock().unwrap().take_if(|m| m.events.is_closed());
-            feed.shutdown().await;
-        });
+    ) -> Option<(Desktop, NotificationMount)> {
+        MAILBOX.probe(owner).await
+    }
+
+    pub(crate) fn attach(mount: NotificationMount, session: NotificationSession) -> bool {
+        MAILBOX.attach(mount, session)
     }
 
     pub(crate) fn read(worker: &Worker) -> Option<Feed> {
-        let mut current = CURRENT.lock().unwrap();
-        let m = current.as_mut()?;
-        if !m.owner.ptr_eq(&Arc::downgrade(&worker.state)) || m.events.is_closed() {
-            return None;
-        }
-        let mut commands = Vec::new();
-        while let Ok(command) = m.commands.try_recv() {
-            commands.push(command);
-        }
-        (!m.commands.is_closed()).then_some(Feed {
-            session: m.session,
+        let (session, commands) = MAILBOX.read(&worker.state)?;
+        Some(Feed {
+            session,
             commands,
             items: None,
         })
     }
 
     pub(crate) fn submit(worker: &Worker, event: NotificationHostEvent) -> bool {
-        CURRENT.lock().unwrap().as_ref().is_some_and(|m| {
-            m.owner.ptr_eq(&Arc::downgrade(&worker.state))
-                && m.session == event_session(&event)
-                && m.events.try_send(event).is_ok()
-        })
+        MAILBOX.submit(&worker.state, event).is_ok()
     }
 }

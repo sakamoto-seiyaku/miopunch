@@ -89,7 +89,8 @@ use crate::{
     desktop_input::{Button, DesktopInputEndReason as End, Input, PhysicalKey, Point, Rect},
     native_desktop_input::{
         Capture, CaptureQueue, DesktopDragHost, DesktopHost, DropCallbacks, FocusStop, HeldInput,
-        IncomingDrag, LOCAL_DRAG_GESTURE, PendingReleaseQueue, PrepareDrop,
+        IncomingDrag, LOCAL_DRAG_GESTURE, PendingReleaseQueue, PrepareDrop, can_route_presses,
+        force_return,
     },
     native_file_transfer::DragSelection,
 };
@@ -778,14 +779,11 @@ impl DesktopHost for WindowsInput {
             return false;
         }
         let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
-        let held = if dragging {
-            !router.drag_escaped
-                && router.local_holds.len() == 1
-                && router.local_holds.contains(&Press::Button(Button::Left))
-                && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 }
-        } else {
-            router.local_holds.is_empty()
-        };
+        let left_drag = dragging
+            && !router.drag_escaped
+            && router.local_holds.contains(&Press::Button(Button::Left))
+            && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 };
+        let held = can_route_presses(router.local_holds.len(), left_drag, dragging);
         if !router.enabled || !held || !router.remote_holds.is_empty() {
             return false;
         }
@@ -1289,7 +1287,6 @@ impl HookState {
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
         let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
-        let key = |usage| Press::Key(PhysicalKey { page: 7, usage });
         if let Some(route) = router.cancel_drag_on_escape(press, down) {
             if let Some(route) = route {
                 route.cancel.end(End::Escape);
@@ -1301,10 +1298,7 @@ impl HookState {
             // Let Escape reach local Explorer so its modal drag loop cancels too.
             return false;
         }
-        if down
-            && press == key(0x29)
-            && router.remote_holds.contains(&key(0xe0))
-            && router.remote_holds.contains(&key(0xe2))
+        if force_return(input, |key| router.remote_holds.contains(&Press::Key(key)))
             && let Some(route) = router.active()
         {
             route.cancel.end(End::Escape);

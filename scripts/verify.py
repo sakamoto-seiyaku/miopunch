@@ -28,6 +28,7 @@ from cargo_cache import (
     host_test_packages,
     run_cargo,
     run_node_tests,
+    run_with_deadline,
     temporary_pins,
 )
 
@@ -230,8 +231,8 @@ def run_shard(name, binary, tests, logs, cli):
     def run():
         with stdout.open("w") as out, stderr.open("w") as err:
             try:
-                return subprocess.run(argv, cwd=ROOT, env=environment, stdout=out, stderr=err,
-                                      timeout=INTEGRATION_TIMEOUT).returncode
+                return run_with_deadline(argv, cwd=ROOT, env=environment, stdout=out, stderr=err,
+                                         timeout=INTEGRATION_TIMEOUT)
             except subprocess.TimeoutExpired:
                 print(f"{name} timed out after {INTEGRATION_TIMEOUT}s", file=err)
                 return 124

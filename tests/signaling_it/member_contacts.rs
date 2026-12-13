@@ -197,6 +197,115 @@ async fn member_redial_learns_active_address_and_survives_reopen() {
     .expect("bounded member-redial fixture");
 }
 
+#[tokio::test]
+async fn authenticated_announcements_at_and_one_byte_over_the_snapshot_budget_reopen() {
+    const LIMIT: usize = 64 * 1024;
+    let (relay, origin, mut config) = spawn_local_relay_config(true).await;
+    config.tcp_direct_disabled = true;
+    for excess in [0, 1] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client");
+        let file = path.join("member.contacts.json");
+        let mut server = NativeNetwork::create(root.path().join("server"))
+            .await
+            .unwrap();
+        let client = join(&mut server, &path).await;
+        client.save_resource_configuration(&config).unwrap();
+        let serving = server
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let endpoint = client
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let (connection, remote) =
+            native_connections::member_pair(endpoint.endpoint(), serving.endpoint(), MEMBER_ALPN)
+                .await;
+        let id = connection.remote_id();
+        // An established transport alone need not have an acknowledged path.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request(&connection, 1), async {
+                let (mut send, mut recv) = remote.accept_bi().await.unwrap();
+                let bytes = recv.read_to_end(8).await.unwrap();
+                send.write_all(&bytes).await.unwrap();
+                send.finish().unwrap();
+            });
+            while !connection.paths().iter().any(|path| {
+                matches!(path.remote_addr(), TransportAddr::Ip(_))
+                    && path.stats().acknowledgment.is_some()
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let announce = |suffix: &str| {
+            let url = format!("{origin}{suffix}").parse().unwrap();
+            let address = EndpointAddr::new(id).with_addrs([TransportAddr::Relay(url)]);
+            endpoint
+                .remember_member_contact(&connection, address)
+                .unwrap();
+        };
+        // Size a second same-origin hint from the real persisted first one,
+        // including the route separator, timestamp and JSON wrapper.
+        announce("a");
+        let initial = std::fs::read(&file).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+        let routes = saved[0]["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["verified"], true);
+        assert_eq!(routes[1]["verified"], false);
+        let route_len = serde_json::to_vec(&routes[1]).unwrap().len();
+        let padding = LIMIT + excess - initial.len() - route_len - 1;
+        let suffix = "b".repeat(padding + 1);
+        for _ in 0..2 {
+            announce(&suffix);
+            let bytes = std::fs::read(&file).unwrap();
+            assert!(bytes.len() <= LIMIT);
+            if excess == 0 {
+                assert_eq!(bytes.len(), LIMIT);
+            }
+            let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let retained = saved[0]["routes"].as_array().unwrap();
+            assert_eq!(retained.len(), 3 - excess);
+            assert_eq!(retained[0]["address"], routes[0]["address"]);
+            assert_eq!(retained[0]["verified"], true);
+        }
+        connection.close(0u32.into(), b"reopen");
+        remote.close(0u32.into(), b"reopen");
+        endpoint.close().await;
+        client.close().await;
+        let client = NativeNetwork::open(&path).await.unwrap();
+        configure(&client);
+        let endpoint = client
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let accept = async {
+            let incoming = serving.endpoint().accept().await.unwrap();
+            let remote = incoming.await.unwrap();
+            Echo.accept(remote).await.unwrap();
+        };
+        let dial = async {
+            let connection = endpoint
+                .connect(EndpointAddr::new(id), MEMBER_ALPN)
+                .await
+                .unwrap();
+            request(&connection, 42).await;
+            connection.close(0u32.into(), b"verified route recovered");
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(accept, dial) })
+            .await
+            .unwrap();
+        endpoint.close().await;
+        serving.close().await;
+        client.close().await;
+        server.close().await;
+    }
+    relay.shutdown().await.unwrap();
+}
+
 #[derive(Clone, Debug)]
 struct ContactEcho(EndpointAddr);
 impl ProtocolHandler for ContactEcho {

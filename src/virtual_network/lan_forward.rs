@@ -11,7 +11,7 @@ use std::{
 };
 
 use miocube_core::virtual_network::{
-    acl_conntrack::{L3_TCP_CLOSING, L3_TCP_ESTABLISHED, L3_TCP_HANDSHAKE},
+    acl_conntrack::{FlowTuple, L3_TCP_CLOSING, L3_TCP_ESTABLISHED, L3_TCP_HANDSHAKE},
     fragment::tcp_read_cap,
     ip_pool::{Ipv4Cidr, VirtualNetworkPool, encode_via6},
     packet::{
@@ -67,8 +67,10 @@ const TRIM_THRESHOLD: usize = 4096;
 static LAN_BUFFERS: Mutex<Vec<VecDeque<u8>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
-enum Admission {
+pub(super) enum Admission {
     Accepted,
+    // This frame is obsolete, but the original socket still owns its bytes.
+    Reconfirm,
     Backpressured,
     Revoked,
 }
@@ -99,6 +101,14 @@ pub struct SnatFlowMeta {
 pub struct LanReplyPacket {
     pub meta: SnatFlowMeta,
     pub inner_ip_packet: Vec<u8>,
+    pub(super) flow: FlowTuple,
+    gate: Gate,
+}
+
+impl LanReplyPacket {
+    pub(super) fn live_generation(&self) -> Option<u64> {
+        *self.gate.lock().unwrap()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,8 +138,7 @@ type Inbox = mpsc::Receiver<(u64, Outbound, Option<OwnedSemaphorePermit>)>;
 /// callbacks run without any directory or flow gate held.
 pub(super) trait TcpDownstream: Send + Sync {
     fn datagram_budget(&self, meta: &SnatFlowMeta) -> usize;
-    /// WouldBlock means no bytes were admitted. Other errors retire the flow.
-    fn try_enqueue(&self, reply: &LanReplyPacket) -> io::Result<()>;
+    fn try_enqueue(&self, reply: &LanReplyPacket) -> Admission;
 }
 
 struct Flow {
@@ -828,21 +837,47 @@ impl FlowContext {
         }
     }
 
-    fn transport_reply(&self, header: &[u8], payload: &[u8], credit: ReplyCredit<'_>) -> Admission {
-        let (src, dst) = match self.meta.via6_peer_src {
+    fn reply_flow(&self) -> FlowTuple {
+        let (local_ip, remote_ip) = match self.meta.via6_peer_src {
             Some(peer) => (
                 IpAddr::V6(encode_via6(&self.pool, self.meta.site_id, self.key.dst)),
                 IpAddr::V6(peer),
             ),
             None => (IpAddr::V4(self.key.dst), IpAddr::V4(self.key.src)),
         };
-        let Ok(packet) = build_transport_reply(src, dst, self.meta.proto, header, payload) else {
-            return Admission::Revoked;
+        let (local_port, remote_port, icmp_id) = match self.key.transport {
+            TransportKey::Echo { id } => (None, None, Some(id)),
+            TransportKey::Tcp { src, dst } | TransportKey::Udp { src, dst } => {
+                (Some(dst), Some(src), None)
+            }
         };
-        self.publish(packet, None, credit)
+        FlowTuple {
+            local_ip,
+            remote_ip,
+            local_port,
+            remote_port,
+            icmp_id,
+            proto: self.meta.proto,
+        }
     }
 
-    fn publish(&self, packet: Vec<u8>, session: Option<u64>, credit: ReplyCredit<'_>) -> Admission {
+    fn transport_reply(&self, header: &[u8], payload: &[u8], credit: ReplyCredit<'_>) -> Admission {
+        let flow = self.reply_flow();
+        let Ok(packet) =
+            build_transport_reply(flow.local_ip, flow.remote_ip, flow.proto, header, payload)
+        else {
+            return Admission::Revoked;
+        };
+        self.publish(packet, flow, None, credit)
+    }
+
+    fn publish(
+        &self,
+        packet: Vec<u8>,
+        flow: FlowTuple,
+        session: Option<u64>,
+        credit: ReplyCredit<'_>,
+    ) -> Admission {
         let gate = self.gate.lock().unwrap();
         let Some(live) = *gate else {
             return Admission::Revoked;
@@ -856,16 +891,14 @@ impl FlowContext {
                 ..self.meta.clone()
             },
             inner_ip_packet: packet,
+            flow,
+            gate: self.gate.clone(),
         };
         if self.meta.proto == VnProto::Tcp
             && let Some(sink) = &self.downstream
         {
             drop(gate);
-            return match sink.try_enqueue(&reply) {
-                Ok(()) => Admission::Accepted,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Admission::Backpressured,
-                Err(_) => Admission::Revoked,
-            };
+            return sink.try_enqueue(&reply);
         }
         if let Some(permit) = credit {
             permit.send(reply);
@@ -892,7 +925,7 @@ impl FlowContext {
             };
             packet = translated;
         }
-        self.publish(packet, session, None) == Admission::Accepted
+        self.publish(packet, self.reply_flow(), session, None) == Admission::Accepted
     }
 
     fn reply_ports(&self) -> (u16, u16) {
@@ -1728,7 +1761,7 @@ impl<'a> TcpBridge<'a> {
         match self.emit(self.snd_nxt, TCP_ACK, &[]) {
             Admission::Accepted => self.local_delay = LOCAL_RETRY,
             Admission::Revoked => self.reset = true,
-            Admission::Backpressured => {
+            Admission::Backpressured | Admission::Reconfirm => {
                 self.ack_pending = true;
                 self.retry_local();
             }
@@ -1754,7 +1787,7 @@ impl<'a> TcpBridge<'a> {
                 self.reset = true;
                 return;
             }
-            Admission::Backpressured => {
+            Admission::Backpressured | Admission::Reconfirm => {
                 self.unsent = Some((flags, payload));
                 self.retry_local();
                 return;
@@ -1828,7 +1861,7 @@ impl<'a> TcpBridge<'a> {
                 flight.deadline = Instant::now() + delay.min(TCP_RETRY * 8);
                 self.ack_pending = false;
             }
-            Admission::Backpressured => {
+            Admission::Backpressured | Admission::Reconfirm => {
                 flight.deadline = Instant::now() + self.local_delay;
                 self.local_delay = (self.local_delay * 2).min(Duration::from_millis(100));
             }
@@ -2544,8 +2577,8 @@ mod tests {
             fn datagram_budget(&self, _: &SnatFlowMeta) -> usize {
                 self.0
             }
-            fn try_enqueue(&self, _: &LanReplyPacket) -> io::Result<()> {
-                Err(io::ErrorKind::WouldBlock.into())
+            fn try_enqueue(&self, _: &LanReplyPacket) -> Admission {
+                Admission::Backpressured
             }
         }
         for (budget, v4, v6) in [(1200, 1148, 1128), (1272, 1220, 1200)] {

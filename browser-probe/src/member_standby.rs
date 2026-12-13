@@ -34,7 +34,7 @@ impl Runtime {
         let member = network.member.clone();
         let worker_cancel = cancel.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            maintain(gate, dial, policy, worker_cancel).await;
+            maintain(gate, dial, &member, policy, worker_cancel).await;
             member.close().await;
             let _ = done.send(());
         });
@@ -97,6 +97,7 @@ fn abort_retired(pending: &mut BTreeMap<EndpointId, AbortHandle>, retired: Vec<E
 async fn maintain(
     gate: BrowserGate,
     dial: member_services::ServiceDialer,
+    member: &iroh::endpoint::MemberFusionEndpoint,
     policy: BrowserMaintenancePolicy,
     cancel: CancellationToken,
 ) {
@@ -136,7 +137,8 @@ async fn maintain(
         let now = Instant::now();
         if scope.is_some() && now >= next {
             next = now + interval;
-            for attempt in schedule.start_ready(&eligible, started.elapsed()) {
+            let idle = member.standby_occupancy();
+            for attempt in schedule.start_ready(&eligible, idle, started.elapsed()) {
                 let peer = attempt.peer;
                 let Ok(address) = saved.service_address_for(peer) else {
                     schedule.finished(attempt, false, started.elapsed());
@@ -197,7 +199,7 @@ mod tests {
         let peer = EndpointId::from_bytes(key.as_bytes()).unwrap();
         let peers = [peer].into();
         let mut schedule = Schedule::new(None, 1, RetryPolicy::browser(1_000));
-        let dial = schedule.start_ready(&peers, Duration::ZERO)[0];
+        let dial = schedule.start_ready(&peers, 0, Duration::ZERO)[0];
         let (abort, registration) = AbortHandle::new_pair();
         let waiter = Abortable::new(std::future::pending::<()>(), registration);
         let mut pending = BTreeMap::from([(peer, abort)]);

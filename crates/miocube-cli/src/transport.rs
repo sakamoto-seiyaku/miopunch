@@ -23,17 +23,7 @@ pub(crate) type Connection = tokio::net::UnixStream;
 pub(crate) type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
 
 #[cfg(unix)]
-pub(crate) fn runtime_socket() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("miocube/localapi.sock"))
-}
-
-#[cfg(unix)]
-pub(crate) fn user_data_dir() -> Option<std::path::PathBuf> {
-    std::env::home_dir().map(|dir| dir.join(".local/share/miocube"))
-}
+use miocube_native::unix_local_api::UnixSession;
 
 fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
     let exit = if error.kind() == io::ErrorKind::PermissionDenied {
@@ -47,16 +37,17 @@ fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
     )
 }
 
-#[cfg(unix)]
-type Address = std::path::PathBuf;
 #[cfg(windows)]
 type Address = miocube_types::host_ipc::CliPipeTarget;
 
-/// One command owns discovery. Control RPCs share a connection until a stream
-/// consumes it; subsequent streams reconnect only to the selected address.
+/// Defer discovery until local argument and file checks have succeeded.
 pub(crate) struct Session<'a> {
     endpoint: &'a Endpoint,
+    #[cfg(unix)]
+    unix: Option<UnixSession>,
+    #[cfg(windows)]
     address: Option<Address>,
+    #[cfg(windows)]
     connection: Option<Connection>,
 }
 
@@ -64,85 +55,87 @@ impl<'a> Session<'a> {
     pub fn new(endpoint: &'a Endpoint) -> Self {
         Self {
             endpoint,
+            #[cfg(unix)]
+            unix: None,
+            #[cfg(windows)]
             address: None,
+            #[cfg(windows)]
             connection: None,
         }
     }
 
-    pub async fn control(&mut self) -> Result<&mut Connection> {
-        if self.connection.is_none() {
-            self.connection = Some(match &self.address {
-                Some(address) => connect_at(address).await?,
-                None => {
-                    let (address, connection) = self.endpoint.select().await?;
-                    self.address = Some(address);
-                    connection
-                }
+    #[cfg(unix)]
+    async fn selected(&mut self) -> Result<&mut UnixSession> {
+        if self.unix.is_none() {
+            let endpoint = self.endpoint;
+            if endpoint.pipe.is_some() || endpoint.service_name.is_some() {
+                return Err(CliError::usage(
+                    "--pipe and --service-name are Windows options",
+                ));
+            }
+            let explicit = endpoint.socket.clone().or_else(|| {
+                endpoint
+                    .data_dir
+                    .as_deref()
+                    .map(miocube_types::host_ipc::default_socket_path)
             });
+            let session = UnixSession::connect(explicit.as_deref())
+                .await
+                .map_err(|error| {
+                    let name = explicit.as_ref().map_or_else(
+                        || "default Unix sockets".to_owned(),
+                        |path| path.display().to_string(),
+                    );
+                    connect_error(name, error)
+                })?;
+            self.unix = Some(session);
         }
-        Ok(self.connection.as_mut().unwrap())
+        Ok(self.unix.as_mut().unwrap())
     }
 
+    pub async fn control<T>(
+        &mut self,
+        exchange: impl AsyncFnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(unix)]
+        {
+            self.selected().await?.control(exchange).await
+        }
+        #[cfg(windows)]
+        {
+            let mut connection = self.stream().await?;
+            let result = exchange(&mut connection).await?;
+            self.connection = Some(connection);
+            Ok(result)
+        }
+    }
+
+    #[cfg(unix)]
     pub async fn stream(&mut self) -> Result<Connection> {
-        self.control().await?;
-        Ok(self.connection.take().unwrap())
+        let session = self.selected().await?;
+        session
+            .stream()
+            .await
+            .map_err(|error| connect_error(session.path().display(), error))
+    }
+
+    #[cfg(windows)]
+    pub async fn stream(&mut self) -> Result<Connection> {
+        if let Some(connection) = self.connection.take() {
+            return Ok(connection);
+        }
+        if let Some(address) = &self.address {
+            return connect_at(address).await;
+        }
+        let (address, connection) = self.endpoint.select().await?;
+        self.address = Some(address);
+        Ok(connection)
     }
 }
 
 impl Endpoint {
     pub async fn connect(&self) -> Result<Connection> {
-        self.select().await.map(|(_, connection)| connection)
-    }
-}
-
-#[cfg(unix)]
-async fn connect_at(path: &Address) -> Result<Connection> {
-    Connection::connect(path)
-        .await
-        .map_err(|error| connect_error(path.display(), error))
-}
-
-#[cfg(unix)]
-impl Endpoint {
-    async fn select(&self) -> Result<(Address, Connection)> {
-        use miocube_types::host_ipc::default_socket_path;
-
-        if self.pipe.is_some() || self.service_name.is_some() {
-            return Err(CliError::usage(
-                "--pipe and --service-name are Windows options",
-            ));
-        }
-        if let Some(path) = &self.socket {
-            return Ok((path.clone(), connect_at(path).await?));
-        }
-        if let Some(dir) = &self.data_dir {
-            let path = default_socket_path(dir);
-            let connection = connect_at(&path).await?;
-            return Ok((path, connection));
-        }
-        let paths = runtime_socket()
-            .into_iter()
-            .chain([std::path::PathBuf::from("/run/miocube/localapi.sock")])
-            .chain(user_data_dir().map(|dir| default_socket_path(&dir)));
-        let mut attempted = Vec::new();
-        for path in paths {
-            match Connection::connect(&path).await {
-                Ok(connection) => return Ok((path, connection)),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    attempted.push(path.display().to_string());
-                }
-                Err(error) => return Err(connect_error(path.display(), error)),
-            }
-        }
-        Err(CliError::new(
-            Exit::Unavailable,
-            format!("no LocalAPI listener at {}", attempted.join(", ")),
-        ))
+        Session::new(self).stream().await
     }
 }
 
@@ -697,6 +690,43 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_control_drops_partial_frame_but_keeps_the_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = crate::tests::Scratch::new();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("localapi.sock")).unwrap();
+        let mut endpoint = endpoint_for(dir.path());
+        endpoint.socket = Some(dir.path().join("absent"));
+        assert!(endpoint.connect().await.is_err());
+        endpoint.socket = None;
+        let mut session = super::Session::new(&endpoint);
+        timeout(Duration::from_secs(3), async {
+            drop(session.stream().await.unwrap());
+            let mut host = listener.accept().await.unwrap().0;
+            assert_eq!(host.read(&mut [0]).await.unwrap(), 0);
+            let mut host = tokio::select! {
+                biased;
+                result = session.control(async |connection| {
+                    super::call(connection, super::LocalApiRequest::Status, |_| Ok(())).await
+                }) => panic!("unexpected completion: {result:?}"),
+                host = async {
+                    let mut host = listener.accept().await.unwrap().0;
+                    miocube_native::local_frame::read_raw_frame(&mut host).await.unwrap();
+                    host.write_all(b"MCIP").await.unwrap();
+                    tokio::task::yield_now().await;
+                    host
+                } => host,
+            };
+            assert_eq!(host.read(&mut [0]).await.unwrap(), 0);
+            let _stream = session.stream().await.unwrap();
+            let _new_peer = listener.accept().await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(windows)]

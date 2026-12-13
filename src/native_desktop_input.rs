@@ -427,6 +427,33 @@ pub(crate) struct HeldInput {
     pub dragging: bool,
 }
 
+/// Source-side ownership at handoff. Only a verified Explorer gesture
+/// transfers a locally pressed left button; its real up remains local too.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn can_route_presses(local_count: usize, left_drag: bool, dragging: bool) -> bool {
+    if dragging {
+        local_count == 1 && left_drag
+    } else {
+        local_count == 0
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn force_return(input: Input, held: impl Fn(PhysicalKey) -> bool) -> bool {
+    matches!(
+        input,
+        Input::Key {
+            key: PhysicalKey {
+                page: 7,
+                usage: 0x29
+            },
+            down: true
+        }
+    ) && [0xe0, 0xe2]
+        .into_iter()
+        .all(|usage| held(PhysicalKey { page: 7, usage }))
+}
+
 impl HeldInput {
     // Only release presses previously injected by this receiver. A press
     // made during the pause never becomes a fresh click or keystroke.
@@ -651,6 +678,10 @@ impl CaptureQueue {
     }
 }
 
+/// Ok transfers the copy to Files. The receiver carries the final outcome,
+/// not admission; abandoning a wait does not revoke a committed transfer.
+/// OLE reserves staging in the owning process before invoking this callback.
+/// Explorer binds its final directory directly without staging charges.
 #[cfg(any(windows, test))]
 pub(crate) type SaveDrop = Box<
     dyn FnOnce(PathBuf) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, ClientError>
@@ -725,6 +756,8 @@ pub(crate) trait DesktopDragHost: Send + Sync {
     fn clear_drag_edge(&self) {}
 }
 
+/// Conn #3 acknowledges Ok immediately and forwards the eventual result
+/// separately. The destination and its staging lease stay in the companion.
 #[cfg(any(windows, test))]
 pub(crate) type StreamDrop = Box<
     dyn FnOnce(
@@ -2676,6 +2709,9 @@ impl NativeDesktopInput {
         binding: DestinationBinding,
         cancel: Option<CancellationToken>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, ClientError> {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err("file receive cancelled before admission".into());
+        }
         let resources = runtime.resources.clone();
         let owner = Arc::downgrade(self);
         {
@@ -2711,6 +2747,8 @@ impl NativeDesktopInput {
                     _ => Err("file drop refused".into()),
                 }
             };
+            // No request deadline after admission. Only explicit cancellation
+            // or loss of the destination binding can interrupt this wait.
             let (outcome, cancelled) = tokio::select! {
                 biased;
                 _ = cancelled_if_present(&cancel) => (Err("file receive cancelled".into()), true),
@@ -5184,6 +5222,26 @@ pub(crate) async fn assert_failed_drop_roundtrip(
         Reply::DropFinished(Err(FileError::SourceFailed))
     ));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_never_splits_a_local_chord_or_a_left_drag() {
+    assert!(!can_route_presses(2, false, false));
+    assert!(!can_route_presses(1, false, false));
+    assert!(can_route_presses(0, false, false));
+    assert!(can_route_presses(1, true, true));
+    assert!(!can_route_presses(2, true, true));
+    assert!(!can_route_presses(1, false, true));
+    let escape = Input::Key {
+        key: PhysicalKey {
+            page: 7,
+            usage: 0x29,
+        },
+        down: true,
+    };
+    assert!(force_return(escape, |key| matches!(key.usage, 0xe0 | 0xe2)));
+    assert!(!force_return(escape, |key| key.usage == 0xe2));
 }
 
 #[cfg(test)]

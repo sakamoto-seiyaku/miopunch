@@ -160,6 +160,7 @@ pub struct CongestionRateController {
     healthy_since: Option<Instant>,
     last_applied_at: Option<Instant>,
     force_immediate_apply: bool,
+    live_bitrate: bool,
     /// Consecutive telemetry intervals that reported any packet loss.
     loss_streak: u32,
     /// Consecutive telemetry intervals with RTT above the inflation threshold.
@@ -203,6 +204,7 @@ impl CongestionRateController {
             healthy_since: Some(now),
             last_applied_at: Some(now),
             force_immediate_apply: false,
+            live_bitrate: false,
             loss_streak: 0,
             rtt_streak: 0,
         }
@@ -348,6 +350,11 @@ impl CongestionRateController {
         );
     }
 
+    #[cfg(windows)]
+    pub(super) fn set_live_bitrate(&mut self, supported: bool) {
+        self.live_bitrate = supported;
+    }
+
     pub(crate) fn observe_delivery(
         &mut self,
         now: Instant,
@@ -472,6 +479,23 @@ impl CongestionRateController {
     /// Decide whether the encoder should update bitrate in-place, reopen, or stay
     /// unchanged given backend capability, hysteresis, and cooldown rules.
     pub fn poll_action(&self, now: Instant, supports_inplace_bitrate: bool) -> RateAction {
+        let action = self.planned_action(supports_inplace_bitrate);
+        let cooldown = match action {
+            RateAction::None => return action,
+            RateAction::UpdateBitrateInPlace { .. } => IN_PLACE_COOLDOWN,
+            RateAction::ReopenEncoder { .. } => REOPEN_COOLDOWN,
+        };
+        if !self.force_immediate_apply
+            && self
+                .last_applied_at
+                .is_some_and(|at| now.saturating_duration_since(at) < cooldown)
+        {
+            return RateAction::None;
+        }
+        action
+    }
+
+    fn planned_action(&self, supports_inplace_bitrate: bool) -> RateAction {
         let target_kbps = self
             .target_bitrate_kbps
             .clamp(self.floor_kbps, self.ceiling_kbps);
@@ -484,69 +508,26 @@ impl CongestionRateController {
             return RateAction::None;
         }
 
-        // FPS change always requires reopening the encoder so hardware RC timing
-        // matches the new frame interval. Respect reopen cooldown unless user-forced.
-        if fps_changed {
-            if !self.force_immediate_apply
-                && self
-                    .last_applied_at
-                    .is_some_and(|at| now.saturating_duration_since(at) < REOPEN_COOLDOWN)
-            {
-                return RateAction::None;
-            }
-            return RateAction::ReopenEncoder {
-                bitrate_kbps: target_kbps,
-                vbv_buffer_bits,
-                fps: target_fps,
-            };
+        let in_place = supports_inplace_bitrate && !fps_changed;
+        let threshold = if in_place {
+            IN_PLACE_HYSTERESIS_RATIO
+        } else {
+            REOPEN_HYSTERESIS_RATIO
+        };
+        let boundary = target_kbps == self.floor_kbps || target_kbps == self.ceiling_kbps;
+        if !self.force_immediate_apply
+            && !fps_changed
+            && !boundary
+            && relative_delta(self.applied_bitrate_kbps, target_kbps) < threshold
+        {
+            return RateAction::None;
         }
-
-        // Bitrate-only change.
-        if self.force_immediate_apply {
-            return if supports_inplace_bitrate {
-                RateAction::UpdateBitrateInPlace {
-                    bitrate_kbps: target_kbps,
-                    vbv_buffer_bits,
-                }
-            } else {
-                RateAction::ReopenEncoder {
-                    bitrate_kbps: target_kbps,
-                    vbv_buffer_bits,
-                    fps: target_fps,
-                }
-            };
-        }
-
-        let rel_delta = relative_delta(self.applied_bitrate_kbps, target_kbps);
-        let hits_boundary = target_kbps == self.floor_kbps || target_kbps == self.ceiling_kbps;
-
-        if supports_inplace_bitrate {
-            if self
-                .last_applied_at
-                .is_some_and(|at| now.saturating_duration_since(at) < IN_PLACE_COOLDOWN)
-            {
-                return RateAction::None;
-            }
-            if rel_delta < IN_PLACE_HYSTERESIS_RATIO && !hits_boundary {
-                return RateAction::None;
-            }
+        if in_place {
             RateAction::UpdateBitrateInPlace {
                 bitrate_kbps: target_kbps,
                 vbv_buffer_bits,
             }
         } else {
-            // AMD AMF reopen path: strict >= 20% hysteresis (or boundary arrival)
-            // and >= 1.8 s cooldown so AMF never flaps yet can still finish
-            // stepping cleanly onto the floor or ceiling once cooldown elapses.
-            if self
-                .last_applied_at
-                .is_some_and(|at| now.saturating_duration_since(at) < REOPEN_COOLDOWN)
-            {
-                return RateAction::None;
-            }
-            if rel_delta < REOPEN_HYSTERESIS_RATIO && !hits_boundary {
-                return RateAction::None;
-            }
             RateAction::ReopenEncoder {
                 bitrate_kbps: target_kbps,
                 vbv_buffer_bits,
@@ -572,6 +553,9 @@ impl CongestionRateController {
             self.plateau = None;
             return false;
         }
+        // A target inside the encoder's dead band never becomes an action,
+        // even after cooldown. Sample the rate that is actually on the wire.
+        let pending = self.planned_action(self.live_bitrate) != RateAction::None;
         let plateau = self.plateau.get_or_insert(RttPlateau {
             rtt,
             since: now,
@@ -579,7 +563,7 @@ impl CongestionRateController {
             probing: false,
         });
         self.healthy_since = None;
-        if self.applied_bitrate_kbps != self.target_bitrate_kbps {
+        if pending {
             plateau.since = now;
             plateau.samples = 0;
             return true;
@@ -596,7 +580,7 @@ impl CongestionRateController {
             } else {
                 // Reach the reopen threshold even on encoders without live RC.
                 self.target_bitrate_kbps =
-                    (self.target_bitrate_kbps * 5 / 4).min(self.ceiling_kbps);
+                    (self.applied_bitrate_kbps * 5 / 4).min(self.ceiling_kbps);
                 plateau.probing = true;
                 plateau.since = now;
                 plateau.samples = 0;
@@ -929,12 +913,20 @@ mod tests {
                 Some(MemberPathKind::Direct),
                 start,
             );
-            rc.observe_delivery(start, sample(10, 0), true);
+            // Establish the path before shifting RTT so the first real cut
+            // can be applied immediately rather than accumulating in cooldown.
+            let steady = start + REOPEN_COOLDOWN;
+            rc.observe_delivery(steady, sample(10, 0), true);
             for tick in 1..=28 {
-                let t = start + Duration::from_millis(tick * 250);
+                let t = steady + Duration::from_millis(tick * 250);
                 let rtt = if growing { 60 + tick * 5 } else { 60 };
                 rc.observe_delivery(t, sample(rtt, 0), drained);
-                rc.mark_applied(t, rc.target_bitrate_kbps(), rc.effective_fps());
+                if let RateAction::ReopenEncoder {
+                    bitrate_kbps, fps, ..
+                } = rc.poll_action(t, false)
+                {
+                    rc.mark_applied(t, bitrate_kbps, fps);
+                }
             }
             if growing || !drained {
                 assert_eq!(rc.baseline_rtt_ms, Some(10));
@@ -1084,6 +1076,22 @@ mod tests {
                 vbv_buffer_bits: tight_vbv_buffer_bits(8_050, 60),
             }
         );
+
+        let mut shifted = rc.clone();
+        let mut applied = Vec::new();
+        for tick in 1..=36 {
+            let at = t4 + Duration::from_millis(tick * 250);
+            shifted.observe_delivery(at, sample(60, 0), true);
+            if let RateAction::ReopenEncoder {
+                bitrate_kbps, fps, ..
+            } = shifted.poll_action(at, false)
+            {
+                shifted.mark_applied(at, bitrate_kbps, fps);
+                applied.push(bitrate_kbps);
+            }
+        }
+        assert_eq!(applied, [8_750, 10_000]);
+        assert_eq!(shifted.baseline_rtt_ms, Some(60));
 
         // Second recovery step raises 8_050 -> 9_258 (~32% delta >= 20%) -> AMF reopens!
         let t5 = t4 + RECOVERY_STEADY_DURATION;

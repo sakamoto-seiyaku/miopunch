@@ -117,8 +117,18 @@ pub struct ThroughputSampleDto {
     pub observation: ThroughputObservation,
 }
 
+/// Source of the reported receiver counters, independent of stop and failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThroughputProvenance {
+    NoSample,
+    LastTick,
+    ConfirmedSummary,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThroughputResultDto {
+    pub provenance: ThroughputProvenance,
     pub mode: LinkThroughputMode,
     pub streams: u8,
     pub bytes: u64,

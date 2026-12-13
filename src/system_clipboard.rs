@@ -428,7 +428,11 @@ impl PasteLease {
 
 type VisibilityCheck = tokio::sync::OnceCell<Result<(), ClipboardError>>;
 
+#[cfg(any(target_os = "android", test))]
+type InstallReply = oneshot::Sender<Result<(), ClipboardError>>;
+
 pub(crate) struct DelayedEntry {
+    installation: Mutex<Option<oneshot::Receiver<Result<(), ClipboardError>>>>,
     visibility: Mutex<std::sync::Weak<VisibilityCheck>>,
     pub key: EntryRef,
     permit: Arc<PeerPermit>,
@@ -448,6 +452,7 @@ impl DelayedEntry {
             key,
             permit,
             source_cancel,
+            installation: Mutex::default(),
             visibility: Mutex::default(),
             deadline: Mutex::new(deadline),
             paste: Mutex::new(None),
@@ -459,6 +464,21 @@ impl DelayedEntry {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn deadline(&self) -> Instant {
         *self.deadline.lock().unwrap()
+    }
+
+    // A host that queues a conditional write must bind its receipt before
+    // publishing the work. The receiver survives even an immediate reply.
+    #[cfg(any(target_os = "android", test))]
+    fn defer_install(&self) -> InstallReply {
+        let (reply, receipt) = oneshot::channel();
+        *self.installation.lock().unwrap() = Some(receipt);
+        reply
+    }
+
+    pub(crate) fn take_install_receipt(
+        &self,
+    ) -> Option<oneshot::Receiver<Result<(), ClipboardError>>> {
+        self.installation.lock().unwrap().take()
     }
 
     pub fn shorten_deadline(&self, deadline: Instant) {
@@ -771,6 +791,7 @@ mod test_host {
         file_roots: Vec<PathBuf>,
         installed: Option<(Arc<DelayedEntry>, Vec<Format>)>,
         fail_next_install: Option<ClipboardError>,
+        defer_next: Option<oneshot::Sender<InstallReply>>,
         requests: mpsc::Sender<RenderRequest>,
         changes: watch::Sender<Snapshot>,
         rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
@@ -782,6 +803,12 @@ mod test_host {
     }
 
     impl TestClipboardController {
+        pub(crate) fn defer_next_install(&self) -> oneshot::Receiver<InstallReply> {
+            let (send, receive) = oneshot::channel();
+            self.inner.lock().unwrap().defer_next = Some(send);
+            receive
+        }
+
         pub fn fail_next_install(&self, error: ClipboardError) {
             self.inner.lock().unwrap().fail_next_install = Some(error);
         }
@@ -971,6 +998,7 @@ mod test_host {
                 file_roots: Vec::new(),
                 installed: None,
                 fail_next_install: None,
+                defer_next: None,
                 requests,
                 changes,
                 rendered,
@@ -1036,6 +1064,11 @@ mod test_host {
             }
             if inner.snapshot.revision != expected {
                 return Err(ClipboardError::SnapshotChanged);
+            }
+            if let Some(send) = inner.defer_next.take() {
+                return send
+                    .send(entry.defer_install())
+                    .map_err(|_| ClipboardError::Stopped);
             }
             inner.snapshot.owned = true;
             inner.snapshot.formats = formats.clone();
@@ -1167,6 +1200,7 @@ mod android {
     }
 
     struct PendingWrite {
+        reply: InstallReply,
         entry: Arc<DelayedEntry>,
         generation: u64,
         baseline: Baseline,
@@ -1177,6 +1211,7 @@ mod android {
         Replaced,
         Deferred,
         Complete {
+            reply: InstallReply,
             displaced: Option<Arc<DelayedEntry>>,
             result: Result<(), ClipboardError>,
         },
@@ -1280,8 +1315,8 @@ mod android {
             if expected != self.snapshot.revision {
                 return Err(ClipboardError::SnapshotChanged);
             }
-            self.installed = Some(entry.clone());
             self.pending = Some(PendingWrite {
+                reply: entry.defer_install(),
                 entry,
                 generation,
                 baseline: self.baseline.clone(),
@@ -1379,11 +1414,16 @@ mod android {
                     );
                     match result {
                         ClipboardWriteResult::Written { item_id } => {
-                            state.pending = None;
+                            let pending = state.pending.take().unwrap();
+                            let displaced = state.installed.replace(pending.entry);
                             state.baseline = Baseline::KnownItem(item_id);
                             state.local_text = None;
                             state.publish(snapshots, vec![Format::PlainUtf8], true);
-                            Ok(WriteEffect::Complete { displaced: None, result: Ok(()) })
+                            Ok(WriteEffect::Complete {
+                                reply: pending.reply,
+                                displaced,
+                                result: Ok(()),
+                            })
                         }
                         ClipboardWriteResult::DeferredUnfocused => {
                             tracing::debug!("Android remote clipboard write deferred: unfocused");
@@ -1396,43 +1436,49 @@ mod android {
                             Ok(WriteEffect::Deferred)
                         }
                         ClipboardWriteResult::SkippedLocalChanged { current } => {
-                            let displaced = state.forget_installation();
-                            state.observe(current, snapshots);
-                            Ok(WriteEffect::Complete { displaced, result: Err(ClipboardError::SnapshotChanged) })
+                            let pending = state.pending.take().unwrap();
+                            let displaced = state.observe(current, snapshots);
+                            Ok(WriteEffect::Complete {
+                                reply: pending.reply,
+                                displaced,
+                                result: Err(ClipboardError::SnapshotChanged),
+                            })
                         }
                         ClipboardWriteResult::Failed { reason } => {
                             tracing::warn!(%reason, "Android remote clipboard write failed");
-                            let displaced = state.forget_installation();
-                            Ok(WriteEffect::Complete { displaced, result: Err(ClipboardError::Unavailable) })
+                            Ok(WriteEffect::Complete {
+                                reply: state.pending.take().unwrap().reply,
+                                displaced: None,
+                                result: Err(ClipboardError::Unavailable),
+                            })
                         }
                     }
                 });
                 match attempt {
-                    Ok(WriteEffect::Complete { displaced, result }) => {
-                        if let Some(entry) = displaced {
-                            entry.retire();
+                    Ok(WriteEffect::Complete {
+                        reply,
+                        displaced,
+                        result,
+                    }) => {
+                        if let Some(previous) = displaced {
+                            previous.detach();
                         }
                         if self.is_current() {
-                            rendered(result);
+                            let _ = reply.send(result);
+                            if result.is_ok() {
+                                rendered(Ok(()));
+                            }
                         }
                         return self.is_current();
                     }
                     Ok(WriteEffect::Replaced) => {}
                     Ok(WriteEffect::Deferred) => return self.is_current(),
                     Err(error) => {
-                        let displaced = {
-                            let mut state = state.lock().unwrap();
-                            if state.is_installed(&entry) {
-                                state.forget_installation()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(entry) = displaced {
-                            entry.retire();
-                            if self.is_current() {
-                                rendered(Err(error));
-                            }
+                        let mut state = state.lock().unwrap();
+                        if let Some(pending) =
+                            state.pending.take_if(|p| Arc::ptr_eq(&p.entry, &entry))
+                        {
+                            let _ = pending.reply.send(Err(error));
                         }
                     }
                 }
@@ -1661,14 +1707,29 @@ mod android {
         }
 
         fn clear_retired(&self) {
-            let candidate = self.state.lock().unwrap().installed.clone();
-            if let Some(entry) = candidate
+            let (installed, pending) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.installed.clone(),
+                    state.pending.as_ref().map(|p| p.entry.clone()),
+                )
+            };
+            if let Some(entry) = installed
                 && entry.apply(|| Ok(())).is_err()
             {
                 let mut state = self.state.lock().unwrap();
                 if state.is_installed(&entry) {
-                    state.forget_installation();
+                    state.installed = None;
                 }
+            }
+            if let Some(entry) = pending
+                && entry.apply(|| Ok(())).is_err()
+            {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .take_if(|p| Arc::ptr_eq(&p.entry, &entry));
             }
         }
 
@@ -1755,6 +1816,7 @@ mod android {
             reads: usize,
             attempts: Vec<(u64, String, Option<String>)>,
             writes: usize,
+            fail_write: bool,
         }
 
         impl Fake {
@@ -1769,6 +1831,7 @@ mod android {
                     reads: 0,
                     attempts: vec![],
                     writes: 0,
+                    fail_write: false,
                 })))
             }
 
@@ -1854,6 +1917,11 @@ mod android {
                         current: fake.clip.clone(),
                     };
                 }
+                if std::mem::take(&mut fake.fail_write) {
+                    return ClipboardWriteResult::Failed {
+                        reason: "system write".into(),
+                    };
+                }
                 fake.writes += 1;
                 let item_id = format!("mio-{}", fake.writes);
                 fake.clip = ClipboardSnapshot::MioCubeOwned {
@@ -1913,7 +1981,7 @@ mod android {
                 assert!(self.wake(Some(self.worker.0.generation)));
             }
 
-            fn queue(&self, text: &str) {
+            fn queue(&self, text: &str) -> oneshot::Receiver<Result<(), ClipboardError>> {
                 let permit = Arc::new(PeerPermit::companion_local());
                 let entry = Arc::new(DelayedEntry::new(
                     EntryRef {
@@ -1929,8 +1997,14 @@ mod android {
                 let mut state = self.state.lock().unwrap();
                 let expected = state.snapshot.revision;
                 state
-                    .install_text(entry, expected, self.worker.0.generation, text.into())
+                    .install_text(
+                        entry.clone(),
+                        expected,
+                        self.worker.0.generation,
+                        text.into(),
+                    )
                     .unwrap();
+                entry.take_install_receipt().unwrap()
             }
         }
 
@@ -1998,6 +2072,53 @@ mod android {
         }
 
         #[test]
+        fn failed_write_preserves_the_local_source_and_retries_the_same_baseline() {
+            let f = Fixture::new(Fake::new());
+            f.fake.set_clip(copied("original", "local"));
+            f.refresh();
+            f.fake.0.lock().unwrap().fail_write = true;
+            let mut failed = f.queue("remote");
+            assert!(f.state.lock().unwrap().installed.is_none());
+            f.refresh();
+            assert_eq!(failed.try_recv().unwrap(), Err(ClipboardError::Unavailable));
+            {
+                let state = f.state.lock().unwrap();
+                assert_eq!(state.local_text.as_deref(), Some("local"));
+                assert!(state.installed.is_none() && state.pending.is_none());
+            }
+            let mut retry = f.queue("remote");
+            f.refresh();
+            assert_eq!(retry.try_recv().unwrap(), Ok(()));
+            assert_eq!(f.fake.0.lock().unwrap().writes, 1);
+            assert!(f.state.lock().unwrap().installed.is_some());
+        }
+
+        #[test]
+        fn stream_paste_advances_the_baseline_but_user_copy_of_same_text_is_new() {
+            let f = Fixture::new(Fake::new());
+            f.fake.set_clip(copied("prior", "local"));
+            f.refresh();
+            // The input bridge marks temporary clips as local-only, not relay-owned.
+            f.fake.set_clip(ClipboardSnapshot::ChangedNonRelayable {
+                item_id: "input".into(),
+                reason: ClipboardNonRelayableReason::LocalSecret,
+            });
+            f.refresh();
+            {
+                let state = f.state.lock().unwrap();
+                assert_eq!(state.snapshot.revision, HostRevision(2));
+                assert!(!state.snapshot.owned && state.snapshot.formats.is_empty());
+                assert!(state.local_text.is_none() && state.installed.is_none());
+            }
+            f.fake.set_clip(copied("user", "abc"));
+            f.refresh();
+            let state = f.state.lock().unwrap();
+            assert_eq!(state.snapshot.revision, HostRevision(3));
+            assert_eq!(state.local_text.as_deref(), Some("abc"));
+            assert_eq!(state.snapshot.formats, vec![Format::PlainUtf8]);
+        }
+
+        #[test]
         fn equal_text_is_published_for_each_distinct_item() {
             let mut f = Fixture::new(Fake::new());
             for (item_id, revision) in [("i1", 1), ("i2", 2)] {
@@ -2025,7 +2146,7 @@ mod android {
                 f.fake.set_clip(copied("i1", "local"));
                 f.refresh();
                 f.fake.focus(false);
-                f.queue("remote-1");
+                let mut receipt = f.queue("remote-1");
                 f.refresh();
                 assert!(f.state.lock().unwrap().pending.is_some());
                 let private = ClipboardSnapshot::ChangedNonRelayable {
@@ -2047,8 +2168,8 @@ mod android {
                 assert!(state.local_text.is_none());
                 assert!(state.snapshot.formats.is_empty());
                 assert_eq!(
-                    *f.renders.lock().unwrap(),
-                    [Err(ClipboardError::SnapshotChanged)]
+                    receipt.try_recv().unwrap(),
+                    Err(ClipboardError::SnapshotChanged)
                 );
             }
         }
@@ -2061,11 +2182,13 @@ mod android {
             f.fake.focus(false);
             f.queue("remote-1");
             f.refresh();
-            f.queue("remote-2");
+            let mut receipt = f.queue("remote-2");
             f.refresh();
+            assert!(receipt.try_recv().is_err());
             f.fake.focus(true);
             f.refresh();
             assert!(f.observer.borrow_and_update().owned);
+            assert_eq!(receipt.try_recv().unwrap(), Ok(()));
             f.refresh();
             assert!(!f.observer.has_changed().unwrap());
             let state = f.state.lock().unwrap();
@@ -2395,6 +2518,9 @@ pub(crate) trait ClipboardHost: Send + Sync {
         &self,
         revision: HostRevision,
     ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>>;
+    /// Ok means the host accepted the entry. A deferred host binds a receipt
+    /// with DelayedEntry::defer_install before returning; only that receipt
+    /// settles the reservation. Synchronous hosts return the OS outcome here.
     fn install_delayed(
         &self,
         entry: Arc<DelayedEntry>,

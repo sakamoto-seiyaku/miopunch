@@ -386,6 +386,58 @@ impl Drop for ConnectionLeaseGuard {
 mod tests {
     use super::*;
 
+    #[test]
+    fn escaped_precode_pages_fit_individual_control_frames() {
+        use miocube_types::{
+            DigestId, NodeId,
+            host_ipc::{
+                NodeRunId, PrecodeQuery, PrecodeState, PrecodeSummary, UserControlResponse,
+            },
+        };
+
+        let run_id = NodeRunId([7; 16]);
+        let rows: Vec<_> = (0..16_384_u32)
+            .map(|index| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&index.to_be_bytes());
+                PrecodeSummary {
+                    id: DigestId::from_bytes(id),
+                    redeemer: NodeId::from_bytes([1; 32]),
+                    note: Some("\\".repeat(256)),
+                    expires_at_unix_ms: u64::MAX,
+                    max_uses: Some(1),
+                    saved_uses: Some(0),
+                    count_trusted: true,
+                    state: PrecodeState::Active,
+                }
+            })
+            .collect();
+        assert!(matches!(
+            encode_json(&rows),
+            Err(FrameFault::FrameTooLarge { .. })
+        ));
+        let mut next = Some(PrecodeQuery {
+            run_id,
+            cursor: None,
+        });
+        let mut seen = 0;
+        while let Some(query) = next {
+            let page = query
+                .page(run_id, DigestId::from_bytes([9; 32]), &rows)
+                .unwrap();
+            next = page.next_query();
+            let wire = encode_json(&UserControlResponse::Precodes { page }).unwrap();
+            let UserControlResponse::Precodes { page } = serde_json::from_slice(&wire).unwrap()
+            else {
+                panic!("unexpected inventory reply")
+            };
+            assert!(!page.entries.is_empty());
+            assert_eq!(page.entries, rows[seen..seen + page.entries.len()]);
+            seen += page.entries.len();
+        }
+        assert_eq!(seen, rows.len());
+    }
+
     #[tokio::test]
     async fn rejects_invalid_magic_unsupported_version_and_oversized_frames() {
         let (mut tx, mut rx) = tokio::io::duplex(1024);

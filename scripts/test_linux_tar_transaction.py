@@ -134,6 +134,27 @@ case "$FAULT:$dest" in published:*/bin/miocube|last:*/uninstall.sh) kill -KILL "
                     self.assertEqual(fences.read_text().splitlines(), [phase, "state"])
                     self.assert_clean()
 
+    def test_installed_entry_survives_failed_removal_and_retries_without_archive(self):
+        for scope in self.scopes():
+            with self.subTest(scope=scope):
+                installed = self.invoke("install.sh")
+                command = installed.stdout.decode().split("Uninstall: ")[1].strip()
+                entry = self.state / "uninstall.sh"
+                self.assertEqual(command, f"{entry} {scope}")
+                archive = self.root / "uninstall.sh"
+                archive.rename(self.root / "hidden")
+                replacement = self.prefix / "bin/miocube"
+                replacement.write_text("user replacement")
+                self.invoke(entry, "removed", False)
+                self.assertTrue(os.access(entry, os.X_OK))
+                self.assertTrue((self.state / "manifest").is_file())
+                self.assertFalse((self.prefix / "bin/MioCube-Onboarding").exists())
+                self.invoke(entry)
+                self.assertEqual(replacement.read_text(), "user replacement")
+                replacement.unlink()
+                self.assert_clean()
+                (self.root / "hidden").rename(archive)
+
     def test_interruption_then_retry_or_archive_rollback(self):
         for scope in self.scopes():
             for fault in ("before", "copy:payload/bin/miocube", "copy:payload/bin/MioCube-Onboarding",

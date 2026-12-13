@@ -18,6 +18,20 @@ pub struct VnFlowBinding {
     pub auth_epoch: u64,
 }
 
+/// One rotation turn per inner packet, independent of framing and revocation tags.
+/// Locally constructed replies can supply their tuple without reparsing bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct SchedulingKey {
+    binding: u64,
+    flow: super::acl_conntrack::FlowTuple,
+}
+
+impl SchedulingKey {
+    pub fn new(binding: u64, flow: super::acl_conntrack::FlowTuple) -> Self {
+        Self { binding, flow }
+    }
+}
+
 pub const VN_DATAGRAM_MAGIC: [u8; 2] = *b"VN";
 pub const VN_WIRE_VERSION: u8 = 2;
 pub const FLAG_SINGLE: u8 = 0x00;

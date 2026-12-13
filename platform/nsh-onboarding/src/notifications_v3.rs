@@ -235,11 +235,9 @@ impl Drawer {
             | Command::Pending { user_session, .. }
             | Command::Result { user_session, .. }
             | Command::Navigate { user_session, .. } => *user_session,
-            Command::Invoke { .. } => return None,
+            Command::Invoke { .. } | Command::InvocationChecked { .. } => return None,
         };
-        // Web checks owner and user session in the page callback before delivery.
-        if !cfg!(all(target_arch = "wasm32", feature = "web-host")) && self.session != Some(session)
-        {
+        if self.session != Some(session) {
             return None;
         }
         match command {
@@ -280,11 +278,15 @@ impl Drawer {
                 request_id,
                 ..
             } => {
-                self.pending.insert(
-                    (origin_device_id, epoch, request_id),
-                    ((origin_device_id, epoch, item_id, revision), now + 60_000),
-                );
-                self.feedback = Some("正在等待来源设备确认…");
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.pending.entry((origin_device_id, epoch, request_id))
+                {
+                    slot.insert((
+                        (origin_device_id, epoch, item_id, revision),
+                        now.saturating_add(60_000),
+                    ));
+                    self.feedback = Some("正在等待来源设备确认…");
+                }
             }
             Command::Result {
                 origin_device_id,
@@ -302,7 +304,7 @@ impl Drawer {
                 }
             }
             Command::Navigate { target, .. } => return Some(target),
-            Command::Invoke { .. } => {}
+            Command::Invoke { .. } | Command::InvocationChecked { .. } => {}
         }
         None
     }
@@ -358,6 +360,7 @@ pub(super) fn outcome_text(outcome: Outcome) -> &'static str {
 
 #[derive(Clone, Default, PartialEq)]
 struct Choices {
+    provide: Option<Counter>,
     receive: bool,
     peers: BTreeSet<NodeId>,
     dismiss: bool,
@@ -365,6 +368,83 @@ struct Choices {
     // Source identifiers never travel to a receiving device.
     blocked: BTreeSet<String>,
     muted: BTreeSet<(NodeId, String)>,
+}
+
+impl Choices {
+    fn hide_name(&mut self, peer: NodeId, name: String) -> bool {
+        let names = self.muted.iter().filter(|(id, _)| *id == peer);
+        if name.is_empty()
+            || name.len() > 96
+            || names.clone().count() >= 128
+            || names.map(|(_, n)| n.len()).sum::<usize>() + name.len() > 8192
+        {
+            return false;
+        }
+        self.muted.insert((peer, name));
+        true
+    }
+
+    fn subscriptions(
+        &self,
+        s: &Snapshot,
+        user_session: Counter,
+        preview: Preview,
+    ) -> Subscriptions {
+        let mut desired = Subscriptions::new();
+        let base = Preferences {
+            enabled: true,
+            preview,
+            allow_reply: self.reply,
+            allow_dismiss: self.dismiss,
+            ..Default::default()
+        };
+        if self.receive {
+            for &peer in &self.peers {
+                #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+                if crate::web_host::unavailable(s, &peer.to_string(), "notifications").is_some() {
+                    continue;
+                }
+                if member(s, peer).is_some() {
+                    desired.insert((peer, false), self.receive_preferences(peer, &base));
+                }
+            }
+        }
+        if self.provide == Some(user_session)
+            && s.notifications.enabled
+            && s.notifications.capture == Capability::Ready
+            && let Some(local) = s.host_features.as_ref().and_then(|f| f.local_acl.as_ref())
+            && let Some(row) = local
+                .services
+                .iter()
+                .find(|r| r.service == AclService::Notifications)
+        {
+            for (&peer, &allowed) in &row.peer_rules {
+                if allowed && member(s, peer).is_some() {
+                    desired.insert(
+                        (peer, true),
+                        Preferences {
+                            app_blocklist: self.blocked.iter().cloned().collect(),
+                            ..base.clone()
+                        },
+                    );
+                }
+            }
+        }
+        desired
+    }
+
+    fn receive_preferences(&self, peer: NodeId, base: &Preferences) -> Preferences {
+        Preferences {
+            enabled: self.receive && self.peers.contains(&peer),
+            hidden_app_names: self
+                .muted
+                .iter()
+                .filter(|(id, _)| *id == peer)
+                .map(|(_, name)| name.clone())
+                .collect(),
+            ..base.clone()
+        }
+    }
 }
 
 type Subscriptions = BTreeMap<(NodeId, bool), Preferences>;
@@ -423,6 +503,7 @@ impl Ui {
             .with_untracked(|d| d.session.is_some() || d.feedback.is_some())
         {
             n.drawer.update(|d| d.reset(None));
+            n.prefs.set(Choices::default());
             n.sent.set(Subscriptions::new());
         }
         if self.overlay.get_untracked() == Some(Overlay::Notifications) {
@@ -462,13 +543,13 @@ impl Ui {
         }
         #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
         {
-            let (status, items) = node::web_backend::read_notifications()?;
+            let (session, status, items) = node::web_backend::read_notifications()?;
             let ready = status.receive == Capability::Ready;
             if self.notifications.status.get_untracked() != status {
                 self.notifications.status.set(status);
             }
             return ready.then_some(Feed {
-                session: Counter(0),
+                session,
                 commands: Vec::new(),
                 items: Some(items),
             });
@@ -562,11 +643,14 @@ impl Ui {
         let now = now_ms();
         let mut drawer = n.drawer.get_untracked();
         if drawer.session != Some(feed.session) {
+            if drawer.session.is_some() {
+                n.prefs.set(Choices::default());
+            }
             drawer.reset(Some(feed.session));
             n.sent.set(Subscriptions::new());
             n.notice.set(None);
         }
-        ui.sync_preferences(feed.session);
+        let desired = ui.sync_preferences(feed.session);
         let mut target = None;
         for cmd in feed.commands.into_iter().chain(command) {
             if let Some(next) = drawer.apply(cmd, now) {
@@ -586,13 +670,10 @@ impl Ui {
         let mut muted = Vec::new();
         drawer.cards.retain_mut(|c| {
             let peer = c.item.origin_device_id;
-            if !prefs.receive
-                || !prefs.peers.contains(&peer)
-                || !ui.state.with_untracked(|s| member(s, peer).is_some())
-            {
+            let Some(receive) = desired.get(&(peer, false)) else {
                 return false;
-            }
-            if prefs.muted.contains(&(peer, c.item.card.app_name.clone())) {
+            };
+            if !receive.should_present(&c.item.card) {
                 muted.push(key(&c.item));
                 return true;
             }
@@ -619,54 +700,15 @@ impl Ui {
         }
     }
 
-    fn sync_preferences(self, user_session: Counter) {
+    fn sync_preferences(self, user_session: Counter) -> Subscriptions {
         let n = self.notifications;
         let prefs = n.prefs.get_untracked();
-        let mut desired = Subscriptions::new();
-        let base = Preferences {
-            enabled: true,
-            preview: n.preview.get_untracked(),
-            allow_reply: prefs.reply,
-            allow_dismiss: prefs.dismiss,
-            ..Default::default()
-        };
-        self.state.with_untracked(|s| {
-            if prefs.receive {
-                for &peer in &prefs.peers {
-                    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-                    if crate::web_host::unavailable(s, &peer.to_string(), "notifications").is_some()
-                    {
-                        continue;
-                    }
-                    if member(s, peer).is_some() {
-                        desired.insert((peer, false), base.clone());
-                    }
-                }
-            }
-            if s.notifications.enabled
-                && s.notifications.capture == Capability::Ready
-                && let Some(local) = s.host_features.as_ref().and_then(|f| f.local_acl.as_ref())
-                && let Some(row) = local
-                    .services
-                    .iter()
-                    .find(|r| r.service == AclService::Notifications)
-            {
-                for (&peer, &allowed) in &row.peer_rules {
-                    if allowed && member(s, peer).is_some() {
-                        desired.insert(
-                            (peer, true),
-                            Preferences {
-                                app_blocklist: prefs.blocked.iter().cloned().collect(),
-                                ..base.clone()
-                            },
-                        );
-                    }
-                }
-            }
-        });
+        let desired = self
+            .state
+            .with_untracked(|s| prefs.subscriptions(s, user_session, n.preview.get_untracked()));
         let previous = n.sent.get_untracked();
         if previous == desired {
-            return;
+            return desired;
         }
         let mut applied = previous.clone();
         let mut failed = false;
@@ -705,6 +747,7 @@ impl Ui {
         if n.notice.get_untracked() != notice {
             n.notice.set(notice);
         }
+        desired
     }
 
     fn notification_intent(self, id: Key, intent: Intent) {
@@ -732,13 +775,14 @@ impl Ui {
     }
 
     #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-    pub(crate) fn browser_outcome(self, id: Key, outcome: Outcome) {
+    pub(crate) fn browser_outcome(self, session: Counter, id: Key, outcome: Outcome) {
         if self
             .state
             .with_untracked(|s| s.scope == self.scope && active(s))
         {
             self.notifications.drawer.update(|d| {
-                if d.cards.iter().any(|c| key(&c.item) == id)
+                if d.session == Some(session)
+                    && d.cards.iter().any(|c| key(&c.item) == id)
                     && d.feedback == Some(SUBMITTED)
                     && !d.pending.values().any(|(pending, _)| *pending == id)
                 {
@@ -1000,16 +1044,23 @@ impl Ui {
                         },
                     ))
                     .child(action_button_xs(
-                        "静音此 App",
+                        "按名称隐藏",
                         ButtonVariant::Ghost,
                         p,
                         move || {
                             let app = row.with_untracked(|c| c.item.card.app_name.clone());
-                            self.change_notifications(|prefs| {
-                                prefs.muted.insert((id.0, app));
-                            });
+                            let mut prefs = self.notifications.prefs.get_untracked();
+                            if !prefs.hide_name(id.0, app) {
+                                self.notifications.drawer.update(|d| {
+                                    d.feedback = Some("隐藏列表已满，请在设备详情中取消部分隐藏。")
+                                });
+                                return;
+                            }
+                            self.notifications.prefs.set(prefs);
+                            self.refresh_notifications(None);
                         },
                     ))
+                    .child(caption("仅本机隐藏此设备上所有同名 App 的通知。", p))
                     .child(when(
                         move || dismiss.get().is_some(),
                         move || {
@@ -1149,7 +1200,7 @@ impl Ui {
                             .filter(|(id, _)| *id == peer)
                         {
                             list = list.child(action_button_sm(
-                                format!("取消静音 · {app}"),
+                                format!("取消按名称隐藏 · {app}"),
                                 ButtonVariant::Ghost,
                                 p,
                                 move || {
@@ -1249,7 +1300,7 @@ impl Ui {
                     self.notification_capabilities(n.status.get(), p)
                 }))
                 .child(caption(
-                    "在设备详情中选择接收来源。清除和回复需双方允许。接收、操作与静音选择仅在本次会话生效。",
+                    "在设备详情中选择接收来源。清除和回复需双方允许。共享、接收、操作和按名称隐藏仅在本次会话生效。",
                     p,
                 ))
                 .child(dynamic(move || n.notice.get().map(|msg| caption(msg, p)))),
@@ -1257,7 +1308,26 @@ impl Ui {
         #[cfg(feature = "host-runtime")]
         let rows = rows.child(when(
             move || n.status.with(|s| s.capture == Capability::Ready),
-            move || self.notification_app_filter(p),
+            move || {
+                view()
+                    .flex_col()
+                    .child(setting(
+                        "本次会话向已授权的设备共享本机通知",
+                        move || n.prefs.with(|v| v.provide.is_some()),
+                        move |enabled| {
+                            let session = n.drawer.with_untracked(|d| d.session);
+                            if enabled && session.is_none() {
+                                n.notice.set(Some("请等待本机通知通道就绪后再开启共享。"));
+                                return;
+                            }
+                            self.change_notifications(|v| {
+                                v.provide = if enabled { session } else { None };
+                            });
+                        },
+                        p,
+                    ))
+                    .child(self.notification_app_filter(p))
+            },
         ));
         view()
             .flex_col()
@@ -1377,5 +1447,101 @@ impl Ui {
                 }
                 row
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn provision_requires_this_session_and_hidden_names_are_receive_only() {
+        let first = NodeId::from_bytes([1; 32]);
+        let second = NodeId::from_bytes([2; 32]);
+        let peers = [first, second];
+        let s = Snapshot {
+            stage: crate::Stage::Ready,
+            notifications: Status {
+                enabled: true,
+                capture: Capability::Ready,
+                ..Default::default()
+            },
+            devices: peers
+                .map(|peer| node::Device {
+                    id: peer.to_string(),
+                    display_name: None,
+                    own: false,
+                    administrator: false,
+                })
+                .into(),
+            host_features: Some(node::HostFeaturesSnapshot {
+                local_acl: Some(node::LocalAclSnapshot {
+                    provider: NodeId::from_bytes([3; 32]),
+                    services: vec![node::AclServiceSummary {
+                        service: AclService::Notifications,
+                        enabled: true,
+                        supported: true,
+                        active: None,
+                        peer_rules: [(first, true), (second, false)].into(),
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut choices = Choices {
+            receive: true,
+            peers: peers.into(),
+            blocked: ["mail.example".to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(choices.hide_name(first, "App".into()));
+        let initial = choices.subscriptions(&s, Counter(1), Preview::Never);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[&(first, false)].hidden_app_names, ["App"]);
+        assert!(initial[&(second, false)].hidden_app_names.is_empty());
+        choices.provide = Some(Counter(1));
+        let current = choices.subscriptions(&s, Counter(1), Preview::Never);
+        let outgoing = &current[&(first, true)];
+        assert_eq!(outgoing.preview, Preview::Never);
+        assert_eq!(outgoing.app_blocklist, ["mail.example"]);
+        assert!(outgoing.hidden_app_names.is_empty());
+        assert!(!current.contains_key(&(second, true)));
+        assert!(choices.subscriptions(&s, Counter(2), Preview::Never) == initial);
+    }
+
+    #[test]
+    fn delayed_page_commands_cannot_navigate_or_settle_a_new_user() {
+        let mut drawer = Drawer::default();
+        drawer.reset(Some(Counter(2)));
+        let peer = NodeId::from_bytes([1; 32]);
+        let epoch = Id([2; 16]);
+        let request_id = Id([3; 16]);
+        let user_session = Counter(1);
+        for command in [
+            Command::Navigate {
+                user_session,
+                target: Target::resolve(peer, true),
+            },
+            Command::Pending {
+                user_session,
+                origin_device_id: peer,
+                epoch,
+                item_id: Id([4; 16]),
+                revision: Counter(1),
+                request_id,
+            },
+            Command::Result {
+                user_session,
+                origin_device_id: peer,
+                epoch,
+                request_id,
+                outcome: Outcome::Unknown,
+            },
+        ] {
+            assert!(drawer.apply(command, 10).is_none());
+        }
+        assert!(drawer.pending.is_empty() && drawer.feedback.is_none());
     }
 }

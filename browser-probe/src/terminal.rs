@@ -64,6 +64,7 @@ struct Attachment {
     outgoing: mpsc::Sender<TerminalInput>,
     sending: Mutex<()>,
     incoming: Mutex<mpsc::Receiver<TerminalOutput>>,
+    tail: RefCell<terminal::TerminalTail>,
     cancel: CancellationToken,
     outcome: Rc<Cell<Option<bool>>>,
 }
@@ -229,6 +230,38 @@ impl BrowserNetwork {
         }
         Ok(target)
     }
+    async fn enqueue_terminal(
+        &self,
+        id: String,
+        prepare: impl FnOnce() -> Result<TerminalInput, JsValue>,
+    ) -> Result<(), JsValue> {
+        let slot = self.terminal.attachment(&id)?;
+        let send = async {
+            // Bound preparation as well as the wire queue. A burst of callers
+            // must not open one IndexedDB transaction per waiting input.
+            let _sending = slot.sending.lock().await;
+            let message = prepare()?;
+            message.validate().map_err(error)?;
+            self.terminal_attachment(&id).await?;
+            let permit = slot.outgoing.reserve().await.map_err(error)?;
+            if slot.cancel.is_cancelled() || slot.outgoing.is_closed() {
+                return Err(error("terminal attachment ended"));
+            }
+            permit.send(message);
+            Ok(())
+        }
+        .fuse();
+        let stop = slot.cancel.cancelled().fuse();
+        futures_util::pin_mut!(send, stop);
+        futures_util::select_biased! {
+            _ = stop => return Err(error("terminal attachment ended")),
+            result = send => result?,
+        }
+        // Once accepted, later cancellation cannot retract this acknowledgement.
+        n0_future::time::sleep(Duration::ZERO).await;
+        Ok(())
+    }
+
     async fn terminal_attachment(&self, id: &str) -> Result<Rc<Attachment>, JsValue> {
         self.check_store().await?;
         let attachment = self.terminal.attachment(id)?;
@@ -345,7 +378,7 @@ impl BrowserNetwork {
         }
         let id = owner.id;
         let (sender, outgoing) = mpsc::channel(terminal::QUEUE_CAPACITY);
-        let (incoming, receiver) = mpsc::channel(terminal::QUEUE_CAPACITY);
+        let (incoming, receiver) = terminal::output_queue();
         let outcome = Rc::new(Cell::new(None));
         self.terminal.attachments.borrow_mut().insert(
             id,
@@ -354,6 +387,7 @@ impl BrowserNetwork {
                 outgoing: sender,
                 sending: Mutex::new(()),
                 incoming: Mutex::new(receiver),
+                tail: RefCell::default(),
                 cancel,
                 outcome: outcome.clone(),
             }),
@@ -392,24 +426,12 @@ impl BrowserNetwork {
         if input.len() > terminal::MAX_BYTES * 6 + 1024 {
             return Err(error("terminal input too large"));
         }
-        let slot = self.terminal.attachment(&id)?;
-        let send = async {
-            // Bound preparation as well as the wire queue. A burst of callers
-            // must not open one IndexedDB transaction per waiting input.
-            let _sending = slot.sending.lock().await;
-            let message: TerminalInput = serde_json::from_str(&input).map_err(error)?;
-            message.validate().map_err(error)?;
-            self.terminal_attachment(&id).await?;
-            slot.outgoing.send(message).await.map_err(error)?;
-            // WASM tasks wake through microtasks. Give browser timers and UI
-            // cancellation a task turn before admitting the next input.
-            n0_future::time::sleep(Duration::ZERO).await;
-            Ok(())
-        }
-        .fuse();
-        let stop = slot.cancel.cancelled().fuse();
-        futures_util::pin_mut!(send, stop);
-        futures_util::select_biased! { _ = stop => Err(error("terminal attachment ended")), result = send => result }
+        self.enqueue_terminal(id, || serde_json::from_str(&input).map_err(error))
+            .await
+    }
+    pub async fn send_terminal_line(&self, id: String, text: String) -> Result<(), JsValue> {
+        self.enqueue_terminal(id, || TerminalInput::line(&text).map_err(error))
+            .await
     }
     pub async fn read_terminal(&self, id: String, timeout_ms: u32) -> Result<String, JsValue> {
         if timeout_ms > 5000 {
@@ -425,10 +447,17 @@ impl BrowserNetwork {
         {
             Err(_) => serde_json::json!({"pending":true,"attached":true}),
             Ok(Some(message)) => {
-                serde_json::json!({"pending":false,"attached":!message.detached(),"message":message})
+                let mut tail = slot.tail.borrow_mut();
+                let output = match &message {
+                    TerminalOutput::Bytes { data } => tail.push(data),
+                    TerminalOutput::Detached => tail.finish(),
+                };
+                serde_json::json!({"pending":false,"attached":!message.detached(),
+                    "message":message,"output":output})
             }
             Ok(None) => {
-                serde_json::json!({"pending":false,"attached":false,"failed":slot.outcome.get() != Some(true)})
+                serde_json::json!({"pending":false,"attached":false,
+                    "failed":slot.outcome.get() != Some(true),"output":slot.tail.borrow_mut().finish()})
             }
         };
         Ok(response.to_string())

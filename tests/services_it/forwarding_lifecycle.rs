@@ -1,7 +1,7 @@
 //! Real public forwarding futures, OS sockets and cancellation/drop ownership.
 use crate::common::{grant_member_forward, spawn_local_relay_config};
 use miocube_native::{
-    forwarding::Protocol,
+    forwarding::{Exchange, Protocol},
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     resources::ResourceConfig,
@@ -68,10 +68,9 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
             Duration::from_secs(10),
             guest_client.forward_exchange(
                 provider.address(),
-                Protocol::Tcp,
+                Exchange::Tcp { response_bytes: 1 },
                 target_address,
                 b"denied",
-                1,
             ),
         )
         .await?;
@@ -105,7 +104,7 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
         });
         if retained["scope"]["expires"] != deadline || !only_local_relays { return Err("reopen changed guest deadline or relay allow-list".into()); }
         let guest_exchange = reopened.as_ref().unwrap().forward_exchange(
-            provider.address(), Protocol::Tcp, target_address, b"guest", 5,
+            provider.address(), Exchange::Tcp { response_bytes: 5 }, target_address, b"guest",
         );
         let serve = async {
             let (mut socket, _) = target.accept().await?;
@@ -121,6 +120,7 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
         if response.as_slice() != b"reply" {
             return Err("whitelisted guest did not receive the target reply".into());
         }
+        check_bounded_delivery(reopened.as_ref().unwrap(), &provider, &target).await?;
         eprintln!("configured-guest saved_exact_resource_policy=true reopened_same_deadline=true no_public_relay_hint={only_local_relays}");
         Ok::<_, ClientError>(())
     }.await;
@@ -143,6 +143,71 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
     assert!(
         result.is_ok() && cleanup_errors.is_empty(),
         "configured guest business={result:?}; cleanup={cleanup_errors:?}"
+    );
+}
+
+async fn check_bounded_delivery(
+    client: &NativeClient,
+    provider: &NativeClient,
+    listener: &TcpListener,
+) -> Result<(), ClientError> {
+    let target = listener.local_addr()?;
+    let payload = vec![0x5a; miocube_native::forwarding::MAX_EXCHANGE];
+    for greeting in [b"".as_slice(), b"!"] {
+        let operation = Exchange::Tcp {
+            response_bytes: greeting.len(),
+        };
+        // The target sends everything before reading. Even a complete reply
+        // cannot stand in for delivery of the request and its FIN.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let exchange = client.forward_exchange(provider.address(), operation, target, &payload);
+            let serve = async {
+                let (mut socket, _) = listener.accept().await?;
+                socket.write_all(greeting).await?;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut received = Vec::new();
+                socket.read_to_end(&mut received).await?;
+                Ok::<_, ClientError>(received)
+            };
+            let (response, received) = tokio::try_join!(exchange, serve)?;
+            if response != greeting || received != payload {
+                return Err("bounded exchange changed the greeting or request".into());
+            }
+            Ok::<_, ClientError>(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_bounded_exchange_delivers_request_and_fin_after_an_early_reply() {
+    let temp = tempfile::tempdir().unwrap();
+    let (relay, _, config) = spawn_local_relay_config(true).await;
+    let mut pair = Pair::create(temp.path(), config).await.unwrap();
+    let result = async {
+        let provider = pair.provider.as_ref().unwrap();
+        let consumer = pair.consumer.as_ref().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target = listener.local_addr()?;
+        grant_member_forward(
+            provider,
+            Protocol::Tcp,
+            target,
+            consumer.status().await.node.node_id,
+        )
+        .await?;
+        provider
+            .enable_forwarding(Protocol::Tcp, vec![target])
+            .await?;
+        check_bounded_delivery(consumer, provider, &listener).await
+    }
+    .await;
+    let cleanup = pair.close().await;
+    let _ = relay.shutdown().await;
+    assert!(
+        result.is_ok() && cleanup.is_ok(),
+        "member delivery={result:?}; cleanup={cleanup:?}"
     );
 }
 
@@ -324,13 +389,14 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
         let provider = pair.provider.as_ref().unwrap();
         let consumer = pair.consumer.as_ref().unwrap().clone();
         grant_member_forward(provider, Protocol::Tcp, target, consumer.status().await.node.node_id).await?;
+        provider.enable_forwarding(Protocol::Tcp, vec![target]).await?;
         let address = provider.address();
         let (notice, observed) = tokio::sync::oneshot::channel();
         let starting = {
             let consumer = consumer.clone();
             let address = address.clone();
             tokio::spawn(async move {
-                let future = consumer.forward_exchange(address, Protocol::Tcp, target, b"pending-forward", 15);
+                let future = consumer.forward_exchange(address, Exchange::Tcp { response_bytes: 15 }, target, b"pending-forward");
                 tokio::pin!(future);
                 let mut notice = Some(notice);
                 std::future::poll_fn(|context| {
@@ -351,7 +417,7 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
         // Cancellation uses the SDK's existing per-peer contact backoff. Wait
         // its known first/second budget before the next distinct operation.
         tokio::time::sleep(Duration::from_millis(2050)).await;
-        let mut future = Box::pin(consumer.forward_exchange(address.clone(), Protocol::Tcp, target, b"dropped-forward", 15));
+        let mut future = Box::pin(consumer.forward_exchange(address.clone(), Exchange::Tcp { response_bytes: 15 }, target, b"dropped-forward"));
         let pending_drop = std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending())).await;
         let owned_before_drop = consumer.forwarding_status()["active_flows"] == 1;
         drop(future);
@@ -359,7 +425,7 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
         eprintln!("forward-future-drop actual_future_pending={pending_drop} owned_before_drop={owned_before_drop} no_late_effect={dropped_cleanly}");
         if !pending_drop || !owned_before_drop || !dropped_cleanly { return Err("dropped pending public operation retained an owner".into()); }
         tokio::time::sleep(Duration::from_millis(2050)).await;
-        let reply = consumer.forward_exchange(address.clone(), Protocol::Tcp, target, b"after-cancel", 12).await?;
+        let reply = consumer.forward_exchange(address.clone(), Exchange::Tcp { response_bytes: 12 }, target, b"after-cancel").await?;
         if reply != b"after-cancel" { return Err("same normal operation did not recover".into()); }
         eprintln!("forward-after-cancel same_operation_exact=true target_bytes={}", bytes_seen.load(Ordering::SeqCst));
         // Exercise dropping the host while a healthy listener flow has an
@@ -441,6 +507,9 @@ async fn repeated_cuts_keep_one_half_closed_target_until_revocation() {
             consumer.status().await.node.node_id,
         )
         .await?;
+        provider
+            .enable_forwarding(Protocol::Tcp, vec![target])
+            .await?;
         consumer.sync_services(provider.address()).await?;
         let forward = consumer
             .start_forwarding(
@@ -580,6 +649,7 @@ async fn provider_drop_at_capacity_closes_both_sockets_without_late_effect() {
         let identity = provider.status().await.node.node_id;
         let consumer = pair.consumer.as_ref().unwrap();
         grant_member_forward(provider, Protocol::Tcp, address, consumer.status().await.node.node_id).await?;
+        provider.enable_forwarding(Protocol::Tcp, vec![address]).await?;
         let listener = consumer.start_forwarding(provider.address(), Protocol::Tcp, address, "[::1]:0".parse()?).await?;
         let local: std::net::SocketAddr = listener["listen"].as_str().ok_or("missing local listener")?.parse()?;
         let mut applications = Vec::new();

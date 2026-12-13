@@ -1,7 +1,7 @@
 //! Linux notification I/O. Only the interactive process opens the session bus.
 //! Keep even transient system notifications generic: a server can retain history.
 use crate::native_notifications::{NativeNotifications, NotificationBridgeHandle, Suspension};
-use miocube_core::notifications::{MAX_CARDS, MAX_SUBSCRIPTIONS, prepare_post};
+use miocube_core::notifications::{MAX_CARDS, MAX_SUBSCRIPTIONS, NotificationOrigin, prepare_post};
 use miocube_types::{
     NodeId,
     notifications::{
@@ -15,13 +15,13 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -1106,16 +1106,19 @@ impl Monitor {
         let mut r = msg.reader(if add { "ssa{sv}" } else { "ss" })?;
         let app = r.string()?;
         let id = r.string()?;
-        if !original(app, id, copies.map(|p| &p.copies)) {
-            return Ok(None);
-        }
         let key = (app.to_owned(), id.to_owned());
+        if !original(app, id, copies.map(|p| &p.copies)) {
+            return self.items.post(key, user_session, None);
+        }
         if !add {
             require(r.done())?;
             return Ok(self.items.remove(key, user_session));
         }
-        self.items
-            .post(key, user_session, portal_post(app, &mut r).ok())
+        self.items.post(
+            key,
+            user_session,
+            portal_post(app, &mut r, portal_origin()).ok(),
+        )
     }
 }
 
@@ -1134,9 +1137,20 @@ fn original(app: &str, id: &str, copies: Option<&Copies>) -> bool {
         && !copies.is_some_and(|c| c.ids.values().any(|v| v.opaque == id))
 }
 
+// The portal authenticates the app id, not whether the original was
+// public, dismissible, non-ongoing or itself a mirror. A client-supplied
+// category can exclude a post but cannot attest to these properties.
+fn portal_origin() -> NotificationOrigin {
+    NotificationOrigin::default()
+}
+
 // Fail closed for unknown hint types and privacy semantics. Never descend
 // recursively into action data, images, file descriptors or markup.
-fn portal_post(app: &str, r: &mut Read<'_>) -> io::Result<NotificationPostDto> {
+fn portal_post(
+    app: &str,
+    r: &mut Read<'_>,
+    origin: NotificationOrigin,
+) -> io::Result<NotificationPostDto> {
     let mut entries = r.array(8)?;
     require(r.done())?;
     let mut title = None;
@@ -1158,23 +1172,16 @@ fn portal_post(app: &str, r: &mut Read<'_>) -> io::Result<NotificationPostDto> {
             _ => return Err(denied()),
         }
     }
-    require(title.is_some())?;
-    Ok(NotificationPostDto {
-        lifetime: Counter(0),
-        revision: Counter(0),
-        app_id: app.into(),
+    require(seen.contains(&"category"))?;
+    crate::native_notifications::desktop_post(
+        origin,
+        app.into(),
         // The portal's selector is private. Never pass it as a display name.
-        app_name: "App".into(),
-        title,
+        "App".into(),
+        title.ok_or_else(invalid)?,
         preview,
-        source: NotificationSourceKind::Ordinary,
-        ongoing: false,
-        foreground_service: false,
-        clearable: true,
-        private_or_hidden: false,
-        sensitive: false,
-        single_remote_input: false,
-    })
+    )
+    .ok_or_else(denied)
 }
 
 type SourceKey = (String, String);
@@ -1254,7 +1261,7 @@ pub(crate) struct Capabilities {
 impl Capabilities {
     fn status(self) -> NotificationHostStatus {
         NotificationHostStatus {
-            capture: if self.capture {
+            capture: if self.capture && portal_origin().eligible() {
                 Capability::Ready
             } else {
                 Capability::Unsupported
@@ -1354,6 +1361,7 @@ impl Desktop {
                 Ok(Ok(true))
             );
             if allow_monitor
+                && portal_origin().eligible()
                 && matches!(
                     timeout(DEADLINE, Monitor::open(&path, uid)).await,
                     Ok(Ok(_))
@@ -1426,19 +1434,23 @@ impl Desktop {
         }
         let user_session = bridge.user_session;
         let capture = self.monitor.is_some();
-        let (output, commands) = mpsc::channel(QUEUE);
+        let lease = DrawerLease {
+            stop,
+            mailbox: Arc::new(Drawer::default()),
+        };
+        let output = lease.clone();
         let (events, mut input) = mpsc::channel(QUEUE);
-        let shutdown = stop.clone();
         let worker = tokio::spawn(async move {
             let closed = bridge.events.clone();
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => {}
+                _ = output.stop.cancelled() => {}
                 _ = closed.closed() => {}
                 _ = login.revoked() => {}
-                _ = self.run(&mut bridge,&transport,&output,&mut input) => {}
+                _ = self.run(&mut bridge, &transport, &output.mailbox, &mut input) => {}
             }
-            shutdown.cancel();
+            drop(output);
+            drop(input);
             drop(bridge);
             drop(closed);
             drop(transport);
@@ -1449,9 +1461,8 @@ impl Desktop {
         Ok(NotificationSession {
             user_session,
             capture,
-            commands,
+            lease,
             events,
-            stop,
             worker,
         })
     }
@@ -1460,7 +1471,7 @@ impl Desktop {
         &mut self,
         bridge: &mut NotificationBridgeHandle,
         transport: &Transport,
-        output: &mpsc::Sender<Command>,
+        output: &Drawer,
         input: &mut mpsc::Receiver<Event>,
     ) -> io::Result<()> {
         let user_session = bridge.user_session;
@@ -1502,6 +1513,12 @@ impl Desktop {
                         })?;
                         continue;
                     }
+                    if matches!(command, Command::InvocationChecked { .. }) {
+                        return Err(denied());
+                    }
+                    // A private preference can overtake a Show already
+                    // queued on the UDS. Filter before either presentation.
+                    let command = output.presentation(command);
                     if let Some(popup) = &mut self.popup
                         && popup.handle(&command).await.is_err()
                     {
@@ -1509,7 +1526,7 @@ impl Desktop {
                         self.popup = None;
                         transport.popup_lost(self.capabilities())?;
                     }
-                    output.try_send(command).map_err(|_| denied())?;
+                    output.push(command)?;
                     None
                 }
             };
@@ -1526,6 +1543,7 @@ fn command_session(command: &Command) -> Counter {
         | Command::Hide { user_session, .. }
         | Command::ClearScope { user_session, .. }
         | Command::Invoke { user_session, .. }
+        | Command::InvocationChecked { user_session, .. }
         | Command::Pending { user_session, .. }
         | Command::Result { user_session, .. }
         | Command::Navigate { user_session, .. } => *user_session,
@@ -1548,6 +1566,9 @@ impl Transport {
 }
 
 pub(crate) fn validate_event(event: &mut Event, current: Counter, capture: bool) -> io::Result<()> {
+    // A daemon client cannot turn unknown origin facts into a capture
+    // capability by setting its flag on the private socket.
+    let capture = capture && portal_origin().eligible();
     let session = match event {
         Event::Preferences {
             user_session,
@@ -1582,27 +1603,154 @@ pub(crate) fn validate_event(event: &mut Event, current: Counter, capture: bool)
     Ok(())
 }
 
+#[derive(Default)]
+struct DrawerState {
+    commands: VecDeque<Command>,
+    receive: HashMap<NodeId, NotificationPreferencesDto>,
+}
+
+impl DrawerState {
+    fn presentation(&self, command: Command) -> Command {
+        if let Command::Show {
+            user_session, item, ..
+        } = &command
+            && !self
+                .receive
+                .get(&item.origin_device_id)
+                .is_some_and(|p| p.should_present(&item.card))
+        {
+            return Command::Hide {
+                user_session: *user_session,
+                origin_device_id: item.origin_device_id,
+                epoch: item.epoch,
+                item_id: item.card.item_id,
+            };
+        }
+        command
+    }
+}
+
+#[derive(Default)]
+struct Drawer {
+    state: Mutex<DrawerState>,
+    ready: Notify,
+}
+
+impl Drawer {
+    fn update(&self, peer: NodeId, preferences: &NotificationPreferencesDto) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if preferences.enabled && crate::native_notifications::bounded_preferences(preferences) {
+            if !state.receive.contains_key(&peer) && state.receive.len() >= MAX_SUBSCRIPTIONS * 2 {
+                return Err(denied());
+            }
+            state.receive.insert(peer, preferences.clone());
+        } else {
+            state.receive.remove(&peer);
+        }
+        Ok(())
+    }
+
+    fn presentation(&self, command: Command) -> Command {
+        self.state.lock().unwrap().presentation(command)
+    }
+
+    fn push(&self, command: Command) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.commands.retain(|pending| {
+            let Command::Show { item, .. } = pending else {
+                return true;
+            };
+            match &command {
+                Command::ClearScope {
+                    origin_device_id,
+                    epoch,
+                    ..
+                } => (item.origin_device_id, item.epoch) != (*origin_device_id, *epoch),
+                Command::Hide {
+                    origin_device_id,
+                    epoch,
+                    item_id,
+                    ..
+                } => {
+                    (item.origin_device_id, item.epoch, item.card.item_id)
+                        != (*origin_device_id, *epoch, *item_id)
+                }
+                _ => true,
+            }
+        });
+        if state.commands.len() == QUEUE {
+            return Err(denied());
+        }
+        state.commands.push_back(command);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<Command> {
+        let mut state = self.state.lock().unwrap();
+        let command = state.commands.pop_front()?;
+        Some(state.presentation(command))
+    }
+
+    fn drain(&self) -> Vec<Command> {
+        let mut state = self.state.lock().unwrap();
+        std::mem::take(&mut state.commands)
+            .into_iter()
+            .map(|command| state.presentation(command))
+            .collect()
+    }
+}
+
+// Both the session and its worker have a lease. Dropping either end
+// retires the drawer, including when a runtime drops the unpolled worker.
+#[derive(Clone)]
+struct DrawerLease {
+    stop: CancellationToken,
+    mailbox: Arc<Drawer>,
+}
+
+impl DrawerLease {
+    fn retire(&self) {
+        self.stop.cancel();
+        *self.mailbox.state.lock().unwrap() = DrawerState::default();
+    }
+}
+
+impl Drop for DrawerLease {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 /// One private drawer feed. On None immediately clear the drawer. No command
 /// or user action may be carried forward into the next generation.
 pub struct NotificationSession {
     pub user_session: Counter,
     capture: bool,
-    commands: mpsc::Receiver<Command>,
+    lease: DrawerLease,
     events: mpsc::Sender<Event>,
-    stop: CancellationToken,
     worker: tokio::task::JoinHandle<()>,
 }
 
 impl NotificationSession {
     pub fn is_active(&self) -> bool {
-        !self.stop.is_cancelled() && !self.events.is_closed()
+        !self.lease.stop.is_cancelled() && !self.events.is_closed()
     }
 
     pub async fn recv(&mut self) -> Option<Command> {
-        tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => None,
-            cmd = self.commands.recv() => cmd,
+        loop {
+            let ready = self.lease.mailbox.ready.notified();
+            if !self.is_active() {
+                return None;
+            }
+            if let Some(command) = self.lease.mailbox.pop() {
+                return self.is_active().then_some(command);
+            }
+            tokio::select! {
+                biased;
+                _ = self.lease.stop.cancelled() => return None,
+                _ = ready => {}
+            }
         }
     }
 
@@ -1611,21 +1759,163 @@ impl NotificationSession {
             return Err(denied());
         }
         validate_event(&mut event, self.user_session, self.capture)?;
+        if let Event::Preferences {
+            peer,
+            direction: NotificationDirection::Receive,
+            preferences,
+            ..
+        } = &event
+        {
+            if let Err(error) = self.lease.mailbox.update(*peer, preferences) {
+                self.lease.retire();
+                return Err(error);
+            }
+        }
         self.events.try_send(event).map_err(|_| {
-            self.stop.cancel();
+            self.lease.retire();
             io::ErrorKind::BrokenPipe.into()
         })
     }
 
     pub async fn shutdown(mut self) {
-        self.stop.cancel();
+        self.lease.retire();
         let _ = (&mut self.worker).await;
     }
 }
 
-impl Drop for NotificationSession {
-    fn drop(&mut self) {
-        self.stop.cancel();
+/// One mailbox per graphical workspace. The UI and worker share this
+/// owner; neither needs a relay task or a second set of command queues.
+pub struct NotificationMailbox<T> {
+    state: Mutex<Mount<T>>,
+}
+
+struct Mount<T> {
+    monitor: bool,
+    owner: Weak<T>,
+    pending: Option<Weak<()>>,
+    session: Option<NotificationSession>,
+}
+
+/// Single-use handoff across an asynchronous desktop probe and attachment.
+pub struct NotificationMount(Arc<()>);
+
+impl<T> Mount<T> {
+    fn retire(&mut self) {
+        self.pending = None;
+        if let Some(session) = &self.session {
+            session.lease.retire();
+        }
+    }
+
+    fn current(&self, owner: &Arc<T>) -> Option<&NotificationSession> {
+        self.session
+            .as_ref()
+            .filter(|s| self.owner.ptr_eq(&Arc::downgrade(owner)) && s.is_active())
+    }
+
+    fn matches(&self, mount: &NotificationMount) -> bool {
+        self.owner.strong_count() > 0
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.ptr_eq(&Arc::downgrade(&mount.0)))
+    }
+}
+
+impl<T> NotificationMailbox<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(Mount {
+                monitor: false,
+                owner: Weak::new(),
+                pending: None,
+                session: None,
+            }),
+        }
+    }
+
+    pub fn monitoring(&self) -> bool {
+        self.state.lock().unwrap().monitor
+    }
+
+    pub fn set_monitoring(&self, monitor: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.monitor != monitor {
+            state.monitor = monitor;
+            state.retire();
+        }
+    }
+
+    pub fn retire(&self, owner: &Arc<T>) {
+        let mut state = self.state.lock().unwrap();
+        if state.owner.ptr_eq(&Arc::downgrade(owner)) {
+            state.retire();
+        }
+    }
+
+    async fn reserve(&self, owner: &Arc<T>) -> Option<(NotificationMount, bool)> {
+        let mount = NotificationMount(Arc::new(()));
+        let (old, monitor) = {
+            let mut state = self.state.lock().unwrap();
+            if state.current(owner).is_some()
+                || state.owner.ptr_eq(&Arc::downgrade(owner))
+                    && state.pending.as_ref().and_then(Weak::upgrade).is_some()
+            {
+                return None;
+            }
+            state.retire();
+            state.owner = Arc::downgrade(owner);
+            state.pending = Some(Arc::downgrade(&mount.0));
+            (state.session.take(), state.monitor)
+        };
+        if let Some(old) = old {
+            old.shutdown().await;
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .matches(&mount)
+            .then_some((mount, monitor))
+    }
+
+    pub async fn probe(&self, owner: &Arc<T>) -> Option<(Desktop, NotificationMount)> {
+        let (mount, monitor) = self.reserve(owner).await?;
+        let desktop = Desktop::probe(monitor).await;
+        self.state
+            .lock()
+            .unwrap()
+            .matches(&mount)
+            .then_some((desktop, mount))
+    }
+
+    pub fn attach(&self, mount: NotificationMount, session: NotificationSession) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.matches(&mount) || !session.is_active() {
+            return false;
+        }
+        state.pending = None;
+        state.session = Some(session);
+        true
+    }
+
+    pub fn read(&self, owner: &Arc<T>) -> Option<(Counter, Vec<Command>)> {
+        let state = self.state.lock().unwrap();
+        let session = state.current(owner)?;
+        let commands = session.lease.mailbox.drain();
+        session
+            .is_active()
+            .then_some((session.user_session, commands))
+    }
+
+    pub fn submit(&self, owner: &Arc<T>, event: Event) -> io::Result<()> {
+        let state = self.state.lock().unwrap();
+        state.current(owner).ok_or_else(denied)?.submit(event)
+    }
+}
+
+impl<T> Default for NotificationMailbox<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1633,10 +1923,21 @@ impl Drop for NotificationSession {
 mod tests {
     use super::*;
 
+    fn ordinary() -> NotificationOrigin {
+        NotificationOrigin {
+            source: Some(NotificationSourceKind::Ordinary),
+            ongoing: Some(false),
+            foreground_service: Some(false),
+            clearable: Some(true),
+            private_or_hidden: Some(false),
+        }
+    }
+
     #[test]
     fn bounded_method_roundtrip_and_rejected_frames() {
         let mut b = Body::strings(&["org.example.chat", "42"]);
         b.array(8, |b| {
+            b.entry("category", "message");
             b.entry("title", "问候");
             b.entry("body", "<demo>");
         });
@@ -1655,7 +1956,7 @@ mod tests {
         let mut r = msg.reader("ssa{sv}").unwrap();
         let app = r.string().unwrap();
         assert_eq!(r.string().unwrap(), "42");
-        let post = portal_post(app, &mut r).unwrap();
+        let post = portal_post(app, &mut r, ordinary()).unwrap();
         assert_eq!(post.title.as_deref(), Some("问候"));
         assert_eq!(post.preview.as_deref(), Some("<demo>"));
         assert_eq!(escape("<a&\"'>"), "&lt;a&amp;&quot;&apos;&gt;");
@@ -1689,18 +1990,19 @@ mod tests {
         copies
     }
 
-    #[tokio::test]
-    async fn notify_reuses_server_id_and_withdraw_closes_it() {
-        fn endpoint(stream: UnixStream) -> Bus {
-            Bus {
-                stream,
-                unique: ":1.31".into(),
-                serial: 0,
-                frame: vec![0; 16],
-                filled: 0,
-                pending: VecDeque::new(),
-            }
+    fn endpoint(stream: UnixStream) -> Bus {
+        Bus {
+            stream,
+            unique: ":1.31".into(),
+            serial: 0,
+            frame: vec![0; 16],
+            filled: 0,
+            pending: VecDeque::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn notify_reuses_server_id_and_closes_even_a_late_creation_on_retirement() {
         let (client, server) = UnixStream::pair().unwrap();
         let mut service = endpoint(server);
         let mut popup = Popup {
@@ -1714,15 +2016,26 @@ mod tests {
             body: true,
             pending_create: None,
         };
+        let inflight = Notify::new();
+        let retired = Notify::new();
         let desktop = async {
             popup.show(key(), Counter(1), true, 5000).await.unwrap();
             popup.show(key(), Counter(2), false, 4000).await.unwrap();
             assert_eq!(popup.copies.ids[&key()].number, 42);
             popup.close(key()).await.unwrap();
             assert!(popup.copies.ids.is_empty());
+
+            tokio::select! {
+                _ = inflight.notified() => {}
+                _ = popup.show(key(), Counter(3), true, 5000) => panic!("early reply"),
+            }
+            assert_eq!(popup.pending_create, Some(key()));
+            retired.notify_one();
+            popup.clear().await;
+            assert!(popup.pending_create.is_none() && popup.copies.ids.is_empty());
         };
         let peer = async {
-            for serial in 1..=3 {
+            for serial in 1..=4 {
                 let msg = service.next().await.unwrap();
                 let mut reply = Body(vec![b'l', 2, 0, 1]);
                 let notify = serial != 3;
@@ -1748,7 +2061,7 @@ mod tests {
                     assert_eq!(msg.member, "Notify");
                     let mut r = msg.reader("susssasa{sv}i").unwrap();
                     assert_eq!(r.string().unwrap(), "MioCube");
-                    assert_eq!(r.uint().unwrap(), if serial == 1 { 0 } else { 42 });
+                    assert_eq!(r.uint().unwrap(), if serial == 2 { 42 } else { 0 });
                     assert_eq!(r.string().unwrap(), "");
                     assert_eq!(r.string().unwrap(), "MioCube");
                     assert_eq!(r.string().unwrap(), "收到一条通知");
@@ -1762,13 +2075,22 @@ mod tests {
                     assert_eq!(hints.string().unwrap(), "x-miocube-origin");
                     assert_eq!(hints.signature().unwrap(), "s");
                     assert_eq!(hints.string().unwrap().len(), 32);
-                    reply.uint(42);
+                    if serial == 4 {
+                        inflight.notify_one();
+                        retired.notified().await;
+                        reply.uint(73);
+                    } else {
+                        reply.uint(42);
+                    }
                 } else {
                     assert_eq!(msg.member, "CloseNotification");
                     assert_eq!(msg.reader("u").unwrap().uint().unwrap(), 42);
                 }
                 service.stream.write_all(&reply.0).await.unwrap();
             }
+            let close = service.next().await.unwrap();
+            assert_eq!(close.member, "CloseNotification");
+            assert_eq!(close.reader("u").unwrap().uint().unwrap(), 73);
         };
         timeout(DEADLINE, async {
             tokio::join!(desktop, peer);
@@ -1833,7 +2155,22 @@ mod tests {
         assert!(original("org.chat", "fresh", Some(&copies)));
         let mut b = Body::default();
         b.array(8, |b| b.entry("title", "new"));
-        let post = portal_post("org.chat", &mut Read::new(&b.0)).unwrap();
+        assert!(portal_post("org.chat", &mut Read::new(&b.0), ordinary()).is_err());
+        let mut b = Body::default();
+        b.array(8, |b| {
+            b.entry("title", "new");
+            b.entry("category", "im.received");
+        });
+        let parse = |origin| portal_post("org.chat", &mut Read::new(&b.0), origin);
+        assert!(parse(portal_origin()).is_err());
+        assert!(
+            parse(NotificationOrigin {
+                source: Some(NotificationSourceKind::Mirror),
+                ..ordinary()
+            })
+            .is_err()
+        );
+        let post = parse(ordinary()).unwrap();
         let mut src = Sources::default();
         let key = ("org.chat".to_owned(), "fresh".to_owned());
         let session = Counter(4);
@@ -1849,7 +2186,12 @@ mod tests {
                 ..
             })
         ));
-        let filtered = src.post(key.clone(), session, None).unwrap();
+        let private = parse(NotificationOrigin {
+            private_or_hidden: Some(true),
+            ..ordinary()
+        });
+        assert!(private.is_err());
+        let filtered = src.post(key.clone(), session, private.ok()).unwrap();
         assert!(matches!(
             filtered,
             Some(Event::Post {
@@ -1885,6 +2227,166 @@ mod tests {
         ));
     }
 
+    fn show(peer: NodeId, id: u8) -> Command {
+        use miocube_types::notifications::{NotificationCardDto, NotificationFeedItemDto};
+        Command::Show {
+            user_session: Counter(1),
+            popup: true,
+            item: NotificationFeedItemDto {
+                origin_device_id: peer,
+                epoch: key().1,
+                remaining_ms: 5000,
+                action_remaining_ms: 0,
+                card: NotificationCardDto {
+                    item_id: NotificationId([id; 16]),
+                    revision: Counter(1),
+                    app_name: "App".into(),
+                    title: None,
+                    preview: None,
+                    actions: vec![],
+                },
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_name_choice_filters_both_presentations_only_for_its_origin() {
+        let drawer = Drawer::default();
+        let other = NodeId::from_bytes([7; 32]);
+        let mut preferences = NotificationPreferencesDto {
+            enabled: true,
+            ..Default::default()
+        };
+        drawer.update(key().0, &preferences).unwrap();
+        drawer.update(other, &preferences).unwrap();
+        drawer.push(show(key().0, 1)).unwrap();
+        preferences.hidden_app_names.push("App".into());
+        drawer.update(key().0, &preferences).unwrap();
+        assert!(matches!(drawer.pop(), Some(Command::Hide { .. })));
+        let (client, _server) = UnixStream::pair().unwrap();
+        let mut popup = Popup {
+            bus: endpoint(client),
+            copies: Copies::default(),
+            portal: false,
+            actions: true,
+            body: true,
+            pending_create: None,
+        };
+        for id in [1, 2] {
+            let hidden = drawer.presentation(show(key().0, id));
+            assert!(matches!(hidden, Command::Hide { .. }));
+            popup.handle(&hidden).await.unwrap();
+        }
+        assert_eq!(popup.bus.serial, 0);
+        assert_eq!(drawer.presentation(show(other, 1)), show(other, 1));
+    }
+
+    #[tokio::test]
+    async fn mailbox_fences_rebinds_and_clears_while_the_drawer_sleeps() {
+        use crate::native_client::NativeClient;
+        use crate::resources::{ResourceConfig, ResourceTable};
+        static DESKTOP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let temp = tempfile::tempdir().unwrap();
+        let client = NativeClient::create_with_resources(
+            temp.path().join("node"),
+            std::net::Ipv4Addr::LOCALHOST,
+            ResourceConfig::with_defaults(ResourceTable {
+                revision: 2,
+                resources: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let mailbox = NotificationMailbox::new();
+        let owner = Arc::new(());
+        let other = Arc::new(());
+        for local in [true, false] {
+            let (mount, _) = mailbox.reserve(&owner).await.unwrap();
+            let (stream, mut login_peer) = UnixStream::pair().unwrap();
+            let login = Login {
+                bus: endpoint(stream),
+                path: "/session".into(),
+                pid: 1,
+                uid: 1001,
+            };
+            let desktop = Desktop::unavailable();
+            let (lost, _popup) = mpsc::channel(1);
+            let (events, incoming) = mpsc::channel(1);
+            let (out, commands) = mpsc::channel(1);
+            let (transport, bridge) = if local {
+                let (lease, bridge) =
+                    Attachment::new(client.notifications(), desktop.capabilities());
+                (
+                    Transport::Local(lease, DESKTOP.try_acquire().unwrap()),
+                    bridge,
+                )
+            } else {
+                (
+                    Transport::Remote(lost),
+                    NotificationBridgeHandle {
+                        user_session: Counter(1),
+                        events,
+                        commands,
+                    },
+                )
+            };
+            let user_session = bridge.user_session;
+            let stop = CancellationToken::new();
+            let session = desktop
+                .start(login, bridge, transport, stop.clone())
+                .unwrap();
+            let drawer = session.lease.mailbox.clone();
+            assert!(mailbox.attach(mount, session));
+            assert!(mailbox.reserve(&owner).await.is_none());
+            assert!(mailbox.read(&other).is_none());
+            mailbox.retire(&other);
+            assert!(!stop.is_cancelled());
+            mailbox
+                .submit(
+                    &owner,
+                    Event::Preferences {
+                        user_session,
+                        peer: key().0,
+                        direction: NotificationDirection::Receive,
+                        preferences: NotificationPreferencesDto {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .unwrap();
+            if local {
+                let mut command = show(key().0, 1);
+                if let Command::Show {
+                    user_session: user, ..
+                } = &mut command
+                {
+                    *user = user_session;
+                }
+                drawer.push(command).unwrap();
+            } else {
+                out.send(show(key().0, 1)).await.unwrap();
+            }
+            timeout(DEADLINE, drawer.ready.notified()).await.unwrap();
+            if local {
+                let mut lock = Body::default().method(1, ":1.31", "/session", SESSION, "Lock", "");
+                lock[1] = 4;
+                login_peer.write_all(&lock).await.unwrap();
+            } else {
+                drop(incoming);
+            }
+            timeout(DEADLINE, stop.cancelled()).await.unwrap();
+            assert!(mailbox.read(&owner).is_none());
+            let (stale, _) = mailbox.reserve(&other).await.unwrap();
+            assert!(drawer.pop().is_none());
+            assert_eq!(DESKTOP.available_permits(), 1);
+            mailbox.set_monitoring(true);
+            mailbox.set_monitoring(false);
+            assert!(!mailbox.state.lock().unwrap().matches(&stale));
+        }
+        client.close().await.unwrap();
+    }
+
     #[test]
     fn no_login_and_no_session_bus_are_distinct() {
         let status = Desktop::unavailable().status();
@@ -1900,10 +2402,20 @@ mod tests {
         assert_eq!(drawer.popup, Capability::Unsupported);
         let display = Capabilities {
             popup: true,
-            capture: false,
+            capture: true,
         }
         .status();
         assert_eq!(display.capture, Capability::Unsupported);
+        let mut claim = Event::Preferences {
+            user_session: Counter(1),
+            peer: key().0,
+            direction: NotificationDirection::Provide,
+            preferences: NotificationPreferencesDto {
+                enabled: true,
+                ..Default::default()
+            },
+        };
+        assert!(validate_event(&mut claim, Counter(1), true).is_err());
         assert_eq!(
             session_socket(1001, None).unwrap(),
             Path::new("/run/user/1001/bus")

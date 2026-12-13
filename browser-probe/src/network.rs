@@ -70,6 +70,8 @@ type Records = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 #[wasm_bindgen(module = "/src/storage.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = createNodeOwner)]
+    fn create_node_owner(node: JsValue) -> JsValue;
     #[wasm_bindgen(catch, js_name = acquireNode)]
     async fn acquire_node() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = releaseNode)]
@@ -157,6 +159,9 @@ impl Drop for Lease {
 /// appends originals; authorization and secret retain their distinct commits.
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedNode {
+    // Opaque origin of a detached edit. Only the gate owns the CAS token.
+    #[serde(skip)]
+    revision: Arc<()>,
     version: u8,
     key: [u8; 32],
     invitation: Option<Vec<u8>>,
@@ -166,6 +171,8 @@ struct SavedNode {
     admission_history: Option<crate::admission_history_wire::HistoryCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rotation_history: Option<crate::admission_history_wire::HistoryCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decision_pages: Vec<crate::admission_history_wire::HistoryCheckpoint>,
     authorization: Option<Hash>,
     generation: u64,
     secret: Option<[u8; 32]>,
@@ -182,11 +189,7 @@ struct SavedNode {
     pending: Records,
     #[serde(default)]
     precode: Option<[u8; 32]>,
-    #[serde(default)]
-    codes: Vec<admission::Code>,
-    #[serde(default)]
-    approvals: Vec<admission::Approval>,
-    completion_receipts: Vec<crate::node_control_backup::CompletionReceipt>,
+    admission: crate::node_control_backup::AdmissionLedger,
     #[serde(default)]
     creator_seed: Option<[u8; 32]>,
     #[serde(default)]
@@ -219,8 +222,6 @@ struct SavedNode {
     restored: Option<crate::node_backup::RestoredNode>,
     #[serde(default)]
     portable_settings: Option<crate::node_backup::PortableSettings>,
-    #[serde(default)]
-    material_generations: Vec<crate::node_control_backup::MaterialGeneration>,
     #[serde(default)]
     native_rotation: crate::node_control_backup::NativeRotationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +262,7 @@ impl Invitation {
 impl SavedNode {
     fn fresh(key: [u8; 32]) -> Self {
         Self {
+            revision: Arc::new(()),
             version: 1,
             key,
             invitation: None,
@@ -268,6 +270,7 @@ impl SavedNode {
             records: AppliedHistory::default(),
             admission_history: None,
             rotation_history: None,
+            decision_pages: Vec::new(),
             authorization: None,
             generation: 0,
             secret: None,
@@ -275,9 +278,7 @@ impl SavedNode {
             resources: None,
             pending: Vec::new(),
             precode: None,
-            codes: Vec::new(),
-            approvals: Vec::new(),
-            completion_receipts: Vec::new(),
+            admission: Default::default(),
             creator_seed: None,
             recovery_exported: false,
             recovery_saved: false,
@@ -294,7 +295,6 @@ impl SavedNode {
             replacement_source: None,
             restored: None,
             portable_settings: None,
-            material_generations: Vec::new(),
             native_rotation: Default::default(),
             rotation: None,
             migration: None,
@@ -446,11 +446,7 @@ impl SavedNode {
             let mut next = self.clone();
             next.records = records.into();
             next.records.remember_verified(anchor, verified);
-            if next.pending.is_empty() {
-                Ok(next)
-            } else {
-                next.merge_records(Vec::new())
-            }
+            next.settle_pending()
         } else {
             self.merge_records(records)
         }
@@ -533,10 +529,17 @@ impl SavedNode {
         })
     }
 
-    fn pending_admission_receipt(&self) -> Result<String, JsValue> {
+    fn queue_admission_receipt(&mut self) -> Result<AdmissionReceipt, JsValue> {
         let receipt = self.admission_receipt()?;
-        serde_json::to_string(&(hex::encode(receipt.encode()), self.invitation()?.contact))
-            .map_err(error)
+        let contact = self.invitation()?.contact;
+        let address = match &self.complete_invitation {
+            Some(full) if full.contact() == contact => full.address().clone(),
+            _ => self.service_address_for(contact)?,
+        };
+        self.admission
+            .register_receipt(receipt, address)
+            .map_err(error)?;
+        Ok(receipt)
     }
 
     fn manual_retry_stopped(&self) -> bool {
@@ -953,10 +956,14 @@ pub struct BrowserNetwork {
     gate: BrowserGate,
     lease: Option<Lease>,
     saved: SavedNode,
-    committed: Arc<str>,
     delivery: Option<Delivery>,
     management: Option<management::Session>,
     pairing: Option<crate::invitation_pairing::PairingInfo>,
+    pairing_delivery: Option<(
+        iroh_base::EndpointId,
+        crate::invitation_pairing::PairingDelivery,
+    )>,
+    recovery_delivery: std::cell::RefCell<Option<onboarding::RecoveryDelivery>>,
 }
 
 enum Startup {
@@ -1041,7 +1048,7 @@ impl BrowserNetwork {
         let relay_map = RelayMode::custom(relays).relay_map();
         let gate = BrowserGate::with_runtime(
             &saved,
-            committed.clone(),
+            committed,
             lease.0,
             rtc_capability.clone(),
             member_data_transport.clone(),
@@ -1234,10 +1241,11 @@ impl BrowserNetwork {
             gate,
             lease: Some(lease),
             saved,
-            committed,
             delivery: None,
             management: None,
             pairing: None,
+            pairing_delivery: None,
+            recovery_delivery: Default::default(),
         };
         if pairing_receiver {
             let (address, bootstrap) = network.contact();
@@ -1245,9 +1253,7 @@ impl BrowserNetwork {
                 address, bootstrap,
             ));
         }
-        network
-            .admission
-            .start_receipts(&network, network.lease.as_ref().unwrap().0);
+        network.admission.start_receipts(&network);
         network.services.start_member_sync(&network);
         network.standby = member_standby::Runtime::start(&network, standby_policy);
         network
@@ -1261,6 +1267,11 @@ impl BrowserNetwork {
 
 #[wasm_bindgen]
 impl BrowserNetwork {
+    /// Bind one JS SDK handle. The owner drains borrows before close/free.
+    pub fn node_owner(node: JsValue) -> JsValue {
+        create_node_owner(node)
+    }
+
     pub fn id(&self) -> String {
         self.endpoint.id().to_string()
     }
@@ -1292,8 +1303,7 @@ impl BrowserNetwork {
                 let key = SigningKey::from_bytes(&saved.key);
                 saved.device_naming.set_alias(&key, &alias).map_err(error)
             })
-            .await?;
-        self.refresh_service_snapshot().await
+            .await
     }
 
     /// The promise owns its subscription, leaving the node available for other
@@ -1321,6 +1331,8 @@ impl BrowserNetwork {
 
     /// An interruptible shared read. A queued exclusive edit can preempt an
     /// idle receive; once consumed the record must be delivered or rejected.
+    /// Use the attachment's complete UTF-8-decoded `output` tail for display,
+    /// not a UTF-16 slice of the raw message bytes.
     pub async fn terminal_output(
         &self,
         wait: &TerminalWait,
@@ -1502,7 +1514,8 @@ impl BrowserNetwork {
     }
 
     pub async fn complete_admission(&mut self) -> Result<String, JsValue> {
-        self.gate.service_snapshot()?.admissions_open()?;
+        self.refresh_service_snapshot().await?;
+        self.saved.admissions_open()?;
         let delivery = self.delivery.take().ok_or_else(rejected)?;
         let remaining = delivery
             .deadline
@@ -1526,14 +1539,10 @@ impl BrowserNetwork {
             admission::receive_material(&delivery.exchange, || self.material_event("AUTH-sent")),
         )
         .await?;
-        let next = self.saved.with_admission_secret(material)?;
+        let mut next = self.saved.with_admission_secret(material)?;
         self.material_event("secret-received-generation-verified");
-        let receipt = next.admission_receipt()?;
-        let lease = self.lease.as_ref().ok_or_else(rejected)?.0;
-        let pending = next.pending_admission_receipt()?;
-        // IndexedDB writes that have started can commit after their Rust future
-        // is dropped. Await installation before returning a network timeout.
-        self.commit_node(next, Some(&pending)).await?;
+        let receipt = next.queue_admission_receipt()?;
+        self.commit(next).await?;
         self.material_event("secret-committed");
         let received = async {
             admission::network_until(
@@ -1543,7 +1552,7 @@ impl BrowserNetwork {
                 }),
             )
             .await?;
-            admission::settle_receipt(&self.gate, lease, receipt).await
+            admission::settle_receipt(&self.gate, receipt).await
         }
         .await;
         if received.is_err() {
@@ -1582,6 +1591,8 @@ impl BrowserNetwork {
     /// a membership Remove, and successful saved admission survives restart.
     pub async fn close(&mut self) {
         self.observation_stop.cancel();
+        self.pairing_delivery.take();
+        self.recovery_delivery.borrow_mut().take();
         self.standby.cancel();
         self.forwarding.close().await;
         self.stop_runtime().await;

@@ -16,6 +16,7 @@ import org.json.JSONObject
 /** Clipboard access and listener ownership are confined to the main looper. */
 internal object AndroidClipboardBridge {
     private const val TAG = "MioCubeClipboard"
+    private const val STREAM_PASTE = "org.miocube.onboarding.STREAM_PASTE"
     private const val REMOTE_CLIP = "org.miocube.onboarding.REMOTE_CLIP"
     private const val LOCAL_ONLY_SECRET = "org.miocube.onboarding.LOCAL_ONLY_SECRET"
     private const val WRITE_ID = "org.miocube.onboarding.CLIP_WRITE_ID"
@@ -48,6 +49,7 @@ internal object AndroidClipboardBridge {
         val localSecret: Boolean,
         val sensitive: Boolean,
         val remote: Boolean,
+        val streamPaste: Boolean,
         val writeId: String?,
         val items: List<Int>,
         val textDigest: List<Byte>?,
@@ -131,6 +133,7 @@ internal object AndroidClipboardBridge {
         val local = snapshot(current)
         if (NativeAndroidBridge.focusedActivity() !== activity) return deferred()
         if (!NativeAndroidBridge.canUseClipboard(generation)) return failed("inactive_session")
+        if (local.getString("state") == "unreadable") return deferred()
         val matches = if (expectedItemId == null) {
             local.getString("state") == "empty"
         } else {
@@ -139,11 +142,11 @@ internal object AndroidClipboardBridge {
         if (!matches) return state("skipped_local_changed").put("current", local).toString()
         val itemId = "mio:${UUID.randomUUID()}"
         return try {
-            current.clipboard.setPrimaryClip(markedClip(text, itemId, secret = false))
+            current.clipboard.setPrimaryClip(markedClip(text, itemId, Origin.Relay))
             unobservedRemoteWrite = itemId
             state("written").put("item_id", itemId).toString()
-        } catch (_: SecurityException) {
-            failed("security_exception")
+        } catch (_: RuntimeException) {
+            failed("system_write_failed")
         }
     }
 
@@ -154,7 +157,7 @@ internal object AndroidClipboardBridge {
         val clipboard = activity.getSystemService(ClipboardManager::class.java) ?: return false
         return try {
             registration?.pending = null
-            clipboard.setPrimaryClip(markedClip(text, UUID.randomUUID().toString(), secret = true))
+            clipboard.setPrimaryClip(markedClip(text, UUID.randomUUID().toString(), Origin.Secret))
             unobservedRemoteWrite = null
             true
         } catch (_: SecurityException) {
@@ -163,14 +166,25 @@ internal object AndroidClipboardBridge {
         }
     }
 
-    private fun markedClip(text: String, itemId: String, secret: Boolean): ClipData =
+    private enum class Origin { Relay, Secret, Stream }
+
+    // Called on the injector worker. Only the immutable system clip crosses
+    // threads; registration and observation stay on the main looper.
+    fun writeStreamPaste(clipboard: ClipboardManager, text: String) {
+        clipboard.setPrimaryClip(markedClip(text, UUID.randomUUID().toString(), Origin.Stream))
+    }
+
+    private fun markedClip(text: String, itemId: String, origin: Origin): ClipData =
         ClipData.newPlainText("MioCube", text).apply {
             description.extras = PersistableBundle().apply {
                 putString(WRITE_ID, itemId)
-                if (secret) {
+                if (origin == Origin.Secret) {
                     putBoolean(SENSITIVE, true)
                     if (Build.VERSION.SDK_INT >= 33) putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                     putBoolean(LOCAL_ONLY_SECRET, true)
+                } else if (origin == Origin.Stream) {
+                    putBoolean(STREAM_PASTE, true)
+                    putBoolean(SENSITIVE, true)
                 } else {
                     putBoolean(REMOTE_CLIP, true)
                 }
@@ -192,7 +206,7 @@ internal object AndroidClipboardBridge {
             // contents just to observe an ID or confirm a remote write.
             val flags = metadata?.extras
             val metadataOnly = metadata?.sensitive() == true || flags?.getBoolean(LOCAL_ONLY_SECRET) == true ||
-                flags?.getBoolean(REMOTE_CLIP) == true
+                flags?.getBoolean(REMOTE_CLIP) == true || flags?.getBoolean(STREAM_PASTE) == true
             clip = if (metadataOnly) null else current.clipboard.primaryClip
             if (!metadataOnly && metadata != null && clip == null) return unreadable("clip_data_unavailable")
         } catch (_: SecurityException) {
@@ -210,9 +224,10 @@ internal object AndroidClipboardBridge {
         val extras = description.extras
         val localSecret = extras?.getBoolean(LOCAL_ONLY_SECRET) == true
         val sensitive = description.sensitive()
+        val streamPaste = extras?.getBoolean(STREAM_PASTE) == true
         val remote = extras?.getBoolean(REMOTE_CLIP) == true
         val mimeTypes = List(description.mimeTypeCount) { description.getMimeType(it) }
-        val items = if (clip != null && !localSecret && !sensitive && !remote) {
+        val items = if (clip != null && !localSecret && !sensitive && !remote && !streamPaste) {
             List(clip.itemCount) {
                 val item = clip.getItemAt(it)
                 (if (item.uri != null) 1 else 0) or (if (item.intent != null) 2 else 0) or
@@ -235,7 +250,7 @@ internal object AndroidClipboardBridge {
         val oversized = plainText != null && plainText.length > MAX_TEXT_BYTES
         val bytes = plainText?.takeUnless { oversized }?.toByteArray(Charsets.UTF_8)
         val fingerprint = Fingerprint(
-            description.timestamp, mimeTypes, localSecret, sensitive, remote,
+            description.timestamp, mimeTypes, localSecret, sensitive, remote, streamPaste,
             extras?.getString(WRITE_ID), items,
             bytes?.let { MessageDigest.getInstance("SHA-256").digest(it).toList() },
         )
@@ -244,6 +259,7 @@ internal object AndroidClipboardBridge {
         val itemId = observe(fingerprint, classification, fromListener, current.observedClip)
         current.observedClip = true
         return when {
+            streamPaste -> nonRelayable(itemId, "sensitive")
             localSecret -> nonRelayable(itemId, "local_secret")
             sensitive -> nonRelayable(itemId, "sensitive")
             remote -> state("mio_cube_owned").put("item_id", itemId)

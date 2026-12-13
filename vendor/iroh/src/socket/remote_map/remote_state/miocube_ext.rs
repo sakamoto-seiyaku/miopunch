@@ -3240,6 +3240,18 @@ impl RemoteStateActor {
             let selected_for_conn = routing.selected;
             let handoff = routing.handoff(conn_state);
             let mut activated = false;
+            // Closed paths stay registered until QUIC reports abandonment.
+            // A suspect path must not justify closing the last healthy IP path.
+            let mut remaining_ip_paths = 0usize;
+            let mut healthy_ip_paths = 0usize;
+            for (id, binding) in &conn_state.paths {
+                if binding.is_ip() && !conn_state.forbids(binding) && conn.path(*id).is_some() {
+                    remaining_ip_paths += 1;
+                    if !conn_state.suspect_paths.contains_key(id) {
+                        healthy_ip_paths += 1;
+                    }
+                }
+            }
             for (path_id, path_fourtuple) in conn_state.paths.iter() {
                 let Some(path) = conn.path(*path_id) else {
                     continue;
@@ -3268,8 +3280,10 @@ impl RemoteStateActor {
                 // paths and idle secondary direct custom (TCP) paths after the
                 // standby recycle grace period are closed by the client only, to
                 // avoid the client and server racing to abandon the last path.
+                let healthy = !conn_state.suspect_paths.contains_key(path_id);
                 let close_secondary_ip = path_fourtuple.is_ip()
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1;
+                    && remaining_ip_paths > 1
+                    && (!healthy || healthy_ip_paths > 1);
                 let close_idle_direct_custom =
                     routing.should_recycle_direct_custom(conn_state, path_fourtuple);
                 if conn.side().is_client()
@@ -3308,10 +3322,14 @@ impl RemoteStateActor {
                         Err(noq_proto::ClosePathError::LastOpenPath) => {
                             error!("could not close last open path");
                         }
-                        Err(noq_proto::ClosePathError::ClosedPath) => {
-                            // We already closed this.
+                        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
+                            if close_secondary_ip {
+                                remaining_ip_paths -= 1;
+                                if healthy {
+                                    healthy_ip_paths -= 1;
+                                }
+                            }
                         }
-                        Ok(()) => {}
                     }
                     continue;
                 }

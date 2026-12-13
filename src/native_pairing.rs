@@ -148,7 +148,7 @@ impl NativePairing {
                                             }
                                         }
                                         #[cfg(test)]
-                                        test_delivery::before_ack(local).await;
+                                        test_delivery::before_ack(local).await?;
                                         let invitation = delivery.invitation.clone();
                                         delivery.acknowledge().await?;
                                         acknowledge.send_replace(Some(invitation));
@@ -390,13 +390,18 @@ pub(crate) mod test_delivery {
     type Barrier = oneshot::Sender<oneshot::Sender<()>>;
     static BARRIERS: Mutex<BTreeMap<iroh::EndpointId, Barrier>> = Mutex::new(BTreeMap::new());
 
-    pub(super) async fn before_ack(session: iroh::EndpointId) {
+    tokio::task_local! {
+        pub(crate) static EXTRA_HINT: std::net::SocketAddr;
+    }
+
+    pub(super) async fn before_ack(session: iroh::EndpointId) -> io::Result<()> {
         let barrier = BARRIERS.lock().unwrap().remove(&session);
         if let Some(barrier) = barrier {
             let (resume, wait) = oneshot::channel();
             let _ = barrier.send(resume);
-            let _ = wait.await;
+            wait.await.map_err(|_| io::ErrorKind::TimedOut)?;
         }
+        Ok(())
     }
 
     pub(crate) async fn issuer(path: &Path) -> Result<NativeClient, ClientError> {
@@ -427,8 +432,7 @@ pub(crate) mod test_delivery {
             let session = info.session_id();
             BARRIERS.lock().unwrap().insert(session, notify);
             let issuer = issuer.clone();
-            let mut delivery =
-                tokio::spawn(async move { issuer.deliver_invitation(&info, &invitation).await });
+            let mut delivery = tokio::spawn(async move { issuer.deliver_pairing(&info).await });
             let resume = tokio::select! {
                 resume = published => resume?,
                 result = &mut delivery => {
@@ -447,6 +451,11 @@ pub(crate) mod test_delivery {
                 resume,
                 delivery,
             })
+        }
+
+        pub(super) async fn lose_ack(self) {
+            drop(self.resume);
+            assert!(self.delivery.await.unwrap().is_err(), "unexpected SAVE");
         }
 
         pub async fn cancelled(self) {
@@ -553,6 +562,57 @@ mod tests {
             .unwrap();
         let exported = PairingInfo::decode(info.text().unwrap().as_bytes()).unwrap();
         assert_eq!(exported.address(), &expected);
+    }
+
+    #[tokio::test]
+    async fn lost_save_replays_published_bytes_after_the_issuer_gains_a_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("receiver");
+        let issuer = Arc::new(
+            test_delivery::issuer(&dir.path().join("issuer"))
+                .await
+                .unwrap(),
+        );
+        let receiver = NativePairing::start(
+            &target,
+            Ipv4Addr::LOCALHOST,
+            test_delivery::local_resources(),
+        )
+        .await
+        .unwrap();
+        let info = receiver.information_snapshot().unwrap();
+        let blocked = test_delivery::BlockedDelivery::publish(&issuer, &info.text().unwrap())
+            .await
+            .unwrap();
+        let saved = std::fs::read(target.join("client.invitation")).unwrap();
+        blocked.lose_ack().await;
+        assert!(!receiver.received().await);
+
+        let refreshed = receiver.information_snapshot().unwrap();
+        assert_eq!(refreshed.session_id(), info.session_id());
+        test_delivery::EXTRA_HINT
+            .scope("192.0.2.1:4444".parse().unwrap(), async {
+                let fresh = issuer.invitation().await.unwrap().encode().unwrap();
+                assert_ne!(fresh, saved);
+                issuer.deliver_pairing(&refreshed).await.unwrap();
+            })
+            .await;
+        let receipt = tokio::time::timeout(Duration::from_secs(5), receiver.completion())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(receipt.matches(&receiver));
+        assert_eq!(
+            receiver.invitation().await.unwrap().encode().unwrap(),
+            saved
+        );
+        assert_eq!(
+            std::fs::read(target.join("client.invitation")).unwrap(),
+            saved
+        );
+        assert!(!issuer.retire_pairing_delivery(info.session_id()));
+        assert_eq!(receiver.close().await.unwrap(), PairingProfile::Saved);
+        Arc::into_inner(issuer).unwrap().close().await.unwrap();
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FileTaskStatusDto, GuestPhase, MemberLinksDto, MemberPingDto, MemberRoleDto,
+    FileTaskStatusDto, GuestPhase, MemberLinksDto, MemberPingDto, MemberRoleDto, NodeRunId,
     RecoveryExportOrigin, RecoveryPassphrase, ServiceJoinRequestDto, ThroughputResultDto,
     ThroughputSampleDto, optional_ula, wipe_rpc_secret,
 };
@@ -13,15 +13,18 @@ use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
     files::{FileError, FileReceipt},
     virtual_network::{
-        SubnetConflictPage, SubnetConflictQuery, SubnetOfferApproval, SubnetRouteViewDto,
-        VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
-        VirtualNetworkStatusDto,
+        SubnetConflictPage, SubnetConflictQuery, SubnetRouteViewDto, VirtualNetworkAclSnapshotDto,
+        VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
     },
 };
 
-/// Inclusive per-file staging limit. The server still reserves aggregate
-/// space and enforces the declared length against the actual byte stream.
-pub const LOCAL_API_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Inclusive limits for disk-backed temporary copies, including each file
+/// inside an OLE selection. Final destinations do not consume this budget.
+pub const MAX_STAGED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PROCESS_STAGED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Declaration preflight only. The host charges actual bytes to SpoolBudget.
+pub const LOCAL_API_MAX_FILE_BYTES: u64 = MAX_STAGED_FILE_BYTES;
 
 pub const fn local_api_file_fits(total_bytes: u64) -> bool {
     total_bytes <= LOCAL_API_MAX_FILE_BYTES
@@ -61,23 +64,34 @@ pub enum LocalApiOfferSelector {
     Bare(String),
 }
 
+/// The same candidate can come from a grouped view or the write-side ledger.
+/// Approval effectiveness does not determine whether an offer was withdrawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubnetOfferCandidate<R> {
+    pub id: DigestId,
+    pub route_id: R,
+    pub provider: VerifyingKeyId,
+    pub withdrawn: bool,
+}
+
 impl LocalApiOfferSelector {
-    /// Resolve against visible (digest, logical ID, provider, approval)
-    /// tuples in the same authoritative view used by the command.
-    pub fn resolve<'a>(
+    /// Resolve visible candidates in the authoritative view used by the command.
+    /// Already resolved ID retries use the exact ledger operation, not a new search.
+    pub fn resolve<R: AsRef<str>>(
         &self,
         provider: Option<VerifyingKeyId>,
-        offers: impl IntoIterator<Item = (DigestId, &'a str, VerifyingKeyId, SubnetOfferApproval)>,
+        offers: impl IntoIterator<Item = SubnetOfferCandidate<R>>,
     ) -> Result<DigestId, LocalApiErrorCode> {
         let (digest, logical) = match self {
             Self::Exact(id) => (Some(*id), None),
             Self::Bare(name) => (name.parse().ok(), Some(name.as_str())),
         };
         let mut matched = None;
-        for (id, route, owner, approval) in offers {
-            if approval == SubnetOfferApproval::Withdrawn
-                || provider.is_some_and(|key| key != owner)
-                || (digest != Some(id) && logical != Some(route))
+        for offer in offers {
+            let id = offer.id;
+            if offer.withdrawn
+                || provider.is_some_and(|key| key != offer.provider)
+                || (digest != Some(id) && logical != Some(offer.route_id.as_ref()))
             {
                 continue;
             }
@@ -218,6 +232,10 @@ pub enum LocalApiRequest {
         task_id: String,
     },
     FileCancel {
+        task_id: String,
+    },
+    /// Explicitly discard a retained send record. Cancel only stops live work.
+    FileAbandon {
         task_id: String,
     },
     FileResume {
@@ -415,6 +433,7 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::FileApprove { .. } => "FileApprove",
             Self::FileReject { .. } => "FileReject",
             Self::FileCancel { .. } => "FileCancel",
+            Self::FileAbandon { .. } => "FileAbandon",
             Self::FileResume { .. } => "FileResume",
             Self::OpenArchive { .. } => "OpenArchive",
             Self::RecoveryCardExport { .. } => "RecoveryCardExport",
@@ -469,12 +488,49 @@ pub type LocalApiSecret = RecoveryPassphrase;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalApiAdminAction {
-    RoleSet { peer: String, role: MemberRoleDto },
-    StrongRemove { peer: String, confirm: bool },
+    RoleSet {
+        peer: String,
+        role: MemberRoleDto,
+    },
+    StrongRemove {
+        peer: String,
+        confirm: bool,
+    },
     CustodyStatus,
     RotationStatus,
     RotationTrigger,
     MigrationStatus,
+    /// Read the durable replacement state, including after a daemon restart.
+    ReplacementStatus,
+    /// The paused source verifies the signed receipt against its own package.
+    FinalizeReplacement {
+        receipt: LocalApiSecret,
+    },
+    AbortReplacement {
+        package_id: DigestId,
+        target_not_activated: bool,
+    },
+}
+
+/// Same-node replacement, never a network departure. Only the qualified
+/// destination can supply a receipt (the complete signed receipt JSON).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalApiReplacementStatus {
+    None,
+    SourcePaused {
+        package_id: DigestId,
+    },
+    TargetQualifying {
+        package_id: DigestId,
+    },
+    TargetReady {
+        package_id: DigestId,
+        receipt: LocalApiSecret,
+    },
+    SourceRetired {
+        package_id: DigestId,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -626,7 +682,11 @@ pub struct GuestDepartureReceipt {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "stream_kind", rename_all = "snake_case")]
 pub enum StreamOpenMeta {
-    Terminal,
+    /// The actual retained workspace, including a host-generated name.
+    /// One-shot commands do not hand off a workspace.
+    Terminal {
+        workspace: Option<String>,
+    },
     /// The live listener, including the port allocated for a port-zero bind.
     Forward {
         entry: LocalApiForwardEntryDto,
@@ -784,6 +844,8 @@ pub enum LocalApiEvent {
     },
     StreamClosed {
         stream_id: u64,
+        /// A failed accept ends a foreground listener with Some(Internal).
+        /// An intentional stop is clean; individual flows never close it.
         error: Option<LocalApiErrorCode>,
         /// Remote process status for completed one-shot terminal commands,
         /// including nonzero exits. Omit for interactive terminals, non-command
@@ -861,6 +923,8 @@ pub enum LocalApiPendingAction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalApiStatusDto {
     pub stage: LocalApiStage,
+    /// Present only while this host owns a live node instance.
+    pub run_id: Option<NodeRunId>,
     /// A live host may still hold an ended or expired invitation.
     pub guest_phase: Option<GuestPhase>,
     pub node_id: Option<NodeId>,
@@ -875,6 +939,36 @@ pub struct LocalApiStatusDto {
     #[serde(default)]
     pub notifications: super::NotificationHostStatus,
     pub pending_actions: Vec<LocalApiPendingAction>,
+}
+
+/// An online observation is not always enough to verify a configured identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalApiNodeIdentity {
+    Unconfigured,
+    Configured(NodeId),
+    /// Preserve Down and compare with a controlled offline read before switch.
+    RequiresOfflineRead,
+}
+
+impl LocalApiStatusDto {
+    /// Host liveness and mode must be checked separately. Only an explicit
+    /// unconfigured response establishes absence of a configured identity.
+    pub fn configuration_identity(&self) -> Result<LocalApiNodeIdentity, LocalApiErrorCode> {
+        use LocalApiNodeIdentity::*;
+        use LocalApiStage as Stage;
+
+        match (self.stage, self.node_id) {
+            (Stage::Starting | Stage::Pairing, _) => Err(LocalApiErrorCode::Busy),
+            (Stage::Unconfigured, None) if self.network_id.is_none() && self.run_id.is_none() => {
+                Ok(Unconfigured)
+            }
+            (Stage::Unconfigured, _) => Err(LocalApiErrorCode::Conflict),
+            (Stage::Down, _) if self.run_id.is_some() => Err(LocalApiErrorCode::Conflict),
+            (Stage::Down, None) => Ok(RequiresOfflineRead),
+            (_, Some(id)) => Ok(Configured(id)),
+            (_, None) => Err(LocalApiErrorCode::Conflict),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -918,9 +1012,36 @@ pub struct LocalApiObservedEndpointDto {
 pub struct LocalApiRelayLatencyDto {
     pub name: String,
     pub url: String,
-    pub rtt_ms: Option<u64>,
-    pub reachable: bool,
+    #[serde(flatten)]
+    pub probe: RelayProbeOutcome,
     pub preferred: bool,
+}
+
+/// Evidence for one origin, shared by all entries for that origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "probe", rename_all = "snake_case")]
+pub enum RelayProbeOutcome {
+    NotProbed,
+    TimedOut,
+    Unreachable,
+    Reachable { rtt_ms: u64 },
+}
+
+impl RelayProbeOutcome {
+    pub fn reachable(self) -> Option<bool> {
+        match self {
+            Self::NotProbed | Self::TimedOut => None,
+            Self::Unreachable => Some(false),
+            Self::Reachable { .. } => Some(true),
+        }
+    }
+
+    pub fn rtt_ms(self) -> Option<u64> {
+        match self {
+            Self::Reachable { rtt_ms } => Some(rtt_ms),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -944,7 +1065,30 @@ pub struct LocalApiServiceAclDto {
 pub struct LocalApiServeEntryDto {
     pub target: String,
     pub label: Option<String>,
+    pub enabled: bool,
+    pub master_enabled: bool,
     pub allowed_peers: Vec<NodeId>,
+}
+
+impl From<super::ServeRuleSummary> for LocalApiServeEntryDto {
+    fn from(rule: super::ServeRuleSummary) -> Self {
+        use super::ServeRuleProtocol::*;
+
+        let address = rule.target.to_string();
+        let label = (rule.name != address).then_some(rule.name);
+        let target = match rule.protocol {
+            Tcp => address,
+            Udp => format!("udp://{address}"),
+            WebTcp => format!("web://{address}"),
+        };
+        Self {
+            target,
+            label,
+            enabled: rule.enabled,
+            master_enabled: rule.master_enabled,
+            allowed_peers: rule.allowed_peers,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -995,6 +1139,9 @@ pub enum LocalApiSourceExit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalApiAdminResult {
+    ReplacementStatus {
+        replacement: LocalApiReplacementStatus,
+    },
     CustodyStatus {
         holder: Option<VerifyingKeyId>,
         holds_genesis: bool,
@@ -1012,6 +1159,126 @@ pub enum LocalApiAdminResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn down_requires_identity_evidence_and_starting_is_not_a_final_state() {
+        use LocalApiNodeIdentity::*;
+
+        let mut status = LocalApiStatusDto {
+            stage: LocalApiStage::Unconfigured,
+            run_id: None,
+            guest_phase: None,
+            node_id: None,
+            network_id: None,
+            host_mode: LocalApiHostMode::WindowsService,
+            access_tier: LocalApiAccessTier::Admin,
+            operator: None,
+            alias: None,
+            active_services: vec![],
+            notifications: Default::default(),
+            pending_actions: vec![],
+        };
+        assert_eq!(status.configuration_identity(), Ok(Unconfigured));
+        status.stage = LocalApiStage::Down;
+        assert_eq!(status.configuration_identity(), Ok(RequiresOfflineRead));
+        let id = NodeId::from_bytes([1; 32]);
+        status.node_id = Some(id);
+        assert_eq!(status.configuration_identity(), Ok(Configured(id)));
+        status.stage = LocalApiStage::Starting;
+        assert_eq!(
+            status.configuration_identity(),
+            Err(LocalApiErrorCode::Busy)
+        );
+        status.stage = LocalApiStage::Running;
+        status.run_id = Some(NodeRunId([2; 16]));
+        assert_eq!(status.configuration_identity(), Ok(Configured(id)));
+        status.node_id = None;
+        assert_eq!(
+            status.configuration_identity(),
+            Err(LocalApiErrorCode::Conflict)
+        );
+    }
+
+    #[test]
+    fn unprobed_and_timed_out_relays_are_not_negative_results() {
+        use RelayProbeOutcome::*;
+
+        for (probe, reachable) in [
+            (NotProbed, None),
+            (TimedOut, None),
+            (Unreachable, Some(false)),
+            (Reachable { rtt_ms: 0 }, Some(true)),
+        ] {
+            let row = LocalApiRelayLatencyDto {
+                name: "test".into(),
+                url: "https://relay.example".into(),
+                probe,
+                preferred: reachable == Some(true),
+            };
+            let json = serde_json::to_value(&row).unwrap();
+            assert_eq!(probe.reachable(), reachable);
+            assert_eq!(json["rtt_ms"].as_u64(), probe.rtt_ms());
+            assert_eq!(
+                serde_json::from_value::<LocalApiRelayLatencyDto>(json).unwrap(),
+                row
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_qualified_target_delivers_a_redacted_receipt() {
+        let package_id = DigestId::from_bytes([4; 32]);
+        let waiting = LocalApiReplacementStatus::TargetQualifying { package_id };
+        let mut json = serde_json::to_value(waiting).unwrap();
+        json["receipt"] = serde_json::json!("signed");
+        assert!(serde_json::from_value::<LocalApiReplacementStatus>(json.clone()).is_err());
+        json["stage"] = serde_json::json!("target_ready");
+        let status: LocalApiReplacementStatus = serde_json::from_value(json).unwrap();
+        assert!(!format!("{status:?}").contains("signed"));
+        let LocalApiReplacementStatus::TargetReady { receipt, .. } = status else {
+            panic!("expected receipt");
+        };
+        let request = LocalApiRequest::AdminAction {
+            action: LocalApiAdminAction::FinalizeReplacement { receipt },
+        };
+        assert!(!format!("{request:?}").contains("signed"));
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["action"]["receipt"],
+            "signed"
+        );
+    }
+
+    #[test]
+    fn listener_failure_and_clean_stop_have_distinct_stream_receipts() {
+        for error in [None, Some(LocalApiErrorCode::Internal)] {
+            let closed = LocalApiEvent::StreamClosed {
+                stream_id: 7,
+                error,
+                exit_code: None,
+            };
+            let json = serde_json::to_value(closed).unwrap();
+            assert!(json.get("exit_code").is_none());
+            assert_eq!(json["error"], serde_json::json!(error));
+        }
+    }
+
+    #[test]
+    fn serve_entry_keeps_both_switches_and_protocol_spelling() {
+        for (enabled, master_enabled) in [(true, false), (false, true)] {
+            let row = LocalApiServeEntryDto::from(super::super::ServeRuleSummary {
+                id: "udp".into(),
+                name: "dns".into(),
+                protocol: super::super::ServeRuleProtocol::Udp,
+                target: "127.0.0.1:53".parse().unwrap(),
+                enabled,
+                master_enabled,
+                allowed_peers: vec![],
+            });
+            assert_eq!(row.target, "udp://127.0.0.1:53");
+            assert_eq!(row.label.as_deref(), Some("dns"));
+            assert_eq!((row.enabled, row.master_enabled), (enabled, master_enabled));
+        }
+    }
 
     #[test]
     fn file_preflight_includes_exactly_256_mib() {
@@ -1050,7 +1317,6 @@ mod tests {
     #[test]
     fn selectors_preserve_ambiguity_provider_scope_and_exact_digests() {
         use LocalApiErrorCode::{AmbiguousPeer, NotFound};
-        use SubnetOfferApproval::{Pending, Withdrawn};
 
         let a = VerifyingKeyId::from_bytes([1; 32]);
         let b = VerifyingKeyId::from_bytes([2; 32]);
@@ -1065,11 +1331,24 @@ mod tests {
         let first = DigestId::from_bytes([3; 32]);
         let other = DigestId::from_bytes([4; 32]);
         let logical = first.to_string();
-        let offers = [
-            (first, "branch", a, Pending),
-            (other, logical.as_str(), b, Pending),
-            (other, logical.as_str(), a, Withdrawn),
-        ];
+        let branch = SubnetOfferCandidate {
+            id: first,
+            route_id: "branch",
+            provider: a,
+            withdrawn: false,
+        };
+        let named = SubnetOfferCandidate {
+            id: other,
+            route_id: logical.as_str(),
+            provider: b,
+            withdrawn: false,
+        };
+        let withdrawn = SubnetOfferCandidate {
+            provider: a,
+            withdrawn: true,
+            ..named
+        };
+        let offers = [branch, named, withdrawn];
         let bare = LocalApiOfferSelector::Bare(logical.clone());
         let exact = LocalApiOfferSelector::Exact(first);
         assert_eq!(bare.resolve(None, offers), Err(AmbiguousPeer));
@@ -1077,5 +1356,23 @@ mod tests {
         assert_eq!(bare.resolve(Some(b), offers), Ok(other));
         assert_eq!(exact.resolve(None, offers), Ok(first));
         assert_eq!(exact.resolve(Some(b), offers), Err(NotFound));
+        let same_provider = SubnetOfferCandidate {
+            provider: a,
+            ..named
+        };
+        assert_eq!(
+            bare.resolve(Some(a), [branch, same_provider]),
+            Err(AmbiguousPeer)
+        );
+        let retired = SubnetOfferCandidate {
+            withdrawn: true,
+            ..branch
+        };
+        assert_eq!(bare.resolve(Some(a), [retired, same_provider]), Ok(other));
+        let both = SubnetOfferCandidate {
+            id: first,
+            ..same_provider
+        };
+        assert_eq!(bare.resolve(Some(a), [both]), Ok(first));
     }
 }

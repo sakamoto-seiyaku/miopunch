@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::{
     daily_management::ManagementAction,
     device_operation::DeviceAction,
-    forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
+    forwarding::{Protocol, ServeRuleError},
     manual_admission::{AdmissionRequest, ManualAdmissionError},
     native_client::{DeviceAlias, ViewScope},
     native_forwarding::ServeEdit,
@@ -53,7 +53,7 @@ impl NetcheckProbe for HostProbe {
         Box::pin(async { self.0.clone() })
     }
 
-    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, netcheck::RelayProbeOutcome> {
         static PROBE: NetworkProbe = NetworkProbe;
         PROBE.probe_relay(url)
     }
@@ -93,6 +93,7 @@ impl LocalApiServer {
                 Request::FileApprove { task_id }
                 | Request::FileReject { task_id }
                 | Request::FileCancel { task_id }
+                | Request::FileAbandon { task_id }
                 | Request::FileResume { task_id } => {
                     use LocalApiFileOperation::*;
                     let operation = match request {
@@ -100,6 +101,7 @@ impl LocalApiServer {
                         Request::FileReject { .. } => Reject(task_id),
                         Request::FileCancel { .. } => Cancel(task_id),
                         Request::FileResume { .. } => Resume(task_id),
+                        Request::FileAbandon { .. } => Abandon(task_id),
                         _ => unreachable!(),
                     };
                     return Ok(hooks.files(operation).await);
@@ -110,6 +112,12 @@ impl LocalApiServer {
         match request {
             Request::Ping { seq } => return Ok(Response::Pong { seq: *seq }),
             Request::Status => return Ok(self.status(tier).await),
+            Request::AdminAction {
+                action:
+                    action @ (LocalApiAdminAction::ReplacementStatus
+                    | LocalApiAdminAction::FinalizeReplacement { .. }
+                    | LocalApiAdminAction::AbortReplacement { .. }),
+            } => return self.replacement_action(action.clone()).await,
             Request::Netcheck => {
                 return Ok(Response::Netcheck {
                     report: self
@@ -335,7 +343,11 @@ impl LocalApiServer {
                 set_peer_rule(client, peer, parse_service(service)?, *allowed).await
             }
             Request::ServeList => Ok(Response::Serve {
-                entries: serve_entries(&client.serve_whitelist()),
+                entries: client
+                    .serve_rule_summaries()
+                    .into_iter()
+                    .map(LocalApiServeEntryDto::from)
+                    .collect(),
             }),
             Request::ServeAdd {
                 target,
@@ -388,6 +400,7 @@ impl LocalApiServer {
             Request::FileApprove { task_id } => file_decision(client.approve_file(task_id)),
             Request::FileReject { task_id } => file_decision(client.reject_file(task_id)),
             Request::FileCancel { task_id } => file_decision(client.cancel_file(task_id)),
+            Request::FileAbandon { task_id } => abandon_file(client, task_id),
             Request::FileResume { task_id } => {
                 client
                     .continue_file(task_id)
@@ -413,7 +426,6 @@ impl LocalApiServer {
                     .new_saved_manual_attempt()
                     .await
                     .map_err(failed("could not reapply with the saved invitation"))?;
-                self.start_generation(active);
                 Ok(Response::Ok)
             }
             Request::AdminAction { action } => admin(client, action).await,
@@ -591,8 +603,7 @@ async fn build_host_netcheck(
             .map(|relay| LocalApiRelayLatencyDto {
                 name: relay.name,
                 url: relay.url,
-                rtt_ms: relay.rtt_ms,
-                reachable: relay.reachable,
+                probe: relay.probe,
                 preferred: relay.preferred,
             })
             .collect(),
@@ -643,15 +654,20 @@ pub(super) fn endpoint(id: NodeId) -> ApiResult<EndpointId> {
     EndpointId::from_bytes(id.as_bytes()).map_err(|_| invalid("invalid peer endpoint"))
 }
 
-async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
-    let snapshot = remote_members(client).await?;
-    let links = client.member_links().await;
-    let online: BTreeSet<_> = links
+pub(super) async fn online_members(client: &NativeClient) -> BTreeSet<NodeId> {
+    client
+        .member_links()
+        .await
         .peers
         .iter()
         .filter(|link| link.session.is_some())
         .map(|link| NodeId::from_bytes(*link.peer.as_bytes()))
-        .collect();
+        .collect()
+}
+
+async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
+    let snapshot = remote_members(client).await?;
+    let online = online_members(client).await;
     let runtime = client.runtime();
     let access = {
         let node = runtime.node.lock().await;
@@ -949,17 +965,22 @@ pub(crate) async fn call_virtual_network(
     use UserControlResponse as Reply;
 
     let runtime = client.runtime();
-    authorize_virtual_network_target(
-        tier,
-        &request,
-        VerifyingKeyId::from_bytes(*runtime.virtual_network.local_verifying_key().as_bytes()),
-        |id| {
-            runtime
-                .virtual_network
-                .is_local_offer_owner(crate::virtual_network::SubnetOfferTarget::Id(id))
-                .map_err(virtual_network_failure)
-        },
-    )?;
+    let local =
+        VerifyingKeyId::from_bytes(*runtime.virtual_network.local_verifying_key().as_bytes());
+    // An explicit selection of this device and the implicit provider are
+    // identical for both the read and the two write operations.
+    let provider_key = |provider: Option<VerifyingKeyId>| {
+        provider
+            .filter(|id| *id != local)
+            .map(virtual_network_key)
+            .transpose()
+    };
+    authorize_virtual_network_target(tier, &request, local, |id| {
+        runtime
+            .virtual_network
+            .is_local_offer_owner(crate::virtual_network::SubnetOfferTarget::Id(id))
+            .map_err(virtual_network_failure)
+    })?;
     if !matches!(request, User::VirtualNetworkStatus) {
         runtime
             .virtual_network
@@ -977,7 +998,7 @@ pub(crate) async fn call_virtual_network(
             Ok(Reply::SubnetConflicts { page })
         }
         User::VirtualNetworkAcl { provider } => {
-            let provider = provider.map(virtual_network_key).transpose()?;
+            let provider = provider_key(provider)?;
             let snapshot = client
                 .get_virtual_network_acl(provider)
                 .await
@@ -1034,7 +1055,7 @@ pub(crate) async fn call_virtual_network(
             selector,
             effect,
         } => {
-            let provider = provider.map(virtual_network_key).transpose()?;
+            let provider = provider_key(provider)?;
             let snapshot = client
                 .update_virtual_ip_rule(provider, virtual_network_key(peer)?, selector, effect)
                 .await
@@ -1049,7 +1070,7 @@ pub(crate) async fn call_virtual_network(
             selector,
             effect,
         } => {
-            let provider = provider.map(virtual_network_key).transpose()?;
+            let provider = provider_key(provider)?;
             let snapshot = client
                 .update_subnet_rule(
                     provider,
@@ -1451,6 +1472,7 @@ pub(super) async fn set_host_remote_policy(
     provider: &str,
     scope: &str,
     allowed: bool,
+    expected_revision: Option<DigestId>,
 ) -> ApiResult<()> {
     let provider = key(provider
         .parse()
@@ -1460,19 +1482,35 @@ pub(super) async fn set_host_remote_policy(
     if provider == access.local || !access.member(provider) {
         return Err(invalid("provider must be a remote member"));
     }
-    let current = access.ledger.rule(provider, service);
-    let mut rule = current.rule;
-    if allowed {
-        rule.denied.remove(&access.local);
-        rule.allowed.insert(access.local);
-    } else {
-        rule.allowed.remove(&access.local);
-        rule.denied.insert(access.local);
-    }
+    let stale = || {
+        error(
+            Code::Conflict,
+            "provider policy changed; reload before editing",
+        )
+    };
+    let edit = access
+        .ledger
+        .edit_rule(
+            provider,
+            service,
+            expected_revision.map(digest),
+            service_policy::RuleTarget::Peer(access.local),
+            allowed,
+        )
+        .map_err(|reason| match reason {
+            PolicyError::StaleRevision => stale(),
+            _ => invalid("invalid provider policy edit"),
+        })?;
+    let service_policy::ServiceAction::SetRule { previous, rule, .. } = edit else {
+        unreachable!("a rule edit always produces SetRule")
+    };
     client
-        .set_service_rule(provider, service, current.revision, rule)
+        .set_service_rule(provider, service, previous, rule)
         .await
-        .map_err(failed("could not save the remote provider policy"))?;
+        .map_err(|err| match err.downcast_ref::<PolicyError>() {
+            Some(PolicyError::StaleRevision) => stale(),
+            _ => policy_failure("could not save the remote provider policy")(err),
+        })?;
     Ok(())
 }
 
@@ -1550,30 +1588,6 @@ pub(super) async fn remove_host_serve_rule(client: &NativeClient, id: &str) -> A
     Ok(())
 }
 
-fn list_serve_rules(client: &NativeClient) -> Vec<ServeRuleSummary> {
-    client
-        .serve_whitelist()
-        .rules()
-        .iter()
-        .map(|rule| ServeRuleSummary {
-            id: rule.id.clone(),
-            name: rule.name.clone(),
-            target: rule.target,
-            protocol: match rule.protocol {
-                ServeProtocol::Tcp => ServeRuleProtocol::Tcp,
-                ServeProtocol::Udp => ServeRuleProtocol::Udp,
-                ServeProtocol::WebTcp => ServeRuleProtocol::WebTcp,
-            },
-            enabled: rule.enabled,
-            allowed_peers: rule
-                .allowed_peers
-                .iter()
-                .map(|peer| NodeId::from_bytes(*peer.as_bytes()))
-                .collect(),
-        })
-        .collect()
-}
-
 fn list_forwards(client: &NativeClient) -> ApiResult<Vec<ForwardRuleSummary>> {
     let status = client.forwarding_status();
     status["listeners"]
@@ -1640,9 +1654,8 @@ pub async fn read_host_features(
     HostFeaturesSnapshot {
         local_acl,
         remote_acl,
-        serve_rules: list_serve_rules(client),
+        serve_rules: client.serve_rule_summaries(),
         forward_rules: list_forwards(client).ok(),
-        precodes: list_precodes(client).await.ok(),
         guests,
     }
 }
@@ -1812,7 +1825,16 @@ fn precode_from_token(
         .map_err(|_| error(Code::Internal, "invalid saved precode"))
 }
 
-async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> {
+/// The host supplies its installed run ID after authorizing this read. Never
+/// use the caller's query as evidence of which runtime produced the rows.
+pub async fn list_precodes(
+    client: &NativeClient,
+    run_id: NodeRunId,
+    query: PrecodeQuery,
+) -> ApiResult<PrecodePage> {
+    if query.run_id != run_id {
+        return Err(error(Code::Conflict, "node restarted; refresh precodes"));
+    }
     let runtime = client.runtime();
     runtime
         .require_ready()
@@ -1896,7 +1918,8 @@ async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> 
     for (summary, note) in summaries.iter_mut().zip(read_notes(&runtime, paths).await?) {
         summary.note = note;
     }
-    Ok(summaries)
+    crate::node_control_backup::precode_page(query, run_id, &summaries)
+        .map_err(|code| error(code, "could not read precode page; refresh the inventory"))
 }
 
 fn guest_alias_path(node_dir: &Path, invitation: Hash) -> PathBuf {
@@ -2075,6 +2098,15 @@ pub(super) async fn revoke_host_guest(client: &NativeClient, id: DigestId) -> Ap
         .managed_guest(digest(id))
         .ok_or_else(|| error(Code::NotFound, "guest does not exist"))?;
     if !grant.ended {
+        if !access
+            .guest_inventory_at(service_policy::now())
+            .any(|row| row.grant.invitation == grant.invitation && row.can_revoke)
+        {
+            return Err(error(
+                Code::Conflict,
+                "guest invitation is no longer revocable",
+            ));
+        }
         client
             .revoke_guest(grant.invitation)
             .await
@@ -2099,29 +2131,6 @@ fn parse_serve_target(value: &str) -> ApiResult<(Protocol, SocketAddr)> {
         ));
     }
     Ok((protocol, target))
-}
-
-fn serve_entries(whitelist: &ServeWhitelist) -> Vec<LocalApiServeEntryDto> {
-    whitelist
-        .rules()
-        .iter()
-        .map(|rule| {
-            let target = match rule.protocol {
-                ServeProtocol::Tcp => rule.target.to_string(),
-                ServeProtocol::Udp => format!("udp://{}", rule.target),
-                ServeProtocol::WebTcp => format!("web://{}", rule.target),
-            };
-            LocalApiServeEntryDto {
-                label: (rule.name != rule.target.to_string()).then(|| rule.name.clone()),
-                target,
-                allowed_peers: rule
-                    .allowed_peers
-                    .iter()
-                    .map(|key| NodeId::from_bytes(*key.as_bytes()))
-                    .collect(),
-            }
-        })
-        .collect()
 }
 
 fn forward_args(
@@ -2202,6 +2211,22 @@ fn forward_entry(
     })
 }
 
+/// Forget an outgoing record, never cancel the current transfer as a side effect.
+pub fn abandon_file(client: &NativeClient, task_id: &str) -> ApiResult {
+    use crate::file_transfer::FileError;
+
+    client
+        .abandon_file(task_id)
+        .map_err(|err| match err.downcast_ref::<FileError>() {
+            Some(FileError::UnknownTask) => error(Code::NotFound, "send task does not exist"),
+            Some(FileError::Busy | FileError::InvalidFile) => {
+                error(Code::Conflict, "file task cannot be abandoned")
+            }
+            _ => failed("could not forget the file transfer")(err),
+        })?;
+    Ok(Response::Ok)
+}
+
 fn file_decision(result: Result<bool, ClientError>) -> ApiResult {
     if result.map_err(failed("could not update the file transfer"))? {
         Ok(Response::Ok)
@@ -2241,6 +2266,30 @@ pub async fn leave_network(client: &NativeClient, confirm: bool) -> ApiResult {
     Ok(Response::MemberLeft { operation })
 }
 
+/// Query an exact pending operation for an authorized management UI. A
+/// candidate is a member, not evidence that the peer holds the credential.
+pub async fn confirmation_routes(
+    client: &NativeClient,
+    operation: DigestId,
+) -> ApiResult<crate::device_operation::ConfirmationRoutes> {
+    let runtime = client.runtime();
+    runtime
+        .require_ready()
+        .map_err(failed("the node is not ready"))?;
+    let node = runtime.node.lock().await;
+    let journal = crate::native_device_management::load(&node)
+        .map_err(failed("could not read device operations"))?;
+    journal
+        .get(digest(operation))
+        .map_err(|_| error(Code::NotFound, "device operation not found"))?
+        .confirmation_routes(
+            &node.store.authorization(),
+            node.status().node_id,
+            node.directory.join("genesis.credential").exists(),
+        )
+        .map_err(|_| error(Code::Conflict, "operation is not awaiting confirmation"))
+}
+
 async fn device_action(
     client: &NativeClient,
     action: DeviceAction,
@@ -2257,6 +2306,15 @@ async fn device_action(
         )
     })?;
     if proposal["requires_genesis"] == true {
+        let routes = confirmation_routes(client, DigestId::from_bytes(*id.as_bytes())).await?;
+        if !routes.confirm_here {
+            return Err(error(
+                Code::ConfirmationRequired,
+                format!(
+                    "operation {id} saved; request genesis confirmation from a member holding the credential"
+                ),
+            ));
+        }
         client.confirm_device_operation(id).await.map_err(failed(
             "could not confirm the operation with the held genesis credential",
         ))?;
@@ -2371,6 +2429,11 @@ fn migration_progress(
 
 async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult {
     let result = match action {
+        LocalApiAdminAction::ReplacementStatus
+        | LocalApiAdminAction::FinalizeReplacement { .. }
+        | LocalApiAdminAction::AbortReplacement { .. } => {
+            unreachable!("replacement belongs to the host lifecycle")
+        }
         LocalApiAdminAction::RoleSet { peer, role } => {
             let peer = key(resolve(client, peer).await?)?;
             let action = match role {

@@ -1034,6 +1034,10 @@ impl<T: ConnectionState> Connection<T> {
     /// undelivered to the application, including data that was acknowledged as received to
     /// the local endpoint.
     ///
+    /// For a dedicated request connection, keep it alive until the peer
+    /// confirms application completion. A local stream finish or a response
+    /// prefix (including a greeting) is not evidence of downstream delivery.
+    ///
     /// [`close`]: Connection::close
     #[inline]
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
@@ -1084,6 +1088,9 @@ impl<T: ConnectionState> Connection<T> {
 
     /// Try admission without eviction. On pressure the first field returns
     /// ownership. The second is the normal FIFO head at the same instant.
+    /// An empty head means all normal fragments have left the recall queue.
+    /// Retire in admission order, not tag order; resample with
+    /// [`Self::normal_datagram_backlog`] to observe subsequent drain.
     /// Pass None for high priority, or (tag, pending frame ceiling) for normal.
     pub fn try_send_datagram_non_evicting(
         &self,
@@ -1769,6 +1776,30 @@ mod tests {
                 .unwrap(),
             Some(generation)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn response_prefix_does_not_confirm_request_fin() -> Result {
+        let (_guard, _server, _client, conn, peer) = connect_with_relay().await?;
+        for greeting in [false, true] {
+            let (mut request, mut response) = conn.open_bi().await.unwrap();
+            request.write_all(b"request").await.unwrap();
+            let (mut reply, mut incoming) = peer.accept_bi().await.unwrap();
+            if greeting {
+                reply.write_all(b"!").await.unwrap();
+                let mut byte = [0];
+                response.read_exact(&mut byte).await.unwrap();
+                assert_eq!(&byte, b"!");
+            }
+            // The requested response prefix is complete, but neither side
+            // has seen EOF. The provider only confirms after consuming FIN.
+            request.finish().unwrap();
+            assert!(now_or_never(response.read_to_end(1)).is_none());
+            assert_eq!(incoming.read_to_end(32).await.unwrap(), b"request");
+            reply.finish().unwrap();
+            assert!(response.read_to_end(1).await.unwrap().is_empty());
+        }
         Ok(())
     }
 

@@ -1,5 +1,7 @@
 //! Owns the draft that can be submitted to the current file host.
-use super::{ClientError, NodeBackend, Snapshot, UserControlRequest, rpc_ok, shares};
+use super::{
+    ClientError, NodeBackend, Snapshot, UserControlRequest, UserControlResponse, rpc, shares,
+};
 use crate::node::runtime::spawn_selection_scan;
 use miocube_native::native_client::OwnedFileSelection;
 use std::{
@@ -389,7 +391,9 @@ impl FileController {
         if selected.id != id {
             return Err("请重新选择文件。".into());
         }
-        rpc_ok(
+        // This is one admission, not a series of per-path starts. Only
+        // the batch acknowledgement consumes this exact draft.
+        let result = rpc(
             *control,
             UserControlRequest::SubmitFileShare {
                 peer,
@@ -397,6 +401,9 @@ impl FileController {
             },
         )
         .await?;
+        if !matches!(result, UserControlResponse::Ok) {
+            return Err("未确认整批分享是否受理，请先检查文件任务。".into());
+        }
         self.selection = None;
         Ok(())
     }

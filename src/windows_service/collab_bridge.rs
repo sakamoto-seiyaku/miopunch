@@ -245,7 +245,8 @@ impl NotificationLane {
         }
         match frame {
             NotificationFrame::Cleared if self.server => {
-                self.stopped.cancel();
+                // Cleared can supersede an unsent Stop in the companion outbox.
+                self.stop();
                 self.cleared.cancel();
             }
             NotificationFrame::Stop => self.stop(),
@@ -423,7 +424,19 @@ impl NotificationService {
             let (Some(runtime), Some(frame)) = (&runtime, frame) else {
                 continue;
             };
-            if let Some(session) = frame.session()
+            // These private messages also carry a session, independent of
+            // the lane generation and the notification subscription epoch.
+            let session = match &frame {
+                NotificationFrame::Event(Event::CheckInvocation { user_session, .. })
+                | NotificationFrame::Command(
+                    miocube_types::notifications::NotificationHostCommand::InvocationChecked {
+                        user_session,
+                        ..
+                    },
+                ) => Some(*user_session),
+                _ => frame.session(),
+            };
+            if let Some(session) = session
                 && !handle.as_ref().is_some_and(|h| h.user_session == session)
             {
                 continue;
@@ -475,7 +488,7 @@ impl NotificationService {
                     }
                 }
                 NotificationFrame::Command(_) => {
-                    lane.send(frame);
+                    lane.send_at(generation, frame);
                 }
                 _ => break,
             }
@@ -1544,7 +1557,7 @@ pub trait CollabSubsystemHandler: Send + Sync {
         &[]
     }
 
-    /// Invoked when a new Conn #3 generation attaches. Clipboard handlers
+    /// Drag handlers attach only after the user STA reports readiness. Clipboard handlers
     /// also receive the same attachment when backend readiness changes.
     fn on_attach(&self, attachment: &CollabAttachment);
     /// Invoked immediately when `bridge_id` detaches (generation-fenced).
@@ -1563,6 +1576,7 @@ struct ActiveCollabBridge {
     attachment: CollabAttachment,
     cancel: CancellationToken,
     clipboard: ClipboardBackendState,
+    drag_ready: bool,
 }
 
 enum ClipboardBackendState {
@@ -1615,6 +1629,9 @@ impl CollabHub {
             state
                 .active
                 .as_ref()
+                .filter(|active| {
+                    active.drag_ready || !handler.capabilities().contains(&CAP_FILE_DRAG_V1)
+                })
                 .map(|active| active.attachment.clone())
         };
         if let Some(attachment) = current {
@@ -1646,6 +1663,44 @@ impl CollabHub {
     }
 
     fn dispatch_control(&self, conn: &Arc<CollabConn>, message: &CollabControl) -> bool {
+        if let CollabControl::Extension {
+            req_id: None,
+            kind,
+            payload_json,
+        } = message
+            && kind == DRAG_READINESS
+        {
+            let Ok(ready) = serde_json::from_str::<bool>(payload_json) else {
+                return false;
+            };
+            let _lifecycle = self.lifecycle.lock().unwrap();
+            let (attachment, handlers) = {
+                let mut state = self.state.lock().unwrap();
+                let Some(active) = &mut state.active else {
+                    return false;
+                };
+                if active.attachment.bridge_id != conn.bridge_id()
+                    || !conn.capabilities().iter().any(|c| c == CAP_FILE_DRAG_V1)
+                {
+                    return false;
+                }
+                if active.drag_ready == ready {
+                    return true;
+                }
+                active.drag_ready = ready;
+                (active.attachment.clone(), state.handlers.clone())
+            };
+            for handler in handlers {
+                if handler.capabilities().contains(&CAP_FILE_DRAG_V1) {
+                    if ready {
+                        handler.on_attach(&attachment);
+                    } else {
+                        handler.on_detach(attachment.bridge_id, "drag_unavailable");
+                    }
+                }
+            }
+            return true;
+        }
         let clipboard_state = matches!(
             message,
             CollabControl::ClipboardSnapshot { .. } | CollabControl::ClipboardUnavailable
@@ -1729,6 +1784,15 @@ impl CollabHub {
             })
     }
 
+    pub fn drag_ready(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|active| active.drag_ready && active.attachment.conn.is_open())
+    }
+
     /// Subscribes to attach/detach updates.
     pub fn subscribe(&self) -> watch::Receiver<Option<CollabAttachment>> {
         self.attachment_tx.subscribe()
@@ -1748,6 +1812,7 @@ impl CollabHub {
                 attachment: attachment.clone(),
                 cancel,
                 clipboard: ClipboardBackendState::Unavailable,
+                drag_ready: false,
             });
             let handlers = state.handlers.clone();
             self.attachment_tx.send_replace(Some(attachment.clone()));
@@ -1768,7 +1833,9 @@ impl CollabHub {
             lane.stop();
         }
         for h in &handlers {
-            h.on_attach(&attachment);
+            if !h.capabilities().contains(&CAP_FILE_DRAG_V1) {
+                h.on_attach(&attachment);
+            }
         }
     }
 
@@ -2218,31 +2285,17 @@ impl CollabClient {
     }
 }
 
-#[cfg(any(windows, test))]
-pub(crate) async fn start_companion_drag<T>(
-    client: CollabClient,
-    start: impl FnOnce() -> std::io::Result<T>,
-) -> Result<(CollabClient, Option<T>), IpcError> {
-    if !client
-        .conn()
-        .capabilities()
-        .iter()
-        .any(|cap| cap == CAP_FILE_DRAG_V1)
-    {
-        return Ok((client, None));
-    }
+const DRAG_READINESS: &str = "file_drag_ready_v1";
 
-    match start() {
-        Ok(backend) => Ok((client, Some(backend))),
-        Err(error) => {
-            // The service already installed its drag host at CollabAttached.
-            // Retire that attachment before the companion supervisor retries.
-            client.close("companion_file_drag_start_failed").await;
-            Err(std::io::Error::other(format!(
-                "Conn #3 companion file drag backend failed to start: {error}"
-            ))
-            .into())
-        }
+#[cfg(any(windows, test))]
+impl CollabConn {
+    pub(super) async fn publish_drag_ready(&self, ready: bool) -> Result<(), IpcError> {
+        self.send_control(CollabControl::Extension {
+            req_id: None,
+            kind: DRAG_READINESS.into(),
+            payload_json: ready.to_string(),
+        })
+        .await
     }
 }
 
@@ -2284,17 +2337,14 @@ pub async fn run_windows_companion_collab_session(
     }
     // Never queue a second STA install behind an abandoned startup.
     static INSTALL: Semaphore = Semaphore::const_new(1);
-    let (client, pending) = start_companion_drag(client, || {
-        let permit = INSTALL.try_acquire().map_err(std::io::Error::other)?;
-        let mut jobs = tokio::task::JoinSet::new();
-        jobs.spawn_blocking(move || {
-            let _permit = permit;
-            WindowsCompanionDragBackend::start()
-        });
-        Ok(jobs)
-    })
-    .await?;
-    let mut drag_start = pending.unwrap_or_default();
+    let drag_negotiated = client
+        .conn()
+        .capabilities()
+        .iter()
+        .any(|c| c == CAP_FILE_DRAG_V1);
+    let mut drag_start = tokio::task::JoinSet::new();
+    let mut retry_drag = tokio::time::interval(Duration::from_secs(2));
+    retry_drag.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending_edge = None;
     let mut drag = None;
     let conn = client.conn();
@@ -2307,10 +2357,9 @@ pub async fn run_windows_companion_collab_session(
     let mut clipboard_start = tokio::task::JoinSet::new();
     let mut retry_clipboard = tokio::time::interval(Duration::from_secs(2));
     retry_clipboard.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut startup_error = None;
     let result = if notifications.is_none()
         && !clipboard_negotiated
-        && drag_start.is_empty()
+        && !drag_negotiated
         && !session.is_cancelled()
     {
         Err(std::io::Error::other("no Conn #3 companion backend available").into())
@@ -2320,6 +2369,15 @@ pub async fn run_windows_companion_collab_session(
                 biased;
                 _ = session.cancelled() => break,
                 _ = conn.cancel_token().cancelled() => break,
+                _ = retry_drag.tick(), if drag_negotiated && drag.is_none() && drag_start.is_empty() => {
+                    if let Ok(permit) = INSTALL.try_acquire() {
+                        drag_start.spawn_blocking(move || {
+                            let _permit = permit;
+                            WindowsCompanionDragBackend::start()
+                        });
+                    }
+                    continue;
+                }
                 started = drag_start.join_next(), if !drag_start.is_empty() => {
                     let result = started.expect("drag startup in flight")
                         .map_err(std::io::Error::other).and_then(|result| result);
@@ -2332,10 +2390,12 @@ pub async fn run_windows_companion_collab_session(
                                 runner.handle_control(edge).await;
                             }
                             drag = Some((runner, forwarder));
+                            if conn.publish_drag_ready(true).await.is_err() {
+                                break;
+                            }
                         }
                         Err(error) => {
-                            startup_error = Some(error);
-                            break;
+                            warn!(bridge_id, %error, "Conn #3 drag STA unavailable; retrying");
                         }
                     }
                     continue;
@@ -2394,13 +2454,7 @@ pub async fn run_windows_companion_collab_session(
                 break;
             }
         }
-        match startup_error {
-            Some(error) => Err(std::io::Error::other(format!(
-                "Conn #3 companion file drag backend failed to start: {error}"
-            ))
-            .into()),
-            None => Ok(()),
-        }
+        Ok(())
     };
 
     session.cancel();

@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     admission_proof::{AdmissionScope, AdmissionSecret},
-    data_stream::DataStream,
+    device_operation::PortableHistory,
     encrypted_envelope,
     management_auth::NetworkAnchor,
     native_client::{ClientError, NativeClient, secret_job},
@@ -26,11 +26,12 @@ use crate::{
     native_migration::{active_node_directory, marker_present},
     native_network::{CredentialFile, NativeNetwork, NodeFileKind},
     node_backup::{
-        MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableNode, PortableSettings, ReplacementPackage,
-        ReplacementReceipt, RestoredNode, SourceRuntime,
+        MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableContact, PortableNode, PortableSettings,
+        PortableTransport, ReplacementPackage, ReplacementReceipt, RestoredNode, Retirement,
+        SourceRuntime,
     },
     resources::{Resource, ResourceConfig, ResourceUse},
-    service_protocol::ServiceBundle,
+    service_protocol::MemberSyncMode,
 };
 
 pub(crate) const SOURCE: &str = "replacement.source";
@@ -60,7 +61,9 @@ fn read_pause(source: &Path) -> Result<Option<SourcePause>, ClientError> {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PauseRejected {
-    #[error("network migration still requires the source")]
+    #[error(
+        "finish migration and any required old-network departure confirmation or delivery before replacement"
+    )]
     Migration,
     #[error("admissions are not ready for replacement")]
     Admissions(#[source] ClientError),
@@ -257,7 +260,7 @@ async fn export_paused(
                 authorization:proof.and_then(|p|p.authorization),complete:proof.is_some_and(|p|p.phase==3)}
         });
         let backup = NodeBackup { package: pause.package.clone(), node: PortableNode {
-            key: *node.node_key.as_bytes(), network: node.anchor, records: bundle.management,pending_records,
+            key: *node.node_key.as_bytes(), network: node.anchor, history: PortableHistory { records: bundle.management, operations },pending_records,
             authorization: auth.authorization_origin_at(node.status().node_id, &auth.tips(), false),
             generation: node.scope.secret_generation(), secret: node.secret.as_ref().map(|s| *s.saved_bytes()),
             device_naming: node.device_naming.clone(),
@@ -268,7 +271,7 @@ async fn export_paused(
             },
             recovery_exported: recovery["exported"].as_bool().unwrap_or(false),
             recovery_saved: recovery["saved"].as_bool().unwrap_or(false), complete_invitation: invitation,
-            services: bundle.services, guest: services.guest, operations, custody,
+            services: bundle.services, guest: services.guest, custody,
             recovery:recovery_intent,recoveries,admission,native_rotation,settings: pause.settings,
         }};
         let destination = destination.to_owned();
@@ -294,17 +297,28 @@ pub(crate) fn read_or_default<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
-pub(crate) fn portable_settings(
-    node: &NativeNetwork,
-    contact: crate::client_invitation::BootstrapContact,
-) -> Result<PortableSettings, ClientError> {
+pub(crate) fn portable_settings(node: &NativeNetwork) -> Result<PortableSettings, ClientError> {
     let saved = read_or_default::<Option<PortableSettings>>(&node.directory.join(SETTINGS))?;
     let config = node.resource_configuration()?;
+    let contact = PortableContact {
+        relays: config
+            .relay_map(ResourceUse::DataRelay)?
+            .urls::<Vec<_>>()
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect(),
+    };
+    contact.validate()?;
     Ok(PortableSettings {
         source: SourceRuntime::Native,
         native: Some(serde_json::to_value(&config)?),
         browser: saved.and_then(|settings| settings.browser),
         contact,
+        transport: PortableTransport {
+            business_channel: config.business_channel.clone(),
+            congestion_control: config.congestion_control,
+        }
+        .resolve(None, None)?,
         path_selection: config.path_selection.clone(),
         maintenance: serde_json::to_value(&config.maintenance)?,
     })
@@ -316,15 +330,10 @@ impl NativeClient {
     pub(crate) async fn pause_for_replacement(&self) -> Result<PauseTransition<'_>, PauseRejected> {
         let migration = self.migration.transition.lock().await;
         if self.migration_progress().is_some_and(|progress| {
-            if progress.switched {
-                matches!(
-                    progress.source_exit,
-                    crate::native_client::SourceExit::NotStarted
-                        | crate::native_client::SourceExit::PendingDelivery { .. }
-                )
-            } else {
-                !progress.preparation_ended()
-            }
+            progress
+                .source_exit
+                .replacement_readiness(progress.switched, progress.preparation_ended())
+                != crate::migration_progress::ReplacementReadiness::Ready
         }) {
             return Err(PauseRejected::Migration);
         }
@@ -335,13 +344,9 @@ impl NativeClient {
             .ensure_admissions_open()
             .await
             .map_err(|error| PauseRejected::Admissions(error.into()))?;
-        let (_, contact) = runtime
-            .resources
-            .invitation_contact()
-            .map_err(ClientError::from)?;
         let pause = SourcePause {
             package: ReplacementPackage::new(node.status().node_id, node.anchor),
-            settings: portable_settings(&node, contact)?,
+            settings: portable_settings(&node)?,
         };
         let source = node.directory.clone();
         let publication = tokio::task::spawn_blocking(move || publish_pause(&source, &pause)).await;
@@ -411,9 +416,9 @@ impl NativeClient {
         }
         let backup = Zeroizing::new(backup.to_owned());
         let passphrase = Zeroizing::new(passphrase.to_owned());
-        let backup =
-            secret_job(move || Ok(NodeBackup::import_encrypted(&backup, &passphrase)?)).await?;
-        let node = import_native(&backup, target.as_ref()).await?;
+        let (backup, verified) =
+            secret_job(move || Ok(NodeBackup::import_for_restore(&backup, &passphrase)?)).await?;
+        let node = import_native(&backup, verified, target.as_ref()).await?;
         drop(backup);
         Self::start(node, bind).await
     }
@@ -428,7 +433,7 @@ impl NativeClient {
         encrypted_envelope::validate_passphrase(passphrase)?;
         let path = backup.as_ref().to_owned();
         let passphrase = Zeroizing::new(passphrase.to_owned());
-        let backup = secret_job(move || {
+        let (backup, verified) = secret_job(move || {
             // A rejected input file may be an old plaintext backup.
             let mut bytes = Zeroizing::new(Vec::new());
             fs::File::open(path)?
@@ -439,13 +444,13 @@ impl NativeClient {
                     io::Error::new(io::ErrorKind::InvalidData, "node backup is too large").into(),
                 );
             }
-            Ok(NodeBackup::import_encrypted(
+            Ok(NodeBackup::import_for_restore(
                 std::str::from_utf8(&bytes)?,
                 &passphrase,
             )?)
         })
         .await?;
-        let node = import_native(&backup, target.as_ref()).await?;
+        let node = import_native(&backup, verified, target.as_ref()).await?;
         drop(backup);
         Self::start(node, bind).await
     }
@@ -468,29 +473,20 @@ impl NativeClient {
         if guest {
             self.redeem_guest().await?;
         } else {
+            // POLICY_ALPN replies can negotiate a verified prefix even when
+            // the restored node already has every original.
+            let deadline = client_runtime.resources.contact_deadline();
             let connection = client_runtime
                 .resources
-                .connect(contact, crate::service_policy::POLICY_ALPN)
+                .connect_until(contact, crate::service_policy::POLICY_ALPN, deadline)
                 .await?;
-            let result = async {
-                let mut stream = DataStream::open(&connection).await?;
-                let snapshot = {
-                    let node = client_runtime.node.lock().await;
-                    client_runtime.services.lock().await.snapshot(&node).await?
-                };
-                snapshot.write(&mut stream).await?;
-                let anchor = client_runtime.node.lock().await.anchor;
-                let remote = ServiceBundle::read_verified(&mut stream, anchor).await?;
-                let mut node = client_runtime.node.lock().await;
-                client_runtime
-                    .services
-                    .lock()
-                    .await
-                    .merge(&mut node, &client_runtime.files, remote)
-                    .await?;
-                stream.finish()?;
-                Ok::<_, ClientError>(())
-            }
+            let result = crate::native_services::sync_member(
+                &connection,
+                &client_runtime.policy,
+                MemberSyncMode::Full,
+                deadline.into(),
+                &client_runtime.removal_commits,
+            )
             .await;
             connection.close(0u32.into(), b"replacement authorization check ended");
             result?;
@@ -501,6 +497,10 @@ impl NativeClient {
             return Err("restored membership is no longer valid".into());
         }
         let mut state = restored(&node)?.ok_or("replacement state disappeared")?;
+        if state.receipt.is_some() {
+            let receipt = state.qualified_receipt(node.status().node_id, node.anchor)?;
+            return Ok(json!({"ready":true,"receipt":receipt,"reused":true}));
+        }
         let receipt = ReplacementReceipt::sign(
             state.package.clone(),
             state.destination,
@@ -518,6 +518,16 @@ impl NativeClient {
         node.store.changes.publish();
         Ok(json!({"ready":true,"receipt":receipt,"reused":false,
             "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}))
+    }
+
+    /// Read the same durable receipt after qualification, including after restart.
+    pub async fn replacement_receipt(&self) -> Result<ReplacementReceipt, ClientError> {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        let state = restored(&node)?.ok_or("not a restored replacement")?;
+        Ok(state
+            .qualified_receipt(node.status().node_id, node.anchor)?
+            .clone())
     }
 
     pub async fn node_replacement_status(&self) -> Result<Value, ClientError> {
@@ -541,29 +551,24 @@ impl NativeClient {
         let source = source_directory.as_path();
         #[cfg(windows)]
         let _machine_state = crate::windows_service::config::verify_replacement_source(source)?;
-        let mut already_finalized = false;
-        if marker_present(&source.join(RETIRED))? {
-            let prior: ReplacementReceipt =
-                serde_json::from_slice(&fs::read(source.join(RETIRED))?)?;
-            if serde_json::to_vec(&prior)? != serde_json::to_vec(receipt)? {
-                return Err("another replacement already finalized".into());
-            }
-            already_finalized = true;
-        }
+        let prior = if marker_present(&source.join(RETIRED))? {
+            Some(serde_json::from_slice(&fs::read(source.join(RETIRED))?)?)
+        } else {
+            None
+        };
         let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
-        receipt.verify(&pause.package)?;
+        let already_finalized =
+            receipt.retirement(&pause.package, prior.as_ref())? == Retirement::ResumeCleanup;
         if !already_finalized {
-            let key = CredentialFile::NodeKey.read::<32>(source)?;
-            if SigningKey::from_bytes(&key).verifying_key() != pause.package.identity {
-                return Err("source identity changed".into());
-            }
+            replacement_paused(source)?;
             // Publish the non-secret tombstone first. Retrying cleanup remains
             // possible after a partial delete, while ordinary open stays blocked.
-            crate::native_files::write_private_atomic(
+            crate::native_files::write_private_new_atomic(
                 &source.join(RETIRED),
                 &serde_json::to_vec(receipt)?,
             )?;
         }
+        sync_directory(source)?;
         let mut removed = Vec::new();
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
@@ -595,6 +600,7 @@ impl NativeClient {
             return Err("target activation must be ruled out before source resumption".into());
         }
         let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
+        replacement_paused(source)?;
         if pause.package.id != package {
             return Err("different replacement operation".into());
         }
@@ -716,6 +722,9 @@ fn native_configuration(settings: &PortableSettings) -> Result<ResourceConfig, C
             config.maintenance = serde_json::from_value(settings.maintenance.clone())?;
         }
     }
+    let transport = settings.transport.resolve(None, None)?;
+    config.business_channel = transport.business_channel;
+    config.congestion_control = transport.congestion_control;
     Ok(config)
 }
 
@@ -1032,14 +1041,17 @@ mod restore_staging {
     }
 }
 
-async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwork, ClientError> {
+async fn import_native(
+    backup: &NodeBackup,
+    verified: crate::management_auth::ManagementAuth,
+    target: &Path,
+) -> Result<NativeNetwork, ClientError> {
     #[cfg(windows)]
     let protected = crate::windows_service::config::is_protected_machine_path(target)?;
     #[cfg(windows)]
     if !protected {
         crate::windows_service::config::reject_machine_state_output(target)?;
     }
-    backup.verify()?;
     if target.symlink_metadata().is_ok() {
         return Err("replacement target already exists".into());
     }
@@ -1104,8 +1116,7 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
         write("management.sqlite", &[])?;
         let mut store = crate::management_store::ManagementStore::open(staging.join("management.sqlite"),n.network).await?;
         let store_result = async {
-            for (header,body) in &n.records { store.ingest(&crate::management_record::ManagementRecord::new(header.clone(),body.as_deref())).await?; }
-            store.apply_ready().await?;
+            store.apply_verified_history(&n.history.records, verified).await?;
             for (header,body) in &n.pending_records {store.ingest(&crate::management_record::ManagementRecord::new(header.clone(),body.as_deref())).await?;}
             store.apply_ready().await?;
             store.import_recovery_evidence(&n.recoveries).await?;
@@ -1146,7 +1157,7 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
             write("client.invitation", &bytes)?;
         }
         write("client.recovery-save",&serde_json::to_vec(&json!({"genesis":n.network.genesis,"exported":n.recovery_exported,"saved":n.recovery_saved}))?)?;
-        write("device.operations",&crate::native_device_management::encode_journal(n.network, &n.operations)?)?;
+        write("device.operations",&crate::native_device_management::encode_journal(n.network, &n.history.operations)?)?;
         write("credential.custody",&serde_json::to_vec(&n.custody)?)?;
         write(RESTORED,&serde_json::to_vec(&RestoredNode::new(backup.package.clone()))?)?;
         let node=NativeNetwork::open_migration_context(&staging).await?;
@@ -1183,13 +1194,120 @@ mod tests {
             source: SourceRuntime::Browser,
             native: None,
             browser: Some(configuration),
-            contact: crate::client_invitation::BootstrapContact {
+            transport: Default::default(),
+            contact: PortableContact {
                 // A portable contact grant cannot override an explicit denial.
                 relays: vec![RELAY.into()],
             },
             path_selection: Default::default(),
             maintenance: Value::Null,
         }
+    }
+
+    #[tokio::test]
+    async fn encrypted_history_over_pending_limit_reopens_in_order_before_qualification() {
+        use crate::management_auth::ManagementExtension;
+        use p2panda_auth::{
+            Access, GroupsExtensionArgs,
+            group::{GroupAction, GroupMember},
+        };
+        use p2panda_core::Header;
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let archive = temp.path().join("package");
+        let target = temp.path().join("target");
+        let node = NativeNetwork::create(&source).await.unwrap();
+        let pause = SourcePause {
+            package: ReplacementPackage::new(node.status().node_id, node.anchor),
+            settings: portable_settings(&node).unwrap(),
+        };
+        assert!(matches!(
+            publish_pause(&source, &pause),
+            Publication::Durable
+        ));
+        node.close().await;
+        let password = "ordered history backup";
+        export_paused(&source, &archive, password).await.unwrap();
+        let mut backup =
+            NodeBackup::import_encrypted(&fs::read_to_string(archive).unwrap(), password).unwrap();
+        let root = SigningKey::from_bytes(backup.node.genesis_seed.as_ref().unwrap());
+        let mut previous = backup.node.network.genesis;
+        for index in 1..4098u128 {
+            let header = Header::<ManagementExtension>::builder()
+                .build(
+                    &root,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: index.to_be_bytes(),
+                        group: GroupsExtensionArgs {
+                            group_id: root.verifying_key(),
+                            dependencies: vec![previous],
+                            action: GroupAction::Promote {
+                                member: GroupMember::Individual(backup.package.identity),
+                                access: Access::manage(),
+                            },
+                        },
+                    },
+                )
+                .encode();
+            previous = Hash::digest(&header);
+            backup.node.history.records.push((header, None));
+        }
+        let encrypted = backup.export_encrypted(password).unwrap();
+        let (backup, verified) = NodeBackup::import_for_restore(&encrypted, password).unwrap();
+        let revision = verified.revision();
+        let imported = import_native(&backup, verified, &target).await.unwrap();
+        assert!(!prepare_for_open(&imported).await.unwrap());
+        imported.close().await;
+        let reopened = NativeNetwork::open(&target).await.unwrap();
+        assert_eq!(reopened.store.authorization().revision(), revision);
+        let originals = reopened
+            .store
+            .applied_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| record.into_parts())
+            .collect::<Vec<_>>();
+        assert_eq!(originals.len(), 4098);
+        assert_eq!(originals, backup.node.history.records);
+        assert!(reopened.store.unapplied_records().await.unwrap().is_empty());
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn portable_resources_outlive_invitation_limits_and_old_platform_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(temp.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = ResourceConfig::default();
+        config.replacement = Some(
+            (20001..=20017)
+                .map(|port| Resource {
+                    url: format!("https://127.0.0.1:{port}/"),
+                    uses: BTreeSet::from([ResourceUse::DataRelay]),
+                    limitation: "test".into(),
+                })
+                .collect(),
+        );
+        config.business_channel.recovery_ms = 1500;
+        node.save_resource_configuration(&config).unwrap();
+        let mut settings = portable_settings(&node).unwrap();
+        assert_eq!(settings.contact.relays.len(), 17);
+        assert!(settings.contact.for_target(16).is_err());
+        let restored = native_configuration(&settings).unwrap();
+        assert_eq!(
+            restored.relay_map(ResourceUse::DataRelay).unwrap().len(),
+            17
+        );
+        assert_eq!(restored.business_channel.recovery_ms, 1500);
+        settings.source = SourceRuntime::Browser;
+        settings.transport.business_channel.recovery_ms = 2750;
+        let restored = native_configuration(&settings).unwrap();
+        assert_eq!(restored.business_channel.recovery_ms, 2750);
+        node.close().await;
     }
 
     #[test]
@@ -1254,6 +1372,7 @@ mod tests {
                 native: Some(serde_json::to_value(ResourceConfig::default()).unwrap()),
                 browser: None,
                 contact: Default::default(),
+                transport: Default::default(),
                 path_selection: Default::default(),
                 maintenance: Value::Null,
             },
@@ -1283,12 +1402,12 @@ mod tests {
         NativeClient::retry_node_replacement_backup(&source, &archive, passphrase)
             .await
             .unwrap();
-        let backup =
-            NodeBackup::import_encrypted(&fs::read_to_string(archive).unwrap(), passphrase)
+        let (backup, verified) =
+            NodeBackup::import_for_restore(&fs::read_to_string(archive).unwrap(), passphrase)
                 .unwrap();
         let guard = prepare_machine_data(&config).unwrap();
         let target = machine.join("target");
-        let restored = import_native(&backup, &target).await.unwrap();
+        let restored = import_native(&backup, verified, &target).await.unwrap();
         assert_eq!(restored.status().node_id, pause.package.identity);
         restored.close().await;
         drop(guard);

@@ -24,10 +24,18 @@ pub(super) struct StandbyPool(Mutex<HashMap<usize, Weak<Activity>>>);
 #[cfg(not(wasm_browser))]
 const VN_IDLE: Duration = Duration::from_secs(5);
 
-#[cfg(all(test, not(wasm_browser), with_crypto_provider))]
 impl StandbyPool {
-    pub(super) fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+    pub(super) fn occupancy(&self) -> usize {
+        self.0
+            .lock()
+            .expect("member standby pool")
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|activity| {
+                let state = activity.state.lock().expect("member activity lock");
+                state.enrolled && state.idle()
+            })
+            .count()
     }
 }
 
@@ -55,6 +63,12 @@ struct ActivityState {
     ended: bool,
     enrolled: bool,
     vn_until: Option<Instant>,
+}
+
+impl ActivityState {
+    fn idle(&self) -> bool {
+        !self.ended && self.holders == 0 && self.vn_until.is_none()
+    }
 }
 
 /// A paired service's identifier is scoped to its initiator on this connection.
@@ -179,7 +193,7 @@ impl Activity {
         let mut members = pool.0.lock().expect("member standby pool");
         let mut state = self.state.lock().expect("member activity lock");
         // A concurrent final release may already have re-enrolled us.
-        if state.ended || state.holders != 0 || state.vn_until.is_some() {
+        if !state.idle() {
             members.remove(&(self as *const Self as usize));
             state.enrolled = false;
         }
@@ -398,7 +412,7 @@ impl Activity {
         };
         let mut members = pool.0.lock().expect("member standby pool");
         let mut state = self.state.lock().expect("member activity lock");
-        if state.ended || state.holders != 0 || state.vn_until.is_some() || state.enrolled {
+        if !state.idle() || state.enrolled {
             return;
         }
         if members.len() >= *limit {
@@ -407,7 +421,7 @@ impl Activity {
                     return false;
                 };
                 let mut other = other.state.lock().expect("member activity lock");
-                other.enrolled = !other.ended && other.holders == 0 && other.vn_until.is_none();
+                other.enrolled = other.idle();
                 other.enrolled
             });
         }
@@ -446,7 +460,7 @@ impl Activity {
     }
 
     fn release_overflow(&self, state: &mut ActivityState) {
-        if state.holders != 0 || state.ended || state.vn_until.is_some() {
+        if !state.idle() {
             return;
         }
         self.path_activity.send_if_modified(|eligible| {
@@ -467,7 +481,7 @@ impl Activity {
     fn finish_check(self: &Arc<Self>) {
         let mut state = self.state.lock().expect("member activity lock");
         state.checks -= 1;
-        if !state.enrolled && !state.ended && state.holders == 0 && state.vn_until.is_none() {
+        if !state.enrolled && state.idle() {
             drop(state);
             self.offer_standby();
         }

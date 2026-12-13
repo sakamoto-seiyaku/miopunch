@@ -320,6 +320,12 @@ impl Ui {
     }
 
     fn send(&self, action: Action) {
+        #[cfg(windows)]
+        if !matches!(&action, Action::Quit(_))
+            && (self.quitting.get_untracked() || self.state.with_untracked(|s| s.exit_pending))
+        {
+            return;
+        }
         if !self
             .state
             .with_untracked(|s| notifications_v3::permitted(s, &action))
@@ -568,13 +574,35 @@ impl Ui {
     fn scoped_screen(self) -> AnyElement {
         // Remount only on owner replacement. All callbacks, including those
         // returning from a file picker, capture the revision of this mount.
-        let scope = computed(move || self.state.with(|snapshot| snapshot.scope));
+        let scope = computed(move || self.state.with(|s| (s.scope, s.exit_pending)));
         dynamic(move || {
-            Self {
-                scope: scope.get(),
-                ..self
+            let (scope, pending) = scope.get();
+            let ui = Self { scope, ..self };
+            #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+            if pending {
+                let p = UiPalette::light();
+                return view()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .flex_1()
+                    .gap(px(12.0))
+                    .child(text("退出尚未完成").text_color(p.text_1))
+                    .child(
+                        text(move || ui.state.with(|s| sanitize_diagnostic_text(&s.message)))
+                            .text_color(p.text_2),
+                    )
+                    .child(ui_kit::action_button_sm(
+                        "继续退出",
+                        ui_kit::ButtonVariant::Primary,
+                        p,
+                        move || ui.quit(),
+                    ))
+                    .into_element();
             }
-            .screen_region()
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
+            let _ = pending;
+            ui.screen_region()
         })
         .into_element()
     }
@@ -1140,6 +1168,9 @@ impl Ui {
 
     #[cfg(windows)]
     fn close_interface(self) {
+        if self.quitting.get_untracked() || self.state.with_untracked(|s| s.exit_pending) {
+            return;
+        }
         if self.close_to_tray.get_untracked() {
             node::TRAY_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
             element::desktop::main_window().hide();
@@ -1173,8 +1204,18 @@ impl Ui {
                 match closed.await {
                     Ok(Ok(())) => element::desktop::quit(),
                     result => {
+                        let next = self
+                            .worker
+                            .state
+                            .lock()
+                            .expect("onboarding view state")
+                            .clone();
+                        self.apply_snapshot(next);
                         self.quitting.set(false);
-                        self.notifications.suspended.set(false);
+                        if !self.state.with_untracked(|s| s.exit_pending) {
+                            self.notifications.suspended.set(false);
+                        }
+                        element::desktop::main_window().focus();
                         self.message.set(match result {
                             Ok(Err(error)) => error,
                             _ => "界面未能正常退出。".into(),
@@ -1322,13 +1363,20 @@ pub fn App(_props: AppProps) -> impl IntoElement {
                     state.scope,
                     state.runtime_mode.background_service_controls(),
                     state.network_paused,
-                    state.desktop_exit_blocker().is_none(),
+                    state.desktop_exit_blocker().is_none() && !ui.quitting.get(),
+                    state.exit_pending,
                 )
             })
         });
         effect(move || {
-            let (scope, background_controls, paused, can_quit) = tray_state.get();
-            apply_tray_menu(Ui { scope, ..ui }, background_controls, paused, can_quit);
+            let (scope, background_controls, paused, can_quit, pending) = tray_state.get();
+            apply_tray_menu(
+                Ui { scope, ..ui },
+                background_controls,
+                paused,
+                can_quit,
+                pending,
+            );
         });
     }
     ui.mount_notifications();
@@ -1474,15 +1522,18 @@ fn keep_window_background(ui: Ui) {
         Ui { scope, ..ui }.close_interface()
     });
     #[cfg(all(target_os = "linux", feature = "linux-gui"))]
-    element::desktop::on_quit_request(node::linux::request_exit);
+    element::desktop::on_quit_request(move || ui.quit());
 }
 
 #[cfg(windows)]
-fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bool) {
+fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bool, pending: bool) {
     use element::desktop::{MenuItem, main_window, set_tray, tray};
 
     let items: Vec<MenuItem> = tray_menu_descriptors(background_controls, paused)
         .into_iter()
+        .filter(|(_, action)| {
+            !pending || matches!(action, TrayMenuAction::Open | TrayMenuAction::Quit)
+        })
         .map(|(label, action)| match action {
             TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
             TrayMenuAction::PauseNetwork => {
@@ -1495,7 +1546,7 @@ fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bo
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(true))),
             TrayMenuAction::StopService => MenuItem::new(label)
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(false))),
-            TrayMenuAction::Quit => MenuItem::new(label)
+            TrayMenuAction::Quit => MenuItem::new(if pending { "继续退出" } else { label })
                 .disabled(!can_quit)
                 .on_select(move || ui.quit()),
         })

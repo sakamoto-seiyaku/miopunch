@@ -16,7 +16,7 @@ use std::{
     io::{self, SeekFrom},
     mem::ManuallyDrop,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -46,8 +46,6 @@ use windows::{
     core::{BOOL, HRESULT, IUnknownImpl, Ref, Result, implement},
 };
 
-// Match the 60s BusinessChannel recovery window plus a 15s grace margin.
-const STREAM_IDLE: Duration = Duration::from_secs(75);
 // Bounded prefetch depth: 16 * 256 KiB = 4 MiB ahead of Explorer reads.
 // Combined with the 4 MiB reader window, total memory stays within 4-8 MiB.
 const PREFETCH_CHUNKS: usize = 16;
@@ -548,16 +546,32 @@ impl Transfer {
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
             }
-            let access = self.access.clone();
-            let (queue, chunk) = wait_pumping(runtime, Instant::now() + STREAM_IDLE, async move {
-                let chunk = tokio::select! {
-                    biased;
-                    error = access.interrupted() => Err(error),
-                    chunk = chunks.recv() => Ok(chunk),
-                };
-                (chunks, chunk)
-            })
-            .map_err(io::Error::other)?;
+            let mut access = self.access.clone();
+            // Keep pumping COM while the paste is active. The shared clock
+            // can move when another stream advances or renews the lease.
+            let (queue, chunk) = loop {
+                let deadline = access.activity.deadline();
+                let (queue, result) = wait_pumping(
+                    runtime,
+                    deadline.into_std() + OPERATION_TIMEOUT,
+                    async move {
+                        let chunk = tokio::select! {
+                            biased;
+                            error = access.interrupted() => Some(Err(error)),
+                            chunk = chunks.recv() => Some(Ok(chunk)),
+                            _ = tokio::time::sleep_until(deadline) => None,
+                        };
+                        (chunks, chunk)
+                    },
+                )
+                .map_err(io::Error::other)?;
+                if let Some(result) = result {
+                    break (queue, result);
+                }
+                self.access.check().map_err(io::Error::other)?;
+                chunks = queue;
+                access = self.access.clone();
+            };
             self.chunks = Some(queue);
             self.access.check().map_err(io::Error::other)?;
             match chunk.map_err(io::Error::other)? {

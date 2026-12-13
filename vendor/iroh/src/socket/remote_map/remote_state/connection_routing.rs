@@ -123,7 +123,8 @@ pub struct PathObservation {
     pub suspect: bool,
     /// ACK within the current health window.
     pub fresh_ack: bool,
-    /// Peer availability and sequence, absent until the first announcement.
+    /// Latest peer availability and connection-local sequence. Observing a
+    /// status does not consume it; the same sequence survives reevaluation.
     pub peer_available: Option<(bool, u64)>,
     /// Counters for this binding.
     pub sample: TransportSample,
@@ -830,6 +831,48 @@ mod observation_tests {
             round.observations().map(|p| p.scope).collect::<Vec<_>>(),
             [Some(PrivateLan), Some(Overlay), Some(Overlay)]
         );
+    }
+
+    #[test]
+    fn peer_backup_survives_a_round_with_a_suspect_alternative() {
+        let [primary, spare] = ["8.8.8.8:9", "1.1.1.1:9"].map(|addr| transports::FourTuple::Ip {
+            local: None,
+            remote: addr.parse().unwrap(),
+        });
+        let mut current = PathSelectionData::for_test(&primary, Some(PathStats::default()));
+        current.remote_status = Some((PathStatus::Backup, 2));
+        let mut stats = PathStats::default();
+        stats.udp_tx.datagrams = 500;
+        stats.lost_packets = 50;
+        stats.congestion_events = 5;
+        let mut other = PathSelectionData::for_test(&spare, Some(stats));
+        other.remote_status = Some((PathStatus::Available, 3));
+        // Live qualification can omit a suspect spare altogether.
+        for suspect in [None, Some(true), Some(false)] {
+            let mut paths = vec![current.clone()];
+            if let Some(suspect) = suspect {
+                other.suspect = suspect;
+                paths.push(other.clone());
+            }
+            let context = PathSelectionContext::for_test(Some(&primary), paths);
+            let round = context.qualified_round(|_| None).unwrap();
+            let mut observations = round.observations();
+            let vetoed = observations.next().unwrap();
+            assert!(vetoed.current);
+            assert_eq!(vetoed.peer_available, Some((false, 2)));
+            let Some(suspect) = suspect else {
+                assert!(observations.next().is_none());
+                continue;
+            };
+            let alternate = observations.next().unwrap();
+            assert!(!alternate.current);
+            assert_eq!(alternate.path_id, 1);
+            assert_eq!(alternate.suspect, suspect);
+            assert_eq!(alternate.peer_available, Some((true, 3)));
+            assert_eq!(alternate.sample.tx_datagrams, 500);
+            assert_eq!(alternate.sample.lost_packets, 50);
+            assert_eq!(alternate.sample.effective_congestion_events, 5);
+        }
     }
 
     #[test]

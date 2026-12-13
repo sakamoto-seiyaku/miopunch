@@ -41,7 +41,7 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         .unwrap();
     let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = sink.local_addr().unwrap();
-    crate::common::grant_member_forward(
+    enable_member_target(
         &provider,
         Protocol::Tcp,
         target,
@@ -499,7 +499,7 @@ pub(super) async fn lab_first_reply(
     } else {
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        crate::common::grant_member_forward(
+        enable_member_target(
             client,
             Protocol::Tcp,
             target,
@@ -576,7 +576,9 @@ fn both_paths(transport: &serde_json::Value) -> bool {
         .iter()
         .filter(fresh)
         .any(|path| path["remote"]["Ip"].is_string());
-    let tcp = paths.iter().filter(fresh).any(|path| matches!(serde_json::from_value(path["remote"].clone()),
-        Ok(iroh::TransportAddr::Custom(route)) if route.id() == DATA_TRANSPORT_ID));
+    let tcp = paths.iter().filter(fresh).any(|path| {
+        matches!(serde_json::from_value(path["remote"].clone()),
+        Ok(iroh::TransportAddr::Custom(route)) if route.id() == DATA_TRANSPORT_ID)
+    });
     udp && tcp
 }

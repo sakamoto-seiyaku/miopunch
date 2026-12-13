@@ -16,7 +16,8 @@ pub const UDP_ALPN: &[u8] = b"miocube/udp-forward/1";
 pub const MAX_DATAGRAM: usize = 65507;
 pub const MAX_EXCHANGE: usize = 60 * 1024;
 
-/// Recovery policy for reliable channels; transport windows belong to QUIC.
+/// Only carrier interruption starts this clock. Healthy application backpressure
+/// (including clipboard consumption and Verified) belongs to its activity/lease.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChannelPolicy {
@@ -30,8 +31,12 @@ impl Default for ChannelPolicy {
     }
 }
 impl ChannelPolicy {
-    pub(crate) fn validate(&self) -> io::Result<()> {
-        if self.recovery_ms == 0 {
+    pub fn recovery_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.recovery_ms)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        if self.recovery_window().is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid business channel limits",
@@ -153,6 +158,35 @@ impl TryFrom<Vec<ServeRule>> for ServeWhitelist {
 }
 
 impl ServeWhitelist {
+    /// Snapshot both saved switches together. LocalAPI adapts these same
+    /// summaries; neither switch describes the runtime reachability of a target.
+    pub fn summaries(
+        &self,
+        master: impl Fn(ServeProtocol) -> bool,
+    ) -> Vec<miocube_types::host_ipc::ServeRuleSummary> {
+        use miocube_types::host_ipc::{ServeRuleProtocol, ServeRuleSummary};
+        self.0
+            .iter()
+            .map(|rule| ServeRuleSummary {
+                id: rule.id.clone(),
+                name: rule.name.clone(),
+                target: rule.target,
+                protocol: match rule.protocol {
+                    ServeProtocol::Tcp => ServeRuleProtocol::Tcp,
+                    ServeProtocol::WebTcp => ServeRuleProtocol::WebTcp,
+                    ServeProtocol::Udp => ServeRuleProtocol::Udp,
+                },
+                enabled: rule.enabled,
+                master_enabled: master(rule.protocol),
+                allowed_peers: rule
+                    .allowed_peers
+                    .iter()
+                    .map(|peer| miocube_types::NodeId::from_bytes(*peer.as_bytes()))
+                    .collect(),
+            })
+            .collect()
+    }
+
     pub fn rules(&self) -> &[ServeRule] {
         &self.0
     }
@@ -220,12 +254,8 @@ impl ServeWhitelist {
                 .parse()
                 .map_err(|_| ServeDeniedReason::TargetNotExposed)?
         };
-        self.authorize_target(
-            peer,
-            SocketAddr::new(host, target_port),
-            ServeProtocol::Tcp,
-        )
-        .map(|_| ())
+        self.authorize_target(peer, SocketAddr::new(host, target_port), ServeProtocol::Tcp)
+            .map(|_| ())
     }
 
     pub fn authorize_target(
@@ -283,7 +313,25 @@ pub struct Open {
     pub target: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelRequest>,
+    /// Some(0) is a bounded TCP operation, never a transparent bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_response_bytes: Option<usize>,
 }
+
+impl Open {
+    /// Check the unpaired opening before connecting to the target.
+    pub fn validate(&self, protocol: Protocol) -> io::Result<()> {
+        if self.channel.is_some()
+            || self
+                .tcp_response_bytes
+                .is_some_and(|len| protocol != Protocol::Tcp || len > MAX_EXCHANGE)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
 /// Only an exchange can finish its response after the caller's request EOF:
 /// the caller keeps its write half open until it has read the required reply.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,11 +370,20 @@ pub async fn open(
     open_on_stream(DataStream::open(connection).await?, target).await
 }
 
-pub async fn open_on_stream(mut stream: DataStream, target: SocketAddr) -> io::Result<DataStream> {
+pub async fn open_on_stream(stream: DataStream, target: SocketAddr) -> io::Result<DataStream> {
+    open_target(stream, target, None).await
+}
+
+async fn open_target(
+    mut stream: DataStream,
+    target: SocketAddr,
+    tcp_response_bytes: Option<usize>,
+) -> io::Result<DataStream> {
     stream
         .write_control(&Open {
             target,
             channel: None,
+            tcp_response_bytes,
         })
         .await?;
     if !stream.read_control::<Ready>().await?.connected {
@@ -338,52 +395,129 @@ pub async fn open_on_stream(mut stream: DataStream, target: SocketAddr) -> io::R
     Ok(stream)
 }
 
-/// A bounded one-request/one-response operation useful in a browser, which
-/// cannot create a general host listener. TCP callers choose a response length;
-/// UDP retains one whole datagram, including an empty datagram.
-pub async fn exchange(
-    mut stream: DataStream,
-    protocol: Protocol,
-    payload: &[u8],
-    response_bytes: usize,
-) -> io::Result<Vec<u8>> {
-    if payload.len() > MAX_EXCHANGE || response_bytes > MAX_EXCHANGE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "exchange too large",
-        ));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exchange {
+    Tcp { response_bytes: usize },
+    Udp,
+}
+
+impl Exchange {
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Tcp { .. } => Protocol::Tcp,
+            Self::Udp => Protocol::Udp,
+        }
     }
-    stream.write_chunk(payload).await?;
-    let mut response = Vec::new();
-    if protocol == Protocol::Tcp && response_bytes == 0 {
-        return Ok(response);
-    }
-    loop {
-        let bytes = stream.read_chunk().await?;
-        if protocol == Protocol::Udp && bytes.len() > MAX_EXCHANGE {
+
+    pub fn validate(self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_EXCHANGE
+            || matches!(self, Self::Tcp { response_bytes } if response_bytes > MAX_EXCHANGE)
+        {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "response too large",
+                io::ErrorKind::InvalidInput,
+                "exchange too large",
             ));
         }
-        if protocol == Protocol::Tcp {
-            let remaining = response_bytes - response.len();
-            response.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-        } else {
-            response.extend(bytes);
+        Ok(())
+    }
+}
+
+/// Pass a fresh scoped stream. Opening in exchange mode prevents a transparent
+/// bridge's unsolicited target bytes from being mistaken for delivery receipts.
+pub async fn exchange(
+    stream: DataStream,
+    target: SocketAddr,
+    payload: &[u8],
+    operation: Exchange,
+) -> io::Result<Vec<u8>> {
+    operation.validate(payload)?;
+    let expected = match operation {
+        Exchange::Tcp { response_bytes } => Some(response_bytes),
+        Exchange::Udp => None,
+    };
+    let mut stream = open_target(stream, target, expected).await?;
+    stream.write_chunk(payload).await?;
+    let response = stream.read_chunk().await?;
+    if let Some(expected) = expected {
+        if response.len() != expected {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        if protocol == Protocol::Udp || response.len() >= response_bytes {
-            break;
+        stream.finish()?;
+        // A separate empty record proves target shutdown, even for zero bytes.
+        if !stream.read_chunk().await?.is_empty() || stream.read_chunk_or_end().await?.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+    } else if response.len() > MAX_EXCHANGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "response too large",
+        ));
     }
     Ok(response)
+}
+
+/// After authorization, target connect and Ready, deliver exactly one request
+/// to the original socket. Never issue the receipt on a reset or short reply.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn serve_tcp_exchange(
+    stream: DataStream,
+    target: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    response_bytes: usize,
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if response_bytes > MAX_EXCHANGE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (mut output, mut input) = stream.split();
+    let (mut read, mut write) = tokio::io::split(target);
+    let operation = async {
+        let delivered = tokio_util::sync::CancellationToken::new();
+        let request = async {
+            let bytes = input.read_chunk().await?;
+            if bytes.len() > MAX_EXCHANGE {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            write.write_all(&bytes).await?;
+            if input.read_chunk_or_end().await?.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            write.shutdown().await?;
+            delivered.cancel();
+            Ok::<_, io::Error>(())
+        };
+        let response = async {
+            let mut bytes = vec![0; response_bytes];
+            read.read_exact(&mut bytes).await?;
+            output.write_chunk(&bytes).await?;
+            // Drain surplus data so a target that writes first can still read
+            // the request. Completion never requires the target to close.
+            let mut sink = tokio::io::sink();
+            tokio::select! {
+                biased;
+                _ = delivered.cancelled() => {}
+                result = tokio::io::copy(&mut read, &mut sink) => { result?; }
+            }
+            Ok::<_, io::Error>(())
+        };
+        tokio::try_join!(request, response)?;
+        output.write_chunk(&[]).await?;
+        output.finish()
+    };
+    let result = n0_future::time::timeout(std::time::Duration::from_secs(60), operation)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    if result.is_err() {
+        output.cancel();
+        input.cancel();
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use p2panda_core::SigningKey;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn serve_whitelist_denies_unlisted_targets_disabled_rules_and_unlisted_peers() {
@@ -395,11 +529,20 @@ mod tests {
             serve.check_serve_access(peer, "localhost", 6379),
             Err(ServeDeniedReason::TargetNotExposed)
         );
-        serve.add(ServeRule::new("web".into(), "Development web server".into(), target, ServeProtocol::Tcp)).unwrap();
+        serve
+            .add(ServeRule::new(
+                "web".into(),
+                "Development web server".into(),
+                target,
+                ServeProtocol::Tcp,
+            ))
+            .unwrap();
         assert_eq!(
             serve.check_serve_access(peer, "localhost", 8080),
             Err(ServeDeniedReason::RuleDisabled)
         );
+        let disabled = &serve.summaries(|_| true)[0];
+        assert!(!disabled.enabled && disabled.master_enabled);
         serve.set_enabled("web", true).unwrap();
         for requester in [peer, other] {
             assert_eq!(
@@ -407,6 +550,8 @@ mod tests {
                 Err(ServeDeniedReason::PeerNotAllowed)
             );
         }
+        let entry = &serve.summaries(|_| false)[0];
+        assert!(entry.enabled && !entry.master_enabled);
         assert!(serve.allow_peer("web", peer).unwrap());
         assert_eq!(serve.check_serve_access(peer, "localhost", 8080), Ok(()));
         assert_eq!(
@@ -441,41 +586,129 @@ mod tests {
     fn serve_deserialization_defaults_to_no_grants_and_validates_targets() {
         let json = r#"[{"id":"redis","name":"Redis","target":"[::1]:6379","protocol":"tcp"}]"#;
         let serve: ServeWhitelist = serde_json::from_str(json).unwrap();
-        let [rule] = serve.rules() else { panic!("expected one serve rule") };
+        let [rule] = serve.rules() else {
+            panic!("expected one serve rule")
+        };
         assert!(!rule.enabled && rule.allowed_peers.is_empty());
         let serialized = serde_json::to_string(&serve).unwrap();
-        assert_eq!(serde_json::from_str::<ServeWhitelist>(&serialized).unwrap(), serve);
+        assert_eq!(
+            serde_json::from_str::<ServeWhitelist>(&serialized).unwrap(),
+            serve
+        );
         for target in ["0.0.0.0:6379", "192.0.2.1:6379", "127.0.0.1:0"] {
-            assert!(serde_json::from_str::<ServeWhitelist>(&json.replace("[::1]:6379", target)).is_err());
+            assert!(
+                serde_json::from_str::<ServeWhitelist>(&json.replace("[::1]:6379", target))
+                    .is_err()
+            );
         }
-        assert!(serde_json::from_str::<ServeWhitelist>(
-            r#"[
+        assert!(
+            serde_json::from_str::<ServeWhitelist>(
+                r#"[
                 {"id":"a","name":"A","target":"127.0.0.1:8000","protocol":"tcp"},
                 {"id":"b","name":"B","target":"127.0.0.1:8000","protocol":"tcp"}
             ]"#
-        ).is_err());
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_transport_policy_round_trips_without_resetting_recovery() {
+        let policy = ChannelPolicy { recovery_ms: 1500 };
+        let saved = serde_json::to_vec(&policy).unwrap();
+        let restored: ChannelPolicy = serde_json::from_slice(&saved).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(
+            restored.recovery_window(),
+            std::time::Duration::from_millis(1500)
+        );
+        assert!(ChannelPolicy { recovery_ms: 0 }.validate().is_err());
+    }
+
+    async fn ready(writer: &mut tokio::io::DuplexStream) {
+        let bytes = serde_json::to_vec(&Ready { connected: true }).unwrap();
+        writer.write_u32(bytes.len() as u32).await.unwrap();
+        writer.write_all(&bytes).await.unwrap();
     }
 
     #[tokio::test]
-    async fn tcp_exchange_handles_zero_and_truncates_the_last_chunk() {
-        let (stream, _request, _response) = DataStream::local(128);
-        let empty = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            exchange(stream, Protocol::Tcp, b"request", 0),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(empty.is_empty());
+    async fn udp_preserves_the_whole_reply_including_empty() {
+        for len in [0, 1, 4097, MAX_EXCHANGE + 1] {
+            let (stream, _request, mut response) = DataStream::local(MAX_EXCHANGE + 64);
+            ready(&mut response).await;
+            response.write_u32(len as u32).await.unwrap();
+            response.write_all(&vec![1; len]).await.unwrap();
+            let result =
+                exchange(stream, "127.0.0.1:99".parse().unwrap(), b"", Exchange::Udp).await;
+            if len > MAX_EXCHANGE {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert_eq!(result.unwrap(), vec![1; len]);
+            }
+        }
+    }
 
-        let (stream, _request, mut response) = DataStream::local(128);
-        response.write_all(&6u32.to_be_bytes()).await.unwrap();
-        response.write_all(b"abcdef").await.unwrap();
-        assert_eq!(
-            exchange(stream, Protocol::Tcp, b"request", 3)
-                .await
-                .unwrap(),
-            b"abc"
-        );
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn scoped_exchange_waits_for_original_socket_shutdown_after_greeting() {
+        for response_bytes in [0, 1, 3] {
+            let (client, mut request, mut response) = DataStream::local(256);
+            let (provider, mut reply, mut upload) = DataStream::local(256);
+            let (socket, mut target) = tokio::io::duplex(4);
+            let wire = async {
+                let mut header = vec![0; request.read_u32().await.unwrap() as usize];
+                request.read_exact(&mut header).await.unwrap();
+                let open: Open = serde_json::from_slice(&header).unwrap();
+                open.validate(Protocol::Tcp).unwrap();
+                assert!(open.validate(Protocol::Udp).is_err());
+                assert_eq!(open.tcp_response_bytes, Some(response_bytes));
+                ready(&mut response).await;
+                let send = async {
+                    tokio::io::copy(&mut request, &mut upload).await.unwrap();
+                    upload.shutdown().await.unwrap();
+                };
+                let recv = async {
+                    tokio::io::copy(&mut reply, &mut response).await.unwrap();
+                    response.shutdown().await.unwrap();
+                };
+                tokio::join!(send, recv);
+            };
+            let exchange = exchange(
+                client,
+                "127.0.0.1:99".parse().unwrap(),
+                b"request",
+                Exchange::Tcp { response_bytes },
+            );
+            let peer = async {
+                target.write_all(b"hello").await.unwrap();
+                let mut bytes = Vec::new();
+                target.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, b"request");
+            };
+            let (result, served, (), ()) = tokio::join!(
+                exchange,
+                serve_tcp_exchange(provider, socket, response_bytes),
+                wire,
+                peer,
+            );
+            served.unwrap();
+            assert_eq!(result.unwrap(), &b"hello"[..response_bytes]);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_target_receipt_is_not_success() {
+        let (stream, _request, mut response) = DataStream::local(256);
+        ready(&mut response).await;
+        response.write_u32(0).await.unwrap();
+        response.shutdown().await.unwrap();
+        let result = exchange(
+            stream,
+            "127.0.0.1:99".parse().unwrap(),
+            b"request",
+            Exchange::Tcp { response_bytes: 0 },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }

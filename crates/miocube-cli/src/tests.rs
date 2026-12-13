@@ -125,6 +125,7 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "file approve task",
         "file reject task",
         "file cancel task",
+        "file abandon task",
         "file resume task",
         "file resume task --source b.bin",
         "acl show",
@@ -165,6 +166,9 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "admin rotate --trigger",
         "admin replace-export replacement --passphrase-file -",
         "admin replace-import replacement --passphrase-file pw",
+        "admin replace-status",
+        "admin replace-receipt receipt.json",
+        "admin replace-finalize receipt.json",
     ];
     for case in cases {
         let parsed =
@@ -530,6 +534,7 @@ fn vnet_status_fixture() -> VirtualNetworkStatusDto {
         priority: 100,
         label: None,
         approval,
+        has_raw_approval: false,
         provider_online: true,
     };
     VirtualNetworkStatusDto {
@@ -547,6 +552,7 @@ fn vnet_status_fixture() -> VirtualNetworkStatusDto {
         local_ipv4: Some("100.64.0.1".into()),
         local_ipv6: Some("fd12:3456:789a::1".into()),
         local_conflict_unresolved: false,
+        local_conflicts: Default::default(),
         peers: vec![
             PeerVirtualIpDto {
                 peer: alice,
@@ -623,14 +629,15 @@ fn selected_offer(
     offer.resolve(
         provider,
         status.routes.iter().flat_map(|route| {
-            route.offers.iter().map(move |offer| {
-                (
-                    offer.offer_id,
-                    offer.route_id.as_deref().unwrap_or(&route.route_id),
-                    offer.provider,
-                    offer.approval,
-                )
-            })
+            route
+                .offers
+                .iter()
+                .map(move |offer| miocube_types::host_ipc::SubnetOfferCandidate {
+                    id: offer.offer_id,
+                    route_id: offer.route_id.as_deref().unwrap_or(&route.route_id),
+                    provider: offer.provider,
+                    withdrawn: offer.approval == SubnetOfferApproval::Withdrawn,
+                })
         }),
     )
 }
@@ -692,6 +699,17 @@ fn logical_route_and_exact_digest_share_one_provider_filter() {
     );
     assert_eq!(select(format!("offer:{a}"), None).unwrap(), a);
     assert_eq!(select(b.to_string(), None).unwrap(), b);
+
+    let alice = status.peers[0].peer;
+    status.routes[0].offers[1].provider = alice;
+    let bare = || Offer::Bare(a.to_string());
+    let by_alice = || Some(Peer::Key(alice));
+    assert_eq!(
+        selected_offer(&status, bare(), by_alice()),
+        Err(LocalApiErrorCode::AmbiguousPeer)
+    );
+    status.routes[0].offers[0].approval = SubnetOfferApproval::Withdrawn;
+    assert_eq!(selected_offer(&status, bare(), by_alice()), Ok(b));
 }
 
 #[cfg(unix)]
@@ -1111,6 +1129,40 @@ async fn route_accept_displays_reconciled_state_from_the_rpc_response() {
 }
 
 #[test]
+fn approval_conflict_exposes_only_permitted_actions_and_saved_consent() {
+    let mut status = vnet_status_fixture();
+    let route = &mut status.routes[0];
+    route.blocked_reason = Some(SubnetRouteBlockReason::ApprovalConflict);
+    route.accept_mode = Some(SubnetAcceptMode::Via6);
+    for offer in &mut route.offers {
+        offer.approval = SubnetOfferApproval::Conflicted;
+        offer.has_raw_approval = true;
+    }
+    for preflight in [&mut route.bare_ipv4_preflight, &mut route.via6_preflight] {
+        *preflight = SubnetRoutePreflightDto::Available;
+        preflight.block(SubnetRouteBlockReason::ApprovalConflict, vec![]);
+    }
+    for admin in [false, true] {
+        status.can_approve_routes = admin;
+        let mut bytes = vec![];
+        Output::new(false, &mut bytes, &mut vec![])
+            .response(
+                &LocalApiResponse::VirtualNetworkStatus {
+                    status: status.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("blocked(approval-conflict)"));
+        assert!(text.contains("route unaccept office"));
+        assert_eq!(text.matches("conflicted").count(), 2);
+        assert_eq!(text.matches("revoke").count(), if admin { 2 } else { 0 });
+        assert!(!text.contains("revoked"));
+    }
+}
+
+#[test]
 fn overlay_probe_failure_and_pool_warnings_are_visible_in_both_formats() {
     let mut status = vnet_status_fixture();
     status.overlay_probe_state = OverlayProbeState::Unavailable {
@@ -1469,6 +1521,159 @@ fn formatted_output_and_exit_codes_are_stable() {
         (LocalApiErrorCode::AmbiguousPeer, 5),
     ] {
         assert_eq!(Exit::from(code) as i32, expected);
+    }
+}
+
+#[test]
+fn probes_and_saved_serve_switches_are_visible_in_both_formats() {
+    use miocube_types::host_ipc::{
+        LocalApiNetcheckDto, LocalApiNetcheckSummary, LocalApiRelayLatencyDto,
+        LocalApiServeEntryDto, RelayProbeOutcome,
+    };
+
+    let render = |response: &LocalApiResponse, json| {
+        let mut bytes = vec![];
+        Output::new(json, &mut bytes, &mut vec![])
+            .response(response, false)
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let relays = [
+        RelayProbeOutcome::TimedOut,
+        RelayProbeOutcome::Unreachable,
+        RelayProbeOutcome::Reachable { rtt_ms: 0 },
+        RelayProbeOutcome::TimedOut,
+        RelayProbeOutcome::NotProbed,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, probe)| LocalApiRelayLatencyDto {
+        name: format!("relay{i}"),
+        url: format!("https://relay{i}.example"),
+        preferred: i == 2,
+        probe,
+    })
+    .collect();
+    let check = LocalApiResponse::Netcheck {
+        report: LocalApiNetcheckDto {
+            captured_at_unix_ms: 1,
+            udp_available: false,
+            local_ipv4: None,
+            local_ipv6: None,
+            ipv4: None,
+            ipv6: None,
+            mapping_varies_by_dest_ip: None,
+            hairpinning: None,
+            upnp: None,
+            nat_pmp: None,
+            pcp: None,
+            preferred_relay: Some("relay2".into()),
+            relays,
+            captive_portal_suspected: None,
+            summary_zh: String::new(),
+            summary_code: LocalApiNetcheckSummary::RelayOnly,
+            diagnostics_redacted: true,
+        },
+    };
+    let text = render(&check, false);
+    let json: serde_json::Value = serde_json::from_str(&render(&check, true)).unwrap();
+    let rows = &json["report"]["relays"];
+    for (i, label) in [
+        "timed_out",
+        "unreachable",
+        "reachable",
+        "timed_out",
+        "not_probed",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(rows[i]["probe"], label);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("relay{i}")))
+            .unwrap();
+        assert_eq!(line.split_whitespace().nth(1), Some(label));
+        assert_eq!(rows[i]["rtt_ms"].as_u64(), (i == 2).then_some(0));
+    }
+    for (enabled, master_enabled) in [(true, true), (false, true), (true, false)] {
+        let rules = LocalApiResponse::Serve {
+            entries: vec![LocalApiServeEntryDto {
+                target: "127.0.0.1:8080".into(),
+                label: None,
+                enabled,
+                master_enabled,
+                allowed_peers: vec![],
+            }],
+        };
+        let json: serde_json::Value = serde_json::from_str(&render(&rules, true)).unwrap();
+        assert_eq!(json["entries"][0]["enabled"], enabled);
+        assert_eq!(json["entries"][0]["master_enabled"], master_enabled);
+        let text = render(&rules, false);
+        let row: Vec<_> = text.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(row[1], enabled.to_string());
+        assert_eq!(row[2], master_enabled.to_string());
+    }
+}
+
+#[tokio::test]
+async fn manual_stop_keeps_its_exit_code_and_identifies_the_receiver_evidence() {
+    use miocube_types::{
+        host_ipc::{LinkThroughputStopReasonDto, ThroughputProvenance, ThroughputResultDto},
+        links::LinkThroughputMode,
+    };
+    for (source, label) in [
+        (ThroughputProvenance::NoSample, "no_sample"),
+        (ThroughputProvenance::LastTick, "last_tick"),
+        (ThroughputProvenance::ConfirmedSummary, "confirmed_summary"),
+    ] {
+        let mut stdout = vec![];
+        let mut stderr = vec![];
+        let (mut client, mut host) = tokio::io::duplex(8192);
+        let sampled = source != ThroughputProvenance::NoSample;
+        let event = LocalApiEvent::ThroughputFinished {
+            request_id: 1,
+            peer: NodeId::from_bytes([8; 32]),
+            result: ThroughputResultDto {
+                mode: LinkThroughputMode::Channel1,
+                streams: 1,
+                bytes: if sampled { 123 } else { 0 },
+                elapsed_ms: 100,
+                mb_per_sec: 0.0,
+                mbps: 0.0,
+                observation: None,
+                provenance: source,
+                stop_reason: LinkThroughputStopReasonDto::ManualStop,
+                failure: None,
+                detail: None,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["result"]["provenance"],
+            label
+        );
+        let serve = async {
+            let env = read_envelope(&mut host).await;
+            message(&mut host, LocalApiServerMessage::Event { event }).await;
+            message(
+                &mut host,
+                LocalApiServerMessage::Response {
+                    request_id: env.request_id,
+                    result: LocalApiResponse::Ok,
+                },
+            )
+            .await;
+        };
+        let mut out = Output::new(false, &mut stdout, &mut stderr);
+        let req = LocalApiRequest::Links {
+            peer: Some("peer".into()),
+            throughput: true,
+        };
+        let (exit, ()) = tokio::join!(dispatch_request(&mut client, req, &mut out), serve);
+        assert_eq!(exit.unwrap(), Exit::Ok);
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.contains(&format!("source={label} stop=manual_stop")));
+        assert_eq!(text.contains("123 bytes"), sampled);
     }
 }
 
@@ -1882,6 +2087,7 @@ async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
             Default::default(),
         )
         .with_host_hooks(Arc::new(Host(LocalApiLiveClient {
+            run_id: miocube_types::host_ipc::NodeRunId([1; 16]),
             client: client.clone(),
             cancel: Default::default(),
         })));
@@ -2627,6 +2833,81 @@ miocube_native::with_native_test_hooks! {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn portable_invitation_and_reapply_use_one_host_run() {
+    use miocube_native::{native_client::NativeClient, resources::ResourceConfig};
+    use serde_json::Value;
+
+    async fn wait_for(server: &LocalApiServer, stage: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (exit, output) = run_local_cli(server, "status --json").await;
+                assert_eq!(exit, 0);
+                let value: Value = serde_json::from_str(&output).unwrap();
+                if value["snapshot"]["stage"] == stage {
+                    return value["snapshot"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let dir = Scratch::new();
+    let issuer = NativeClient::create_with_resources(
+        dir.path().join("issuer"),
+        std::net::Ipv4Addr::LOCALHOST,
+        ResourceConfig {
+            replacement: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    issuer.mark_recovery_exported().await.unwrap();
+    issuer.acknowledge_recovery_saved().await.unwrap();
+    let text = issuer.invitation().await.unwrap().text().unwrap();
+    assert!(text.starts_with("miocube://invite/"));
+    let applicant = dir.path().join("applicant");
+    fs::create_dir(&applicant).unwrap();
+    let host = LocalApiServer::new_unconfigured(
+        applicant,
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+    let launcher = text.replacen("miocube://", "miocube-onboarding://", 1);
+    for line in [format!("join {launcher}"), format!("join {text} --precode")] {
+        assert_eq!(
+            run_cli_capture(&host, parse(&line).unwrap()).await.0,
+            Exit::Usage as i32
+        );
+    }
+    assert_eq!(run_local_cli(&host, &format!("join {text}")).await.0, 0);
+    let joined = wait_for(&host, "waiting_approval").await;
+    assert!(!joined["run_id"].is_null());
+    let first = issuer.requests().await.unwrap().remove(0);
+    issuer.reject(&first).await.unwrap();
+    wait_for(&host, "rejected").await;
+    assert!(issuer.requests().await.unwrap().is_empty());
+    assert_eq!(run_local_cli(&host, "reapply").await.0, 0);
+    let next = wait_for(&host, "waiting_approval").await;
+    assert_eq!(next["run_id"], joined["run_id"]);
+    assert_eq!(next["node_id"], joined["node_id"]);
+    let requests = issuer.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].applicant, first.applicant);
+    assert_ne!(requests[0].request_id, first.request_id);
+    issuer.approve(&requests[0]).await.unwrap();
+    wait_for(&host, "running").await;
+    assert_eq!(run_local_cli(&host, "down").await.0, 0);
+    assert!(wait_for(&host, "down").await["run_id"].is_null());
+    host.shutdown().await;
+    issuer.close().await.unwrap();
+}
+
 mod archives {
     use super::*;
     use miocube_core::{
@@ -2645,7 +2926,7 @@ mod archives {
     fn command(action: &str, path: &Path, password: &Path) -> Cli {
         Cli::try_parse_from([
             "miocube".as_ref(),
-            if action == "replace-export" {
+            if action.starts_with("replace-") {
                 "admin"
             } else {
                 "backup"
@@ -2678,7 +2959,7 @@ mod archives {
         client.close().await.unwrap();
         let mut backup = NodeBackup::import_encrypted(&seed, PASSWORD).unwrap();
         let node = &mut backup.node;
-        let auth = ManagementAuth::replay_records(node.network, &node.records).unwrap();
+        let auth = ManagementAuth::replay_records(node.network, &node.history.records).unwrap();
         let key = node.key.into();
         let provider = node.identity();
         let mut ledger = ServiceLedger::replay(node.network, &auth, &node.services).unwrap();
@@ -2721,7 +3002,7 @@ mod archives {
         assert!(text.len() > 8 * 1024 * 1024);
         let backup = NodeBackup::import_encrypted(&text, PASSWORD).unwrap();
         assert_eq!(backup.node.identity(), expected.node.identity());
-        assert_eq!(backup.node.records, expected.node.records);
+        assert_eq!(backup.node.history.records, expected.node.history.records);
         assert!(backup.node.services == expected.node.services);
         backup
     }
@@ -2869,9 +3150,26 @@ mod archives {
         );
         let backup = verify(&retry, expected);
         assert_eq!(
-            serde_json::to_value(backup.package).unwrap(),
+            serde_json::to_value(&backup.package).unwrap(),
             paused["package"]
         );
+        assert_eq!(stage().await, LocalApiStage::Down);
+        let id = DigestId::from_bytes(*backup.package.id.as_bytes());
+        let abort = format!("admin replace-abort {id}");
+        assert!(parse(&abort).is_err());
+        let (exit, status) = run_local_cli(server, "admin replace-status --json").await;
+        assert_eq!(exit, 0);
+        let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["stage"], "source_paused");
+        assert_eq!(status["package_id"], id.to_string());
+        assert_eq!(
+            run_local_cli(server, &format!("{abort} --target-not-activated"))
+                .await
+                .0,
+            0
+        );
+        assert!(!marker.exists());
+        assert!(source.join("node.key").exists());
         assert_eq!(stage().await, LocalApiStage::Down);
     }
 
@@ -2928,6 +3226,162 @@ mod archives {
         )
         .unwrap();
         assert!(records == expected.node.services);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacement_receipt_survives_target_restart_and_retires_only_its_source() {
+        use miocube_native::unix_local_api::{
+            CancellationToken, UnixDaemonConfig, connect_unix_socket, run_unix_daemon,
+        };
+        use serde_json::Value;
+
+        async fn start(
+            config: &UnixDaemonConfig,
+        ) -> (
+            CancellationToken,
+            tokio::task::JoinHandle<Result<(), String>>,
+        ) {
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(run_unix_daemon(config.clone(), stop.clone()));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while connect_unix_socket(&config.socket_path).await.is_err() {
+                    assert!(!task.is_finished(), "replacement daemon exited");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            (stop, task)
+        }
+
+        async fn invoke(config: &UnixDaemonConfig, mut cli: Cli) -> Result<Value, CliError> {
+            cli.endpoint.socket = Some(config.socket_path.clone());
+            cli.json = true;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut out = Output::new(true, &mut stdout, &mut stderr);
+            assert_eq!(crate::dispatch(cli, &mut out).await?, 0);
+            assert!(stderr.is_empty());
+            Ok(serde_json::from_slice(&stdout).unwrap())
+        }
+
+        let dir = Scratch::new();
+        let config = |name: &str| UnixDaemonConfig {
+            data_dir: dir.path().join(name),
+            socket_path: dir.path().join(name).join("localapi.sock"),
+            operator_uid: None,
+        };
+        let source = config("source");
+        let target = config("target");
+        let resource = ResourceConfig {
+            replacement: Some(vec![]),
+            ..Default::default()
+        };
+        let old = source.data_dir.join("node");
+        let issuer =
+            NativeClient::create_with_resources(&old, Ipv4Addr::LOCALHOST, resource.clone())
+                .await
+                .unwrap();
+        issuer.mark_recovery_exported().await.unwrap();
+        issuer.acknowledge_recovery_saved().await.unwrap();
+        let invitation = issuer
+            .issue_precode(miocube_native::service_policy::now() + 300, Some(1))
+            .await
+            .unwrap();
+        let peer = NativeClient::join_with_resources(
+            dir.path().join("peer"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            resource,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            peer.request_admission(&invitation).await.unwrap(),
+            miocube_native::manual_admission::AdmissionStage::Complete
+        );
+        let identity = NodeId::from_bytes(*issuer.status().await.node.node_id.as_bytes());
+        issuer.close().await.unwrap();
+
+        let password = dir.path().join("password");
+        fs::write(&password, PASSWORD).unwrap();
+        let archive = dir.path().join("replacement");
+        let (stop_source, source_task) = start(&source).await;
+        let (stop_target, target_task) = start(&target).await;
+        invoke(&source, command("replace-export", &archive, &password))
+            .await
+            .unwrap();
+        let inspect = || parse("admin replace-status").unwrap();
+        let paused = invoke(&source, inspect()).await.unwrap();
+        assert_eq!(paused["stage"], "source_paused");
+        let receipt = dir.path().join("receipt");
+        let at = |action: &str| {
+            Cli::try_parse_from([
+                "miocube".as_ref(),
+                "admin".as_ref(),
+                action.as_ref(),
+                receipt.as_os_str(),
+            ])
+            .unwrap()
+        };
+        assert!(invoke(&target, at("replace-receipt")).await.is_err());
+        assert!(!receipt.exists());
+        invoke(&target, command("replace-import", &archive, &password))
+            .await
+            .unwrap();
+        stop_target.cancel();
+        target_task.await.unwrap().unwrap();
+        assert!(old.join("node.key").is_file());
+        assert!(!old.join("replacement.retired").exists());
+
+        // Supply a deterministic loopback contact, not a discovery timing assumption.
+        let restored = NativeClient::open(target.data_dir.join("node"), Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert_eq!(
+            restored.status().await.node.node_id.as_bytes(),
+            identity.as_bytes()
+        );
+        restored
+            .complete_node_replacement(peer.address())
+            .await
+            .unwrap();
+        let original = restored.replacement_receipt().await.unwrap();
+        restored.close().await.unwrap();
+        let (stop_target, target_task) = start(&target).await;
+        let ready = invoke(&target, inspect()).await.unwrap();
+        assert_eq!(ready["stage"], "target_ready");
+        assert_eq!(ready["package_id"], paused["package_id"]);
+        assert_eq!(ready.as_object().unwrap().len(), 3);
+        invoke(&target, at("replace-receipt")).await.unwrap();
+        assert!(invoke(&target, at("replace-receipt")).await.is_err());
+        let bytes = fs::read(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<miocube_core::node_backup::ReplacementReceipt>(&bytes)
+                .unwrap(),
+            original
+        );
+        let mut wrong = original.clone();
+        wrong.signature[0] ^= 1;
+        fs::write(&receipt, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(invoke(&source, at("replace-finalize")).await.is_err());
+        assert!(old.join("node.key").is_file());
+        fs::write(&receipt, &bytes).unwrap();
+        for _ in 0..2 {
+            let retired = invoke(&source, at("replace-finalize")).await.unwrap();
+            assert_eq!(retired["stage"], "source_retired");
+            assert_eq!(retired["package_id"], paused["package_id"]);
+            assert!(!old.join("node.key").exists());
+            assert_eq!(fs::read(old.join("replacement.retired")).unwrap(), bytes);
+        }
+        let status = invoke(&target, parse("status").unwrap()).await.unwrap();
+        assert_eq!(status["snapshot"]["node_id"], identity.to_string());
+        stop_target.cancel();
+        stop_source.cancel();
+        target_task.await.unwrap().unwrap();
+        source_task.await.unwrap().unwrap();
+        peer.close().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -3864,8 +4318,11 @@ mod upload_batch {
         Complete,
         Cancel,
         Cut,
+        CutDisconnect,
+        CutAbandon,
         CutRetained,
         LoseReceipt,
+        LoseReceiptWithSource,
     }
 
     fn receiver(provider: &NativeClient, id: &str) -> FileTaskStatus {
@@ -3892,8 +4349,8 @@ mod upload_batch {
         task.clone()
     }
 
-    async fn resume_source(server: &LocalApiServer, id: &str, path: &Path) -> (i32, Value) {
-        let cli = Cli::try_parse_from([
+    fn resume_command(id: &str, path: &Path) -> Cli {
+        Cli::try_parse_from([
             "miocube",
             "file",
             "resume",
@@ -3902,13 +4359,116 @@ mod upload_batch {
             path.to_str().unwrap(),
             "--json",
         ])
-        .unwrap();
-        let (exit, result, _) = run(server, cli, 1).await;
+        .unwrap()
+    }
+
+    async fn resume_source(server: &LocalApiServer, id: &str, path: &Path) -> (i32, Value) {
+        let (exit, result, _) = run(server, resume_command(id, path), 1).await;
         let [outcome] = result["outcomes"].as_array().unwrap().as_slice() else {
             panic!("expected exactly one resume outcome: {result}");
         };
         assert_eq!(outcome["task_id"], id);
         (exit, outcome.clone())
+    }
+
+    // Give the host a one-byte output window at FileUploadStarted, after
+    // accepting A's complete source but before it can read A's outcome.
+    async fn overlapping_resumes(
+        server: &LocalApiServer,
+        sender: &NativeClient,
+        id: &str,
+        wrong: &Path,
+        correct: &Path,
+        disconnect: bool,
+        check_paused: impl FnOnce(&Value),
+    ) -> Value {
+        use miocube_native::local_frame::{read_raw_frame, write_raw_frame};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = Scratch::new();
+        let socket = dir.path().join("late.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut cli = resume_command(id, wrong);
+        cli.endpoint.socket = Some(socket);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut out = Output::new(true, &mut stdout, &mut stderr);
+        let relay = async {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let (mut input, host_read) = tokio::io::duplex(128 * 1024);
+            let (host_write, mut output) = tokio::io::duplex(1);
+            let host = Box::pin(server.serve_stream(
+                tokio::io::join(host_read, host_write),
+                |_| {
+                    Ok(LocalApiConnectionContext {
+                        tier: LocalApiAccessTier::Admin,
+                        caller_id: "late-upload".into(),
+                        transport_label: "unix".into(),
+                    })
+                },
+                Default::default(),
+            ));
+            let drive = async {
+                let (mut read, mut write) = client.split();
+                let opening = async {
+                    for _ in 0..2 {
+                        let (kind, frame) = read_raw_frame(&mut output).await.unwrap();
+                        write_raw_frame(&mut write, kind, &frame).await.unwrap();
+                    }
+                    output.read_u8().await.unwrap()
+                };
+                let first = tokio::select! {
+                    byte = opening => byte,
+                    result = tokio::io::copy(&mut read, &mut input) => panic!("A closed early: {result:?}"),
+                };
+                loop {
+                    let task = listed(server, id).await;
+                    if task["state"] == "paused" && task["error"] == "integrity_mismatch" {
+                        check_paused(&task);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let next = resume_source(server, id, correct);
+                let (exit, accepted) = if disconnect {
+                    tokio::pin!(next);
+                    tokio::select! {
+                        result = &mut next => panic!("B finished before A disconnected: {result:?}"),
+                        _ = async {
+                            while !sender.file_tasks().iter().any(|t| t.id == id && t.state.active()) {
+                                tokio::task::yield_now().await;
+                            }
+                        } => {}
+                    }
+                    drop(output);
+                    next.await
+                } else {
+                    let result = next.await;
+                    write.write_u8(first).await.unwrap();
+                    tokio::io::copy(&mut output, &mut write).await.unwrap();
+                    result
+                };
+                assert_eq!(exit, 0, "{accepted}");
+                assert_eq!(accepted["status"], "completed");
+                accepted
+            };
+            let (served, accepted) = tokio::join!(host, drive);
+            assert_eq!(served.is_err(), disconnect);
+            accepted
+        };
+        let (exit, accepted) = tokio::join!(crate::dispatch(cli, &mut out), relay);
+        assert_ne!(exit.unwrap(), 0);
+        let report: Value = serde_json::from_slice(&stdout).unwrap();
+        let rejected = &report["outcomes"][0];
+        assert_eq!(rejected["path"], wrong.to_str().unwrap());
+        if disconnect {
+            assert_eq!(rejected["status"], "unconfirmed");
+        } else {
+            assert_eq!(rejected["task_id"], id);
+            assert_eq!(rejected["status"], "paused");
+            assert_eq!(rejected["detail"], "integrity_mismatch");
+        }
+        accepted
     }
 
     async fn batch(second: Second) {
@@ -3922,7 +4482,11 @@ mod upload_batch {
         } = file_pair(&dir).await;
         let paths = ["a.txt", "b.bin", "c.txt"].map(|name| dir.path().join(name));
         fs::write(&paths[0], b"hello").unwrap();
-        let cut = matches!(second, Second::Cut | Second::CutRetained);
+        let cut = matches!(
+            second,
+            Second::Cut | Second::CutDisconnect | Second::CutAbandon | Second::CutRetained
+        );
+        let lost = matches!(second, Second::LoseReceipt | Second::LoseReceiptWithSource);
         let mut body = if cut || second == Second::Cancel {
             vec![0x92; 8 << 20]
         } else {
@@ -3938,10 +4502,12 @@ mod upload_batch {
 
         // The native test hooks belong to the dependency, not a CLI feature.
         let fault = match second {
-            Second::Cut | Second::CutRetained => Some(json!({
-                "op": "file_cut_after", "name": "b.bin", "after": 262144, "permanent": true
-            })),
-            Second::LoseReceipt => Some(json!({
+            Second::Cut | Second::CutDisconnect | Second::CutAbandon | Second::CutRetained => {
+                Some(json!({
+                    "op": "file_cut_after", "name": "b.bin", "after": 262144, "permanent": true
+                }))
+            }
+            Second::LoseReceipt | Second::LoseReceiptWithSource => Some(json!({
                 "op": "file_drop_reply", "name": "b.bin", "reply": "hold_saved"
             })),
             _ => None,
@@ -3977,7 +4543,7 @@ mod upload_batch {
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-            } else if second == Second::LoseReceipt {
+            } else if lost {
                 loop {
                     if let Some(task) = provider
                         .file_tasks()
@@ -4024,12 +4590,16 @@ mod upload_batch {
         let (status, state) = match second {
             Second::Complete => ("completed", "complete"),
             Second::Cancel => ("cancelled", "cancelled"),
-            Second::Cut | Second::CutRetained => ("paused", "paused"),
-            Second::LoseReceipt => ("unconfirmed", "result_unconfirmed"),
+            Second::Cut | Second::CutDisconnect | Second::CutAbandon | Second::CutRetained => {
+                ("paused", "paused")
+            }
+            Second::LoseReceipt | Second::LoseReceiptWithSource => {
+                ("unconfirmed", "result_unconfirmed")
+            }
         };
         assert_eq!(b["state"], state);
         assert_eq!(outcomes[1]["status"], status);
-        if matches!(second, Second::Complete | Second::LoseReceipt) {
+        if complete || lost {
             assert_eq!(fs::read(dir.path().join("inbox/b.bin")).unwrap(), body);
         }
         if complete {
@@ -4050,7 +4620,7 @@ mod upload_batch {
             assert!(bytes > 0 && bytes < body.len() as u64);
             assert!(!dir.path().join("inbox/b.bin").exists());
         }
-        if cut || second == Second::LoseReceipt {
+        if cut || lost {
             let id = b["id"].as_str().unwrap();
             let saved = dir.path().join("inbox/b.bin");
             let before = loop {
@@ -4076,11 +4646,38 @@ mod upload_batch {
             assert_eq!(journal["source"]["path"], Value::Null);
             let offer = &journal["checkpoint"]["identity"]["offer"];
             assert_eq!(offer["id"], id);
-            if second != Second::Cut {
+            if second == Second::CutAbandon {
+                provider.clear_file_partial(id).await.unwrap();
+                let (exit, _) = run_local_cli(&upload_server, &format!("file resume {id}")).await;
+                assert_eq!(exit, 0);
+                while sender.file_tasks().iter().any(|task| task.state.active()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    listed(&upload_server, id).await["error"],
+                    "restart_required"
+                );
+                let abandon = format!("file abandon {id} --json");
+                let (exit, _) = run_local_cli(&upload_server, &abandon).await;
+                assert_eq!(exit, 0);
+                assert!(!sender.file_tasks().iter().any(|task| task.id == id));
+                assert!(!record.exists());
+                let (exit, _, error) =
+                    run_cli_capture(&upload_server, parse(&abandon).unwrap()).await;
+                assert_ne!(exit, 0);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&error).unwrap()["code"],
+                    "not_found"
+                );
+                upload_server.shutdown().await;
+                download_server.shutdown().await;
+                return;
+            }
+            if !matches!(second, Second::Cut | Second::CutDisconnect) {
                 // Neither the retained handle nor receipt lookup needs the caller's file.
                 fs::remove_file(&paths[1]).unwrap();
             }
-            if second != Second::CutRetained {
+            if !matches!(second, Second::CutRetained | Second::CutDisconnect) {
                 upload_server.shutdown().await;
                 drop(upload_server);
                 drop(sender);
@@ -4111,7 +4708,7 @@ mod upload_batch {
                 }
             }
 
-            let resumed = if second == Second::Cut {
+            let resumed = if matches!(second, Second::Cut | Second::CutDisconnect) {
                 // Changing the default folder must not move this task's partial.
                 let other = dir.path().join("other");
                 fs::create_dir(&other).unwrap();
@@ -4124,23 +4721,29 @@ mod upload_batch {
                 let mut changed = body.clone();
                 changed[0] ^= 1; // Only the already saved prefix differs.
                 fs::write(&wrong, changed).unwrap();
-                let (exit, rejected) = resume_source(&upload_server, id, &wrong).await;
-                assert_ne!(exit, 0);
-                assert_eq!(rejected["status"], "paused");
-                assert_eq!(rejected["detail"], "integrity_mismatch");
-                let paused = listed(&upload_server, id).await;
-                assert_eq!(paused["state"], "paused");
-                assert_eq!(paused["error"], "integrity_mismatch");
-                assert_eq!(paused["bytes"], b["bytes"]);
-                assert_eq!(paused["attempts"], b["attempts"]);
-                assert!(paused["receipt"].is_null());
-                assert_eq!(receiver(&provider, id), before);
-                assert!(!saved.exists());
-
-                let (exit, accepted) = resume_source(&upload_server, id, &paths[1]).await;
+                let accepted = overlapping_resumes(
+                    &upload_server,
+                    &sender,
+                    id,
+                    &wrong,
+                    &paths[1],
+                    second == Second::CutDisconnect,
+                    |paused| {
+                        assert_eq!(paused["bytes"], b["bytes"]);
+                        assert_eq!(paused["attempts"], b["attempts"]);
+                        assert!(paused["receipt"].is_null());
+                        assert_eq!(receiver(&provider, id), before);
+                        assert!(!saved.exists());
+                    },
+                )
+                .await;
+                assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+                Some(accepted)
+            } else if second == Second::LoseReceiptWithSource {
+                // A saved original wins even when the candidate could not possibly match.
+                let (exit, accepted) = resume_source(&upload_server, id, &paths[2]).await;
                 assert_eq!(exit, 0, "{accepted}");
                 assert_eq!(accepted["status"], "completed");
-                assert_eq!(fs::read_dir(other).unwrap().count(), 0);
                 Some(accepted)
             } else {
                 let cli = parse(&format!("file resume {id} --json")).unwrap();
@@ -4201,7 +4804,14 @@ mod upload_batch {
     #[tokio::test]
     #[ignore = "requires miocube-native/nat-lab-test-hooks"]
     async fn accepted_transfer_pauses_on_recovery_expiry_and_lost_receipt_is_unconfirmed() {
-        for second in [Second::Cut, Second::CutRetained, Second::LoseReceipt] {
+        for second in [
+            Second::Cut,
+            Second::CutDisconnect,
+            Second::CutAbandon,
+            Second::CutRetained,
+            Second::LoseReceipt,
+            Second::LoseReceiptWithSource,
+        ] {
             tokio::time::timeout(Duration::from_secs(90), batch(second))
                 .await
                 .expect("batch recovery stalled");
@@ -4310,6 +4920,7 @@ mod upload_batch {
                             result: LocalApiResponse::Status {
                                 snapshot: LocalApiStatusDto {
                                     stage: LocalApiStage::Running,
+                                    run_id: Some(miocube_types::host_ipc::NodeRunId([1; 16])),
                                     guest_phase: None,
                                     node_id: Some(NodeId::from_bytes(
                                         [if changed_node { 9 } else { 1 }; 32],

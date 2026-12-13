@@ -9,13 +9,14 @@ use iroh::{
     EndpointId,
     endpoint::{MemberConnection, MemberStream},
 };
-use std::io;
+use std::{io, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub(crate) struct MemberRelayProvider {
     pub(crate) transport: MemberRelay,
     forwarder: MemberDataRelay,
     resource_allowed: bool,
+    admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl MemberRelayProvider {
@@ -26,6 +27,7 @@ impl MemberRelayProvider {
         Self {
             transport: MemberRelay::new(enabled),
             forwarder,
+            admission: Arc::new(tokio::sync::Semaphore::new(1)),
             resource_allowed: !config
                 .disabled_uses
                 .contains(&crate::resources::ResourceUse::DataRelay),
@@ -69,19 +71,47 @@ impl MemberRelayProvider {
             if peer == source.remote_id() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let original = self
-                .transport
-                .outer(source.remote_id())
+            let mut permission = self.forwarder.permission();
+            if !*permission.borrow() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            // Serialize pair reservations, not forwarding. Dropping this FIND
+            // also returns its permit if a probe or ATTACH is interrupted.
+            let _admission = self.admission.acquire().await.map_err(io::Error::other)?;
+            let original = self.transport.outer(source.remote_id())
                 .filter(|outer| outer.connection.stable_id() == source.stable_id())
                 .ok_or(io::ErrorKind::NotConnected)?;
-            let destination = self
-                .transport
-                .outer(peer)
-                .ok_or(io::ErrorKind::NotConnected)?;
-            if !eligible_outer(&destination.connection) {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            let (_, route) = tokio::try_join!(self.register(original), self.register(destination))?;
+            let destination = self.transport.outer(peer).ok_or(io::ErrorKind::NotConnected)?;
+            let check = || {
+                if !self.transport.enabled() || [&original, &destination].iter().any(|outer| {
+                    let member = &outer.connection;
+                    !eligible_outer(member) || self.transport.outer(member.remote_id()).is_none_or(|current| {
+                        current.connection.stable_id() != member.stable_id()
+                    })
+                }) {
+                    return Err(io::Error::from(io::ErrorKind::NotConnected));
+                }
+                Ok(())
+            };
+            let route = tokio::select! {
+                biased;
+                _ = permission.changed() => return Err(io::ErrorKind::PermissionDenied.into()),
+                result = async {
+                    check()?;
+                    self.forwarder.make_room(&self.transport, source.remote_id(), peer).await?;
+                    check()?;
+                    let (origin, route) = tokio::try_join!(
+                        self.register(&original), self.register(&destination)
+                    )?;
+                    check()?;
+                    if self.forwarder.registered_route(source.connection()) != Some(origin)
+                        || self.forwarder.registered_route(destination.connection.connection()) != Some(route)
+                    {
+                        return Err(io::Error::from(io::ErrorKind::NotConnected));
+                    }
+                    Ok::<_, io::Error>(route)
+                } => result?,
+            };
             send.write_all(&route).await?;
             send.finish().map_err(io::Error::other)
         })
@@ -89,7 +119,7 @@ impl MemberRelayProvider {
         .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    async fn register(&self, outer: Outer) -> io::Result<Route> {
+    async fn register(&self, outer: &Outer) -> io::Result<Route> {
         let _position = outer.register.lock().await;
         let connection = &outer.connection;
         if !self.transport.enabled() || !eligible_outer(connection) {

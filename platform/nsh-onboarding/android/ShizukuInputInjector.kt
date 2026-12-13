@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 import org.miocube.onboarding.unlocked
+import org.miocube.onboarding.AndroidClipboardBridge
 
 private const val TAG = "MioCubeInput"
 private const val API = "moe.shizuku.server.IShizukuService"
@@ -367,8 +368,9 @@ internal class ShizukuInputInjector private constructor(
             if (sample.kind == "text_commit") {
                 val text = sample.label
                 require(text.toByteArray().size in 1..1024 && !text.contains('\u0000'))
-                checkNotNull(context.getSystemService(ClipboardManager::class.java))
-                    .setPrimaryClip(ClipData.newPlainText("MioCube", text))
+                AndroidClipboardBridge.writeStreamPaste(
+                    checkNotNull(context.getSystemService(ClipboardManager::class.java)), text,
+                )
             }
             if (closed.get() || size !== bounds) return@post
             check(helper.call(INPUT, APPLY) {

@@ -29,6 +29,22 @@ class StreamHostService : Service() {
         @Volatile internal var active: Capture? = null
             private set
         internal fun session(id: Long) = active?.takeIf { it.request.id == id }
+        internal fun supports(context: Context, plan: HostPlan): Boolean {
+            val display = context.getSystemService(DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return false
+            val metrics = DisplayMetrics().also { display.getRealMetrics(it) }
+            val screen = Geometry(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi, display.rotation)
+            return encoders(plan.codec).any { info ->
+                runCatching {
+                    val caps = checkNotNull(info.getCapabilitiesForType(mime(plan.codec)).videoCapabilities)
+                    val minimum = (caps.bitrateRange.lower.toLong() + 999) / 1000
+                    (plan.bitrate == 0 || minimum <= plan.bitrate) && caps.sizes(plan, screen).any { (w, h) ->
+                        caps.areSizeAndRateSupported(w, h, plan.fps.toDouble())
+                    }
+                }.getOrDefault(false)
+            }
+        }
+
         internal fun codecs(): Int = listOf(1, 2).filter { encoders(it).isNotEmpty() }.sum()
     }
 
@@ -139,6 +155,9 @@ internal class Capture(private val service: StreamHostService, val request: Host
     private var decided = false
     private var candidate: ShizukuInputInjector? = null
     private val binding = java.util.concurrent.CountDownLatch(if (request.control) 1 else 0)
+    private val scope = ProjectionScope(request.defaultDisplayRequested)
+    @Volatile private var full = false
+    private var audioGeneration = 0L
     private var systemAudio: Playback? = null
     private var audible = false
     @Volatile private var injector: ShizukuInputInjector? = null
@@ -175,21 +194,19 @@ internal class Capture(private val service: StreamHostService, val request: Host
                 rebuild()
                 // On Android 14+ wait for the actual captured bounds before
                 // opting into display-wide input or playback.
-                if (Build.VERSION.SDK_INT < 34) begin(false)
-                else worker.postDelayed({ guarded { begin(true) } }, 350)
+                if (Build.VERSION.SDK_INT < 34) {
+                    full = true
+                    begin()
+                } else worker.postDelayed(scopeTimeout, 350)
             }
         }
     }
 
-    private fun begin(videoOnly: Boolean) {
+    private fun begin() {
         if (started || ended.get()) return
         started = true
-        if (videoOnly) {
-            request.playback = false
-            request.control = false
-        }
         synchronized(decision) {
-            if (!request.control) {
+            if (!full || !request.control) {
                 candidate?.close()
                 candidate = null
                 decided = true
@@ -222,30 +239,59 @@ internal class Capture(private val service: StreamHostService, val request: Host
         return Geometry(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi, screen.rotation)
     }
 
-    private val resize = Runnable {
+    private val scopeTimeout: Runnable = Runnable {
         guarded {
-            val screen = geometry()
-            val actual = content
-            if (actual != null && actual != (screen.width to screen.height)) {
-                // An OEM can still offer an app-only projection. Never send
-                // global input or playback audio into a partial sharing grant.
-                synchronized(decision) {
-                    request.control = false
-                    decided = true
-                    candidate?.close()
-                    candidate = null
-                    disableInput()
-                }
-                request.playback = false
-                updateAudio()
-            }
-            val next = if (actual == null) screen else screen.copy(width = actual.first, height = actual.second)
-            if (next != logical) rebuild()
-            if (actual != null) begin(false)
+            if (scope.state != ProjectionScope.State.Waiting) return@guarded
+            scope.timeout()
+            scheduleResize()
+            full = false
+            disableInput()
+            begin()
+            updateAudio()
+            refresh()
         }
     }
 
-    private fun scheduleResize() {
+    private val resize = Runnable {
+        guarded {
+            if (!service.unlocked() || !Bridge.nativeProjectionCurrent(id)) {
+                stop("屏幕共享已结束。")
+                return@guarded
+            }
+            val screen = geometry()
+            pauseIfChanged(screen)
+            val actual = content
+            val next = if (actual == null) screen else screen.copy(width = actual.first, height = actual.second)
+            if (Build.VERSION.SDK_INT >= 34) {
+                scope.observe(screen.width to screen.height, screen.rotation, actual)
+                if (scope.state == ProjectionScope.State.Waiting) return@guarded
+                worker.removeCallbacks(scopeTimeout)
+            }
+            val resume = !full
+            if (next != logical) rebuild()
+            full = Build.VERSION.SDK_INT < 34 || scope.state == ProjectionScope.State.Full
+            if (full && resume) injector?.resize(logical.width, logical.height)
+            if (!started) begin() else updateAudio()
+            refresh()
+        }
+    }
+
+    private fun pauseIfChanged(screen: Geometry) {
+        if (Build.VERSION.SDK_INT >= 34 && full &&
+            (content != (screen.width to screen.height) || logical != screen)
+        ) {
+            // Suspend at the first unpaired callback, not after debounce. The
+            // original choices and helper survive only this same-grant window.
+            full = false
+            injector?.pauseInput()
+            updateAudio()
+            scope.pause()
+            worker.postDelayed(scopeTimeout, 1000)
+        }
+    }
+
+    private fun scheduleResize(): Unit = guarded {
+        pauseIfChanged(geometry())
         worker.removeCallbacks(resize)
         worker.postDelayed(resize, 60)
     }
@@ -305,7 +351,7 @@ internal class Capture(private val service: StreamHostService, val request: Host
             old.surface = next.surface
         }
         reportApplied(next, next.codec.name)
-        injector?.resize(logical.width, logical.height)
+        if (full) injector?.resize(logical.width, logical.height)
     }
 
     private fun reportApplied(video: Encoder, newEncoder: String?) {
@@ -343,27 +389,36 @@ internal class Capture(private val service: StreamHostService, val request: Host
     }
 
     private fun updateAudio() {
-        if (!started || !plan.audio || !request.opus || !request.playback) {
-            systemAudio?.close()
-            systemAudio = null
-            sound(false)
+        if (!started || !full || !plan.audio || !request.opus || !request.playback) {
+            systemAudio?.let { playback ->
+                systemAudio = null
+                Bridge.nativeProjectionSound(id, playback.generation, false)
+                playback.close()
+            }
+            audible = false
+            refresh()
         } else if (Build.VERSION.SDK_INT >= 29 && systemAudio == null) {
-            val playback = Playback(checkNotNull(projection), id, origin) { source, active ->
-                worker.post { if (systemAudio === source && !ended.get()) sound(active) }
+            audioGeneration = Math.incrementExact(audioGeneration)
+            val playback = Playback(checkNotNull(projection), id, origin, audioGeneration) { source, active ->
+                worker.post {
+                    if (systemAudio === source && !ended.get()) {
+                        audible = active
+                        refresh()
+                    }
+                }
             }
             systemAudio = playback
             playback.start()
         }
     }
 
-    private fun sound(on: Boolean) {
-        audible = on
-        Bridge.nativeProjectionSound(id, on)
-        refresh()
-    }
-
     private fun refresh() {
-        val mode = if (injector != null) "Shizuku 增强控制" else "仅观看"
+        val mode = when {
+            scope.state == ProjectionScope.State.Restricted -> "仅观看 · 请重新授权全屏共享以使用控制和声音"
+            !full -> "正在确认共享范围"
+            injector != null -> "Shizuku 增强控制"
+            else -> "仅观看"
+        }
         service.refresh(this, mode + if (audible) " · 系统声音" else " · 无声音")
     }
 
@@ -400,7 +455,7 @@ internal class Capture(private val service: StreamHostService, val request: Host
             decided = true
             val helper = candidate ?: return false
             candidate = null
-            if (!started || !timely || !helper.live() || ended.get() || !request.control ||
+            if (!started || !full || !timely || !helper.live() || ended.get() || !request.control ||
                 !service.unlocked() || !Bridge.nativeProjectionCurrent(id)) {
                 helper.close()
                 return false
@@ -411,7 +466,13 @@ internal class Capture(private val service: StreamHostService, val request: Host
             return true
         }
     }
-    fun input(json: String) = !ended.get() && injector?.send(json) == true
+    fun input(json: String): Boolean {
+        if (ended.get()) return false
+        if (!full) return true // Paused input is discarded, never buffered for a later geometry.
+        if (injector?.send(json) == true) return true
+        worker.post { disableInput() }
+        return false
+    }
 
     fun stop(reason: String) {
         if (!ended.compareAndSet(false, true)) return
@@ -464,6 +525,18 @@ private fun encoders(codec: Int): List<MediaCodecInfo> = MediaCodecList(MediaCod
                 info.getCapabilitiesForType(mime(codec)).colorFormats }.getOrDefault(false)
     }.sortedBy { if (it.name.startsWith("c2.qti.") || it.name.startsWith("c2.exynos.")) 0 else 1 }
 
+private fun MediaCodecInfo.VideoCapabilities.sizes(plan: HostPlan, screen: Geometry): List<Pair<Int, Int>> {
+    val portrait = screen.height > screen.width
+    val maxW = if (portrait) plan.height else plan.width
+    val maxH = if (portrait) plan.width else plan.height
+    val scale = min(1.0, min(maxW.toDouble() / screen.width, maxH.toDouble() / screen.height))
+    return listOf(1.0, 0.75, 0.5).map { factor ->
+        val w = (screen.width * scale * factor).toInt().let { it - it % maxOf(2, widthAlignment) }
+        val h = (screen.height * scale * factor).toInt().let { it - it % maxOf(2, heightAlignment) }
+        w to h
+    }
+}
+
 private data class Rate(val fps: Int, val kbps: Int)
 
 private fun MediaCodecInfo.VideoCapabilities.budget(
@@ -489,16 +562,11 @@ private class Encoder(
     companion object {
         fun open(id: Long, revision: Long, plan: HostPlan, screen: Geometry,
                  handler: Handler, callback: MediaCodec.Callback): Encoder {
-            val portrait = screen.height > screen.width
-            val maxW = if (portrait) plan.height else plan.width
-            val maxH = if (portrait) plan.width else plan.height
-            val scale = min(1.0, min(maxW.toDouble() / screen.width, maxH.toDouble() / screen.height))
             val mime = mime(plan.codec)
             for (info in encoders(plan.codec)) {
                 val caps = info.getCapabilitiesForType(mime).videoCapabilities ?: continue
-                for (factor in listOf(1.0, 0.75, 0.5)) {
-                    val w = (screen.width * scale * factor).toInt().let { it - it % maxOf(2, caps.widthAlignment) }
-                    val h = (screen.height * scale * factor).toInt().let { it - it % maxOf(2, caps.heightAlignment) }
+                for ((w, h) in caps.sizes(plan, screen)) {
+                    if (revision == 0L && !caps.areSizeAndRateSupported(w, h, plan.fps.toDouble())) continue
                     val rate = caps.budget(id, revision, plan, w, h) ?: continue
                     val fps = rate.fps
                     var codec: MediaCodec? = null
@@ -581,6 +649,7 @@ private class Encoder(
 // Playback only. stop() interrupts a blocking AudioRecord read on shutdown.
 private class Playback(
     private val projection: MediaProjection, private val sessionId: Long, private val origin: Long,
+    val generation: Long,
     private val report: (Playback, Boolean) -> Unit,
 ) : Thread("miocube-playback") {
     private val closed = AtomicBoolean()
@@ -627,6 +696,7 @@ private class Playback(
             runCatching { record?.release() }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
+            Bridge.nativeProjectionSound(sessionId, generation, false)
             report(this, false)
         }
     }
@@ -634,7 +704,10 @@ private class Playback(
     private fun pump(record: AudioRecord, codec: MediaCodec) {
         val pcm = ByteArray(3840) // 20 ms, stereo PCM16
         val info = MediaCodec.BufferInfo()
-        var sequence = 0
+        fun activate() {
+            Bridge.nativeProjectionSound(sessionId, generation, true)
+            report(this, true)
+        }
         var pts = (System.nanoTime() / 1000 - origin).coerceAtLeast(0)
         var silent = 0
         var nextMarker = 0L
@@ -651,8 +724,8 @@ private class Playback(
                         time > lastSent && !closed.get()) {
                         val data = checkNotNull(codec.getOutputBuffer(index)).slice()
                         check(data.isDirect && data.remaining() in 1..4096)
-                        if (sequence == 0) report(this, true)
-                        Bridge.nativeProjectionAudio(sessionId, sequence++, time, data, data.remaining())
+                        if (lastSent < 0) activate()
+                        Bridge.nativeProjectionAudio(sessionId, generation, time, data, data.remaining())
                         lastSent = time
                     }
                 } finally {
@@ -674,8 +747,8 @@ private class Playback(
                 if (pts >= nextMarker) {
                     drain()
                     if (!closed.get() && pts > lastSent) {
-                        if (sequence == 0) report(this, true)
-                        Bridge.nativeProjectionAudio(sessionId, sequence++, pts, null, 0)
+                        if (lastSent < 0) activate()
+                        Bridge.nativeProjectionAudio(sessionId, generation, pts, null, 0)
                         lastSent = pts
                         nextMarker = (if (nextMarker == 0L) pts else nextMarker) + 250_000L
                     }

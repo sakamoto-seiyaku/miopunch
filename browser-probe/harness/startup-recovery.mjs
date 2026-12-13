@@ -119,11 +119,65 @@ async function offlineReopen(page) {
   return () => { blocked = false; };
 }
 
+async function renewMigration(profile) {
+  const source = await profile();
+  const destination = await profile();
+  for (const page of [source, destination]) {
+    await start(page, 'create');
+    await page.evaluate(() => node.export_paper_recovery_card(true));
+    await call(page, 'acknowledge_recovery_saved');
+  }
+  const old = await status(source);
+  const target = await status(destination);
+  const token = link => JSON.parse(Buffer.from(link.slice('miocube://invite/'.length),
+    'base64url').toString()).precode;
+  const expires = BigInt(Math.floor(Date.now() / 1000) + 3);
+  const first = await call(destination, 'precode_invitation', expires, 2n);
+  await close(destination);
+  const begun = JSON.parse(await call(source, 'begin_network_migration', first));
+  await close(source);
+  await start(source);
+  await source.waitForFunction(until => Date.now() >= until, Number(expires) * 1000);
+  await start(destination);
+  await online(destination);
+  const progress = async () => JSON.parse(await call(source, 'migration_progress'));
+  assert.equal((await progress()).admission.request_id, begun.admission.request_id);
+  assert.equal((await status(source)).network, old.network);
+  const fresh = await call(destination, 'precode_invitation',
+    BigInt(Math.floor(Date.now() / 1000) + 3600), 2n);
+  const renewed = JSON.parse(await call(source, 'begin_network_migration', fresh));
+  assert.notEqual(renewed.admission.request_id, begun.admission.request_id);
+  await source.waitForFunction(() => JSON.parse(node.migration_progress()).switched);
+  assert.equal(await call(destination, 'precode_usage', token(first)), 0n);
+  assert.equal(await call(destination, 'precode_usage', token(fresh)), 1n);
+  await close(source);
+  await start(source);
+  assert.equal((await progress()).replacement, 'ConfirmSourceExit');
+  await assert.rejects(call(source, 'prepare_node_replacement', 'test migration departure'),
+    /old network membership remains active/);
+  const active = await status(source);
+  assert.equal(active.network, target.network);
+  assert.equal(active.id, old.id);
+  assert.equal(active.stage, 'Complete');
+  await close(source);
+  await close(destination);
+}
+
 async function recovery(profile) {
   const creator = await profile();
   await start(creator, 'create');
   const original = await status(creator);
   assert.equal(original.stage, 'AwaitingRecoverySave');
+  // Encryption completed, but the page disappeared before requesting download.
+  await creator.evaluate(async () => {
+    window.undelivered = await node.export_recovery_in_worker('delivery boundary test');
+  });
+  assert.equal((await status(creator)).recovery_exported, false);
+  await close(creator);
+  await start(creator);
+  await assert.rejects(creator.evaluate(() => node.record_recovery_delivery(undelivered)));
+  await assert.rejects(call(creator, 'acknowledge_recovery_saved'), /export the recovery card first/);
+  assert.equal((await status(creator)).recovery_exported, false);
   await creator.evaluate(async () => { window.card = await node.export_paper_recovery_card(true); });
   const reconnect = await offlineReopen(creator);
   const next = await profile(creator.context());
@@ -177,11 +231,22 @@ async function recovery(profile) {
   assert.notEqual((await status(rejected)).admission_attempt.request_id, old.request_id);
   await allowFiles(next, [await call(member, 'id')], true);
   const guest = await profile();
+  const endedLink = await call(next, 'issue_guest', JSON.stringify({ id: original.id, addrs: [] }),
+    BigInt(Math.floor(Date.now() / 1000) + 3600));
+  const inventory = async () => JSON.parse(await call(next, 'service_status')).guests;
+  const [ended] = await inventory();
+  assert.ok(endedLink && ended.can_revoke);
+  await call(next, 'revoke_guest', ended.invitation);
   const link = await call(next, 'issue_guest', JSON.stringify({ id: original.id, addrs: [] }),
     BigInt(Math.floor(Date.now() / 1000) + 5));
+  const cursor = JSON.parse(await call(next, 'state_snapshot')).cursor;
   await start(guest, 'join_guest', link);
   await guest.waitForFunction(() => JSON.parse(node.status()).stage === 'GuestExpired');
   await offlineReopen(guest);
+  const rows = await inventory();
+  assert.equal(rows.find(row => row.invitation === ended.invitation).phase, 'ended');
+  assert.ok(rows.some(row => row.phase === 'expired' && !row.can_revoke));
+  assert.notEqual(JSON.parse(await call(next, 'state_snapshot')).cursor, cursor);
 
   const fresh = await profile();
   await assert.rejects(start(fresh, 'create', undefined, { relays: [] }), /no allowed browser relay/);
@@ -192,6 +257,7 @@ async function recovery(profile) {
   const home = JSON.parse(await call(next, 'path_diagnostics')).relayHome;
   assert.equal(home.ready, false);
   assert.equal(home.publishedCount, 0);
+  await renewMigration(profile);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

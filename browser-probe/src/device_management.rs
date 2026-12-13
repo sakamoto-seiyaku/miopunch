@@ -2,10 +2,11 @@
 //! and the same real member/control paths as the Native adapter.
 use super::*;
 use crate::{
+    admission_history_wire::HistoryCheckpoint,
     data_stream::DataStream,
     device_operation::{
         ApprovalContext, ApprovalDecision, DEVICE_ALPN, DEVICE_RESULT_ALPN, DeviceAction,
-        DeviceApproval, DeviceOperation, OperationJournal,
+        DeviceApproval, DeviceOperation, OperationEntry, OperationJournal,
     },
     device_protocol::{
         DepartureDelivery, DeviceReply, DeviceRequest, RemovalNotice, ResultReply, ResultRequest,
@@ -74,7 +75,68 @@ impl<'de> Deserialize<'de> for SavedOperations {
     }
 }
 
+// The wire binding separates purposes (departure, removal, result). Never
+// append these uncommitted originals to the membership ledger page by page.
+impl BrowserGate {
+    pub(super) async fn save_decision_page(&self, page: HistoryCheckpoint) -> std::io::Result<()> {
+        self.update_saved_owned(move |saved| {
+            if page.binding.anchor != saved.invitation()?.anchor {
+                return Err(rejected());
+            }
+            saved
+                .decision_pages
+                .retain(|prior| prior.binding != page.binding);
+            // Dropping an old cursor loses only a resume optimization.
+            if saved.decision_pages.len() >= 32 {
+                saved.decision_pages.remove(0);
+            }
+            saved.decision_pages.push(page);
+            Ok(())
+        })
+        .await
+        .map_err(|cause| std::io::Error::other(format!("{cause:?}")))
+    }
+}
+
 impl SavedNode {
+    pub(super) fn decision_page(
+        &self,
+        peer: VerifyingKey,
+        purpose: u64,
+        request: Option<[u8; 16]>,
+    ) -> Option<HistoryCheckpoint> {
+        self.decision_pages
+            .iter()
+            .rev()
+            .find(|page| {
+                page.binding.provider == *peer.as_bytes()
+                    && page.binding.generation == purpose
+                    && request.is_none_or(|id| id == page.binding.request)
+            })
+            .cloned()
+    }
+
+    pub(super) fn clear_decision_page(&mut self, peer: VerifyingKey, purpose: u64, id: Hash) {
+        self.decision_pages.retain(|page| {
+            page.binding.provider != *peer.as_bytes()
+                || page.binding.generation != purpose
+                || page.authorization != id
+        });
+    }
+
+    fn operation_projection(
+        &self,
+        entry: &OperationEntry,
+        auth: &ManagementAuth,
+    ) -> serde_json::Value {
+        let local = self.identity();
+        let mut view = entry.view(local, auth);
+        if let Ok(routes) = entry.confirmation_routes(auth, local, self.creator_seed.is_some()) {
+            view["confirmation_routes"] = serde_json::json!(routes);
+        }
+        view
+    }
+
     fn propose_device_operation(
         &mut self,
         action: DeviceAction,
@@ -96,12 +158,7 @@ impl SavedNode {
             DeviceOperation::propose_from_access(anchor, &access, action, target).map_err(error)?;
         let id = operation.id;
         self.operations.retain(operation).map_err(error)?;
-        Ok(self
-            .operations
-            .get(id)
-            .map_err(error)?
-            .view(access.local, &access.auth)
-            .to_string())
+        self.operation_view(id)
     }
 
     pub(super) fn approved_operation(
@@ -287,19 +344,25 @@ impl BrowserNetwork {
         self.refresh_service_snapshot().await?;
         self.require_device_ready()?;
         let id = operation.parse().map_err(error)?;
-        let operation = self
-            .saved
-            .operations
-            .get(id)
-            .map_err(error)?
-            .operation
-            .clone();
-        if operation.description.initiator != self.saved.identity() || !operation.requires_genesis()
-        {
+        let entry = self.saved.operations.get(id).map_err(error)?;
+        let auth = self.saved.verify()?.ok_or_else(rejected)?;
+        let peer: VerifyingKey = custodian.parse().map_err(error)?;
+        let routes = entry
+            .confirmation_routes(
+                &auth,
+                self.saved.identity(),
+                self.saved.creator_seed.is_some(),
+            )
+            .map_err(error)?;
+        if !routes.request.contains(&peer) {
             return Err(rejected());
         }
+        let operation = entry.operation.clone();
         let connection = self
-            .connect_target(custodian.parse().map_err(error)?, DEVICE_ALPN)
+            .connect_target(
+                iroh_base::EndpointId::from_bytes(peer.as_bytes()).map_err(error)?,
+                DEVICE_ALPN,
+            )
             .await?;
         let _close = RequestConnection(Some(connection.clone()));
         let mut stream = DataStream::open(&connection).await.map_err(error)?;
@@ -363,14 +426,25 @@ impl BrowserNetwork {
         write_guest(&exchange, &ResultRequest { operation: id })
             .await
             .map_err(error)?;
-        let reply: ResultReply = read_guest(&exchange).await.map_err(error)?;
+        let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
+        let previous = self
+            .saved
+            .decision_page(peer, 2, Some(operation.description.nonce));
+        let reply = ResultReply::receive(&exchange, &operation, peer, previous, |page| {
+            self.gate.save_decision_page(page)
+        })
+        .await
+        .map_err(error)?;
+        exchange.finish_send().await.map_err(error)?;
         if let Some(approval) = reply.approval {
             self.gate
                 .update_saved(|saved| {
                     approval
                         .verify(&operation, saved.invitation()?.anchor)
                         .map_err(error)?;
+                    let record = approval.record_id();
                     *saved = saved.approved_operation(approval, reply.history.management)?;
+                    saved.clear_decision_page(peer, 2, record);
                     Ok(())
                 })
                 .await?;
@@ -385,16 +459,12 @@ impl BrowserNetwork {
 impl SavedNode {
     fn operation_view(&self, id: Hash) -> Result<String, JsValue> {
         let auth = self.verify()?.ok_or_else(rejected)?;
-        Ok(self
-            .operations
-            .get(id)
-            .map_err(error)?
-            .view(self.identity(), &auth)
-            .to_string())
+        let entry = self.operations.get(id).map_err(error)?;
+        Ok(self.operation_projection(entry, &auth).to_string())
     }
 
     pub(super) fn operation_state(&self, auth: &ManagementAuth) -> serde_json::Value {
-        serde_json::json!({"operations":self.operations.entries.iter().map(|e| e.view(self.identity(), auth)).collect::<Vec<_>>(),
+        serde_json::json!({"operations":self.operations.entries.iter().map(|e| self.operation_projection(e, auth)).collect::<Vec<_>>(),
             "holds_genesis":self.creator_seed.is_some()})
     }
 }
@@ -409,7 +479,16 @@ pub(super) async fn serve_departure(
     let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
     let (exchange, delivery) = timeout(deadline.saturating_duration_since(Instant::now()), async {
         let exchange = connection.accept_control_exchange().await.map_err(error)?;
-        let delivery: DepartureDelivery = read_guest(&exchange).await.map_err(error)?;
+        let saved = gate.service_snapshot()?;
+        let delivery = DepartureDelivery::receive(
+            &exchange,
+            saved.invitation()?.anchor,
+            peer,
+            saved.decision_page(peer, 0, None),
+            |page| gate.save_decision_page(page),
+        )
+        .await
+        .map_err(error)?;
         Ok::<_, JsValue>((exchange, delivery))
     })
     .await
@@ -432,6 +511,7 @@ pub(super) async fn serve_departure(
             }
             *saved = next;
         }
+        saved.clear_decision_page(peer, 0, delivery.approval.record_id());
         Ok(())
     })
     .await?;
@@ -467,7 +547,10 @@ pub(super) async fn serve_removal_notice(
             .map(|decision| RemovalNotice::new(decision, &saved.records))
             .transpose()
             .map_err(error)?;
-        write_guest(&exchange, &notice).await.map_err(error)?;
+        RemovalNotice::respond(&exchange, notice)
+            .await
+            .map_err(error)?;
+        exchange.finish_send().await.map_err(error)?;
         connection.revocation_handle().closed().await;
         Ok(())
     })
@@ -543,17 +626,9 @@ pub(super) async fn serve_result(
     let request: ResultRequest = read_guest(&exchange).await.map_err(error)?;
     let saved = gate.installed().await?;
     let entry = saved.operations.get(request.operation).map_err(error)?;
-    if entry.operation.description.initiator != peer {
-        return Err(rejected());
-    }
-    let reply = ResultReply {
-        approval: entry.approval.clone(),
-        history: ServiceBundle {
-            management: entry.receipt_history.clone(),
-            services: Vec::new(),
-        },
-    };
-    write_guest(&exchange, &reply).await.map_err(error)?;
+    ResultReply::respond(&exchange, &request, peer, entry)
+        .await
+        .map_err(error)?;
     exchange.finish_send().await.map_err(error)?;
     let _ = n0_future::time::timeout(
         Duration::from_secs(5),

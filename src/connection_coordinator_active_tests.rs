@@ -41,6 +41,64 @@ async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork) {
     )
 }
 
+#[tokio::test]
+async fn vn_activity_frees_one_native_standby_slot_without_redialing_the_live_peer() {
+    use crate::{member_standby::MemberStandby, resources::ContactClass};
+    let (dir, mut caller, first) = admitted_pair().await;
+    let second = add_member(&mut caller, &dir.path().join("second")).await;
+    let mut config = caller.resource_configuration().unwrap();
+    config.maintenance.standby_member_limit = Some(1);
+    let local = Arc::new(
+        caller
+            .bind_application_with_config(Ipv4Addr::LOCALHOST, config)
+            .await
+            .unwrap(),
+    );
+    // Standalone peers drive their own admission loops. Only the caller
+    // uses the application's maintenance loop and its single idle slot.
+    let builder = || {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+    };
+    let setup = Duration::from_secs(5);
+    let a = first
+        .bind_member_fusion_endpoint_with(builder(), setup)
+        .await
+        .unwrap();
+    let b = second
+        .bind_member_fusion_endpoint_with(builder(), setup)
+        .await
+        .unwrap();
+    let (fusion, gate) = local.member_fusion.as_ref().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let live = local.connect_member(a.addr(), deadline).await.unwrap();
+    let original = live.stable_id();
+    local.remember(b.addr(), ContactClass::Standby);
+    let mut standby = MemberStandby::new(&local);
+    assert_eq!(fusion.standby_occupancy(), 1);
+    standby.schedule(&local, gate);
+    assert_eq!(standby.len(), 0);
+
+    live.record_vn_activity();
+    standby.eligibility_changed();
+    standby.schedule(&local, gate);
+    assert_eq!(standby.len(), 1);
+    tokio::time::timeout(Duration::from_secs(4), standby.completed())
+        .await
+        .unwrap();
+    let connections = gate.live_member_connections();
+    assert!(connections.iter().any(|c| c.remote_id() == b.id()));
+    assert!(connections.iter().any(|c| c.stable_id() == original));
+    assert_eq!(fusion.standby_occupancy(), 1);
+    drop((connections, live));
+    standby.stop().await;
+    let local = Arc::into_inner(local).unwrap();
+    tokio::join!(local.close(), a.close(), b.close());
+    tokio::join!(caller.close(), first.close(), second.close());
+}
+
 async fn add_member(a: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
     let mut b = NativeNetwork::join(path, a.manual_invitation().unwrap())
         .await
@@ -2733,6 +2791,19 @@ async fn active_tcp_rollback_preserves_original_paths_and_streams() {
     )
     .await
     .expect("native TCP rollback must preserve both original streams");
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn active_tcp_keeps_the_observation_through_bilateral_commit() {
+    let (observer, server) = tcp_binding_observer::tcp_binding_observer(None, 0).await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        scenario_with_native(Fault::CompletedControlClose, true, Some(observer)),
+    )
+    .await
+    .expect("TCP-only commit must survive control cleanup and preserve both streams");
     server.abort();
 }
 

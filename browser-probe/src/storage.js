@@ -1,3 +1,72 @@
+// One owner per WASM node generation. Default unknown commands to &mut self.
+// Subscriptions borrow only while creating the SDK promise, not while idle.
+const sharedCalls = new Set([
+  'state_snapshot', 'observe_state', 'file_status', 'observe_files', 'admission_requests',
+  'invitation', 'status', 'approve_file', 'reject_file', 'cancel_file', 'send_file', 'received_file',
+  'attach_terminal', 'detach_terminal', 'open_desktop_stream_cancellable',
+  'check_file_result', 'continue_file', 'clear_file_partial', 'abandon_file',
+  'export_recovery_in_worker', 'record_recovery_delivery', 'forward_exchange', 'terminal_output',
+  'send_terminal_line', 'begin_web_response', 'read_web_binary', 'cancel_web_request',
+]);
+
+export function createNodeOwner(node) {
+  const cancel = node.cancellation_handle();
+  const calls = new Set();
+  const queue = [];
+  let writing = false;
+  let closing;
+
+  function admit() {
+    while (!closing && !writing && queue.length) {
+      // Only a short projection may pass a waiting writer.
+      const index = calls.size && queue[0].write ? queue.findIndex(job => job.observe) : 0;
+      if (index < 0) return;
+      const job = queue.splice(index, 1)[0];
+      writing = job.write;
+      const call = Promise.resolve().then(() => {
+        if (closing) throw new Error('Node is closing.');
+        const result = job.action(node);
+        if (!job.subscription) return result;
+        // The SDK moved the wait into its own subscription. Resolve the
+        // caller with that promise, but release this borrow immediately.
+        job.resolve(result);
+      }).finally(() => {
+        calls.delete(call);
+        writing = false;
+        admit();
+      });
+      calls.add(call);
+      call.then(job.resolve, job.reject);
+    }
+  }
+
+  function run(method, action) {
+    if (closing) return Promise.reject(new Error('Node is closing.'));
+    return new Promise((resolve, reject) => {
+      const subscription = method === 'observe_state' || method === 'observe_files';
+      queue.push({
+        action, write: !sharedCalls.has(method), subscription,
+        observe: subscription || method === 'state_snapshot' || method === 'file_status' || method === 'cancel_web_request',
+        resolve, reject,
+      });
+      admit();
+    });
+  }
+
+  function close() {
+    if (closing) return closing;
+    closing = Promise.allSettled(calls).then(async () => {
+      try { await node.close(); }
+      finally { cancel.free(); node.free(); }
+    });
+    for (const job of queue.splice(0)) job.reject(new Error('Node is closing.'));
+    cancel.cancel();
+    return closing;
+  }
+
+  return Object.freeze({ run, close });
+}
+
 // One origin owns one node identity. A page holds the Web Lock for its lifetime;
 // browser reclamation releases it. Other pages fail promptly rather than opening
 // competing endpoints under the same key. No storage or keys go to the server.
@@ -178,17 +247,6 @@ async function trackSave(token, write) {
   finally { lease.saves.delete(save); }
 }
 
-const receiptKey = 'admission-receipts';
-export async function readAdmissionReceipts(token) {
-  return JSON.stringify(await readNode(token, receiptKey) ?? {});
-}
-
-export function settleAdmissionReceipt(token, wire) {
-  return trackSave(token, () => writeNode(leases.get(token), store => {
-    updateReceipts(store, receipts => { delete receipts[wire]; });
-  }));
-}
-
 // Keep the legacy prefix and singleton dictionary shape for diagnostics.
 // A scope's old dictionary is split atomically on its first open.
 const fileKey = (scope, id) => ['file-tasks-v1', scope, id];
@@ -197,7 +255,7 @@ const fileIndex = row => ({ saved: row?.saved === true, updated: row?.updated ??
 
 export async function readFileTasks(token, scope) {
   const lease = leases.get(token);
-  let tasks;
+  let tasks, keys;
   await trackSave(token, () => writeNode(lease, store => {
     const key = ['file-tasks-v1', scope];
     const legacy = store.get(key);
@@ -211,16 +269,25 @@ export async function readFileTasks(token, scope) {
         store.put(visible, indexKey(scope));
         store.delete(key);
       }
-      tasks = store.getAll(IDBKeyRange.bound(key, fileKey(scope, []), true));
+      const range = IDBKeyRange.bound(key, fileKey(scope, []), true);
+      keys = store.getAllKeys(range);
+      tasks = store.getAll(range);
     };
   }));
-  return tasks.result.flatMap(set => Object.values(set))
+  // Use the actual storage key even when the singleton or its body is corrupt.
+  return tasks.result.map((set, index) => {
+    const id = keys.result[index][2];
+    return { ...set?.[id], storageId: id };
+  })
     .sort((a, b) => Number(!!b?.saved) - Number(!!a?.saved) || (a?.updated ?? 0) - (b?.updated ?? 0));
 }
 
 export async function readFileTask(token, scope, id) {
   const entry = await readNode(token, fileKey(scope, id));
-  return entry && Object.hasOwn(entry, id) ? entry[id] : null;
+  if (entry === null) return null;
+  if (!entry || !Object.hasOwn(entry, id) || !entry[id])
+    throw new Error('file task key mismatch');
+  return { ...entry[id], storageId: id };
 }
 
 // IDB orders overlapping readwrite transactions. A per-row tail additionally
@@ -276,16 +343,7 @@ export function removeFileTask(token, scope, id, onlyCleared) {
   });
 }
 
-function updateReceipts(store, update) {
-  const request = store.get(receiptKey);
-  request.onsuccess = () => {
-    const receipts = request.result ?? {};
-    update(receipts);
-    store.put(receipts, receiptKey);
-  };
-}
-
-export function saveNode(token, previous, next, receipt) {
+export function saveNode(token, previous, next) {
   const lease = leases.get(token);
   return trackSave(token, () => writeNode(leases.get(token), store => {
     const request = store.get('state');
@@ -296,10 +354,6 @@ export function saveNode(token, previous, next, receipt) {
         store.delete(replicaBase);
         store.delete(replicaMetadata);
         store.delete(allReplicaRecords());
-      }
-      if (receipt) {
-        const [wire, contact] = JSON.parse(receipt);
-        updateReceipts(store, receipts => { receipts[wire] = contact; });
       }
     };
   }, () => { lease.snapshot = { version: next, raw: next }; }));

@@ -42,6 +42,129 @@ impl State {
     }
 }
 
+// Offer identity also binds the approved route and site. Neither a handle
+// rotation nor a new session may consume a control receipt from its predecessor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecoveryGrant {
+    peer: VerifyingKey,
+    offer: Hash,
+    site: u32,
+    stable: usize,
+    epoch: u64,
+    local: u64,
+    remote: u64,
+    remote_epoch: u64,
+}
+
+struct BoundFlow {
+    topology: u64,
+    binding: ProviderBinding,
+    conntrack: L3Flow,
+    retired: bool,
+}
+
+/// The only owner of the L3 consumer tuple, its expiry index and any
+/// terminal TCP control receipt. Mutations run under the VN state lock.
+#[derive(Default)]
+pub(super) struct ConsumerFlows {
+    bindings: BTreeMap<FlowTuple, BoundFlow>,
+    deadlines: BTreeSet<(Instant, FlowTuple)>,
+    recovery: TcpRecovery<RecoveryGrant>,
+}
+
+impl ConsumerFlows {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines
+            .first()
+            .map(|d| d.0)
+            .into_iter()
+            .chain(self.recovery.next_deadline())
+            .min()
+    }
+
+    pub(super) fn active_count(
+        &self,
+        grants: &ConsumerGrants,
+        table: &SubnetRoutingTable,
+    ) -> usize {
+        self.bindings
+            .iter()
+            .filter(|(key, flow)| grants.classify(table, key, flow) != FlowGrant::Retire)
+            .count()
+    }
+
+    fn remove(&mut self, key: FlowTuple) -> Option<BoundFlow> {
+        self.recovery.invalidate(key);
+        let flow = self.bindings.remove(&key)?;
+        self.deadlines.remove(&(flow.conntrack.deadline(), key));
+        Some(flow)
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        while let Some(&(deadline, key)) = self.deadlines.first() {
+            if deadline > now {
+                break;
+            }
+            self.remove(key);
+        }
+        self.recovery.purge_expired(now);
+    }
+
+    fn retire(&mut self, key: FlowTuple) {
+        if !self.bindings.get_mut(&key).unwrap().retire(key.proto) {
+            self.remove(key);
+        }
+    }
+
+    fn retire_where(&mut self, mut denied: impl FnMut(&FlowTuple, &mut BoundFlow) -> bool) {
+        self.bindings.retain(|key, flow| {
+            if !denied(key, flow) || flow.retire(key.proto) {
+                return true;
+            }
+            self.recovery.invalidate(*key);
+            self.deadlines.remove(&(flow.conntrack.deadline(), *key));
+            false
+        });
+    }
+
+    fn commit(
+        &mut self,
+        key: FlowTuple,
+        next: L3Flow,
+        now: Instant,
+        new: Option<(u64, ProviderBinding)>,
+        final_ack: Option<(RecoveryGrant, &[u8])>,
+    ) {
+        if !next.alive(now) {
+            if let Some(previous) = self.remove(key)
+                && let Some((grant, raw)) = final_ack
+            {
+                self.recovery
+                    .remember_final_ack(&previous.conntrack, grant, raw, now);
+            }
+        } else if let Some((topology, binding)) = new {
+            self.recovery.invalidate(key);
+            self.deadlines.insert((next.deadline(), key));
+            self.bindings.insert(
+                key,
+                BoundFlow {
+                    topology,
+                    binding,
+                    conntrack: next,
+                    retired: false,
+                },
+            );
+        } else {
+            let flow = self.bindings.get_mut(&key).unwrap();
+            if flow.conntrack.deadline() != next.deadline() {
+                self.deadlines.remove(&(flow.conntrack.deadline(), key));
+                self.deadlines.insert((next.deadline(), key));
+            }
+            flow.conntrack = next;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ConsumerGrants {
     // The peer may also send us return handles for our own offers. Only
@@ -51,14 +174,14 @@ pub(super) struct ConsumerGrants {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FlowGrant {
+enum FlowGrant {
     Retire,
     Suspended,
     Usable,
 }
 
 impl ConsumerGrants {
-    pub(super) fn classify(
+    fn classify(
         &self,
         table: &SubnetRoutingTable,
         tuple: &FlowTuple,
@@ -83,7 +206,7 @@ impl ConsumerGrants {
 impl BoundFlow {
     // Only a new SYN can recreate TCP. Keep a datagram tombstone until
     // the original deadline so a backup cannot inherit the tuple.
-    pub(super) fn retire(&mut self, proto: VnProto) -> bool {
+    fn retire(&mut self, proto: VnProto) -> bool {
         self.retired = true;
         proto != VnProto::Tcp
     }
@@ -331,8 +454,11 @@ impl NativeVirtualNetwork {
             );
         }
         session.snapshot_sequence = session.snapshot_sequence.checked_add(1)?;
+        // Providers confirm the return handle. Consumers echo the provider
+        // handle only after admitting that confirmation for their own grant.
         let confirmed_return_handles = ready_offers
             .iter()
+            .chain(&session.ready_offers)
             .filter_map(|id| session.remote_handle(*id))
             .collect();
         #[cfg(feature = "miocube-test-hooks")]
@@ -386,6 +512,7 @@ impl NativeVirtualNetwork {
         }
         let mut handles = BTreeMap::new();
         let mut ready = BTreeSet::new();
+        let mut reply_ready = BTreeSet::new();
         session.expire_control(&mut state);
         let confirmed: BTreeSet<_> = snapshot
             .confirmed_return_handles
@@ -416,6 +543,8 @@ impl NativeVirtualNetwork {
                 }
             } else if offer.provider != state.policy.access.local {
                 continue;
+            } else if confirmed.contains(&(binding.offer_id, binding.site_id)) {
+                reply_ready.insert(binding.offer_id);
             }
             if handles
                 .insert(binding.offer_id, (handle, binding))
@@ -458,6 +587,7 @@ impl NativeVirtualNetwork {
         // New remote handles also need a confirmation, even when there was
         // nothing queued under the previous snapshot.
         if !changes.is_empty()
+            || ready != session.ready_offers
             || handles
                 .keys()
                 .any(|id| !session.remote_handles.contains_key(id))
@@ -470,6 +600,7 @@ impl NativeVirtualNetwork {
         session.remote_handles = handles;
         session.remote_sequence = snapshot.sequence;
         session.ready_offers = ready;
+        session.reply_ready = reply_ready;
         state.lease_deadlines.remove(&(session.valid_until, peer));
         session.valid_until = Instant::now() + VN_CONTROL_LEASE;
         if session.remote_l1.is_some() || !session.remote_handles.is_empty() {
@@ -503,14 +634,237 @@ impl NativeVirtualNetwork {
         self.arm_expiry(&mut state);
     }
 
+    pub(super) fn submit_subnet(
+        &self,
+        state: &mut State,
+        parsed: &ParsedPacket,
+        raw: &[u8],
+        retry: Option<(EndpointId, Option<Hash>)>,
+        epoch: u64,
+    ) -> Option<EndpointId> {
+        let now = state.l3_now();
+        let key = outbound_tuple(parsed)?;
+        state.consumer.expire(now);
+        let route = lookup_route(&state.table, parsed.dst)?;
+        if !state.installed_subnet(route) {
+            return None;
+        }
+        let target = state
+            .policy
+            .subnet_target(parsed.dst, parsed.proto, parsed.dst_port)?;
+        let previous = state.consumer.bindings.get(&key);
+        let mut new_binding = None;
+        let binding: &ProviderBinding = if let Some(flow) = previous {
+            if retry.is_some() {
+                return None;
+            }
+            match self.grant_for(state, flow, route) {
+                FlowGrant::Retire => {
+                    state.consumer.retire(key);
+                    return None;
+                }
+                FlowGrant::Suspended => return None,
+                FlowGrant::Usable => &flow.binding,
+            }
+        } else {
+            if !can_initiate(parsed) || state.consumer.bindings.len() >= MAX_CONNTRACK_FLOWS {
+                return None;
+            }
+            let ready = {
+                let peers = self.peers.read().unwrap();
+                route
+                    .providers
+                    .iter()
+                    .filter_map(|provider| {
+                        let peer = state.policy.index.endpoint(provider.provider)?;
+                        let session = peers.get(&peer)?;
+                        (session.is_open()
+                            && self.gate.member_contact_allowed(peer)
+                            && state.policy.member(provider.provider)
+                            && session.ready_offers.contains(&provider.offer_id)
+                            && session.remote_handle(provider.offer_id).is_some())
+                        .then_some(provider.offer_id)
+                    })
+                    .collect()
+            };
+            let Some(selected) = select_provider(state, &route.route_id, &ready) else {
+                if retry.is_some() {
+                    return None;
+                }
+                let preferred = preferred_provider(state, route);
+                let provider = route
+                    .providers
+                    .iter()
+                    .find(|p| Some(p.provider) == preferred)
+                    .or_else(|| route.providers.first())?;
+                let peer = state.policy.index.endpoint(provider.provider)?;
+                if !state.policy.member(provider.provider)
+                    || !self.gate.member_contact_allowed(peer)
+                    || !state.policy.acl.allows_subnet(
+                        provider.provider,
+                        state.policy.access.local,
+                        &route.route_id,
+                        target,
+                    )
+                    || self.peers.read().unwrap().get(&peer).is_some_and(|s| {
+                        s.remote_sequence != 0 && s.remote_handle(provider.offer_id).is_none()
+                    })
+                {
+                    return None;
+                }
+                let offer = provider.offer_id;
+                return self.wait_for_contact(state, peer, Some(offer), raw);
+            };
+            new_binding.insert(selected)
+        };
+        let peer = state.policy.index.endpoint(binding.provider)?;
+        if retry.is_some_and(|identity| identity != (peer, Some(binding.offer_id)))
+            || !state.policy.acl.allows_subnet(
+                binding.provider,
+                state.policy.access.local,
+                &route.route_id,
+                target,
+            )
+        {
+            return None;
+        }
+        let prior = previous.map(|flow| flow.conntrack);
+        let next = match prior {
+            Some(flow) => flow.observe(parsed, raw, false, now),
+            None => L3Flow::start(parsed, raw, now),
+        };
+        let Some(conntrack) = next else {
+            if parsed.tcp_flags.is_some_and(|flags| flags & TCP_RST != 0)
+                && let Some(flow) = prior
+                && let Some(grant) = self.recovery_grant(state, binding.provider, binding.offer_id)
+            {
+                state.consumer.recovery.defer_abort(&flow, grant, raw, now);
+            }
+            return None;
+        };
+        if self
+            .enqueue(
+                peer,
+                raw,
+                key,
+                epoch,
+                Some((&state.policy, binding.offer_id, target)),
+                None,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let final_ack = if !conntrack.alive(now) && parsed.tcp_flags == Some(TCP_ACK) {
+            self.recovery_grant(state, binding.provider, binding.offer_id)
+        } else {
+            None
+        };
+        // No changes to the binding, deadline or completion receipt on queue refusal.
+        state.consumer.commit(
+            key,
+            conntrack,
+            now,
+            new_binding.map(|binding| (state.table.topology_revision(), binding)),
+            final_ack.map(|grant| (grant, raw)),
+        );
+        None
+    }
+
+    pub(super) fn accept_lan_return(
+        &self,
+        state: &mut State,
+        sender: VerifyingKey,
+        wire: VnFlowBinding,
+        packet: &ParsedPacket,
+        raw: &[u8],
+    ) -> bool {
+        let now = state.l3_now();
+        let Some(key) = return_tuple(packet) else {
+            return false;
+        };
+        let Some(route) =
+            lookup_route(&state.table, key.remote_ip).filter(|route| state.installed_subnet(route))
+        else {
+            return false;
+        };
+        if !state.consumer.bindings.contains_key(&key) {
+            // A duplicate FIN is control-only. Recheck the current route, ACL,
+            // source, return handle and live peer before resending the saved ACK.
+            if packet.tcp_flags == Some(TCP_FIN | TCP_ACK)
+                && self.valid_outbound_source(state, key.local_ip)
+                && route.site_id == wire.site_id
+                && route
+                    .providers
+                    .iter()
+                    .any(|p| p.provider == sender && p.offer_id == wire.offer_id)
+                && let Some(grant) = self.recovery_grant(state, sender, wire.offer_id)
+                && grant.local == wire.auth_epoch
+                && let Some(ack) = state.consumer.recovery.duplicate_fin_ack(&grant, raw, now)
+                && let Some(target) =
+                    state
+                        .policy
+                        .subnet_target(key.remote_ip, key.proto, key.remote_port)
+                && state.policy.acl.allows_subnet(
+                    sender,
+                    state.policy.access.local,
+                    &route.route_id,
+                    target,
+                )
+                && let Some(peer) = state.policy.index.endpoint(sender)
+            {
+                let _ = self.enqueue(
+                    peer,
+                    ack,
+                    key,
+                    grant.epoch,
+                    Some((&state.policy, wire.offer_id, target)),
+                    None,
+                );
+            }
+            return false;
+        }
+        let Some(flow) = state.consumer.bindings.get(&key).filter(|flow| {
+            flow.binding.provider == sender
+                && match packet.src {
+                    IpAddr::V4(ip) => {
+                        flow.binding.mode == RouteMode::BareIpv4
+                            && flow.binding.prefix.contains_unicast_host(ip)
+                    }
+                    IpAddr::V6(ip) => {
+                        flow.binding.mode == RouteMode::Via6
+                            && decode_via6(&state.policy.pool, ip).is_some_and(|(site, addr)| {
+                                site == flow.binding.site_id
+                                    && flow.binding.prefix.contains_unicast_host(addr)
+                            })
+                    }
+                }
+                && (flow.binding.offer_id, flow.binding.site_id) == (wire.offer_id, wire.site_id)
+                && flow.conntrack.alive(now)
+                && self.grant_for(state, flow, route) == FlowGrant::Usable
+        }) else {
+            return false;
+        };
+        let Some(next) = flow.conntrack.observe(packet, raw, true, now) else {
+            return false;
+        };
+        state.consumer.commit(key, next, now, None, None);
+        if next.alive(now)
+            && state.consumer.recovery.next_deadline().is_some()
+            && packet.tcp_flags.is_some_and(|flags| flags & TCP_ACK != 0)
+            && let Some(grant) = self.recovery_grant(state, sender, wire.offer_id)
+            && let Some(abort) = state.consumer.recovery.take_abort(key, &grant, &next, now)
+            && let Ok(reset) = parse_unicast_l3_packet(&abort)
+        {
+            self.submit_outbound(state, &reset, &abort, None);
+            return state.consumer.bindings.contains_key(&key);
+        }
+        true
+    }
+
     // Established tuples never consult an alternative provider, even during
     // the return-handle confirmation gap.
-    pub(super) fn grant_for(
-        &self,
-        state: &State,
-        flow: &BoundFlow,
-        route: &LogicalSubnetRoute,
-    ) -> FlowGrant {
+    fn grant_for(&self, state: &State, flow: &BoundFlow, route: &LogicalSubnetRoute) -> FlowGrant {
         let binding = &flow.binding;
         if flow.retired
             || route.route_id != binding.route_id
@@ -538,7 +892,7 @@ impl NativeVirtualNetwork {
         }
     }
 
-    pub(super) fn recovery_grant(
+    fn recovery_grant(
         &self,
         state: &State,
         sender: VerifyingKey,
@@ -595,19 +949,13 @@ impl NativeVirtualNetwork {
     pub(super) fn purge_dead_bindings(&self, state: &mut State) {
         let grants = self.consumer_grants(state);
         let now = state.l3_now();
-        state.flow_bindings.retain(|tuple, flow| {
-            let keep = flow.conntrack.alive(now)
-                && (grants.classify(&state.table, tuple, flow) != FlowGrant::Retire
-                    || flow.retire(tuple.proto));
-            if keep && !flow.retired {
-                flow.topology = state.table.topology_revision();
+        state.consumer.expire(now);
+        state.consumer.retire_where(|tuple, flow| {
+            if grants.classify(&state.table, tuple, flow) == FlowGrant::Retire {
+                return true;
             }
-            if !keep {
-                state
-                    .flow_deadlines
-                    .remove(&(flow.conntrack.deadline(), *tuple));
-            }
-            keep
+            flow.topology = state.table.topology_revision();
+            false
         });
     }
 }
@@ -754,6 +1102,9 @@ impl RevocationScope {
         session
             .local_by_offer
             .retain(|&id, _| !self.fences_ingress(VnBinding::Offer(id)));
+        session
+            .reply_ready
+            .retain(|&id| self.change(VnBinding::Offer(id)).is_none());
         session.ready_offers.retain(|&id| {
             let keep = !self.fences_ingress(VnBinding::Offer(id));
             if !keep {
@@ -831,11 +1182,12 @@ impl RevocationScope {
                 .and_then(|scope| scope.change(VnBinding::Offer(offer)))
         };
         state
+            .consumer
             .recovery
             .retain_grants(|_, grant| change_for(grant.peer, grant.offer).is_none());
-        state.flow_bindings.retain(|tuple, flow| {
+        state.consumer.retire_where(|tuple, flow| {
             let change = change_for(flow.binding.provider, flow.binding.offer_id);
-            let denied = match change {
+            match change {
                 Some(BindingChange::Withdrawn) => true,
                 Some(change @ BindingChange::SubnetAcl(_)) => state
                     .policy
@@ -843,14 +1195,7 @@ impl RevocationScope {
                     .is_none_or(|target| change.denies_target(&state.policy.acl, target)),
                 // Losing confirmation alone is a pause, not a withdrawal.
                 _ => false,
-            };
-            let keep = !denied || flow.retire(tuple.proto);
-            if !keep {
-                state
-                    .flow_deadlines
-                    .remove(&(flow.conntrack.deadline(), *tuple));
             }
-            keep
         });
     }
 }

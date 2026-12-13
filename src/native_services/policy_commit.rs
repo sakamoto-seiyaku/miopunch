@@ -36,6 +36,8 @@ struct LocalPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_receiver: Option<Vec<u8>>,
     desktop_input: Option<bool>,
+    // Machine-wide master only. Consent and filters belong to the current
+    // private bridge; they cannot be restored from this image.
     #[serde(default)]
     notifications: bool,
     virtual_network: Option<LocalSettings>,
@@ -623,6 +625,7 @@ impl<'a> PolicyWrite<'a> {
 }
 
 impl PolicyCommits {
+    /// Persist the provider switch independently of any user's preferences.
     pub(super) async fn commit_notifications(
         &self,
         notifications: &super::NotificationRuntime,
@@ -637,7 +640,8 @@ impl PolicyCommits {
             return Err("notification sharing requires membership".into());
         }
         let (capable, _) = notifications.declaration();
-        // The saved share switch is not proof of an attached capture host.
+        // This declaration advertises availability, not permission to open
+        // a subscription. Keep the master even when the bridge is absent.
         let next = Self::prepare_declaration(
             &tx.services,
             &tx.node,
@@ -723,5 +727,36 @@ impl PolicyCommits {
             drop(sync);
             return Ok(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saved_notification_master_does_not_restore_a_capture_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("node");
+        let client = crate::native_pairing::test_delivery::issuer(&path)
+            .await
+            .unwrap();
+        client.enable_notifications().await.unwrap();
+        client.close().await.unwrap();
+
+        let client = crate::native_client::NativeClient::open(&path, std::net::Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(client.notification_status().enabled);
+        let state = client.local_service_snapshot(false, false).await.unwrap();
+        let row = state.state(Service::Notifications).unwrap();
+        assert!(row.configured);
+        assert!(!row.supported && !row.active);
+        let declaration = state
+            .access
+            .current_declaration(state.access.local, Service::Notifications)
+            .unwrap();
+        assert!(!declaration.capable && !declaration.enabled);
+        client.close().await.unwrap();
     }
 }

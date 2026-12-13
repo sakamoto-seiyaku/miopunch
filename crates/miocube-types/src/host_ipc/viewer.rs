@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     desktop_stream::{
         AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DisplayDescriptor,
-        DisplayTopology, KeyframeReason, MediaResetReason, StreamIssue, StreamSettings,
+        DisplayTopology, KeyframeReason, MediaResetReason, Rotation, StreamIssue, StreamSettings,
         ViewerEvent,
     },
     links::MemberPathKind,
@@ -50,6 +50,7 @@ pub struct UserViewerOpenInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_name: Option<String>,
     pub frame_size: (u32, u32),
+    pub rotation: Rotation,
     pub displays: DisplayTopology,
     pub initial_route: Option<(MemberPathKind, Option<u64>)>,
 }
@@ -78,6 +79,7 @@ pub enum UserViewerServerMessage {
         encoder_name: Option<String>,
         width: u32,
         height: u32,
+        rotation: Rotation,
     },
     SequenceGap {
         media_epoch: u64,
@@ -108,4 +110,27 @@ pub enum UserViewerServerMessage {
     Closed {
         reason: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_rotation_is_per_epoch_and_never_implicitly_zero() {
+        let event = UserViewerServerMessage::EpochReset {
+            media_epoch: 2,
+            reason: None,
+            codec: Codec::H264,
+            encoder_name: None,
+            width: 1080,
+            height: 1920,
+            rotation: Rotation::R90,
+        };
+        let mut wire = serde_json::to_value(&event).unwrap();
+        let decoded: UserViewerServerMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded, event);
+        wire.as_object_mut().unwrap().remove("rotation");
+        assert!(serde_json::from_value::<UserViewerServerMessage>(wire).is_err());
+    }
 }

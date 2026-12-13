@@ -62,7 +62,9 @@ pub(super) async fn perform_virtual_network(
             return Err("后台服务控制协议暂不支持重新申领虚拟地址。".into());
         }
         #[cfg(target_os = "android")]
-        Action::AdvertiseSubnetRoute { .. } => return Err("Wi-Fi 网段必须在本机确认。".into()),
+        Action::AdvertiseSubnetRoute { .. } | Action::ReconfirmSubnetRoute { .. } => {
+            return Err("Wi-Fi 网段必须在本机确认。".into());
+        }
         #[cfg(not(target_os = "android"))]
         Action::AdvertiseSubnetRoute {
             cidr,

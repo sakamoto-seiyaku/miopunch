@@ -726,7 +726,17 @@ impl RestrictedEndpoint {
         connection: &Connection,
         remote: std::net::SocketAddr,
     ) -> io::Result<()> {
-        self.inner.open_data_path(connection, remote).await
+        // QNT opens the tuple observed on receipt. Give an explicit open the
+        // same source up front: an exact QNT tuple cannot match a pending
+        // source-less path, even when both use the same primary socket.
+        let remote = crate::socket::transports::canonical_socket_addr(remote);
+        let local = super::LocalSocketBinding {
+            id: super::LocalSocketId::PRIMARY,
+            local_addr: self.inner.inner.udp_punching_binding_for(remote).await?,
+        };
+        self.inner
+            .open_data_path_from(connection, local, remote)
+            .await
     }
 
     /// Probe a permitted carrier on an already released connection.

@@ -23,6 +23,7 @@ internal data class HostPlan(
 internal data class HostRequest(
     val id: Long, val plan: HostPlan, val peer: String, val opus: Boolean,
     var control: Boolean = false, var playback: Boolean = false,
+    var defaultDisplayRequested: Boolean = false,
 )
 
 internal fun Context.unlocked(): Boolean =
@@ -155,6 +156,7 @@ class StreamHostActivity : Activity() {
             val capture = if (Build.VERSION.SDK_INT >= 34) {
                 manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
             } else manager.createScreenCaptureIntent()
+            pending?.takeIf { it.id == id }?.defaultDisplayRequested = true
             asking = true
             startActivityForResult(capture, REQUEST)
         }.onFailure {

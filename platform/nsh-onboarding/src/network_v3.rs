@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use miocube_types::device::DeviceAction;
+use miocube_types::{device::DeviceAction, host_ipc::LocalApiAccessTier};
 use nsh_core::{
     element::{clipboard_string, dynamic, each, set_interval, when},
     prelude::*,
@@ -52,8 +52,8 @@ pub fn network_view(
     p: UiPalette,
 ) -> AnyElement {
     let send: Dispatch = Rc::new(send);
-    let count = computed(move || state.with(|s| s.requests.len()));
-    let administrator = computed(move || state.with(|s| s.administrator));
+    let count = computed(move || state.with(|s| if can_approve(s) { s.requests.len() } else { 0 }));
+    let administrator = computed(move || state.with(can_approve));
     let member = computed(move || state.with(|s| s.virtual_network_member().is_ok()));
     let invite = signal(false);
     let pairing = signal(String::new());
@@ -204,12 +204,34 @@ fn operation_message(state: Signal<Snapshot>, p: UiPalette) -> AnyElement {
     })
 }
 
+fn can_approve(s: &Snapshot) -> bool {
+    s.administrator
+        && crate::devices_v3::network_available(s)
+        && !s.guest_mode
+        && (!s.runtime_mode.is_service_attached()
+            || matches!(
+                s.service_access_tier,
+                Some(LocalApiAccessTier::Admin | LocalApiAccessTier::Operator)
+            ))
+}
+
+fn device_management_available(s: &Snapshot) -> bool {
+    crate::devices_v3::network_available(s)
+        && !s.guest_mode
+        && (!s.runtime_mode.is_service_attached()
+            || (cfg!(windows) && s.service_access_tier == Some(LocalApiAccessTier::Admin)))
+}
+
 fn members(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyElement {
     let requests = computed(move || state.with(|s| s.requests.clone()));
     let devices = computed(move || state.with(|s| s.devices.clone()));
-    let administrator = computed(move || state.with(|s| s.administrator));
+    let administrator = computed(move || state.with(can_approve));
     let manage = signal(None::<(String, DeviceAction)>);
     let send_approval = send.clone();
+    #[cfg(feature = "host-runtime")]
+    let confirmations = confirmation_panel(state, send.clone(), p);
+    #[cfg(not(feature = "host-runtime"))]
+    let confirmations = None::<View>;
 
     view()
         .flex_col()
@@ -241,6 +263,7 @@ fn members(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyElement 
                         )),
                 )
         }))
+        .child(confirmations)
         .child(
             view()
                 .flex_col()
@@ -311,6 +334,11 @@ fn pending_row(request: ReadSignal<PendingRequest>, send: Dispatch, p: UiPalette
                 )
                 .child(node_id_disclosure(applicant, p))
                 .child(
+                    text(move || request.with(|r| format!("申请 ID：{}", r.id)))
+                        .text_size(px(12.0))
+                        .text_color(p.text_2),
+                )
+                .child(
                     text("请与申请人核对完整节点 ID。批准不会开启任何共享权限。")
                         .text_color(p.text_2)
                         .text_size(px(12.0)),
@@ -354,8 +382,7 @@ fn member_row(
         let target_admin = device.with(|d| d.administrator);
         state.with(|s| {
             (
-                !own && s.administrator && s.holds_genesis,
-                !own && s.administrator && (s.holds_genesis || !target_admin),
+                !own && s.administrator && device_management_available(s),
                 target_admin,
             )
         })
@@ -391,7 +418,7 @@ fn member_row(
                 .child(node_id_disclosure(id, p)),
         )
         .child(dynamic(move || {
-            let (can_change_role, can_remove, target_admin) = permissions.get();
+            let (can_manage, target_admin) = permissions.get();
             let role = if target_admin {
                 DeviceAction::DemoteAdministrator
             } else {
@@ -399,21 +426,20 @@ fn member_row(
             };
             let role_id = manage_target.clone();
             let remove_id = manage_target.clone();
-            (can_change_role || can_remove).then(|| {
+            can_manage.then(|| {
                 button_row()
-                    .child(can_change_role.then(|| {
-                        action_button_xs(
-                            management_label(role),
-                            ButtonVariant::Secondary,
-                            p,
-                            move || manage.set(Some((role_id.clone(), role))),
-                        )
-                    }))
-                    .child(can_remove.then(|| {
-                        action_button_xs("移除设备", ButtonVariant::Danger, p, move || {
-                            manage.set(Some((remove_id.clone(), DeviceAction::RemoveMember)))
-                        })
-                    }))
+                    .child(action_button_xs(
+                        management_label(role),
+                        ButtonVariant::Secondary,
+                        p,
+                        move || manage.set(Some((role_id.clone(), role))),
+                    ))
+                    .child(action_button_xs(
+                        "移除设备",
+                        ButtonVariant::Danger,
+                        p,
+                        move || manage.set(Some((remove_id.clone(), DeviceAction::RemoveMember))),
+                    ))
             })
         }))
 }
@@ -436,6 +462,7 @@ fn manage_confirmation(
     };
     let was_admin = target.administrator;
     let genesis = action != DeviceAction::RemoveMember || was_admin;
+    let local_sign = state.with_untracked(|s| s.holds_genesis);
     modal_backdrop_card(title, close, p)
         .child(section_header(
             target.display_name.as_deref().unwrap_or("未命名设备"),
@@ -444,7 +471,9 @@ fn manage_confirmation(
         ))
         .child(text(grouped_node_id(&id)).font_family("Consolas, monospace"))
         .child(inline_note(
-            if genesis {
+            if genesis && !local_sign {
+                "先保存提案，再选择保管创世凭据的成员设备请求确认。提案保存后不会立即生效。"
+            } else if genesis {
                 "本次操作需要创世签名，确认仅用于此设备和此项变更。"
             } else {
                 "移除将撤销此设备的成员资格和相应访问权限。"
@@ -459,7 +488,9 @@ fn manage_confirmation(
         .child(
             button_row()
                 .child(action_button(
-                    if genesis {
+                    if genesis && !local_sign {
+                        "保存提案"
+                    } else if genesis {
                         "单次签名并执行"
                     } else {
                         "确认移除"
@@ -473,7 +504,8 @@ fn manage_confirmation(
                     move || {
                         let valid = state.with_untracked(|s| {
                             s.administrator
-                                && (!genesis || s.holds_genesis)
+                                && device_management_available(s)
+                                && (!genesis || s.holds_genesis == local_sign)
                                 && s.devices
                                     .iter()
                                     .any(|d| !d.own && d.id == id && d.administrator == was_admin)
@@ -488,6 +520,138 @@ fn manage_confirmation(
                 .child(action_button("取消", ButtonVariant::Ghost, true, close, p)),
         )
         .into_element()
+}
+
+#[cfg(feature = "host-runtime")]
+fn confirmation_panel(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyElement {
+    use crate::node::DeviceConfirmation::*;
+    use miocube_types::{DigestId, NodeId};
+
+    let inventory = computed(move || {
+        state.with(|s| {
+            device_management_available(s).then(|| (s.device_operations.clone(), s.devices.clone()))
+        })
+    });
+    dynamic(move || {
+        let (inventory, devices) = inventory.get()?;
+        let refresh = send.clone();
+        let mut panel = view().flex_col().gap(px(8.0)).child(
+            button_row()
+                .justify_between()
+                .child(section_block_header("创世逐项确认", p))
+                .child(action_button_sm(
+                    "刷新待确认操作",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        refresh(Action::DeviceConfirmation(List));
+                    },
+                )),
+        );
+        let Some(entries) = inventory.as_ref().and_then(|v| v["operations"].as_array()) else {
+            return Some(panel);
+        };
+        let mut pending = 0;
+        for entry in entries {
+            if entry["stage"] != "awaiting_confirmation" || entry["requires_genesis"] != true {
+                continue;
+            }
+            let routes = &entry["confirmation_routes"];
+            let proposal = &entry["operation"];
+            let description = &proposal["description"];
+            let (Ok(operation), Ok(action), Ok(initiator), Ok(target)) = (
+                serde_json::from_value::<DigestId>(routes["operation"].clone()),
+                serde_json::from_value::<DeviceAction>(description["action"].clone()),
+                serde_json::from_value::<NodeId>(description["initiator"].clone()),
+                serde_json::from_value::<NodeId>(description["target"].clone()),
+            ) else {
+                return Some(panel.child(inline_note(
+                    "无法读取操作，请刷新待确认操作。",
+                    Tone::Amber,
+                    p,
+                )));
+            };
+            if routes["operation"] != proposal["id"] {
+                return Some(panel.child(inline_note(
+                    "操作 ID 不匹配，请重新读取。",
+                    Tone::Amber,
+                    p,
+                )));
+            }
+            pending += 1;
+            let mut item = card(p)
+                .child(section_header(management_label(action), None, p))
+                .child(text(format!(
+                    "发起设备：{}",
+                    grouped_node_id(&initiator.to_string())
+                )))
+                .child(text(format!(
+                    "目标设备：{}",
+                    grouped_node_id(&target.to_string())
+                )))
+                .child(text(format!("操作 ID：{operation}")).text_color(p.text_2));
+            if routes["confirm_here"] == true {
+                let sign = send.clone();
+                item = item.child(
+                    action_button_sm(
+                        "用本机凭据确认此项",
+                        ButtonVariant::Primary,
+                        p,
+                        move || {
+                            sign(Action::DeviceConfirmation(Confirm { operation }));
+                        },
+                    )
+                    .self_start(),
+                );
+            }
+            let candidates = |name: &str| {
+                serde_json::from_value::<Vec<NodeId>>(routes[name].clone()).unwrap_or_default()
+            };
+            let request = candidates("request");
+            let collect = candidates("collect");
+            if !request.is_empty() || !collect.is_empty() {
+                item = item.child(
+                    text("请选择保管创世凭据的设备。列出的成员不一定持有凭据。")
+                        .text_color(p.text_2),
+                );
+            }
+            for device in devices.iter().filter(|d| !d.own) {
+                let Ok(peer) = device.id.parse::<NodeId>() else {
+                    continue;
+                };
+                if !request.contains(&peer) && !collect.contains(&peer) {
+                    continue;
+                }
+                let ask = send.clone();
+                let fetch = send.clone();
+                item = item.child(
+                    button_row()
+                        .child(text(format!(
+                            "{} · {}",
+                            device_name(device),
+                            short_node_id(&device.id)
+                        )))
+                        .child(request.contains(&peer).then(|| {
+                            action_button_xs(
+                                "请求确认",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    ask(Action::DeviceConfirmation(Request { operation, peer }));
+                                },
+                            )
+                        }))
+                        .child(collect.contains(&peer).then(|| {
+                            action_button_xs("取回结果", ButtonVariant::Ghost, p, move || {
+                                fetch(Action::DeviceConfirmation(Collect { operation, peer }));
+                            })
+                        })),
+                );
+            }
+            panel = panel.child(item);
+        }
+        Some(panel.child((pending == 0).then(|| empty_row("暂无待确认操作。", p))))
+    })
 }
 
 fn management_label(action: DeviceAction) -> &'static str {
@@ -520,6 +684,9 @@ pub(super) fn invitation_dialog(
             }
         }))
         .child(section_header("向出示配对码的设备发送邀请", None, p))
+        .child(text(
+            "未收到保存确认时，可用同一配对码重试。配对已结束时，请在新设备上继续已保存的配置。",
+        ))
         .child(text_field(
             "配对信息",
             "粘贴新设备显示的完整配对码",
@@ -557,7 +724,6 @@ pub(super) fn invitation_dialog(
                 !pairing.with(|payload| payload.trim().is_empty()),
                 move || {
                     let code = received_link(&pairing.get_untracked());
-                    pairing.set(String::new());
                     send(Action::Deliver(code));
                 },
                 p,
@@ -570,11 +736,13 @@ pub(super) fn invitation_dialog(
 
 fn timed_invites(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyElement {
     let features = computed(move || state.with(|s| s.host_features.clone()));
-    let precodes = computed(move || features.with(|f| f.as_ref().and_then(|f| f.precodes.clone())));
+    let precodes = computed(move || state.with(|s| s.precodes.clone()));
     let guests = computed(move || features.with(|f| f.as_ref().and_then(|f| f.guests.clone())));
     let open = signal(None::<bool>); // true: precode; false: guest
     let now = signal(now_ms());
+    let guest_time = signal(now_ms());
     set_interval(Duration::from_secs(30), move || now.set(now_ms()));
+    set_interval(Duration::from_secs(1), move || guest_time.set(now_ms()));
     let revoke_precode = send.clone();
     let revoke_guest = send.clone();
 
@@ -615,7 +783,7 @@ fn timed_invites(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyEl
                             })
                         }))
                         .child(each(
-                            move || precodes.get().unwrap_or_default(),
+                            move || precodes.get().as_deref().cloned().unwrap_or_default(),
                             |c| c.id,
                             move |code, index| {
                                 precode_row(
@@ -625,7 +793,7 @@ fn timed_invites(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyEl
                                     revoke_precode.clone(),
                                     move || {
                                         index.get() + 1
-                                            < precodes.with(|v| v.as_ref().map_or(0, Vec::len))
+                                            < precodes.with(|v| v.as_deref().map_or(0, Vec::len))
                                     },
                                     p,
                                 )
@@ -671,7 +839,7 @@ fn timed_invites(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyEl
                             move |guest, index| {
                                 guest_row(
                                     guest,
-                                    now,
+                                    guest_time,
                                     revoke_guest.clone(),
                                     move || {
                                         index.get() + 1
@@ -818,7 +986,9 @@ fn guest_row(
             )
             .child((!expired && !guest.ended).then(|| {
                 action_button_xs("立即撤销", ButtonVariant::Danger, p, move || {
-                    send(Action::RevokeGuest { id: guest.id })
+                    if now_ms() < guest.expires_at_unix_ms {
+                        send(Action::RevokeGuest { id: guest.id });
+                    }
                 })
                 .self_start()
             }))
@@ -857,12 +1027,7 @@ fn precode_form(
                     ButtonVariant::Primary,
                     true,
                     move || {
-                        if state.with_untracked(|s| {
-                            s.administrator
-                                && s.host_features
-                                    .as_ref()
-                                    .is_some_and(|f| f.precodes.is_some())
-                        }) {
+                        if state.with_untracked(|s| s.administrator && s.precodes.is_some()) {
                             let note = note.get_untracked().trim().to_owned();
                             send(Action::CreatePrecode {
                                 note: (!note.is_empty()).then_some(note),
@@ -1194,10 +1359,10 @@ pub(crate) mod virtual_network {
     use miocube_types::{
         VerifyingKeyId,
         virtual_network::{
-            OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetOfferDto,
-            SubnetRouteBlockReason, SubnetRouteViewDto, VirtualNetworkAclSnapshotDto,
-            VirtualNetworkProto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
-            VirtualNetworkStatusDto,
+            LocalVipConflict, LocalVipConflicts, OverlayProbeState, SubnetAcceptMode,
+            SubnetApprovalAction, SubnetOfferApproval, SubnetOfferDto, SubnetRouteBlockReason,
+            SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkProto,
+            VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
         },
     };
 
@@ -1236,6 +1401,7 @@ pub(crate) mod virtual_network {
             NotAccepted => ("未接受 · 尚未安装", Tone::Neutral),
             PolicyBlocked(reason) => (
                 match reason {
+                    Reason::ApprovalConflict => "策略阻止 · 批准冲突",
                     Reason::NotApproved => "策略阻止 · 待管理员审批",
                     Reason::LocalOverlap => "策略阻止 · 本地网段重叠",
                     Reason::RemoteOverlap => "策略阻止 · 远端网段重叠",
@@ -1483,7 +1649,8 @@ pub(crate) mod virtual_network {
         pool: miocube_types::virtual_network::VirtualNetworkPoolDto,
         ipv4: Option<String>,
         ipv6: Option<String>,
-        conflict: bool,
+        conflicts: LocalVipConflicts,
+        can_claim: bool,
         can_manage_local: bool,
         service: bool,
         stale: bool,
@@ -1511,7 +1678,8 @@ pub(crate) mod virtual_network {
                     pool: status.pool.clone(),
                     ipv4: status.local_ipv4.clone(),
                     ipv6: status.local_ipv6.clone(),
-                    conflict: status.local_conflict_unresolved,
+                    conflicts: status.local_conflicts,
+                    can_claim: status.can_claim_conflict_ip(),
                     can_manage_local: status.can_manage_local,
                     service: snapshot.runtime_mode.is_service_attached(),
                     stale: snapshot.virtual_network_stale,
@@ -1674,7 +1842,7 @@ pub(crate) mod virtual_network {
         view().flex_col().child(reauthorize)
             .child(row_item(p, true)
                 .child(button_row().child(badge(label, tone, p))
-                    .child(status.conflict.then(|| badge("地址冲突", Tone::Amber, p))))
+                    .child(status.conflicts.any().then(|| badge("地址冲突", Tone::Amber, p))))
                 .child(button_row()
                     .child(action_button_sm(if enabled || revoked { "关闭虚拟组网" } else { "启用虚拟组网" },
                         if enabled || revoked { ButtonVariant::Secondary } else { ButtonVariant::Primary }, p,
@@ -1699,19 +1867,22 @@ pub(crate) mod virtual_network {
                     |address| copy_virtual_address("IPv6", address, p).into_element(),
                 )))
             .child(row_kv("IPv4 地址池", status.pool.ipv4_cidr, true, p))
-            .child(row_kv("IPv6 ULA /48", status.pool.ipv6_ula_cidr, status.conflict, p))
-            .child(status.conflict.then(|| row_item(p, false).bg(p.amber_soft)
-                .child(text(if status.service {
-                    "冲突地址暂停使用。服务模式下请运行 miocube set --vnet-claim-ipv4-salt <SALT>。也可单独传入 --vnet-claim-ipv6-salt <SALT>；同时传入两个参数时必须使用相同的 salt 值。"
-                } else if status.can_manage_local {
-                    "冲突地址暂停使用，可重新申领。"
-                } else {
-                    "冲突地址暂停使用。当前没有重新申领地址的权限。"
-                }).text_size(px(12.0)).text_color(p.text_2))
-                .child((status.can_manage_local && !status.service).then(|| {
-                    action_button_sm("重新申领无冲突地址", ButtonVariant::Secondary, p,
-                        move || send(Action::ClaimVirtualIpConflict { ipv4: None, ipv6: None })).disabled(status.stale)
-                }))))
+            .child(row_kv("IPv6 ULA /48", status.pool.ipv6_ula_cidr, status.conflicts.any(), p))
+            .children([("IPv4", status.conflicts.ipv4), ("IPv6", status.conflicts.ipv6)]
+                .into_iter().filter_map(|(family, reason)| {
+                    let detail = match reason? {
+                        LocalVipConflict::PhysicalOverlap => "与本机物理网段重叠，物理网络优先。移除重叠后可恢复使用。",
+                        LocalVipConflict::AllocationCollision if !status.can_claim => "与其他成员的分配地址冲突，请联系本机管理员重新申领。",
+                        LocalVipConflict::AllocationCollision if status.service => "与其他成员的分配地址冲突，请通过 miocube set 指定新的地址 salt。",
+                        LocalVipConflict::AllocationCollision => "与其他成员的分配地址冲突，已暂停使用。",
+                    };
+                    Some(inline_note(format!("{family} {detail}"), Tone::Amber, p))
+                }))
+            .child((status.can_claim && !status.service && status.supported).then(|| {
+                action_button_sm("重新申领无冲突地址", ButtonVariant::Secondary, p,
+                    move || send(Action::ClaimVirtualIpConflict { ipv4: None, ipv6: None }))
+                    .disabled(status.stale).self_start()
+            }))
     }
 
     fn pool_editor(
@@ -1899,7 +2070,8 @@ pub(crate) mod virtual_network {
                                             selection: snapshot.wifi_selection,
                                             stale: snapshot.virtual_network_stale,
                                             can_manage_local: status.can_manage_local,
-                                            can_confirm: cfg!(target_os = "android") && show_advertise.get()
+                                            #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                                            can_confirm: show_advertise.get()
                                                 && route.with(|r| wifi_covers(&status.local_physical_subnets, &r.prefix)),
                                             can_withdraw: !cfg!(target_os = "android") || show_advertise.get(),
                                             can_accept: (cfg!(target_os = "android")
@@ -2108,6 +2280,7 @@ pub(crate) mod virtual_network {
                 Some(Via6PrefixUnavailable) => ("缺少可用的 4via6 站点前缀", Tone::Amber),
                 Some(PhysicalPrecedenceUnavailable) => ("无法保证物理网段优先", Tone::Amber),
                 Some(UnsupportedPlatform) => ("当前宿主不可用", Tone::Amber),
+                Some(ApprovalConflict) => ("批准冲突", Tone::Amber),
                 Some(NotApproved) => ("待管理员审批", Tone::Blue),
                 Some(Disabled) if route.local_accepted => ("已接受 · 路由尚未启用", Tone::Amber),
                 _ if !route
@@ -2225,6 +2398,7 @@ pub(crate) mod virtual_network {
                     ),
                     Via6PrefixUnavailable => "4via6 不可用：缺少有效的 ULA 或站点 ID。".into(),
                     UnsupportedPlatform => "当前宿主不支持子网路由。".into(),
+                    ApprovalConflict => "批准冲突，请管理员撤销不再保留的批准。".into(),
                     NotApproved => "待管理员审批。".into(),
                     Disabled => "子网路由尚未启用。".into(),
                 };
@@ -2245,6 +2419,7 @@ pub(crate) mod virtual_network {
     struct RouteControls {
         #[cfg(all(target_os = "android", feature = "host-runtime"))]
         selection: Option<miocube_native::native_client::WifiSelection>,
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
         can_confirm: bool,
         can_withdraw: bool,
         stale: bool,
@@ -2279,9 +2454,16 @@ pub(crate) mod virtual_network {
                 installed == Some(&SubnetRouteInstallability::Installed),
             )
         };
-        let has_remote_provider = route.offers.iter().any(|offer| {
-            offer.approval == SubnetOfferApproval::Approved && Some(offer.provider) != local
-        });
+        // The host marks both modes when there is no consumer route. An
+        // offline remote still qualifies; physical blockers are mode-specific.
+        let has_remote_provider = ![&route.bare_ipv4_preflight, &route.via6_preflight]
+            .iter()
+            .all(|preflight| {
+                preflight.blockers().iter().any(|blocker| {
+                    use SubnetRouteBlockReason::*;
+                    matches!(blocker.reason, NotApproved | ApprovalConflict | Disabled)
+                })
+            });
         let id = route.route_id.clone();
         row_item(p, true)
             .flex_col()
@@ -2303,8 +2485,10 @@ pub(crate) mod virtual_network {
                     .child(
                         (!cfg!(target_os = "android")
                             || has_remote_provider
-                            || route.local_accepted)
-                            .then(|| badge(label, tone, p)),
+                            || route.accept_mode.is_some()
+                            || route.blocked_reason
+                                == Some(SubnetRouteBlockReason::ApprovalConflict))
+                        .then(|| badge(label, tone, p)),
                     ),
             )
             .child(
@@ -2319,6 +2503,8 @@ pub(crate) mod virtual_network {
                             kv_row(
                                 if installed {
                                     "生效方式"
+                                } else if !route.local_accepted {
+                                    "原选择 · 当前不适用"
                                 } else {
                                     "接受方式"
                                 },
@@ -2338,7 +2524,15 @@ pub(crate) mod virtual_network {
                         )
                 }),
             )
-            .child(text("提供者").text_size(px(12.0)).text_color(p.text_3))
+            .child(
+                (!has_remote_provider && route.accept_mode.is_some()).then(|| {
+                    inline_note("本机已保存选择，当前没有获批的远端提供者。", Tone::Amber, p)
+                }),
+            )
+            .child(
+                (!route.offers.is_empty())
+                    .then(|| text("提供者").text_size(px(12.0)).text_color(p.text_3)),
+            )
             .children(route.offers.iter().zip(names).map(|(offer, name)| {
                 subnet_offer_row(
                     offer,
@@ -2353,7 +2547,11 @@ pub(crate) mod virtual_network {
             .children(
                 route_preflight_notes(route)
                     .into_iter()
-                    .filter(|_| has_remote_provider)
+                    .filter(|_| {
+                        has_remote_provider
+                            || route.blocked_reason
+                                == Some(SubnetRouteBlockReason::ApprovalConflict)
+                    })
                     .map(|note| inline_note(note, Tone::Amber, p)),
             )
             .child(
@@ -2382,7 +2580,7 @@ pub(crate) mod virtual_network {
                             p,
                         )
                     }))
-                    .child(route.local_accepted.then(|| {
+                    .child(route.accept_mode.is_some().then(|| {
                         action_button_xs("取消接受", ButtonVariant::Ghost, p, move || {
                             send(Action::UnacceptSubnetRoute {
                                 route_id: id.clone(),
@@ -2473,6 +2671,7 @@ pub(crate) mod virtual_network {
         use SubnetOfferApproval::*;
         let (approval, tone) = match offer.approval {
             Approved => ("已批准", Tone::Green),
+            Conflicted => ("批准冲突", Tone::Amber),
             Pending => ("待审批", Tone::Blue),
             Revoked => ("已撤销批准", Tone::Neutral),
             Withdrawn => ("已撤回", Tone::Neutral),
@@ -2483,23 +2682,25 @@ pub(crate) mod virtual_network {
         button_row()
             .child(text(name.to_owned()).text_color(p.text_1))
             .child(badge(approval, tone, p))
-            .child(matches!(offer.approval, Pending | Revoked).then(|| {
-                let intent = if let Some(id) = &target {
-                    format!("申请作为备提供者 → 目标路由 {id}")
-                } else {
-                    let mut site = String::from("独立新站点");
-                    if let Some(label) = &offer.label {
-                        site.push_str(&format!(" · {label}"));
-                    }
-                    if let Some(id) = &offer.route_id {
-                        site.push_str(&format!(" · 路由 ID：{id}"));
-                    }
-                    site
-                };
-                text(format!("{intent} · {}", offer.prefix))
-                    .text_size(px(12.5))
-                    .text_color(p.text_2)
-            }))
+            .child(
+                matches!(offer.approval, Pending | Revoked | Conflicted).then(|| {
+                    let intent = if let Some(id) = &target {
+                        format!("申请作为备提供者 → 目标路由 {id}")
+                    } else {
+                        let mut site = String::from("独立新站点");
+                        if let Some(label) = &offer.label {
+                            site.push_str(&format!(" · {label}"));
+                        }
+                        if let Some(id) = &offer.route_id {
+                            site.push_str(&format!(" · 路由 ID：{id}"));
+                        }
+                        site
+                    };
+                    text(format!("{intent} · {}", offer.prefix))
+                        .text_size(px(12.5))
+                        .text_color(p.text_2)
+                }),
+            )
             .child(
                 if cfg!(target_os = "android")
                     && Some(offer.provider) == local
@@ -2522,34 +2723,33 @@ pub(crate) mod virtual_network {
                     None
                 },
             )
-            .child(
-                (cfg!(target_os = "android")
-                    && controls.can_confirm
-                    && Some(offer.provider) == local
-                    && offer.approval == Approved
-                    && !offer.provider_online)
-                    .then(|| {
-                        let confirm = send.clone();
-                        let cidr = offer.prefix.clone();
-                        let label = offer.label.clone();
-                        let backup_for = target.clone();
-                        action_button_xs(
-                            "重新确认当前 Wi-Fi",
-                            ButtonVariant::Primary,
-                            p,
-                            move || {
-                                confirm(Action::AdvertiseSubnetRoute {
-                                    #[cfg(all(target_os = "android", feature = "host-runtime"))]
-                                    selection: controls.selection,
-                                    cidr: cidr.clone(),
-                                    label: label.clone(),
-                                    backup_for: backup_for.clone(),
-                                })
-                            },
-                        )
-                        .disabled(controls.stale)
-                    }),
-            )
+            .child({
+                #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                {
+                    (controls.can_confirm
+                        && controls.selection.is_some()
+                        && Some(offer.provider) == local
+                        && offer.approval == Approved
+                        && !offer.provider_online)
+                        .then(|| {
+                            let confirm = send.clone();
+                            action_button_xs(
+                                "重新确认当前 Wi-Fi",
+                                ButtonVariant::Primary,
+                                p,
+                                move || {
+                                    confirm(Action::ReconfirmSubnetRoute {
+                                        selection: controls.selection,
+                                        offer_id,
+                                    })
+                                },
+                            )
+                            .disabled(controls.stale)
+                        })
+                }
+                #[cfg(not(all(target_os = "android", feature = "host-runtime")))]
+                None::<View>
+            })
             .child(
                 (controls.can_manage_local
                     && Some(offer.provider) == local
@@ -2561,34 +2761,32 @@ pub(crate) mod virtual_network {
                         .disabled(controls.stale || !controls.can_withdraw)
                     }),
             )
-            .child(
-                (controls.can_approve && offer.approval != Withdrawn).then(|| {
-                    let approved = offer.approval == Approved;
-                    action_button_xs(
-                        if approved {
-                            "撤销批准"
-                        } else if target.is_some() {
-                            "确认关联为备提供者"
+            .child(offer.approval_action(controls.can_approve).map(|action| {
+                let revoke = action == SubnetApprovalAction::Revoke;
+                action_button_xs(
+                    if revoke {
+                        "撤销批准"
+                    } else if target.is_some() {
+                        "确认关联为备提供者"
+                    } else {
+                        "批准提供者"
+                    },
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        send(if revoke {
+                            Action::RevokeSubnetRoute { offer_id }
                         } else {
-                            "批准提供者"
-                        },
-                        ButtonVariant::Secondary,
-                        p,
-                        move || {
-                            send(if approved {
-                                Action::RevokeSubnetRoute { offer_id }
-                            } else {
-                                Action::ApproveSubnetRoute {
-                                    offer_id,
-                                    route_id: target.clone(),
-                                    priority: None,
-                                }
-                            })
-                        },
-                    )
-                    .disabled(controls.stale)
-                }),
-            )
+                            Action::ApproveSubnetRoute {
+                                offer_id,
+                                route_id: target.clone(),
+                                priority: None,
+                            }
+                        })
+                    },
+                )
+                .disabled(controls.stale)
+            }))
     }
 
     fn virtual_acl_card(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> View {

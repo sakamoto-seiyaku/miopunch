@@ -44,6 +44,7 @@ NSH = Path("platform/nsh-onboarding")
 UI_STEM = "miocube_ui"
 WEB_ASSETS = ("index.html", "manifest.webmanifest", "miocube_web_host.js")
 RECOVERY_WORKER = "miocube_recovery_worker.js"
+NODE_OWNER = Path("platform/browser/miocube_node_owner.js")
 MIME = {".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html",
         ".webmanifest": "application/manifest+json", ".json": "application/json", ".ts": "text/plain"}
 
@@ -61,7 +62,7 @@ def sha(path):
 
 
 def input_paths():
-    names = frozen_build.input_paths(ROOT) | {"scripts/build_browser_client.py"}
+    names = frozen_build.input_paths(ROOT) | {"scripts/build_browser_client.py", "browser-probe/Cargo.toml"}
     names.update(path.relative_to(ROOT).as_posix()
                  for path in (ROOT / "browser-probe/src").rglob("*") if path.is_file())
     return names
@@ -268,7 +269,7 @@ def pin_verified_browser_package(pkg, pins, *, max_cache=None):
     """Snapshot one publication under the builder's lease; release it before use."""
     with tempfile.TemporaryDirectory(prefix="wasm-", dir=pins) as directory:
         snapshot = Path(directory)
-        with cache_lease((ROOT / "target").resolve(), max_cache=max_cache):
+        with cache_lease((ROOT / "target").resolve(), max_cache=max_cache, read_only=True):
             status = check_stamp(pkg, Path(default_bindgen()).resolve(), None, None)
             if not status["fresh"]:
                 raise RuntimeError(f"WASM package is not fresh ({status['reason']}); "
@@ -383,6 +384,13 @@ def build_incremental(args):
             return report["exit"]
 
 
+def shared_node_assets(entry):
+    """Both hosts import the same sibling module from the assembled site root."""
+    if NODE_OWNER.name in entry.read_text():
+        return (NODE_OWNER,)
+    return ()
+
+
 def web_assets():
     # A module worker resolves its SDK import relative to the host, not
     # inside pkg/. A host referencing a missing worker must fail packaging.
@@ -395,6 +403,7 @@ def web_assets():
 def web_inputs():
     names = input_paths() | {(NSH / name).as_posix() for name in ("Cargo.toml", "Cargo.lock")}
     names.update((NSH / "web" / name).as_posix() for name in web_assets())
+    names.update(path.as_posix() for path in shared_node_assets(ROOT / NSH / "web/miocube_web_host.js"))
     names.update(path.relative_to(ROOT).as_posix() for path in (ROOT / NSH / "src").rglob("*")
                  if path.is_file())
     return names
@@ -441,6 +450,8 @@ def assemble_web_app(site, ui, player, sdk, stamp, profile):
     shutil.copyfile(player, site / "nsh.js")
     for name in web_assets():
         shutil.copyfile(ROOT / NSH / "web" / name, site / name)
+    for path in shared_node_assets(ROOT / NSH / "web/miocube_web_host.js"):
+        shutil.copyfile(ROOT / path, site / path.name)
     for name in stamp["artifacts"]:
         destination = site / "pkg" / name
         destination.parent.mkdir(exist_ok=True, parents=True)
@@ -464,7 +475,7 @@ def pin_web_app(site, release, active):
     store = ROOT / ".artifacts"
     runs = store / "runs"
     bundle = runs / f"web-app-{time.time_ns()}-{os.getpid()}"
-    create_artifact_directory(bundle, active, store=store)
+    create_artifact_directory(bundle, active, store=store, keep_runs=None)
     try:
         # Publish only complete releases. Per-file global GC would evict other platforms.
         staged = bundle / ".staged"

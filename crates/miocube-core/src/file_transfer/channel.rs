@@ -14,7 +14,7 @@ use std::{
 use iroh::EndpointId;
 use n0_future::time::{Instant, timeout};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
 
@@ -41,7 +41,7 @@ const CONTROL_BYTES: usize = 4096;
 /// window so a transient disconnect within `recovery_ms` never trips an early
 /// application timeout.
 fn channel_idle_timeout(budget: &ChannelContext) -> Duration {
-    let recovery = Duration::from_millis(budget.policy.recovery_ms);
+    let recovery = budget.policy.recovery_window();
     STREAM_IDLE.max(recovery.saturating_add(RECOVERY_IDLE_MARGIN))
 }
 
@@ -83,7 +83,7 @@ impl Purpose {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Open {
     #[serde(flatten)]
-    request: ChannelRequest,
+    pub(crate) request: ChannelRequest,
     #[serde(default, skip_serializing_if = "Purpose::is_transfer")]
     purpose: Purpose,
     #[serde(default, skip_serializing_if = "BodyMode::is_framed")]
@@ -534,12 +534,6 @@ fn failure(error: &ChannelFailure) -> Option<End> {
     }
 }
 
-fn opening_failure(error: ChannelFailure) -> FileError {
-    failure(&error)
-        .and_then(End::error)
-        .unwrap_or(FileError::Interrupted)
-}
-
 pub enum FileFlow<T> {
     Scoped(T),
     Member(Arc<Active<T>>),
@@ -715,216 +709,149 @@ where
     F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
     Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
 {
-    open_with_body(
-        carrier,
-        budget,
-        deadline,
-        purpose,
-        default_body_mode(purpose),
-        reconnect,
-    )
-    .await
+    let body = default_body_mode(purpose);
+    let idle_timeout = channel_idle_timeout(&budget);
+    let active = start(carrier, budget, deadline, purpose, body, reconnect, None).await?;
+    let (writer, reader) = BusinessChannel::direct_io(active.channel.clone());
+    let application = FileStream::from_channel(writer, reader, body, idle_timeout);
+    Ok((FileFlow::Member(active), application))
 }
 
 #[cfg(feature = "nat-lab-test-hooks")]
 pub async fn open_framed<T, F, Reconnect>(
-    (mut transport, mut stream, mut request): Carrier<T>,
+    carrier: Carrier<T>,
     budget: Arc<ChannelContext>,
     deadline: Instant,
     purpose: Purpose,
-    mut reconnect: Reconnect,
+    reconnect: Reconnect,
 ) -> Result<(FileFlow<T>, DataStream), FileError>
 where
     T: FileTransport + ChannelTransport,
     F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
     Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
 {
-    let body = BodyMode::Framed;
-    let pair = loop {
-        match stream
-            .open_file(
-                &Open {
-                    request: request.clone(),
-                    purpose,
-                    body,
-                },
-                Some(deadline),
-            )
-            .await
-        {
-            Ok(pair) => break pair,
-            Err(error) if error.is::<OpenReceiptLost>() && failure(&error).is_none() => {
-                (transport, stream, request) = reconnect(deadline, request)
-                    .await
-                    .map_err(opening_failure)?;
-            }
-            Err(error) => return Err(opening_failure(error)),
-        }
-    };
-    let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
     let (application, read, write) = DataStream::local(CHUNK_BYTES);
-    let runner = active.clone();
-    spawn(async move {
-        let active = runner;
-        let mut pair = pair;
-        let network = async {
-            loop {
-                match active
-                    .channel
-                    .carry(pair, &Physical(transport.clone()))
-                    .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(ChannelError::Business(error)) => return Err(error.into()),
-                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                    Err(ChannelError::NetworkInterrupted) => {}
-                }
-                let at = active.channel.begin_recovery();
-                if active.block_replacement.load(Ordering::Acquire) {
-                    n0_future::time::sleep(remaining(at)).await;
-                    return Err(RecoveryExpired.into());
-                }
-                loop {
-                    let result = timeout(remaining(at), reconnect(at, request))
-                        .await
-                        .map_err(|_| RecoveryExpired)?;
-                    let (next, incoming, next_request) = match result {
-                        Ok(next) => next,
-                        Err(error) if failure(&error).is_some() => return Err(error),
-                        Err(_) => return Err(RecoveryExpired.into()),
-                    };
-                    request = next_request;
-                    match incoming
-                        .open_file(
-                            &Open {
-                                request: request.clone(),
-                                purpose,
-                                body,
-                            },
-                            Some(at),
-                        )
-                        .await
-                    {
-                        Ok(incoming) => {
-                            active.attach(next.clone())?;
-                            (transport, pair) = (next, incoming);
-                            break;
-                        }
-                        Err(error) if failure(&error).is_some() => return Err(error),
-                        Err(error) if error.is::<OpenReceiptLost>() => continue,
-                        Err(_) => return Err(RecoveryExpired.into()),
-                    }
-                }
-            }
-        };
-        let outcome = tokio::select! {
-            outcome = active.channel.run(read, write, network) => outcome,
-            _ = active.cancel.cancelled() => Err(active.stop_reason()),
-        };
-        active.complete(outcome);
-    });
+    let active = start(
+        carrier,
+        budget,
+        deadline,
+        purpose,
+        BodyMode::Framed,
+        reconnect,
+        Some((read, write)),
+    )
+    .await?;
     Ok((FileFlow::Member(active), application))
 }
 
-async fn open_with_body<T, F, Reconnect>(
+async fn start<T, F, Reconnect>(
     (mut transport, mut stream, mut request): Carrier<T>,
     budget: Arc<ChannelContext>,
     deadline: Instant,
     purpose: Purpose,
     body: BodyMode,
     mut reconnect: Reconnect,
-) -> Result<(FileFlow<T>, FileStream), FileError>
+    local: Option<(tokio::io::DuplexStream, tokio::io::DuplexStream)>,
+) -> Result<Arc<Active<T>>, FileError>
 where
     T: FileTransport + ChannelTransport,
     F: Future<Output = Result<Carrier<T>, ChannelFailure>> + Locality + 'static,
     Reconnect: FnMut(Instant, ChannelRequest) -> F + Locality + 'static,
 {
-    let pair = loop {
-        match stream
-            .open_file(
-                &Open {
-                    request: request.clone(),
-                    purpose,
-                    body,
-                },
-                Some(deadline),
-            )
-            .await
-        {
-            Ok(pair) => break pair,
-            Err(error) if error.is::<OpenReceiptLost>() && failure(&error).is_none() => {
-                (transport, stream, request) = reconnect(deadline, request)
-                    .await
-                    .map_err(opening_failure)?;
-            }
-            Err(error) => return Err(opening_failure(error)),
-        }
-    };
-    let idle_timeout = channel_idle_timeout(&budget);
     let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
-    let (writer, reader) = BusinessChannel::direct_io(active.channel.clone());
-    let application = FileStream::from_channel(writer, reader, body, idle_timeout);
+    let opening = active.cancel.clone().drop_guard();
+    let (ready, opened) = tokio::sync::oneshot::channel();
     let runner = active.clone();
     spawn(async move {
         let active = runner;
-        let mut pair = pair;
+        let mut ready = Some(ready);
+        let mut at = deadline;
         let network = async {
             loop {
-                match active
-                    .channel
-                    .carry(pair, &Physical(transport.clone()))
-                    .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(ChannelError::Business(error)) => return Err(error.into()),
-                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                    Err(ChannelError::NetworkInterrupted) => {}
+                let open = Open {
+                    request: request.clone(),
+                    purpose,
+                    body,
+                };
+                match stream.open_file(&open, Some(at)).await {
+                    Ok(pair) => {
+                        let notify = || {
+                            if let Some(tx) = ready.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        };
+                        match active
+                            .channel
+                            .carry_ready(pair, &Physical(transport.clone()), notify)
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(ChannelError::Business(error)) => return Err(error.into()),
+                            Err(ChannelError::RecoveryExpired) => {
+                                return Err(RecoveryExpired.into());
+                            }
+                            Err(ChannelError::NetworkInterrupted) => {}
+                        }
+                    }
+                    Err(error) if failure(&error).is_some() => return Err(error),
+                    Err(error) if error.is::<OpenReceiptLost>() => {}
+                    Err(error) => return Err(error),
                 }
-                let at = active.channel.begin_recovery();
+                at = if ready.is_some() {
+                    active.channel.opening_deadline(deadline)
+                } else {
+                    active.channel.begin_recovery()
+                };
                 if active.block_replacement.load(Ordering::Acquire) {
                     n0_future::time::sleep(remaining(at)).await;
                     return Err(RecoveryExpired.into());
                 }
-                loop {
-                    let result = timeout(remaining(at), reconnect(at, request))
-                        .await
-                        .map_err(|_| RecoveryExpired)?;
-                    let (next, incoming, next_request) = match result {
-                        Ok(next) => next,
-                        Err(error) if failure(&error).is_some() => return Err(error),
-                        Err(_) => return Err(RecoveryExpired.into()),
-                    };
-                    request = next_request;
-                    match incoming
-                        .open_file(
-                            &Open {
-                                request: request.clone(),
-                                purpose,
-                                body,
-                            },
-                            Some(at),
-                        )
-                        .await
-                    {
-                        Ok(incoming) => {
-                            active.attach(next.clone())?;
-                            (transport, pair) = (next, incoming);
-                            break;
-                        }
-                        Err(error) if failure(&error).is_some() => return Err(error),
-                        Err(error) if error.is::<OpenReceiptLost>() => continue,
-                        Err(_) => return Err(RecoveryExpired.into()),
-                    }
+                let left = crate::connection_budget::remaining_at(at, Instant::now())
+                    .ok_or(RecoveryExpired)?;
+                let result = timeout(left, reconnect(at, request.clone()))
+                    .await
+                    .map_err(|_| RecoveryExpired)?;
+                let (next, incoming, attempt) = match result {
+                    Ok(next) => next,
+                    Err(error) if failure(&error).is_some() => return Err(error),
+                    Err(_) => return Err(RecoveryExpired.into()),
+                };
+                if remaining(at).is_zero()
+                    || attempt.id != request.id
+                    || attempt.origin != request.origin
+                    || !attempt.resume
+                    || attempt.generation <= request.generation
+                {
+                    return Err(RecoveryExpired.into());
                 }
+                active.attach(next.clone())?;
+                (transport, stream, request) = (next, incoming, attempt);
+            }
+        };
+        let drive = async {
+            match local {
+                Some((read, write)) => active.channel.run(read, write, network).await,
+                None => active.channel.run_direct(network).await,
             }
         };
         let outcome = tokio::select! {
-            outcome = active.channel.run_direct(network) => outcome,
+            result = drive => result,
             _ = active.cancel.cancelled() => Err(active.stop_reason()),
         };
+        if let Some(tx) = ready {
+            let reason = outcome
+                .as_ref()
+                .err()
+                .and_then(failure)
+                .and_then(End::error)
+                .unwrap_or(FileError::Interrupted);
+            let _ = tx.send(Err(reason));
+        }
         active.complete(outcome);
     });
-    Ok((FileFlow::Member(active), application))
+    opened.await.map_err(|_| FileError::Interrupted)??;
+    opening.disarm();
+    Ok(active)
 }
 
 fn remaining(deadline: Instant) -> Duration {
@@ -953,15 +880,28 @@ fn spawn(task: impl Future<Output = ()> + 'static) {
 type Key = (EndpointId, String);
 type Incoming<T> = (T, ChannelStream);
 
-pub struct FileChannels<T>(Mutex<BTreeMap<Key, Attachment<T>>>);
+const MAX_CHANNELS: usize = 16;
+
+pub struct FileChannels<T> {
+    channels: Mutex<BTreeMap<Key, Attachment<T>>>,
+    business: Arc<Semaphore>,
+    opening: Semaphore,
+    replacing: Semaphore,
+}
 
 impl<T> Default for FileChannels<T> {
     fn default() -> Self {
-        Self(Mutex::new(BTreeMap::new()))
+        Self {
+            channels: Mutex::default(),
+            business: Arc::new(Semaphore::new(MAX_CHANNELS)),
+            opening: Semaphore::new(MAX_CHANNELS),
+            replacing: Semaphore::new(MAX_CHANNELS),
+        }
     }
 }
 
 struct Attachment<T> {
+    _permit: OwnedSemaphorePermit,
     purpose: Purpose,
     body: BodyMode,
     replacements: ReplacementSlot<Incoming<T>>,
@@ -975,13 +915,22 @@ struct Registration<T> {
 
 impl<T> Drop for Registration<T> {
     fn drop(&mut self) {
-        self.channels.0.lock().unwrap().remove(&self.key);
+        self.channels.channels.lock().unwrap().remove(&self.key);
     }
 }
 
 impl<T: FileTransport + ChannelTransport> FileChannels<T> {
+    /// Dedicated guests never replace member channels. Hold this permit for
+    /// the entire scoped operation, including storage settlement.
+    pub fn admit_scoped(&self) -> Result<OwnedSemaphorePermit, FileError> {
+        self.business
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FileError::Busy)
+    }
+
     pub fn stop_receivers(&self, reason: FileError, denied: impl Fn(EndpointId, Purpose) -> bool) {
-        let receivers = self.0.lock().unwrap();
+        let receivers = self.channels.lock().unwrap();
         for ((peer, _), attachment) in receivers.iter() {
             if denied(*peer, attachment.purpose) {
                 FileFlow::Member(attachment.active.clone())
@@ -1000,11 +949,21 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         authorize: impl Fn(Purpose, bool) -> Result<(), FileError>,
         application: impl AsyncFnOnce(Purpose, FileFlow<T>, FileStream),
     ) {
-        let Ok(Open {
+        let stage = if stream.attempt.resume {
+            &self.replacing
+        } else {
+            &self.opening
+        };
+        let Ok(opening) = stage.try_acquire() else {
+            // An exhausted opening stage is not a terminal business refusal.
+            stream.fence.abort(REPLACE_CARRIER);
+            return;
+        };
+        let Ok(Ok(Open {
             request,
             purpose,
             body,
-        }) = stream.control.read_control::<Open>().await
+        })) = timeout(STREAM_IDLE, stream.control.read_control::<Open>()).await
         else {
             return;
         };
@@ -1025,6 +984,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                 slot.send((transport, stream));
             }
             Ok(Accept::New(active, replacements)) => {
+                drop(opening);
                 let _registration = Registration {
                     channels: self.clone(),
                     key,
@@ -1074,7 +1034,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         transport: &T,
         budget: Arc<ChannelContext>,
     ) -> Result<Accept<T>, ChannelReady> {
-        let mut channels = self.0.lock().unwrap();
+        let mut channels = self.channels.lock().unwrap();
         if let Some(attachment) = channels.get_mut(key) {
             if attachment.purpose != purpose || attachment.body != body {
                 return Err(ChannelReady::Rejected);
@@ -1090,13 +1050,12 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                 .map_err(ReplacementDenied::into_ready);
         }
         let (replacements, incoming) = ReplacementSlot::open(actual, request)?;
-        if channels.len() >= 16 {
-            return Err(ChannelReady::Busy);
-        }
+        let permit = self.admit_scoped().map_err(|_| ChannelReady::Busy)?;
         let active = Active::new(transport.clone(), budget, request.id.clone(), purpose);
         channels.insert(
             key.clone(),
             Attachment {
+                _permit: permit,
                 purpose,
                 body,
                 replacements,
@@ -1192,6 +1151,10 @@ mod tests {
         else {
             panic!("initial attachment");
         };
+        let _full: Vec<_> = (1..MAX_CHANNELS)
+            .map(|_| channels.admit_scoped().unwrap())
+            .collect();
+        assert!(matches!(channels.admit_scoped(), Err(FileError::Busy)));
         request.resume = true;
         request.generation = 1;
         assert!(matches!(

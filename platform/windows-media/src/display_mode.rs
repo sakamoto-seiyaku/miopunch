@@ -238,19 +238,31 @@ pub struct ModeOutcome {
     pub notice: Option<String>,
 }
 
+/// One controller per interactive desktop agent and restore journal. Serialize
+/// desktop-ready recovery ticks and capture requests through this same owner.
 pub struct DisplayModeController<B: DisplayModeBackend> {
     backend: B,
     store: DisplayRestoreStore,
     saved: Vec<DisplayModeRecord>,
-    retirement: Retirement,
+    journal: Journal,
+    session: SessionMode,
 }
 
-// Keep the exact remaining work if publication fails. Reloading the old file
-// at that point would re-arm a display we already released to the user.
-enum Retirement {
-    Idle,
-    WritePending(Vec<DisplayModeRecord>),
+// Never reload an old file after physical success but failed publication.
+// The in-memory list now contains exactly the outstanding physical work.
+enum Journal {
+    Unloaded,
+    Clean,
+    WritePending,
     CleanupPending,
+}
+
+enum SessionMode {
+    Idle,
+    Following(String),
+    // A failed switch must still block changes to another display, but
+    // desktop-ready ticks can now retry the released display too.
+    Releasing(String),
 }
 
 impl<B: DisplayModeBackend> DisplayModeController<B> {
@@ -259,57 +271,69 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
             backend,
             store,
             saved: Vec::new(),
-            retirement: Retirement::Idle,
+            journal: Journal::Unloaded,
+            session: SessionMode::Idle,
         }
     }
 
-    /// Device whose mode this controller changed and has not yet restored.
+    /// The session's adopted display, until it has physically retired.
     pub fn changed_device(&self) -> Option<&str> {
-        self.saved.last().map(|record| record.device_name.as_str())
+        match &self.session {
+            SessionMode::Idle => None,
+            SessionMode::Following(name) | SessionMode::Releasing(name) => Some(name),
+        }
     }
 
-    fn retire(&mut self, remaining: Vec<DisplayModeRecord>) -> Result<(), DisplayModeError> {
-        self.retirement = Retirement::WritePending(remaining);
-        self.finish_retirement()
+    /// True before the first desktop-ready check, after a failed recovery,
+    /// or while journal work remains. A live client mode alone needs no tick.
+    pub fn has_pending_recovery(&self) -> bool {
+        !matches!(self.journal, Journal::Clean)
+            || self.saved.iter().any(|record| !self.following(record))
     }
 
-    fn finish_retirement(&mut self) -> Result<(), DisplayModeError> {
-        if let Retirement::WritePending(records) = &self.retirement {
-            self.store.save(records)?;
-            self.retirement = if records.is_empty() {
-                Retirement::CleanupPending
-            } else {
-                Retirement::Idle
+    fn following(&self, record: &DisplayModeRecord) -> bool {
+        matches!(&self.session, SessionMode::Following(name) if name == &record.device_name)
+    }
+
+    fn sync_journal(&mut self) -> Result<(), DisplayModeError> {
+        if matches!(self.journal, Journal::Unloaded) {
+            self.journal = match self.store.load_file()? {
+                None => Journal::Clean,
+                Some(file) if file.records.is_empty() => Journal::CleanupPending,
+                Some(file) => {
+                    self.saved = file.records;
+                    Journal::Clean
+                }
             };
         }
-        if matches!(self.retirement, Retirement::CleanupPending) {
+        if matches!(self.journal, Journal::WritePending) {
+            self.store.save(&self.saved)?;
+            self.journal = if self.saved.is_empty() {
+                Journal::CleanupPending
+            } else {
+                Journal::Clean
+            };
+        }
+        if matches!(self.journal, Journal::CleanupPending) {
             self.store.clear()?;
-            self.retirement = Retirement::Idle;
+            self.journal = Journal::Clean;
         }
         Ok(())
     }
 
-    fn load_pending(&mut self) -> Result<Vec<DisplayModeRecord>, DisplayModeError> {
-        let Some(file) = self.store.load_file()? else {
-            return Ok(Vec::new());
-        };
-        if file.records.is_empty() {
-            self.retirement = Retirement::CleanupPending;
-            self.finish_retirement()?;
-        }
-        Ok(file.records)
-    }
-
-    /// Startup recovery: restores whatever a previous (crashed) run left in the
-    /// restore file, then clears the file. Records for displays that no longer
-    /// exist are dropped. Returns the restored records.
+    /// Run at startup and again when the desktop is available and recovery
+    /// remains pending. Never undo an active client mode. Retire each success
+    /// or missing device before proceeding, even if a neighbour failed.
     pub fn recover(&mut self) -> Result<Vec<DisplayModeRecord>, DisplayModeError> {
-        self.finish_retirement()?;
-        let mut records = self.load_pending()?;
+        self.sync_journal()?;
         let mut restored = Vec::new();
         let mut first_error = None;
-        for index in (0..records.len()).rev() {
-            let success = match self.backend.restore(&records[index]) {
+        for index in (0..self.saved.len()).rev() {
+            let record = &self.saved[index];
+            if self.following(record) {
+                continue;
+            }
+            let success = match self.backend.restore(record) {
                 Ok(()) => true,
                 Err(DisplayModeError::DeviceGone(_)) => false,
                 Err(error) => {
@@ -317,13 +341,15 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                     continue;
                 }
             };
-            let record = records.remove(index);
-            self.saved
-                .retain(|saved| saved.device_name != record.device_name);
+            let record = self.saved.remove(index);
+            if self.changed_device() == Some(record.device_name.as_str()) {
+                self.session = SessionMode::Idle;
+            }
             if success {
                 restored.push(record);
             }
-            self.retire(records.clone())?;
+            self.journal = Journal::WritePending;
+            self.sync_journal()?;
         }
         first_error.map_or(Ok(restored), Err)
     }
@@ -331,7 +357,13 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
     /// Applies the closest host mode that fits the viewer's physical monitor.
     /// Any previously changed other display is restored FIRST.
     pub fn apply_client_size(&mut self, device_name: &str, client: (u32, u32)) -> ModeOutcome {
-        if let Err(error) = self.finish_retirement() {
+        if let Err(error) = self.sync_journal() {
+            if matches!(self.journal, Journal::Unloaded) {
+                return ModeOutcome {
+                    changed: false,
+                    notice: Some(format!("无法读取显示模式还原记录，保持主机分辨率：{error}")),
+                };
+            }
             return retirement_notice(error);
         }
         if self
@@ -354,13 +386,24 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
             Ok(modes) => modes,
             Err(error) => return failed_notice(error),
         };
+        let recorded = self
+            .saved
+            .iter()
+            .any(|record| record.device_name == current.device_name);
         match select_closest_mode(&supported, current.mode, client) {
-            ModeChoice::AlreadyMatches => ModeOutcome::default(),
+            ModeChoice::AlreadyMatches => {
+                // A failed startup restore may already match the client. Adopt
+                // the original without letting a later tick undo this request.
+                if recorded {
+                    self.session = SessionMode::Following(current.device_name);
+                }
+                ModeOutcome::default()
+            }
             ModeChoice::NoMatch => {
-                let undone = !self.saved.is_empty();
+                let undone = recorded;
                 if undone && let Err(error) = self.restore() {
                     return ModeOutcome {
-                        changed: self.changed_device() != Some(device_name),
+                        changed: !self.saved.iter().any(|r| r.device_name == device_name),
                         notice: Some(format!("没有匹配的分辨率，主机分辨率还原未完成：{error}")),
                     };
                 }
@@ -381,38 +424,11 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                 }
             }
             ModeChoice::Change(mode) => {
-                let newly_saved = self.saved.is_empty();
-                let mut preexisting = Vec::new();
-                if newly_saved {
-                    // Seed from the restore store so an unrecovered original
-                    // mode left by a failed `recover()` is never overwritten.
-                    preexisting = match self.load_pending() {
-                        Ok(records) => records,
-                        Err(error) if matches!(self.retirement, Retirement::CleanupPending) => {
-                            return retirement_notice(error);
-                        }
-                        Err(error) => {
-                            return ModeOutcome {
-                                changed: false,
-                                notice: Some(format!(
-                                    "无法读取显示模式还原记录，保持主机分辨率：{error}"
-                                )),
-                            };
-                        }
-                    };
-                    let mut records = preexisting.clone();
-                    if let Some(index) = records
-                        .iter()
-                        .position(|record| record.device_name == current.device_name)
-                    {
-                        // Keep the true original, but restore the active display first.
-                        let original = records.remove(index);
-                        records.push(original);
-                    } else {
-                        records.push(current);
-                    }
+                if !recorded {
                     // Persist the original BEFORE touching the display.
-                    if let Err(error) = self.store.save(&records) {
+                    self.saved.push(current);
+                    if let Err(error) = self.store.save(&self.saved) {
+                        self.saved.pop();
                         return ModeOutcome {
                             changed: false,
                             notice: Some(format!(
@@ -420,20 +436,23 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                             )),
                         };
                     }
-                    self.saved = records;
                 }
                 match self.backend.apply(device_name, mode) {
-                    Ok(()) => ModeOutcome {
-                        changed: true,
-                        notice: Some(format!(
-                            "主机分辨率已切换为 {}×{} @{}Hz（观看端 {}×{}）",
-                            mode.width, mode.height, mode.refresh_hz, client.0, client.1
-                        )),
-                    },
+                    Ok(()) => {
+                        self.session = SessionMode::Following(device_name.to_owned());
+                        ModeOutcome {
+                            changed: true,
+                            notice: Some(format!(
+                                "主机分辨率已切换为 {}×{} @{}Hz（观看端 {}×{}）",
+                                mode.width, mode.height, mode.refresh_hz, client.0, client.1
+                            )),
+                        }
+                    }
                     Err(error) => {
-                        if newly_saved {
-                            self.saved.clear();
-                            if let Err(rollback) = self.retire(preexisting) {
+                        if !recorded {
+                            self.saved.pop();
+                            self.journal = Journal::WritePending;
+                            if let Err(rollback) = self.sync_journal() {
                                 return ModeOutcome {
                                     changed: false,
                                     notice: Some(format!(
@@ -449,25 +468,32 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
         }
     }
 
-    /// Restores every display this controller changed, then clears the record.
+    /// KeepHost and session end release the active display and also retry
+    /// any startup work. A failed release remains eligible for idle recovery.
     pub fn restore(&mut self) -> Result<(), DisplayModeError> {
-        self.finish_retirement()?;
-        // A crash record not adopted by this session belongs to `recover`.
-        while let Some(record) = self.saved.last() {
-            match self.backend.restore(record) {
-                Ok(()) | Err(DisplayModeError::DeviceGone(_)) => {}
-                Err(error) => return Err(error),
+        if let SessionMode::Following(name) = &self.session {
+            // An adopted crash record need not be last in the journal. Undo
+            // the active mode first, before an unrelated retirement can fail.
+            if let Some(index) = self.saved.iter().position(|r| r.device_name == *name) {
+                let active = self.saved.remove(index);
+                self.saved.push(active);
             }
-            self.saved.pop();
-            self.retire(self.saved.clone())?;
+            self.session = SessionMode::Releasing(name.clone());
         }
-        Ok(())
+        self.recover().map(|_| ())
     }
 }
 
 impl<B: DisplayModeBackend> Drop for DisplayModeController<B> {
     fn drop(&mut self) {
-        let _ = self.restore();
+        if self.changed_device().is_some() {
+            let _ = self.restore();
+        } else if matches!(
+            self.journal,
+            Journal::WritePending | Journal::CleanupPending
+        ) {
+            let _ = self.sync_journal();
+        }
     }
 }
 
@@ -991,6 +1017,85 @@ mod tests {
             fake.0.borrow().log,
             ["restore D1 3840x2160", "restore D2 2560x1440"]
         );
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn same_agent_retries_only_unfinished_displays_on_idle_or_keep_host() {
+        for keep_host in [false, true] {
+            let mut fake = Fake::with(
+                &[("D1", mode(3840, 2160, 60)), ("D2", mode(2560, 1440, 60))],
+                modes(),
+            );
+            let store = temp_store("same-agent-partial");
+            let d1 = fake.current("D1").unwrap();
+            store
+                .save(&[d1.clone(), fake.current("D2").unwrap()])
+                .unwrap();
+            fake.user_sets_mode("D1", mode(1920, 1080, 60));
+            fake.user_sets_mode("D2", mode(1920, 1080, 60));
+            fake.0.borrow_mut().fail_restore = Some("D1".into());
+            let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+            assert!(controller.has_pending_recovery());
+            assert!(matches!(
+                controller.recover(),
+                Err(DisplayModeError::Apply(_))
+            ));
+            assert_eq!(store.load().unwrap(), vec![d1.clone()]);
+            assert!(controller.has_pending_recovery());
+            assert_eq!(controller.changed_device(), None);
+
+            fake.user_sets_mode("D2", mode(1280, 720, 60));
+            fake.0.borrow_mut().fail_restore = None;
+            if keep_host {
+                controller.restore().unwrap();
+                controller.restore().unwrap();
+            } else {
+                assert_eq!(controller.recover().unwrap(), vec![d1]);
+            }
+            assert!(!controller.has_pending_recovery());
+            assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+            assert_eq!(fake.mode_of("D2"), mode(1280, 720, 60));
+            assert_eq!(
+                fake.0.borrow().log,
+                ["restore D2 2560x1440", "restore D1 3840x2160"]
+            );
+            assert!(!store.path().exists());
+        }
+    }
+
+    #[test]
+    fn recovery_ticks_skip_a_live_mode_until_release_even_when_it_already_matched() {
+        let mut fake = Fake::with(
+            &[("D1", mode(3840, 2160, 60)), ("D2", mode(2560, 1440, 60))],
+            modes(),
+        );
+        let store = temp_store("same-agent-following");
+        let d1 = fake.current("D1").unwrap();
+        let d2 = fake.current("D2").unwrap();
+        store.save(&[d1.clone(), d2.clone()]).unwrap();
+        fake.user_sets_mode("D1", mode(1920, 1080, 60));
+        fake.user_sets_mode("D2", mode(1920, 1080, 60));
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+        assert!(!controller.apply_client_size("D1", (1920, 1080)).changed);
+        assert_eq!(controller.changed_device(), Some("D1"));
+        assert!(controller.has_pending_recovery());
+        assert_eq!(controller.recover().unwrap(), vec![d2]);
+        assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 60));
+        assert!(!controller.has_pending_recovery());
+        assert!(controller.apply_client_size("D1", (2560, 1440)).changed);
+        assert!(controller.recover().unwrap().is_empty());
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 60));
+        assert_eq!(store.load().unwrap(), vec![d1.clone()]);
+
+        fake.0.borrow_mut().fail_restore = Some("D1".into());
+        assert!(controller.restore().is_err());
+        assert!(controller.has_pending_recovery());
+        fake.0.borrow_mut().fail_restore = None;
+        assert_eq!(controller.recover().unwrap(), vec![d1]);
+        assert!(!controller.has_pending_recovery());
+        assert_eq!(controller.changed_device(), None);
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
         assert!(!store.path().exists());
     }
 

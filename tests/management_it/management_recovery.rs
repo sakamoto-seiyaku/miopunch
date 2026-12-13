@@ -85,6 +85,126 @@ async fn recovery_endpoint(node: &NativeNetwork) -> RestrictedEndpoint {
 }
 
 #[tokio::test]
+async fn two_appointments_keep_their_own_signed_prefix_after_encrypted_replacement() {
+    use miocube_native::{
+        device_operation::{DeviceAction, OperationJournal},
+        native_client::NativeClient,
+    };
+    use p2panda_core::SigningKey;
+
+    let (dir, _, original, member) = security_fixture().await;
+    member.close().await;
+    let path = dir.path().join("creator");
+    let archive = dir.path().join("backup");
+    let target = dir.path().join("replacement");
+    let admin = creator_key(dir.path());
+    let mut creator = NativeNetwork::open(&path).await.unwrap();
+    let mut auth = fixtures::replay(
+        original.anchor,
+        &creator.management_history().await.unwrap(),
+    );
+    let mut candidates = Vec::new();
+    for value in 0..3 {
+        let candidate = SigningKey::generate().verifying_key();
+        let record = fixtures::author(
+            &auth,
+            &admin,
+            ManagementAction::AddMember(candidate),
+            None,
+            [value; 16],
+            Some(&vec![value; 6 * 1024 * 1024]),
+        );
+        auth.accept_record(record.header(), record.body()).unwrap();
+        creator
+            .ingest_management_record(record.header(), record.body())
+            .await
+            .unwrap();
+        candidates.push(candidate);
+    }
+    let mut expected = creator
+        .management_history()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(ManagementRecord::into_parts)
+        .collect::<Vec<_>>();
+    creator.close().await;
+    let journal = |directory: &Path| {
+        let bytes = std::fs::read(directory.join("device.operations")).unwrap();
+        OperationJournal::from_storage_bytes(original.anchor, &bytes, 256 * 1024 * 1024).unwrap()
+    };
+    let creator = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    creator
+        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    creator.acknowledge_recovery_saved().await.unwrap();
+    let mut decisions = Vec::new();
+    for candidate in candidates.into_iter().take(2) {
+        let proposal = creator
+            .propose_device_operation(DeviceAction::AppointAdministrator, candidate)
+            .await
+            .unwrap();
+        let id = serde_json::from_value(proposal["operation"]["id"].clone()).unwrap();
+        let result = creator.confirm_device_operation(id).await.unwrap();
+        assert_eq!(result["effective_locally"], true);
+        let saved = journal(&path);
+        let entry = saved.get(id).unwrap();
+        let approval = entry.approval.as_ref().unwrap();
+        assert_eq!(approval.operation.description.target, candidate);
+        assert_eq!(result["record"], serde_json::json!(approval.record_id()));
+        expected.push((approval.record.clone(), None));
+        assert!(entry.receipt_history() == expected);
+        decisions.push((id, approval.clone(), expected.len()));
+    }
+    let witness = NativeClient::open(dir.path().join("member"), Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    witness.sync_services(creator.address()).await.unwrap();
+    creator.close().await.unwrap();
+    let creator = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let password = "shared history replacement";
+    creator
+        .prepare_node_replacement(&archive, password)
+        .await
+        .unwrap();
+    let restored = NativeClient::restore_node_replacement_from(
+        &archive,
+        &target,
+        Ipv4Addr::LOCALHOST,
+        password,
+    )
+    .await
+    .unwrap();
+    assert!(!restored.status().await.replacement_ready);
+    let qualified = restored
+        .complete_node_replacement(witness.address())
+        .await
+        .unwrap();
+    assert_eq!(qualified["ready"], true);
+    restored.close().await.unwrap();
+    let reopened = NativeClient::open(&target, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert!(reopened.status().await.replacement_ready);
+    let saved = journal(&target);
+    for (id, approval, length) in decisions {
+        let entry = saved.get(id).unwrap();
+        assert_eq!(entry.approval.as_ref(), Some(&approval));
+        assert!(
+            entry.receipt_history() == expected[..length],
+            "receipt {id}"
+        );
+    }
+    reopened.close().await.unwrap();
+    witness.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_history_reopens_without_authority_and_finishes_recovery() {
     use p2panda_core::SigningKey;
 

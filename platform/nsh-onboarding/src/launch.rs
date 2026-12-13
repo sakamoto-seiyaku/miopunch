@@ -225,6 +225,18 @@ impl LaunchConfig {
         self.host_only || !self.share_paths.is_empty()
     }
 
+    /// Keep an explicit service distinct from default discovery, even when
+    /// the requested name happens to be the default service's name.
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    pub fn share_host(&self) -> crate::windows_share_ipc::ShareHost {
+        use crate::windows_share_ipc::ShareHost;
+        match (&self.mode, &self.service_name) {
+            (LaunchMode::Standalone, _) => ShareHost::Standalone,
+            (_, Some(name)) => ShareHost::Service(name.clone()),
+            _ => ShareHost::Default,
+        }
+    }
+
     /// Resolves the Windows Host service configuration from this launch config.
     #[cfg(feature = "host-runtime")]
     pub fn to_service_config(
@@ -308,6 +320,35 @@ mod tests {
         // URL scheme activations pass a positional URI and must keep default profile launch intact.
         let url_launch = LaunchConfig::parse(["miocube-onboarding://invite/abc"]).unwrap();
         assert_eq!(url_launch, LaunchConfig::default());
+    }
+
+    #[test]
+    fn share_target_survives_cold_launch_and_checks_warm_owner() {
+        use crate::windows_share_ipc::ShareHost::{Default, Service, Standalone};
+
+        for (args, expected) in [
+            (vec![], Default),
+            (vec!["--standalone"], Standalone),
+            (vec!["--service-name", "Lab"], Service("Lab".into())),
+        ] {
+            for suffix in [vec![], vec!["--share-host"], vec!["--share", "a.txt"]] {
+                let launch = LaunchConfig::parse(args.iter().copied().chain(suffix)).unwrap();
+                let target = launch.share_host();
+                assert_eq!(target, expected);
+                assert_eq!(
+                    target.check(&Standalone).is_ok(),
+                    expected != Service("Lab".into())
+                );
+                assert_eq!(
+                    target.check(&Service("lab".into())).is_ok(),
+                    expected != Standalone
+                );
+                assert_eq!(
+                    target.check(&Service("Other".into())).is_ok(),
+                    expected == Default
+                );
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use miocube_core::virtual_network::fragment::SchedulingKey;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -21,14 +22,26 @@ pub(crate) const MAX_NORMAL_QUEUE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_HIGH_PRIORITY_QUEUE_PACKETS: usize = 64;
 pub(crate) const HIGH_PRIORITY_BURST_LIMIT: usize = 8;
 
+/// No sample is distinct from a sampled, empty recall queue.
+#[derive(Clone, Copy)]
+pub(crate) enum Recall {
+    Unobserved,
+    Oldest(Option<u64>),
+}
+
 pub(crate) trait DatagramSink: Send + Sync + 'static {
-    fn connection(&self) -> Option<&iroh::endpoint::Connection> {
-        None
-    }
     fn is_closed(&self) -> bool {
         false
     }
     fn max_datagram_size(&self) -> Option<usize>;
+    /// Return the original bytes on pressure. None means admitted.
+    fn try_send(
+        &self,
+        data: Bytes,
+        _normal: Option<(u64, NonZeroUsize)>,
+    ) -> Result<(Option<Bytes>, Recall), String> {
+        Ok((Some(data), Recall::Unobserved))
+    }
     fn send_datagram_wait(
         &self,
         data: Bytes,
@@ -37,21 +50,32 @@ pub(crate) trait DatagramSink: Send + Sync + 'static {
         &self,
         data: Bytes,
         tag: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
-    fn purge_normal(&self, tag: u64);
+        limit: NonZeroUsize,
+    ) -> Pin<Box<dyn Future<Output = Result<Recall, String>> + Send + '_>>;
+    /// FIFO head and wrapping cumulative packetized payload bytes.
+    fn normal_backlog(&self) -> Option<(Option<u64>, u64)> {
+        None
+    }
+    fn purge_normal(&self, tags: &[u64]);
 }
 
 impl DatagramSink for iroh::endpoint::Connection {
-    fn connection(&self) -> Option<&iroh::endpoint::Connection> {
-        Some(self)
-    }
-
     fn is_closed(&self) -> bool {
         self.close_reason().is_some()
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
         iroh::endpoint::Connection::max_datagram_size(self)
+    }
+
+    fn try_send(
+        &self,
+        data: Bytes,
+        normal: Option<(u64, NonZeroUsize)>,
+    ) -> Result<(Option<Bytes>, Recall), String> {
+        self.try_send_datagram_non_evicting(data, normal)
+            .map(|(bytes, head)| (bytes, Recall::Oldest(head)))
+            .map_err(|error| error.to_string())
     }
 
     fn send_datagram_wait(
@@ -64,19 +88,30 @@ impl DatagramSink for iroh::endpoint::Connection {
                 .map_err(|error| error.to_string())
         })
     }
+
     fn send_normal(
         &self,
         data: Bytes,
         tag: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        limit: NonZeroUsize,
+    ) -> Pin<Box<dyn Future<Output = Result<Recall, String>> + Send + '_>> {
         Box::pin(async move {
-            self.send_normal_datagram_wait(data, tag)
+            let wait = self.send_normal_datagram_wait_bounded(data, tag, limit);
+            tokio::pin!(wait);
+            poll_fn(|cx| wait.as_mut().poll_with_oldest(cx))
                 .await
-                .map_err(|err| err.to_string())
+                .map(Recall::Oldest)
+                .map_err(|error| error.to_string())
         })
     }
-    fn purge_normal(&self, tag: u64) {
-        self.purge_datagrams_by_tag(tag);
+
+    fn normal_backlog(&self) -> Option<(Option<u64>, u64)> {
+        let (head, _, _, drained) = self.normal_datagram_backlog();
+        Some((head, drained))
+    }
+
+    fn purge_normal(&self, tags: &[u64]) {
+        self.purge_datagrams_by_tags(tags);
     }
 }
 
@@ -95,51 +130,6 @@ pub struct SchedulerStats {
 
 type SendTag = Box<dyn Any + Send + Sync>;
 
-// Scheduling hints only. Authorization always uses the original typed tag.
-// All fragments of a packet take the first fragment's flow and a single turn.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct FlowKey {
-    binding: u64,
-    addresses: [u8; 32],
-    protocol: u8,
-    ports: [u8; 4],
-}
-
-impl FlowKey {
-    fn from_frame(frame: &[u8]) -> Self {
-        use miocube_core::virtual_network::fragment::{
-            FLAG_FRAGMENTED, FLAG_SINGLE, SINGLE_HEADER, VN_WIRE_VERSION,
-        };
-        let mut key = Self::default();
-        if frame.len() < SINGLE_HEADER || !frame.starts_with(&[b'V', b'N', VN_WIRE_VERSION]) {
-            return key;
-        }
-        key.binding = u64::from_be_bytes(frame[4..12].try_into().unwrap());
-        let ip = match frame[3] {
-            FLAG_SINGLE => &frame[SINGLE_HEADER..],
-            FLAG_FRAGMENTED if frame.len() >= 18 => &frame[18..],
-            _ => return key,
-        };
-        let offset = match ip.first().map(|b| b >> 4) {
-            Some(4) if ip.len() >= 20 => {
-                key.addresses[..8].copy_from_slice(&ip[12..20]);
-                key.protocol = ip[9];
-                usize::from(ip[0] & 15) * 4
-            }
-            Some(6) if ip.len() >= 40 => {
-                key.addresses.copy_from_slice(&ip[8..40]);
-                key.protocol = ip[6];
-                40
-            }
-            _ => return key,
-        };
-        if matches!(key.protocol, 6 | 17) && ip.len() >= offset + 4 {
-            key.ports.copy_from_slice(&ip[offset..offset + 4]);
-        }
-        key
-    }
-}
-
 struct Packet {
     id: u64,
     frames: std::vec::IntoIter<Bytes>,
@@ -150,7 +140,7 @@ struct Packet {
 }
 
 struct Flow {
-    key: FlowKey,
+    key: SchedulingKey,
     // The usual single-packet turn needs no per-flow allocation.
     head: Packet,
     tail: VecDeque<Packet>,
@@ -207,8 +197,7 @@ impl Queue {
                     - self.admitted_bytes
     }
 
-    fn enqueue(&mut self, frames: Vec<Bytes>, charge: usize, tag: SendTag) {
-        let key = FlowKey::from_frame(&frames[0]);
+    fn enqueue(&mut self, frames: Vec<Bytes>, charge: usize, key: SchedulingKey, tag: SendTag) {
         self.next_tag = self
             .next_tag
             .checked_add(1)
@@ -263,7 +252,10 @@ impl Queue {
 
     // Only the FIFO prefix is safe to forget. A round-robin turn can admit
     // smaller numeric IDs after larger ones. The active group stays separate.
-    fn retire(&mut self, head: Option<u64>) {
+    fn retire(&mut self, recall: Recall) {
+        let Recall::Oldest(head) = recall else {
+            return;
+        };
         if let Some(id) = head
             && self.in_flight.as_ref().is_none_or(|packet| packet.id != id)
             && self.admitted.front().is_none_or(|receipt| receipt.id != id)
@@ -285,10 +277,9 @@ impl Queue {
         }
     }
 
-    fn sample(&mut self, connection: &iroh::endpoint::Connection) {
+    fn sample(&mut self, head: Option<u64>, drained: u64) {
         let now = Instant::now();
-        let (head, _, _, drained) = connection.normal_datagram_backlog();
-        self.retire(head);
+        self.retire(Recall::Oldest(head));
         if let Some((at, before)) = self.drain_sample {
             let elapsed = now.duration_since(at).as_secs_f64();
             if elapsed < 0.005 {
@@ -303,7 +294,7 @@ impl Queue {
         self.drain_sample = Some((now, drained));
     }
 
-    fn settle(&mut self, success: bool, bytes: usize, head: Option<Option<u64>>) {
+    fn settle(&mut self, success: bool, bytes: usize, recall: Recall) {
         let packet = self.in_flight.as_mut().unwrap();
         packet.polling = false;
         if success {
@@ -314,9 +305,7 @@ impl Queue {
                 *sent += 1;
             }
         }
-        if let Some(head) = head {
-            self.retire(head);
-        }
+        self.retire(recall);
         // A definitive loss dooms the rest of the group. Drop the unsent
         // suffix now, but retain any admitted prefix for later revocation.
         if !success || self.in_flight.as_ref().unwrap().frames.len() == 0 {
@@ -412,6 +401,7 @@ impl NormalCredit {
     pub(crate) fn submit<T: Any + Send + Sync>(
         mut self,
         frames: Vec<Bytes>,
+        key: SchedulingKey,
         tag: T,
     ) -> io::Result<()> {
         let writer = &self.scheduler.0.writer;
@@ -426,7 +416,7 @@ impl NormalCredit {
         queue.reserved_packets -= 1;
         queue.reserved_bytes -= self.bytes;
         self.consumed = true;
-        queue.enqueue(frames, bytes, Box::new(tag));
+        queue.enqueue(frames, bytes, key, Box::new(tag));
         writer.wake.notify_one();
         if bytes < self.bytes {
             writer.credit.notify_waiters();
@@ -596,6 +586,7 @@ impl DatagramScheduler {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Admit all frames of one logical packet or none. They share one packet
     /// slot and one transport tag; each frame is charged its actual byte size.
     pub(crate) fn enqueue_normal<T: Any + Send + Sync>(&self, frames: Vec<Bytes>, tag: T) -> bool {
@@ -609,7 +600,7 @@ impl DatagramScheduler {
             queue.stats.normal_dropped_queue_full += 1;
             return false;
         }
-        queue.enqueue(frames, bytes, Box::new(tag));
+        queue.enqueue(frames, bytes, test_support::key(1), Box::new(tag));
         drop(queue);
         writer.wake.notify_one();
         true
@@ -705,8 +696,12 @@ impl Writer {
         let pressure = self.queue.lock().unwrap().test_pressure.take()?;
         let filler = Bytes::from(vec![0; size]);
         for _ in 0..65_536 {
-            match self.sink.send_normal(filler.clone(), 0).now_or_never() {
-                Some(Ok(())) => {}
+            match self
+                .sink
+                .send_normal(filler.clone(), 0, NonZeroUsize::MAX)
+                .now_or_never()
+            {
+                Some(Ok(_)) => {}
                 Some(Err(error)) => panic!("normal transport failed: {error}"),
                 None => return Some(pressure),
             }
@@ -731,18 +726,11 @@ impl Writer {
         if ids.is_empty() {
             return;
         }
-        if let Some(connection) = self.sink.connection() {
-            connection.purge_datagrams_by_tags(ids);
-        } else {
-            for id in ids {
-                self.sink.purge_normal(*id);
-            }
-        }
+        self.sink.purge_normal(ids);
     }
 
     async fn run(&self) {
         let mut consecutive_high = 0;
-        let connection = self.sink.connection();
         loop {
             tokio::task::consume_budget().await;
             if self.shutdown.is_cancelled() {
@@ -750,43 +738,42 @@ impl Writer {
             }
             let (frame, draining) = {
                 let mut queue = self.queue.lock().unwrap();
-                if let Some(connection) = connection
-                    && queue
-                        .drain_sample
-                        .is_none_or(|(at, _)| at.elapsed().as_millis() >= 5)
+                if queue
+                    .drain_sample
+                    .is_none_or(|(at, _)| at.elapsed().as_millis() >= 5)
+                    && let Some((head, drained)) = self.sink.normal_backlog()
                 {
-                    queue.sample(connection);
+                    queue.sample(head, drained);
                     self.credit.notify_waiters();
                 }
                 let frame = queue.pop(&mut consecutive_high);
-                // Admission and pop share the revocation fence. Only pressure
-                // needs a second poll or a waiter registered with Noq.
-                let immediate = connection;
+                // Immediate admission and pop share the revocation fence.
+                let immediate = true;
                 #[cfg(feature = "miocube-test-hooks")]
-                let immediate = immediate.filter(|_| queue.test_pressure.is_none());
-                let frame = match (frame, immediate) {
-                    (Some(ScheduledFrame::Normal(id, bytes, limit)), Some(connection)) => {
+                let immediate = immediate && queue.test_pressure.is_none();
+                let frame = match frame {
+                    Some(ScheduledFrame::Normal(id, bytes, limit)) if immediate => {
                         let len = bytes.len();
-                        match connection.try_send_datagram_non_evicting(bytes, Some((id, limit))) {
-                            Ok((Some(bytes), head)) => {
-                                queue.retire(head);
+                        match self.sink.try_send(bytes, Some((id, limit))) {
+                            Ok((Some(bytes), recall)) => {
+                                queue.retire(recall);
                                 self.credit.notify_waiters();
                                 Some(ScheduledFrame::Normal(id, bytes, limit))
                             }
                             result => {
-                                queue.settle(
-                                    result.is_ok(),
-                                    len,
-                                    result.ok().map(|(_, head)| head),
-                                );
+                                let recall = result.as_ref().map_or(Recall::Unobserved, |r| r.1);
+                                queue.settle(result.is_ok(), len, recall);
                                 self.credit.notify_waiters();
                                 continue;
                             }
                         }
                     }
-                    (frame, _) => frame,
+                    frame => frame,
                 };
-                (frame, connection.is_some() && !queue.admitted.is_empty())
+                (
+                    frame,
+                    queue.drain_sample.is_some() && !queue.admitted.is_empty(),
+                )
             };
             match frame {
                 None if draining => {
@@ -799,16 +786,18 @@ impl Writer {
                 }
                 None => self.wake.notified().await,
                 Some(ScheduledFrame::High(bytes)) => {
-                    let success = if let Some(connection) = connection {
-                        match connection.try_send_datagram_non_evicting(bytes, None) {
-                            Ok((None, _)) => true,
-                            Ok((Some(bytes), _)) => {
-                                connection.send_datagram_wait(bytes).await.is_ok()
+                    let success = match self.sink.try_send(bytes, None) {
+                        Ok((pending, recall)) => {
+                            if let Recall::Oldest(_) = recall {
+                                self.queue.lock().unwrap().retire(recall);
+                                self.credit.notify_waiters();
                             }
-                            Err(_) => false,
+                            match pending {
+                                None => true,
+                                Some(bytes) => self.sink.send_datagram_wait(bytes).await.is_ok(),
+                            }
                         }
-                    } else {
-                        self.sink.send_datagram_wait(bytes).await.is_ok()
+                        Err(_) => false,
                     };
                     let mut queue = self.queue.lock().unwrap();
                     queue.high_in_flight = false;
@@ -822,14 +811,7 @@ impl Writer {
                     #[cfg(feature = "miocube-test-hooks")]
                     let mut pressure = self.test_fill_normal_transport(bytes.len());
                     let len = bytes.len();
-                    let (concrete, mut other) = match connection {
-                        Some(connection) => (
-                            Some(connection.send_normal_datagram_wait_bounded(bytes, id, limit)),
-                            None,
-                        ),
-                        None => (None, Some(self.sink.send_normal(bytes, id))),
-                    };
-                    tokio::pin!(concrete);
+                    let mut wait = self.sink.send_normal(bytes, id, limit);
                     loop {
                         tokio::select! {
                             biased;
@@ -841,18 +823,12 @@ impl Writer {
                                     return Poll::Ready(());
                                 }
                                 // Revoke and each admission poll take this same fence.
-                                let result = if let Some(wait) = concrete.as_mut().as_pin_mut() {
-                                    wait.poll_with_oldest(cx).map(|result| result.map(Some).map_err(|_| ()))
-                                } else {
-                                    other.as_mut().unwrap().as_mut().poll(cx)
-                                        .map(|result| result.map(|_| None).map_err(|_| ()))
-                                };
-                                match result {
+                                match wait.as_mut().poll(cx) {
                                     Poll::Ready(result) => {
-                                        queue.settle(result.is_ok(), len, result.ok().flatten());
+                                        queue.settle(result.is_ok(), len, result.unwrap_or(Recall::Unobserved));
                                     }
                                     Poll::Pending if !queue.high.is_empty() => {
-                                        queue.settle(false, len, None);
+                                        queue.settle(false, len, Recall::Unobserved);
                                         queue.stats.normal_dropped_for_priority += 1;
                                     }
                                     Poll::Pending => {
@@ -874,7 +850,7 @@ impl Writer {
                     }
                     #[cfg(feature = "miocube-test-hooks")]
                     if pressure.is_some() {
-                        self.sink.purge_normal(0);
+                        self.sink.purge_normal(&[0]);
                     }
                 }
             }
@@ -887,6 +863,21 @@ pub(crate) mod test_support {
     use super::*;
     use std::time::Duration;
     use tokio::{sync::mpsc, time::timeout};
+
+    pub(super) fn key(port: u16) -> SchedulingKey {
+        use miocube_core::virtual_network::{acl_conntrack::FlowTuple, packet::VnProto};
+        SchedulingKey::new(
+            7,
+            FlowTuple {
+                local_ip: "::1".parse().unwrap(),
+                local_port: Some(port),
+                remote_ip: "::2".parse().unwrap(),
+                remote_port: Some(53),
+                proto: VnProto::Udp,
+                icmp_id: None,
+            },
+        )
+    }
 
     pub(crate) struct MockSink {
         pub(crate) recalled: Arc<Mutex<Vec<u64>>>,
@@ -916,11 +907,15 @@ pub(crate) mod test_support {
             &self,
             data: Bytes,
             _: u64,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-            self.send_datagram_wait(data)
+            _: NonZeroUsize,
+        ) -> Pin<Box<dyn Future<Output = Result<Recall, String>> + Send + '_>> {
+            Box::pin(async move {
+                self.send_datagram_wait(data).await?;
+                Ok(Recall::Unobserved)
+            })
         }
-        fn purge_normal(&self, tag: u64) {
-            self.recalled.lock().unwrap().push(tag);
+        fn purge_normal(&self, tags: &[u64]) {
+            self.recalled.lock().unwrap().extend_from_slice(tags);
         }
     }
 
@@ -1153,37 +1148,111 @@ mod tests {
         );
         writer.revoke_where(|_: &u64| true);
         assert_eq!(
-            credit.submit(vec![frame(b"x")], 1u64).unwrap_err().kind(),
+            credit
+                .submit(vec![frame(b"x")], key(1), 1u64)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         drop(writer.reserve_normal(MAX_NORMAL_QUEUE_BYTES).await.unwrap());
         cancel.cancel();
     }
 
-    #[test]
-    fn sparse_flow_precedes_bulk_tail_and_recall_uses_admission_order() {
-        let mut queue = Queue::default();
-        for port in [1, 1, 1, 2] {
-            let mut bytes = vec![0; 36];
-            bytes[..4].copy_from_slice(b"VN\x02\x00");
-            bytes[12] = 0x45;
-            bytes[21] = 6;
-            bytes[33] = port;
-            queue.enqueue(vec![Bytes::from(bytes)], 36, Box::new(port));
+    struct ObservedSink {
+        sent: mpsc::UnboundedSender<u64>,
+        purged: Arc<Mutex<Vec<u64>>>,
+        drain: bool,
+    }
+
+    impl DatagramSink for ObservedSink {
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(1500)
         }
-        for expected in [1, 4, 2, 3] {
-            let Some(ScheduledFrame::Normal(id, _, _)) = queue.pop(&mut 0) else {
-                panic!()
-            };
-            assert_eq!(id, expected);
-            queue.settle(true, 36, Some(Some(1)));
+
+        fn send_datagram_wait(
+            &self,
+            _: Bytes,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            unreachable!()
         }
-        queue.retire(Some(2));
-        assert_eq!(queue.admitted.front().unwrap().id, 2);
-        assert_eq!(queue.admitted_bytes, 72);
-        queue.retire(None);
-        assert!(queue.admitted.is_empty());
-        assert_eq!(queue.admitted_bytes, 0);
+
+        fn send_normal(
+            &self,
+            _: Bytes,
+            tag: u64,
+            _: NonZeroUsize,
+        ) -> Pin<Box<dyn Future<Output = Result<Recall, String>> + Send + '_>> {
+            Box::pin(async move {
+                self.sent.send(tag).unwrap();
+                // Admit 1,4,2,3. At 3 the prefix 1,4 has drained.
+                Ok(Recall::Oldest(if self.drain {
+                    None
+                } else if tag == 3 {
+                    Some(2)
+                } else {
+                    Some(1)
+                }))
+            })
+        }
+
+        fn purge_normal(&self, tags: &[u64]) {
+            self.purged.lock().unwrap().extend_from_slice(tags);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_handoff_returns_packet_and_byte_credits() {
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let writer = DatagramScheduler::spawn(
+            ObservedSink {
+                sent,
+                purged: Default::default(),
+                drain: true,
+            },
+            CancellationToken::new(),
+        );
+        for id in 1..=MAX_NORMAL_QUEUE_PACKETS + 1 {
+            writer
+                .try_reserve_normal(1)
+                .unwrap()
+                .submit(vec![frame(b"x")], key(1), id)
+                .unwrap();
+            assert_eq!(received.recv().await, Some(id as u64));
+        }
+        drop(writer.try_reserve_normal(MAX_NORMAL_QUEUE_BYTES).unwrap());
+    }
+
+    #[tokio::test]
+    async fn sparse_flow_precedes_bulk_tail_and_recall_uses_admission_order() {
+        for fragments in [1, 2] {
+            let (sent, mut received) = mpsc::unbounded_channel();
+            let purged = Arc::default();
+            let writer = DatagramScheduler::spawn(
+                ObservedSink {
+                    sent,
+                    purged: Arc::clone(&purged),
+                    drain: false,
+                },
+                CancellationToken::new(),
+            );
+            for port in [1, 1, 1, 2] {
+                writer
+                    .try_reserve_normal(fragments)
+                    .unwrap()
+                    .submit(vec![frame(b"x"); fragments], key(port), port)
+                    .unwrap();
+            }
+            for expected in [1, 4, 2, 3] {
+                for _ in 0..fragments {
+                    assert_eq!(received.recv().await, Some(expected));
+                }
+            }
+            writer.revoke_where(|tag: &u16| *tag == 2);
+            assert!(purged.lock().unwrap().is_empty());
+            writer.revoke_where(|tag: &u16| *tag == 1);
+            assert_eq!(*purged.lock().unwrap(), vec![2, 3]);
+            drop(writer.try_reserve_normal(MAX_NORMAL_QUEUE_BYTES).unwrap());
+        }
     }
 
     #[tokio::test]

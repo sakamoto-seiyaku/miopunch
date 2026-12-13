@@ -10,7 +10,7 @@ use miocube_types::{
     desktop_stream::{
         AUDIO_VOLUME_STEPS, AudioHostState, Codec, CtrlAltDelOutcome, EncodeResolutionCap,
         EncoderLabel, HostDisplayMode, MaxBitrate, TargetFps, ViewerPhase, ViewerPrefs,
-        ViewerPrefsPatch, ViewerStatus,
+        ViewerPrefsEditId, ViewerPrefsEdits, ViewerPrefsPatch, ViewerStatus,
     },
     links::MemberPathKind,
 };
@@ -146,8 +146,28 @@ pub enum Action {
     Access(String, bool),
     Open(String),
     UpdatePrefs(ViewerPrefsPatch),
+    EditPrefs(PreferenceEdit),
     SendCtrlAltDel,
     Close,
+}
+
+/// Each UI edit owns its reply. Dropping an unexecuted action also wakes its panel.
+pub struct PreferenceEdit {
+    id: ViewerPrefsEditId,
+    patch: ViewerPrefsPatch,
+    done: tokio::sync::oneshot::Sender<(ViewerPrefsEditId, Option<(u64, ViewerPrefs)>)>,
+}
+
+impl PreferenceEdit {
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
+    pub(super) async fn save(
+        self,
+        store: &miocube_native::desktop_stream::ViewerPrefsStore,
+    ) -> std::io::Result<ViewerPrefs> {
+        let (id, result) = store.save_edit(self.id, self.patch).await;
+        let _ = self.done.send((id, result.as_ref().ok().copied()));
+        result.map(|(_, prefs)| prefs)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -488,7 +508,8 @@ fn format_viewer_audio_line(playback: &ViewerStatus, debug: bool) -> Option<Stri
 #[derive(Clone, Copy)]
 pub(crate) struct Panel {
     peer: Signal<Option<String>>,
-    pending_prefs: Signal<Option<(u64, ViewerPrefs)>>,
+    pending_prefs: Signal<ViewerPrefsEdits>,
+    confirmed: Signal<Option<(u64, ViewerPrefs)>>,
     pending_host_mute: Signal<Option<(u64, bool)>>,
     open_requested_at: Signal<Option<u64>>,
 }
@@ -497,7 +518,8 @@ impl Panel {
     pub(crate) fn new() -> Self {
         Self {
             peer: signal(None),
-            pending_prefs: signal(None),
+            pending_prefs: signal(ViewerPrefsEdits::default()),
+            confirmed: signal(None),
             pending_host_mute: signal(None),
             open_requested_at: signal(None),
         }
@@ -575,19 +597,43 @@ impl Panel {
                     state.desktop_stream.prefs,
                 )
             });
-            match self.pending_prefs.get() {
-                Some((pending_rev, pending)) if pending_rev == revision => pending,
-                _ => saved,
-            }
+            // A save receipt can arrive before the next coalesced host snapshot.
+            let saved = self
+                .confirmed
+                .get()
+                .filter(|(rev, _)| *rev > revision)
+                .map_or(saved, |(_, value)| value);
+            self.pending_prefs.with(|edits| edits.effective(saved))
         });
         let apply_patch = move |patch: ViewerPrefsPatch| {
-            let revision = ui
-                .state
-                .with_untracked(|state| state.desktop_stream.prefs_revision);
-            let mut next = effective_prefs.get_untracked();
-            patch.apply(&mut next);
-            self.pending_prefs.set(Some((revision, next)));
-            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(patch)));
+            let mut edits = self.pending_prefs.get_untracked();
+            let id = edits.begin(patch);
+            self.pending_prefs.set(edits);
+            let (done, reply) = tokio::sync::oneshot::channel();
+            ui.send(node::Action::DesktopStream(Action::EditPrefs(
+                PreferenceEdit { id, patch, done },
+            )));
+            ui.owner.run(|| {
+                spawn(async move {
+                    let result = reply.await;
+                    nsh_core::element::batch(|| {
+                        if let Ok((returned, Some(saved))) = result
+                            && returned == id
+                            && self
+                                .confirmed
+                                .get_untracked()
+                                .is_none_or(|(rev, _)| rev < saved.0)
+                        {
+                            self.confirmed.set(Some(saved));
+                        }
+                        self.pending_prefs.update(|edits| edits.settle(id));
+                        if result.is_err() && ui.state.with_untracked(|s| s.scope == ui.scope) {
+                            ui.message
+                                .set("未收到观看偏好的保存回执，请检查节点状态。".into());
+                        }
+                    });
+                });
+            });
         };
 
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
@@ -1096,15 +1142,15 @@ impl Panel {
                                         preference_chip(
                                             move || {
                                                 display.with(|display| {
+                                                    let active = active_display.get();
                                                     let selected =
-                                                        active_display.get() == Some(display.id);
-                                                    (
-                                                        selected_label(
-                                                            &display_label(display),
-                                                            selected,
-                                                        ),
-                                                        selected,
-                                                    )
+                                                        effective_prefs.get().display_id.or(active)
+                                                            == Some(display.id);
+                                                    let mut label = display_label(display);
+                                                    if active == Some(display.id) && !selected {
+                                                        label.push_str(" · 当前画面");
+                                                    }
+                                                    (selected_label(&label, selected), selected)
                                                 })
                                             },
                                             move || {
@@ -1345,6 +1391,15 @@ mod windows {
 
         pub(crate) fn viewer_active(&self) -> bool {
             self.running.is_some()
+        }
+
+        pub(crate) async fn persist_edit(
+            &mut self,
+            edit: PreferenceEdit,
+        ) -> Result<(), ClientError> {
+            let saved = edit.save(&self.prefs).await?;
+            self.host_mute_tx.send_replace(saved.host_mute_enabled);
+            Ok(())
         }
 
         pub(crate) async fn persist_prefs(
@@ -1678,6 +1733,47 @@ mod tests {
                 if text.text == "H.264 · 已选"))
         );
 
+        {
+            let mut actions = ACTIONS.lock().unwrap();
+            let actions = actions.as_mut().unwrap();
+            assert!(matches!(
+                actions.try_recv().unwrap().action,
+                node::Action::DesktopStream(Action::HostEnabled(true))
+            ));
+            assert!(matches!(
+                actions.try_recv().unwrap().action,
+                node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
+            ));
+            for expected in [
+                ViewerPrefsPatch::Codec(Codec::Hevc),
+                ViewerPrefsPatch::ResolutionCap(EncodeResolutionCap::P1440),
+                ViewerPrefsPatch::TargetFps(TargetFps::Fps120),
+                ViewerPrefsPatch::MaxBitrate(MaxBitrate::Mbps30),
+                ViewerPrefsPatch::Vsync(false),
+                ViewerPrefsPatch::HideFloatingButton(true),
+                ViewerPrefsPatch::ImmersiveKeys(true),
+                ViewerPrefsPatch::ConstantFps(true),
+            ] {
+                let node::Action::DesktopStream(Action::EditPrefs(edit)) =
+                    actions.try_recv().unwrap().action
+                else {
+                    panic!("expected viewer edit");
+                };
+                assert_eq!(edit.patch, expected);
+                let _ = edit.done.send((edit.id, None));
+            }
+            assert!(matches!(
+                actions.try_recv().unwrap().action,
+                node::Action::DesktopStream(Action::Open(peer)) if peer == PEER
+            ));
+            let node::Action::DesktopStream(Action::EditPrefs(edit)) =
+                actions.try_recv().unwrap().action
+            else {
+                panic!("expected codec edit");
+            };
+            assert_eq!(edit.patch, ViewerPrefsPatch::Codec(Codec::H264));
+            let _ = edit.done.send((edit.id, None));
+        }
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
         let live = core.commit().unwrap();
@@ -1729,68 +1825,11 @@ mod tests {
         let actions = actions.as_mut().unwrap();
         assert!(matches!(
             actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::HostEnabled(true))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
-        ));
-        // 8 viewer preference patches before opening
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ResolutionCap(
-                EncodeResolutionCap::P1440
-            )))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::TargetFps(
-                TargetFps::Fps120
-            )))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::MaxBitrate(
-                MaxBitrate::Mbps30
-            )))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Vsync(false)))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::HideFloatingButton(
-                true
-            )))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ImmersiveKeys(true)))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ConstantFps(true)))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::Open(peer)) if peer == PEER
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::H264)))
-        ));
-        assert!(matches!(
-            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::HostEnabled(false))
         ));
         assert!(matches!(
             actions.try_recv().unwrap().action,
-            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
+            node::Action::DesktopStream(Action::EditPrefs(edit)) if edit.patch == ViewerPrefsPatch::Codec(Codec::Hevc)
         ));
         assert!(matches!(
             actions.try_recv().unwrap().action,

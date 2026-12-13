@@ -28,15 +28,34 @@ def directory_is_active(path):
     return False
 
 
-def create_active_directory(path, collection, stack, *, mode=0o777):
-    """Create an output and hold its top-level rotation slot; caller holds the collection lock."""
-    path.mkdir(parents=True, mode=mode, exist_ok=False)
+def _hold_slot(path, collection, stack):
     slot = collection / path.relative_to(collection).parts[0]
     marker = stack.enter_context((slot / ".active").open("a"))
     fcntl.flock(marker, fcntl.LOCK_SH)
 
 
-def create_artifact_directory(path, stack, *, store=STORE, mode=0o777):
+def hold_run(path, stack, *, store=STORE, publish=False):
+    """Keep an input or a pin destination alive through the caller's last read."""
+    path, store = Path(path).resolve(), Path(store).resolve()
+    runs = store / "runs"
+    if runs not in path.parents:
+        return
+    if publish:
+        store.mkdir(parents=True, exist_ok=True)
+    with (store / ".pin.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if publish:
+            path.mkdir(parents=True, exist_ok=True)
+        _hold_slot(path, runs, stack)
+
+
+def create_active_directory(path, collection, stack, *, mode=0o777):
+    """Create an output and hold its top-level rotation slot; caller holds the collection lock."""
+    path.mkdir(parents=True, mode=mode, exist_ok=False)
+    _hold_slot(path, collection, stack)
+
+
+def create_artifact_directory(path, stack, *, store=STORE, mode=0o777, keep_runs=DEFAULT_KEEP_RUNS):
     path, store = Path(path).resolve(), Path(store).resolve()
     for name, lock_name in (("runs", ".pin.lock"), ("receipts", ".receipts.lock")):
         collection = store / name
@@ -45,6 +64,8 @@ def create_artifact_directory(path, stack, *, store=STORE, mode=0o777):
             with (store / lock_name).open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 create_active_directory(path, collection, stack, mode=mode)
+                if name == "runs" and keep_runs is not None:
+                    prune_runs_unlocked(store, keep_runs=keep_runs, preserve=path)
             return
     path.mkdir(parents=True, mode=mode, exist_ok=False)
 
@@ -100,7 +121,7 @@ def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None)
             else:
                 empty.append(entry)
         non_empty.sort(reverse=True)
-        keep_limit = max(0, keep_runs - (1 if preserve_run and preserve_run.exists() else 0))
+        keep_limit = max(0, keep_runs - (1 if preserve_run is not None else 0))
         for entry in empty + [entry for _, entry in non_empty[keep_limit:]]:
             shutil.rmtree(entry, ignore_errors=True)
             removed_runs += 1

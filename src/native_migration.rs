@@ -12,7 +12,7 @@ use std::{
 use iroh::{EndpointAddr, EndpointId};
 use p2panda_core::SigningKey;
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,7 @@ use crate::{
         mark_switched, mark_target_validated, recover_client_restart, restart_client_invitation,
         target_directory, target_validated,
     },
+    precode_policy::MigrationRedemption,
     recovery_card::RecoveryCard,
     resources::ResourceEndpoint,
     state_observation::StateChanges,
@@ -108,11 +109,21 @@ impl NativeMigrationProgress {
             "admission": self.admission.map(|admission| admission.public_json()),
             "switched": self.switched,
             "source_exit": self.source_exit,
+            "replacement_readiness": self.source_exit.replacement_readiness(
+                self.switched, self.preparation_ended()
+            ),
         })
     }
 }
 
+struct Renewal {
+    invitation: ClientInvitation,
+    reply: oneshot::Sender<Result<NativeMigrationProgress, ClientError>>,
+}
+
 pub(crate) struct MigrationDriver {
+    renew: RwLock<Option<mpsc::Sender<Renewal>>>,
+    renew_wake: Notify,
     pub(crate) changes: StateChanges,
     pub(crate) cancel: CancellationToken,
     pub(crate) transition: Mutex<()>,
@@ -143,6 +154,8 @@ impl MigrationDriver {
             }),
             source: RwLock::new(None),
             worker: Mutex::new(None),
+            renew: RwLock::new(None),
+            renew_wake: Notify::new(),
             exit_wake: Notify::new(),
             #[cfg(feature = "replica-test-hooks")]
             target_checkpoint: std::sync::Mutex::new(None),
@@ -291,9 +304,10 @@ impl MigrationDriver {
     async fn prepare(
         &self,
         host: &RwLock<NativeHostCapabilities>,
-        invitation: &ClientInvitation,
+        invitation: &mut ClientInvitation,
+        renewals: &mut mpsc::Receiver<Renewal>,
         progress: &mut NativeMigrationProgress,
-    ) -> Result<(), ClientError> {
+    ) -> Result<bool, ClientError> {
         let source = self.source().expect("migration source");
         if self.completed_runtime().transport_stopped() {
             let _transition = self.transition.lock().await;
@@ -311,7 +325,10 @@ impl MigrationDriver {
         let runtime = self.completed_runtime();
         let mut target = {
             let source = source.lock().await;
-            // The worker first uses the same durable target store on every retry.
+            // A directory sync failure can leave a newly published invitation
+            // visible. Never continue contacting the old issuer from memory.
+            *invitation =
+                client_invitation(&source.directory)?.ok_or("missing migration invitation")?;
             open_target(&source, invitation, None).await?
         };
         let extra_configuration = runtime
@@ -331,14 +348,61 @@ impl MigrationDriver {
                     ResourceEndpoint::close(resources).await;
                 }
                 target.close().await;
-                return Ok(());
+                return Ok(true);
+            }
+
+            if matches!(
+                progress.phase,
+                MigrationPhase::Preparing | MigrationPhase::PendingMaterials
+            ) {
+                if let Ok(renewal) = renewals.try_recv() {
+                    let result = async {
+                        let seed = target.join.ok_or("missing migration binding")?.request_id;
+                        let local = EndpointId::from_bytes(target.status().node_id.as_bytes())?;
+                        MigrationRedemption::renew(
+                            progress.phase,
+                            seed,
+                            local,
+                            invitation,
+                            &renewal.invitation,
+                            progress.admission,
+                        )?;
+                        let source = source.lock().await;
+                        crate::network_migration::renew_client_invitation(
+                            &source.directory,
+                            &renewal.invitation,
+                        )?;
+                        *invitation = renewal.invitation;
+                        select_target_code(&source, &mut target, invitation).await?;
+                        update_target_progress(&target, progress).await?;
+                        self.publish(progress.clone());
+                        Ok::<_, ClientError>(progress.clone())
+                    }
+                    .await;
+                    let _ = renewal.reply.send(result);
+                    // Rebind any extra facilities from the newly saved policy.
+                    if let Some(resources) = extra.take() {
+                        ResourceEndpoint::close(resources).await;
+                    }
+                    target.close().await;
+                    return Ok(false);
+                }
+            } else {
+                renewals.close();
+                while let Ok(renewal) = renewals.try_recv() {
+                    let _ = renewal
+                        .reply
+                        .send(Err("migration already received materials".into()));
+                }
             }
 
             if progress.phase == MigrationPhase::Validated {
                 if let Some(resources) = extra.take() {
                     ResourceEndpoint::close(resources).await;
                 }
-                return self.switch(&source, &runtime, target, progress, host).await;
+                self.switch(&source, &runtime, target, progress, host)
+                    .await?;
+                return Ok(true);
             }
 
             if extra.is_none()
@@ -389,7 +453,7 @@ impl MigrationDriver {
                     ResourceEndpoint::close(resources).await;
                 }
                 target.close().await;
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -505,13 +569,24 @@ impl MigrationDriver {
     async fn run(
         self: Arc<Self>,
         host: Arc<RwLock<NativeHostCapabilities>>,
-        invitation: ClientInvitation,
+        mut invitation: ClientInvitation,
+        mut renewals: mpsc::Receiver<Renewal>,
         mut progress: NativeMigrationProgress,
     ) {
         while !self.cancel.is_cancelled() {
-            match self.prepare(&host, &invitation, &mut progress).await {
-                Ok(()) => break,
-                Err(error) => eprintln!("native migration: {error}"),
+            match self
+                .prepare(&host, &mut invitation, &mut renewals, &mut progress)
+                .await
+            {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(error) => {
+                    if let Ok(renewal) = renewals.try_recv() {
+                        let _ = renewal.reply.send(Err(error));
+                    } else {
+                        eprintln!("native migration: {error}");
+                    }
+                }
             }
             if self.wait_to_retry().await {
                 return;
@@ -566,6 +641,7 @@ impl MigrationDriver {
     async fn wait_to_retry(&self) -> bool {
         tokio::select! {
             _ = self.cancel.cancelled() => true,
+            _ = self.renew_wake.notified() => false,
             _ = tokio::time::sleep(RETRY) => false,
         }
     }
@@ -585,7 +661,9 @@ impl NativeClient {
     }
 
     /// Confirm this device's migration to a trusted new-network invitation.
-    /// The SDK continues the same admission, data validation and local switch.
+    /// While a precode redemption is still pending, a different precode for
+    /// this same network explicitly renews contact without replacing the target.
+    /// Automatic retries reuse the saved code and never start a fresh admission.
     pub async fn begin_network_migration(
         &self,
         invitation: &ClientInvitation,
@@ -596,10 +674,7 @@ impl NativeClient {
         let source = runtime.node.lock().await;
         let progress = progress_for(&source, invitation)?;
         let previous = self.migration.progress();
-        if previous
-            .as_ref()
-            .is_some_and(|progress| !progress.preparation_ended())
-            || source.admission_stage() != AdmissionStage::Complete
+        if source.admission_stage() != AdmissionStage::Complete
             || !source
                 .status()
                 .members
@@ -614,6 +689,37 @@ impl NativeClient {
         )?;
         let directory = source.directory.clone();
         drop(source);
+        if let Some(previous) = &previous
+            && !previous.preparation_ended()
+        {
+            if previous.switched
+                || previous.destination != progress.destination
+                || !matches!(
+                    previous.phase,
+                    MigrationPhase::Preparing | MigrationPhase::PendingMaterials
+                )
+                || invitation.code()?.is_none()
+            {
+                return Err("this device cannot start a new migration".into());
+            }
+            let (reply, result) = oneshot::channel();
+            let sender = self
+                .migration
+                .renew
+                .read()
+                .expect("migration renewal")
+                .clone()
+                .ok_or("migration worker unavailable")?;
+            sender
+                .try_send(Renewal {
+                    invitation: invitation.clone(),
+                    reply,
+                })
+                .map_err(|_| "migration worker is busy or stopped")?;
+            self.migration.renew_wake.notify_one();
+            drop(_transition);
+            return result.await?;
+        }
         if previous.is_some() {
             // Rejected progress can be published just before its worker closes
             // the target. Join it before resetting that store or installing a successor.
@@ -680,9 +786,12 @@ impl NativeClient {
         self.migration.install_source(runtime.node.clone());
         self.migration.publish(progress.clone());
         let driver = self.migration.clone();
+        let (sender, renewals) = mpsc::channel(1);
+        *driver.renew.write().expect("migration renewal") = Some(sender);
         *self.migration.worker.lock().await = Some(tokio::spawn(driver.run(
             self.host.clone(),
             invitation,
+            renewals,
             progress,
         )));
     }
@@ -726,7 +835,7 @@ async fn open_target(
     if !switched {
         check_activation(&path)?;
     }
-    let node = if switched || path.try_exists()? {
+    let mut node = if switched || path.try_exists()? {
         NativeNetwork::open_migration_context(&path).await?
     } else {
         NativeNetwork::join_migration(&path, material, &source.node_key).await?
@@ -742,7 +851,9 @@ async fn open_target(
             )?;
             node.save_resource_configuration(&configuration)?;
         }
-        if crate::client_contact::load_invitation(&node)?.is_none() {
+        if invitation.code()?.is_some() && node.admission_stage() != AdmissionStage::Complete {
+            select_target_code(source, &mut node, invitation).await?;
+        } else if crate::client_contact::load_invitation(&node)?.is_none() {
             crate::client_contact::save_invitation(&node, invitation)?;
         }
         node.gate.restrict_lifecycle(Some(BTreeSet::from([
@@ -752,6 +863,31 @@ async fn open_target(
         ])));
     }
     Ok(node)
+}
+
+async fn select_target_code(
+    source: &NativeNetwork,
+    target: &mut NativeNetwork,
+    invitation: &ClientInvitation,
+) -> Result<(), ClientError> {
+    let code = invitation.code()?.ok_or("missing migration precode")?;
+    let seed = target.join.ok_or("missing migration binding")?.request_id;
+    let selected = MigrationRedemption::binding(seed, invitation)?;
+    if crate::client_contact::load_invitation(target)?
+        .is_none_or(|old| !selected.is_current(seed, &old))
+    {
+        let config = crate::client_contact::import_contact(
+            source.resource_configuration()?,
+            invitation.bootstrap(),
+        )?;
+        target.store.clear_admission_history().await?;
+        NativeClientRuntime::select_precode(target, &code, invitation, Some(&config)).await?;
+    }
+    target
+        .store
+        .save_local_admission_progress(selected.request, ApplicationProgress::Created)
+        .await?;
+    Ok(())
 }
 
 async fn update_target_progress(
@@ -796,14 +932,14 @@ impl MigrationDriver {
         invitation: &ClientInvitation,
     ) -> Result<(), ClientError> {
         let code = invitation.code()?;
-        let alpn = if let Some(code) = &code {
-            NativeClientRuntime::select_precode(target, code, invitation, None).await?;
+        let alpn = if code.is_some() {
             PRECODE_REQUEST_ALPN
         } else {
             ADMISSION_REQUEST_ALPN
         };
         let (delivery, attempt) = tokio::select! {
             _ = self.cancel.cancelled() => return Ok(()),
+            _ = self.renew_wake.notified() => return Ok(()),
             result = resources.connect_migration(invitation.address.clone(), alpn, &target.gate, true) => result?,
         };
         let connection = delivery
@@ -815,7 +951,20 @@ impl MigrationDriver {
         }
         let result = async {
             let exchange = if let Some(code) = &code {
-                target.request_precode_admission(&connection, code).await?
+                // Only this worker can publish a renewal or commit a reply.
+                let seed = target.join.ok_or("missing migration binding")?.request_id;
+                let selected = MigrationRedemption::binding(seed, invitation)?;
+                let saved = crate::client_contact::load_invitation(target)?
+                    .ok_or("missing migration invitation")?;
+                if !selected.is_current(seed, &saved) {
+                    return Err("migration contact superseded".into());
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Ok(()),
+                    _ = self.renew_wake.notified() => return Ok(()),
+                    response = target.request_precode_admission(&connection, code) => response?,
+                }
             } else {
                 target.request_manual_admission(&connection).await?
             };
@@ -923,6 +1072,67 @@ mod tests {
     use crate::daily_management::ManagementAction;
 
     #[tokio::test]
+    async fn reopening_after_renewal_rebinds_the_original_target_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = NativeNetwork::create(directory.path().join("source"))
+            .await
+            .unwrap();
+        let mut issuer = NativeNetwork::create(directory.path().join("issuer"))
+            .await
+            .unwrap();
+        let mut issue = async || {
+            let code = issuer
+                .issue_precode(crate::service_policy::now() + 600, Some(1))
+                .await
+                .unwrap();
+            ClientInvitation::new(
+                code.invitation().encode(),
+                EndpointAddr::new(code.invitation().contact),
+                Some(code.encode()),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let old = issue().await;
+        let new = issue().await;
+        confirm_client_invitation(&source.directory, &old).unwrap();
+        let target = open_target(&source, &old, None).await.unwrap();
+        let seed = target.join.unwrap().request_id;
+        let first = MigrationRedemption::binding(seed, &old).unwrap();
+        let next = MigrationRedemption::renew(
+            MigrationPhase::Preparing,
+            seed,
+            EndpointId::from_bytes(source.status().node_id.as_bytes()).unwrap(),
+            &old,
+            &new,
+            NativeClientRuntime::read_admission_attempt(&target)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(first, next);
+        target.close().await;
+        // A crash between publishing the intent and updating target files
+        // must never trigger the manual rejection/recreation path.
+        crate::network_migration::renew_client_invitation(&source.directory, &new).unwrap();
+        let saved = client_invitation(&source.directory).unwrap().unwrap();
+        let target = open_target(&source, &saved, None).await.unwrap();
+        assert_eq!(seed, target.join.unwrap().request_id);
+        assert_eq!(target.status().node_id, source.status().node_id);
+        assert!(!first.is_current(seed, &saved));
+        let attempt = NativeClientRuntime::read_admission_attempt(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.request_id, next.request);
+        assert_eq!(attempt.progress, ApplicationProgress::Created);
+        assert_eq!(source.admission_stage(), AdmissionStage::Complete);
+        target.close().await;
+        source.close().await;
+        issuer.close().await;
+    }
+
+    #[tokio::test]
     async fn ended_membership_reports_source_exited_without_a_delivery_receipt() {
         let directory = tempfile::tempdir().unwrap();
         let mut source = NativeNetwork::create(directory.path().join("source"))
@@ -945,6 +1155,10 @@ mod tests {
             progress.source_exit,
             SourceExit::GenesisConfirmationRequired
         );
+        assert_eq!(
+            progress.public_json()["replacement_readiness"],
+            "ConfirmSourceExit"
+        );
         let local = source.status().node_id;
         let mut session = source.begin_management_session();
         source
@@ -962,6 +1176,7 @@ mod tests {
         update_exit_progress(&source, &mut progress).unwrap();
         let view = progress.public_json();
         assert_eq!(view["phase"], "SourceExited");
+        assert_eq!(view["replacement_readiness"], "Ready");
         assert_eq!(
             view["source_exit"],
             serde_json::json!({"stage":"MembershipAlreadyEnded"})

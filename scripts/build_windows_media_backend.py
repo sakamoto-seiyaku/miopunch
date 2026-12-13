@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -17,7 +18,34 @@ from pin_artifact import create_artifact_directory
 from prepare_windows_media_ffmpeg import SDK, prepare
 
 DEFAULT_RUNTIME_DIR = ROOT / ".artifacts/tools/windows-media-runtime"
-FFMPEG_DLLS = ("avcodec-62.dll", "avutil-60.dll", "swscale-9.dll", "swresample-6.dll")
+INSTALLER_SCRIPT = ROOT / "packaging/windows/miocube.nsi"
+
+
+def required_payload(script):
+    """Read the checked-in NSIS declarations, not the bundle's file inventory."""
+    roles = {"Root": [], "Bridge": [], "FFmpeg": []}
+    seen = set()
+    for line in script.read_text(encoding="utf-8").splitlines():
+        if not line.strip().startswith("!insertmacro RequirePayload"):
+            continue
+        match = re.fullmatch(r'!insertmacro RequirePayload (Root|Bridge|FFmpeg) "([^"]+)"', line.strip())
+        if not match:
+            raise ValueError(f"invalid required payload declaration: {line}")
+        role, path = match.groups()
+        prefix = "" if role == "Root" else "media-runtime/"
+        name = path.removeprefix(prefix)
+        if (not path.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9_-]+[.][A-Za-z0-9]+", name)
+                or path.lower() in seen):
+            raise ValueError(f"invalid or duplicate required payload: {path}")
+        seen.add(path.lower())
+        roles[role].append(name)
+    if not roles["Root"] or not roles["FFmpeg"] or len(roles["Bridge"]) != 1:
+        raise ValueError("incomplete Windows payload declarations")
+    return tuple(roles["Root"]), roles["Bridge"][0], tuple(roles["FFmpeg"])
+
+
+ROOT_FILES, BRIDGE_DLL, FFMPEG_DLLS = required_payload(INSTALLER_SCRIPT)
+MEDIA_DLLS = (BRIDGE_DLL, *FFMPEG_DLLS)
 
 
 def sha256(path: Path) -> str:
@@ -60,7 +88,7 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
 
         source = ROOT / "platform/windows-media/native"
         target = ROOT / "target"
-        artifact = target / "x86_64-pc-windows-gnu/miocube-media/miocube_ffmpeg_bridge.dll"
+        artifact = target / "x86_64-pc-windows-gnu/miocube-media" / BRIDGE_DLL
         report = {
             "exit": None,
             "toolchain": mingw,

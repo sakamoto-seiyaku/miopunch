@@ -1932,15 +1932,40 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let stream = self
-                .hub
-                .start_stream(
-                    session.offer().initial_codecs(),
-                    session.initial_settings(),
-                    session.cancellation(),
-                    session.backlog_signal(),
-                )
-                .await?;
+            // Agent offers share one geometry and cadence. Never flatten
+            // distinct decoder profiles into a single codec list.
+            let profiles: Vec<_> = session.offer().initial_profiles().collect();
+            let mut profiles = profiles.into_iter().peekable();
+            let stream = loop {
+                let profile = profiles
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "NoCommonVideo"))?;
+                let settings = session.select_profile(|p| p == profile)?;
+                let mut codecs = vec![profile.codec];
+                while let Some(next) = profiles.next_if(|next| {
+                    next.resolution_cap == profile.resolution_cap
+                        && next.target_fps == profile.target_fps
+                }) {
+                    codecs.push(next.codec);
+                }
+                match self
+                    .hub
+                    .start_stream(
+                        &codecs,
+                        settings,
+                        session.cancellation(),
+                        session.backlog_signal(),
+                    )
+                    .await
+                {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Unsupported && profiles.peek().is_some() =>
+                    {
+                        continue;
+                    }
+                    result => break result?,
+                }
+            };
             let Some(ReadyAgentStream {
                 input_generation,
                 stream_id,
@@ -1955,7 +1980,9 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             else {
                 return Ok(());
             };
-            session.select_codec(&[ready.capture.selected_codec()])?;
+            let mut chosen = session.initial_settings();
+            chosen.codec = ready.capture.selected_codec();
+            session.select_profile(|p| p == chosen.into())?;
             session.set_input_capabilities(ready.inputs);
             session.set_audio_capture(crate::desktop_stream::AudioCaptureKind::WindowsLoopback);
             session.set_displays(ready.topology);

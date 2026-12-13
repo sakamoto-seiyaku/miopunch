@@ -274,6 +274,10 @@ impl BoundChannel {
         request: &crate::file_transfer::channel::Open,
         deadline: Option<n0_future::time::Instant>,
     ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        if self.service != MemberService::FileChannel {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        self.attempt.matches(&request.request)?;
         self.open(
             request,
             deadline,
@@ -324,39 +328,46 @@ impl BoundChannel {
             OpenBusy, OpenOutcomeUnknown, OpenReceiptLost, RecoveryExpired, opening_io,
         };
 
-        let handshake = async {
-            self.control
-                .write_control(request)
-                .await
-                .map_err(opening_io)?;
-            match self
-                .control
-                .read_control::<ChannelReady>()
-                .await
-                .map_err(opening_io)?
-            {
-                ChannelReady::Connected { attached: true } => Ok(()),
-                ChannelReady::Connected { attached: false } => {
-                    Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into())
+        let result: Result<(), crate::business_channel::ChannelFailure> = {
+            let handshake = async {
+                self.control
+                    .write_control(request)
+                    .await
+                    .map_err(opening_io)?;
+                match self
+                    .control
+                    .read_control::<ChannelReady>()
+                    .await
+                    .map_err(opening_io)?
+                {
+                    ChannelReady::Connected { attached: true } => Ok(()),
+                    ChannelReady::Connected { attached: false } => {
+                        Err(OpenReceiptLost(io::ErrorKind::Interrupted.into()).into())
+                    }
+                    ChannelReady::Ended => Err(ended.into()),
+                    ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
+                    ChannelReady::Busy => Err(OpenBusy.into()),
+                    ChannelReady::Rejected => {
+                        Err(io::Error::new(io::ErrorKind::PermissionDenied, rejected).into())
+                    }
                 }
-                ChannelReady::Ended => Err(ended.into()),
-                ChannelReady::OpenOutcomeUnknown => Err(OpenOutcomeUnknown.into()),
-                ChannelReady::Busy => Err(OpenBusy.into()),
-                ChannelReady::Rejected => {
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, rejected).into())
-                }
+            };
+            match deadline {
+                Some(at) if at <= n0_future::time::Instant::now() => Err(RecoveryExpired.into()),
+                Some(deadline) => n0_future::time::timeout(
+                    deadline.saturating_duration_since(n0_future::time::Instant::now()),
+                    handshake,
+                )
+                .await
+                .unwrap_or_else(|_| Err(RecoveryExpired.into())),
+                None => handshake.await,
             }
         };
-        let result: Result<(), crate::business_channel::ChannelFailure> = match deadline {
-            Some(deadline) => n0_future::time::timeout(
-                deadline.saturating_duration_since(n0_future::time::Instant::now()),
-                handshake,
-            )
-            .await
-            .unwrap_or_else(|_| Err(RecoveryExpired.into())),
-            None => handshake.await,
-        };
         match result {
+            Ok(()) if deadline.is_some_and(|at| at <= n0_future::time::Instant::now()) => {
+                self.fence.abort(RECOVERY_EXPIRED);
+                Err(RecoveryExpired.into())
+            }
             Ok(()) => Ok(self),
             Err(error) => {
                 if error.is::<RecoveryExpired>() {
@@ -671,6 +682,47 @@ mod pairing_fault;
 #[cfg(all(not(target_arch = "wasm32"), feature = "nat-lab-test-hooks"))]
 pub use pairing_fault::PairingFault;
 
+const MAX_INCOMPLETE_PAIRS: usize = 32;
+
+/// Per authenticated connection. Classifiers (including waiting half-pairs)
+/// never compete for the handlers serving already classified work.
+pub struct MemberIngress<T> {
+    ready: std::collections::VecDeque<T>,
+}
+
+impl<T> Default for MemberIngress<T> {
+    fn default() -> Self {
+        Self {
+            ready: Default::default(),
+        }
+    }
+}
+
+impl<T> MemberIngress<T> {
+    const HANDLERS: usize = 100;
+
+    pub fn can_open(&self, opening: usize) -> bool {
+        opening < Self::HANDLERS + 1
+    }
+
+    /// Return work for immediate dispatch, queue it, or return the excess
+    /// work to its owner to refuse. Maintenance runs on its separate lane.
+    pub fn classified(&mut self, work: T, running: usize) -> Result<Option<T>, T> {
+        if running < Self::HANDLERS {
+            Ok(Some(work))
+        } else if self.ready.len() < Self::HANDLERS {
+            self.ready.push_back(work);
+            Ok(None)
+        } else {
+            Err(work)
+        }
+    }
+
+    pub fn handler_finished(&mut self) -> Option<T> {
+        self.ready.pop_front()
+    }
+}
+
 /// First halves are tied to the incoming handler's deadline. A registry is
 /// scoped to one authenticated member connection, not to the node or peer.
 pub struct Pairings {
@@ -721,7 +773,7 @@ impl Pairings {
             }
             // Incomplete attempts cannot fill all of the connection's incoming
             // handler slots and thereby prevent their own completion.
-            if waiting.len() >= 32 {
+            if waiting.len() >= MAX_INCOMPLETE_PAIRS {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             let (send, receive) = oneshot::channel();
@@ -849,6 +901,106 @@ mod bound_tests {
                 serve_ping(ping, IO).await.unwrap();
             }
         );
+    }
+
+    #[test]
+    fn classification_does_not_spend_handler_slots() {
+        let mut ingress = MemberIngress::default();
+        for running in 0..99 {
+            assert_eq!(ingress.classified(running, running), Ok(Some(running)));
+        }
+        assert!(ingress.can_open(1));
+        assert_eq!(ingress.classified(99, 99), Ok(Some(99)));
+        for i in 0..100 {
+            assert_eq!(ingress.classified(i, 100), Ok(None));
+        }
+        assert_eq!(ingress.classified(100, 100), Err(100));
+        assert_eq!(ingress.handler_finished(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn file_open_waits_for_reconciliation_within_the_first_lost_ready_window() {
+        use crate::{
+            business_channel::{ChannelContext, ChannelTransport},
+            file_transfer::{
+                FileError, FileTransport,
+                channel::{self, Open, Purpose},
+            },
+            forwarding::ChannelPolicy,
+        };
+        use n0_future::time::Instant;
+
+        #[derive(Clone)]
+        struct Pair(Arc<ChannelHandle>);
+        impl ChannelTransport for Pair {}
+        impl FileTransport for Pair {
+            fn status(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+            fn abort(&self, code: u32, _: &[u8]) {
+                self.0.abort(code.into());
+            }
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            async fn closed(&self) {
+                self.0.end().await;
+            }
+        }
+
+        let (client, server, local, remote) = pair_with_receive_window(None).await;
+        let pairs = Pairings::new(&remote);
+        let service = MemberService::FileChannel;
+        let (handle, stream, request) = BoundChannel::open_member(&local, service, None)
+            .await
+            .unwrap();
+        let context = ChannelContext::new(ChannelPolicy { recovery_ms: 1500 }).unwrap();
+        let contact = Instant::now() + Duration::from_secs(60);
+        let (report, mut dials) = mpsc::unbounded_channel();
+        let open = channel::open(
+            (Pair(Arc::new(handle)), stream, request),
+            context,
+            contact,
+            Purpose::Transfer,
+            move |at, previous| {
+                report.send(at).unwrap();
+                let local = local.clone();
+                async move {
+                    let (handle, pair, request) =
+                        BoundChannel::open_member(&local, service, Some(&previous)).await?;
+                    Ok((Pair(Arc::new(handle)), pair, request))
+                }
+            },
+        );
+        let serve = async {
+            let (_, mut first) = receive(&pairs, &remote, service).await;
+            let _: Open = first.control.read_control().await.unwrap();
+            first.fence.abort(REPLACE_CARRIER);
+            let at = dials.recv().await.unwrap();
+            assert!(at <= Instant::now() + Duration::from_millis(1500));
+            let (_, mut second) = receive(&pairs, &remote, service).await;
+            let retry: Open = second.control.read_control().await.unwrap();
+            assert!(retry.request.resume);
+            second
+                .control
+                .write_control(&ChannelReady::Connected { attached: true })
+                .await
+                .unwrap();
+            // The replacement is Ready but deliberately withholds its snapshot.
+            (second, at)
+        };
+        timeout(IO, async {
+            tokio::pin!(open);
+            let (_held, at) = tokio::select! {
+                pair = serve => pair,
+                _ = &mut open => panic!("file opened before peer reconciliation"),
+            };
+            assert!(matches!(open.await, Err(FileError::Interrupted)));
+            assert!(Instant::now() >= at);
+        })
+        .await
+        .unwrap();
+        tokio::join!(client.close(), server.close());
     }
 
     #[tokio::test]

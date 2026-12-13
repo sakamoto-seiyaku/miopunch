@@ -1,5 +1,40 @@
 //! Local handoff shared by the host and its Explorer COM command.
 
+/// Default Explorer activation accepts the current profile owner. An explicit
+/// CLI choice must match its actual runtime, not merely its startup arguments.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ShareHost {
+    #[default]
+    Default,
+    Standalone,
+    Service(String),
+}
+
+impl ShareHost {
+    /// Call again at adoption if the request crosses a worker queue.
+    pub fn check(&self, actual: &Self) -> Result<(), String> {
+        let matches = match (self, actual) {
+            (Self::Default, _) | (Self::Standalone, Self::Standalone) => true,
+            (Self::Service(expected), Self::Service(name)) => expected.eq_ignore_ascii_case(name),
+            _ => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err("当前分享接收方与指定的 MioCube 宿主不匹配".into())
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn launch_args(&self) -> Vec<&str> {
+        match self {
+            Self::Default => vec![],
+            Self::Standalone => vec!["--standalone"],
+            Self::Service(name) => vec!["--service-name", name],
+        }
+    }
+}
+
 pub fn pipe_name(sid: &str, profile: Option<&str>) -> String {
     match profile {
         Some(profile) => format!(r"\\.\pipe\MioCube.Share.{sid}.{profile}"),
@@ -24,11 +59,70 @@ fn finish_submission(
 
 #[cfg(any(windows, test))]
 mod wire {
+    use super::ShareHost;
+    use std::borrow::Cow;
+
     pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
     const MAX_PATHS: usize = 4096;
     const TOO_LARGE: &str = "分享选集过大";
     const INVALID: &str = "无效的分享选集";
     pub(super) const PROBE: &[u8; 4] = b"MCP1";
+
+    // Explicit destinations wrap either a probe or selection in MCH1,
+    // followed by a byte count and ASCII name (zero means standalone).
+    fn valid_service(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    }
+
+    pub(super) fn target<'a>(host: &ShareHost, payload: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
+        if payload.len() > FRAME_LIMIT {
+            return Err(TOO_LARGE.into());
+        }
+        let name = match host {
+            ShareHost::Default => return Ok(Cow::Borrowed(payload)),
+            ShareHost::Standalone => "",
+            ShareHost::Service(name) if valid_service(name) => name,
+            ShareHost::Service(_) => return Err("无效的分享服务名称".into()),
+        };
+        if payload.len() > FRAME_LIMIT - 5 - name.len() {
+            return Err(TOO_LARGE.into());
+        }
+        let mut bytes = Vec::with_capacity(5 + name.len() + payload.len());
+        bytes.extend_from_slice(b"MCH1");
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(payload);
+        Ok(Cow::Owned(bytes))
+    }
+
+    pub(super) fn check_target(
+        input: &[u8],
+        current: impl FnOnce() -> Result<ShareHost, String>,
+    ) -> Result<(ShareHost, &[u8]), String> {
+        if input.len() > FRAME_LIMIT {
+            return Err(TOO_LARGE.into());
+        }
+        let Some(rest) = input.strip_prefix(b"MCH1") else {
+            return Ok((ShareHost::Default, input));
+        };
+        let (&len, rest) = rest.split_first().ok_or(INVALID)?;
+        let (raw, payload) = rest.split_at_checked(len.into()).ok_or(INVALID)?;
+        let required = if raw.is_empty() {
+            ShareHost::Standalone
+        } else {
+            let name = std::str::from_utf8(raw).map_err(|_| INVALID)?;
+            if !valid_service(name) {
+                return Err(INVALID.into());
+            }
+            ShareHost::Service(name.into())
+        };
+        required.check(&current()?)?;
+        Ok((required, payload))
+    }
 
     pub(super) enum Message<P> {
         Probe,
@@ -154,6 +248,7 @@ mod wire {
 
 #[cfg(windows)]
 mod imp {
+    use super::ShareHost;
     use super::wire::{self, FRAME_LIMIT};
     use serde_json::{Value, json};
     use std::{
@@ -232,13 +327,15 @@ mod imp {
     pub struct TemporarySharePermit {
         owner: [u8; 16],
         profile: Option<String>,
+        host: ShareHost,
         started: bool,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub struct HostLaunch<'a> {
         pub executable: &'a Path,
         pub data_dir: Option<&'a Path>,
+        pub host: ShareHost,
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -279,12 +376,13 @@ mod imp {
         wide(&super::pipe_name(sid, profile))
     }
 
-    fn spawn_host(host: HostLaunch<'_>, action: &str) -> Result<(), String> {
-        let mut command = std::process::Command::new(host.executable);
-        if let Some(dir) = host.data_dir {
+    fn spawn_host(launch: &HostLaunch<'_>, action: &str) -> Result<(), String> {
+        let mut command = std::process::Command::new(launch.executable);
+        if let Some(dir) = launch.data_dir {
             command.arg("--data-dir").arg(dir);
         }
         command
+            .args(launch.host.launch_args())
             .arg("--share-host")
             .spawn()
             .map(|_| ())
@@ -342,18 +440,21 @@ mod imp {
             mut receive: impl FnMut(Request) -> Result<(), String>,
         ) -> Result<(), String> {
             self.serve_with_temporary_sources(
+                || Err("接收方无法核对指定宿主".into()),
                 || Err("接收方不支持临时分享来源".into()),
-                |request, _| receive(request),
+                |request, _, _| receive(request),
             )
         }
 
-        /// Query the actual owner; return Err unless it accepts temporary
-        /// sources. Its identifier must change across restarts and node
-        /// transitions. Recheck it when committing the queued selection.
+        /// Explicit targets require the current runtime before decoding paths.
+        /// Return Err from temporary_owner unless it accepts temporary sources.
+        /// Its identifier must change across restarts and node transitions.
+        /// Recheck both the selected host and owner at worker adoption.
         pub fn serve_with_temporary_sources(
             &mut self,
+            mut current_host: impl FnMut() -> Result<ShareHost, String>,
             mut temporary_owner: impl FnMut() -> Result<[u8; 16], String>,
-            mut receive: impl FnMut(Request, Option<[u8; 16]>) -> Result<(), String>,
+            mut receive: impl FnMut(Request, Option<[u8; 16]>, ShareHost) -> Result<(), String>,
         ) -> Result<(), String> {
             loop {
                 let handle = HANDLE(self.0.as_raw_handle());
@@ -369,13 +470,13 @@ mod imp {
                     return Err(error.to_string());
                 }
                 let read_deadline = Instant::now() + SERVER_READ_WAIT;
-                let result = read_frame(handle, read_deadline)
-                    .and_then(|bytes| wire::decode(&bytes, decode_path))
-                    .and_then(|message| {
-                        wire::dispatch(message, &mut temporary_owner, |paths, owner| {
-                            receive(Request { paths }, owner)
-                        })
-                    });
+                let result = read_frame(handle, read_deadline).and_then(|bytes| {
+                    let (host, body) = wire::check_target(&bytes, &mut current_host)?;
+                    let message = wire::decode(body, decode_path)?;
+                    wire::dispatch(message, &mut temporary_owner, |paths, owner| {
+                        receive(Request { paths }, owner, host)
+                    })
+                });
                 let response = match result {
                     Ok(Some(owner)) => json!({"temporary_owner":owner}),
                     Ok(None) => json!({"accepted":true}),
@@ -403,6 +504,7 @@ mod imp {
             executable.map(|executable| HostLaunch {
                 executable,
                 data_dir: None,
+                host: ShareHost::Default,
             }),
         )
     }
@@ -420,7 +522,7 @@ mod imp {
         profile: Option<&str>,
         launch: Option<HostLaunch<'_>>,
     ) -> Result<TemporarySharePermit, String> {
-        let (mut response, started) = exchange(wire::PROBE, profile, launch)?;
+        let (mut response, started) = exchange(wire::PROBE, profile, launch.as_ref())?;
         if let Some(error) = response["error"].as_str() {
             return Err(error.to_owned());
         }
@@ -432,6 +534,7 @@ mod imp {
         Ok(TemporarySharePermit {
             owner,
             profile: profile.map(str::to_owned),
+            host: launch.map(|h| h.host).unwrap_or_default(),
             started,
         })
     }
@@ -444,7 +547,9 @@ mod imp {
         launch: Option<HostLaunch<'_>>,
         permit: TemporarySharePermit,
     ) -> Result<(), String> {
-        if permit.profile.as_deref() != profile {
+        if permit.profile.as_deref() != profile
+            || launch.as_ref().map_or(&ShareHost::Default, |h| &h.host) != &permit.host
+        {
             return Err("分享接收方已更换，请重新分享".into());
         }
         submit_selection(request, profile, launch, Some(permit))
@@ -463,14 +568,14 @@ mod imp {
             request.paths.iter().map(|p| p.as_os_str().encode_wide()),
             permit.as_ref().map(|p| p.owner),
         )?;
-        let (response, started) = exchange(&payload, profile, launch)?;
+        let (response, started) = exchange(&payload, profile, launch.as_ref())?;
         super::finish_submission(
             response["accepted"] == true,
             response["error"].as_str(),
             || {
                 if !started
                     && !permit.is_some_and(|p| p.started)
-                    && let Some(host) = launch
+                    && let Some(host) = &launch
                 {
                     spawn_host(host, "无法显示 MioCube")
                 } else {
@@ -483,8 +588,9 @@ mod imp {
     fn exchange(
         payload: &[u8],
         profile: Option<&str>,
-        launch: Option<HostLaunch<'_>>,
+        launch: Option<&HostLaunch<'_>>,
     ) -> Result<(Value, bool), String> {
+        let payload = wire::target(launch.map_or(&ShareHost::Default, |h| &h.host), payload)?;
         let sid = user_sid()?;
         let name = pipe_name_for(&sid, profile);
         let mut started = false;
@@ -520,7 +626,7 @@ mod imp {
             }
         };
         let handle = HANDLE(file.as_raw_handle());
-        write_frame(handle, payload, deadline)?;
+        write_frame(handle, &payload, deadline)?;
         let response = read_frame(handle, deadline)?;
         let response = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
         Ok((response, started))
@@ -703,10 +809,47 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_submission, pipe_name, wire};
+    use super::{ShareHost, finish_submission, pipe_name, wire};
 
     fn decode(bytes: &[u8]) -> Result<wire::Message<Vec<u16>>, String> {
         wire::decode(bytes, |path| Ok(path.to_vec()))
+    }
+
+    #[test]
+    fn cold_and_warm_handoffs_require_the_same_host() {
+        use ShareHost::*;
+
+        let lab = Service("Lab".into());
+        assert_eq!(lab.launch_args(), ["--service-name", "Lab"]);
+        assert_eq!(Standalone.launch_args(), ["--standalone"]);
+        assert!(Default.launch_args().is_empty());
+        let selection = wire::encode(std::iter::once("file".encode_utf16()), None).unwrap();
+        let temporary =
+            wire::encode(std::iter::once("file".encode_utf16()), Some([7; 16])).unwrap();
+        for body in [wire::PROBE.as_slice(), &selection, &temporary] {
+            let default = wire::target(&Default, body).unwrap();
+            assert_eq!(
+                wire::check_target(&default, || panic!()).unwrap(),
+                (Default, body)
+            );
+            let explicit = wire::target(&lab, body).unwrap();
+            assert!(wire::check_target(&explicit, || Ok(Standalone)).is_err());
+            assert!(wire::check_target(&explicit, || Ok(Service("Other".into()))).is_err());
+            let (required, inner) =
+                wire::check_target(&explicit, || Ok(Service("lab".into()))).unwrap();
+            assert_eq!(required, lab);
+            assert_eq!(inner, body);
+            assert!(decode(inner).is_ok());
+            let single = wire::target(&Standalone, body).unwrap();
+            assert!(wire::check_target(&single, || Ok(lab.clone())).is_err());
+            assert_eq!(
+                wire::check_target(&single, || Ok(Standalone)).unwrap(),
+                (Standalone, body)
+            );
+        }
+        assert!(wire::target(&Service("".into()), wire::PROBE).is_err());
+        assert!(wire::target(&lab, &vec![0; wire::FRAME_LIMIT]).is_err());
+        assert!(wire::check_target(b"MCH1\x03La", || panic!()).is_err());
     }
 
     #[test]

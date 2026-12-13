@@ -7,7 +7,7 @@ import { admit, allowFiles, call, close, start, status, withWorkbench } from './
 async function mount(page) {
   await page.evaluate(async () => {
     const proto = Network.prototype;
-    const { cancellation_handle, close, free, set_service_rule } = proto;
+    const { cancellation_handle, close, free, edit_service_rule } = proto;
     window.events = [];
     window.writes = [];
     let release;
@@ -33,7 +33,23 @@ async function mount(page) {
       events.push('free');
       free.call(this);
     };
-    proto.forward_exchange = async function () {
+    const delayed = Promise.withResolvers();
+    window.completeOld = () => delayed.resolve(new TextEncoder().encode('old target'));
+    proto.forward_exchange = async function (_peer, protocol, target, _body, size) {
+      const port = Number(target.split(':').at(-1));
+      if (protocol === 'udp') {
+        if (size !== undefined) throw new Error('unexpected UDP response size');
+        if (port === 8103) throw new Error('response too large');
+        if (port === 8104) throw new Error('timeout');
+        return new Uint8Array([0, 1, 4097][port - 8100]).fill(97);
+      }
+      if (port === 8001) return new TextEncoder().encode('A');
+      if (port === 8002) throw new Error('connection failed');
+      if (port === 8003) {
+        events.push('old target');
+        return delayed.promise;
+      }
+      if (port === 8004) return new TextEncoder().encode('B');
       events.push('forward');
       active = true;
       await response;
@@ -47,9 +63,9 @@ async function mount(page) {
       events.push('poll');
       return undefined;
     };
-    proto.set_service_rule = async function (...args) {
+    proto.edit_service_rule = async function (...args) {
       if (active) events.push('borrow conflict');
-      const revision = await set_service_rule.apply(this, args);
+      const revision = await edit_service_rule.apply(this, args);
       writes.push({previous: args[2], revision});
       return revision;
     };
@@ -64,6 +80,36 @@ async function mount(page) {
     window.command = (...args) => host.dispatch(JSON.stringify(args));
   });
   await page.waitForFunction(() => window.__miocubeWebHost?.nodeReady);
+}
+
+async function exchangePanels(page, peer) {
+  await page.getByText('打开设备', {exact: true}).first().click();
+  const submit = (protocol, port) => page.evaluate(([peer, protocol, port]) =>
+    command('forward', { peer, protocol, target: '127.0.0.1:' + port, input: 'q',
+      ...(protocol === 'tcp' ? { size: 1 } : {}) }), [peer, protocol, port]);
+  const result = text => page.getByText(text).first().waitFor();
+  await submit('tcp', 8001);
+  await result(/8001 · 收到 1 字节\s*A/);
+  await submit('tcp', 8002);
+  await result(/8002 · (?!正在等待|收到)/);
+  assert.equal(await page.getByText(/8001 · 收到/).count(), 0);
+  await submit('tcp', 8003);
+  await page.waitForFunction(() => events.includes('old target'));
+  await submit('tcp', 8004);
+  await result(/8004 · 收到 1 字节\s*B/);
+  await page.evaluate(() => completeOld());
+  for (const [i, bytes] of [0, 1, 4097].entries()) {
+    await submit('udp', 8100 + i);
+    await result('127.0.0.1:' + (8100 + i) + ' · 收到 ' + bytes + ' 字节');
+  }
+  await result('仅预览前 4096 字节');
+  await submit('udp', 8103);
+  await result('8103 · 回复超过单次交换上限');
+  await submit('udp', 8104);
+  await result(/8104 · (?!正在等待|收到)/);
+  await result(/8004 · 收到 1 字节\s*B/);
+  assert.equal(await page.getByText('old target').count(), 0);
+  await page.getByText('返回设备', {exact: true}).click();
 }
 
 async function stop(page) {
@@ -91,19 +137,25 @@ await withWorkbench(async profile => {
   const provider = await call(admin, 'id');
   const peer = await call(member, 'id');
   const revision = await allowFiles(admin, [peer]);
+  for (const service of ['tcp_forward', 'udp_forward']) {
+    await call(member, 'set_service_rule', peer, service, undefined,
+      JSON.stringify({ members: false, guests: false, allowed: [provider], denied: [] }));
+  }
+  await call(member, 'sync_services', provider);
   const invitation = await call(admin, 'invitation');
   await close(admin);
   await mount(admin);
   await admin.evaluate(() => command('receive', true));
   await admin.getByText('停止接收', {exact: true}).waitFor();
   await call(member, 'sync_services', provider);
+  await exchangePanels(admin, peer);
   await admin.evaluate(async peer => {
     await command('forward', {peer, protocol: 'tcp', input: 'hello', size: 32, target: '127.0.0.1:8080'});
     await command('web', {peer, url: 'http://localhost/'});
   }, peer);
   await admin.waitForFunction(() => events.includes('forward') && events.includes('poll'));
+  // No Full sync after the edit: ordinary background contact carries the name.
   await call(member, 'set_device_display_name', 'Renamed during request');
-  await call(member, 'sync_services', provider);
   await admin.getByText('Renamed during request', {exact: true}).waitFor();
   await member.evaluate(peer => node.send_file(peer, new File(['hello'], 'progress.txt')), provider);
   await admin.getByText('progress.txt · 已存入本站', {exact: true}).waitFor();

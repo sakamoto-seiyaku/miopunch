@@ -19,12 +19,15 @@ from build_browser_client import (
     check_stamp,
     default_bindgen,
     file_manifest,
+    input_paths,
     manifest_digest,
     sha,
+    shared_node_assets,
     verify_manifest,
     verify_package,
 )
-from pin_artifact import GIB, ROOT, create_artifact_directory, pin_artifact
+from frozen_build import validate_receipt_sources
+from pin_artifact import GIB, ROOT, create_artifact_directory, hold_run, pin_artifact
 
 COMPILED_DTS_SHIM = (
     f"export * from './{WASM_STEM}.js';\n"
@@ -77,9 +80,14 @@ def assert_delivery_exports(pkg_dir, artifacts):
                 )
 
 
+def static_files():
+    shared = shared_node_assets(ROOT / "platform/browser/entry.js")
+    return (*STATIC_FILES, *(path.name for path in shared))
+
+
 def copy_static_site(site):
     source = ROOT / "platform/browser"
-    for name in STATIC_FILES:
+    for name in static_files():
         destination = site / name
         destination.write_bytes((source / name).read_bytes())
         destination.chmod(0o444)
@@ -108,11 +116,7 @@ def prepare_from_receipt(receipt, plan):
         raise RuntimeError("frozen WASM build receipt must not enable probe-demo")
     pkg = receipt.parent / "pkg"
     artifacts = verify_package(pkg, build, FROZEN_STEM)
-    selected = json.loads(
-        receipt.with_name("selected-dependency-inputs.json").read_text()
-    )["selectedRepositoryInputs"]
-    if not selected or not all(sha(ROOT / name) == digest for name, digest in selected.items()):
-        raise RuntimeError("selected WASM source changed since frozen receipt")
+    selected = validate_receipt_sources(ROOT, receipt.parent, build, input_paths())
 
     inputs = collect_entry_inputs(include_builder=False)
     store_cap = DEFAULT_STORE_CAP
@@ -143,6 +147,9 @@ def prepare_from_receipt(receipt, plan):
             "original_wasm_receipt_sha256": receipt_sha,
             "wasm_package_sha256": build["packageSHA256"],
             "selected_repository_inputs": selected,
+            "source_verification": "frozen-inputs",
+            "source_current": True,
+            "frozen_inputs_sha256": build["inputsSHA256"],
         }
         report_extra = {
             "SDK_package_sha256": build["packageSHA256"],
@@ -155,8 +162,7 @@ def prepare_from_receipt(receipt, plan):
         if receipt.read_bytes() != recorded:
             raise RuntimeError("frozen WASM receipt changed during packaging")
         verify_package(pkg, build, FROZEN_STEM)
-        if not all(sha(ROOT / name) == digest for name, digest in selected.items()):
-            raise RuntimeError("selected WASM source changed during packaging")
+        validate_receipt_sources(ROOT, receipt.parent, build, input_paths())
 
     return inputs, store_cap, archive_budget, stage, revalidate
 
@@ -189,6 +195,8 @@ def prepare_from_package(pkg, bindgen, bindgen_sha, release_only):
 
         metadata = {
             "mode": "verified-package",
+            "source_verification": "workspace-stamp",
+            "source_current": status["fresh"],
             "profile": status["profile"],
             "features": status["features"],
             "package_directory": str(pkg),
@@ -249,22 +257,24 @@ def main():
         parser.error("--wasm-receipt cannot be combined with --pkg or --release")
 
     try:
-        plan = json.loads(args.plan.read_text()) if args.plan is not None else None
-        if args.wasm_receipt is not None:
-            inputs, store_cap, archive_budget, stage, revalidate = prepare_from_receipt(
-                args.wasm_receipt.resolve(), plan
-            )
-        else:
-            pkg = (args.pkg or (ROOT / "browser-probe/pkg")).resolve()
-            inputs, store_cap, archive_budget, stage, revalidate = prepare_from_package(
-                pkg,
-                args.wasm_bindgen.resolve(),
-                args.wasm_bindgen_sha,
-                args.release,
-            )
-
-        output = (args.output or default_output()).resolve()
         with ExitStack() as active:
+            plan = json.loads(args.plan.read_text()) if args.plan is not None else None
+            if args.wasm_receipt is not None:
+                hold_run(args.wasm_receipt, active, store=ROOT / ".artifacts")
+                inputs, store_cap, archive_budget, stage, revalidate = prepare_from_receipt(
+                    args.wasm_receipt.resolve(), plan
+                )
+            else:
+                pkg = (args.pkg or (ROOT / "browser-probe/pkg")).resolve()
+                hold_run(pkg, active, store=ROOT / ".artifacts")
+                inputs, store_cap, archive_budget, stage, revalidate = prepare_from_package(
+                    pkg,
+                    args.wasm_bindgen.resolve(),
+                    args.wasm_bindgen_sha,
+                    args.release,
+                )
+
+            output = (args.output or default_output()).resolve()
             create_artifact_directory(output, active, store=ROOT / ".artifacts")
             staging = Path(active.enter_context(TemporaryDirectory(dir=output)))
             site = staging / "site"
@@ -275,14 +285,13 @@ def main():
             copy_static_site(site)
 
             files = {f"pkg/{name}": digest for name, digest in artifacts.items()}
-            files.update({name: inputs[f"platform/browser/{name}"] for name in STATIC_FILES})
+            files.update({name: inputs[f"platform/browser/{name}"] for name in static_files()})
             release = {
                 "entry": "MioCube browser platform host",
                 **metadata,
                 "probe_demo_excluded": True,
                 "entry_inputs": inputs,
                 "files": files,
-                "source_current": True,
                 "cargo_invoked": False,
                 "bindgen_invoked": False,
                 "native_proxy": False,
@@ -304,7 +313,7 @@ def main():
                 )
 
             revalidate()
-            if not all(sha(ROOT / name) == digest for name, digest in inputs.items()):
+            if collect_entry_inputs(include_builder=args.wasm_receipt is None) != inputs:
                 raise RuntimeError("entry inputs changed during packaging")
             verify_manifest(file_manifest(site), expected)
             verify_archive(archive, expected)

@@ -41,6 +41,21 @@ pub const PASTE_TIMEOUT: Duration = PASTE_IDLE_TIMEOUT;
 #[cfg(not(target_arch = "wasm32"))]
 pub const PASTE_LEASE_TTL: Duration = Duration::from_secs(120);
 
+/// Consumer backpressure and the Verified receipt have no per-operation
+/// recovery timer. The caller supplies the live paste's shared interruption
+/// future (including lease, idle, access and channel termination).
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn await_paste<T>(
+    work: impl std::future::Future<Output = Result<T, ClipboardError>>,
+    interrupted: impl std::future::Future<Output = ClipboardError>,
+) -> Result<T, ClipboardError> {
+    tokio::select! {
+        biased;
+        reason = interrupted => Err(reason),
+        result = work => result,
+    }
+}
+
 // Onboarding writes the link log even when no tracing subscriber is installed.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -263,43 +278,11 @@ fn is_valid_relative_selection_path(path: &str) -> bool {
         return false;
     }
     for component in path.split('\\') {
-        if !is_valid_selection_component(component) {
+        if !crate::file_transfer::is_windows_component(component) {
             return false;
         }
     }
     true
-}
-
-fn is_valid_selection_component(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    if name.ends_with('.') || name.ends_with(' ') {
-        return false;
-    }
-    if name.chars().any(|ch| {
-        (ch as u32) < 0x20 || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-    }) {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|number| {
-            matches!(
-                number,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -953,6 +936,28 @@ pub fn png_length(bytes: &[u8]) -> Result<usize, ClipboardError> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod current_tests {
     use super::*;
+
+    #[test]
+    fn windows_component_checks_preserve_the_selection_budget() {
+        for name in ["COM0.txt", "COM1.txt", "lpt².doc", "a ", "a."] {
+            assert!(!is_valid_relative_selection_path(name));
+            assert!(crate::file_transfer::is_basename(name));
+        }
+        assert!(is_valid_relative_selection_path("文档.txt"));
+        assert!(!is_valid_relative_selection_path(
+            &"a".repeat(MAX_FILE_SELECTION_PATH_UTF16 + 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn paste_interruption_wins_even_with_a_buffered_chunk() {
+        let result = await_paste(async { Ok(b'B') }, async { ClipboardError::FilesDenied }).await;
+        assert_eq!(result, Err(ClipboardError::FilesDenied));
+        assert_eq!(
+            await_paste(async { Ok(b'B') }, std::future::pending()).await,
+            Ok(b'B')
+        );
+    }
 
     #[test]
     fn ready_cannot_exceed_the_requested_version_or_formats() {

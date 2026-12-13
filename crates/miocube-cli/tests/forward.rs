@@ -189,6 +189,64 @@ impl Host {
         Ok(())
     }
 
+    async fn failed_listener(
+        &mut self,
+        peer: NodeId,
+        remote: SocketAddr,
+    ) -> Result<(), ClientError> {
+        use miocube_types::host_ipc::{LocalApiErrorCode, frame::FrameKind};
+
+        let (mut child, mut stream) = self
+            .launch(true, &[&peer.to_string(), BIND, &remote.to_string()])
+            .await?;
+        let (mut relay, host) = duplex(8192);
+        let serving = self.serve(host);
+        let (kind, request) = read_raw_frame(&mut stream).await?;
+        write_raw_frame(&mut relay, kind, &request).await?;
+        let (kind, event) = read_raw_frame(&mut relay).await?;
+        let LocalApiServerMessage::Event {
+            event: LocalApiEvent::StreamOpened { stream_id, .. },
+        } = serde_json::from_slice(&event)?
+        else {
+            panic!("missing listener event");
+        };
+        write_raw_frame(&mut stream, kind, &event).await?;
+        let (kind, reply) = read_raw_frame(&mut relay).await?;
+        write_raw_frame(&mut stream, kind, &reply).await?;
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let notice: Notice = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+
+        // The target socket is closed. A failed flow must not close the listener.
+        let mut client = TcpStream::connect(&notice.entry.bind_addr).await?;
+        assert!(matches!(client.read(&mut [0]).await, Ok(0) | Err(_)));
+        assert_eq!(self.list().await?, [notice.entry]);
+        assert!(child.try_wait()?.is_none());
+
+        // Inject the host's accept-failure result at the MCIP boundary.
+        let closed = LocalApiServerMessage::Event {
+            event: LocalApiEvent::StreamClosed {
+                stream_id,
+                error: Some(LocalApiErrorCode::Internal),
+                exit_code: None,
+            },
+        };
+        write_raw_frame(
+            &mut stream,
+            FrameKind::ControlJson,
+            &serde_json::to_vec(&closed)?,
+        )
+        .await?;
+        let output = child.wait_with_output().await?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_str(&lines.next_line().await?.unwrap())?;
+        assert_eq!(error["code"], "internal");
+        drop(relay);
+        serving.await??;
+        assert!(self.list().await?.is_empty());
+        Ok(())
+    }
+
     async fn lose_reply(&mut self, peer: NodeId, target: &Target) -> Result<(), ClientError> {
         let (child, mut stream) = self
             .launch(
@@ -313,19 +371,7 @@ impl Target {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn foreground_forward_reports_the_live_listener() -> Result<(), ClientError> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleProcessList};
-
-        // Some test runners have no console for the CLI to inherit.
-        let mut pid = 0;
-        // SAFETY: the buffer holds one PID. Allocate only when detached.
-        if unsafe { GetConsoleProcessList(&mut pid, 1) } == 0 && unsafe { AllocConsole() } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
+async fn members() -> Result<(Profile, NativeClient, NativeClient), ClientError> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let name = format!("miocube-forward-{}-{nonce}", std::process::id());
     let dir = std::env::temp_dir().join(&name);
@@ -354,6 +400,50 @@ async fn foreground_forward_reports_the_live_listener() -> Result<(), ClientErro
         AdmissionStage::Complete
     );
     provider.sync_services(consumer.address()).await?;
+    Ok((root, provider, consumer))
+}
+
+fn serve_consumer(root: &Profile, consumer: NativeClient) -> Result<Host, ClientError> {
+    let leases = LeaseRegistry::new();
+    Ok(Host {
+        server: LocalApiServer::with_client(
+            Arc::new(consumer),
+            root.0.clone(),
+            LocalApiHostMode::Standalone,
+            None,
+            leases.clone(),
+        ),
+        leases,
+        dir: root.0.clone(),
+        #[cfg(unix)]
+        listener: tokio::net::UnixListener::bind(miocube_types::host_ipc::default_socket_path(
+            &root.0,
+        ))?,
+        #[cfg(windows)]
+        listener: StandaloneCliPipe::bind(Some(
+            &miocube_types::profile_key::profile_key_for_path(
+                &root.0,
+                root.0.file_name().unwrap().to_str().unwrap(),
+                true,
+            ),
+        ))?,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreground_forward_reports_the_live_listener() -> Result<(), ClientError> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleProcessList};
+
+        // Some test runners have no console for the CLI to inherit.
+        let mut pid = 0;
+        // SAFETY: the buffer holds one PID. Allocate only when detached.
+        if unsafe { GetConsoleProcessList(&mut pid, 1) } == 0 && unsafe { AllocConsole() } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    let (root, provider, consumer) = members().await?;
     let peer = NodeId::from_bytes(*provider.address().id.as_bytes());
     let member = consumer.status().await.node.node_id;
     let targets = [
@@ -389,36 +479,159 @@ async fn foreground_forward_reports_the_live_listener() -> Result<(), ClientErro
         whitelist.add(rule)?;
     }
     provider.set_serve_whitelist(whitelist).await?;
+    provider
+        .enable_forwarding(Protocol::Tcp, vec![targets[0].address()?])
+        .await?;
+    provider
+        .enable_forwarding(Protocol::Udp, vec![targets[1].address()?])
+        .await?;
     consumer.sync_services(provider.address()).await?;
     consumer.ping(provider.address()).await?;
 
-    let leases = LeaseRegistry::new();
-    let mut host = Host {
-        server: LocalApiServer::with_client(
-            Arc::new(consumer),
-            root.0.clone(),
-            LocalApiHostMode::Standalone,
-            None,
-            leases.clone(),
-        ),
-        leases,
-        dir: root.0.clone(),
-        #[cfg(unix)]
-        listener: tokio::net::UnixListener::bind(miocube_types::host_ipc::default_socket_path(
-            &root.0,
-        ))?,
-        #[cfg(windows)]
-        listener: StandaloneCliPipe::bind(Some(
-            &miocube_types::profile_key::profile_key_for_path(&root.0, &name, true),
-        ))?,
-    };
+    let mut host = serve_consumer(&root, consumer)?;
     for target in &targets {
         for json in [false, true] {
             timeout(Duration::from_secs(30), host.exercise(peer, target, json)).await??;
         }
     }
     timeout(Duration::from_secs(15), host.lose_reply(peer, &targets[0])).await??;
+    let closed = targets[0].address()?;
+    drop(targets);
+    timeout(Duration::from_secs(30), host.failed_listener(peer, closed)).await??;
     host.server.shutdown().await;
     provider.close().await?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ssh_progress_and_workspace_handoff() -> Result<(), ClientError> {
+    use miocube_native::{service_policy::Service, terminal::TerminalProvider};
+
+    let (root, provider, consumer) = members().await?;
+    provider
+        .set_service_rule(
+            provider.status().await.node.node_id,
+            Service::Terminal,
+            None,
+            ServiceRule {
+                allowed: [consumer.status().await.node.node_id].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    provider
+        .enable_terminal(TerminalProvider {
+            directory: root.0.join("terminal").to_str().unwrap().into(),
+            distribution: None,
+        })
+        .await?;
+    consumer.sync_services(provider.address()).await?;
+    consumer.ping(provider.address()).await?;
+    let peer = NodeId::from_bytes(*provider.address().id.as_bytes()).to_string();
+    let host = serve_consumer(&root, consumer)?;
+    let launch = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_miocube"))
+            .arg("--data-dir")
+            .arg(&root.0)
+            .args(["ssh", &peer])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let exercise = async {
+        let mut command = launch(&["--", "sh", "-c", "cat; exit 7"])?;
+        let serving = host.serve(host.listener.accept().await?.0);
+        for bytes in [b"a".as_slice(), b"bc"] {
+            command.stdin.as_mut().unwrap().write_all(bytes).await?;
+            let mut echo = vec![0; bytes.len()];
+            command
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut echo)
+                .await?;
+            assert_eq!(echo, bytes);
+        }
+        drop(command.stdin.take());
+        let output = command.wait_with_output().await?;
+        assert_eq!(output.status.code(), Some(7));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        serving.await??;
+
+        let mut shells = vec![];
+        for value in ["red", "blue"] {
+            let child = launch(&[])?;
+            let serving = host.serve(host.listener.accept().await?.0);
+            shells.push((child, serving, value));
+        }
+        let mut retained = vec![];
+        for (mut child, serving, value) in shells {
+            let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+            let line = lines.next_line().await?.unwrap();
+            let name = line
+                .strip_prefix("Workspace: ")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            miocube_core::terminal::validate_workspace(name)?;
+            let input = format!("colour={value}; printf 'set:%s' \"$colour\"\n");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await?;
+            wait_for_text(&mut child, &format!("set:{value}")).await?;
+            interrupt(child.id().unwrap())?;
+            child.wait().await?;
+            serving.await??;
+            retained.push((name.to_owned(), value));
+        }
+        assert_ne!(retained[0].0, retained[1].0);
+        for (name, value) in retained.into_iter().rev() {
+            let mut child = launch(&["--workspace", &name])?;
+            let serving = host.serve(host.listener.accept().await?.0);
+            let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+            assert!(
+                lines
+                    .next_line()
+                    .await?
+                    .unwrap()
+                    .starts_with(&format!("Workspace: {name} "))
+            );
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"printf 'read:%s' \"$colour\"\n")
+                .await?;
+            wait_for_text(&mut child, &format!("read:{value}")).await?;
+            interrupt(child.id().unwrap())?;
+            child.wait().await?;
+            serving.await??;
+        }
+        Ok::<(), ClientError>(())
+    };
+    let result = timeout(Duration::from_secs(60), exercise).await;
+    host.server.shutdown().await;
+    provider.close().await?;
+    result?
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_text(child: &mut Child, needle: &str) -> io::Result<()> {
+    let output = child.stdout.as_mut().unwrap();
+    let mut bytes = vec![];
+    while bytes.len() < 128 * 1024 {
+        bytes.push(output.read_u8().await?);
+        if bytes.ends_with(needle.as_bytes()) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("missing shell output"))
 }

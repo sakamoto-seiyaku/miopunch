@@ -2,8 +2,8 @@
 use miocube_core::{
     admission_proof::{AdmissionScope, AdmissionSecret},
     admission_rotation_wire::{
-        Proposal, SavedRotation, Signed, WireError, decode, encode, verify_completion,
-        verify_proposal,
+        Proposal, Reconciliation, RoundEvidence, SavedRotation, Signed, WireError, decode, encode,
+        verify_completion, verify_proposal,
     },
     management_auth::NetworkAnchor,
     node_control_backup::{NativeRotationState, RetainedRotation, RetainedRotationMaterial},
@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) fn next_generation(active: u64, latest: Option<u64>) -> Option<u64> {
-    active
-        .max(latest.unwrap_or(active))
-        .checked_add(1)
-        .filter(|generation| *generation <= i64::MAX as u64)
+    miocube_core::admission_rotation_wire::next_generation(active, latest.unwrap_or(active)).ok()
 }
 
 pub(crate) fn can_replace_pending(previous: &Proposal, next: &Proposal) -> bool {
@@ -44,7 +41,7 @@ pub(crate) struct RotationState {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct StagedRound {
-    proposal: Signed,
+    evidence: RoundEvidence,
     secret: [u8; 32],
 }
 
@@ -196,6 +193,7 @@ impl RotationState {
 
     pub(crate) fn replace(
         &mut self,
+        local: VerifyingKey,
         old: SavedRotation,
         signed: Signed,
         proposal: &Proposal,
@@ -214,7 +212,10 @@ impl RotationState {
             self.superseded.insert(
                 old.proposal.generation,
                 StagedRound {
-                    proposal: old.signed,
+                    evidence: RoundEvidence {
+                        proposal: old.signed,
+                        local_ack: self.acknowledgements.remove(&local),
+                    },
                     secret,
                 },
             );
@@ -223,6 +224,32 @@ impl RotationState {
         self.completion = None;
         self.acknowledgements.clear();
         Ok(())
+    }
+
+    pub(crate) fn reconciliation(
+        &self,
+        anchor: NetworkAnchor,
+        active: u64,
+        local: VerifyingKey,
+        high_water: u64,
+    ) -> Result<Reconciliation, WireError> {
+        if self.completion.is_some() {
+            return Err(WireError::Rejected);
+        }
+        let current = RoundEvidence {
+            proposal: self.proposal.clone(),
+            local_ack: self.acknowledgements.get(&local).cloned(),
+        };
+        Reconciliation::from_staged(
+            anchor,
+            active,
+            local,
+            high_water.max(self.last_discarded_generation.unwrap_or(0)),
+            self.superseded
+                .values()
+                .map(|round| &round.evidence)
+                .chain(std::iter::once(&current)),
+        )
     }
 
     fn high_water(&self, current: &Proposal) -> u64 {
@@ -248,7 +275,7 @@ impl RotationState {
     ) -> Result<([u8; 32], Proposal), WireError> {
         if self.completion.is_none() {
             let (secret, proposal) = if let Some(round) = self.superseded.get(&generation) {
-                (Some(round.secret), &round.proposal)
+                (Some(round.secret), &round.evidence.proposal)
             } else {
                 (self.staged, &self.proposal)
             };
@@ -320,7 +347,7 @@ impl RotationState {
             || !self
                 .superseded
                 .get(&generation)
-                .is_some_and(|round| round.proposal == *signed)
+                .is_some_and(|round| round.evidence.proposal == *signed)
         {
             return Err(WireError::Rejected);
         }
@@ -478,6 +505,9 @@ mod tests {
         let mut state = RotationState::new(signed_first.clone(), None);
         state.staged = Some(first_secret);
         let original = state.verify(anchor).unwrap();
+        state
+            .acknowledgements
+            .insert(b.verifying_key(), original.sign_ack(&b).unwrap());
         let decision = Signed::sign(
             COMMIT_DOMAIN,
             &Completion {
@@ -554,12 +584,56 @@ mod tests {
         };
         let signed_takeover = sign(&takeover);
         state
-            .replace(original, signed_takeover.clone(), &takeover)
+            .replace(
+                b.verifying_key(),
+                original,
+                signed_takeover.clone(),
+                &takeover,
+            )
             .unwrap();
         state.staged = Some(takeover_secret);
         let mut state: RotationState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
 
+        // The only surviving witness never pushes. Query the actual batch
+        // rebuilt from the reopened ledger, including the superseded ACK.
+        use miocube_core::{management_action::ManagementAction, management_auth::ManagementAuth};
+        let mut auth = ManagementAuth::new(anchor);
+        auth.accept_record(create.header(), None).unwrap();
+        let add = ManagementRecord::author(
+            &auth,
+            &b,
+            ManagementAction::AddMember(a.verifying_key()),
+            None,
+        )
+        .unwrap();
+        auth.accept_record(add.header(), None).unwrap();
+        let plan = state
+            .reconciliation(anchor, g, b.verifying_key(), g + 2)
+            .unwrap();
+        let batches = plan.queries(&auth).unwrap();
+        let batch = CompletionQuery::new(&batches[&a.verifying_key()]).unwrap();
+        let hit = batch
+            .answer(
+                witness.active_decision(anchor, g + 1).unwrap(),
+                anchor.root,
+                b.verifying_key(),
+            )
+            .unwrap()
+            .unwrap();
+        let settlement = plan
+            .settle(
+                &auth,
+                a.verifying_key(),
+                &batch,
+                hit.proposal_hash,
+                hit.completion.unwrap(),
+                &AdmissionSecret::from_saved(first_secret),
+            )
+            .unwrap();
+        assert_eq!(settlement.retire, vec![g + 2]);
+        assert_eq!(settlement.high_water, g + 2);
+        let winner = settlement.winner;
         // A is active at G+1, while B still has G and is distributing G+2.
         // B can prove G+1 to A and accept that exact round's delayed decision.
         assert_eq!(
@@ -572,7 +646,14 @@ mod tests {
                 .is_err()
         );
         let (active, secret) = state
-            .complete(anchor, g, &b_id, &signed_first, decision, None)
+            .complete(
+                anchor,
+                g,
+                &b_id,
+                &winner.signed,
+                winner.completion.unwrap(),
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!((active, secret), (g + 1, first_secret));
@@ -593,7 +674,10 @@ mod tests {
                 node: PortableNode {
                     key: *b.as_bytes(),
                     network: anchor,
-                    records: vec![(create.header().to_vec(), None)],
+                    history: miocube_core::device_operation::PortableHistory {
+                        records: vec![(create.header().to_vec(), None)],
+                        operations: Default::default(),
+                    },
                     pending_records: Vec::new(),
                     authorization: Some(anchor.genesis),
                     generation: active,
@@ -605,7 +689,6 @@ mod tests {
                     complete_invitation: None,
                     services: Vec::new(),
                     guest: None,
-                    operations: Default::default(),
                     custody: Default::default(),
                     recovery: None,
                     recoveries: Vec::new(),
@@ -616,6 +699,7 @@ mod tests {
                         native: None,
                         browser: None,
                         contact: Default::default(),
+                        transport: Default::default(),
                         path_selection: Default::default(),
                         maintenance: serde_json::Value::Null,
                     },
@@ -662,7 +746,9 @@ mod tests {
             ..takeover
         };
         assert_eq!(rebased.generation, g + 3);
-        state.replace(committed, sign(&rebased), &rebased).unwrap();
+        state
+            .replace(b.verifying_key(), committed, sign(&rebased), &rebased)
+            .unwrap();
         assert!(reply(&state, active).unwrap().signed == signed_first);
         state.staged = Some(takeover_secret);
         let current = state.verify(anchor).unwrap();

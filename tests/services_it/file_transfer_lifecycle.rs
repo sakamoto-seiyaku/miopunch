@@ -319,7 +319,7 @@ async fn complex_directory_tree_empty_subdirs_duplicate_leaves_and_collisions() 
     // Pre-populate a colliding file in the receiver inbox so non-overwriting rename must be chosen.
     std::fs::write(pair.inbox.join("报价单.txt"), b"existing-original-file").unwrap();
 
-    // Build source selection: 2 files (one colliding) + 1 complex directory tree with empty subdirs
+    // Five entries exceed the active slots: four files (one colliding) and a tree with empty subdirs
     // and identically named leaf files in different subdirectories.
     let src = pair.root.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -338,13 +338,24 @@ async fn complex_directory_tree_empty_subdirs_duplicate_leaves_and_collisions() 
     std::fs::write(tree.join("分区乙/readme.txt"), b"beta-leaf-content-longer").unwrap();
     std::fs::write(tree.join("分区乙/子层/readme.txt"), b"deep-leaf-content").unwrap();
 
+    let file_c = src.join("four.txt");
+    let file_d = src.join("five.txt");
+    std::fs::write(&file_c, b"four").unwrap();
+    std::fs::write(&file_d, b"five").unwrap();
     let task_ids = submit_and_first_task(
         pair.consumer(),
         pair.target.id,
-        vec![file_a, file_b, tree.clone()],
+        vec![file_a, file_b, tree.clone(), file_c, file_d],
     )
     .await;
-    assert_eq!(task_ids.len(), 3);
+    assert_eq!(task_ids.len(), 5);
+    assert_eq!(
+        task_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
 
     for id in &task_ids {
         wait_for(
@@ -387,6 +398,20 @@ async fn complex_directory_tree_empty_subdirs_duplicate_leaves_and_collisions() 
     let bin_saved = pair.provider().saved_file_path(&task_ids[1]).await.unwrap();
     assert_eq!(bin_saved.file_name().unwrap(), "说明.bin");
     assert_eq!(std::fs::read(&bin_saved).unwrap(), file_b_bytes);
+
+    for (index, expected) in [(3, "four"), (4, "five")] {
+        let path = pair
+            .provider()
+            .saved_file_path(&task_ids[index])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        assert_eq!(
+            task_for(pair.provider(), &task_ids[index]).unwrap().receipt,
+            task_for(pair.consumer(), &task_ids[index]).unwrap().receipt
+        );
+    }
+    assert_eq!(std::fs::read_dir(&pair.inbox).unwrap().count(), 6);
 
     let tree_send = task_for(pair.consumer(), &task_ids[2]).unwrap();
     let tree_recv = task_for(pair.provider(), &task_ids[2]).unwrap();
@@ -1155,6 +1180,23 @@ async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_req
     .await;
     assert!(pair.provider().saved_file_path(&clear_id).await.is_err());
 
+    // A restart verdict is durable metadata, not a path or a reusable reader.
+    let path = pair
+        .root
+        .path()
+        .join("consumer/file-tasks-v1")
+        .join(format!("{clear_id}.json"));
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(record["checkpoint"]["restart_required"], true);
+    assert_eq!(record["checkpoint"]["commit_possible"], false);
+    assert!(record["source"]["path"].is_null());
+    pair.restart_consumer().await;
+    let restarted = task_for(pair.consumer(), &clear_id).unwrap();
+    assert_eq!(restarted.state, FileState::Paused);
+    assert_eq!(restarted.error, Some(FileError::RestartRequired));
+    assert!(!restarted.can_check_saved);
+    assert!(!restarted.retain_source());
+
     // Sender abandons the RestartRequired task -> disappears and persists across restart.
     pair.consumer().abandon_file(&clear_id).unwrap();
     assert!(task_for(pair.consumer(), &clear_id).is_none());
@@ -1166,14 +1208,19 @@ async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_req
     proxy.set_rate(768 * 1024);
     let abandon_file = src_dir.join("abandon-me.bin");
     std::fs::write(&abandon_file, pattern_bytes(3 * 1024 * 1024, 107)).unwrap();
-    let ids2 = submit_and_first_task(pair.consumer(), pair.target.id, vec![abandon_file]).await;
+    let sibling = src_dir.join("keep.txt");
+    std::fs::write(&sibling, b"keep").unwrap();
+    let ids2 =
+        submit_and_first_task(pair.consumer(), pair.target.id, vec![abandon_file, sibling]).await;
     let abandon_id = ids2[0].clone();
     wait_for(
         Duration::from_secs(20),
         "abandon midflight",
         || {
-            task_for(pair.provider(), &abandon_id)
-                .is_some_and(|t| t.bytes >= 256 * 1024 && t.bytes < t.size && !t.state.terminal())
+            task_for(pair.consumer(), &ids2[1]).is_some_and(|t| t.state == FileState::Complete)
+                && task_for(pair.provider(), &abandon_id).is_some_and(|t| {
+                    t.bytes >= 256 * 1024 && t.bytes < t.size && !t.state.terminal()
+                })
         },
         || {
             format!(
@@ -1240,6 +1287,12 @@ async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_req
     // Only explicit abandonment releases the retained task while offline.
     pair.consumer().abandon_file(&abandon_id).unwrap();
     assert!(task_for(pair.consumer(), &abandon_id).is_none());
+
+    let groups = pair.consumer().file_shares();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].items.len(), 1);
+    assert_eq!(groups[0].items[0].task_id, ids2[1]);
+    assert_eq!(std::fs::read(pair.inbox.join("keep.txt")).unwrap(), b"keep");
 
     // Restart sender -> still gone.
     pair.restart_consumer().await;

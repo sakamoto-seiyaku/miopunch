@@ -3,10 +3,10 @@
 use super::*;
 use crate::{
     node_backup::{
-        NodeBackup, PortableNode, PortableSettings, ReplacementPackage, ReplacementReceipt,
-        RestoredNode, SourceRuntime,
+        NodeBackup, PortableContact, PortableNode, PortableSettings, PortableTransport,
+        ReplacementPackage, ReplacementReceipt, RestoredNode, SourceRuntime,
     },
-    node_control_backup::{AdmissionLedger, JoinRequest},
+    node_control_backup::JoinRequest,
     service_protocol::ServiceBundle,
 };
 
@@ -46,7 +46,11 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
         // The native contact bundle lists the effective portable grants. Do
         // not let a stale browser replacement override them or revive a
         // globally disabled purpose.
-        config.relays = settings.contact.relays.clone();
+        config.relays = settings
+            .contact
+            .for_target(crate::config_contract::MAX_BROWSER_RELAYS)
+            .map_err(error)?
+            .to_vec();
         config.disabled.clear();
         config.resource_permissions = ResourcePermissions {
             replacement: None,
@@ -61,32 +65,33 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
                 serde_json::from_value(settings.maintenance.clone()).map_err(error)?;
         }
     }
+    let transport = settings.transport.resolve(None, None).map_err(error)?;
+    config.business_channel = transport.business_channel;
+    config.congestion_control = transport.congestion_control.unwrap_or_default();
     config.maintenance.validate().map_err(error)?;
     Ok(config)
 }
 
 impl SavedNode {
     fn node_backup(&self, source: &SourcePause) -> Result<NodeBackup, JsValue> {
-        let admission = AdmissionLedger {
-            codes: self.codes.clone(),
-            approvals: self.approvals.clone(),
-            completion_receipts: self.completion_receipts.clone(),
-            material_generations: self.material_generations.clone(),
-            own_request: if self.recovery.is_some() {
-                None
-            } else {
-                Some(JoinRequest {
-                    contact: self.invitation()?.contact,
-                    request: self.request,
-                })
-            },
+        let mut admission = self.admission.clone();
+        admission.own_request = if self.recovery.is_some() {
+            None
+        } else {
+            Some(JoinRequest {
+                contact: self.invitation()?.contact,
+                request: self.request,
+            })
         };
         let backup = NodeBackup {
             package: source.package.clone(),
             node: PortableNode {
                 key: self.key,
                 network: self.invitation()?.anchor,
-                records: self.records.to_vec(),
+                history: crate::device_operation::PortableHistory {
+                    records: self.records.to_vec(),
+                    operations: (*self.operations).clone(),
+                },
                 pending_records: self.pending.clone(),
                 authorization: self.authorization,
                 generation: self.generation,
@@ -98,7 +103,6 @@ impl SavedNode {
                 complete_invitation: self.complete_invitation.clone(),
                 services: self.services.to_vec(),
                 guest: self.guest.clone(),
-                operations: (*self.operations).clone(),
                 custody: self.custody.clone(),
                 recovery: self.recovery.clone(),
                 recoveries: self.served_recoveries.clone(),
@@ -137,6 +141,7 @@ impl SavedNode {
             .flatten()
             .map(|bytes| bytes[96..].try_into().unwrap());
         let saved = Self {
+            revision: Arc::new(()),
             version: 1,
             key: node.key,
             invitation: Some(invitation),
@@ -145,9 +150,10 @@ impl SavedNode {
                 .as_ref()
                 .map(|r| r.request)
                 .unwrap_or_else(rand::random),
-            records: node.records.clone().into(),
+            records: node.history.records.clone().into(),
             admission_history: None,
             rotation_history: None,
+            decision_pages: Vec::new(),
             authorization: node.authorization,
             generation: node.generation,
             secret: node.secret,
@@ -155,9 +161,7 @@ impl SavedNode {
             resources: Some(browser_configuration(&node.settings)?),
             pending: node.pending_records.clone(),
             precode,
-            codes: admission.codes,
-            approvals: admission.approvals,
-            completion_receipts: admission.completion_receipts,
+            admission,
             creator_seed: node.genesis_seed,
             recovery_exported: node.recovery_exported,
             recovery_saved: node.recovery_saved,
@@ -166,7 +170,7 @@ impl SavedNode {
             complete_invitation: node.complete_invitation.clone(),
             services: node.services.clone().into(),
             guest: node.guest.clone(),
-            operations: node.operations.clone().into(),
+            operations: node.history.operations.clone().into(),
             custody: node.custody.clone(),
             custody_check: None,
             recovery: node.recovery.clone(),
@@ -174,7 +178,6 @@ impl SavedNode {
             replacement_source: None,
             restored: Some(RestoredNode::new(backup.package.clone())),
             portable_settings: Some(node.settings.clone()),
-            material_generations: admission.material_generations,
             native_rotation: node.native_rotation.clone(),
             rotation: rotation::RotationState::from_portable(
                 &node.native_rotation,
@@ -206,6 +209,7 @@ impl BrowserNetwork {
             self.stop_runtime().await;
             self.refresh_service_snapshot().await?;
             self.saved.admissions_open()?;
+            self.saved.require_migration_settled_for_replacement()?;
             let mut settings = self
                 .saved
                 .portable_settings
@@ -215,13 +219,24 @@ impl BrowserNetwork {
                     native: None,
                     browser: None,
                     contact: Default::default(),
+                    transport: Default::default(),
                     path_selection: Default::default(),
                     maintenance: serde_json::Value::Null,
                 });
             settings.source = SourceRuntime::Browser;
             let config = self.saved.resources.clone().ok_or_else(rejected)?;
             settings.browser = Some(serde_json::to_value(&config).map_err(error)?);
-            settings.contact = self.contact().1;
+            settings.contact = PortableContact {
+                relays: config
+                    .allowed_relays()?
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            };
+            settings.transport = PortableTransport {
+                business_channel: config.business_channel.clone(),
+                congestion_control: Some(config.congestion_control),
+            };
             settings.path_selection = config.path_selection.clone();
             settings.maintenance = serde_json::to_value(&config.maintenance).map_err(error)?;
             let source = SourcePause {
@@ -335,6 +350,7 @@ impl BrowserNetwork {
         .map_err(error)?;
         state.receipt = Some(receipt.clone());
         self.commit(next).await?;
+        self.admission.receipt_ready.notify_one();
         Ok(serde_json::json!({"ready":matches!(self.saved.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":false,
             "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}).to_string())
     }
@@ -361,12 +377,7 @@ impl BrowserNetwork {
             if value["miocube_replacement_retired"] == true {
                 let prior: ReplacementReceipt =
                     serde_json::from_value(value["receipt"].clone()).map_err(error)?;
-                if serde_json::to_vec(&prior).map_err(error)?
-                    != serde_json::to_vec(&receipt).map_err(error)?
-                {
-                    return Err(rejected());
-                }
-                receipt.verify(&receipt.package).map_err(error)?;
+                receipt.retirement(&prior.package, Some(&prior)).map_err(error)?;
                 return Ok(serde_json::json!({"source_retired":true,"already_finalized":true,"network_departure_published":false}).to_string());
             }
             let saved: SavedNode = serde_json::from_str(&snapshot).map_err(error)?;
@@ -375,7 +386,7 @@ impl BrowserNetwork {
                 .replacement_source
                 .as_ref()
                 .ok_or_else(|| error("source is not paused for replacement"))?;
-            receipt.verify(&source.package).map_err(error)?;
+            receipt.retirement(&source.package, None).map_err(error)?;
             let tombstone = serde_json::json!({
                 "miocube_replacement_retired": true,
                 "receipt": receipt

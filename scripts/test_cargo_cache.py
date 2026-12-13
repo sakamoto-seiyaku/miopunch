@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cache isolation and cleanup regressions; no Cargo compilation."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 from functools import partial
@@ -10,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Barrier
+from threading import Barrier, Event
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -76,7 +77,7 @@ class CargoCacheTests(unittest.TestCase):
                           {'freeBytes': cache.MIN_FREE, 'cacheBytes': cache.MAX_CACHE + 1}):
                 entered = False
                 with patch.object(cache, 'disk_state', return_value=state), self.assertRaises(cache.CacheError):
-                    with cache.cache_lease(Path(directory)):
+                    with cache.cache_lease(Path(directory) / str(state['cacheBytes'])):
                         entered = True
                 self.assertFalse(entered)
 
@@ -128,8 +129,6 @@ class CargoCacheTests(unittest.TestCase):
                 self.assertEqual([call.args for call in measure.call_args_list], [(target,), (target,)])
             (target / 'blob').write_bytes(b'x' * 131072)
             self.assertEqual(cache.disk_state(lane)['cacheBytes'], cache.directory_bytes(target))
-            cache._invalidate_cache_size_stamp(lane)
-            self.assertFalse(cache._cache_size_stamp_path(target).exists())
 
     def test_cleanup_visits_lanes_and_triples_but_preserves_active_outputs(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(cache, 'active_compilers', return_value=[]):
@@ -356,7 +355,7 @@ class CargoCacheTests(unittest.TestCase):
         root = Path(temporary.name)
         target = root / 'target'
         expected = {target: ['workspace', 'miocube-cli'],
-                    target / 'lanes/nsh': ['nsh-host', 'nsh-ui-pure'],
+                    target / 'lanes/nsh': ['nsh-host', 'nsh-ui-pure', 'nsh-linux-gui'],
                     target / 'lanes/wasm': ['browser-wasm', 'browser-wasm-rtc-probe'],
                     target / 'lanes/rtc': ['rtc-probe', 'rtc-probe-tools'],
                     target / 'lanes/win': ['windows-nsh', 'windows-lib-tests', 'windows-share-shell']}
@@ -380,10 +379,11 @@ class CargoCacheTests(unittest.TestCase):
             steps.append(label.removeprefix('gate-'))
             if len(steps) == 1:
                 barrier.wait(timeout=5)
-            return subprocess.CompletedProcess(command, 101 if label == 'gate-nsh-ui-pure' else 0)
+            return subprocess.CompletedProcess(command, 101 if '--features' in command and 'linux-gui' in command else 0)
 
         with patch.dict(os.environ, clear=True), patch.object(os, 'cpu_count', return_value=12), \
                 patch('verify.check_manifests', return_value=(True, {})), \
+                patch.object(cache, 'linux_gui_unavailable', return_value=None), \
                 patch.object(cache, 'allocate_receipt_directory', side_effect=receipt), \
                 patch.object(cache, 'fast_disk_state', return_value={'freeBytes': cache.MIN_FREE, 'cacheBytes': 0}), \
                 patch.object(cache.subprocess, 'run', side_effect=run), redirect_stdout(io.StringIO()) as out:
@@ -393,7 +393,7 @@ class CargoCacheTests(unittest.TestCase):
         self.assertEqual(sum(jobs.values()), 11)
         summary = json.loads(out.getvalue().splitlines()[-1])
         self.assertGreaterEqual(summary.pop('seconds'), 0)
-        self.assertEqual(summary, {'check': 'gate', 'exit': 101, 'passedSteps': 10, 'totalSteps': 11})
+        self.assertEqual(summary, {'check': 'gate', 'exit': 101, 'passedSteps': 11, 'totalSteps': 12, 'uncovered': {}})
 
     def test_linked_worktree_is_blocked_unless_explicitly_allowed(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
@@ -445,20 +445,59 @@ class CargoCacheTests(unittest.TestCase):
             self.assertIn('windows-nsh', steps)
             self.assertIn('windows-share-shell', steps)
 
-    def test_fast_disk_state_reuses_recent_stamp_and_invalidates_on_dirty(self):
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / 'target'
-            target.mkdir()
-            (target / 'blob').write_bytes(b'x' * 4096)
-            first = cache.disk_state(target)
-            with patch.object(cache, 'directory_bytes', side_effect=AssertionError('must not re-walk when fresh')):
-                second = cache.fast_disk_state(target, ttl_seconds=60.0)
-            self.assertEqual(second['cacheBytes'], first['cacheBytes'])
-            self.assertTrue(second.get('cached'))
-            cache._invalidate_cache_size_stamp(target)
-            third = cache.fast_disk_state(target, ttl_seconds=60.0)
-            self.assertFalse(third.get('cached', False))
-            self.assertEqual(third['cacheBytes'], first['cacheBytes'])
+    def test_gate_reports_missing_gtk_as_uncovered(self):
+        with patch("verify.check_manifests", return_value=(True, {})), \
+                patch.object(cache, "linux_gui_unavailable", return_value="missing GTK"), \
+                patch.object(cache, "run_cargo", return_value=0) as run, \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            self.assertEqual(cache.run_gate(Path("target")), 0)
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["uncovered"], {"nsh-linux-gui": "missing GTK"})
+        self.assertEqual(summary["passedSteps"], summary["totalSteps"] - 1)
+        self.assertFalse(any("linux-gui" in call.args[0] for call in run.call_args_list))
+
+    def test_only_read_leases_can_reuse_a_recent_shared_measurement(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory)
+                lane = cache.lane_target_directory(target, "win")
+                lane.mkdir(parents=True)
+                with cache.cache_lease(target, min_free=0, read_only=True) as first:
+                    limit = first["cacheBytes"] + 65536
+                with patch.object(cache, "directory_bytes", side_effect=AssertionError("unexpected du")):
+                    with cache.cache_lease(lane, min_free=0, read_only=True) as second:
+                        self.assertTrue(second["cached"])
+                    try:
+                        with cache.cache_lease(target, min_free=0, max_cache=limit):
+                            (target / "new").write_bytes(b"x" * 131072)
+                            if failure:
+                                raise ValueError("aborted")
+                    except ValueError:
+                        self.assertTrue(failure)
+                with self.assertRaisesRegex(cache.CacheError, "limit"):
+                    with cache.cache_lease(lane, min_free=0, max_cache=limit):
+                        self.fail("admitted using the pre-build size")
+
+    def test_late_diagnostic_scan_cannot_publish_over_a_writer(self):
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            target = Path(directory)
+            scanned, resume = Event(), Event()
+            measure = cache.directory_bytes
+
+            def delayed(path):
+                old = measure(path)
+                scanned.set()
+                self.assertTrue(resume.wait(5))
+                return old
+
+            with cache.cache_lease(target, min_free=0):
+                with patch.object(cache, "directory_bytes", side_effect=delayed):
+                    late = pool.submit(cache.disk_state, target)
+                    self.assertTrue(scanned.wait(5))
+                    (target / "new").write_bytes(b"x" * 131072)
+            resume.set()
+            old = late.result()["cacheBytes"]
+            self.assertGreater(cache.fast_disk_state(target)["cacheBytes"], old)
 
 
 class SccacheTests(unittest.TestCase):

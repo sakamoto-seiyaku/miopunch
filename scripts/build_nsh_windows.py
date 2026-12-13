@@ -92,10 +92,9 @@ def run_phase(name, cargo_args, target, output, env, receipt):
 
 def media_runtime_files():
     # The media builder imports require_mingw_tools from this module.
-    from build_windows_media_backend import DEFAULT_RUNTIME_DIR, FFMPEG_DLLS
+    from build_windows_media_backend import DEFAULT_RUNTIME_DIR, MEDIA_DLLS
 
-    required = ("miocube_ffmpeg_bridge.dll", *FFMPEG_DLLS)
-    missing = [name for name in required if not (DEFAULT_RUNTIME_DIR / name).is_file()]
+    missing = [name for name in MEDIA_DLLS if not (DEFAULT_RUNTIME_DIR / name).is_file()]
     if missing:
         raise RuntimeError(
             f"missing prebuilt media runtime files in {DEFAULT_RUNTIME_DIR}: {', '.join(missing)}; "

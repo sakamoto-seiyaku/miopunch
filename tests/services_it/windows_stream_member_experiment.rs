@@ -14,7 +14,7 @@ use std::{
 use miocube_native::{
     desktop_stream::{
         BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, Frame, HostSession,
-        HostStreamItem, InputCapabilities, KeyframeReason, MaxBitrate, MediaResetReason,
+        HostStreamItem, InputCapabilities, KeyframeReason, MaxBitrate, MediaResetReason, Rotation,
         StreamSettings, TargetFps, VerifiedCapture, ViewerEvent, ViewerMediaEvent,
         encode_dimensions_for_cap,
     },
@@ -786,6 +786,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
             .unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 2,
+            rotation: Rotation::R0,
             codec: Codec::Hevc,
             encoder_name: None,
             width: 1280,
@@ -844,6 +845,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
             .unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 3,
+            rotation: Rotation::R0,
             codec: Codec::Hevc,
             encoder_name: None,
             width: 1280,
@@ -907,6 +909,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
             .unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 4,
+            rotation: Rotation::R0,
             codec: Codec::H264,
             encoder_name: _,
             width: 2560,
@@ -1091,6 +1094,7 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
             .unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 2,
+            rotation: Rotation::R0,
             codec: Codec::Hevc,
             encoder_name: None,
             width: 1280,

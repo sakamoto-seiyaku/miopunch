@@ -49,6 +49,17 @@ trait Desktop {
     fn name(&self) -> &'static str;
     fn pump(&mut self, relay: &mut Relay) -> Result<bool, Error>;
     fn interests(&self, wait: &mut Wait);
+    fn install_if_current(
+        &mut self,
+        relay: &mut Relay,
+        entry: Arc<DelayedEntry>,
+        expected: HostRevision,
+    ) -> Result<(), Error> {
+        if relay.changes.borrow().revision != expected {
+            return Err(Error::SnapshotChanged);
+        }
+        self.install(relay, entry)
+    }
     fn install(&mut self, relay: &mut Relay, entry: Arc<DelayedEntry>) -> Result<(), Error>;
     fn read(&mut self, relay: &Relay, request: SourceRead, reply: Reply<Vec<u8>>);
     fn release(&mut self);
@@ -346,11 +357,7 @@ impl RelayHost {
                             }
                         }
                         Ok(Command::Install(entry, expected, reply)) if !reply.is_closed() => {
-                            let result = if relay.changes.borrow().revision != expected {
-                                Err(Error::SnapshotChanged)
-                            } else {
-                                desktop.install(&mut relay, entry)
-                            };
+                            let result = desktop.install_if_current(&mut relay, entry, expected);
                             let _ = reply.send(result);
                         }
                         _ => {}
@@ -1524,6 +1531,14 @@ mod wayland {
     type Message = (u32, u16, Vec<u8>);
 
     impl Wire {
+        fn packet(id: u32, op: u16, args: &[u8]) -> Vec<u8> {
+            let mut packet = id.to_ne_bytes().to_vec();
+            packet.extend(op.to_ne_bytes());
+            packet.extend(((8 + args.len()) as u16).to_ne_bytes());
+            packet.extend(args);
+            packet
+        }
+
         fn send(
             &mut self,
             id: u32,
@@ -1531,10 +1546,7 @@ mod wayland {
             args: &[u8],
             fd: Option<OwnedFd>,
         ) -> Result<(), Error> {
-            let mut packet = id.to_ne_bytes().to_vec();
-            packet.extend(op.to_ne_bytes());
-            packet.extend(((8 + args.len()) as u16).to_ne_bytes());
-            packet.extend(args);
+            let mut packet = Self::packet(id, op, args);
             if let Some(fd) = fd {
                 // Align cmsghdr and transfer exactly one owned pipe end.
                 unsafe {
@@ -1748,6 +1760,7 @@ mod wayland {
         globals: [u32; 2],
         offers: HashMap<u32, Offer>,
         selection: u32,
+        caught_up: bool,
         source: u32,
         marker: String,
         next_id: u32,
@@ -1818,6 +1831,7 @@ mod wayland {
                 globals: [manager, seat],
                 offers: HashMap::new(),
                 selection: 0,
+                caught_up: false,
                 source: 0,
                 marker: String::new(),
                 next_id: 8,
@@ -1949,11 +1963,16 @@ mod wayland {
             }
         }
         fn install(&mut self, relay: &mut Relay, entry: Arc<DelayedEntry>) -> Result<(), Error> {
-            self.release();
+            // An exhausted pump has not observed the end of the event queue.
+            // Yield this attempt, not the command loop, to the next batch.
+            if !self.caught_up {
+                return Err(Error::Busy);
+            }
             let id = self.next_id;
-            self.next_id += 1;
-            self.marker = format!("{ORIGIN};id={id}-{}", entry.key.version.instance);
             let result = entry.apply(|| {
+                self.release();
+                self.next_id += 1;
+                self.marker = format!("{ORIGIN};id={id}-{}", entry.key.version.instance);
                 self.wire.request(MANAGER, 0, id)?;
                 self.source = id;
                 for name in TYPES.into_iter().chain([self.marker.as_str()]) {
@@ -1962,7 +1981,9 @@ mod wayland {
                 self.wire.request(DEVICE, 0, id)
             });
             if let Err(e) = result {
-                self.release();
+                if self.source == id {
+                    self.release();
+                }
                 return Err(e);
             }
             relay.change(Some(entry), true);
@@ -2002,9 +2023,11 @@ mod wayland {
 
         fn pump(&mut self, relay: &mut Relay) -> Result<bool, Error> {
             let mut more = true;
+            self.caught_up = false;
             for _ in 0..256 {
                 let Some(event) = self.wire.next()? else {
                     more = false;
+                    self.caught_up = self.wire.bytes.is_empty();
                     break;
                 };
                 self.event(event, Some(relay))?;
@@ -2023,6 +2046,7 @@ mod wayland {
                     result => (relay.rendered)(result.map(|_| ())),
                 }
             }
+            // A partial message needs another socket wakeup, not a spin.
             Ok(more)
         }
     }
@@ -2030,6 +2054,82 @@ mod wayland {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn install_cannot_overtake_a_queued_selection() {
+            for changed in [true, false] {
+                let (client, server) = UnixStream::pair().unwrap();
+                let wire = |socket| Wire {
+                    socket,
+                    bytes: vec![],
+                    fds: VecDeque::new(),
+                };
+                let mut compositor = wire(server);
+                let mut desktop = Wayland {
+                    wire: wire(client),
+                    backend: EXT,
+                    globals: [1, 2],
+                    offers: HashMap::new(),
+                    selection: 0,
+                    caught_up: false,
+                    source: 0,
+                    marker: String::new(),
+                    next_id: 8,
+                    reads: vec![],
+                    writes: vec![],
+                };
+                let revision = HostRevision(1);
+                let mut relay = Relay {
+                    waker: Waker::noop().clone(),
+                    changes: watch::channel(Snapshot {
+                        revision,
+                        formats: vec![],
+                        owned: false,
+                    })
+                    .0,
+                    requests: mpsc::channel(1).0,
+                    rendered: Arc::new(|_| panic!()),
+                    entry: None,
+                };
+                let id = 0xff000001;
+                compositor.request(DEVICE, 0, id).unwrap();
+                let formats = Wire::packet(id, 0, &encode(MIME)).repeat(255);
+                compositor.socket.write_all(&formats).unwrap();
+                if changed {
+                    compositor.request(DEVICE, 1, id).unwrap();
+                }
+                let entry = super::super::tests::entry();
+                assert!(desktop.pump(&mut relay).unwrap());
+                assert_eq!(
+                    desktop.install_if_current(&mut relay, entry.clone(), revision),
+                    Err(Error::Busy)
+                );
+                assert!(compositor.next().unwrap().is_none());
+                assert!(!desktop.pump(&mut relay).unwrap());
+                if changed {
+                    assert_eq!(
+                        desktop.install_if_current(&mut relay, entry, revision),
+                        Err(Error::SnapshotChanged)
+                    );
+                    assert_eq!(desktop.selection, id);
+                    assert!(compositor.next().unwrap().is_none());
+                } else {
+                    desktop
+                        .install_if_current(&mut relay, entry, revision)
+                        .unwrap();
+                    assert!(relay.changes.borrow().owned);
+                    let source = desktop.source;
+                    let cancelled = super::super::tests::entry();
+                    cancelled.retire();
+                    let revision = relay.changes.borrow().revision;
+                    assert_eq!(
+                        desktop.install_if_current(&mut relay, cancelled, revision),
+                        Err(Error::Gone)
+                    );
+                    assert_eq!(desktop.source, source);
+                }
+            }
+        }
+
         #[test]
         fn reject_private_even_after_text() {
             let mut offer = Offer::default();

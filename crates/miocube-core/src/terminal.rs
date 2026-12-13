@@ -1,7 +1,8 @@
 //! Terminal workspaces and bounded attachment records shared by Native/WASM.
 use crate::{
     business_channel::{
-        BusinessChannel, ChannelFailure, ChannelTransport, OpenReceiptLost, first_open_failure,
+        BusinessChannel, ChannelFailure, ChannelTransport, OpenReceiptLost, RecoveryExpired,
+        first_open_failure,
     },
     channel_stream::ChannelStream,
     data_stream::DataStream,
@@ -12,6 +13,7 @@ use n0_future::time::Instant;
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::io;
+use tokio::sync::mpsc;
 
 pub const TERMINAL_ALPN: &[u8] = b"miocube/terminal/1";
 pub const MAX_BYTES: usize = 16 * 1024;
@@ -79,6 +81,18 @@ pub enum TerminalInput {
     Detach,
 }
 impl TerminalInput {
+    /// Local line mode adds exactly one carriage return. Callers must still
+    /// await acceptance by the current attachment before clearing the draft.
+    pub fn line(text: &str) -> io::Result<Self> {
+        if text.len() >= MAX_BYTES {
+            return Err(invalid("terminal input too large"));
+        }
+        let mut data = Vec::with_capacity(text.len() + 1);
+        data.extend_from_slice(text.as_bytes());
+        data.push(b'\r');
+        Ok(Self::Bytes { data })
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         match self {
             Self::Bytes { data } if data.len() > MAX_BYTES => {
@@ -105,6 +119,80 @@ impl TerminalOutput {
     }
     pub fn detached(&self) -> bool {
         matches!(self, Self::Detached)
+    }
+}
+
+/// The open receipt identifies the actual retained workspace, never the
+/// short-lived attachment ID. A one-shot command keeps its cleanup guard.
+pub fn retained_workspace(
+    attached: &serde_json::Value,
+    one_shot: bool,
+) -> io::Result<Option<String>> {
+    if one_shot {
+        return Ok(None);
+    }
+    let workspace = attached["workspace"]
+        .as_str()
+        .filter(|_| attached["attached"] == true)
+        .ok_or_else(|| invalid("missing terminal workspace"))?;
+    validate_workspace(workspace)?;
+    Ok(Some(workspace.to_owned()))
+}
+
+/// A bounded display projection for one attachment. Keep incomplete UTF-8
+/// between records and only cut at scalar boundaries inside the UTF-16 budget.
+#[derive(Default)]
+pub struct TerminalTail {
+    text: String,
+    partial: Vec<u8>,
+}
+
+impl TerminalTail {
+    pub fn push(&mut self, bytes: &[u8]) -> &str {
+        self.partial.extend_from_slice(bytes);
+        let mut rest = self.partial.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.text.push_str(text);
+                    rest = &[];
+                    break;
+                }
+                Err(error) => {
+                    let (valid, suffix) = rest.split_at(error.valid_up_to());
+                    self.text.push_str(std::str::from_utf8(valid).unwrap());
+                    let Some(len) = error.error_len() else {
+                        rest = suffix;
+                        break;
+                    };
+                    self.text.push(char::REPLACEMENT_CHARACTER);
+                    rest = &suffix[len..];
+                }
+            }
+        }
+        let consumed = self.partial.len() - rest.len();
+        self.partial.drain(..consumed);
+        self.trim()
+    }
+
+    pub fn finish(&mut self) -> &str {
+        if !self.partial.is_empty() {
+            self.text.push(char::REPLACEMENT_CHARACTER);
+            self.partial.clear();
+        }
+        self.trim()
+    }
+
+    fn trim(&mut self) -> &str {
+        let mut units = 0;
+        for (index, ch) in self.text.char_indices().rev() {
+            units += ch.len_utf16();
+            if units > 4096 {
+                self.text.drain(..index + ch.len_utf8());
+                break;
+            }
+        }
+        &self.text
     }
 }
 
@@ -272,7 +360,11 @@ impl AttachmentTarget {
                 Ok(ready) => return Ok((transport, ready, sent)),
                 Err(error) if error.is::<OpenReceiptLost>() => {
                     let at = *deadline.get_or_insert_with(|| business.begin_recovery());
-                    (transport, stream, sent) = reconnect(at, sent).await?;
+                    let left = crate::connection_budget::remaining_at(at, Instant::now())
+                        .ok_or(RecoveryExpired)?;
+                    (transport, stream, sent) = n0_future::time::timeout(left, reconnect(at, sent))
+                        .await
+                        .map_err(|_| RecoveryExpired)??;
                 }
                 Err(error) => return Err(error),
             }
@@ -368,13 +460,26 @@ pub async fn detach_attachment<E>(
     Err("terminal detach exceeded deadline; workspace retained")
 }
 
+/// Only the terminal reader owns the final permit. No amount of output
+/// pressure can spend it, and FIFO preserves bytes-before-Detached ordering.
+pub struct OutputSender {
+    body: mpsc::Sender<TerminalOutput>,
+    end: mpsc::OwnedPermit<TerminalOutput>,
+}
+
+pub fn output_queue() -> (OutputSender, mpsc::Receiver<TerminalOutput>) {
+    let (body, receiver) = mpsc::channel(QUEUE_CAPACITY + 1);
+    let end = body.clone().try_reserve_owned().expect("new output queue");
+    (OutputSender { body, end }, receiver)
+}
+
 /// Native and WASM share this bounded loop. Opposite-direction traffic cannot discard a partial record.
 pub async fn consume_on_stream(
     stream: DataStream,
     peer_closed: impl std::future::Future<Output = ()>,
     cancel: &tokio_util::sync::CancellationToken,
     mut outgoing: tokio::sync::mpsc::Receiver<TerminalInput>,
-    incoming: tokio::sync::mpsc::Sender<TerminalOutput>,
+    incoming: OutputSender,
     send_receipt: bool,
 ) -> bool {
     use futures_util::FutureExt;
@@ -383,31 +488,35 @@ pub async fn consume_on_stream(
     let completed = {
         let finish_sending = tokio_util::sync::CancellationToken::new();
         let sending = async {
-        loop {
-            let message = tokio::select! { biased;
-                _ = finish_sending.cancelled() => return Ok::<_, io::Error>(()),
-                message = outgoing.recv() => message.ok_or_else(|| invalid("terminal owner ended"))?,
-            };
-            // Normal completion stops between records. Cancelling this write
-            // and then writing the receipt would splice it into the payload.
-            write_input(&mut writer, &message).await?;
-            if matches!(message, TerminalInput::Detach) {
-                return Ok::<_, io::Error>(());
+            loop {
+                let message = tokio::select! { biased;
+                    _ = finish_sending.cancelled() => return Ok::<_, io::Error>(()),
+                    message = outgoing.recv() => message.ok_or_else(|| invalid("terminal owner ended"))?,
+                };
+                // Normal completion stops between records. Cancelling this write
+                // and then writing the receipt would splice it into the payload.
+                write_input(&mut writer, &message).await?;
+                if matches!(message, TerminalInput::Detach) {
+                    return Ok::<_, io::Error>(());
+                }
             }
         }
-    }
-    .fuse();
+        .fuse();
         let receiving = async {
             loop {
                 let message = read_output(&mut reader).await?;
-                let detached = message.detached();
+                if message.detached() {
+                    if incoming.body.is_closed() {
+                        return Err(invalid("terminal output reader ended"));
+                    }
+                    incoming.end.send(message);
+                    return Ok::<_, io::Error>(());
+                }
                 incoming
+                    .body
                     .send(message)
                     .await
                     .map_err(|_| invalid("terminal output reader ended"))?;
-                if detached {
-                    return Ok::<_, io::Error>(());
-                }
             }
         }
         .fuse();
@@ -460,6 +569,93 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Mutex, mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn retained_workspace_comes_from_the_attachment_only_in_interactive_mode() {
+        let name = format!("mio-{}", "a".repeat(32));
+        let opened = serde_json::json!({"attached":true, "workspace":name, "id":"7"});
+        assert_eq!(retained_workspace(&opened, false).unwrap(), Some(name));
+        assert_eq!(retained_workspace(&opened, true).unwrap(), None);
+        assert!(retained_workspace(&serde_json::json!({"id":"7"}), false).is_err());
+    }
+
+    #[test]
+    fn terminal_line_includes_cr_in_the_utf8_limit() {
+        for line in [
+            "a".repeat(MAX_BYTES - 1),
+            format!("{}abc", "😀".repeat(4095)),
+        ] {
+            let TerminalInput::Bytes { data } = TerminalInput::line(&line).unwrap() else {
+                panic!("expected input bytes");
+            };
+            assert_eq!(data.len(), MAX_BYTES);
+            assert_eq!(data.last(), Some(&b'\r'));
+            assert!(TerminalInput::line(&(line + "a")).is_err());
+        }
+    }
+
+    #[test]
+    fn display_tail_never_splits_a_surrogate_pair_or_a_utf8_record() {
+        for count in [4094, 4095, 4096] {
+            let mut tail = TerminalTail::default();
+            let symbol = "😀".as_bytes();
+            assert_eq!(tail.push(&symbol[..2]), "");
+            assert_eq!(tail.push(&symbol[2..]), "😀");
+            let suffix = "a".repeat(count);
+            let expected = if count == 4094 {
+                format!("😀{suffix}")
+            } else {
+                suffix.clone()
+            };
+            assert_eq!(tail.push(suffix.as_bytes()), expected);
+            assert_eq!(tail.finish(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_body_queue_does_not_delay_natural_detach_receipt() {
+        for count in [QUEUE_CAPACITY - 1, QUEUE_CAPACITY, QUEUE_CAPACITY + 1] {
+            let (stream, mut outbound, mut inbound) = DataStream::local(256);
+            let (_send, outgoing) = mpsc::channel(1);
+            let (incoming, mut output) = output_queue();
+            let cancel = CancellationToken::new();
+            for index in 0..count {
+                inbound.write_u32(2).await.unwrap();
+                inbound.write_all(&[1, index as u8]).await.unwrap();
+            }
+            inbound.write_u32(1).await.unwrap();
+            inbound.write_u8(3).await.unwrap();
+            let mut consumer = std::pin::pin!(consume_on_stream(
+                stream,
+                pending(),
+                &cancel,
+                outgoing,
+                incoming,
+                true,
+            ));
+            let mut first = 0;
+            if count > QUEUE_CAPACITY {
+                assert!(futures_util::poll!(&mut consumer).is_pending());
+                assert!(
+                    matches!(output.recv().await, Some(TerminalOutput::Bytes { data }) if data == [0])
+                );
+                first = 1;
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), consumer)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(outbound.read_u32().await.unwrap(), 0);
+            for index in first..count {
+                assert!(
+                    matches!(output.recv().await, Some(TerminalOutput::Bytes { data }) if data == [index as u8])
+                );
+            }
+            assert!(output.recv().await.unwrap().detached());
+            assert!(output.recv().await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn tagged_binary_roundtrip_keeps_one_frame() {
@@ -689,7 +885,7 @@ mod tests {
     async fn detached_finishes_partial_input_before_receipt() {
         let (stream, mut outbound, mut inbound) = DataStream::local(8);
         let (send, outgoing) = tokio::sync::mpsc::channel(1);
-        let (incoming, mut output) = tokio::sync::mpsc::channel(1);
+        let (incoming, mut output) = output_queue();
         let payload = vec![b'Q'; MAX_BYTES];
         send.try_send(TerminalInput::Bytes {
             data: payload.clone(),

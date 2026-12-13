@@ -90,11 +90,12 @@ pub struct MdnsAddressLookup {
     local_addrs: Watchable<Option<EndpointData>>,
 }
 
+type DiscoveryKey = (PublicKey, u32);
 type ResolveSender = watch::Sender<Option<AddressLookupItem>>;
 
 #[derive(Debug)]
 enum Message {
-    Discovery(DiscoveryUpdate<PublicKey, Peer>),
+    Discovery(DiscoveryUpdate<DiscoveryKey, Option<EndpointData>>),
     Resolve(EndpointId, ResolveSender),
     Timeout(EndpointId, usize),
     Subscribe(mpsc::Sender<DiscoveryEvent>),
@@ -148,7 +149,7 @@ impl<K: Eq, V> PendingDiscovery<K, V> {
 }
 
 struct DiscoveryQueue {
-    pending: Mutex<PendingDiscovery<PublicKey, Peer>>,
+    pending: Mutex<PendingDiscovery<DiscoveryKey, Peer>>,
     notify: Notify,
 }
 
@@ -165,20 +166,25 @@ impl DiscoveryQueue {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(id, peer);
+            .push((id, peer.receive_scope), peer);
         if overflow {
             warn!("mDNS discovery queue filled; refreshing address snapshots");
         }
         self.notify.notify_one();
     }
 
-    async fn next(&self) -> DiscoveryUpdate<PublicKey, Peer> {
+    async fn next(&self) -> DiscoveryUpdate<DiscoveryKey, Option<EndpointData>> {
         loop {
             let notified = self.notify.notified();
-            if let Some(update) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                return update;
+            let update = self.pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            match update {
+                Some(DiscoveryUpdate::Peer(key, peer)) => {
+                    let data = (!peer.is_expiry()).then(|| peer_data(&peer));
+                    return DiscoveryUpdate::Peer(key, data);
+                }
+                Some(DiscoveryUpdate::Reset) => return DiscoveryUpdate::Reset,
+                None => notified.await,
             }
-            notified.await;
         }
     }
 }
@@ -232,19 +238,88 @@ fn clear_resolve_snapshot(
     }
 }
 
-fn expire_endpoint(
-    endpoint_id: PublicKey,
-    endpoint_addrs: &mut HashMap<PublicKey, AddressLookupItem>,
+#[derive(Debug, Default)]
+struct EndpointSnapshot {
+    // Latest advertisement per receiving link, in receipt order.
+    links: Vec<(u32, EndpointData)>,
+    item: Option<AddressLookupItem>,
+}
+
+fn update_link(
+    (endpoint_id, scope): DiscoveryKey,
+    data: Option<EndpointData>,
+    endpoint_addrs: &mut HashMap<PublicKey, EndpointSnapshot>,
     senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
     subscribers: &mut Subscribers,
 ) {
-    endpoint_addrs.remove(&endpoint_id);
+    let snapshot = endpoint_addrs.entry(endpoint_id).or_default();
+    snapshot.links.retain(|(link, _)| *link != scope);
+    if let Some(data) = data.filter(EndpointData::has_addrs) {
+        snapshot.links.push((scope, data));
+    }
+    let Some((_, latest)) = snapshot.links.last() else {
+        expire_endpoint(endpoint_id, endpoint_addrs, senders, subscribers);
+        return;
+    };
+
+    // Global addresses and TXT are node facts. Only link-local addresses
+    // survive a newer observation on a different interface. Sort the union
+    // so refreshing a link does not publish an ordering-only change.
+    let mut ips: BTreeSet<_> = latest.ip_addrs().copied().collect();
+    for (_, link) in &snapshot.links {
+        ips.extend(
+            link.ip_addrs().copied().filter(
+                |addr| matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local()),
+            ),
+        );
+    }
+    let mut merged = EndpointData::from(ips);
+    if let Some(relay) = latest.relay_urls().next() {
+        merged.add_relay_url(relay.clone());
+    }
+    merged.set_user_data(latest.user_data().cloned());
+    let info = EndpointInfo::from_parts(endpoint_id, merged);
+    if snapshot
+        .item
+        .as_ref()
+        .is_some_and(|item| item.endpoint_info() == &info)
+    {
+        return;
+    }
+    let item = AddressLookupItem::new(info, NAME, None);
+    snapshot.item = Some(item.clone());
+    if let Some(resolvers) = senders.get_mut(&endpoint_id) {
+        resolvers.retain(|_, sender| sender.send(Some(item.clone())).is_ok());
+        if !resolvers.is_empty() {
+            return;
+        }
+    }
+    // Subscribers receive only passive discoveries.
+    subscribers.send(DiscoveryEvent::Discovered {
+        endpoint_info: item.endpoint_info().clone(),
+        last_updated: item.last_updated(),
+    });
+}
+
+fn expire_endpoint(
+    endpoint_id: PublicKey,
+    endpoint_addrs: &mut HashMap<PublicKey, EndpointSnapshot>,
+    senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
+    subscribers: &mut Subscribers,
+) {
+    if endpoint_addrs
+        .remove(&endpoint_id)
+        .and_then(|s| s.item)
+        .is_none()
+    {
+        return;
+    }
     clear_resolve_snapshot(senders, &endpoint_id);
     subscribers.send(DiscoveryEvent::Expired { endpoint_id });
 }
 
 fn reset_snapshots(
-    endpoint_addrs: &mut HashMap<PublicKey, AddressLookupItem>,
+    endpoint_addrs: &mut HashMap<PublicKey, EndpointSnapshot>,
     senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
     subscribers: &mut Subscribers,
 ) {
@@ -357,8 +432,8 @@ pub enum DiscoveryEvent {
         /// Optional timestamp when this endpoint address info was last updated.
         last_updated: Option<u64>,
     },
-    /// A peer was expired due to being inactive, unreachable, or otherwise
-    /// unavailable.
+    /// The peer no longer has a live advertisement on any receiving link,
+    /// or the discovery queue overflowed and its snapshots were reset.
     Expired {
         /// The id of the endpoint that expired.
         endpoint_id: EndpointId,
@@ -439,7 +514,7 @@ impl MdnsAddressLookup {
                 }
             };
 
-            let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
+            let mut endpoint_addrs: HashMap<PublicKey, EndpointSnapshot> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
             let mut senders: HashMap<PublicKey, HashMap<usize, ResolveSender>> = HashMap::default();
@@ -499,62 +574,14 @@ impl MdnsAddressLookup {
                         reset_snapshots(&mut endpoint_addrs, &mut senders, &mut subscribers);
                         refresh(false);
                     }
-                    Message::Discovery(DiscoveryUpdate::Peer(
-                        discovered_endpoint_id,
-                        peer_info,
-                    )) => {
-                        trace!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "Mdns Message::Discovered"
+                    Message::Discovery(DiscoveryUpdate::Peer(key, data)) => {
+                        update_link(
+                            key,
+                            data,
+                            &mut endpoint_addrs,
+                            &mut senders,
+                            &mut subscribers,
                         );
-                        if peer_info.is_expiry() {
-                            trace!(
-                                ?discovered_endpoint_id,
-                                "removing endpoint from Mdns address book"
-                            );
-                            expire_endpoint(
-                                discovered_endpoint_id,
-                                &mut endpoint_addrs,
-                                &mut senders,
-                                &mut subscribers,
-                            );
-                            continue;
-                        }
-
-                        let item = peer_to_discovery_item(&peer_info, &discovered_endpoint_id);
-                        let entry = endpoint_addrs.entry(discovered_endpoint_id);
-                        if let std::collections::hash_map::Entry::Occupied(ref entry) = entry
-                            && entry.get().endpoint_info() == item.endpoint_info()
-                        {
-                            // Use the exposed data, not the receipt time or
-                            // the interface index of a link-independent address.
-                            continue;
-                        }
-
-                        debug!(
-                            ?discovered_endpoint_id,
-                            ?peer_info,
-                            "adding endpoint to Mdns address book"
-                        );
-
-                        let mut resolved = false;
-                        if let Some(senders) = senders.get_mut(&discovered_endpoint_id) {
-                            trace!(?item, senders = senders.len(), "sending AddressLookupItem");
-                            senders.retain(|_, sender| sender.send(Some(item.clone())).is_ok());
-                            resolved = !senders.is_empty();
-                        }
-                        entry.insert_entry(item.clone());
-
-                        // only send endpoints to the `subscriber` if they weren't explicitly resolved
-                        // in other words, endpoints sent to the `subscribers` should only be the ones that
-                        // have been "passively" discovered
-                        if !resolved {
-                            subscribers.send(DiscoveryEvent::Discovered {
-                                endpoint_info: item.endpoint_info().clone(),
-                                last_updated: item.last_updated(),
-                            });
-                        }
                     }
                     Message::Resolve(endpoint_id, sender) => {
                         if sender.is_closed() {
@@ -564,7 +591,10 @@ impl MdnsAddressLookup {
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
-                        if let Some(item) = endpoint_addrs.get(&endpoint_id) {
+                        if let Some(item) = endpoint_addrs
+                            .get(&endpoint_id)
+                            .and_then(|s| s.item.as_ref())
+                        {
                             debug!(?item, "sending AddressLookupItem");
                             sender.send(Some(item.clone())).ok();
                         }
@@ -774,7 +804,7 @@ fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State
     service.set_ipv6_interfaces(v6);
 }
 
-fn peer_to_discovery_item(peer: &Peer, endpoint_id: &EndpointId) -> AddressLookupItem {
+fn peer_data(peer: &Peer) -> EndpointData {
     let ip_addrs: BTreeSet<SocketAddr> = peer
         .addrs()
         .iter()
@@ -824,14 +854,13 @@ fn peer_to_discovery_item(peer: &Peer, endpoint_id: &EndpointId) -> AddressLooku
         data.add_relay_url(relay_url);
     }
     data.set_user_data(user_data);
-
-    let endpoint_info = EndpointInfo::from_parts(*endpoint_id, data);
-    AddressLookupItem::new(endpoint_info, NAME, None)
+    data
 }
 
 impl AddressLookup for MdnsAddressLookup {
-    /// Resolve current address snapshots for ten seconds. Slow readers coalesce
-    /// intermediate updates while retaining the newest address through timeout.
+    /// Resolve a node snapshot for ten seconds. Slow readers coalesce updates.
+    /// IPv6 link-local candidates retain their receiving scope until that link
+    /// expires. Other addresses and TXT follow the latest live advertisement.
     fn resolve(
         &self,
         endpoint_id: EndpointId,
@@ -904,6 +933,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn slow_resolver_keeps_both_links_until_their_individual_expiry() {
+        let id = iroh::SecretKey::generate().public();
+        let global: SocketAddr = "192.0.2.1:99".parse().unwrap();
+        let local = |scope, port| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                port,
+                0,
+                scope,
+            ))
+        };
+        let data = |scope, port| EndpointData::from(BTreeSet::from([global, local(scope, port)]));
+        let lookup = MdnsAddressLookup::builder()
+            .advertise(false)
+            .service_name("miocube-scopes")
+            .build(iroh::SecretKey::generate().public())
+            .unwrap();
+        let mut slow = lookup.resolve(id).unwrap();
+        let mut pending = PendingDiscovery::new(2);
+        assert!(!pending.push((id, 7), Some(data(7, 10))));
+        assert!(!pending.push((id, 9), Some(data(9, 30))));
+        assert!(!pending.push((id, 7), Some(data(7, 30))));
+
+        time::timeout(Duration::from_secs(5), async {
+            // Register before delivering the burst. A fresh resolve after it
+            // also serves as a barrier for the deliberately slow reader.
+            assert!(futures_util::poll!(slow.next()).is_pending());
+            while let Some(update) = pending.pop() {
+                lookup
+                    .sender
+                    .send(Message::Discovery(update))
+                    .await
+                    .unwrap();
+            }
+            let mut fresh = lookup.resolve(id).unwrap();
+            let both = fresh.next().await.unwrap().unwrap();
+            assert_eq!(both.ip_addrs().count(), 3);
+            assert_eq!(
+                both.ip_addrs().copied().collect::<BTreeSet<_>>(),
+                BTreeSet::from([global, local(7, 30), local(9, 30)])
+            );
+            let latest = slow.next().await.unwrap().unwrap();
+            assert_eq!(latest.endpoint_info(), both.endpoint_info());
+
+            let mut events = lookup.subscribe().await;
+            let expire = |scope| Message::Discovery(DiscoveryUpdate::Peer((id, scope), None));
+            lookup.sender.send(expire(7)).await.unwrap();
+            let remaining = slow.next().await.unwrap().unwrap();
+            assert_eq!(
+                remaining.ip_addrs().copied().collect::<BTreeSet<_>>(),
+                BTreeSet::from([global, local(9, 30)])
+            );
+            lookup.sender.send(expire(9)).await.unwrap();
+            assert_eq!(
+                events.next().await.unwrap(),
+                DiscoveryEvent::Expired { endpoint_id: id }
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn subscribing_prunes_closed_senders_even_without_events() {
         let mut subscribers = Subscribers::new();
@@ -924,7 +1016,11 @@ mod tests {
         let (closed, closed_receiver) = watch::channel(Some(item.clone()));
         drop(closed_receiver);
         let mut senders = HashMap::from([(endpoint_id, HashMap::from([(1, sender), (2, closed)]))]);
-        let mut addrs = HashMap::from([(endpoint_id, item.clone())]);
+        let snapshot = EndpointSnapshot {
+            links: vec![],
+            item: Some(item.clone()),
+        };
+        let mut addrs = HashMap::from([(endpoint_id, snapshot)]);
         let (subscriber, mut events) = mpsc::channel(4);
         let mut subscribers = Subscribers::new();
         subscribers.push(subscriber);
@@ -942,7 +1038,13 @@ mod tests {
 
         let (sender, receiver) = watch::channel(Some(item.clone()));
         senders.entry(endpoint_id).or_default().insert(3, sender);
-        addrs.insert(endpoint_id, item);
+        addrs.insert(
+            endpoint_id,
+            EndpointSnapshot {
+                links: vec![],
+                item: Some(item),
+            },
+        );
         reset_snapshots(&mut addrs, &mut senders, &mut subscribers);
         assert!(addrs.is_empty());
         assert!(receiver.borrow().is_none());

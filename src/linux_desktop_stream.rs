@@ -57,6 +57,7 @@ impl StreamSupport {
     pub fn viewer(&self) -> Option<ViewerCapabilities> {
         (self.h264_decoder && self.session != SessionKind::Headless).then(|| ViewerCapabilities {
             codecs: vec![Codec::H264],
+            profiles: Vec::new(),
             strict_codec: true,
             inputs: InputCapabilities::default(),
             opus_48k_stereo: false,
@@ -269,44 +270,84 @@ impl CapturePlan {
 
 // Keep the last working plan until the requested encoder has produced a
 // validated bootstrap. Settings can change again while FFmpeg is starting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchReason {
+    Settings,
+    Recovery,
+    Congestion,
+}
+
 struct CaptureSwitch<T> {
     active: CapturePlan,
-    pending: Option<(CapturePlan, T)>,
+    // Last accepted user plan, independent of adaptive bitrate and recovery.
+    desired: CapturePlan,
+    pending: Option<(CapturePlan, T, SwitchReason)>,
 }
 
 impl<T> CaptureSwitch<T> {
+    fn schedule(&mut self, plan: CapturePlan, worker: T, reason: SwitchReason) {
+        self.pending = Some((plan, worker, reason));
+    }
+
     fn request(
         &mut self,
         settings: StreamSettings,
         start: impl FnOnce(CapturePlan) -> T,
     ) -> io::Result<()> {
-        match CapturePlan::new(settings, self.active.source) {
+        let plan = match CapturePlan::new(settings, self.active.source) {
+            Ok(plan) => plan,
             Err(error) => {
-                self.pending = None;
+                if matches!(self.pending, Some((_, _, SwitchReason::Settings))) {
+                    self.pending = None;
+                    self.desired = self.active;
+                }
                 return Err(error);
             }
-            Ok(plan) if plan == self.active => self.pending = None,
-            Ok(plan)
-                if self
-                    .pending
-                    .as_ref()
-                    .is_none_or(|(waiting, _)| *waiting != plan) =>
-            {
-                self.pending = Some((plan, start(plan)));
-            }
-            Ok(_) => {}
+        };
+        if plan == self.desired {
+            return Ok(());
         }
+        self.desired = plan;
+        self.pending = (plan != self.active).then(|| (plan, start(plan), SwitchReason::Settings));
         Ok(())
     }
 
     fn complete<R>(&mut self, result: io::Result<R>) -> io::Result<R> {
-        let (plan, _) = self
+        let (plan, _, reason) = self
             .pending
             .take()
             .expect("only a pending capture can finish");
-        let replacement = result?;
-        self.active = plan;
-        Ok(replacement)
+        match result {
+            Ok(replacement) => {
+                self.active = plan;
+                Ok(replacement)
+            }
+            Err(error) => {
+                if reason == SwitchReason::Settings {
+                    self.desired = self.active;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    // Linearize bootstrap against the latest settings. A completed future
+    // must be consumed even if a newer request wins the race.
+    fn commit<R>(
+        &mut self,
+        latest: StreamSettings,
+        unread: bool,
+        result: io::Result<R>,
+    ) -> Option<io::Result<R>> {
+        if unread
+            && matches!(self.pending, Some((_, _, SwitchReason::Settings)))
+            && CapturePlan::new(latest, self.active.source).ok() != Some(self.desired)
+        {
+            self.pending = None;
+            self.desired = self.active;
+            return None;
+        }
+        Some(self.complete(result))
     }
 }
 
@@ -641,11 +682,12 @@ impl LinuxDesktopStreamHost {
             session.serve_capture(verified, rx, Some(control_rx), |event| input.enqueue(event));
         let feed = async {
             type Bootstrap = io::Result<(LinuxCapture, VerifiedCapture, Frame)>;
+            let active = CapturePlan::new(initial, screen)?;
             let mut switch = CaptureSwitch::<futures_util::future::BoxFuture<'_, Bootstrap>> {
-                active: CapturePlan::new(initial, screen)?,
+                active,
+                desired: active,
                 pending: None,
             };
-            let mut desired = switch.active;
             let notice = |error: io::Error| {
                 controls.send(HostControlItem::Displays(DisplayTopology {
                     mode_notice: Some(error.to_string()),
@@ -697,7 +739,7 @@ impl LinuxDesktopStreamHost {
                                     plan.kbps = rate.target_bitrate_kbps();
                                     plan.fps = rate.effective_fps();
                                 }
-                                switch.pending = Some((plan, start(plan, capture.encoder)));
+                                switch.schedule(plan, start(plan, capture.encoder), SwitchReason::Recovery);
                             }
                         }
                         continue;
@@ -715,46 +757,38 @@ impl LinuxDesktopStreamHost {
                             && let RateAction::ReopenEncoder { bitrate_kbps, fps, .. } = rate.poll_action(now, false)
                         {
                             let plan = CapturePlan { kbps: bitrate_kbps, fps, ..switch.active };
-                            switch.pending = Some((plan, start(plan, capture.encoder)));
+                            switch.schedule(plan, start(plan, capture.encoder), SwitchReason::Congestion);
                         }
                         continue;
                     }
                     changed = settings.changed() => {
                         changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
                         let next = *settings.borrow_and_update();
-                        // Audio-only updates must not undo an adapted bitrate
-                        // or cancel an in-flight recovery of the same plan.
-                        match CapturePlan::new(next, screen) {
-                            Ok(plan) if plan == desired => {}
-                            Ok(plan) => {
-                                desired = plan;
-                                switch.request(next, |plan| start(plan, capture.encoder))?;
-                                if plan == switch.active {
-                                    rate.on_settings_changed(Instant::now(), next, plan.size.0, plan.size.1, telemetry.route());
-                                }
-                            }
-                            Err(error) => {
-                                notice(error).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
-                            }
+                        let previous = switch.desired;
+                        if let Err(error) = switch.request(next, |plan| start(plan, capture.encoder)) {
+                            notice(error).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        } else if previous != switch.desired && switch.desired == switch.active {
+                            let plan = switch.active;
+                            rate.on_settings_changed(Instant::now(), next, plan.size.0, plan.size.1, telemetry.route());
                         }
                         if dropping && switch.pending.is_none() {
-                            switch.pending = Some((switch.active, start(switch.active, capture.encoder)));
+                            switch.schedule(switch.active, start(switch.active, capture.encoder), SwitchReason::Recovery);
                         }
                         continue;
                     }
                     result = async {
-                        let (_, start) = switch.pending.as_mut().unwrap();
+                        let (_, start, _) = switch.pending.as_mut().unwrap();
                         start.await
                     }, if switch.pending.is_some() => {
-                        if settings.has_changed().map_err(|_| io::ErrorKind::BrokenPipe)? {
-                            switch.pending = None;
-                            desired = CapturePlan::new(rate.settings(), screen)?;
-                            continue;
-                        }
                         let old = switch.active;
-                        match switch.complete(result) {
+                        let (latest, apply_settings, completed) = {
+                            let snapshot = settings.borrow();
+                            let apply = matches!(switch.pending, Some((_, _, SwitchReason::Settings)));
+                            (*snapshot, apply, switch.commit(*snapshot, snapshot.has_changed(), result))
+                        };
+                        let Some(completed) = completed else { continue };
+                        match completed {
                             Err(error) => {
-                                desired = CapturePlan::new(rate.settings(), screen)?;
                                 dropping = false;
                                 notice(error).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
                                 continue;
@@ -763,8 +797,8 @@ impl LinuxDesktopStreamHost {
                                 *capture = replacement;
                                 let plan = switch.active;
                                 let now = Instant::now();
-                                if CapturePlan::new(*settings.borrow(), screen).ok() == Some(plan) {
-                                    rate.on_settings_changed(now, *settings.borrow(), plan.size.0, plan.size.1, telemetry.route());
+                                if apply_settings {
+                                    rate.on_settings_changed(now, latest, plan.size.0, plan.size.1, telemetry.route());
                                 }
                                 rate.mark_applied(now, plan.kbps, plan.fps);
                                 dropping = false;
@@ -831,11 +865,30 @@ impl DesktopStreamHost for LinuxDesktopStreamHost {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
             let cancel = session.cancellation();
-            session.select_codec(&[Codec::H264])?;
-            let mut capture = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                result = LinuxCapture::open(session.initial_settings()) => result?,
+            let profiles: Vec<_> = session
+                .offer()
+                .initial_profiles()
+                .filter(|profile| profile.codec == Codec::H264)
+                .collect();
+            let mut profiles = profiles.into_iter().peekable();
+            let mut capture = loop {
+                let profile = profiles
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "NoCommonVideo"))?;
+                let settings = session.select_profile(|p| p == profile)?;
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    result = LinuxCapture::open(settings) => result,
+                };
+                match result {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Unsupported && profiles.peek().is_some() =>
+                    {
+                        continue;
+                    }
+                    result => break result?,
+                }
             };
             let result = self.run(session, &mut capture).await;
             // Dropping run releases held X11 input before waiting for FFmpeg to exit.
@@ -856,6 +909,7 @@ mod tests {
         let active = CapturePlan::new(settings, (1920, 1080)).unwrap();
         let mut switch = CaptureSwitch {
             active,
+            desired: active,
             pending: None,
         };
         settings.audio_enabled = false;
@@ -876,6 +930,17 @@ mod tests {
         assert!(switch.complete::<()>(Err(invalid_frame())).is_err());
         assert_eq!(switch.active, active);
         assert!(switch.pending.is_none());
+        switch.request(settings, |plan| plan.size).unwrap();
+        let mut invalid = settings;
+        invalid.host_display_mode = crate::desktop_stream::HostDisplayMode::UseClient;
+        assert!(switch.commit(invalid, true, Ok(())).is_none());
+        assert_eq!(switch.active, active);
+        switch.request(settings, |plan| plan.size).unwrap();
+        settings.audio_enabled = !settings.audio_enabled;
+        assert_eq!(switch.commit(settings, true, Ok(7)).unwrap().unwrap(), 7);
+        assert_eq!(switch.active.size, (1280, 720));
+        switch.active = active;
+        switch.desired = active;
         switch.request(settings, |plan| plan.size).unwrap();
         settings.codec = Codec::Hevc;
         assert!(switch.request(settings, |_| unreachable!()).is_err());

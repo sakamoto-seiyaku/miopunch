@@ -93,7 +93,14 @@ try {
     const header = new Uint8Array(16);
     new DataView(header.buffer).setBigUint64(0, session);
     header[15] = 1;
-    const audio = await peer.track(true, header);
+    let audio = await peer.track(true, header);
+    const replaceAudio = async epoch => {
+      await send({ type: 'audio_reset', audio_epoch: String(epoch), reason: 'device_changed' });
+      await wait(() => events.some(e => e.type === 'audio_reset' && e.audio_epoch === String(epoch)),
+        'missing audio reset');
+      new DataView(header.buffer).setBigUint64(8, BigInt(epoch));
+      audio = await peer.track(true, header);
+    };
     const heartbeat = async n => {
       const packet = new Uint8Array(15);
       const v = new DataView(packet.buffer);
@@ -111,6 +118,20 @@ try {
     // Longer than the recovery deadline, with a motionless but open reader.
     for (let n = 1; n <= 7; ++n) { await heartbeat(n); await sleep(900); }
     check(count(controls, 'lease_pulse') > 10 && !count(events, 'released'), 'static desktop retired');
+    const soundFence = controls.length;
+    peer.finish(audio);
+    await wait(() => count(events, 'audio_interrupted') === 1, 'missing isolated audio failure');
+    check(events.find(e => e.type === 'audio_interrupted').audio_epoch === '1', 'wrong audio epoch');
+    await file(4);
+    check(!count(events, 'closed') && !count(events, 'released'), 'audio stopped video');
+    check(!controls.slice(soundFence).some(e => e.audio_enabled === false), 'audio failure unsubscribed');
+    await replaceAudio(2);
+    await heartbeat(8);
+    await wait(() => count(events, 'audio_recovered') === 1, 'new audio frame did not recover');
+    const obsolete = audio;
+    await replaceAudio(3);
+    await heartbeat(9);
+    peer.finish(obsolete);
     peer.finish(a);
     await wait(() => count(controls, 'request_keyframe') === 1, 'missing recovery');
     const release = controls.find(e => e.event?.type === 'release_input');
@@ -121,7 +142,8 @@ try {
     await grant(1);
     await video(1, 2);
     key();
-    await heartbeat(8);
+    await heartbeat(10);
+    check(count(events, 'audio_interrupted') === 1, 'obsolete track overrode new audio');
     await file(2);
     await sleep(750);
     check(controls.slice(fence).every(e => e.type === 'keep_alive'), 'retired input escaped');
@@ -133,7 +155,7 @@ try {
     await reset(2);
     await wait(() => count(events, 'video') === 2, 'missing media-first frame');
     await grant(2);
-    await heartbeat(9);
+    await heartbeat(11);
     key();
     await sleep(400);
     check(controls.slice(fence).every(e => e.type === 'keep_alive'), 'bootstrap alone granted input');
@@ -151,7 +173,7 @@ try {
     peer.finish(c);
     await wait(() => count(controls, 'request_keyframe') === 2, 'truncation not recovered');
     const cut = controls.length;
-    for (let n = 10; n <= 14; ++n) { await heartbeat(n); key(); await sleep(900); }
+    for (let n = 12; n <= 16; ++n) { await heartbeat(n); key(); await sleep(900); }
     await wait(() => count(events, 'closed') === 1, 'unbounded recovery', 3500);
     check(events.at(-1).error === 'desktop video recovery timed out', 'wrong session failure');
     check(controls.slice(cut).every(e => e.type === 'keep_alive'), 'input after truncation');

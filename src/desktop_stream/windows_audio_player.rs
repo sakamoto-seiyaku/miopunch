@@ -464,6 +464,11 @@ fn run_viewer_audio_thread(
         let (enabled, vol_pct) = controls.snapshot();
         for (event, arrived_at) in pending.drain(..) {
             if let ViewerAudioEvent::StateChanged { state, .. } = &event {
+                if state.viewer_effect(enabled)
+                    == crate::desktop_stream_wire::ViewerAudioEffect::Ignore
+                {
+                    continue;
+                }
                 host_active = state.active();
             }
             if enabled && host_active && !demand {

@@ -336,45 +336,42 @@ class MioCubeVpnService : VpnService() {
             return InetAddress.getByAddress(bytes).hostAddress!!
         }
 
-        private class Sample(val epoch: Long, val revision: Long) {
-            val result = java.util.concurrent.CompletableFuture<String>()
+        internal data class Inventory(val epoch: Long, val sequence: Long, val body: String?)
+        private class Sample(val epoch: Long, val revision: Long, val sequence: Long) {
+            val result = java.util.concurrent.CompletableFuture<Inventory>()
         }
         private var revision = 0L
         private var sampling: Sample? = null
 
         internal fun invalidateInventory() = synchronized(wifi) { revision++ }
 
-        fun readNetworkInventoryJson(context: Context): String {
+        internal fun readInventory(context: Context): Inventory {
             var owner = false
             val sample = synchronized(wifi) {
-                sampling?.takeIf { it.epoch == wifiEpoch && it.revision == revision }
-                    ?: Sample(wifiEpoch, revision).also { sampling = it; owner = true }
+                sampling?.takeIf { it.epoch == wifiEpoch && it.revision == revision } ?: run {
+                    observationSequence = Math.incrementExact(observationSequence)
+                    Sample(wifiEpoch, revision, observationSequence).also { sampling = it; owner = true }
+                }
             }
             if (!owner) return sample.result.join()
             try {
-                return sampleInventory(context).also { sample.result.complete(it) }
+                val body = try {
+                    val networks = synchronized(wifi) {
+                        check(wifiEpoch == sample.epoch)
+                        wifi.toMap()
+                    }
+                    enumerateNetworks(context, networks).toString()
+                } catch (error: Exception) {
+                    Log.w(TAG, "Network inventory unavailable", error)
+                    null
+                }
+                return Inventory(sample.epoch, sample.sequence, body).also { sample.result.complete(it) }
             } catch (failure: Throwable) {
                 sample.result.completeExceptionally(failure)
                 throw failure
             } finally {
                 synchronized(wifi) { if (sampling === sample) sampling = null }
             }
-        }
-
-        private fun sampleInventory(context: Context): String {
-            // Callback and on-demand reads can finish out of order even within one Wi-Fi epoch.
-            val (epoch, sequence, networks) = synchronized(wifi) {
-                observationSequence = Math.incrementExact(observationSequence)
-                Triple(wifiEpoch, observationSequence, wifi.toMap())
-            }
-            val observation = JSONObject().put("wifi_epoch", epoch).put("sequence", sequence)
-            val snapshot = try {
-                enumerateNetworks(context, networks)
-            } catch (error: Exception) {
-                Log.w(TAG, "Network inventory unavailable", error)
-                JSONObject.NULL
-            }
-            return observation.put("snapshot", snapshot).toString()
         }
 
         @Suppress("DEPRECATION")

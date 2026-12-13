@@ -623,9 +623,8 @@ async fn external_correction_carrier() {
     let password_path = config["recoveryCardPasswordPath"]
         .as_str()
         .expect("recovery card password file");
-    let card =
-        miocube_native::client_commands::read_recovery_card(card_path, Some(password_path))
-            .unwrap();
+    let card = miocube_native::client_commands::read_recovery_card(card_path, Some(password_path))
+        .unwrap();
     let common = records(&node_path, card.anchor()).await.unwrap();
     let administrator = config["administrator"].as_str().unwrap().parse().unwrap();
     let demotion = correction(&card, &common, administrator).unwrap();
@@ -751,6 +750,201 @@ async fn external_desktop_input_policy_batch() -> Result<()> {
     Ok(())
 }
 
+// Each flight in either direction pays the same latency, including feedback.
+async fn delayed_link(
+    mut from: tokio::io::DuplexStream,
+    mut to: tokio::io::DuplexStream,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        let count = from.read(&mut bytes).await?;
+        if count == 0 {
+            return to.shutdown().await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        to.write_all(&bytes[..count]).await?;
+    }
+}
+
+fn signed_history(count: u128) -> Result<(NetworkAnchor, SigningKey, ManagementRecords)> {
+    use miocube_native::management_auth::ManagementRecord;
+
+    let root = SigningKey::generate();
+    let admin = SigningKey::generate();
+    let provider = admin.verifying_key();
+    let (anchor, genesis) = ManagementRecord::create(&root, provider)?;
+    let mut records = vec![genesis.into_parts()];
+    let mut previous = anchor.genesis;
+    for index in 1..count {
+        let header = Header::<ManagementExtension>::builder()
+            .build(
+                &root,
+                ManagementExtension {
+                    version: 1,
+                    log_id: index.to_be_bytes(),
+                    group: GroupsExtensionArgs {
+                        group_id: anchor.root,
+                        dependencies: vec![previous],
+                        action: GroupAction::Promote {
+                            member: GroupMember::Individual(provider),
+                            access: Access::manage(),
+                        },
+                    },
+                },
+            )
+            .encode();
+        previous = Hash::digest(&header);
+        records.push((header, None));
+    }
+    Ok((anchor, admin, records))
+}
+
+#[tokio::test]
+async fn full_sync_resumes_after_last_save_failure_and_checks_equal_length_forks() -> Result<()> {
+    use miocube_native::{
+        daily_management::ManagementAction,
+        management_auth::ManagementRecord,
+        service_protocol::{MemberSync, MemberSyncMode},
+    };
+    use std::{io, sync::Arc};
+
+    let (anchor, admin, records) = signed_history(129)?;
+    let sync = MemberSync::new(
+        ServiceBundle {
+            management: records.clone(),
+            services: vec![],
+        },
+        Default::default(),
+        MemberSyncMode::Full,
+    );
+    let mut saved = Vec::new();
+    for attempt in 0..3 {
+        if attempt == 2 {
+            // Keep the length but replace the last original with a different
+            // valid successor of the same prefix. Both must survive.
+            saved.pop();
+            let base = ManagementAuth::replay_records(anchor, &saved)?;
+            let other = ManagementRecord::author(
+                &base,
+                &admin,
+                ManagementAction::AddMember(SigningKey::generate().verifying_key()),
+                None,
+            )?;
+            saved.push(other.into_parts());
+        }
+        let base = Arc::new(ManagementAuth::replay_records(anchor, &saved)?);
+        let (mut a, outgoing, a_input) = DataStream::local(65536);
+        let (mut b, feedback, b_input) = DataStream::local(65536);
+        let sending = async {
+            sync.write_resuming(&mut a).await?;
+            a.finish()
+        };
+        let receiving = async {
+            let delta = MemberSync::read_delta(&mut b, base, |page| {
+                if attempt == 0 && page.last() == records.last() {
+                    return std::future::ready(Err(io::Error::other("last save interrupted")));
+                }
+                saved.extend(page);
+                std::future::ready(Ok(()))
+            })
+            .await?;
+            b.finish()?;
+            Ok::<_, io::Error>(delta.auth)
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                sending,
+                receiving,
+                delayed_link(outgoing, b_input),
+                delayed_link(feedback, a_input)
+            )
+        })
+        .await?;
+        if attempt == 0 {
+            assert_eq!(result.err().unwrap().to_string(), "last save interrupted");
+            assert!(saved == records[..128]);
+        } else {
+            let (_, verified, _, _) = result?;
+            let reopened = ManagementAuth::replay_records(anchor, &saved)?;
+            assert_eq!(verified.revision(), reopened.revision());
+            assert_eq!(saved.len(), records.len() + usize::from(attempt == 2));
+            assert!(saved.ends_with(&records[128..]));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_sync_delivers_a_new_rule_across_4096_known_originals_in_one_deadline() -> Result<()> {
+    use miocube_native::{
+        service_policy::{RuleTarget, ServiceLedger},
+        service_protocol::{MemberSync, MemberSyncMode},
+    };
+    use std::sync::Arc;
+
+    let (anchor, admin, records) = signed_history(4096)?;
+    let provider = admin.verifying_key();
+    let local = Arc::new(ManagementAuth::replay_records(anchor, &records)?);
+    let remote = Arc::new(ManagementAuth::replay_records(anchor, &records)?);
+    let ledger = ServiceLedger::for_network(anchor);
+    let edit = ledger.edit_rule(provider, Service::Files, None, RuleTarget::Guests, true)?;
+    let rule = ledger.author(anchor, &local, &admin, edit)?;
+    let request = MemberSync::new(
+        ServiceBundle {
+            management: records.clone(),
+            services: vec![rule],
+        },
+        Default::default(),
+        MemberSyncMode::Full,
+    );
+    let (mut a, outgoing, a_input) = DataStream::local(65536);
+    let (mut b, feedback, b_input) = DataStream::local(65536);
+    let initiate = async {
+        request.write_resuming(&mut a).await?;
+        let reply = MemberSync::read_delta(&mut a, local.clone(), |_| async {
+            panic!("reply repeated a known original")
+        })
+        .await?;
+        assert!(reply.matches_base(&local));
+        assert_eq!(reply.sync.mode(), MemberSyncMode::Full);
+        a.finish()
+    };
+    let respond = async {
+        let delta = MemberSync::read_delta(&mut b, remote.clone(), |_| async {
+            panic!("request repeated a known original")
+        })
+        .await?;
+        assert!(delta.matches_base(&remote));
+        assert_eq!(delta.sync.mode(), MemberSyncMode::Full);
+        let saved = ServiceLedger::for_network(anchor)
+            .merge(anchor, &delta.auth, &delta.sync.bundle.services)
+            .map_err(std::io::Error::other)?;
+        let reply = MemberSync::new(
+            ServiceBundle {
+                management: records,
+                services: delta.sync.bundle.services,
+            },
+            Default::default(),
+            MemberSyncMode::Full,
+        );
+        reply.write_resuming(&mut b).await?;
+        b.finish()?;
+        Ok::<_, std::io::Error>(saved)
+    };
+    let (_, saved, _, _) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            initiate,
+            respond,
+            delayed_link(outgoing, b_input),
+            delayed_link(feedback, a_input)
+        )
+    })
+    .await??;
+    assert!(saved.rule(provider, Service::Files).rule.guests);
+    Ok(())
+}
+
 #[tokio::test]
 async fn member_sync_delivers_history_larger_than_one_encoded_page() {
     let root = tempfile::tempdir().unwrap();
@@ -795,6 +989,93 @@ async fn member_sync_delivers_history_larger_than_one_encoded_page() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn large_originals_cross_member_sync_custody_and_remote_confirmation() -> Result<()> {
+    use miocube_native::device_operation::DeviceAction;
+
+    let root = tempfile::tempdir()?;
+    let config = local_direct_resource_config();
+    let source = root.path().join("source");
+    let other = root.path().join("other");
+    let issuer =
+        NativeClient::create_with_resources(&source, Ipv4Addr::LOCALHOST, config.clone()).await?;
+    let card = RecoveryCard::import_encrypted(
+        &issuer.export_recovery_card(Some("test-passphrase")).await?,
+        "test-passphrase",
+    )?;
+    issuer.acknowledge_recovery_saved().await?;
+    let peer = joined(&issuer, &other, config).await?;
+    let peer_id = peer.status().await.node.node_id;
+    issuer.close().await?;
+    let mut candidates = Vec::new();
+    for (log, value) in [(41, 0), (42, 255)] {
+        let body = vec![value; 4 * 1024 * 1024];
+        candidates.extend(append_member_history(&source, &card, &body, log..log + 1).await);
+    }
+    let issuer = NativeClient::open(&source, Ipv4Addr::LOCALHOST).await?;
+    peer.sync_services(issuer.address()).await?;
+    peer.close().await?;
+    let originals = records(&source, card.anchor()).await?;
+    let received = records(&other, card.anchor()).await?;
+    for value in [0, 255] {
+        let body = vec![value; 4 * 1024 * 1024];
+        let original = originals
+            .iter()
+            .find(|(_, bytes)| bytes.as_ref() == Some(&body))
+            .unwrap();
+        assert!(received.contains(original));
+    }
+
+    let peer = NativeClient::open(&other, Ipv4Addr::LOCALHOST).await?;
+    let proposed = issuer.propose_credential_custody(peer_id).await?;
+    let offer = serde_json::from_value(proposed["offer"]["id"].clone())?;
+    issuer
+        .transfer_credential_custody(offer, peer.address())
+        .await?;
+    let custody = peer.credential_custody().await?;
+    assert_eq!(custody["holds_genesis"], false);
+    assert_eq!(custody["offers"][0]["offer"], proposed["offer"]);
+    assert_eq!(
+        custody["offers"][0]["stage"],
+        "awaiting_recipient_confirmation"
+    );
+
+    let proposal = peer
+        .propose_device_operation(DeviceAction::AppointAdministrator, candidates[0])
+        .await?;
+    let operation = serde_json::from_value(proposal["operation"]["id"].clone())?;
+    let pending = peer
+        .request_device_confirmation(operation, issuer.address())
+        .await?;
+    assert_eq!(pending["stage"], "awaiting_confirmation");
+    let saved = issuer.device_operations().await?;
+    assert_eq!(saved["operations"][0]["operation"], proposal["operation"]);
+    assert_eq!(saved["operations"][0]["stage"], "awaiting_confirmation");
+
+    let archive = root.path().join("archive");
+    let restored_path = root.path().join("restored");
+    let password = "test-passphrase";
+    peer.prepare_node_replacement(&archive, password).await?;
+    let restored = NativeClient::restore_node_replacement_from(
+        &archive,
+        &restored_path,
+        Ipv4Addr::LOCALHOST,
+        password,
+    )
+    .await?;
+    assert!(!restored.status().await.replacement_ready);
+    let qualified = restored.complete_node_replacement(issuer.address()).await?;
+    assert_eq!(qualified["ready"], true);
+    assert_eq!(restored.status().await.node.node_id, peer_id);
+    assert_eq!(
+        restored.device_operations().await?["operations"][0]["operation"],
+        proposal["operation"]
+    );
+    restored.close().await?;
+    issuer.close().await?;
+    Ok(())
 }
 
 async fn append_member_history(

@@ -25,7 +25,7 @@ use std::{
 use miocube_native::{
     device_operation::{DeviceAction, DeviceOperation},
     file_transfer::FileTaskStatus,
-    forwarding::Protocol,
+    forwarding::{Exchange, MAX_EXCHANGE, Protocol},
     manual_admission::AdmissionStage,
     native_client::NativeClient,
     native_network::NativeNetwork,
@@ -316,6 +316,17 @@ async fn tcp_round_trip(client: &mut TcpStream, target: &mut TcpStream, bytes: &
     assert_eq!(&reply, b"reply over TCP");
 }
 
+async fn enable_member_target(
+    provider: &NativeClient,
+    protocol: Protocol,
+    target: SocketAddr,
+    peer: p2panda_core::VerifyingKey,
+) -> Result<p2panda_core::Hash, miocube_native::native_client::ClientError> {
+    let revision = grant_member_forward(provider, protocol, target, peer).await?;
+    provider.enable_forwarding(protocol, vec![target]).await?;
+    Ok(revision)
+}
+
 async fn udp_round_trip(socket: &UdpSocket, target: &UdpSocket, destination: SocketAddr) {
     let bytes = b"original UDP datagram";
     socket.send_to(bytes, destination).await.unwrap();
@@ -355,7 +366,7 @@ async fn paired_tcp_keeps_one_socket_until_service_revocation_and_leaves_ping_al
     } = &pair;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
-    let rule = grant_member_forward(
+    let rule = enable_member_target(
         provider,
         Protocol::Tcp,
         address,
@@ -462,6 +473,54 @@ async fn paired_tcp_keeps_one_socket_until_service_revocation_and_leaves_ping_al
 }
 
 #[tokio::test]
+async fn bounded_udp_waits_for_one_whole_datagram_including_empty_replies() {
+    let (_root, provider, consumer, _) = direct_service_pair().await;
+    // WSL2 can drop large IPv4 loopback replies before the bridge sees them.
+    let target = UdpSocket::bind("[::1]:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    enable_member_target(
+        &provider,
+        Protocol::Udp,
+        address,
+        consumer.status().await.node.node_id,
+    )
+    .await
+    .unwrap();
+    consumer.sync_services(provider.address()).await.unwrap();
+    for size in [0, 1, 4097, MAX_EXCHANGE, MAX_EXCHANGE + 1] {
+        let reply = vec![b'X'; size];
+        let mut call = Box::pin(consumer.forward_exchange(
+            provider.address(),
+            Exchange::Udp,
+            address,
+            b"probe",
+        ));
+        let mut buf = [0; 32];
+        let (n, from) = tokio::select! {
+            result = &mut call => panic!("exchange finished before target reply: {result:?}"),
+            request = timeout(IO, target.recv_from(&mut buf)) => request.unwrap().unwrap(),
+        };
+        assert_eq!(&buf[..n], b"probe");
+        assert!(timeout(Duration::from_millis(50), &mut call).await.is_err());
+        assert_eq!(target.send_to(&reply, from).await.unwrap(), size);
+        let result = timeout(IO, call)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {size}-byte UDP reply"));
+        if size > MAX_EXCHANGE {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        } else {
+            assert_eq!(result.unwrap(), reply);
+        }
+    }
+    consumer.close().await.unwrap();
+    provider.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends() {
     let relay = relay().await;
     let pair = Pair::admit(relay.http_url().unwrap()).await;
@@ -476,10 +535,10 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
     let tcp_address = tcp_target.local_addr().unwrap();
     let udp_address = udp_target.local_addr().unwrap();
     let peer = consumer.status().await.node.node_id;
-    grant_member_forward(provider, Protocol::Tcp, tcp_address, peer)
+    enable_member_target(provider, Protocol::Tcp, tcp_address, peer)
         .await
         .unwrap();
-    let udp_rule = grant_member_forward(provider, Protocol::Udp, udp_address, peer)
+    let udp_rule = enable_member_target(provider, Protocol::Udp, udp_address, peer)
         .await
         .unwrap();
     consumer.sync_services(target.clone()).await.unwrap();
@@ -557,7 +616,7 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
     assert!(
         timeout(
             IO,
-            consumer.forward_exchange(target.clone(), Protocol::Udp, udp_address, b"denied", 1)
+            consumer.forward_exchange(target.clone(), Exchange::Udp, udp_address, b"denied")
         )
         .await
         .expect("the provider promptly rejects a new unauthorized UDP stream")
@@ -644,7 +703,7 @@ async fn legacy_forward_enable_reopens_only_the_requested_protocol_and_targets()
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let previous_address = previous_target.local_addr().unwrap();
     let address = target.local_addr().unwrap();
-    grant_member_forward(&provider, Protocol::Tcp, previous_address, peer)
+    enable_member_target(&provider, Protocol::Tcp, previous_address, peer)
         .await
         .unwrap();
     for protocol in [Protocol::Tcp, Protocol::Udp] {
@@ -784,7 +843,7 @@ impl NativeStreamCut {
             )));
             let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let target_address = target.local_addr().unwrap();
-            grant_member_forward(
+            enable_member_target(
                 &provider,
                 Protocol::Tcp,
                 target_address,
@@ -1347,7 +1406,7 @@ async fn verify_first_forward_reply(
 ) {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target_address = target.local_addr().unwrap();
-    grant_member_forward(
+    enable_member_target(
         provider,
         Protocol::Tcp,
         target_address,
@@ -1362,10 +1421,11 @@ async fn verify_first_forward_reply(
                     consumer
                         .forward_exchange(
                             contact,
-                            Protocol::Tcp,
+                            Exchange::Tcp {
+                                response_bytes: b"qualified data reply".len(),
+                            },
                             target_address,
                             b"contact-only request",
-                            b"qualified data reply".len(),
                         )
                         .await
                         .expect("the native dial must deliver the qualified native reply")
@@ -1419,7 +1479,7 @@ async fn verify_no_forward_release(
 ) {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = target.local_addr().unwrap();
-    grant_member_forward(
+    enable_member_target(
         provider,
         Protocol::Tcp,
         address,
@@ -1432,10 +1492,9 @@ async fn verify_no_forward_release(
         Duration::from_secs(20),
         consumer.forward_exchange(
             contact,
-            Protocol::Tcp,
+            Exchange::Tcp { response_bytes: 1 },
             address,
             b"must not reach the target",
-            1,
         ),
     )
     .await

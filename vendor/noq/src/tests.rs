@@ -1206,6 +1206,42 @@ async fn immediate_and_waiting_admission_share_the_same_recall_fence() {
 }
 
 #[tokio::test]
+async fn normal_backlog_tracks_drain_and_out_of_order_recall_tags() {
+    let endpoint = endpoint();
+    let (conn, peer) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+    let data = Bytes::from_static(b"vn");
+    let limit = std::num::NonZeroUsize::new(3).unwrap();
+    let admit = |tag| {
+        conn.try_send_datagram_non_evicting(data.clone(), Some((tag, limit)))
+            .unwrap()
+    };
+    // Do not yield until both fragments have been recalled. The head is
+    // determined by admission order, not by the smallest tag.
+    for tag in [42, 42, 3] {
+        assert_eq!(admit(tag), (None, Some(42)));
+    }
+    assert_eq!(conn.purge_datagrams_by_tag(42), 2);
+    assert_eq!(conn.normal_datagram_backlog().0, Some(3));
+    assert_eq!(conn.purge_datagrams_by_tag(3), 1);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for tag in 1..=129 {
+            assert_eq!(admit(tag), (None, Some(tag)));
+            assert_eq!(peer.read_datagram().await.unwrap(), data);
+            assert_eq!(conn.normal_datagram_backlog(), (None, 0, 0, 2 * tag));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn delivery_progress_distinguishes_paused_reader_from_incremental_credit() {
     let mut config = TransportConfig::default();
     config.stream_receive_window(1024u32.into());

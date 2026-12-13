@@ -28,12 +28,12 @@ use miocube_core::virtual_network::{
         VnRuleEffect,
     },
     fragment::{
-        MAX_INNER_PACKET_BYTES, ReassemblyTable, SINGLE_HEADER, VnFlowBinding, binding_handle,
-        datagram_charge, encode_datagrams, frame_single_in_place,
+        MAX_INNER_PACKET_BYTES, ReassemblyTable, SINGLE_HEADER, SchedulingKey, VnFlowBinding,
+        binding_handle, datagram_charge, encode_datagrams, frame_single_in_place,
     },
     ip_pool::{
         Ipv4Cidr, Ipv6Cidr, PeerVirtualIpAssignment, VirtualNetworkPool, decode_via6,
-        derive_raw_vips, derive_site_id, encode_via6, resolve_network_vips, suggest_conflict_claim,
+        derive_raw_vips, derive_site_id, encode_via6,
     },
     packet::{
         PacketDropReason, ParsedPacket, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, VN_MTU,
@@ -41,9 +41,9 @@ use miocube_core::virtual_network::{
         parse_unicast_l3_packet, translate_via6_to_ipv4,
     },
     route_table::{
-        DestinationIndex, LocalRouteAcceptance as RoutingAcceptance, LogicalSubnetRoute,
-        PhysicalPrefixes, ProviderBinding, RouteMode, RouteStatus, SubnetOfferRecord,
-        SubnetRoutingTable,
+        ConsentState, DestinationIndex, LocalRouteAcceptance as RoutingAcceptance,
+        LogicalSubnetRoute, PhysicalPrefixes, ProviderBinding, RouteMode, RouteStatus,
+        SubnetOfferRecord, SubnetRoutingTable,
     },
 };
 use miocube_types::host_ipc::{LocalApiErrorCode, LocalApiOfferSelector, LocalApiPeerSelector};
@@ -71,8 +71,8 @@ use crate::{
     service_policy::{ServiceAccess, ServiceAction, valid_route_id, validate_subnet_offer_fields},
 };
 use arbiter::VnSendTag;
-use grants::{BindingChange, FlowGrant, RevocationScope, VnBinding};
-use lan_forward::{LanInterfaceBinding, LanReplyPacket, SnatFlowMeta};
+use grants::{BindingChange, ConsumerFlows, RevocationScope, VnBinding};
+use lan_forward::{Admission as ReplyAdmission, LanInterfaceBinding, LanReplyPacket, SnatFlowMeta};
 use subnet_exit::{ApprovedExit, RevocationScope as ExitRevocation, SubnetExit};
 use tun::{
     TunAddressConfig, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, TunRouteIntent,
@@ -182,6 +182,34 @@ impl LocalRouteAcceptance {
     }
 }
 
+// A saved mode remains cancellable by the original ID even if the current
+// route disappeared or that name now denotes a different site.
+struct RouteChoice<'a> {
+    saved: Option<&'a LocalRouteAcceptance>,
+    matching: bool,
+    unavailable: Option<SubnetRouteBlockReason>,
+}
+
+impl State {
+    fn route_choice(&self, id: &str, offers: &[&SubnetOfferRecord]) -> RouteChoice<'_> {
+        use SubnetRouteBlockReason::*;
+        let route = self.table.route(id);
+        let saved = self.settings.accepted_routes.get(id);
+        let consent = saved.map_or(ConsentState::Disabled, |s| s.routing_choice().state(route));
+        let unavailable = match route.map(|r| r.status) {
+            None if offers.iter().any(|o| o.conflicted && !o.withdrawn) => Some(ApprovalConflict),
+            None => Some(NotApproved),
+            Some(RouteStatus::NoRemoteProvider) => Some(Disabled),
+            _ => None,
+        };
+        RouteChoice {
+            saved,
+            matching: matches!(consent, ConsentState::Matching(_)),
+            unavailable,
+        }
+    }
+}
+
 const VN_CONTROL_LEASE: Duration = Duration::from_secs(8);
 
 // Receiver-issued handles, scoped to one authenticated member connection.
@@ -192,7 +220,8 @@ pub(crate) struct VnControlSnapshot {
     l1_handle: Option<u64>,
     bindings: BTreeMap<u64, VnFlowBinding>,
     ready_offers: BTreeSet<Hash>,
-    // Confirm the consumer's current return path before it selects a provider.
+    // A provider confirms the consumer's return handle; the consumer
+    // echoes the provider handle once its return path is admitted.
     #[serde(default)]
     confirmed_return_handles: BTreeSet<u64>,
 }
@@ -237,6 +266,7 @@ struct PeerDatagramSession {
     remote_sequence: u64,
     remote_handles: BTreeMap<Hash, (u64, VnFlowBinding)>,
     ready_offers: BTreeSet<Hash>,
+    reply_ready: BTreeSet<Hash>,
     valid_until: Instant,
     connection_stable_id: usize,
     scheduler: DatagramScheduler,
@@ -319,28 +349,23 @@ fn retired_offers<V: PartialEq>(
 }
 
 fn consumer_bindings(state: &State) -> InstalledBindings {
-    let local = state.policy.access.local;
     state
         .table
         .routes()
         .filter(|route| route.is_install_candidate())
         .flat_map(|route| {
-            route
-                .providers
-                .iter()
-                .filter(move |p| p.provider != local)
-                .map(|provider| {
+            route.providers.iter().map(|provider| {
+                (
+                    provider.offer_id,
                     (
-                        provider.offer_id,
-                        (
-                            provider.provider,
-                            route.route_id.clone(),
-                            route.site_id,
-                            route.prefix,
-                            route.mode,
-                        ),
-                    )
-                })
+                        provider.provider,
+                        route.route_id.clone(),
+                        route.site_id,
+                        route.prefix,
+                        route.mode,
+                    ),
+                )
+            })
         })
         .collect()
 }
@@ -485,31 +510,10 @@ impl RunningTun {
     }
 }
 
-// Offer identity also binds the approved route and site. Neither a handle
-// rotation nor a new session may consume a control receipt from its predecessor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RecoveryGrant {
-    peer: VerifyingKey,
-    offer: Hash,
-    site: u32,
-    stable: usize,
-    epoch: u64,
-    local: u64,
-    remote: u64,
-    remote_epoch: u64,
-}
-
 struct FirstSend {
     until: Instant,
     offer: Option<Hash>,
     packet: Vec<u8>,
-}
-
-struct BoundFlow {
-    topology: u64,
-    binding: ProviderBinding,
-    conntrack: L3Flow,
-    retired: bool,
 }
 
 struct State {
@@ -540,9 +544,7 @@ struct State {
     config_revision: u64,
     epoch_cancel: CancellationToken,
     l1: ConntrackTable,
-    flow_bindings: BTreeMap<FlowTuple, BoundFlow>,
-    flow_deadlines: BTreeSet<(Instant, FlowTuple)>,
-    recovery: TcpRecovery<RecoveryGrant>,
+    consumer: ConsumerFlows,
     lease_deadlines: BTreeSet<(Instant, EndpointId)>,
     first_sends: BTreeMap<EndpointId, FirstSend>,
     armed: Option<Instant>,
@@ -597,11 +599,22 @@ impl State {
         self.exits.clock().now().into_std()
     }
 
+    fn local_vips(&self) -> (TunAddressConfig, LocalVipConflicts) {
+        let Some(assignment) = self.policy.assignments.get(&self.policy.access.local) else {
+            return Default::default();
+        };
+        let local = assignment.local_vips(|ip| self.table.overlaps_vip(ip));
+        (
+            TunAddressConfig {
+                ipv4: local.ipv4,
+                ipv6: local.ipv6,
+            },
+            local.conflicts,
+        )
+    }
+
     fn local_addresses(&self) -> TunAddressConfig {
-        let mut a = self.policy.local_addresses();
-        a.ipv4 = a.ipv4.filter(|ip| !self.table.overlaps_vip((*ip).into()));
-        a.ipv6 = a.ipv6.filter(|ip| !self.table.overlaps_vip((*ip).into()));
-        a
+        self.local_vips().0
     }
 
     fn send_l1(
@@ -639,8 +652,9 @@ impl State {
             .iter()
             .map(|(id, choice)| (id.clone(), choice.routing_choice()))
             .collect();
-        self.table = SubnetRoutingTable::from_ledger(
-            &self.policy.access.ledger,
+        self.table = SubnetRoutingTable::for_consumer(
+            self.policy.access.local,
+            &self.policy.offers,
             &choices,
             &self.physical_prefixes,
             ready_offers,
@@ -683,45 +697,15 @@ impl State {
     fn clear_consumer(&mut self) {
         self.first_sends.clear();
         self.dials.clear();
-        self.flow_deadlines.clear();
-        self.flow_bindings.clear();
-        self.recovery = TcpRecovery::default();
+        self.consumer = ConsumerFlows::default();
         self.l1.clear();
-    }
-
-    fn remove_flow(&mut self, key: FlowTuple) {
-        if let Some(flow) = self.flow_bindings.remove(&key) {
-            self.flow_deadlines
-                .remove(&(flow.conntrack.deadline(), key));
-        }
-    }
-
-    fn expire_flows(&mut self, now: Instant) {
-        while let Some(&(deadline, key)) = self.flow_deadlines.first() {
-            if deadline > now {
-                break;
-            }
-            self.remove_flow(key);
-        }
-        self.recovery.purge_expired(now);
-    }
-
-    fn update_flow(&mut self, key: FlowTuple, next: L3Flow) {
-        let flow = self.flow_bindings.get_mut(&key).unwrap();
-        if flow.conntrack.deadline() != next.deadline() {
-            self.flow_deadlines
-                .remove(&(flow.conntrack.deadline(), key));
-            self.flow_deadlines.insert((next.deadline(), key));
-        }
-        flow.conntrack = next;
     }
 
     fn next_deadline(&self) -> Option<Instant> {
         [
             self.l1.next_deadline(),
             self.reassembly.next_deadline(),
-            self.flow_deadlines.first().map(|d| d.0),
-            self.recovery.next_deadline(),
+            self.consumer.next_deadline(),
             self.lease_deadlines.first().map(|d| d.0),
             self.first_sends.values().map(|pending| pending.until).min(),
         ]
@@ -780,6 +764,8 @@ pub struct NativeVirtualNetwork {
     exit_probe_lock: AsyncMutex<()>,
     reconcile_lock: AsyncMutex<()>,
     reconcile_wake: Arc<Notify>,
+    #[cfg(feature = "miocube-test-hooks")]
+    before_tcp_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     expiry_wake: Notify,
     registered: tokio::sync::watch::Sender<()>,
     control_changed: tokio::sync::watch::Sender<()>,
@@ -873,8 +859,9 @@ impl NativeVirtualNetwork {
             .iter()
             .map(|(id, choice)| (id.clone(), choice.routing_choice()))
             .collect();
-        let table = SubnetRoutingTable::from_ledger(
-            &access.ledger,
+        let table = SubnetRoutingTable::for_consumer(
+            access.local,
+            &policy.offers,
             &choices,
             &PhysicalPrefixes::default(),
             &BTreeSet::new(),
@@ -913,9 +900,7 @@ impl NativeVirtualNetwork {
             config_revision: 0,
             epoch_cancel: CancellationToken::new(),
             l1: ConntrackTable::with_capacity_policy(CapacityPolicy::RejectNew),
-            flow_bindings: BTreeMap::new(),
-            flow_deadlines: BTreeSet::new(),
-            recovery: TcpRecovery::default(),
+            consumer: ConsumerFlows::default(),
             lease_deadlines: BTreeSet::new(),
             first_sends: BTreeMap::new(),
             armed: None,
@@ -946,6 +931,8 @@ impl NativeVirtualNetwork {
             exit_probe_lock: AsyncMutex::new(()),
             reconcile_lock: AsyncMutex::new(()),
             reconcile_wake: Arc::new(Notify::new()),
+            #[cfg(feature = "miocube-test-hooks")]
+            before_tcp_reply: Mutex::new(None),
             expiry_wake: Notify::new(),
             registered: tokio::sync::watch::channel(()).0,
             control_changed: tokio::sync::watch::channel(()).0,
@@ -1041,7 +1028,7 @@ impl NativeVirtualNetwork {
                 state.reassembly.purge_expired(now);
                 state.l1.purge_expired(now);
                 let l3_now = state.l3_now();
-                state.expire_flows(l3_now);
+                state.consumer.expire(l3_now);
                 state.first_sends.retain(|_, pending| pending.until > now);
                 while let Some(&(until, peer)) = state.lease_deadlines.first() {
                     if until > now {
@@ -1341,6 +1328,7 @@ impl NativeVirtualNetwork {
                 remote_sequence: 0,
                 remote_handles: BTreeMap::new(),
                 ready_offers: BTreeSet::new(),
+                reply_ready: BTreeSet::new(),
                 valid_until: Instant::now(),
                 connection_stable_id: stable,
                 scheduler,
@@ -2184,6 +2172,7 @@ impl NativeVirtualNetwork {
         &self,
         peer: EndpointId,
         bytes: &[u8],
+        flow: FlowTuple,
         epoch: u64,
         subnet: Option<(&Policy, Hash, LanTarget)>,
         l1_flow: Option<(FlowDirection, FlowTuple)>,
@@ -2218,6 +2207,7 @@ impl NativeVirtualNetwork {
             message,
             handle,
             bytes,
+            flow,
             VnSendTag {
                 policy_epoch: epoch,
                 l1_flow,
@@ -2279,6 +2269,7 @@ fn enqueue_inner_packet(
     message_id: u32,
     handle: u64,
     packet: &[u8],
+    flow: FlowTuple,
     tag: VnSendTag,
 ) -> io::Result<()> {
     let budget = scheduler
@@ -2287,6 +2278,7 @@ fn enqueue_inner_packet(
     let (count, bytes) =
         datagram_charge(packet.len(), budget).map_err(|_| io::ErrorKind::InvalidInput)?;
     let credit = scheduler.try_reserve_normal(bytes)?;
+    let key = SchedulingKey::new(handle, flow);
     if count == 1 {
         let mut frame = Vec::with_capacity(bytes);
         frame.resize(SINGLE_HEADER, 0);
@@ -2294,11 +2286,11 @@ fn enqueue_inner_packet(
         if !frame_single_in_place(&mut frame, handle, budget) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return credit.submit(vec![Bytes::from(frame)], tag);
+        return credit.submit(vec![Bytes::from(frame)], key, tag);
     }
     let frames = encode_datagrams(message_id, handle, packet, budget)
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    credit.submit(frames.into_iter().map(Bytes::from).collect(), tag)
+    credit.submit(frames.into_iter().map(Bytes::from).collect(), key, tag)
 }
 
 fn endpoint_id(key: VerifyingKey) -> Option<EndpointId> {
@@ -2483,7 +2475,8 @@ impl NativeVirtualNetwork {
                     missing = true;
                     return false;
                 }
-                self.enqueue(peer, raw, epoch, None, Some(id)).is_ok()
+                self.enqueue(peer, raw, parsed.scheduling_tuple(), epoch, None, Some(id))
+                    .is_ok()
             });
             if !missing || sent != L1Send::QueueRefused || retry.is_some() || !can_initiate(parsed)
             {
@@ -2499,152 +2492,7 @@ impl NativeVirtualNetwork {
             return None;
         }
 
-        let now = state.l3_now();
-        let key = outbound_tuple(parsed)?;
-        state.expire_flows(now);
-        let route = lookup_route(&state.table, parsed.dst)?;
-        if !state.installed_subnet(route) {
-            return None;
-        }
-        let target = state
-            .policy
-            .subnet_target(parsed.dst, parsed.proto, parsed.dst_port)?;
-        let previous = state.flow_bindings.get(&key);
-        let mut new_binding = None;
-        let binding: &ProviderBinding = if let Some(flow) = previous {
-            if retry.is_some() {
-                return None;
-            }
-            match self.grant_for(state, flow, route) {
-                FlowGrant::Retire => {
-                    if !state.flow_bindings.get_mut(&key).unwrap().retire(key.proto) {
-                        state.remove_flow(key);
-                        state.recovery.invalidate(key);
-                    }
-                    return None;
-                }
-                FlowGrant::Suspended => return None,
-                FlowGrant::Usable => &flow.binding,
-            }
-        } else {
-            if !can_initiate(parsed) || state.flow_bindings.len() >= MAX_CONNTRACK_FLOWS {
-                return None;
-            }
-            let ready = {
-                let peers = self.peers.read().unwrap();
-                route
-                    .providers
-                    .iter()
-                    .filter_map(|provider| {
-                        let peer = state.policy.index.endpoint(provider.provider)?;
-                        let session = peers.get(&peer)?;
-                        (session.is_open()
-                            && self.gate.member_contact_allowed(peer)
-                            && state.policy.member(provider.provider)
-                            && session.ready_offers.contains(&provider.offer_id)
-                            && session.remote_handle(provider.offer_id).is_some())
-                        .then_some(provider.offer_id)
-                    })
-                    .collect()
-            };
-            let Some(selected) = select_provider(state, &route.route_id, &ready) else {
-                if retry.is_some() {
-                    return None;
-                }
-                let preferred = preferred_provider(state, route);
-                let provider = route
-                    .providers
-                    .iter()
-                    .find(|p| Some(p.provider) == preferred)
-                    .or_else(|| {
-                        route
-                            .providers
-                            .iter()
-                            .find(|p| p.provider != state.policy.access.local)
-                    })?;
-                let peer = state.policy.index.endpoint(provider.provider)?;
-                if provider.provider == state.policy.access.local
-                    || !state.policy.member(provider.provider)
-                    || !self.gate.member_contact_allowed(peer)
-                    || !state.policy.acl.allows_subnet(
-                        provider.provider,
-                        state.policy.access.local,
-                        &route.route_id,
-                        target,
-                    )
-                    || self.peers.read().unwrap().get(&peer).is_some_and(|s| {
-                        s.remote_sequence != 0 && s.remote_handle(provider.offer_id).is_none()
-                    })
-                {
-                    return None;
-                }
-                let offer = provider.offer_id;
-                return self.wait_for_contact(state, peer, Some(offer), raw);
-            };
-            new_binding.insert(selected)
-        };
-        let peer = state.policy.index.endpoint(binding.provider)?;
-        if retry.is_some_and(|identity| identity != (peer, Some(binding.offer_id)))
-            || !state.policy.acl.allows_subnet(
-                binding.provider,
-                state.policy.access.local,
-                &route.route_id,
-                target,
-            )
-        {
-            return None;
-        }
-        let prior = previous.map(|flow| flow.conntrack);
-        let next = match prior {
-            Some(flow) => flow.observe(parsed, raw, false, now),
-            None => L3Flow::start(parsed, raw, now),
-        };
-        let Some(conntrack) = next else {
-            if parsed.tcp_flags.is_some_and(|flags| flags & TCP_RST != 0)
-                && let Some(flow) = prior
-                && let Some(grant) = self.recovery_grant(state, binding.provider, binding.offer_id)
-            {
-                state.recovery.defer_abort(&flow, grant, raw, now);
-            }
-            return None;
-        };
-        if self
-            .enqueue(
-                peer,
-                raw,
-                epoch,
-                Some((&state.policy, binding.offer_id, target)),
-                None,
-            )
-            .is_err()
-        {
-            return None;
-        }
-        if !conntrack.alive(now) {
-            state.recovery.invalidate(key);
-            if let Some(flow) = prior
-                && parsed.tcp_flags == Some(TCP_ACK)
-                && let Some(grant) = self.recovery_grant(state, binding.provider, binding.offer_id)
-            {
-                state.recovery.remember_final_ack(&flow, grant, raw, now);
-            }
-            state.remove_flow(key);
-        } else if let Some(binding) = new_binding {
-            state.recovery.invalidate(key);
-            state.flow_deadlines.insert((conntrack.deadline(), key));
-            state.flow_bindings.insert(
-                key,
-                BoundFlow {
-                    topology: state.table.topology_revision(),
-                    binding,
-                    conntrack,
-                    retired: false,
-                },
-            );
-        } else {
-            state.update_flow(key, conntrack);
-        }
-        None
+        self.submit_subnet(state, parsed, raw, retry, epoch)
     }
 
     fn valid_outbound_source(&self, state: &State, src: IpAddr) -> bool {
@@ -2811,33 +2659,37 @@ impl NativeVirtualNetwork {
             return None;
         }
         let mut packet = packet.to_vec();
+        let too_big = |mtu| {
+            if let Some(icmp) = build_icmp_packet_too_big(&packet, parsed.dst, mtu) {
+                let flow = FlowTuple {
+                    local_ip: parsed.dst,
+                    remote_ip: parsed.src,
+                    proto: VnProto::Icmp,
+                    local_port: None,
+                    remote_port: None,
+                    icmp_id: None,
+                };
+                let _ = self.enqueue(
+                    frame.peer,
+                    &icmp,
+                    flow,
+                    frame.epoch,
+                    Some((&state.policy, offer_id, target)),
+                    None,
+                );
+            }
+        };
         let via6_peer_src = match parsed.src {
             IpAddr::V4(_) => None,
             IpAddr::V6(src) => {
                 if oversized {
-                    if let Some(icmp) = build_icmp_packet_too_big(&packet, parsed.dst, VN_MTU) {
-                        let _ = self.enqueue(
-                            frame.peer,
-                            &icmp,
-                            frame.epoch,
-                            Some((&state.policy, offer_id, target)),
-                            None,
-                        );
-                    }
+                    too_big(VN_MTU);
                     return None;
                 }
                 match translate_via6_to_ipv4(&packet, &state.policy.pool, sender_vip.ipv4?) {
                     Ok((_, translated)) => packet = translated,
                     Err(PacketDropReason::PacketTooBig { mtu }) => {
-                        if let Some(icmp) = build_icmp_packet_too_big(&packet, parsed.dst, mtu) {
-                            let _ = self.enqueue(
-                                frame.peer,
-                                &icmp,
-                                frame.epoch,
-                                Some((&state.policy, offer_id, target)),
-                                None,
-                            );
-                        }
+                        too_big(mtu);
                         return None;
                     }
                     Err(_) => return None,
@@ -2859,108 +2711,11 @@ impl NativeVirtualNetwork {
         None
     }
 
-    fn accept_lan_return(
-        &self,
-        state: &mut State,
-        sender: VerifyingKey,
-        wire: VnFlowBinding,
-        packet: &ParsedPacket,
-        raw: &[u8],
-    ) -> bool {
-        let now = state.l3_now();
-        let Some(key) = return_tuple(packet) else {
-            return false;
-        };
-        let Some(route) =
-            lookup_route(&state.table, key.remote_ip).filter(|route| state.installed_subnet(route))
-        else {
-            return false;
-        };
-        if !state.flow_bindings.contains_key(&key) {
-            // A duplicate FIN is control-only. Recheck the current route, ACL,
-            // source, return handle and live peer before resending the saved ACK.
-            if packet.tcp_flags == Some(TCP_FIN | TCP_ACK)
-                && self.valid_outbound_source(state, key.local_ip)
-                && route.site_id == wire.site_id
-                && route
-                    .providers
-                    .iter()
-                    .any(|p| p.provider == sender && p.offer_id == wire.offer_id)
-                && let Some(grant) = self.recovery_grant(state, sender, wire.offer_id)
-                && grant.local == wire.auth_epoch
-                && let Some(ack) = state.recovery.duplicate_fin_ack(&grant, raw, now)
-                && let Some(target) =
-                    state
-                        .policy
-                        .subnet_target(key.remote_ip, key.proto, key.remote_port)
-                && state.policy.acl.allows_subnet(
-                    sender,
-                    state.policy.access.local,
-                    &route.route_id,
-                    target,
-                )
-                && let Some(peer) = state.policy.index.endpoint(sender)
-            {
-                let _ = self.enqueue(
-                    peer,
-                    ack,
-                    grant.epoch,
-                    Some((&state.policy, wire.offer_id, target)),
-                    None,
-                );
-            }
-            return false;
-        }
-        let Some(flow) = state.flow_bindings.get(&key).filter(|flow| {
-            flow.binding.provider == sender
-                && match packet.src {
-                    IpAddr::V4(ip) => {
-                        flow.binding.mode == RouteMode::BareIpv4
-                            && flow.binding.prefix.contains_unicast_host(ip)
-                    }
-                    IpAddr::V6(ip) => {
-                        flow.binding.mode == RouteMode::Via6
-                            && decode_via6(&state.policy.pool, ip).is_some_and(|(site, addr)| {
-                                site == flow.binding.site_id
-                                    && flow.binding.prefix.contains_unicast_host(addr)
-                            })
-                    }
-                }
-                && (flow.binding.offer_id, flow.binding.site_id) == (wire.offer_id, wire.site_id)
-                && flow.conntrack.alive(now)
-                && self.grant_for(state, flow, route) == FlowGrant::Usable
-        }) else {
-            return false;
-        };
-        let Some(next) = flow.conntrack.observe(packet, raw, true, now) else {
-            return false;
-        };
-        if next.alive(now) {
-            state.update_flow(key, next);
-            if state.recovery.next_deadline().is_some()
-                && packet.tcp_flags.is_some_and(|flags| flags & TCP_ACK != 0)
-                && let Some(grant) = self.recovery_grant(state, sender, wire.offer_id)
-                && let Some(abort) = state.recovery.take_abort(key, &grant, &next, now)
-                && let Ok(reset) = parse_unicast_l3_packet(&abort)
-            {
-                self.submit_outbound(state, &reset, &abort, None);
-                if !state.flow_bindings.contains_key(&key) {
-                    return false;
-                }
-            }
-        } else {
-            state.remove_flow(key);
-            state.recovery.invalidate(key);
-        }
-        true
-    }
-
-    fn handle_lan_reply(&self, reply: &LanReplyPacket) -> io::Result<()> {
+    fn handle_lan_reply(&self, reply: &LanReplyPacket) -> ReplyAdmission {
         let state = self.state.lock().unwrap();
         let meta = &reply.meta;
         if !self.network_enabled(&state)
             || state.local_addresses().ipv4.is_none()
-            || !state.exits.accepts_reply(meta)
             || !state.matches_host_offer(meta)
             || !state.policy.member(meta.peer)
             || !state.policy.acl.allows_subnet(
@@ -2970,7 +2725,7 @@ impl NativeVirtualNetwork {
                 (meta.dst_ipv4, meta.proto, meta.dst_port),
             )
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return ReplyAdmission::Revoked;
         }
         let Some(peer) = state
             .policy
@@ -2978,11 +2733,29 @@ impl NativeVirtualNetwork {
             .endpoint(meta.peer)
             .filter(|id| self.gate.member_contact_allowed(*id))
         else {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return ReplyAdmission::Revoked;
         };
-        self.enqueue(
+        let Some(current) = state.exits.reply_generation(reply) else {
+            return ReplyAdmission::Revoked;
+        };
+        if meta.proto == VnProto::Tcp {
+            let peers = self.peers.read().unwrap();
+            let Some(session) = peers
+                .get(&peer)
+                .filter(|s| s.is_open() && s.remote_handle(meta.offer_id).is_some())
+            else {
+                return ReplyAdmission::Revoked;
+            };
+            if current != meta.session_generation || !session.reply_ready.contains(&meta.offer_id) {
+                return ReplyAdmission::Reconfirm;
+            }
+        } else if current != meta.session_generation {
+            return ReplyAdmission::Revoked;
+        }
+        match self.enqueue(
             peer,
             &reply.inner_ip_packet,
+            reply.flow,
             self.policy_epoch.load(Ordering::Acquire),
             Some((
                 &state.policy,
@@ -2990,7 +2763,48 @@ impl NativeVirtualNetwork {
                 (meta.dst_ipv4, meta.proto, meta.dst_port),
             )),
             None,
-        )
+        ) {
+            Ok(()) => ReplyAdmission::Accepted,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => ReplyAdmission::Backpressured,
+            Err(_) => ReplyAdmission::Revoked,
+        }
+    }
+}
+
+#[cfg(feature = "miocube-test-hooks")]
+impl crate::native_client::NativeClient {
+    /// Exercise the signed-offer path with the injected Wi-Fi inventory.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub async fn test_reconfirm_vn_offer(
+        &self,
+        offer_id: DigestId,
+    ) -> Result<DigestId, ClientError> {
+        self.runtime()
+            .virtual_network
+            .reconfirm_offer(offer_id)
+            .await
+    }
+
+    /// Hold the writer's ordinary byte budget without sending dummy frames.
+    #[doc(hidden)]
+    pub fn test_hold_vn_queue(&self, peer: EndpointId) -> io::Result<impl FnOnce() + use<>> {
+        use crate::native_member_services::datagram_scheduler::MAX_NORMAL_QUEUE_BYTES;
+
+        let runtime = self.runtime();
+        let peers = runtime.virtual_network.peers.read().unwrap();
+        let session = peers.get(&peer).ok_or(io::ErrorKind::NotConnected)?;
+        let credit = session
+            .scheduler
+            .try_reserve_normal(MAX_NORMAL_QUEUE_BYTES)?;
+        Ok(move || drop(credit))
+    }
+
+    /// Pause a single assembled TCP reply outside both the flow and VN locks.
+    #[doc(hidden)]
+    pub fn test_before_tcp_reply(&self, hook: impl FnOnce() + Send + 'static) {
+        let runtime = self.runtime();
+        *runtime.virtual_network.before_tcp_reply.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -3011,11 +2825,18 @@ impl lan_forward::TcpDownstream for TcpSink {
             .unwrap_or(0)
     }
 
-    fn try_enqueue(&self, reply: &LanReplyPacket) -> io::Result<()> {
-        self.0
-            .upgrade()
-            .ok_or(io::ErrorKind::NotConnected)?
-            .handle_lan_reply(reply)
+    fn try_enqueue(&self, reply: &LanReplyPacket) -> ReplyAdmission {
+        let Some(vn) = self.0.upgrade() else {
+            return ReplyAdmission::Revoked;
+        };
+        #[cfg(feature = "miocube-test-hooks")]
+        {
+            let pause = vn.before_tcp_reply.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause();
+            }
+        }
+        vn.handle_lan_reply(reply)
     }
 }
 
@@ -3069,14 +2890,7 @@ fn outbound_tuple(packet: &ParsedPacket) -> Option<FlowTuple> {
     if packet.icmp_is_error || (packet.proto == VnProto::Icmp && !packet.is_echo_request()) {
         return None;
     }
-    Some(FlowTuple {
-        local_ip: packet.src,
-        local_port: packet.src_port,
-        remote_ip: packet.dst,
-        remote_port: packet.dst_port,
-        proto: packet.proto,
-        icmp_id: packet.icmp_id,
-    })
+    Some(packet.scheduling_tuple())
 }
 
 fn return_tuple(packet: &ParsedPacket) -> Option<FlowTuple> {
@@ -3226,14 +3040,13 @@ impl NativeVirtualNetwork {
         let grants = self.consumer_grants(&state);
         let support = self.platform_support(&mut state);
         let local = state.policy.access.local;
-        let addresses = state.local_addresses();
+        let (addresses, local_conflicts) = if state.policy.active {
+            state.local_vips()
+        } else {
+            Default::default()
+        };
         let running = self.data_plane_running(&state);
         let (overlay_probe_state, overlays) = self.overlay_snapshot(&mut state, running);
-        let vip = state
-            .policy
-            .assignments
-            .get(&local)
-            .filter(|_| state.policy.active);
         let peers = state
             .policy
             .assignments
@@ -3254,13 +3067,10 @@ impl NativeVirtualNetwork {
                     .ipv6
                     .filter(|ip| running && state.installed_host((*ip).into()))
                     .map(|ip| ip.to_string()),
-                conflict_unresolved: vip.conflict_unresolved
-                    || vip
-                        .ipv4
-                        .is_some_and(|ip| state.table.overlaps_vip(ip.into()))
-                    || vip
-                        .ipv6
-                        .is_some_and(|ip| state.table.overlaps_vip(ip.into())),
+                conflict_unresolved: vip
+                    .local_vips(|ip| state.table.overlaps_vip(ip))
+                    .conflicts
+                    .any(),
                 online: state
                     .policy
                     .index
@@ -3268,18 +3078,11 @@ impl NativeVirtualNetwork {
                     .is_some_and(|id| self.peer_is_connected(id)),
             })
             .collect();
-        let local_conflict_unresolved = vip.is_some_and(|vip| {
-            vip.conflict_unresolved || vip.ipv4 != addresses.ipv4 || vip.ipv6 != addresses.ipv6
-        });
         let pool = state.policy.pool;
         let l1_flows = state.l1.active_count(Instant::now());
         let now = state.l3_now();
-        state.expire_flows(now);
-        let bound_flows = state
-            .flow_bindings
-            .iter()
-            .filter(|(key, flow)| grants.classify(&state.table, key, flow) != FlowGrant::Retire)
-            .count();
+        state.consumer.expire(now);
+        let bound_flows = state.consumer.active_count(&grants, &state.table);
         let can_manage_local = self.require_member(&state).is_ok();
         VirtualNetworkStatusDto {
             supported: support.supported,
@@ -3298,15 +3101,10 @@ impl NativeVirtualNetwork {
                 ipv6_ula_cidr: pool.ipv6_ula.to_string(),
                 is_custom: pool != VirtualNetworkPool::for_anchor(&self.anchor),
             },
-            local_ipv4: addresses
-                .ipv4
-                .filter(|_| state.policy.active)
-                .map(|ip| ip.to_string()),
-            local_ipv6: addresses
-                .ipv6
-                .filter(|_| state.policy.active)
-                .map(|ip| ip.to_string()),
-            local_conflict_unresolved,
+            local_ipv4: addresses.ipv4.map(|ip| ip.to_string()),
+            local_ipv6: addresses.ipv6.map(|ip| ip.to_string()),
+            local_conflict_unresolved: local_conflicts.any(),
+            local_conflicts,
             peers,
             routes: self.route_views(&state, &grants.ready, support.supported),
             local_physical_subnets: state
@@ -3343,25 +3141,23 @@ impl NativeVirtualNetwork {
             .is_some_and(|assignment| assignment.conflict_unresolved);
         // The runtime needs no offer DTOs, names or provider selection.
         let routes = Self::route_groups(&state)
-            .into_keys()
-            .map(|id| {
+            .into_iter()
+            .map(|(id, offers)| {
                 let route = state.table.route(&id);
-                let accepted = state.settings.accepted_routes.get(&id).filter(|choice| {
-                    route.is_some_and(|route| {
-                        choice.routing_choice().accepts(route.prefix, route.site_id)
-                    })
-                });
-                let via6 = accepted.is_some_and(|choice| choice.mode == SubnetAcceptMode::Via6);
+                let choice = state.route_choice(&id, &offers);
+                let via6 = choice
+                    .saved
+                    .is_some_and(|s| s.mode == SubnetAcceptMode::Via6);
                 let reason = match route.map(|r| r.status) {
                     _ if !supported => Some(SubnetRouteBlockReason::UnsupportedPlatform),
                     Some(RouteStatus::Blocked(reason)) => Some(reason),
                     _ => None,
                 };
                 let availability = project_subnet_installability(
-                    accepted.is_some(),
+                    choice.matching,
                     state.settings.enabled,
                     revoked,
-                    reason,
+                    choice.unavailable.or(reason),
                     via6,
                     unresolved_conflict,
                     &assigned,
@@ -3662,16 +3458,12 @@ impl NativeVirtualNetwork {
         ipv6: Option<Ipv6Addr>,
     ) -> Result<VirtualNetworkStatusDto, ClientError> {
         self.mutate_ledger(|node, access| {
-            let members: Vec<_> = access.auth.nodes().into_iter().map(|(key, _)| key).collect();
-            let pool = access.ledger.virtual_network_pool();
-            let claims = access.ledger.virtual_ip_conflict_claims();
-            let assignments = resolve_network_vips(&node.anchor, &pool, &members, &claims);
-            if !assignments.get(&access.local).is_some_and(|vip| vip.conflict_unresolved) {
-                return Err("there is no unresolved local virtual IP conflict".into());
-            }
-            let mut claim = suggest_conflict_claim(&node.anchor, &pool, &members, &claims, access.local)
-                .ok_or("no available virtual IP assignment")?;
+            let mut claim = access.automatic_virtual_ip_claim()?
+                .ok_or("there is no unresolved local virtual IP conflict")?;
             if ipv4.is_some() || ipv6.is_some() {
+                let members: Vec<_> = access.auth.nodes().into_iter().map(|(key, _)| key).collect();
+                let pool = access.ledger.virtual_network_pool();
+                let claims = access.ledger.virtual_ip_conflict_claims();
                 // A claim signs a derivation salt, never an arbitrary address.
                 // Bound the search for caller-specified, non-derived addresses.
                 claim.salt = (0..=u16::MAX as u32).find(|salt| {
@@ -3799,10 +3591,106 @@ impl NativeVirtualNetwork {
                 })
                 .map(|offer| offer.offer_id)
         };
-        // Do the live physical check before taking the policy writer/node.
-        // Desktop pins survive restarts. On Android this explicit local
-        // operation is also the only way to confirm a replacement Network.
-        let (probe, expected, binding) = loop {
+        let (probe, expected, binding) = self
+            .probe_offer(prefix, |policy| {
+                Ok(matching_offer(policy.access.local, &policy.offers))
+            })
+            .await?;
+        let (existing, published) = self
+            .mutate_ledger_with_settings(
+                |_, access| {
+                    let current = matching_offer(access.local, &access.ledger.subnet_offers());
+                    if current != expected {
+                        return Err(VirtualNetworkError::Conflict(
+                            "subnet offer changed during probe",
+                        )
+                        .into());
+                    }
+                    if current.is_some() {
+                        return Ok((Vec::new(), current));
+                    }
+                    Ok((
+                        vec![ServiceAction::AdvertiseSubnetOffer {
+                            provider: access.local,
+                            prefix,
+                            site_label: route_id.clone(),
+                            backup_for_route_id: backup_for_route_id.clone(),
+                            priority: 100,
+                            label: label.clone(),
+                        }],
+                        None,
+                    ))
+                },
+                |existing, published| {
+                    let offer_id = (*existing)
+                        .or(published)
+                        .ok_or("advertised subnet offer not found")?;
+                    self.prepare_offer_pin(offer_id, &probe, binding)
+                },
+            )
+            .await?;
+        Ok(digest_id(
+            existing
+                .or(published)
+                .ok_or("advertised subnet offer not found")?,
+        ))
+    }
+
+    /// Reconfirm only the clicked signed offer. The caller brackets the first
+    /// poll with WifiSelection::publish, just as for an explicit new offer.
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "miocube-test-hooks")
+    ))]
+    pub(crate) async fn reconfirm_offer(
+        self: &Arc<Self>,
+        offer_id: DigestId,
+    ) -> Result<DigestId, ClientError> {
+        let id = Hash::from_bytes(*offer_id.as_bytes());
+        let original = |access: &ServiceAccess| {
+            access.reconfirm_subnet_offer(id).map_err(|_| {
+                VirtualNetworkError::Conflict("原子网宣告或批准已变化，请刷新后重新确认")
+            })
+        };
+        let prefix = {
+            let state = self.state.lock().unwrap();
+            self.require_member(&state)?;
+            state.exits.ensure_supported()?;
+            original(&state.policy.access)?.prefix
+        };
+        let (probe, _, binding) = self
+            .probe_offer(prefix, |policy| {
+                original(&policy.access)?;
+                Ok(Some(id))
+            })
+            .await?;
+        self.mutate_ledger_with_settings(
+            |_, access| {
+                original(access)?;
+                Ok((Vec::new(), ()))
+            },
+            |_, _| self.prepare_offer_pin(id, &probe, binding.clone()),
+        )
+        .await?;
+        let state = self.state.lock().unwrap();
+        original(&state.policy.access)?;
+        #[cfg(target_os = "android")]
+        let current = tun::android::current_binding(&binding, None);
+        #[cfg(not(target_os = "android"))]
+        let current = binding.android.is_some();
+        if !current || state.settings.offer_interfaces.get(&id.to_hex()) != Some(&binding) {
+            return Err(VirtualNetworkError::Conflict("Wi-Fi 已变更，请重新确认网段").into());
+        }
+        Ok(offer_id)
+    }
+
+    // Capture the physical pin synchronously before leaving the caller.
+    async fn probe_offer(
+        self: &Arc<Self>,
+        prefix: Ipv4Cidr,
+        select: impl Fn(&Policy) -> Result<Option<Hash>, ClientError>,
+    ) -> Result<(host_inventory::Probe, Option<Hash>, LanInterfaceBinding), ClientError> {
+        loop {
             let (probe, provider, expected, pin) = {
                 let state = self.state.lock().unwrap();
                 self.require_member(&state)?;
@@ -3811,7 +3699,7 @@ impl NativeVirtualNetwork {
                         "enable virtual networking before advertising a local subnet".into(),
                     );
                 }
-                let expected = matching_offer(state.policy.access.local, &state.policy.offers);
+                let expected = select(&state.policy)?;
                 #[cfg(target_os = "android")]
                 let pin = {
                     if !self.data_plane_running(&state) || state.local_addresses().ipv4.is_none() {
@@ -3857,47 +3745,9 @@ impl NativeVirtualNetwork {
                     state.advance_config();
                     self.schedule_exit_probe(&mut state);
                 }
-                break (probe, expected, binding?);
+                return Ok((probe, expected, binding?));
             }
-        };
-        let (existing, published) = self
-            .mutate_ledger_with_settings(
-                |_, access| {
-                    let current = matching_offer(access.local, &access.ledger.subnet_offers());
-                    if current != expected {
-                        return Err(VirtualNetworkError::Conflict(
-                            "subnet offer changed during probe",
-                        )
-                        .into());
-                    }
-                    if current.is_some() {
-                        return Ok((Vec::new(), current));
-                    }
-                    Ok((
-                        vec![ServiceAction::AdvertiseSubnetOffer {
-                            provider: access.local,
-                            prefix,
-                            site_label: route_id.clone(),
-                            backup_for_route_id: backup_for_route_id.clone(),
-                            priority: 100,
-                            label: label.clone(),
-                        }],
-                        None,
-                    ))
-                },
-                |existing, published| {
-                    let offer_id = (*existing)
-                        .or(published)
-                        .ok_or("advertised subnet offer not found")?;
-                    self.prepare_offer_pin(offer_id, &probe, binding)
-                },
-            )
-            .await?;
-        Ok(digest_id(
-            existing
-                .or(published)
-                .ok_or("advertised subnet offer not found")?,
-        ))
+        }
     }
 
     fn prepare_offer_pin(
@@ -3982,7 +3832,7 @@ impl NativeVirtualNetwork {
     ) -> Result<(), ClientError> {
         self.mutate_access(|_, access| {
             let offers = access.ledger.subnet_offers();
-            let offer = target.find(&offers)?;
+            let offer = target.find(access, &offers)?;
             if offer.provider != access.local && require_route_admin(access).is_err() {
                 return Err(VirtualNetworkError::NotOfferProvider.into());
             }
@@ -4027,7 +3877,7 @@ impl NativeVirtualNetwork {
         let (approved, _) = self
             .mutate_ledger(|node, access| {
                 let offers = access.ledger.subnet_offers();
-                let offer = target.find(&offers)?;
+                let offer = target.find(access, &offers)?;
                 require_route_admin(access)?;
                 let route_id = approve_as_backup_for;
                 if route_id.is_some_and(|id| !valid_route_id(id))
@@ -4036,6 +3886,12 @@ impl NativeVirtualNetwork {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "approval backup target must match the advertised request",
+                    )
+                    .into());
+                }
+                if offer.conflicted {
+                    return Err(VirtualNetworkError::Conflict(
+                        "resolve conflicting subnet approvals before approving",
                     )
                     .into());
                 }
@@ -4117,7 +3973,7 @@ impl NativeVirtualNetwork {
         self.mutate_access(|_, access| {
             require_route_admin(access)?;
             let offers = access.ledger.subnet_offers();
-            let offer = target.find(&offers)?;
+            let offer = target.find(access, &offers)?;
             let ledger = &access.ledger;
             let actions = (ledger.has_active_raw_approval(offer.offer_id)
                 && !ledger.raw_approval_frontier(offer.offer_id).is_empty())
@@ -4187,11 +4043,19 @@ impl NativeVirtualNetwork {
         self: &Arc<Self>,
         route_id: String,
     ) -> Result<SubnetRouteViewDto, ClientError> {
-        self.unaccept_route(route_id.clone())
-            .await?
+        // A saved-only row disappears on removal; still return its receipt.
+        let previous = self.route_view(&route_id)?;
+        let routes = self.unaccept_route(route_id.clone()).await?;
+        Ok(routes
             .into_iter()
             .find(|r| r.route_id == route_id)
-            .ok_or_else(|| VirtualNetworkError::NotFound("subnet route not found").into())
+            .unwrap_or(SubnetRouteViewDto {
+                local_accepted: false,
+                accept_mode: None,
+                installed: false,
+                active_provider: None,
+                ..previous
+            }))
     }
 
     pub(crate) fn is_local_offer_owner(
@@ -4199,7 +4063,8 @@ impl NativeVirtualNetwork {
         target: SubnetOfferTarget<'_>,
     ) -> Result<bool, ClientError> {
         let state = self.state.lock().unwrap();
-        Ok(target.find(&state.policy.offers)?.provider == state.policy.access.local)
+        let policy = &state.policy;
+        Ok(target.find(&policy.access, &policy.offers)?.provider == policy.access.local)
     }
 
     pub(crate) fn local_verifying_key(&self) -> VerifyingKey {
@@ -4212,7 +4077,7 @@ impl NativeVirtualNetwork {
     ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
         let state = self.state.lock().unwrap();
         self.require_member(&state)?;
-        let provider = provider.unwrap_or(state.policy.access.local);
+        let provider = acl_provider(&state.policy.access, provider);
         let access = state.policy.access.clone();
         drop(state);
         let ledger = &access.ledger;
@@ -4255,10 +4120,7 @@ impl NativeVirtualNetwork {
         let effect = effect.map(effect_from_dto);
         let (provider, _) = self
             .mutate_access(|_, access| {
-                let provider = provider.unwrap_or(access.local);
-                if provider != access.local {
-                    require_route_admin(access)?;
-                }
+                let provider = acl_editor(access, provider)?;
                 if !access.member(provider) || !access.member(peer) {
                     return Err(VirtualNetworkError::NotFound(
                         "rule provider and peer must be active members",
@@ -4329,9 +4191,7 @@ impl NativeVirtualNetwork {
         rules: Vec<VirtualIpRuleDto>,
     ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
         self.mutate_access(|_, access| {
-            if provider != access.local {
-                require_route_admin(access)?;
-            }
+            let provider = acl_editor(access, Some(provider))?;
             let mut requested = BTreeMap::new();
             for rule in rules {
                 let key = (
@@ -4374,9 +4234,7 @@ impl NativeVirtualNetwork {
         rules: Vec<SubnetRuleDto>,
     ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
         self.mutate_access(|_, access| {
-            if provider != access.local {
-                require_route_admin(access)?;
-            }
+            let provider = acl_editor(access, Some(provider))?;
             let mut requested = BTreeMap::new();
             for rule in rules {
                 approved_identity(&access.ledger, provider, &rule.route_id)?;
@@ -4454,6 +4312,11 @@ impl NativeVirtualNetwork {
                 id
             };
             groups.entry(id).or_default().push(offer);
+        }
+        for (id, saved) in &state.settings.accepted_routes {
+            if saved.accepted_prefix.is_some() && saved.accepted_site_id.is_some() {
+                groups.entry(id.clone()).or_default();
+            }
         }
         groups
     }
@@ -4577,38 +4440,12 @@ impl NativeVirtualNetwork {
         let state = self.state.lock().unwrap();
         self.require_member(&state)
             .map_err(|_| LocalApiErrorCode::PermissionDenied)?;
-        let policy = &state.policy;
-        let groups = Self::route_groups(&state);
-        selector.resolve(
-            provider,
-            groups.iter().flat_map(|(route, offers)| {
-                offers.iter().map(move |offer| {
-                    (
-                        digest_id(offer.offer_id),
-                        route.as_str(),
-                        key_id(offer.provider),
-                        Self::approval(policy, offer),
-                    )
-                })
-            }),
-        )
-    }
-
-    fn approval(policy: &Policy, offer: &SubnetOfferRecord) -> SubnetOfferApproval {
-        if offer.withdrawn {
-            SubnetOfferApproval::Withdrawn
-        } else if offer.approval.is_some() {
-            SubnetOfferApproval::Approved
-        } else if policy
+        state
+            .policy
             .access
             .ledger
-            .previously_approved_subnet_offers()
-            .contains(&offer.offer_id)
-        {
-            SubnetOfferApproval::Revoked
-        } else {
-            SubnetOfferApproval::Pending
-        }
+            .resolve_subnet_offer(selector, provider)
+            .map(digest_id)
     }
 
     fn route_views(
@@ -4622,28 +4459,34 @@ impl NativeVirtualNetwork {
             .into_iter()
             .map(|(id, offers)| {
                 let route = state.table.route(&id);
-                let accepted = state.settings.accepted_routes.get(&id).filter(|choice| {
-                    route.is_some_and(|route| {
-                        choice.routing_choice().accepts(route.prefix, route.site_id)
-                    })
-                });
-                let primary = route.and_then(|route| route.providers.first());
-                let exemplar = primary
-                    .and_then(|provider| {
-                        offers
-                            .iter()
-                            .find(|offer| offer.offer_id == provider.offer_id)
-                    })
+                let choice = state.route_choice(&id, &offers);
+                let accepted = choice.saved.filter(|_| choice.matching);
+                // Primary is a publication fact (possibly local). Only selection
+                // of the active remote consumes the filtered provider table.
+                let primary = offers
+                    .iter()
                     .copied()
-                    .unwrap_or(offers[0]);
-                let (prefix, site_id) = route.map_or_else(
-                    || (exemplar.prefix, derive_site_id(&self.anchor, &id)),
-                    |route| (route.prefix, route.site_id),
-                );
+                    .filter_map(|o| Some((o, o.approval.as_ref()?)))
+                    .min_by_key(|(o, a)| (a.priority, o.offer_id))
+                    .map(|(o, _)| o);
+                let exemplar = primary.or_else(|| offers.first().copied());
+                let (prefix, site_id) = if let Some(route) = route {
+                    (route.prefix, route.site_id)
+                } else if let Some(saved) = choice.saved
+                    && let (Some(prefix), Some(site)) =
+                        (saved.accepted_prefix, saved.accepted_site_id)
+                {
+                    (prefix, site)
+                } else {
+                    (
+                        exemplar.expect("offer group").prefix,
+                        derive_site_id(&self.anchor, &id),
+                    )
+                };
                 let installed = self.data_plane_running(state)
                     && route.is_some_and(|route| state.installed_subnet(route));
                 let blocked_reason = match route.map(|route| route.status) {
-                    None => Some(SubnetRouteBlockReason::NotApproved),
+                    _ if choice.unavailable.is_some() => choice.unavailable,
                     _ if accepted.is_none() || !state.settings.enabled => {
                         Some(SubnetRouteBlockReason::Disabled)
                     }
@@ -4661,10 +4504,15 @@ impl NativeVirtualNetwork {
                     ),
                     None => {
                         let mut pending = SubnetRoutePreflightDto::Available;
-                        pending.block(SubnetRouteBlockReason::NotApproved, Vec::new());
+                        pending.block(choice.unavailable.unwrap(), Vec::new());
                         (pending.clone(), pending)
                     }
                 };
+                if matches!(route.map(|r| r.status), Some(RouteStatus::NoRemoteProvider)) {
+                    for candidate in [&mut bare_ipv4_preflight, &mut via6_preflight] {
+                        candidate.block(SubnetRouteBlockReason::Disabled, Vec::new());
+                    }
+                }
                 if !supported {
                     for candidate in [&mut bare_ipv4_preflight, &mut via6_preflight] {
                         candidate.block(SubnetRouteBlockReason::UnsupportedPlatform, Vec::new());
@@ -4690,7 +4538,7 @@ impl NativeVirtualNetwork {
                         .and_then(|r| r.candidate_via6_prefix)
                         .map(|p| p.to_string())
                         .unwrap_or_default(),
-                    label: exemplar.label.clone(),
+                    label: exemplar.and_then(|o| o.label.clone()),
                     primary_provider: primary.map(|provider| key_id(provider.provider)),
                     active_provider: installed
                         .then(|| select_provider(state, &id, online))
@@ -4698,38 +4546,42 @@ impl NativeVirtualNetwork {
                         .map(|binding| key_id(binding.provider)),
                     offers: offers
                         .iter()
-                        .map(|offer| SubnetOfferDto {
-                            offer_id: digest_id(offer.offer_id),
-                            provider: key_id(offer.provider),
-                            prefix: offer.prefix.to_string(),
-                            route_id: offer
-                                .approval
-                                .as_ref()
-                                .map(|approval| approval.route_id.clone())
-                                .or_else(|| offer.site_label.clone()),
-                            backup_for_route_id: offer.backup_for_route_id.clone(),
-                            site_id: offer.approval.as_ref().map(|approval| approval.site_id),
-                            priority: offer
-                                .approval
-                                .as_ref()
-                                .map_or(offer.priority, |approval| approval.priority),
-                            label: offer.label.clone(),
-                            approval: Self::approval(&state.policy, offer),
-                            provider_online: if offer.provider == state.policy.access.local {
-                                self.network_enabled(state)
-                                    && state.local_addresses().ipv4.is_some()
-                                    && state.exits.ready(offer.offer_id)
-                            } else {
-                                state
-                                    .policy
-                                    .index
-                                    .endpoint(offer.provider)
-                                    .is_some_and(|id| self.peer_is_connected(id))
-                            },
+                        .map(|offer| {
+                            let decision = offer.decision(&state.policy.access.ledger);
+                            SubnetOfferDto {
+                                offer_id: digest_id(offer.offer_id),
+                                provider: key_id(offer.provider),
+                                prefix: offer.prefix.to_string(),
+                                route_id: offer
+                                    .approval
+                                    .as_ref()
+                                    .map(|approval| approval.route_id.clone())
+                                    .or_else(|| offer.site_label.clone()),
+                                backup_for_route_id: offer.backup_for_route_id.clone(),
+                                site_id: offer.approval.as_ref().map(|approval| approval.site_id),
+                                priority: offer
+                                    .approval
+                                    .as_ref()
+                                    .map_or(offer.priority, |approval| approval.priority),
+                                label: offer.label.clone(),
+                                approval: decision.approval,
+                                has_raw_approval: decision.has_raw_approval,
+                                provider_online: if offer.provider == state.policy.access.local {
+                                    self.network_enabled(state)
+                                        && state.local_addresses().ipv4.is_some()
+                                        && state.exits.ready(offer.offer_id)
+                                } else {
+                                    state
+                                        .policy
+                                        .index
+                                        .endpoint(offer.provider)
+                                        .is_some_and(|id| self.peer_is_connected(id))
+                                },
+                            }
                         })
                         .collect(),
-                    local_accepted: accepted.is_some(),
-                    accept_mode: accepted.map(|choice| choice.mode),
+                    local_accepted: choice.matching,
+                    accept_mode: choice.saved.map(|saved| saved.mode),
                     installed,
                     blocked_reason,
                     overlapping_local_subnets,
@@ -4786,30 +4638,31 @@ fn offer_route_id(offer: &SubnetOfferRecord) -> String {
 impl SubnetOfferTarget<'_> {
     fn find<'a>(
         &self,
+        access: &ServiceAccess,
         offers: &'a [SubnetOfferRecord],
     ) -> Result<&'a SubnetOfferRecord, VirtualNetworkError> {
         let not_found = VirtualNetworkError::NotFound("subnet offer not found");
-        match *self {
-            Self::Id(id) => offers
-                .iter()
-                .find(|offer| offer.offer_id.as_bytes() == id.as_bytes())
-                .ok_or(not_found),
+        let selected = match *self {
+            // An already selected digest remains exact, including idempotent retries.
+            Self::Id(id) => id,
             Self::Route { id, provider } => {
-                let candidates = offers.iter().filter(|offer| offer.provider == provider);
-                if let Ok(hash) = id.parse::<Hash>()
-                    && let Some(offer) = candidates.clone().find(|offer| offer.offer_id == hash)
+                let selector = LocalApiOfferSelector::Bare(id.to_owned());
+                match access
+                    .ledger
+                    .resolve_subnet_offer(&selector, Some(key_id(provider)))
                 {
-                    return Ok(offer);
+                    Ok(hash) => digest_id(hash),
+                    Err(LocalApiErrorCode::AmbiguousPeer) => {
+                        return Err(VirtualNetworkError::AmbiguousOffer);
+                    }
+                    Err(_) => return Err(not_found),
                 }
-                let mut matching =
-                    candidates.filter(|offer| !offer.withdrawn && offer_route_id(offer) == id);
-                let offer = matching.next().ok_or(not_found)?;
-                if matching.next().is_some() {
-                    return Err(VirtualNetworkError::AmbiguousOffer);
-                }
-                Ok(offer)
             }
-        }
+        };
+        offers
+            .iter()
+            .find(|offer| digest_id(offer.offer_id) == selected)
+            .ok_or(not_found)
     }
 }
 
@@ -4826,6 +4679,22 @@ fn approved_identity(
         .ok_or_else(|| {
             VirtualNetworkError::NotFound("provider has no approved offer for this route").into()
         })
+}
+
+// None and an explicit local key denote the same provider on every host.
+fn acl_provider(access: &ServiceAccess, provider: Option<VerifyingKey>) -> VerifyingKey {
+    provider.unwrap_or(access.local)
+}
+
+fn acl_editor(
+    access: &ServiceAccess,
+    provider: Option<VerifyingKey>,
+) -> Result<VerifyingKey, VirtualNetworkError> {
+    let provider = acl_provider(access, provider);
+    if provider != access.local {
+        require_route_admin(access)?;
+    }
+    Ok(provider)
 }
 
 fn require_route_admin(access: &ServiceAccess) -> Result<(), VirtualNetworkError> {
@@ -4946,7 +4815,7 @@ fn pool_overlay_warnings(
 mod tests {
     use super::*;
     use crate::native_member_services::datagram_scheduler::{
-        DatagramSink, MAX_NORMAL_QUEUE_PACKETS,
+        DatagramSink, MAX_NORMAL_QUEUE_PACKETS, Recall,
     };
     use crate::{
         management_auth::{ManagementAuth, ManagementExtension},
@@ -5186,10 +5055,84 @@ mod tests {
             &self,
             data: Bytes,
             _: u64,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-            self.send_datagram_wait(data)
+            _: std::num::NonZeroUsize,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Recall, String>> + Send + '_>> {
+            Box::pin(async move {
+                self.send_datagram_wait(data).await?;
+                Ok(Recall::Oldest(None))
+            })
         }
-        fn purge_normal(&self, _: u64) {}
+        fn purge_normal(&self, _: &[u64]) {}
+    }
+
+    #[tokio::test]
+    async fn parsed_udp_ports_rotate_whole_packets_and_drained_frames_return_credit() {
+        use miocube_core::virtual_network::packet::build_transport_reply;
+        let (send, mut receive) = mpsc::channel(16);
+        let scheduler = DatagramScheduler::spawn(NarrowDatagrams(send), CancellationToken::new());
+        let submit = |id, packet: &[u8]| {
+            let flow = parse_unicast_l3_packet(packet).unwrap().scheduling_tuple();
+            enqueue_inner_packet(
+                &scheduler,
+                id,
+                23,
+                packet,
+                flow,
+                VnSendTag {
+                    policy_epoch: 1,
+                    l1_flow: Some((FlowDirection::OutboundInitiated, flow)),
+                    route_id: None,
+                    offer_id: None,
+                    lan_target: None,
+                },
+            )
+            .unwrap();
+        };
+        let packet = |port: u8, options: bool, len| {
+            let mut raw = build_transport_reply(
+                "fd12::1".parse().unwrap(),
+                "fd12::2".parse().unwrap(),
+                VnProto::Udp,
+                &[0, port, 0, 53, 0, 0, 0, 0],
+                &vec![7; len],
+            )
+            .unwrap();
+            if options {
+                raw.splice(40..40, [17, 0, 0, 0, 0, 0, 0, 0]);
+                raw[6] = 60;
+                let len = (raw.len() - 40) as u16;
+                raw[4..6].copy_from_slice(&len.to_be_bytes());
+            }
+            raw
+        };
+        for options in [false, true] {
+            for size in [8, 900] {
+                let a = packet(1, options, size);
+                let b = packet(2, options, size);
+                // Current-thread runtime: all four arrive before the first pop.
+                for (id, bytes) in [(1, &a), (2, &a), (3, &a), (4, &b)] {
+                    submit(id, bytes);
+                }
+                for (id, bytes) in [(1, &a), (4, &b), (2, &a), (3, &a)] {
+                    for expected in encode_datagrams(id, 23, bytes, MIN_DATAGRAM_BUDGET).unwrap() {
+                        let frame = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(frame.as_ref(), expected.as_slice());
+                    }
+                }
+            }
+        }
+        let bytes = packet(1, true, 8);
+        for id in 0..=MAX_NORMAL_QUEUE_PACKETS {
+            submit(id as u32, &bytes);
+            let frame = tokio::time::timeout(Duration::from_secs(2), receive.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&frame[SINGLE_HEADER..], bytes.as_slice());
+        }
     }
 
     fn mtu_udp_packet(source_port: u16) -> Vec<u8> {
@@ -5513,6 +5456,7 @@ mod tests {
                     0,
                     1,
                     bytes,
+                    parse_unicast_l3_packet(bytes).unwrap().scheduling_tuple(),
                     VnSendTag {
                         policy_epoch: 1,
                         l1_flow: Some(id),
@@ -5591,6 +5535,7 @@ mod tests {
                 7,
                 0,
                 &packet,
+                parse_unicast_l3_packet(&packet).unwrap().scheduling_tuple(),
                 VnSendTag {
                     policy_epoch: 1,
                     l1_flow: None,

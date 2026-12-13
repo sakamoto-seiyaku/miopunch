@@ -9,13 +9,21 @@ use tokio::sync::mpsc;
 
 use super::desktop_stream_audio_transport::setup_admitted_pair;
 
+const H264_FALLBACK: VideoProfile = VideoProfile {
+    codec: Codec::H264,
+    resolution_cap: EncodeResolutionCap::P1080,
+    target_fps: TargetFps::Fps30,
+};
+
 fn offer() -> ClientHello {
+    let settings = StreamSettings::with_codec(Codec::Hevc);
     ClientHello {
         version: 3,
         session_id: u64::MAX,
         codecs: vec![Codec::Hevc, Codec::H264],
+        profiles: vec![settings.into(), H264_FALLBACK],
         strict_codec: false,
-        settings: StreamSettings::with_codec(Codec::Hevc),
+        settings,
         inputs: InputCapabilities {
             max_contacts: 5,
             sas: false,
@@ -35,8 +43,13 @@ fn offer_intersection_and_record_boundaries() {
         serde_json::to_value(&hello).unwrap()["session_id"],
         u64::MAX.to_string()
     );
-    assert_eq!(hello.select_codec(&[Codec::H264]).unwrap(), Codec::H264);
-    assert!(hello.select_codec(&[Codec::Av1]).is_err());
+    let only_h264 = |p: VideoProfile| p.codec == Codec::H264;
+    assert_eq!(hello.select_profile(|_| true).unwrap(), hello.settings);
+    assert_eq!(
+        VideoProfile::from(hello.select_profile(only_h264).unwrap()),
+        H264_FALLBACK
+    );
+    assert!(hello.select_profile(|p| p.codec == Codec::Av1).is_err());
     let caps = hello.inputs.intersection(InputCapabilities::WINDOWS);
     assert_eq!(caps.max_contacts, 5);
     assert!(!caps.allows(&ViewerEvent::SendCtrlAltDel));
@@ -49,7 +62,7 @@ fn offer_intersection_and_record_boundaries() {
         (0..6).map(|id| contact(id, TouchPhase::Move)).collect()
     )));
     hello.strict_codec = true;
-    assert!(hello.select_codec(&[Codec::H264]).is_err());
+    assert!(hello.select_profile(only_h264).is_err());
     for version in [0, 1, 2, 4, u16::MAX] {
         hello.version = version;
         assert!(ClientHello::decode(&serde_json::to_vec(&hello).unwrap()).is_err());
@@ -289,7 +302,8 @@ impl DesktopStreamHost for RecordingHost {
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let codec = session.select_codec(&[Codec::H264])?;
+            let settings = session.select_profile(|p| p == H264_FALLBACK)?;
+            let capture = VerifiedCapture::fixture(settings.codec, 1920, 1080, None);
             session.set_input_capabilities(InputCapabilities::WINDOWS);
             let (tx, rx) = mpsc::channel(2);
             let keyframe = session.keyframe_request();
@@ -312,8 +326,10 @@ impl DesktopStreamHost for RecordingHost {
                 tx.closed().await;
             };
             tokio::select! {
-                _=producer=>Ok(()),
-                result=session.serve_capture(VerifiedCapture::fixture(codec,1920,1080,None),rx,None,|ev|self.0.send(ev).map_err(io::Error::other))=>result,
+                _ = producer => Ok(()),
+                result = session.serve_capture(capture, rx, None, |ev| {
+                    self.0.send(ev).map_err(io::Error::other)
+                }) => result,
             }
         })
     }
@@ -329,6 +345,7 @@ async fn lease_timeout_reset_and_revocation_release_the_local_owner() {
     let hello = offer();
     let caps = ViewerCapabilities {
         codecs: hello.codecs,
+        profiles: hello.profiles,
         strict_codec: false,
         inputs: hello.inputs,
         opus_48k_stereo: true,
@@ -339,6 +356,8 @@ async fn lease_timeout_reset_and_revocation_release_the_local_owner() {
         .await
         .unwrap();
     assert_eq!(live.codec(), Codec::H264);
+    assert_eq!(live.ready().resolution_cap, H264_FALLBACK.resolution_cap);
+    assert_eq!(live.ready().target_fps, H264_FALLBACK.target_fps);
     assert_eq!(live.ready().inputs.max_contacts, 5);
     let (video, input) = live.parts();
     let frame = video.next().await.unwrap();

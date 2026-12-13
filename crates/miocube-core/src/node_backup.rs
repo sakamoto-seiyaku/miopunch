@@ -9,17 +9,17 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    client_invitation::{BootstrapContact, ClientInvitation},
+    client_invitation::{ClientInvitation, validate_relays},
     credential_custody::CustodyJournal,
     device_name::DeviceNaming,
-    device_operation::OperationJournal,
+    device_operation::PortableHistory,
     encrypted_envelope,
     management_auth::NetworkAnchor,
     service_policy::GuestInvitation,
     service_protocol::{ManagementRecords, ServiceBundle},
 };
 
-const PURPOSE: &str = "miocube.node_backup.v1";
+const PURPOSE: &str = "miocube.node_backup.v2";
 const MAX_PLAINTEXT_LEN: usize = 80 * 1024 * 1024;
 /// Bound native and browser input before parsing the encrypted JSON.
 pub const MAX_NODE_BACKUP_FILE_LEN: usize =
@@ -60,13 +60,63 @@ pub enum SourceRuntime {
     Browser,
 }
 
+/// All effective relay grants, not an invitation hint. Platform-only grants
+/// and purpose-specific denials remain in the corresponding configuration.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableContact {
+    pub relays: Vec<String>,
+}
+
+impl PortableContact {
+    pub fn validate(&self) -> io::Result<()> {
+        validate_relays(&self.relays)
+    }
+
+    pub fn for_target(&self, max_relays: usize) -> io::Result<&[String]> {
+        self.validate()?;
+        if self.relays.len() > max_relays {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "target relay capacity exceeded",
+            ));
+        }
+        Ok(&self.relays)
+    }
+}
+
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableTransport {
+    pub business_channel: crate::forwarding::ChannelPolicy,
+    pub congestion_control: Option<iroh::endpoint::CongestionControl>,
+}
+
+impl PortableTransport {
+    /// Apply only explicit target overrides. None on the source means use
+    /// the target runtime default, never the older platform snapshot.
+    pub fn resolve(
+        &self,
+        channel: Option<crate::forwarding::ChannelPolicy>,
+        controller: Option<iroh::endpoint::CongestionControl>,
+    ) -> io::Result<Self> {
+        let business_channel = channel.unwrap_or_else(|| self.business_channel.clone());
+        business_channel.validate()?;
+        Ok(Self {
+            business_channel,
+            congestion_control: controller.or(self.congestion_control),
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PortableSettings {
     #[serde(default)]
     pub source: SourceRuntime,
     pub native: Option<serde_json::Value>,
     pub browser: Option<serde_json::Value>,
-    pub contact: BootstrapContact,
+    pub contact: PortableContact,
+    pub transport: PortableTransport,
     pub path_selection: crate::path_selection::PathSelectionPolicy,
     pub maintenance: serde_json::Value,
 }
@@ -77,8 +127,8 @@ pub struct PortableSettings {
 pub struct PortableNode {
     pub key: [u8; 32],
     pub network: NetworkAnchor,
-    pub records: ManagementRecords,
-    #[serde(default)]
+    pub history: PortableHistory,
+    #[serde(with = "crate::management_record::stored_records")]
     pub pending_records: ManagementRecords,
     pub authorization: Option<Hash>,
     pub generation: u64,
@@ -91,7 +141,6 @@ pub struct PortableNode {
     pub complete_invitation: Option<ClientInvitation>,
     pub services: Vec<Vec<u8>>,
     pub guest: Option<GuestInvitation>,
-    pub operations: OperationJournal,
     pub custody: CustodyJournal,
     #[serde(default)]
     pub recovery: Option<crate::management_recovery_wire::RecoveryIntent>,
@@ -122,8 +171,15 @@ impl PortableNode {
         SigningKey::from_bytes(&self.key).verifying_key()
     }
     pub fn verify(&self) -> io::Result<()> {
-        let (auth, _) = ServiceBundle::verify_parts(self.network, &self.records, &self.services)?;
-        if self.records.first().map(|(h, _)| Hash::digest(h)) != Some(self.network.genesis)
+        self.verify_for_restore().map(drop)
+    }
+
+    /// Hand this view and history.records to apply_verified_history together.
+    /// Only pending_records belongs in the bounded missing-dependency queue.
+    fn verify_for_restore(&self) -> io::Result<crate::management_auth::ManagementAuth> {
+        let (auth, _) =
+            ServiceBundle::verify_parts(self.network, &self.history.records, &self.services)?;
+        if self.history.records.first().map(|(h, _)| Hash::digest(h)) != Some(self.network.genesis)
             || self.generation > self.native_rotation.high_water
             || self
                 .native_rotation
@@ -138,7 +194,9 @@ impl PortableNode {
         {
             return Err(invalid());
         }
-        if self.pending_records.len() > crate::management_record::MAX_PAGE_RECORDS {
+        if crate::management_record::history_page(&self.pending_records)?.len()
+            != self.pending_records.len()
+        {
             return Err(invalid());
         }
         if !self.device_naming.names.is_valid() {
@@ -148,7 +206,7 @@ impl PortableNode {
             crate::management_auth::decode_complete(header, body.as_deref(), self.network)
                 .map_err(io::Error::other)?;
         }
-        self.operations.verify(self.network)?;
+        self.history.operations.verify(self.network)?;
         self.custody.verify(self.network)?;
         self.admission.verify_history(self.identity(), &auth)?;
         self.native_rotation.verify_cryptographic(self.network)?;
@@ -157,7 +215,7 @@ impl PortableNode {
         }
         let mut recovery_ids = std::collections::BTreeSet::new();
         for proof in &self.recoveries {
-            proof.verify(self.network, &self.records)?;
+            proof.verify(self.network, &self.history.records)?;
             if !recovery_ids.insert((proof.target, proof.attempt)) {
                 return Err(invalid());
             }
@@ -170,6 +228,7 @@ impl PortableNode {
             )?;
         }
         self.settings.contact.validate()?;
+        self.settings.transport.business_channel.validate()?;
         if let Some(invitation) = &self.complete_invitation {
             let _encoded = Zeroizing::new(invitation.encode()?);
             let material = invitation.material_bytes()?;
@@ -191,7 +250,7 @@ impl PortableNode {
         {
             return Err(invalid());
         }
-        Ok(())
+        Ok(auth)
     }
 }
 
@@ -208,15 +267,19 @@ struct BackupPayload<N> {
 
 impl NodeBackup {
     pub fn verify(&self) -> io::Result<()> {
+        self.verify_for_restore().map(drop)
+    }
+
+    fn verify_for_restore(&self) -> io::Result<crate::management_auth::ManagementAuth> {
         self.package.verify()?;
-        self.node.verify()?;
         if self.package.identity != self.node.identity()
             || self.package.network != self.node.network
         {
             return Err(invalid());
         }
-        Ok(())
+        self.node.verify_for_restore()
     }
+
     pub fn export_encrypted(&self, passphrase: &str) -> io::Result<String> {
         encrypted_envelope::validate_passphrase(passphrase)?;
         self.verify()?;
@@ -231,22 +294,51 @@ impl NodeBackup {
         )
     }
     pub fn import_encrypted(text: &str, passphrase: &str) -> io::Result<Self> {
+        Self::import_for_restore(text, passphrase).map(|(backup, _)| backup)
+    }
+
+    /// The view belongs to the exact ordered history in this backup. Pass
+    /// both to the same staging transaction before ingesting pending records.
+    pub fn import_for_restore(
+        text: &str,
+        passphrase: &str,
+    ) -> io::Result<(Self, crate::management_auth::ManagementAuth)> {
         let plaintext = encrypted_envelope::open(PURPOSE, passphrase, text, MAX_PLAINTEXT_LEN)?;
         let BackupPayload { package, node } = serde_json::from_slice(&plaintext)?;
         let backup = Self { package, node };
-        backup.verify()?;
-        Ok(backup)
+        let auth = backup.verify_for_restore()?;
+        Ok((backup, auth))
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplacementReceipt {
     pub package: ReplacementPackage,
     pub destination: [u8; 16],
     pub qualified_heads: Vec<Hash>,
     pub signature: Vec<u8>,
 }
+/// The marker must be durable before any deletion, including on retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retirement {
+    PublishThenClean,
+    ResumeCleanup,
+}
+
 impl ReplacementReceipt {
+    pub fn retirement(
+        &self,
+        paused: &ReplacementPackage,
+        prior: Option<&Self>,
+    ) -> io::Result<Retirement> {
+        self.verify(paused)?;
+        match prior {
+            None => Ok(Retirement::PublishThenClean),
+            Some(saved) if saved == self => Ok(Retirement::ResumeCleanup),
+            Some(_) => Err(invalid()),
+        }
+    }
+
     pub fn sign(
         package: ReplacementPackage,
         destination: [u8; 16],
@@ -302,6 +394,20 @@ impl RestoredNode {
             receipt: None,
         }
     }
+    pub fn qualified_receipt(
+        &self,
+        identity: VerifyingKey,
+        network: NetworkAnchor,
+    ) -> io::Result<&ReplacementReceipt> {
+        self.verify(identity, network)?;
+        self.receipt.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "replacement awaiting qualification",
+            )
+        })
+    }
+
     pub fn verify(&self, identity: VerifyingKey, network: NetworkAnchor) -> io::Result<()> {
         self.package.verify()?;
         if self.package.identity != identity || self.package.network != network {
@@ -355,6 +461,10 @@ mod tests {
     use p2panda_core::Header;
 
     fn sample_backup() -> NodeBackup {
+        sample_with_root().0
+    }
+
+    fn sample_with_root() -> (NodeBackup, SigningKey) {
         let root = SigningKey::generate();
         let member = SigningKey::generate();
         let create = Header::<ManagementExtension>::builder()
@@ -435,15 +545,14 @@ mod tests {
                 generation: 1,
                 bytes: secret.saved_bytes().to_vec(),
             }],
-            pending_receipts: vec![PendingAdmissionReceipt {
-                receipt: receipt.encode().to_vec(),
-                contact,
-            }],
         };
         let node = PortableNode {
             key: *member.as_bytes(),
             network,
-            records: vec![(create, None)],
+            history: PortableHistory {
+                records: vec![(create, None)],
+                ..Default::default()
+            },
             pending_records: Vec::new(),
             authorization: Some(network.genesis),
             generation: 1,
@@ -455,25 +564,34 @@ mod tests {
             complete_invitation: None,
             services: Vec::new(),
             guest: None,
-            operations: OperationJournal::default(),
             custody: CustodyJournal::default(),
             recovery: None,
             recoveries: Vec::new(),
-            admission: AdmissionLedger::default(),
+            admission: AdmissionLedger {
+                pending_receipts: vec![PendingAdmissionReceipt {
+                    receipt: receipt.encode().to_vec(),
+                    contact,
+                }],
+                ..Default::default()
+            },
             native_rotation,
             settings: PortableSettings {
                 source: SourceRuntime::Native,
                 native: None,
                 browser: None,
-                contact: BootstrapContact::default(),
+                contact: PortableContact::default(),
+                transport: PortableTransport::default(),
                 path_selection: crate::path_selection::PathSelectionPolicy::default(),
                 maintenance: serde_json::Value::Null,
             },
         };
-        NodeBackup {
-            package: ReplacementPackage::new(member.verifying_key(), network),
-            node,
-        }
+        (
+            NodeBackup {
+                package: ReplacementPackage::new(member.verifying_key(), network),
+                node,
+            },
+            root,
+        )
     }
 
     fn tamper_signed(raw: &[u8]) -> Vec<u8> {
@@ -484,14 +602,47 @@ mod tests {
 
     #[test]
     fn node_backup_encrypted_roundtrip_rejects_plaintext() {
-        let backup = sample_backup();
+        let mut backup = sample_backup();
+        let settings = &mut backup.node.settings;
+        settings.contact.relays = (20001..=20017)
+            .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect();
+        settings.transport.business_channel.recovery_ms = 1500;
+        settings.transport.congestion_control = Some(iroh::endpoint::CongestionControl::Cubic);
+        assert!(
+            crate::client_invitation::BootstrapContact {
+                relays: settings.contact.relays.clone()
+            }
+            .validate()
+            .is_err()
+        );
         let passphrase = "test backup passphrase";
         assert!(backup.export_encrypted("").is_err());
         let encoded = backup.export_encrypted(passphrase).unwrap();
-        let restored = NodeBackup::import_encrypted(&encoded, passphrase).unwrap();
+        let (restored, auth) = NodeBackup::import_for_restore(&encoded, passphrase).unwrap();
+        assert_eq!(auth.headers()[0], restored.node.history.records[0].0);
         assert_eq!(restored.package, backup.package);
         assert_eq!(restored.node.key, backup.node.key);
         assert_eq!(restored.node.generation, 1);
+        let settings = &restored.node.settings;
+        assert_eq!(settings.contact.for_target(17).unwrap().len(), 17);
+        assert!(settings.contact.for_target(16).is_err());
+        let transport = settings.transport.resolve(None, None).unwrap();
+        assert_eq!(transport.business_channel.recovery_ms, 1500);
+        assert_eq!(
+            transport.congestion_control,
+            Some(iroh::endpoint::CongestionControl::Cubic)
+        );
+        assert_eq!(
+            settings
+                .transport
+                .resolve(Some(Default::default()), None)
+                .unwrap()
+                .business_channel
+                .recovery_ms,
+            60_000
+        );
+        assert_eq!(restored.node.admission.pending_receipts.len(), 1);
         assert_eq!(restored.node.native_rotation.high_water, 2);
         let mut payload = serde_json::to_value(&restored.node).unwrap();
         payload.as_object_mut().unwrap().remove("native_rotation");
@@ -504,6 +655,160 @@ mod tests {
             .unwrap(),
         );
         assert!(NodeBackup::import_encrypted(&plain, passphrase).is_err());
+    }
+
+    #[test]
+    fn ordered_backup_history_does_not_consume_missing_record_slots() {
+        let (mut backup, root) = sample_with_root();
+        let mut previous = backup.package.network.genesis;
+        for index in 1..4098u128 {
+            let header = Header::<ManagementExtension>::builder()
+                .build(
+                    &root,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: index.to_be_bytes(),
+                        group: GroupsExtensionArgs {
+                            group_id: root.verifying_key(),
+                            dependencies: vec![previous],
+                            action: GroupAction::Promote {
+                                member: GroupMember::Individual(backup.package.identity),
+                                access: Access::manage(),
+                            },
+                        },
+                    },
+                )
+                .encode();
+            previous = Hash::digest(&header);
+            backup.node.history.records.push((header, None));
+        }
+        let passphrase = "ordered history backup";
+        let encrypted = backup.export_encrypted(passphrase).unwrap();
+        let (restored, auth) = NodeBackup::import_for_restore(&encrypted, passphrase).unwrap();
+        assert_eq!(auth.headers().len(), 4098);
+        assert_eq!(auth.tips(), vec![previous]);
+        assert_eq!(restored.node.history.records, backup.node.history.records);
+        assert!(restored.node.pending_records.is_empty());
+        // Remove the first promotion, leaving the rest dependent on the gap.
+        backup.node.pending_records = backup.node.history.records.split_off(2);
+        let missing = backup.node.history.records.pop().unwrap();
+        let mut header = Header::<ManagementExtension>::decode(&missing.0)
+            .unwrap()
+            .extensions;
+        header.log_id = 4098u128.to_be_bytes();
+        header.group.dependencies = vec![previous];
+        backup
+            .node
+            .pending_records
+            .push((Header::builder().build(&root, header).encode(), None));
+        assert_eq!(backup.node.pending_records.len(), 4097);
+        assert!(backup.verify().is_err());
+    }
+
+    #[test]
+    fn large_receipt_prefix_is_stored_once_in_encrypted_backup() {
+        use crate::{
+            device_operation::{DeviceAction, DeviceOperation},
+            management_action::ManagementAction,
+            management_auth::fixtures,
+        };
+        let (mut backup, root) = sample_with_root();
+        let admin = SigningKey::from_bytes(&backup.node.key);
+        let anchor = backup.node.network;
+        let mut auth = backup.verify_for_restore().unwrap();
+        let history = &mut backup.node.history;
+        let mut targets = Vec::new();
+        for index in 0..3 {
+            let member = SigningKey::generate().verifying_key();
+            let body = vec![index; 6 * 1024 * 1024];
+            let record = fixtures::author(
+                &auth,
+                &admin,
+                ManagementAction::AddMember(member),
+                None,
+                [index; 16],
+                Some(&body),
+            );
+            auth.accept_record(record.header(), record.body()).unwrap();
+            history.records.push(record.into_parts());
+            targets.push(member);
+        }
+        for target in targets.into_iter().take(2) {
+            let operation = DeviceOperation::propose(
+                anchor,
+                &auth,
+                admin.verifying_key(),
+                DeviceAction::AppointAdministrator,
+                target,
+            )
+            .unwrap();
+            let approval = operation.approve(anchor, &auth, &root).unwrap();
+            auth.accept(&approval.record).unwrap();
+            history.records.push((approval.record.clone(), None));
+            history.operations.retain(operation).unwrap();
+            history
+                .operations
+                .approve(approval, history.records.clone())
+                .unwrap();
+        }
+        let passphrase = "shared evidence backup";
+        let encrypted = backup.export_encrypted(passphrase).unwrap();
+        let restored = NodeBackup::import_encrypted(&encrypted, passphrase).unwrap();
+        for entry in &backup.node.history.operations.entries {
+            let original = restored
+                .node
+                .history
+                .operations
+                .get(entry.operation.id)
+                .unwrap();
+            assert_eq!(original.approval, entry.approval);
+            assert_eq!(original.receipt_history(), entry.receipt_history());
+        }
+    }
+
+    #[test]
+    fn only_a_matching_qualified_receipt_resumes_cleanup() {
+        let backup = sample_backup();
+        let package = backup.package;
+        let mut target = RestoredNode::new(package.clone());
+        assert_eq!(
+            target
+                .qualified_receipt(package.identity, package.network)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let key = SigningKey::from_bytes(&backup.node.key);
+        let sign = |destination| {
+            ReplacementReceipt::sign(
+                package.clone(),
+                destination,
+                vec![package.network.genesis],
+                &key,
+            )
+            .unwrap()
+        };
+        target.receipt = Some(sign(target.destination));
+        let receipt = target
+            .qualified_receipt(package.identity, package.network)
+            .unwrap();
+        assert_eq!(
+            receipt.retirement(&package, None).unwrap(),
+            Retirement::PublishThenClean
+        );
+        assert_eq!(
+            receipt.retirement(&package, Some(receipt)).unwrap(),
+            Retirement::ResumeCleanup
+        );
+        assert!(receipt.retirement(&package, Some(&sign([0; 16]))).is_err());
+        assert!(
+            receipt
+                .retirement(
+                    &ReplacementPackage::new(package.identity, package.network),
+                    None
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -559,7 +864,7 @@ mod tests {
         assert_rejected(orphan_material);
 
         let mut bad_receipt = valid.clone();
-        bad_receipt.node.native_rotation.pending_receipts[0].receipt[0] ^= 0xff;
+        bad_receipt.node.admission.pending_receipts[0].receipt[0] ^= 0xff;
         assert_rejected(bad_receipt);
     }
 }

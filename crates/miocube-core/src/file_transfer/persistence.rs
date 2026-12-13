@@ -29,6 +29,8 @@ pub struct SendCheckpoint {
     pub bytes: u64,
     pub resumed: u64,
     pub commit_possible: bool,
+    #[serde(default)]
+    pub restart_required: bool,
 }
 
 /// Sender history has no authority to open a source or a saved destination.
@@ -127,7 +129,45 @@ pub enum Record<Source, Partial, Saved> {
     },
 }
 
+/// Owned handoff for a private regular file. Persist this with the export
+/// attempt before allowing the Saved record to be evicted, even before reserve.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReceivedFile<F> {
+    pub identity: Identity,
+    pub receipt: FileReceipt,
+    pub location: F,
+}
+
 impl<S, P, F> Record<S, P, F> {
+    pub fn received_file(&self) -> Option<ReceivedFile<F>>
+    where
+        F: Clone,
+    {
+        match self {
+            Self::Saved {
+                identity,
+                receipt,
+                location,
+            } if identity.offer.tree_entries.is_none() => Some(ReceivedFile {
+                identity: identity.clone(),
+                receipt: receipt.clone(),
+                location: location.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Keep a private Saved record pinned until the independent export journal
+    /// owns its source or terminal result. Other platforms use evictable().
+    pub fn evictable_after_export(&self, accounted: impl FnOnce(&Identity) -> bool) -> bool {
+        match self {
+            Self::Saved { identity, .. } if identity.offer.tree_entries.is_none() => {
+                accounted(identity)
+            }
+            _ => self.evictable(),
+        }
+    }
+
     pub fn evictable(&self) -> bool {
         matches!(self, Self::Saved { .. } | Self::Sent(_))
     }
@@ -155,7 +195,8 @@ impl<S, P, F> Record<S, P, F> {
         match self {
             Self::Send { checkpoint, .. }
                 if checkpoint.resumed <= checkpoint.bytes
-                    && checkpoint.bytes <= identity.offer.size =>
+                    && checkpoint.bytes <= identity.offer.size
+                    && !(checkpoint.restart_required && checkpoint.commit_possible) =>
             {
                 Ok(())
             }

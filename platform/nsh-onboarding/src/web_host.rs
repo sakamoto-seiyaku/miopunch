@@ -46,6 +46,50 @@ fn press(label: &str, p: UiPalette, run: impl Fn() + 'static) -> ButtonElement {
     action_button(label, ButtonVariant::Secondary, true, run, p)
 }
 
+// Drafts live outside the dynamic service panels. A receipt names an edit,
+// never its contents (even editing away and back produces a new version).
+#[derive(Clone, Default, PartialEq)]
+struct LineDraft {
+    edit: usize,
+    text: String,
+}
+
+impl LineDraft {
+    fn new(text: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        Self {
+            edit: NEXT.fetch_add(1, Ordering::Relaxed),
+            text: text.into(),
+        }
+    }
+}
+
+fn exchange_result(replies: &Value, peer: &str, protocol: &str) -> String {
+    let Some(row) = rows(replies)
+        .iter()
+        .find(|row| row["peer"] == peer && row["protocol"] == protocol)
+    else {
+        return String::new();
+    };
+    let target = string(&row["target"]);
+    match string(&row["state"]) {
+        "pending" => format!("{target} · 正在等待回复…"),
+        "error" => format!("{target} · {}", string(&row["error"])),
+        "received" => {
+            let bytes = &row["bytes"];
+            let preview = if row["truncated"] == true {
+                "（仅预览前 4096 字节）"
+            } else {
+                ""
+            };
+            let text = string(&row["text"]);
+            format!("{target} · 收到 {bytes} 字节{preview}\n{text}")
+        }
+        _ => String::new(),
+    }
+}
+
 impl Ui {
     pub(super) fn screen_region(self) -> AnyElement {
         let p = UiPalette::light();
@@ -143,7 +187,9 @@ impl Ui {
                     self.send(Action::Web("rejoin", json!(link.get_untracked().trim())));
                     link.set(String::new());
                 })),
-            Stage::GuestEnded => section("来宾授权已结束或过期", p),
+            Stage::GuestEnded => stack().child(dynamic(move || {
+                self.state.with(|s| self.guest_departure(&s.web, p))
+            })),
             Stage::Down => section("无法打开浏览器节点", p)
                 .child(note(
                     "请使用 HTTPS 或 localhost，允许站点存储，并关闭占用此身份的其他页面。",
@@ -154,6 +200,44 @@ impl Ui {
                 .child(note("请核实此设备的授权状态，勿清除站点数据。", p)),
         };
         body.child(panel)
+    }
+
+    fn guest_departure(self, web: &Value, p: UiPalette) -> View {
+        if web["guest_expired"] == true {
+            return section("来宾授权已到期", p);
+        }
+        let receipt = &web["departure"];
+        let mut panel = section("来宾访问已结束", p);
+        if receipt["ended_locally"] != true {
+            return panel;
+        }
+        let mut pending = false;
+        for row in rows(&receipt["delivery"]) {
+            let role = match string(&row["target"]) {
+                "issuer" => "签发设备",
+                "provider" => "提供设备",
+                "issuer_and_provider" => "签发与提供设备",
+                _ => continue,
+            };
+            let status = if row["saved"] == true {
+                "已确认保存"
+            } else {
+                pending = true;
+                "尚未确认保存"
+            };
+            panel = panel
+                .child(text(format!("{role} · {status}")))
+                .child(note(grouped_node_id(string(&row["node"])), p));
+        }
+        if pending {
+            panel = panel.child(button_row().child(self.command(
+                "重新送达退出决定",
+                "endGuest",
+                receipt["record"].clone(),
+                p,
+            )));
+        }
+        panel
     }
 
     fn recovery(self, export: bool, p: UiPalette) -> View {
@@ -196,6 +280,7 @@ impl Ui {
         let mut actions = button_row();
         if export {
             panel = panel.child(field("导出时再次输入口令", confirm));
+            panel = panel.child(note("请求下载后，请先在设备上找到文件，再确认已保存。", p));
             actions = actions.child(press("导出加密恢复卡", p, move || submit("export")));
         }
         panel = panel.child(actions.child(press("选择文件并核验", p, move || submit("inspect"))));
@@ -216,6 +301,17 @@ impl Ui {
 
     pub(super) fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
         // Keep typing, focus and scroll independent of transfer/terminal traffic.
+        let web = computed(move || self.state.with(|s| s.web.clone()));
+        let panels = computed(move || {
+            let mut web = web.get();
+            if web["terminal"].get("accepted").is_some() {
+                std::sync::Arc::make_mut(&mut web)["terminal"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("accepted");
+            }
+            web
+        });
         let model = computed(move || {
             self.state.with(|s| Snapshot {
                 scope: s.scope,
@@ -226,7 +322,7 @@ impl Ui {
                 devices: s.devices.clone(),
                 requests: s.requests.clone(),
                 display_name: s.display_name.clone(),
-                web: s.web.clone(),
+                web: panels.get(),
                 ..Default::default()
             })
         });
@@ -236,11 +332,31 @@ impl Ui {
             Route::Device(_) => "设备详情",
             _ => "设备",
         };
+        let draft = signal(LineDraft::new(""));
+        let receipt = computed(move || {
+            self.state.with(|s| {
+                let terminal = &s.web["terminal"];
+                (
+                    terminal["attachment"].as_u64(),
+                    terminal["accepted"].as_u64(),
+                )
+            })
+        });
+        let attachment = signal(None::<u64>);
+        effect(move || {
+            let (current, accepted) = receipt.get();
+            if current != attachment.get_untracked()
+                || draft.with_untracked(|line| accepted == Some(line.edit as u64))
+            {
+                attachment.set(current);
+                draft.set(LineDraft::new(""));
+            }
+        });
         let body = dynamic(move || {
             model.with(|s| match &route {
                 Route::Network => self.web_network(s, p),
                 Route::Settings => self.web_settings(s, p),
-                Route::Device(id) => self.device(s, id, p),
+                Route::Device(id) => self.device(s, id, draft, p),
                 _ => self.device_list(s, p),
             })
         });
@@ -385,23 +501,25 @@ impl Ui {
             "complete" => "已发送",
             "cancelled" => "已取消",
             "failed" | "not_sent" => "传输失败",
-            "paused" | "interrupted" | "result_unconfirmed" => {
-                if !receive && status == "paused" && task["error"] != "restart_required" {
-                    controls =
-                        controls.child(self.command("重选文件续传", "resume", id.clone(), p));
-                }
-                "传输中断或结果待确认"
-            }
+            "paused" | "interrupted" | "result_unconfirmed" => "传输中断或结果待确认",
+            "cancelling" => "正在取消",
             _ => {
                 controls = controls.child(self.command("取消", "cancel", id.clone(), p));
                 "传输中"
             }
         };
-        if !receive
-            && task["can_check_saved"] == true
-            && matches!(status, "paused" | "result_unconfirmed")
-        {
-            controls = controls.child(self.command("核对结果", "check", id.clone(), p));
+        for action in rows(&task["retained_actions"]) {
+            let (label, command) = match string(action) {
+                "resume" => ("重选文件续传", "resume"),
+                "check_saved" => ("核对结果", "check"),
+                "clear_partial" => ("清理半文件", "clearPartial"),
+                "abandon" if matches!(status, "paused" | "result_unconfirmed") => {
+                    ("放弃发送", "abandon")
+                }
+                "abandon" => ("移除记录", "abandon"),
+                _ => continue,
+            };
+            controls = controls.child(self.command(label, command, id.clone(), p));
         }
         let reason = match string(&task["error"]) {
             "access_revoked" => Some("未授权或访问已撤销"),
@@ -427,7 +545,7 @@ impl Ui {
             .child(controls)
     }
 
-    fn device(self, s: &Snapshot, id: &str, p: UiPalette) -> View {
+    fn device(self, s: &Snapshot, id: &str, draft: Signal<LineDraft>, p: UiPalette) -> View {
         let mut body = stack().child(button_row().child(press("返回设备", p, move || {
             self.navigate(Route::Devices)
         })));
@@ -484,7 +602,7 @@ impl Ui {
                     "files" => {
                         button_row().child(self.command("选择文件并发送", "send", json!(id), p))
                     }
-                    "terminal" => self.terminal(s, peer, p),
+                    "terminal" => self.terminal(s, peer, draft, p),
                     "web" => {
                         let url = signal(String::new());
                         stack()
@@ -507,7 +625,7 @@ impl Ui {
         body
     }
 
-    fn terminal(self, s: &Snapshot, peer: String, p: UiPalette) -> View {
+    fn terminal(self, s: &Snapshot, peer: String, draft: Signal<LineDraft>, p: UiPalette) -> View {
         let session = &s.web["terminal"];
         let line = signal(String::new());
         if session.is_null() {
@@ -528,6 +646,7 @@ impl Ui {
                 p,
             ));
         }
+        let attachment = session["attachment"].clone();
         let detach = self.command("分离", "detach", json!(peer), p);
         stack()
             .child(note(
@@ -540,15 +659,33 @@ impl Ui {
             .child(scroll().h(px(240.0)).child(text(move || {
                 self.state.with(|s| s.terminal_output.to_string())
             })))
-            .child(text_field("输入一行", "发送时自动回车", line, p))
+            .child(
+                input()
+                    .label("输入一行")
+                    .placeholder("发送时自动回车")
+                    .w_full()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .bg(p.bg_card)
+                    .text_color(p.text_1)
+                    .focus(|style| style.border_color(p.accent))
+                    .value(move || draft.with(|line| line.text.clone()))
+                    .on_change(move |text: &str| draft.set(LineDraft::new(text))),
+            )
             .child(
                 button_row()
                     .child(press("发送", p, move || {
+                        let line = draft.get_untracked();
                         self.send(Action::Web(
                             "input",
-                            json!({"peer":peer,"line":line.get_untracked()}),
+                            json!({
+                                "peer":peer, "attachment":attachment,
+                                "line":line.text, "edit":line.edit
+                            }),
                         ));
-                        line.set(String::new());
                     }))
                     .child(detach),
             )
@@ -564,29 +701,28 @@ impl Ui {
             "udp"
         };
         let output_peer = peer.clone();
-        stack()
-            .child(text_field("目标地址", "主机:端口", target, p))
-            .child(text_field("请求文本", "最多 4096 字节", payload, p))
-            .child(text_field("响应字节数", "1–4096", size, p))
-            .child(button_row().child(press("发送一次", p, move || {
-                self.send(Action::Web(
-                    "forward",
-                    json!({
-                        "peer":peer, "protocol":protocol, "target":target.get_untracked(),
-                        "input":payload.get_untracked(), "size":size.get_untracked()
-                    }),
-                ))
-            })))
-            .child(text(move || {
-                self.state.with(|s| {
-                    let reply = &s.web_forward;
-                    if reply["peer"] == output_peer && reply["protocol"] == protocol {
-                        string(&reply["text"]).to_owned()
-                    } else {
-                        String::new()
-                    }
-                })
-            }))
+        let mut form = stack()
+            .child(text_field("目标地址", "127.0.0.1:8080", target, p))
+            .child(text_field("请求文本", "最多 4096 字节", payload, p));
+        if protocol == "tcp" {
+            form = form.child(text_field("响应字节数", "0–4096", size, p));
+        } else {
+            form = form.child(note("接收一个完整数据报，最多预览 4096 字节。", p));
+        }
+        form.child(button_row().child(press("发送一次", p, move || {
+            let mut request = json!({
+                "peer":peer, "protocol":protocol, "target":target.get_untracked().trim(),
+                "input":payload.get_untracked()
+            });
+            if protocol == "tcp" {
+                request["size"] = json!(size.get_untracked());
+            }
+            self.send(Action::Web("forward", request));
+        })))
+        .child(text(move || {
+            self.state
+                .with(|s| exchange_result(&s.web_forward, &output_peer, protocol))
+        }))
     }
 
     fn web_network(self, s: &Snapshot, p: UiPalette) -> View {
@@ -705,27 +841,37 @@ impl Ui {
             body = body.child(member);
         }
         for guest in rows(&s.web["services"]["guests"]) {
-            if guest["service"] != "notifications"
-                && guest["ended"] == false
-                && (s.administrator
+            if guest["service"] == "notifications"
+                || !(s.administrator
                     || guest["provider"] == s.web["id"]
                     || guest["issuer"] == s.web["id"])
             {
-                let provider = peer_label(&s.devices, string(&guest["provider"]));
-                body = body.child(
-                    section(
-                        format!("来宾邀请 · {provider} · {}", string(&guest["service"])),
-                        p,
-                    )
-                    .child(note(grouped_node_id(string(&guest["invitation"])), p))
-                    .child(button_row().child(self.command(
-                        "撤销邀请",
-                        "revoke",
-                        guest["invitation"].clone(),
-                        p,
-                    ))),
-                );
+                continue;
             }
+            let phase = match string(&guest["phase"]) {
+                "ended" => "已结束",
+                "expired" => "已到期",
+                "active" => "有效",
+                "pending" => "待兑换",
+                "inactive" => "当前不可用",
+                _ => "状态待更新",
+            };
+            let provider = peer_label(&s.devices, string(&guest["provider"]));
+            let mut panel = section(
+                format!("来宾邀请 · {provider} · {}", string(&guest["service"])),
+                p,
+            )
+            .child(note(grouped_node_id(string(&guest["invitation"])), p))
+            .child(text(phase));
+            if guest["can_revoke"] == true {
+                panel = panel.child(button_row().child(self.command(
+                    "撤销邀请",
+                    "revoke",
+                    guest["invitation"].clone(),
+                    p,
+                )));
+            }
+            body = body.child(panel);
         }
         body
     }
@@ -750,25 +896,53 @@ impl Ui {
                 p,
             ))
             .child(text(format!("目标：{}", grouped_node_id(target))));
-        if item["requires_genesis"] == true && !s.holds_genesis {
-            panel = panel.child(note("需由持有创网凭据的管理员确认。", p));
-            for d in s.devices.iter().filter(|d| d.administrator && !d.own) {
-                let args = json!({"id":id,"peer":d.id});
-                panel = panel.child(
-                    button_row()
-                        .child(note(peer_label(&s.devices, &d.id), p))
-                        .child(self.command("请求确认", "requestConfirmation", args.clone(), p))
-                        .child(self.command("取回结果", "collect", args, p)),
-                );
-            }
-            return panel;
+        if item["requires_genesis"] != true {
+            return panel.child(button_row().child(self.command(
+                "确认执行",
+                "execute",
+                id.clone(),
+                p,
+            )));
         }
-        let name = if item["requires_genesis"] == true {
-            "confirm"
-        } else {
-            "execute"
-        };
-        panel.child(button_row().child(self.command("确认执行", name, id.clone(), p)))
+        let routes = &item["confirmation_routes"];
+        if !id.is_string() || routes["operation"] != *id {
+            return panel.child(note("确认路径不可用，请刷新后重试。", p));
+        }
+        if routes["confirm_here"] == true {
+            panel = panel.child(button_row().child(self.command(
+                "在本机确认",
+                "confirm",
+                id.clone(),
+                p,
+            )));
+        }
+        if !rows(&routes["request"]).is_empty() || !rows(&routes["collect"]).is_empty() {
+            panel = panel.child(note(
+                "请选择保管创世凭证的成员设备。对方确认后，可取回本次操作的结果。",
+                p,
+            ));
+        }
+        for d in s.devices.iter().filter(|d| !d.own) {
+            let listed = |key: &str| rows(&routes[key]).iter().any(|peer| peer == d.id.as_str());
+            let request = listed("request");
+            let collect = listed("collect");
+            if !request && !collect {
+                continue;
+            }
+            let args = json!({"id":id,"peer":d.id});
+            let mut row = button_row().child(note(
+                format!("{} · {}", peer_label(&s.devices, &d.id), short_id(&d.id)),
+                p,
+            ));
+            if request {
+                row = row.child(self.command("请求确认", "requestConfirmation", args.clone(), p));
+            }
+            if collect {
+                row = row.child(self.command("取回结果", "collect", args, p));
+            }
+            panel = panel.child(row);
+        }
+        panel
     }
 
     fn acl(self, s: &Snapshot, d: &Device, p: UiPalette) -> View {
@@ -778,13 +952,23 @@ impl Ui {
                 continue;
             }
             let policy = service_row(s, "policies", &d.id, service);
+            // The complete policy list omits keys without any history.
+            // A present row must carry its revision, including explicit null.
+            let revision = if policy.is_null() {
+                &Value::Null
+            } else if let Some(revision) = policy.get("revision") {
+                revision
+            } else {
+                editor = editor.child(note(format!("{label}：请先同步服务权限。"), p));
+                continue;
+            };
             let rule = &policy["rule"];
             let change = |label: &str, peer: Option<&str>, allow| {
                 self.command(
                     label,
                     "rule",
                     json!({
-                        "provider":d.id, "service":service, "revision":policy["revision"],
+                        "provider":d.id, "service":service, "revision":revision,
                         "peer":peer, "allow":allow
                     }),
                     p,
@@ -873,6 +1057,22 @@ mod tests {
 
     thread_local! {
         pub(super) static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn replies_are_scoped_and_empty_datagrams_are_visible() {
+        let replies = json!([
+            {"peer":"p","protocol":"tcp","target":"127.0.0.1:8002","state":"error","error":"失败"},
+            {"peer":"p","protocol":"udp","target":"127.0.0.1:8001","state":"received","bytes":0,"text":""},
+            {"peer":"q","protocol":"udp","target":"127.0.0.1:8003","state":"received","bytes":4097,"text":"A","truncated":true}
+        ]);
+        assert_eq!(
+            exchange_result(&replies, "p", "tcp"),
+            "127.0.0.1:8002 · 失败"
+        );
+        assert!(exchange_result(&replies, "p", "udp").contains("收到 0 字节"));
+        assert!(exchange_result(&replies, "q", "udp").contains("4097 字节（仅预览前 4096 字节）"));
+        assert!(exchange_result(&replies, "q", "tcp").is_empty());
     }
 
     #[test]

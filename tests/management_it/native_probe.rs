@@ -74,6 +74,7 @@ async fn start_server_on(
     data_dir: &std::path::Path,
     bind_ip: Option<&str>,
 ) -> (Server, String, String) {
+    // Inherit the shard process group: kill_on_drop cannot run if libtest is killed.
     let mut child = Command::new(test_cli::executable())
         .args(["serve", mode])
         .arg(data_dir)
@@ -142,17 +143,26 @@ async fn assert_two_nodes_exchange_a_message(mode: &str) {
     let root = tempfile::tempdir().unwrap();
     let server_dir = root.path().join("server");
     let client_dir = root.path().join("client");
-    let (_server, server_id, address) = start_server(mode, &server_dir).await;
+    let (server, server_id, address) = start_server(mode, &server_dir).await;
     let result = probe_output(
         Command::new(test_cli::executable())
             .args(["send", mode])
             .arg(client_dir)
             .arg(server_id)
-            .arg(address),
+            .arg(&address),
     )
     .await;
     assert!(result.status.success(), "{:?}", result);
     assert_eq!(result.stdout, b"PONG\n");
+    let (status, stderr) = server.finish().await;
+    assert!(
+        status.success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    if mode != "tcp" {
+        std::net::UdpSocket::bind(address).expect("exited probe released its UDP listener");
+    }
 }
 
 #[tokio::test]

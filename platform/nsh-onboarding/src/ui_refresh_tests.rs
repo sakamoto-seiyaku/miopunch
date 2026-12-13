@@ -268,6 +268,7 @@ mod provider_acl {
                 local_ipv4: None,
                 local_ipv6: None,
                 local_conflict_unresolved: false,
+                local_conflicts: Default::default(),
                 peers: vec![],
                 routes: vec![],
                 local_physical_subnets: vec![],
@@ -571,7 +572,72 @@ mod provider_acl {
     }
 
     #[test]
+    fn administrator_without_custody_can_request_and_collect_from_an_ordinary_member() {
+        use miocube_types::{DigestId, NodeId};
+        use node::DeviceConfirmation;
+        const OP: DigestId = DigestId::from_bytes([7; 32]);
+        const PEER: NodeId = NodeId::from_bytes([2; 32]);
+        static SENT: Mutex<Vec<DeviceConfirmation>> = Mutex::new(Vec::new());
+        #[component]
+        fn Management() -> impl IntoElement {
+            let mut snapshot = member(true);
+            snapshot.holds_genesis = false;
+            snapshot.device_operations = Some(Arc::new(serde_json::json!({
+                "operations": [{
+                    "stage": "awaiting_confirmation",
+                    "requires_genesis": true,
+                    "operation": {"id": OP, "description": {
+                        "initiator": LOCAL, "target": LAPTOP, "action": "appoint-administrator"
+                    }},
+                    "confirmation_routes": {
+                        "operation": OP, "confirm_here": false, "request": [PEER], "collect": [PEER]
+                    }
+                }]
+            })));
+            network_v3::network_view(
+                signal(snapshot),
+                signal(NetworkTab::Members),
+                |action| {
+                    let Action::DeviceConfirmation(action) = action else {
+                        panic!("unexpected action")
+                    };
+                    SENT.lock().unwrap().push(action);
+                },
+                QR,
+                UiPalette::light(),
+            )
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<Management>());
+        let mounted = core.commit().unwrap();
+        assert_eq!(
+            find_all_press_nodes(&mounted.items, "任命为管理员").len(),
+            2
+        );
+        assert!(find_all_press_nodes(&mounted.items, "用本机凭据确认此项").is_empty());
+        for label in ["请求确认", "取回结果"] {
+            let button = find_press_node(&mounted.items, label);
+            assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        }
+        assert!(matches!(
+            SENT.lock().unwrap().as_slice(),
+            [
+                DeviceConfirmation::Request {
+                    operation: OP,
+                    peer: PEER
+                },
+                DeviceConfirmation::Collect {
+                    operation: OP,
+                    peer: PEER
+                },
+            ]
+        ));
+    }
+
+    #[test]
     fn physical_ipv6_conflict_disables_the_mounted_4via6_button() {
+        static ACTIONS: Mutex<Vec<Action>> = Mutex::new(Vec::new());
         #[component]
         fn RoutePanel() -> impl IntoElement {
             use miocube_types::virtual_network::{
@@ -612,6 +678,7 @@ mod provider_acl {
                         priority: 1,
                         label: None,
                         approval: SubnetOfferApproval::Approved,
+                        has_raw_approval: true,
                         provider_online: true,
                     }],
                     local_accepted: false,
@@ -622,10 +689,34 @@ mod provider_acl {
                     bare_ipv4_preflight: bare,
                     via6_preflight: via6,
                 });
+            let status = snapshot.virtual_network.as_mut().unwrap();
+            status.can_approve_routes = true;
+            status.local_conflict_unresolved = true;
+            status.local_conflicts.ipv4 =
+                Some(miocube_types::virtual_network::LocalVipConflict::PhysicalOverlap);
+            status.local_ipv6 = Some("fd12:3456:789a::1".into());
+            let mut conflict = status.routes[0].clone();
+            conflict.route_id = "lab".into();
+            conflict.primary_provider = None;
+            conflict.accept_mode = Some(miocube_types::virtual_network::SubnetAcceptMode::Via6);
+            conflict.blocked_reason = Some(SubnetRouteBlockReason::ApprovalConflict);
+            conflict.offers[0].route_id = Some("lab".into());
+            conflict.offers[0].approval = SubnetOfferApproval::Conflicted;
+            conflict.offers[0].offer_id = miocube_types::DigestId::from_bytes([5; 32]);
+            conflict.offers.push(SubnetOfferDto {
+                offer_id: miocube_types::DigestId::from_bytes([6; 32]),
+                provider: LAPTOP,
+                ..conflict.offers[0].clone()
+            });
+            let mut blocked = SubnetRoutePreflightDto::Available;
+            blocked.block(SubnetRouteBlockReason::ApprovalConflict, vec![]);
+            conflict.bare_ipv4_preflight = blocked.clone();
+            conflict.via6_preflight = blocked;
+            status.routes.push(conflict);
             network_v3::network_view(
                 signal(snapshot),
                 signal(NetworkTab::VirtualNetwork),
-                |_| {},
+                |action| ACTIONS.lock().unwrap().push(action),
                 QR,
                 UiPalette::light(),
             )
@@ -634,6 +725,21 @@ mod provider_acl {
         core.set_content_culling(false);
         core.mount_root(&element::Root::of::<RoutePanel>());
         let mounted = core.commit().unwrap();
+        assert!(find_all_press_nodes(&mounted.items, "重新申领无冲突地址").is_empty());
+        assert!(mounted.items.iter().any(|item| matches!(item,
+            MountItem::Text {text, ..} if text.text.contains("物理网络优先")
+        )));
+        assert!(find_all_press_nodes(&mounted.items, "批准提供者").is_empty());
+        let revoke = find_all_press_nodes(&mounted.items, "撤销批准");
+        assert_eq!(revoke.len(), 3);
+        let cancel = find_press_node(&mounted.items, "取消接受");
+        for button in [revoke[2], cancel] {
+            assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        }
+        assert!(matches!(ACTIONS.lock().unwrap().as_slice(), [
+            Action::RevokeSubnetRoute { offer_id },
+            Action::UnacceptSubnetRoute { route_id }
+        ] if *offer_id == miocube_types::DigestId::from_bytes([6;32]) && route_id == "lab"));
         let via6 = find_accessible_view(&mounted.items, "以 4via6 接受");
         assert!(mounted.items.iter().any(|item| matches!(item,
             MountItem::ViewProps {id, props, ..} if *id == via6 && props.accessibility.state.disabled
@@ -644,6 +750,51 @@ mod provider_acl {
         assert!(!mounted.items.iter().any(|item| matches!(item,
             MountItem::Text {text, ..} if text.text.contains("请使用 4via6") || text.text.contains("可使用 4via6")
         )));
+    }
+
+    #[test]
+    fn operator_refreshes_own_rules_using_the_same_provider_as_the_editor() {
+        #[component]
+        fn LocalRules() -> impl IntoElement {
+            let app = Harness::new(false);
+            {
+                let mut s = app.state.lock().unwrap();
+                s.runtime_mode = RuntimeMode::ServiceAttached {
+                    service_name: "miocube (UDS)".into(),
+                    pipe_connected: true,
+                    agent_active: false,
+                    agent_session_id: None,
+                };
+                s.service_access_tier = Some(miocube_types::host_ipc::LocalApiAccessTier::Operator);
+            }
+            let state = signal(app.snapshot());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            network_v3::network_view(
+                state,
+                signal(NetworkTab::VirtualNetwork),
+                move |action| {
+                    assert!(matches!(
+                        action,
+                        Action::RefreshVirtualNetworkAcl {
+                            provider: Some(LOCAL)
+                        }
+                    ));
+                    runtime.block_on(app.run(action)).unwrap();
+                    assert!(app.snapshot().acl_view().can_save(Some(LOCAL)).is_ok());
+                    state.set(app.snapshot());
+                },
+                QR,
+                UiPalette::light(),
+            )
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.), Points(720.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<LocalRules>());
+        let initial = core.commit().unwrap();
+        let rules = press(&mut core, find_press_node(&initial.items, "刷新规则"));
+        assert!(!find_all_press_nodes(&rules, "添加规则").is_empty());
     }
 
     #[test]
@@ -1668,7 +1819,9 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
 
 #[test]
 fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
-    use miocube_types::host_ipc::LocalApiNetcheckSummary;
+    use miocube_types::host_ipc::{
+        LocalApiNetcheckSummary, LocalApiRelayLatencyDto, RelayProbeOutcome::*,
+    };
 
     static WORKER: OnceLock<Worker> = OnceLock::new();
     static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
@@ -1708,7 +1861,22 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
                     nat_pmp: None,
                     pcp: None,
                     preferred_relay: None,
-                    relays: Vec::new(),
+                    relays: [
+                        TimedOut,
+                        TimedOut,
+                        Unreachable,
+                        Reachable { rtt_ms: 0 },
+                        NotProbed,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, probe)| LocalApiRelayLatencyDto {
+                        name: format!("relay{i}"),
+                        url: format!("https://relay{i}.example"),
+                        probe,
+                        preferred: i == 3,
+                    })
+                    .collect(),
                     captive_portal_suspected: None,
                     summary_zh: "未观测到外网连接".into(),
                     summary_code: LocalApiNetcheckSummary::Offline,
@@ -1749,6 +1917,11 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     let result = core.commit().expect("netcheck refreshed on paused gallery");
     assert!(result.items.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.starts_with("未观测到外网连接")
+    )));
+    assert!(result.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("0 ms · 最佳")
+            && text.text.contains("探测超时") && text.text.contains("不可达")
+            && text.text.ends_with("未探测")
     )));
     find_press_node(&result.items, "复制脱敏详情");
     assert!(
@@ -1972,6 +2145,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         },
     };
     let probe_result = LinkThroughputResult {
+        provenance: miocube_types::host_ipc::ThroughputProvenance::ConfirmedSummary,
         mode: LinkThroughputMode::Channel4,
         streams: 4,
         bytes: 412_000_000,
@@ -2185,6 +2359,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                         mode: LinkThroughputMode::RawTcp1,
                         streams: 1,
                         observation: None,
+                        provenance: miocube_types::host_ipc::ThroughputProvenance::NoSample,
                         stop_reason: LinkThroughputStopReason::Failed,
                         failure: Some(LinkThroughputFailure::TcpUnreachable),
                         detail: Some("直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）".into()),
@@ -2371,7 +2546,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(round2.items.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. }
-            if text.text == "测速(通道 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2） · 已手动停止"
+            if text.text == "测速(通道 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2） · 已手动停止 · 最终汇总已确认"
     )));
     assert!(
         !round2.items.iter().any(|item| {
@@ -2457,14 +2632,14 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         Action::StopThroughput(_, _)
     ));
     for expected in [
-        "测速(裸TCP 4流)已停止 · 55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
-        "测速(裸TCP 1流)失败：直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused）",
+        "测速(裸TCP 4流)已停止 · 55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线 · 最后采样 · 最终汇总未确认",
+        "测速(裸TCP 1流)失败：直连裸 TCP 端口不可达（192.0.2.10:4433: connection refused） · 无实收样本",
         "测速中(裸TCP 1流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
-        "测速(裸TCP 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线",
+        "测速(裸TCP 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线 · 最终汇总已确认",
         "测速中(通道 1流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · QUIC 会话（直连） · RTT — · 丢包 — · 拥塞 — · 切路 0 次 · 连续 PTO 0（峰值 0）",
-        "测速(通道 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2）",
+        "测速(通道 1流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · QUIC 会话（直连） · RTT 3.0 ms · 丢包 +2 · 拥塞 +1 · 切路 1 次 · 连续 PTO 0（峰值 2） · 最终汇总已确认",
         "测速中(裸TCP 4流)：55.0 MB/s (440.0 Mb/s) · 1.0s · 55.0 MB · TCP 直连基线",
-        "测速(裸TCP 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线",
+        "测速(裸TCP 4流)：82.4 MB/s (659.2 Mb/s) · 5.0s · 412.0 MB · TCP 直连基线 · 最终汇总已确认",
     ] {
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
@@ -4769,9 +4944,9 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
 
 #[cfg(feature = "host-runtime")]
 #[test]
-fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
+fn desktop_stream_failed_edit_rolls_back_without_losing_pending_audio_and_retry() {
     use miocube_native::desktop_stream::ViewerPrefsStore;
-    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
+    use miocube_types::desktop_stream::ViewerPrefs;
 
     let dir = std::env::temp_dir().join(format!(
         "miocube-viewer-audio-ui-test-{}",
@@ -4812,6 +4987,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
     *INITIAL_PREFS.lock().unwrap() = Some(store.current());
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<ViewerAudioPanel>());
     let mounted = core.commit().expect("viewer audio panel mounted");
     let sound_btn = find_press_node(&mounted.items, "声音：开");
@@ -4822,6 +4998,8 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
     assert_ne!(vol_25, vol_50);
     assert_ne!(vol_50, vol_75);
 
+    let vsync = find_press_node(&mounted.items, "垂直同步 · 已开启");
+    assert!(core.component_event(vsync, EventKind::Press, &EventPayload::None));
     assert!(core.component_event(vol_50, EventKind::Press, &EventPayload::None));
     assert!(core.component_event(sound_btn, EventKind::Press, &EventPayload::None));
     let updated = core.commit().expect("viewer audio updated");
@@ -4834,22 +5012,40 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
     let mut rx = ACTIONS.lock().unwrap();
     let rx = rx.as_mut().unwrap();
-    for expected in [
-        ViewerPrefsPatch::AudioVolumePercent(50),
-        ViewerPrefsPatch::AudioEnabled(false),
-    ] {
-        let patch = match rx.try_recv().expect("viewer audio patch").action {
-            Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
-            other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
-        };
-        assert_eq!(patch, expected);
-        store
-            .apply_patch(patch)
-            .expect("persist viewer audio patch");
-    }
+    let mut next = || match rx.try_recv().expect("viewer edit").action {
+        Action::DesktopStream(desktop_stream::Action::EditPrefs(edit)) => edit,
+        other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // A regular file in place of the profile directory prevents publication.
+    std::fs::write(&dir, b"blocked").unwrap();
+    assert!(runtime.block_on(next().save(&store)).is_err());
+    core.run_component_tasks();
+    let rolled_back = core.commit().expect("failed edit settled");
+    assert!(rolled_back.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == "垂直同步 · 已开启"
+    )));
+    assert!(!rolled_back.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == "100% · 已选" || text.text == "声音：开"
+    )));
+    std::fs::remove_file(&dir).unwrap();
+    assert!(core.component_event(vsync, EventKind::Press, &EventPayload::None));
+    let volume = runtime.block_on(next().save(&store)).unwrap();
+    assert_eq!(volume.audio_volume_percent, 50);
+    assert!(volume.audio_enabled && volume.vsync);
+    assert!(!runtime.block_on(next().save(&store)).unwrap().audio_enabled);
+    assert!(!runtime.block_on(next().save(&store)).unwrap().vsync);
+    core.run_component_tasks();
+    let settled = core.commit().expect("retry settled");
+    assert!(settled.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == "垂直同步 · 已关闭"
+    )));
     drop(store);
 
     let reloaded = ViewerPrefsStore::open(dir.clone());
+    assert!(!reloaded.current().vsync);
     assert!(!reloaded.current().audio_enabled);
     assert_eq!(reloaded.current().audio_volume_percent, 50);
     *INITIAL_PREFS.lock().unwrap() = Some(reloaded.current());
@@ -5537,7 +5733,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                     UserControlRequest::GetUiSnapshot => UserControlResponse::UiSnapshot {
                         snapshot: Box::new(ServiceUiSnapshot {
                             notifications: Default::default(),
-                            runtime,
+                            runtime: ServiceRuntimeSnapshot {
+                                run_id: Some(miocube_types::host_ipc::NodeRunId([1; 16])),
+                                ..runtime
+                            },
                             stage: ServiceNodeStage::Ready,
                             node_id: Some(if self.replaced.load(Ordering::Acquire) {
                                 "replacement-node".into()
@@ -5940,16 +6139,88 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     let _ = std::fs::remove_dir_all(temp_dir);
 }
 
+#[cfg(all(feature = "host-runtime", target_os = "linux"))]
 #[test]
-fn qr_invitation_round_trips_into_a_normalized_join_link() {
-    let link = "miocube-onboarding://invite/example";
-    let (size, pixels) = code_pixels(link).unwrap();
-    let gray: Vec<_> = pixels.chunks_exact(4).map(|rgba| rgba[0]).collect();
-    let decoded = decode_qr(size as usize, size as usize, &gray).unwrap();
-    assert_eq!(decoded, link);
-    let normalized = normalize_link(&decoded);
-    assert_eq!(normalized, "miocube://invite/example");
-    assert!(valid_link(&normalized));
+fn copied_and_scanned_invitation_decode_without_launcher_normalization() {
+    use miocube_native::{native_client::ClientInvitation, native_network::NativeNetwork};
+    static LINK: OnceLock<String> = OnceLock::new();
+    static QR: OnceLock<String> = OnceLock::new();
+
+    #[component]
+    fn Invitation() -> impl IntoElement {
+        network_v3::invitation_dialog(
+            signal(Snapshot {
+                code: LINK.get().unwrap().clone(),
+                ..Default::default()
+            }),
+            Rc::new(|_| {}),
+            QrCallbacks {
+                image: Some(|text| {
+                    let (size, pixels) = code_pixels(text).unwrap();
+                    let gray: Vec<_> = pixels.chunks_exact(4).map(|rgba| rgba[0]).collect();
+                    QR.get_or_init(|| decode_qr(size as usize, size as usize, &gray).unwrap());
+                    None
+                }),
+                decode: None,
+            },
+            signal(String::new()),
+            || {},
+            UiPalette::light(),
+        )
+    }
+
+    let dir = std::env::temp_dir().join(format!("miocube-invitation-ui-{}", std::process::id()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let invitation = runtime.block_on(async {
+        let issuer = NativeNetwork::create(dir.join("issuer")).await.unwrap();
+        let invitation = issuer.manual_invitation().unwrap();
+        issuer.close().await;
+        invitation
+    });
+    let _ = std::fs::remove_dir_all(dir);
+    let original = ClientInvitation::new(
+        invitation.encode(),
+        invitation.contact.into(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let link = LINK.get_or_init(|| original.text().unwrap());
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<Invitation>());
+    let mounted = core.commit().unwrap();
+    let copy = find_press_node(&mounted.items, "复制完整邀请链接");
+    assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
+    let result = core.commit().unwrap();
+    let copied = result
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Command {
+                command: nsh_core::Command::SetClipboard(value),
+                ..
+            } => Some(value.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    for raw in [copied, QR.get().unwrap().as_str()] {
+        assert!(raw == link.as_str() && valid_link(raw));
+        let decoded = ClientInvitation::decode(raw.as_bytes()).unwrap();
+        assert!(decoded.encode().unwrap() == original.encode().unwrap());
+    }
+}
+
+#[test]
+fn launcher_alias_is_accepted_on_input_only() {
+    assert_eq!(
+        normalize_link("miocube-onboarding://invite/example"),
+        "miocube://invite/example"
+    );
     assert!(valid_link(&normalize_link("miocube://pair/example")));
     assert!(!valid_link("https://example.com/"));
 }
@@ -6125,7 +6396,10 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
                         UserControlResponse::UiSnapshot {
                             snapshot: Box::new(ServiceUiSnapshot {
                                 notifications: Default::default(),
-                                runtime,
+                                runtime: ServiceRuntimeSnapshot {
+                                    run_id: Some(miocube_types::host_ipc::NodeRunId([2; 16])),
+                                    ..runtime
+                                },
                                 stage: ServiceNodeStage::Ready,
                                 node_id: Some("local-service-node".into()),
                                 network_anchor: None,
@@ -6370,6 +6644,7 @@ fn android_vpn_runtime_owns_running_and_reauthorization() {
             "local_ipv4": null,
             "local_ipv6": null,
             "local_conflict_unresolved": false,
+            "local_conflicts": {"ipv4":null,"ipv6":null},
             "peers": [],
             "routes": [],
             "local_physical_subnets": [],
@@ -7152,6 +7427,55 @@ mod notification_ui {
     }
 
     #[test]
+    fn receipt_survives_card_retirement_but_not_a_new_session() {
+        let mut d = drawer();
+        let request_id = Id([6; 16]);
+        let pending = || Command::Pending {
+            user_session: USER,
+            origin_device_id: KEY.0,
+            epoch: KEY.1,
+            item_id: KEY.2,
+            revision: KEY.3,
+            request_id,
+        };
+        let result = |outcome| Command::Result {
+            user_session: USER,
+            origin_device_id: KEY.0,
+            epoch: KEY.1,
+            request_id,
+            outcome,
+        };
+        d.apply(pending(), 1);
+        d.apply(result(Outcome::Unknown), 2);
+        d.apply(
+            Command::ClearScope {
+                user_session: USER,
+                origin_device_id: KEY.0,
+                epoch: KEY.1,
+            },
+            3,
+        );
+        d.apply(result(Outcome::ConfirmedRemoved), 4);
+        assert_eq!(d.len(), 0);
+        assert_eq!(d.feedback, Some(outcome_text(Outcome::Unknown)));
+
+        d.reset(Some(Counter(USER.0 + 1)));
+        for old in [
+            show(),
+            pending(),
+            result(Outcome::Dispatched),
+            Command::Navigate {
+                user_session: USER,
+                target: Target::resolve(KEY.0, true),
+            },
+        ] {
+            assert!(d.apply(old, 5).is_none());
+        }
+        assert_eq!(d.len(), 0);
+        assert_eq!(d.feedback, None);
+    }
+
+    #[test]
     fn reply_is_bound_to_one_live_action_and_not_rearmed_by_a_snapshot() {
         let reply = |text| Intent::Act {
             action_id: REPLY,
@@ -7298,6 +7622,7 @@ mod notification_ui {
                 service,
                 provider: KEY.0,
                 allowed: true,
+                expected_revision: None,
             }
         ));
         s.guest_mode = false;
@@ -7347,7 +7672,7 @@ mod notification_ui {
         let home = core.commit().unwrap().items;
         assert_primary_navigation(&home);
         let opened = press(&mut core, find_press_node(&home, "通知"));
-        for label in ["仅在这里隐藏", "静音此 App", "在来源设备清除"] {
+        for label in ["仅在这里隐藏", "按名称隐藏", "在来源设备清除"] {
             find_press_node(&opened, label);
         }
         for expected in ["Remote", "测试信箱", "午餐", "周五见", "发送"] {

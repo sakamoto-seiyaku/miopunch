@@ -63,8 +63,16 @@ pub enum SubnetAcceptMode {
 pub enum SubnetOfferApproval {
     Pending,
     Approved,
+    /// Verified decisions exist but cannot take effect together.
+    Conflicted,
     Revoked,
     Withdrawn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubnetApprovalAction {
+    Approve,
+    Revoke,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,6 +84,7 @@ pub enum SubnetRouteBlockReason {
     Via6PrefixUnavailable,
     PoolOverlap,
     PhysicalPrecedenceUnavailable,
+    ApprovalConflict,
     NotApproved,
     UnsupportedPlatform,
     Disabled,
@@ -244,7 +253,26 @@ pub struct SubnetOfferDto {
     pub priority: u16,
     pub label: Option<String>,
     pub approval: SubnetOfferApproval,
+    /// The signed frontier still holds an approval, even when ineffective.
+    pub has_raw_approval: bool,
     pub provider_online: bool,
+}
+
+impl SubnetOfferDto {
+    /// A display decision only. The signer rechecks authority and the frontier.
+    pub fn approval_action(&self, can_approve_routes: bool) -> Option<SubnetApprovalAction> {
+        use SubnetOfferApproval::*;
+
+        if !can_approve_routes {
+            None
+        } else if self.has_raw_approval {
+            Some(SubnetApprovalAction::Revoke)
+        } else if matches!(self.approval, Pending | Revoked) {
+            Some(SubnetApprovalAction::Approve)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -308,6 +336,30 @@ impl Default for OverlayProbeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalVipConflict {
+    AllocationCollision,
+    PhysicalOverlap,
+}
+
+/// Classify each family before filtering addresses for runtime availability.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalVipConflicts {
+    pub ipv4: Option<LocalVipConflict>,
+    pub ipv6: Option<LocalVipConflict>,
+}
+
+impl LocalVipConflicts {
+    pub fn any(self) -> bool {
+        self.ipv4.is_some() || self.ipv6.is_some()
+    }
+
+    pub fn needs_claim(self) -> bool {
+        [self.ipv4, self.ipv6].contains(&Some(LocalVipConflict::AllocationCollision))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VirtualNetworkStatusDto {
     pub supported: bool,
@@ -319,7 +371,9 @@ pub struct VirtualNetworkStatusDto {
     pub pool: VirtualNetworkPoolDto,
     pub local_ipv4: Option<String>,
     pub local_ipv6: Option<String>,
+    /// Aggregate warning from local_conflicts.any(), not a claim affordance.
     pub local_conflict_unresolved: bool,
+    pub local_conflicts: LocalVipConflicts,
     pub peers: Vec<PeerVirtualIpDto>,
     pub routes: Vec<SubnetRouteViewDto>,
     pub local_physical_subnets: Vec<String>,
@@ -341,6 +395,12 @@ pub struct VirtualNetworkStatusDto {
     pub can_approve_routes: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_edit_remote_acl: bool,
+}
+
+impl VirtualNetworkStatusDto {
+    pub fn can_claim_conflict_ip(&self) -> bool {
+        self.can_manage_local && self.local_conflicts.needs_claim()
+    }
 }
 
 #[cfg(test)]
@@ -436,7 +496,7 @@ mod tests {
             }],
         };
         round_trip(&acl);
-        let status = VirtualNetworkStatusDto {
+        let mut status = VirtualNetworkStatusDto {
             supported: true,
             unsupported_reason: None,
             enabled: true,
@@ -451,6 +511,7 @@ mod tests {
             local_ipv4: Some("100.64.0.1".into()),
             local_ipv6: Some("fd12:3456:789a::1".into()),
             local_conflict_unresolved: false,
+            local_conflicts: LocalVipConflicts::default(),
             peers: vec![PeerVirtualIpDto {
                 peer,
                 alias: "peer".into(),
@@ -477,6 +538,7 @@ mod tests {
                     priority: 10,
                     label: None,
                     approval: SubnetOfferApproval::Approved,
+                    has_raw_approval: true,
                     provider_online: true,
                 }],
                 local_accepted: true,
@@ -507,6 +569,33 @@ mod tests {
             can_edit_remote_acl: true,
         };
         round_trip(&status);
+        status.local_conflicts.ipv4 = Some(LocalVipConflict::PhysicalOverlap);
+        assert!(status.local_conflicts.any());
+        assert!(!status.can_claim_conflict_ip());
+        status.local_conflicts.ipv6 = Some(LocalVipConflict::AllocationCollision);
+        assert!(status.can_claim_conflict_ip());
+        status.can_manage_local = false;
+        assert!(!status.can_claim_conflict_ip());
+
+        let offer = &mut status.routes[0].offers[0];
+        offer.approval = SubnetOfferApproval::Conflicted;
+        assert_eq!(
+            offer.approval_action(true),
+            Some(SubnetApprovalAction::Revoke)
+        );
+        assert_eq!(offer.approval_action(false), None);
+        offer.approval = SubnetOfferApproval::Withdrawn;
+        assert_eq!(
+            offer.approval_action(true),
+            Some(SubnetApprovalAction::Revoke)
+        );
+        offer.has_raw_approval = false;
+        assert_eq!(offer.approval_action(true), None);
+        offer.approval = SubnetOfferApproval::Revoked;
+        assert_eq!(
+            offer.approval_action(true),
+            Some(SubnetApprovalAction::Approve)
+        );
     }
 
     #[test]
@@ -533,6 +622,7 @@ mod tests {
         check(&[
             (SubnetOfferApproval::Pending, "pending"),
             (SubnetOfferApproval::Approved, "approved"),
+            (SubnetOfferApproval::Conflicted, "conflicted"),
             (SubnetOfferApproval::Revoked, "revoked"),
             (SubnetOfferApproval::Withdrawn, "withdrawn"),
         ]);
@@ -550,6 +640,10 @@ mod tests {
                 "physical_precedence_unavailable",
             ),
             (SubnetRouteBlockReason::NotApproved, "not_approved"),
+            (
+                SubnetRouteBlockReason::ApprovalConflict,
+                "approval_conflict",
+            ),
             (
                 SubnetRouteBlockReason::UnsupportedPlatform,
                 "unsupported_platform",

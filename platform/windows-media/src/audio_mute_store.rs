@@ -120,6 +120,10 @@ pub trait MuteEndpointBackend {
     fn default_render_device_id(&mut self) -> Result<String, AudioMuteError>;
     /// Queries whether `device_id` is currently muted.
     fn is_muted(&mut self, device_id: &str) -> Result<bool, AudioMuteError>;
+    /// Subscribe to this endpoint for one acquisition. The returned guard
+    /// stays true after any external unmute, even if a mute follows. Dropping
+    /// it unsubscribes; a later acquisition must start with a fresh guard.
+    fn watch_unmute(&mut self, device_id: &str) -> Result<Box<dyn Fn() -> bool>, AudioMuteError>;
     /// Sets the mute state of `device_id`.
     fn set_muted(&mut self, device_id: &str, muted: bool) -> Result<(), AudioMuteError>;
 }
@@ -171,9 +175,11 @@ enum SpeakerState {
     /// Resolve a prior run's record before acquiring any endpoint.
     Unchecked,
     Idle,
-    /// Observe a pre-existing mute without ever taking ownership of it.
-    HostMuted(String),
-    Owned(String),
+    Watching {
+        device_id: String,
+        owned: bool,
+        unmuted: Box<dyn Fn() -> bool>,
+    },
     /// The endpoint is released. Only file deletion may be retried.
     CleanupPending,
 }
@@ -184,7 +190,8 @@ struct AcquisitionRetry {
     deadline: Instant,
 }
 
-/// Pure, crash-safe host auto-mute controller.
+/// Crash-safe host auto-mute controller. Create, reconcile and drop it on
+/// the same control thread as its endpoint subscription.
 pub struct HostAudioMuteController<B: MuteEndpointBackend> {
     backend: B,
     store: AudioMuteRestoreStore,
@@ -219,7 +226,11 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
     /// Endpoint ID currently muted by MioCube in this session, if any.
     pub fn active_device_id(&self) -> Option<&str> {
         match &self.state {
-            SpeakerState::Owned(id) => Some(id),
+            SpeakerState::Watching {
+                device_id,
+                owned: true,
+                ..
+            } => Some(device_id),
             _ => None,
         }
     }
@@ -275,8 +286,9 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         let target = match session {
             SpeakerSession::Disconnected => {
                 self.retry = None;
+                let result = self.release();
                 self.user_overridden = false;
-                return self.release();
+                return result;
             }
             SpeakerSession::Viewing { .. } if self.user_overridden => {
                 if self.has_pending_cleanup() {
@@ -299,8 +311,18 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         let mut previous = None;
         // Observe the previous endpoint before a toggle, downgrade or switch
         // can discard the evidence of a local unmute.
-        if let SpeakerState::Owned(id) | SpeakerState::HostMuted(id) = &self.state {
-            match self.backend.is_muted(id) {
+        if let SpeakerState::Watching {
+            device_id: id,
+            unmuted,
+            ..
+        } = &self.state
+        {
+            let muted = if unmuted() {
+                Ok(false)
+            } else {
+                self.backend.is_muted(id)
+            };
+            match muted {
                 Ok(false) => {
                     self.mark_user_overridden()?;
                     return Ok(MuteAction::UserOverridden);
@@ -326,6 +348,9 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
 
         // Never acquire the new endpoint until the old record is retired.
         let released = self.release()?;
+        if released == MuteAction::UserOverridden {
+            return Ok(released);
+        }
         let Some(id) = target else {
             return Ok(released);
         };
@@ -337,7 +362,7 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
             return Ok(released);
         }
         let result = self.mute_new_device(id.clone(), previous);
-        if result.is_err() {
+        if result.is_err() && !self.user_overridden {
             let delay = self.retry.as_ref().map_or(Duration::from_secs(1), |retry| {
                 (retry.delay * 2).min(Duration::from_secs(30))
             });
@@ -352,29 +377,26 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         result
     }
 
-    /// Record a manual unmute reported by an endpoint volume notification.
-    pub fn observe_endpoint_mute_changed(
-        &mut self,
-        device_id: &str,
-        muted: bool,
-    ) -> Result<bool, AudioMuteError> {
-        if !muted && self.active_device_id() == Some(device_id) {
-            self.mark_user_overridden()?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn release(&mut self) -> Result<MuteAction, AudioMuteError> {
         let restored = match &self.state {
-            SpeakerState::Owned(id) => {
-                let id = id.clone();
+            // Disconnect (including Drop) may be the first control action
+            // since the notification. Never undo the user's final mute.
+            SpeakerState::Watching { unmuted, .. } if unmuted() => {
+                self.mark_user_overridden()?;
+                return Ok(MuteAction::UserOverridden);
+            }
+            SpeakerState::Watching {
+                device_id,
+                owned: true,
+                ..
+            } => {
+                let id = device_id.clone();
                 let restored = self.unmute(&id)?;
                 self.clear_store()?;
                 restored
             }
             SpeakerState::Unchecked | SpeakerState::CleanupPending => self.recover()?.is_some(),
-            SpeakerState::HostMuted(_) | SpeakerState::Idle => {
+            SpeakerState::Watching { owned: false, .. } | SpeakerState::Idle => {
                 self.state = SpeakerState::Idle;
                 false
             }
@@ -399,8 +421,13 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
         device_id: String,
         previous_device_id: Option<String>,
     ) -> Result<MuteAction, AudioMuteError> {
+        let unmuted = self.backend.watch_unmute(&device_id)?;
         if self.backend.is_muted(&device_id)? {
-            self.state = SpeakerState::HostMuted(device_id.clone());
+            self.state = SpeakerState::Watching {
+                device_id: device_id.clone(),
+                owned: false,
+                unmuted,
+            };
             return Ok(MuteAction::AlreadyMutedByHost { device_id });
         }
         // Persist BEFORE muting so a sudden crash can always restore.
@@ -408,11 +435,39 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
             device_id: device_id.clone(),
             muted_by_miocube: true,
         })?;
+        // A local volume change can arrive while the journal is syncing.
+        // Don't acquire after an override or claim a newly manual mute.
+        let muted = self.backend.is_muted(&device_id);
+        if unmuted() {
+            self.user_overridden = true;
+            self.clear_store()?;
+            return Ok(MuteAction::UserOverridden);
+        }
+        match muted {
+            Ok(false) => {}
+            Ok(true) => {
+                self.clear_store()?;
+                self.state = SpeakerState::Watching {
+                    device_id: device_id.clone(),
+                    owned: false,
+                    unmuted,
+                };
+                return Ok(MuteAction::AlreadyMutedByHost { device_id });
+            }
+            Err(error) => {
+                self.clear_store()?;
+                return Err(error);
+            }
+        }
         if let Err(error) = self.backend.set_muted(&device_id, true) {
             let _ = self.clear_store();
             return Err(error);
         }
-        self.state = SpeakerState::Owned(device_id.clone());
+        self.state = SpeakerState::Watching {
+            device_id: device_id.clone(),
+            owned: true,
+            unmuted,
+        };
         match previous_device_id {
             Some(previous_device_id) => Ok(MuteAction::SwitchedAndMuted {
                 previous_device_id,
@@ -507,9 +562,9 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::BTreeMap,
-        rc::Rc,
+        rc::{Rc, Weak},
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -517,6 +572,7 @@ mod tests {
     struct MockState {
         default_device: Option<String>,
         endpoints: BTreeMap<String, bool>,
+        watches: BTreeMap<String, Weak<Cell<bool>>>,
         fail_set_muted_for: Option<String>,
         fail_unmute_for: Option<String>,
         log: Vec<String>,
@@ -567,7 +623,16 @@ mod tests {
         fn simulate_user_unmute(&self, id: &str) {
             let mut state = self.0.borrow_mut();
             state.endpoints.insert(id.to_owned(), false);
+            if let Some(flag) = state.watches.get(id).and_then(Weak::upgrade) {
+                flag.set(true);
+            }
             state.log.push(format!("user_unmute {id}"));
+        }
+
+        fn simulate_user_remute(&self, id: &str) {
+            let mut state = self.0.borrow_mut();
+            state.endpoints.insert(id.to_owned(), true);
+            state.log.push(format!("user_mute {id}"));
         }
 
         fn log(&self) -> Vec<String> {
@@ -591,6 +656,18 @@ mod tests {
                 .get(device_id)
                 .copied()
                 .ok_or_else(|| AudioMuteError::DeviceGone(device_id.to_owned()))
+        }
+
+        fn watch_unmute(
+            &mut self,
+            device_id: &str,
+        ) -> Result<Box<dyn Fn() -> bool>, AudioMuteError> {
+            let flag = Rc::new(Cell::new(false));
+            self.0
+                .borrow_mut()
+                .watches
+                .insert(device_id.to_owned(), Rc::downgrade(&flag));
+            Ok(Box::new(move || flag.get()))
         }
 
         fn set_muted(&mut self, device_id: &str, muted: bool) -> Result<(), AudioMuteError> {
@@ -957,7 +1034,10 @@ mod tests {
 
         // Local user unmutes spk-1 in Windows volume tray (observed via callback).
         mock.simulate_user_unmute("spk-1");
-        assert!(ctrl.observe_endpoint_mute_changed("spk-1", false).unwrap());
+        assert_eq!(
+            ctrl.reconcile(mock.process(true)).unwrap(),
+            MuteAction::UserOverridden
+        );
         assert!(ctrl.is_user_overridden());
         assert!(!ctrl.is_muted_by_miocube());
         assert_eq!(store.load().unwrap(), None);
@@ -990,6 +1070,61 @@ mod tests {
     }
 
     #[test]
+    fn manual_remute_before_disconnect_or_drop_survives_without_another_poll() {
+        for disconnect in [true, false] {
+            let mock = MockMuteBackend::with_endpoints(Some("A"), &[("A", false)]);
+            let store = temp_store("remute-disconnect");
+            let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
+            ctrl.reconcile(mock.process(true)).unwrap();
+            mock.simulate_user_unmute("A");
+            mock.simulate_user_remute("A");
+            if disconnect {
+                assert_eq!(
+                    ctrl.reconcile(SpeakerSession::Disconnected).unwrap(),
+                    MuteAction::UserOverridden
+                );
+                assert!(!ctrl.is_user_overridden());
+                assert_eq!(store.load().unwrap(), None);
+            }
+            drop(ctrl);
+            assert!(mock.is_endpoint_muted("A"));
+            assert_eq!(store.load().unwrap(), None);
+            assert_eq!(mock.log(), ["mute A", "user_unmute A", "user_mute A"]);
+        }
+    }
+
+    #[test]
+    fn manual_remute_before_switch_relinquishes_the_whole_session() {
+        for initially_muted in [false, true] {
+            let mock =
+                MockMuteBackend::with_endpoints(Some("A"), &[("A", initially_muted), ("B", false)]);
+            let store = temp_store("remute-switch");
+            let mut ctrl = HostAudioMuteController::new(mock.clone(), store.clone());
+            ctrl.reconcile(mock.process(true)).unwrap();
+            mock.simulate_user_unmute("A");
+            mock.simulate_user_remute("A");
+            mock.set_default(Some("B"));
+            assert_eq!(
+                ctrl.reconcile(mock.process(true)).unwrap(),
+                MuteAction::UserOverridden
+            );
+            assert_eq!(
+                ctrl.reconcile(mock.process(true)).unwrap(),
+                MuteAction::SkippedUserOverridden
+            );
+            assert_eq!(store.load().unwrap(), None);
+            ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
+            assert!(mock.is_endpoint_muted("A"));
+            assert!(!mock.is_endpoint_muted("B"));
+            assert!(mock.0.borrow().watches["A"].upgrade().is_none());
+            ctrl.reconcile(mock.process(true)).unwrap();
+            mock.simulate_user_unmute("A");
+            ctrl.reconcile(SpeakerSession::Disconnected).unwrap();
+            assert!(!mock.is_endpoint_muted("B"));
+        }
+    }
+
+    #[test]
     fn case_d_polling_detects_manual_unmute_mid_session() {
         let mock = MockMuteBackend::with_endpoints(Some("spk-1"), &[("spk-1", false)]);
         let store = temp_store("poll-override");
@@ -1001,7 +1136,8 @@ mod tests {
             MuteAction::AlreadyMutedByMiocube { .. }
         ));
 
-        mock.simulate_user_unmute("spk-1");
+        // Simulate a missed notification: only the polling read sees it.
+        mock.0.borrow_mut().endpoints.insert("spk-1".into(), false);
         assert_eq!(
             ctrl.reconcile(mock.process(true)).unwrap(),
             MuteAction::UserOverridden
@@ -1250,7 +1386,7 @@ mod tests {
                 mock.simulate_user_unmute("spk-1");
 
                 fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
-                assert!(ctrl.observe_endpoint_mute_changed("spk-1", false).is_err());
+                assert!(ctrl.reconcile(mock.process(true)).is_err());
                 assert!(ctrl.is_user_overridden());
                 assert!(ctrl.has_pending_cleanup());
                 assert!(store.path().exists());

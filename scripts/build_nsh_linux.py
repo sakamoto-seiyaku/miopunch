@@ -20,8 +20,8 @@ from pin_artifact import create_artifact_directory, pin_artifact, sha256
 ROOT = cache.ROOT
 PACK = ROOT / "packaging/linux"
 NSH = ROOT / "platform/nsh-onboarding"
-CLI = "miocube"
-GUI = "MioCube-Onboarding"
+CLI = cache.LINUX_CLI
+GUI = cache.LINUX_GUI
 ARCH = {"x86_64": ("amd64", 62), "aarch64": ("arm64", 183)}
 # Source, installed SVG (if any), and raster sizes rendered from that source.
 GUI_ICONS = {
@@ -90,6 +90,10 @@ def icons(prefix):
 
 
 def stage(prefix, binaries, arch):
+    # All node operations, including replacement, go through the shipped
+    # daemon's LocalAPI. Never substitute the offline SDK test client.
+    if CLI not in binaries or binaries.keys() - {CLI, GUI}:
+        raise ValueError("Linux delivery requires miocube and only the optional desktop companion")
     for name in binaries:
         install(binaries[name], prefix / "bin" / name, 0o755)
     docs = prefix / "share/doc/miocube"
@@ -193,14 +197,9 @@ def package(args, binaries, work, report):
 def compile_graph(args, receipt, report, expected, pins):
     target = ROOT / "target"
     env = cache.build_environment(target, jobs=args.jobs)
-    common = ["check" if args.mode == "check" else "build", "--locked", "--offline"]
-    if args.mode == "release":
-        common.append("--release")
-    if args.arch != platform.machine():
-        common.extend(["--target", f"{args.arch}-unknown-linux-gnu"])
-    graphs = {CLI: ["-p", "miocube-cli"]}
+    triple = None if args.arch == platform.machine() else f"{args.arch}-unknown-linux-gnu"
+    graphs = cache.linux_delivery_targets(args.mode, args.with_gui, triple)
     if args.with_gui:
-        graphs[GUI] = ["--manifest-path", str(NSH / "Cargo.toml"), "--features", "linux-gui"]
         lock = tomllib.loads((NSH / "Cargo.lock").read_text())
         report["gitSources"] = sorted({p["source"] for p in lock["package"]
                                        if p.get("source", "").startswith("git+")})
@@ -208,18 +207,11 @@ def compile_graph(args, receipt, report, expected, pins):
     report["phases"] = {}
     with cache.cache_lease(target) as before:
         report["diskBefore"] = before
-        for name, options in graphs.items():
+        for name, arguments in graphs.items():
             frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
             output = receipt / name
             output.mkdir()
             phase = report["phases"][name] = {}
-            if name == GUI:
-                # The manifest's binary root is Windows-only. Build the Linux
-                # entry in lib.rs directly, under the same frozen Cargo lease.
-                command = ["check"] if args.mode == "check" else ["rustc", "--crate-type", "bin"]
-                arguments = [*command, *common[1:], *options, "--lib"]
-            else:
-                arguments = [*common, *options, "--bin", name]
             artifacts = frozen_build.run_cargo(ROOT, output, arguments, env, phase)
             frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
             if args.mode == "check":
@@ -254,7 +246,7 @@ def main():
     parser.add_argument("--arch", choices=ARCH, default=platform.machine())
     parser.add_argument("--format", choices=("tar", "deb", "all"), default="all")
     desktop = parser.add_mutually_exclusive_group()
-    desktop.add_argument("--with-gui", action="store_true", help="包含 GTK 4.14+ 桌面客户端")
+    desktop.add_argument("--with-gui", action="store_true", help=f"包含 GTK {cache.GTK_MINIMUM}+ 桌面客户端")
     desktop.add_argument("--headless", action="store_true", help="仅打包 miocube daemon 和 CLI（默认）")
     parser.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
     parser.add_argument("--output", type=Path, help="new receipt directory; packages are pinned under .artifacts/runs")
@@ -267,10 +259,8 @@ def main():
         except ValueError as error:
             parser.error(str(error))
     if not args.package_from:
-        if args.with_gui and (not shutil.which("pkg-config") or subprocess.run(
-                ["pkg-config", "--atleast-version=4.14", "gtk4"], check=False).returncode):
-            parser.error("桌面构建需要 pkg-config 和 GTK >= 4.14 开发包（libgtk-4-dev）；"
-                         "仅交付 daemon 和 CLI 请改用 --headless")
+        if args.with_gui and (missing := cache.linux_gui_unavailable()):
+            parser.error(f"{missing}; use --headless for daemon and CLI only")
         cache.ensure_worktree_allowed()
     with ExitStack() as active:
         if args.output:
@@ -289,7 +279,8 @@ def main():
             if args.mode != "check":
                 create_artifact_directory(pins, active)
             if args.package_from:
-                binaries = {name: args.package_from / name for name in ([CLI, GUI] if args.with_gui else [CLI])}
+                binaries = {name: args.package_from / name
+                            for name in cache.linux_delivery_targets(args.mode, args.with_gui)}
             else:
                 binaries = compile_graph(args, receipt, report, expected, pins)
             if args.mode != "check":

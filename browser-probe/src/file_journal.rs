@@ -51,19 +51,24 @@ impl Journal {
         Self::new(self.token, namespace, Some(network))
     }
 
-    pub async fn records(&self) -> Result<Vec<(Record, JsValue)>, JsValue> {
-        let records = read_file_tasks(self.token, &self.scope).await?;
-        Ok(js_sys::Array::from(&records)
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match decode(entry) {
-                Ok(record) => Some(record),
+    pub async fn records(&self) -> Result<(Vec<(Record, JsValue)>, Vec<String>), JsValue> {
+        let entries = read_file_tasks(self.token, &self.scope).await?;
+        let mut records = Vec::new();
+        let mut quarantined = Vec::new();
+        for entry in js_sys::Array::from(&entries).iter() {
+            // Taken from getAllKeys in the same transaction, not from the body.
+            let id = js_sys::Reflect::get(&entry, &"storageId".into())?
+                .as_string()
+                .ok_or_else(|| crate::error("invalid file task storage key"))?;
+            match decode(entry, &id) {
+                Ok(row) => records.push(row),
                 Err(_) => {
-                    log_quarantined(&format!("row {}", index + 1), "invalid journal record");
-                    None
+                    log_quarantined(&id, "invalid journal record or mismatched task key");
+                    quarantined.push(id);
                 }
-            })
-            .collect())
+            }
+        }
+        Ok((records, quarantined))
     }
 
     pub async fn record(&self, id: &str) -> Result<Option<(Record, JsValue)>, FileError> {
@@ -73,11 +78,9 @@ impl Journal {
         if value.is_null() {
             return Ok(None);
         }
-        let row = decode(value).map_err(|_| FileError::SaveFailed)?;
-        if row.0.identity().offer.id != id {
-            return Err(FileError::SaveFailed);
-        }
-        Ok(Some(row))
+        decode(value, id)
+            .map(Some)
+            .map_err(|_| FileError::SaveFailed)
     }
 
     pub async fn write(&self, record: Record, handle: &JsValue) -> Result<(), FileError> {
@@ -131,11 +134,20 @@ impl Journal {
         {
             return Err(FileError::SaveFailed);
         }
-        let sink = super::sink_reopen(namespace, id, handle)
+        let deleting = matches!(record, Record::Cleared { .. });
+        let sink = super::sink_reopen(namespace, id, handle, deleting)
             .await
             .map_err(|_| FileError::SaveFailed)?;
-        let deleting = matches!(record, Record::Cleared { .. });
-        if !sink.is_null() && (clear || deleting || matches!(record, Record::Publishing { .. })) {
+        // The full prefix proves initial ownership. After commit, some (or
+        // all) segments may already be gone: use the saved capabilities only.
+        let claim = if clear && !deleting && !sink.is_null() {
+            super::sink_claim(&sink)
+                .await
+                .map_err(|_| FileError::SaveFailed)?
+        } else {
+            handle.clone()
+        };
+        if !sink.is_null() && !deleting && (clear || matches!(record, Record::Publishing { .. })) {
             super::verify_staging(&sink, checkpoint).await?;
         }
         if let Record::Publishing {
@@ -182,11 +194,18 @@ impl Journal {
                     identity: identity.clone(),
                     staging: Some((checkpoint.clone(), location.clone())),
                 },
-                handle,
+                &claim,
             )
             .await?;
         }
-        discard_staging(&sink).await?;
+        let owned = if deleting || sink.is_null() {
+            sink
+        } else {
+            super::sink_reopen(namespace, id, &claim, true)
+                .await
+                .map_err(|_| FileError::SaveFailed)?
+        };
+        discard_staging(&owned).await?;
         let cleared = Record::Cleared {
             identity: identity.clone(),
             staging: None,
@@ -229,9 +248,10 @@ pub(super) fn log_quarantined(task: &str, reason: &str) {
     ));
 }
 
-fn decode(value: JsValue) -> Result<(Record, JsValue), JsValue> {
+fn decode(value: JsValue, id: &str) -> Result<(Record, JsValue), JsValue> {
     let item = js_sys::Reflect::get(&value, &"record".into())?;
     let record = decode_record(
+        id,
         &item
             .as_string()
             .ok_or_else(|| JsValue::from_str("invalid file task record"))?,
@@ -241,9 +261,19 @@ fn decode(value: JsValue) -> Result<(Record, JsValue), JsValue> {
     Ok((record, handle))
 }
 
-fn decode_record(raw: &str) -> Result<Record, FileError> {
+fn decode_record(id: &str, raw: &str) -> Result<Record, FileError> {
     let record: Record = serde_json::from_str(raw).map_err(|_| FileError::SaveFailed)?;
     record.validate()?;
+    if record.identity().offer.id != id {
+        return Err(FileError::SaveFailed);
+    }
+    if let Record::Saved {
+        location, receipt, ..
+    } = &record
+        && *location != receipt.saved_name
+    {
+        return Err(FileError::SaveFailed);
+    }
     Ok(record)
 }
 
@@ -351,9 +381,11 @@ mod tests {
             staging: None,
         };
         let raw = serde_json::to_string(&record).unwrap();
+        let id = &record.identity().offer.id;
+        assert!(decode_record(&"02".repeat(16), &raw).is_err());
         let recovered: Vec<_> = ["{broken", raw.as_str(), "{}"]
             .into_iter()
-            .filter_map(|row| decode_record(row).ok())
+            .filter_map(|row| decode_record(id, row).ok())
             .collect();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].identity(), record.identity());

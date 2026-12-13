@@ -59,6 +59,19 @@ pub struct ParsedPacket {
 }
 
 impl ParsedPacket {
+    /// Directional scheduling identity. ICMP errors lack an echo ID and are
+    /// grouped by endpoints, never by the untrusted tuple inside the quote.
+    pub fn scheduling_tuple(&self) -> super::acl_conntrack::FlowTuple {
+        super::acl_conntrack::FlowTuple {
+            local_ip: self.src,
+            remote_ip: self.dst,
+            local_port: self.src_port,
+            remote_port: self.dst_port,
+            proto: self.proto,
+            icmp_id: self.icmp_id,
+        }
+    }
+
     pub fn is_echo_request(&self) -> bool {
         matches!(
             (self.version, self.icmp_type, self.icmp_code),
@@ -1369,6 +1382,33 @@ mod tests {
                     Err(PacketDropReason::Checksum)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn scheduling_preserves_udp_ports_across_options_and_fragmentation() {
+        use super::super::fragment::{SchedulingKey, encode_datagrams};
+        let (src, dst) = addresses_v6();
+        let key = |port: u16, options: bool, budget| {
+            let mut segment = vec![0; 512];
+            segment[..2].copy_from_slice(&port.to_be_bytes());
+            segment[2..6].copy_from_slice(&[0, 53, 2, 0]);
+            let mut raw = packet_v6(src, dst, VnProto::Udp, segment);
+            if options {
+                raw[6] = 60;
+                raw.splice(40..40, [17, 0, 1, 4, 0, 0, 0, 0]);
+                raw[4..6].copy_from_slice(&520u16.to_be_bytes());
+            }
+            let packet = parse_unicast_l3_packet(&raw).unwrap();
+            let key = SchedulingKey::new(7, packet.scheduling_tuple());
+            let frames = encode_datagrams(1, 7, &raw, budget).unwrap();
+            assert_eq!(frames.len(), if budget == 340 { 2 } else { 1 });
+            key
+        };
+        let a = key(101, false, 1280);
+        for budget in [340, 1280] {
+            assert_eq!(key(101, true, budget), a);
+            assert_ne!(key(102, true, budget), a);
         }
     }
 

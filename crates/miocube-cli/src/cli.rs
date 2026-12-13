@@ -88,7 +88,7 @@ pub(crate) enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Request admission again after removal.
+    /// Request admission again after rejection or removal using the saved invitation.
     Reapply,
     /// Show the node's current state.
     Status,
@@ -117,6 +117,7 @@ pub(crate) enum Command {
     /// Open a remote terminal or execute a command.
     Ssh {
         peer: String,
+        /// Reattach using the workspace name printed on stderr when opening a shell.
         #[arg(long)]
         workspace: Option<String>,
         /// Command and arguments to run remotely after --.
@@ -309,6 +310,10 @@ pub(crate) enum FileCommand {
     Cancel {
         task_id: String,
     },
+    /// Discard a retained send task. Use cancel to stop an active transfer.
+    Abandon {
+        task_id: String,
+    },
     /// Resume the original upload or check its save receipt.
     Resume {
         task_id: String,
@@ -409,7 +414,7 @@ pub(crate) enum Route {
         #[arg(long)]
         priority: Option<u16>,
     },
-    /// Revoke approval of a provider's subnet offer.
+    /// Revoke an approval by exact offer ID, including a conflicting approval.
     Revoke {
         #[arg(value_name = "OFFER_ID")]
         offer_id: DigestId,
@@ -432,7 +437,7 @@ pub(crate) enum Route {
         #[arg(long, hide = true, value_name = "PEER")]
         provider: Option<String>,
     },
-    /// Stop accepting a route on this node.
+    /// Forget a saved acceptance, even while the route is inactive.
     Unaccept {
         #[arg(value_name = "ROUTE_ID")]
         route_id: String,
@@ -528,12 +533,30 @@ pub(crate) enum Admin {
         trigger: bool,
     },
     Migrate,
+    /// Inspect replacement progress without printing the signed receipt.
+    ReplaceStatus,
+    /// Save the qualified target's signed receipt to a new file.
+    ReplaceReceipt {
+        out: PathBuf,
+    },
+    /// Retire the paused source using the target's signed receipt file.
+    ReplaceFinalize {
+        receipt: PathBuf,
+    },
+    /// Cancel a paused export only if the target has never activated.
+    ReplaceAbort {
+        package_id: DigestId,
+        #[arg(long, required = true)]
+        target_not_activated: bool,
+    },
+    /// Pause this source and export its encrypted replacement package.
     ReplaceExport {
         out: PathBuf,
         /// Read the passphrase from a file, or use - for redirected stdin.
         #[arg(long, value_name = "PATH")]
         passphrase_file: Option<PathBuf>,
     },
+    /// Import on the target. Check replace-status before retiring the source.
     ReplaceImport {
         r#in: PathBuf,
         /// Read the passphrase from a file, or use - for redirected stdin.

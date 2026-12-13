@@ -1,7 +1,7 @@
 //! Settle complete originals independently. Only an unavailable signed
 //! predecessor keeps a record pending; a determined rejection cannot roll back
 //! another original's valid authorization change.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use p2panda_core::Hash;
 
@@ -19,50 +19,96 @@ pub struct SettledHistory {
 pub fn settle(
     current: &ManagementAuth,
     anchor: NetworkAnchor,
-    mut pending: ManagementRecords,
+    pending: ManagementRecords,
     incoming: ManagementRecords,
 ) -> Result<SettledHistory, AuthError> {
-    let mut auth = current.clone();
-    let mut known: HashSet<_> = pending
-        .iter()
-        .map(|record| Hash::digest(&record.0))
-        .collect();
-    for record in incoming {
-        let id = decode_complete(&record.0, record.1.as_deref(), anchor)?.hash();
-        if !auth.contains_operation(id) && known.insert(id) {
-            pending.push(record);
-        }
+    if current.anchor() != anchor {
+        return Err(AuthError::InvalidEnvelope);
     }
-    let mut applied = Vec::new();
-    loop {
-        let mut progress = false;
-        let mut waiting = Vec::new();
-        for record in pending {
-            if auth.contains_operation(Hash::digest(&record.0)) {
-                // A duplicate header does not authenticate its supplied body.
-                decode_complete(&record.0, record.1.as_deref(), anchor)?;
-                continue;
+    let mut auth = current.clone();
+    let mut seen = HashSet::new();
+    let mut waiting = Vec::new();
+    let mut dependents = HashMap::<Hash, Vec<usize>>::new();
+    // Preserve the original left-to-right replay order. A waiter earlier
+    // than its last predecessor becomes ready on the next pass.
+    let mut ready = BTreeSet::new();
+    for record in pending.into_iter().chain(incoming) {
+        // A duplicate header does not authenticate its supplied body.
+        let header = decode_complete(&record.0, record.1.as_deref(), anchor)?;
+        let id = header.hash();
+        if auth.contains_operation(id) || !seen.insert(id) {
+            continue;
+        }
+        let index = waiting.len();
+        let mut missing = 0usize;
+        for parent in header
+            .extensions
+            .group
+            .dependencies
+            .iter()
+            .chain(header.backlink.iter())
+        {
+            if !auth.contains_operation(*parent) {
+                dependents.entry(*parent).or_default().push(index);
+                missing += 1;
             }
-            match auth.evaluate_ready(&record.0, record.1.as_deref())? {
+        }
+        if missing == 0 {
+            ready.insert((0usize, index));
+        }
+        waiting.push((Some((record, header)), missing, false));
+    }
+
+    let mut applied = Vec::new();
+    while let Some((pass, index)) = ready.pop_first() {
+        let (item, _, rejected_parent) = &mut waiting[index];
+        let Some((record, header)) = item.take() else {
+            continue;
+        };
+        let id = header.hash();
+        let rejected = if *rejected_parent {
+            true
+        } else {
+            match auth.evaluate_decoded(&record.0, header)? {
                 RecordDecision::Prepared(prepared) => {
                     auth.apply_prepared(prepared);
                     applied.push(record);
-                    progress = true;
+                    false
                 }
-                RecordDecision::Pending => waiting.push(record),
-                RecordDecision::Rejected(_) => continue,
+                RecordDecision::Rejected(_) => true,
+                RecordDecision::Pending => return Err(AuthError::MissingHistory),
+            }
+        };
+        // One rejected dependency is definitive, even with other gaps.
+        for child in dependents.remove(&id).unwrap_or_default() {
+            let (item, missing, rejected_parent) = &mut waiting[child];
+            if item.is_some() && !*rejected_parent {
+                *missing -= 1;
+                *rejected_parent = rejected;
+                if rejected || *missing == 0 {
+                    ready.insert((pass + usize::from(child < index), child));
+                }
             }
         }
-        pending = waiting;
-        if !progress {
-            break;
-        }
     }
+    let pending = waiting
+        .into_iter()
+        .filter_map(|(item, _, _)| item.map(|(record, _)| record))
+        .collect();
     Ok(SettledHistory {
         auth,
         applied,
         pending,
     })
+}
+
+/// Re-evaluate only local waiters against a newly verified bundle. Never
+/// attribute their originals to the peer or its service-policy delta.
+pub fn settle_after_bundle(
+    verified: &ManagementAuth,
+    pending: ManagementRecords,
+) -> Result<SettledHistory, AuthError> {
+    settle(verified, verified.anchor(), pending, Vec::new())
 }
 
 #[cfg(test)]
@@ -212,6 +258,42 @@ mod tests {
     }
 
     #[test]
+    fn rejected_parent_retires_deep_waiters_but_not_unrelated_gaps() {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let (anchor, create) = genesis(&root, admin.verifying_key());
+        let auth = ManagementAuth::replay(anchor, &[create]).unwrap();
+        let add = |deps, log, access| {
+            signed(
+                &root,
+                &admin,
+                deps,
+                GroupAction::Add {
+                    member: GroupMember::Individual(SigningKey::generate().verifying_key()),
+                    access,
+                },
+                log,
+            )
+        };
+        let invalid = add(vec![anchor.genesis], 2, Access::manage());
+        let unknown = Hash::digest(b"later");
+        let child = add(vec![Hash::digest(&invalid), unknown], 3, Access::read());
+        let leaf = add(vec![Hash::digest(&child)], 4, Access::read());
+        let sibling = add(vec![unknown], 5, Access::read());
+        let held = settle(
+            &auth,
+            anchor,
+            vec![],
+            vec![(leaf, None), (sibling.clone(), None), (child, None)],
+        )
+        .unwrap();
+        assert_eq!(held.pending.len(), 3);
+        let result = settle(&auth, anchor, held.pending, vec![(invalid, None)]).unwrap();
+        assert_eq!(result.pending, vec![(sibling, None)]);
+        assert!(result.applied.is_empty());
+    }
+
+    #[test]
     fn duplicate_waiters_apply_once_and_late_demotion_corrects_the_effective_view() {
         let root = SigningKey::generate();
         let admin = SigningKey::generate();
@@ -252,6 +334,11 @@ mod tests {
         let held = settle(&auth, anchor, vec![], vec![(remove.clone(), None); 2]).unwrap();
         assert_eq!(held.pending, vec![(remove.clone(), None)]);
         assert!(held.applied.is_empty());
+        let mut bundle = auth.clone();
+        bundle.accept(&add).unwrap();
+        let advanced = settle_after_bundle(&bundle, held.pending.clone()).unwrap();
+        assert_eq!(advanced.applied, vec![(remove.clone(), None)]);
+        assert!(advanced.pending.is_empty());
         let removed = settle(
             &held.auth,
             anchor,

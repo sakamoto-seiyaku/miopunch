@@ -224,6 +224,7 @@ impl From<&LinkThroughputResult> for ThroughputResultDto {
             mbps: r.mbps,
             observation: r.observation,
             stop_reason: r.stop_reason.into(),
+            provenance: r.provenance,
             failure: r.failure.map(Into::into),
             detail: r.detail.clone(),
         }

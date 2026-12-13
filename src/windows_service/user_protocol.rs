@@ -11,6 +11,79 @@ pub use miocube_types::host_ipc::*;
 
 use super::media_mux::EpochScope;
 
+/// Windows-specific Conn #1 operations. These share the authenticated control
+/// transport; a Ping observation does not keep an RPC open for the probe.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SessionRequest {
+    Snapshot,
+    Ping {
+        run_id: NodeRunId,
+        peer: miocube_types::NodeId,
+        token: u64,
+        action: PingAction,
+    },
+    Device {
+        run_id: NodeRunId,
+        action: DeviceConfirmation,
+    },
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum PingAction {
+    Start,
+    Latest,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum DeviceConfirmation {
+    List,
+    Confirm {
+        operation: miocube_types::DigestId,
+    },
+    Request {
+        operation: miocube_types::DigestId,
+        peer: miocube_types::NodeId,
+    },
+    Collect {
+        operation: miocube_types::DigestId,
+        peer: miocube_types::NodeId,
+    },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PingReading {
+    pub sample: u64,
+    pub ping: MemberPingDto,
+    pub links: MemberLinksDto,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum SessionReply {
+    Snapshot {
+        snapshot: Box<ServiceUiSnapshot>,
+        sample: Option<u64>,
+    },
+    Ping {
+        run_id: NodeRunId,
+        token: u64,
+        latest: Option<PingReading>,
+    },
+    Device {
+        run_id: NodeRunId,
+        view: serde_json::Value,
+    },
+}
+
+impl SessionRequest {
+    pub(super) fn required_tier(&self) -> LocalApiAccessTier {
+        match self {
+            Self::Snapshot | Self::Ping { .. } => LocalApiAccessTier::ReadOnly,
+            Self::Device { .. } => LocalApiAccessTier::Admin,
+        }
+    }
+}
+
 /// Minimum LocalAPI-equivalent privilege for each Conn #1 operation.
 /// Keep this exhaustive so new wire requests cannot bypass authorization.
 pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAccessTier {
@@ -26,6 +99,7 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | ExportRedactedServiceLog { .. }
         | RunNetcheck
         | PingMember { .. }
+        | ListPrecodes { .. }
         | ListGuests
         | GetRemoteProviderPolicies
         | QueryRemoteProviderPolicies
@@ -576,6 +650,7 @@ impl From<ThroughputResultDto> for LinkThroughputResult {
             mb_per_sec: dto.mb_per_sec,
             mbps: dto.mbps,
             observation: dto.observation,
+            provenance: dto.provenance,
             stop_reason: dto.stop_reason.into(),
             failure: dto.failure.map(Into::into),
             detail: dto.detail,
@@ -791,7 +866,6 @@ pub(super) struct ViewerOpen {
 pub(super) struct ViewerOpened {
     pub version: u16,
     pub inputs: crate::desktop_stream::InputCapabilities,
-    pub rotation: crate::desktop_stream::Rotation,
     pub video_capture: crate::desktop_stream::VideoCaptureKind,
     pub audio_capture: crate::desktop_stream::AudioCaptureKind,
     #[serde(flatten)]

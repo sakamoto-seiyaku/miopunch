@@ -131,11 +131,17 @@ impl ServiceConfig {
         default_data_dir_from(program_data.as_deref())
     }
 
+    /// Match an explicit share target against the service actually attached.
+    pub fn matches_service(&self, requested: &str) -> bool {
+        validate_service_name(requested).is_ok()
+            && self.service_name.eq_ignore_ascii_case(requested)
+    }
+
     /// Returns `true` when this configuration targets a non-default service
     /// name (e.g. an isolated E2E test service that must not touch global
     /// autostart keys).
     pub fn is_custom_service_name(&self) -> bool {
-        !self.service_name.eq_ignore_ascii_case(DEFAULT_SERVICE_NAME)
+        !self.matches_service(DEFAULT_SERVICE_NAME)
     }
 
     /// Human-readable display name registered in Windows SCM.
@@ -1835,6 +1841,9 @@ mod tests {
         )
         .unwrap();
         assert!(custom.is_custom_service_name());
+        assert!(custom.matches_service("miocubee2e_01"));
+        assert!(!custom.matches_service(DEFAULT_SERVICE_NAME));
+        assert!(!custom.matches_service(""));
         assert_eq!(
             custom.agent_pipe_name(),
             r"\\.\pipe\MioCube.Agent.MioCubeE2E_01"

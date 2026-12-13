@@ -34,6 +34,8 @@ internal class StreamKeys(private val send: (Int, Boolean) -> Unit) {
         if (usage < 0xe0) sticky.filterValues { !it }.keys.toList().forEach { unlock(it) }
     }
 
+    fun isHeld(usage: Int) = usage in held.values
+
     fun tap(usage: Int) {
         if (usage in held.values) return
         val owner = Any()
@@ -73,7 +75,7 @@ internal class StreamImeInput(
     context: Context,
     private val keys: StreamKeys,
     private val canType: () -> Boolean,
-    private val commit: (String) -> Unit
+    private val commit: (ImeEdit) -> Boolean
 ) : EditText(context) {
     private val manager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
     var editing = false
@@ -122,33 +124,35 @@ internal class StreamImeInput(
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
                 current() && super.setComposingText(text, newCursorPosition)
 
+            override fun setComposingText(
+                text: CharSequence, newCursorPosition: Int, textAttribute: android.view.inputmethod.TextAttribute?
+            ): Boolean = setComposingText(text, newCursorPosition)
+
+            private fun submit(edit: ImeEdit?): Boolean {
+                if (!current() || edit == null || !canType() || edit.taps.any(keys::isHeld)) return false
+                return (edit.chunks.isEmpty() && edit.taps.isEmpty()) || commit(edit)
+            }
+
+            private fun complete(text: CharSequence?): Boolean {
+                if (!submit(ImeEdit.commit(text))) return false
+                super.finishComposingText()
+                editableText.clear()
+                return true
+            }
+
             override fun finishComposingText(): Boolean {
                 if (!current()) return false
-                val result = super.finishComposingText()
-                editableText.clear()
-                return result
+                if (!composing()) return super.finishComposingText()
+                return complete(editableText.toString())
             }
 
             override fun commitText(
                 text: CharSequence, newCursorPosition: Int, textAttribute: android.view.inputmethod.TextAttribute?
             ): Boolean = commitText(text, newCursorPosition)
 
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!current()) return false
-                val parts = commitChunks(text)
-                super.finishComposingText()
-                editableText.clear()
-                if (!canType()) return false
-                if (text?.toString() == "\n") keys.tap(0x28) else parts.forEach(commit)
-                return true
-            }
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean = complete(text)
 
-            private fun delete(before: Int, after: Int): Boolean {
-                if (!current() || !canType()) return false
-                repeat(before.coerceIn(0, 16)) { keys.tap(0x2a) }
-                repeat(after.coerceIn(0, 16)) { keys.tap(0x4c) }
-                return true
-            }
+            private fun delete(before: Int, after: Int) = submit(ImeEdit.delete(before, after))
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
                 if (composing()) current() && super.deleteSurroundingText(beforeLength, afterLength)
@@ -163,14 +167,16 @@ internal class StreamImeInput(
                 if (composing()) return super.sendKeyEvent(event)
                 val usage = hidUsage(event.keyCode)
                 if (usage == 0) return super.sendKeyEvent(event)
-                if (canType() && event.action == KeyEvent.ACTION_DOWN) keys.tap(usage)
-                return true
+                return when (event.action) {
+                    KeyEvent.ACTION_DOWN -> submit(ImeEdit(emptyList(), listOf(usage)))
+                    KeyEvent.ACTION_UP -> true
+                    else -> false
+                }
             }
 
             override fun performEditorAction(actionCode: Int): Boolean {
                 if (!current() || !canType() || composing()) return false
-                keys.tap(0x28)
-                return true
+                return submit(ImeEdit(emptyList(), listOf(0x28)))
             }
         }
     }

@@ -549,18 +549,14 @@ fn report_relays(report: &NetcheckReport) -> String {
 }
 
 fn relay_lines(report: &NetcheckReport, show_names: bool) -> String {
-    let mut measured: Vec<_> = report
-        .relays
-        .iter()
-        .filter(|r| r.reachable && r.rtt_ms.is_some())
-        .collect();
-    measured.sort_by_key(|r| r.rtt_ms);
-    if measured.is_empty() {
+    use miocube_types::host_ipc::RelayProbeOutcome::*;
+    if report.relays.is_empty() {
         return "中继：暂无测量结果".into();
     }
-    measured
+    let mut relays: Vec<_> = report.relays.iter().collect();
+    relays.sort_by_key(|r| (r.probe.rtt_ms().is_none(), r.probe.rtt_ms()));
+    relays
         .into_iter()
-        .take(3)
         .enumerate()
         .map(|(index, relay)| {
             let safe_name = sanitize_diagnostic_text(&relay.name);
@@ -575,12 +571,15 @@ fn relay_lines(report: &NetcheckReport, show_names: bool) -> String {
             } else {
                 format!("中继 {}", index + 1)
             };
-            format!(
-                "{} · {} ms{}",
-                name,
-                relay.rtt_ms.unwrap_or_default(),
-                if relay.preferred { " · 最佳" } else { "" }
-            )
+            match relay.probe {
+                Reachable { rtt_ms } => {
+                    let best = if relay.preferred { " · 最佳" } else { "" };
+                    format!("{name} · {rtt_ms} ms{best}")
+                }
+                TimedOut => format!("{name} · 探测超时"),
+                Unreachable => format!("{name} · 不可达"),
+                NotProbed => format!("{name} · 未探测"),
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")

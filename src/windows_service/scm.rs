@@ -3080,6 +3080,11 @@ async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
             .map_err(|err| format!("ProcessIdToSessionId failed: {err}"))?;
     }
 
+    if session_id == 0 {
+        return Err("desktop recovery requires an interactive session".into());
+    }
+    // Use the backend's exact store key: its idle watcher and capture worker
+    // continue this same controller, even when startup has no input desktop.
     // Execute startup display & audio recovery inside Session N SYSTEM context
     // BEFORE initializing capture/media or reporting readiness to the Service.
     let recovery_dir = config.data_dir.clone();

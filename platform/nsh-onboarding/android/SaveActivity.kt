@@ -21,7 +21,7 @@ private const val MAX_CARD_BYTES = 1024 * 1024
 
 private sealed interface PickerAction {
     data object Ready : PickerAction
-    data class Warn(val message: String) : PickerAction
+    data class Warn(val message: String, val warnings: Map<String, String> = emptyMap()) : PickerAction
     data class Failed(val message: String) : PickerAction
 }
 
@@ -51,6 +51,9 @@ private class ClaimedCard(private val path: String?, private val validate: (Byte
         PickerAction.Failed(message)
     }
 }
+
+private fun warningDue(phase: String, acknowledged: Boolean) =
+    phase == "CORRUPT_UNDELETED" && !acknowledged
 
 private fun compensationMessage(reason: String, uri: String?, deleted: Boolean): String =
     if (deleted) reason else "$reason 文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：$uri"
@@ -98,19 +101,16 @@ class SaveActivity : Activity() {
             val matching = readJournal(app, transaction)
             val attached = matching?.takeIf { it.process == process }
             when {
-                attached != null && attached.terminal -> showAndFinish(attached.result)
+                matching?.terminal == true -> showResult(matching)
                 // A re-created Activity may still get the picker result even after process
                 // death. Let that result enter export(), which won't trust the old source.
                 restoredPicker && !restoredSubmission &&
                     matching?.uri == null -> Unit
-                restoredSubmission || restoredPicker || attached?.uri != null -> {
-                    val message = if (matching != null && !matching.terminal) {
-                        recoverInterrupted(app, matching).result
-                    } else {
-                        matching?.result ?: "导出未完成，请重新导出恢复卡。"
-                    }
-                    if (matching?.phase != "COMPLETED") failed(transaction, message)
-                    showAndFinish(message)
+                restoredSubmission || restoredPicker || matching?.uri != null -> {
+                    val recovered = matching?.let { recoverInterrupted(app, it) }
+                    val message = recovered?.result ?: "导出未完成，请重新导出恢复卡。"
+                    failed(transaction, message)
+                    if (recovered == null) showAndFinish(message) else showResult(recovered)
                 }
                 else -> renderPicker(preparePicker(app, transaction, attached))
             }
@@ -132,7 +132,7 @@ class SaveActivity : Activity() {
                         val transaction = key ?: return@setPositiveButton
                         val app = applicationContext
                         worker.execute {
-                            renderPicker(preparePicker(app, transaction, readJournal(app, transaction), true))
+                            renderPicker(preparePicker(app, transaction, readJournal(app, transaction), action.warnings))
                         }
                     }
                     .setOnCancelListener { finishExport() }
@@ -177,13 +177,15 @@ class SaveActivity : Activity() {
             val message = if (previous?.terminal == true) {
                 if (destination != null && destination.toString() != previous.uri) {
                     // A replay must not overwrite the original receipt or touch its target.
-                    compensate(app, Export(transaction, process, uri = destination.toString()),
-                        "已处理本次导出。", record = false).result
-                } else previous.result
+                    showResult(compensate(app, Export(UUID.randomUUID().toString(), process, uri = destination.toString()),
+                        "已处理本次导出。"))
+                } else showResult(previous)
+                return@execute
             } else if (previous?.uri != null && (destination == null || destination.toString() == previous.uri)) {
                 val recovered = recoverInterrupted(app, previous)
                 failed(transaction, recovered.result)
-                recovered.result
+                showResult(recovered)
+                return@execute
             } else if (destination == null) {
                 val canceled = (previous ?: Export(transaction, process)).copy(
                     phase = "FAILED", result = "恢复卡尚未保存。",
@@ -191,7 +193,8 @@ class SaveActivity : Activity() {
                 store(app, canceled)
                 if (completed(transaction, false)) "" else "导出请求已失效，请重新导出恢复卡。"
             } else {
-                export(app, transaction, previous, destination, flags)
+                showResult(export(app, transaction, previous, destination, flags))
+                return@execute
             }
             showAndFinish(message)
         }
@@ -203,9 +206,9 @@ class SaveActivity : Activity() {
             owners.remove(transaction, owner)
             val app = applicationContext
             worker.execute {
-                readJournal(app, transaction)?.takeIf { !it.terminal }?.let {
-                    compensate(app, it, "恢复卡尚未保存。")
-                }
+                val entry = readJournal(app, transaction)
+                if (entry?.terminal == true) return@execute
+                if (entry != null) compensate(app, entry, "恢复卡尚未保存。")
                 completed(transaction, false)
             }
         }
@@ -218,14 +221,28 @@ class SaveActivity : Activity() {
         finish()
     }
 
-    private fun showAndFinish(message: String) {
+    private fun showResult(export: Export) {
+        if (export.warningPending) {
+            showAndFinish(export.result, mapOf(export.key to checkNotNull(export.uri)))
+        } else {
+            showAndFinish(if (export.phase == "CORRUPT_UNDELETED") "" else export.result)
+        }
+    }
+
+    private fun showAndFinish(message: String, warnings: Map<String, String> = emptyMap()) {
         runOnUiThread {
             if (!isDestroyed && !isFinishing) {
-                if (message.contains("不可用作恢复卡备份")) {
+                if (warnings.isNotEmpty()) {
                     if (warning?.isShowing != true) {
                         warning = AlertDialog.Builder(this).setTitle("恢复卡导出失败")
                             .setMessage(message)
-                            .setPositiveButton("知道了") { _, _ -> finishExport() }
+                            .setPositiveButton("知道了") { _, _ ->
+                                val app = applicationContext
+                                worker.execute {
+                                    val saved = runCatching { acknowledge(app, warnings) }.isSuccess
+                                    showAndFinish(if (saved) "" else "确认未保存，下次导出时将再次提示。")
+                                }
+                            }
                             .setOnCancelListener { finishExport() }
                             .show()
                     }
@@ -248,7 +265,9 @@ class SaveActivity : Activity() {
         val result: String = "",
         val grant: Int = 0,
         val verified: Boolean = false,
+        val acknowledged: Boolean = false,
     ) {
+        val warningPending get() = warningDue(phase, acknowledged)
         val terminal: Boolean get() = phase in setOf("COMPLETED", "FAILED", "CORRUPT_UNDELETED")
 
         fun json() = JSONObject().apply {
@@ -262,6 +281,7 @@ class SaveActivity : Activity() {
             put("result", result)
             put("grant", grant)
             put("verified", verified)
+            put("acknowledged", acknowledged)
         }
     }
 
@@ -283,28 +303,46 @@ class SaveActivity : Activity() {
                 validateSource(key, it)
             }
 
-        fun preparePicker(context: Context, key: String, attached: Export?, acknowledged: Boolean = false): PickerAction {
+        fun acknowledge(context: Context, warnings: Map<String, String>) {
+            for ((key, uri) in warnings) {
+                val old = readJournal(context, key) ?: continue
+                if (old.warningPending && old.uri == uri) checkpoint(context, old.copy(acknowledged = true))
+            }
+        }
+
+        fun preparePicker(
+            context: Context, key: String, attached: Export?, confirmed: Map<String, String>? = null,
+        ): PickerAction {
             if (attached?.terminal == true) return PickerAction.Failed(attached.result)
-            val claimed = try {
-                if (attached == null) {
-                    // Only the owner of the current slot may replace an older journal.
-                    val path = requestedFile(key) ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
-                    val warning = unfinishedExports(context, key).joinToString("\n\n") {
-                        recoverInterrupted(context, it).result
-                    }
-                    Export(key, process, path, result = warning).also { checkpoint(context, it) }
-                } else if (acknowledged) {
-                    attached.copy(result = "").also { checkpoint(context, it) }
-                } else attached
+            val claimed: Export
+            val warnings: List<Export>
+            try {
+                val path = attached?.source ?: requestedFile(key)
+                    ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
+                if (confirmed != null) acknowledge(context, confirmed)
+                val recovered = unfinishedExports(context, key).map {
+                    if (it.terminal) it else recoverInterrupted(context, it)
+                }
+                warnings = recovered.filter { it.warningPending }
+                val notice = recovered.filterNot { it.warningPending }.joinToString("\n\n") { it.result }
+                claimed = Export(key, process, path, result = if (confirmed == null && attached != null) {
+                    attached.result
+                } else notice)
+                checkpoint(context, claimed)
             } catch (error: Exception) {
                 val message = error.message ?: "无法准备恢复卡导出。"
                 failed(key, message)
                 return PickerAction.Failed(message)
             }
-            return source(key, claimed).prepare(claimed.result) { message ->
+            val notice = (listOf(claimed.result) + warnings.map { it.result })
+                .filter(String::isNotEmpty).joinToString("\n\n")
+            val result = source(key, claimed).prepare(notice) { message ->
                 failed(key, message)
                 store(context, claimed.copy(phase = "FAILED", result = message))
             }
+            return if (result is PickerAction.Warn) {
+                result.copy(warnings = warnings.associate { it.key to checkNotNull(it.uri) })
+            } else result
         }
 
         fun decodeRecord(value: String): Export? = runCatching {
@@ -313,7 +351,8 @@ class SaveActivity : Activity() {
                 json.optString("source").takeIf { it.isNotEmpty() },
                 json.optString("uri").takeIf { it.isNotEmpty() },
                 json.getString("phase"), json.getInt("bytes"), json.getString("sha256"),
-                json.getString("result"), json.optInt("grant"), json.optBoolean("verified"))
+                json.getString("result"), json.optInt("grant"), json.optBoolean("verified"),
+                json.optBoolean("acknowledged"))
         }.getOrNull()
 
         fun readJournal(context: Context, key: String): Export? =
@@ -323,7 +362,7 @@ class SaveActivity : Activity() {
         fun unfinishedExports(context: Context, current: String): List<Export> =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all.mapNotNull { (key, value) ->
                 if (key == current || value !is String) null
-                else decodeRecord(value)?.takeIf { it.key == key && !it.terminal }
+                else decodeRecord(value)?.takeIf { it.key == key && (!it.terminal || it.warningPending) }
             }
 
         fun store(context: Context, export: Export): Boolean = runCatching {
@@ -358,7 +397,7 @@ class SaveActivity : Activity() {
             return interrupted
         }
 
-        fun compensate(context: Context, export: Export, reason: String, record: Boolean = true): Export {
+        fun compensate(context: Context, export: Export, reason: String): Export {
             val uri = export.uri
             val deleted = uri == null || runCatching {
                 val target = Uri.parse(uri)
@@ -367,12 +406,12 @@ class SaveActivity : Activity() {
             }.getOrDefault(false)
             val message = compensationMessage(reason, uri, deleted)
             val final = export.copy(phase = if (deleted) "FAILED" else "CORRUPT_UNDELETED", result = message)
-            if (record) store(context, final)
+            store(context, final)
             releaseGrant(context, export)
             return final
         }
 
-        fun export(context: Context, key: String, previous: Export?, uri: Uri, flags: Int): String {
+        fun export(context: Context, key: String, previous: Export?, uri: Uri, flags: Int): Export {
             val resolver = context.contentResolver
             val modes = if (flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) flags and READ_WRITE else 0
             var transaction = Export(key, process, previous?.source, uri.toString(), grant = modes)
@@ -398,11 +437,12 @@ class SaveActivity : Activity() {
                 if (!completed(key, true)) throw IOException("原节点无法登记此次导出，请重新导出恢复卡。")
                 val recorded = store(context, transaction.copy(phase = "COMPLETED", result = "恢复卡已保存并验证。"))
                 releaseGrant(context, transaction)
-                return if (recorded) "" else "恢复卡已验证并登记，但未能更新本地导出记录。"
+                return transaction.copy(phase = "COMPLETED",
+                    result = if (recorded) "" else "恢复卡已验证并登记，但未能更新本地导出记录。")
             } catch (error: Exception) {
                 val result = compensate(context, transaction, error.message ?: "恢复卡导出失败。")
                 failed(key, result.result)
-                return result.result
+                return result
             }
         }
     }
@@ -443,6 +483,9 @@ private object RecoveryPickerTest {
             check(runCatching { card.read() }.isFailure)
             val uri = "content://provider/incomplete"
             val error = compensationMessage("failed", uri, false)
+            check(warningDue("CORRUPT_UNDELETED", false))
+            check(!warningDue("CORRUPT_UNDELETED", true))
+            check(!warningDue("FAILED", false) && !warningDue("COMPLETED", false))
             check(uri in error && "不可用作恢复卡备份" in error)
             check(compensationMessage("failed", uri, true) == "failed")
             live = true

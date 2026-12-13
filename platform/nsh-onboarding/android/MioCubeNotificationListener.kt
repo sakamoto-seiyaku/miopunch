@@ -52,7 +52,7 @@ class MioCubeNotificationListener : NotificationListenerService() {
             sbn.id == MIRROR_ID && sbn.tag?.startsWith("miocube:remote:") == true,
             sbn.user == Process.myUserHandle(), sbn.isOngoing, sbn.isClearable,
             n.flags and (Notification.FLAG_FOREGROUND_SERVICE or Notification.FLAG_GROUP_SUMMARY) != 0 ||
-                n.visibility == Notification.VISIBILITY_SECRET || n.category in excluded ||
+                n.visibility != Notification.VISIBILITY_PUBLIC || n.category.isNullOrBlank() || n.category in excluded ||
                 sbn.packageName == "android" || sbn.packageName == "com.android.systemui",
         )
     }
@@ -64,6 +64,17 @@ class MioCubeNotificationListener : NotificationListenerService() {
         return !ranking.isSuspended && ranking.importance != NotificationManager.IMPORTANCE_NONE &&
             ranking.lockscreenVisibilityOverride != Notification.VISIBILITY_SECRET &&
             ranking.lockscreenVisibilityOverride != Notification.VISIBILITY_PRIVATE
+    }
+
+    internal fun baseline(): Map<String, Long> {
+        val result = mutableMapOf<String, Long>()
+        for (sbn in checkNotNull(activeNotifications)) {
+            if (sbn.key.length <= 1024 && sbn.user == Process.myUserHandle()) {
+                check(result.size < MAX_TRACKED)
+                result[sbn.key] = sbn.postTime
+            }
+        }
+        return result
     }
 
     private companion object {
@@ -98,6 +109,7 @@ internal class NotificationCapture(
     private val listener: MioCubeNotificationListener,
     lease: Long,
     session: Long,
+    baseline: Map<String, Long>,
     private val permitted: () -> Boolean,
     private val emit: (String, JSONObject) -> Unit,
 ) {
@@ -110,11 +122,8 @@ internal class NotificationCapture(
         }.getOrNull()
     }
 
-    fun baseline() {
-        val active = checkNotNull(listener.activeNotifications)
-        for (sbn in active) {
-            if (sbn.key.length <= 1024 && sbn.user == Process.myUserHandle()) handles.suppress(sbn.key)
-        }
+    init {
+        baseline.forEach { (key, posted) -> handles.suppress(key, posted) }
     }
 
     fun close() = handles.close()
@@ -171,7 +180,7 @@ internal class NotificationCapture(
         val title = if (hidden) "" else cleanNotificationText(n?.extras?.getCharSequence(Notification.EXTRA_TITLE), 192)
         val preview = if (hidden) "" else cleanNotificationText(n?.extras?.getCharSequence(Notification.EXTRA_TEXT), 512)
         val sensitive = hidden || preview.isBlank() || sensitiveText(title + preview)
-        val reply = if (!sensitive) singleReply(source) else null
+        val reply = if (!sensitive && source != null) singleReply(source) else null
         val entry = handles.post(key, posted, SystemClock.elapsedRealtime(), source != null, reply, sensitive) ?: return
         val dto = JSONObject()
             .put("lifetime", entry.lifetime.toString()).put("revision", entry.revision.toString())
@@ -189,16 +198,33 @@ internal class NotificationCapture(
         val revision = request.getLong("revision")
         fun valid() = entry.current(revision, deadline, SystemClock.elapsedRealtime())
         if (!valid()) return "stale"
-        fun authorized() = NativeAndroidBridge.nativeNotificationCanInvoke(
-            handles.lease, handles.session, request.getString("recipient_device_id"),
-        ) && permitted()
+        fun authorize(reply: Reply? = null): String? {
+            if (!permitted()) return "denied"
+            val start = SystemClock.elapsedRealtime()
+            val remaining = AndroidNotificationBridge.checkInvocation(
+                handles.lease, handles.session, request.getJSONObject("check").toString(),
+            )
+            if (remaining <= 0) return if (remaining < 0) "stale" else "denied"
+            val latest = active(entry.key) ?: return "stale"
+            if (latest.postTime != entry.posted) return "stale"
+            if (!listener.visible(latest) || !latest.isClearable) return "denied"
+            if (reply != null) {
+                if (masked(latest.notification)) return "denied"
+                val current = singleReply(latest) ?: return "stale"
+                if (current.intent != reply.intent || current.input.resultKey != reply.input.resultKey) return "stale"
+            }
+            if (!permitted()) return "denied"
+            if (!entry.current(revision, minOf(deadline, start + remaining), SystemClock.elapsedRealtime())) {
+                return "stale"
+            }
+            return null
+        }
         if (!permitted()) return "denied"
         val sbn = active(entry.key) ?: return "stale"
         if (sbn.postTime != entry.posted) return "stale"
         if (!listener.visible(sbn) || !sbn.isClearable) return "denied"
         if (request.optString("action") == "dismiss") {
-            if (!authorized()) return "denied"
-            if (!valid()) return "stale"
+            authorize()?.let { return it }
             listener.cancelNotification(entry.key)
             // Do not infer success from cancelNotification returning. A delayed
             // removal is confirmed by onNotificationRemoved, or times out in core.
@@ -209,13 +235,13 @@ internal class NotificationCapture(
         if (text.isBlank() || text.toByteArray().size > 1024 || sensitiveText(text)) return "denied"
         if (masked(sbn.notification)) return "denied"
         val action = singleReply(sbn) ?: return "unsupported"
-        val original = entry.consumeReply() ?: return "stale"
+        val original = entry.reply ?: return "stale"
         if (action.intent != original.intent || action.input.resultKey != original.input.resultKey) return "stale"
         val fill = Intent()
         val results = Bundle().apply { putCharSequence(action.input.resultKey, text) }
         RemoteInput.addResultsToIntent(arrayOf(action.input), fill, results)
-        if (!authorized()) return "denied"
-        if (!valid()) return "stale"
+        authorize(original)?.let { return it }
+        if (entry.consumeReply() !== original) return "stale"
         original.intent.send(listener, 0, fill)
         return "dispatched"
     }

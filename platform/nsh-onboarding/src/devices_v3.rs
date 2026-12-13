@@ -1159,7 +1159,8 @@ mod tests {
         use miocube_types::{
             VerifyingKeyId,
             virtual_network::{
-                OverlayProbeState, PeerVirtualIpDto, VirtualNetworkPoolDto, VirtualNetworkStatusDto,
+                LocalVipConflicts, OverlayProbeState, PeerVirtualIpDto, VirtualNetworkPoolDto,
+                VirtualNetworkStatusDto,
             },
         };
 
@@ -1188,6 +1189,7 @@ mod tests {
                 local_ipv4: None,
                 local_ipv6: None,
                 local_conflict_unresolved: false,
+                local_conflicts: LocalVipConflicts::default(),
                 peers: vec![PeerVirtualIpDto {
                     peer,
                     alias: "test peer".into(),

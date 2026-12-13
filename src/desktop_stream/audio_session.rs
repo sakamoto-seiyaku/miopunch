@@ -322,21 +322,14 @@ pub(super) fn apply_demux_audio_control(
                 let _ = slot.set_paused(false);
             }
         }
-        AudioControlEvent::State { state, .. } => match state {
-            AudioHostState::DisabledByViewer => {
-                if !viewer_enabled {
-                    let _ = slot.set_paused(true);
-                }
+        AudioControlEvent::State { state, .. } => match state.viewer_effect(viewer_enabled) {
+            wire::ViewerAudioEffect::Pause => {
+                slot.set_paused(true);
             }
-            AudioHostState::ProcessLoopback
-            | AudioHostState::EndpointLoopbackNoMute
-            | AudioHostState::AndroidPlaybackCapture
-            | AudioHostState::LinuxPipeWire => {
-                if viewer_enabled {
-                    let _ = slot.set_paused(false);
-                }
+            wire::ViewerAudioEffect::Resume => {
+                slot.set_paused(false);
             }
-            AudioHostState::Unavailable => {}
+            wire::ViewerAudioEffect::Ignore | wire::ViewerAudioEffect::Unavailable => {}
         },
     }
 }
@@ -1807,28 +1800,24 @@ impl AudioStreamReceiver {
                             }
                         }
                         AudioControlEvent::State { state, host_muted } => {
-                            self.host_state = state;
-                            self.host_muted = host_muted;
                             let viewer_enabled = *self.viewer_enabled_rx.borrow();
-                            match state {
-                                AudioHostState::DisabledByViewer => {
-                                    if !viewer_enabled {
-                                        self.paused = true;
-                                        let _ = self.audio_slot.set_paused(true);
-                                        self.retire_current_epoch(AUDIO_RESET_DISABLED);
-                                    }
+                            match state.viewer_effect(viewer_enabled) {
+                                wire::ViewerAudioEffect::Ignore => continue,
+                                wire::ViewerAudioEffect::Pause => {
+                                    self.paused = true;
+                                    self.audio_slot.set_paused(true);
+                                    self.retire_current_epoch(AUDIO_RESET_DISABLED);
                                 }
-                                AudioHostState::Unavailable => {
+                                wire::ViewerAudioEffect::Unavailable => {
                                     self.retire_current_epoch(AUDIO_RESET_DEVICE_CHANGED);
                                 }
-                                AudioHostState::ProcessLoopback
-                                | AudioHostState::EndpointLoopbackNoMute | AudioHostState::AndroidPlaybackCapture | AudioHostState::LinuxPipeWire => {
-                                    if viewer_enabled {
-                                        self.paused = false;
-                                        let _ = self.audio_slot.set_paused(false);
-                                    }
+                                wire::ViewerAudioEffect::Resume => {
+                                    self.paused = false;
+                                    self.audio_slot.set_paused(false);
                                 }
                             }
+                            self.host_state = state;
+                            self.host_muted = host_muted;
                             return Ok(ViewerAudioEvent::StateChanged { state, host_muted });
                         }
                     }
@@ -2274,6 +2263,44 @@ mod tests {
         assert_eq!(bridge.received_bytes.len(), 50);
         let final_at = start + Duration::from_millis(499 * 20);
         assert_eq!(bridge.bitrate_kbps(final_at), 128);
+    }
+
+    #[test]
+    fn restarted_source_remains_admissible_without_an_intermediate_pause() {
+        let mut source = super::super::AudioSourceSequence::default();
+        assert!(source.activate(1));
+        let mut jitter = AdaptiveJitterBuffer::new();
+        jitter.begin_epoch(1);
+        let mut bridge = AudioTelemetryBridge::new();
+        let mut ingest = |frame: AudioFrame, at| {
+            bridge.ingest_event(
+                &ViewerAudioEvent::Frame {
+                    audio_epoch: 1,
+                    frame,
+                },
+                &mut jitter,
+                at,
+                None,
+                |_| Some(vec![0.1; AUDIO_FRAME_SAMPLES_PER_CH * 2]),
+            );
+        };
+        let packet = |seq| AudioFrame::opus(seq, 0, vec![1]);
+        for seq in 0..=1000 {
+            let frame = source.admit(1, packet(seq)).unwrap();
+            if seq == 1000 {
+                ingest(frame, 20_000);
+            }
+        }
+        assert!(source.activate(2));
+        assert!(source.admit(1, packet(1001)).is_none());
+        let next = source.admit(2, packet(0)).unwrap();
+        assert_eq!(next.seq, 1001);
+        assert!(next.is_discontinuity());
+        ingest(next, 40_000);
+        assert_eq!(
+            jitter.buffered_samples_per_ch(),
+            AUDIO_FRAME_SAMPLES_PER_CH * 2
+        );
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let standalone_only = launch.mode == LaunchMode::Standalone;
+    let standalone_only = launch.share_host() == miocube_share_ipc::ShareHost::Standalone;
     miocube_onboarding::configure_worker_options(
         miocube_onboarding::WorkerOptions::from_service_config(&service_config, standalone_only),
     );
@@ -255,5 +255,10 @@ fn install_panic_hook(logs: Option<std::path::PathBuf>) {
     }));
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    miocube_onboarding::linux_main()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {}

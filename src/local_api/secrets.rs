@@ -2,7 +2,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     native_node_replacement::{PauseRejected, portable_settings, read_or_default},
-    node_backup::{NodeBackup, PortableNode, ReplacementPackage},
+    node_backup::{NodeBackup, PortableNode, ReplacementPackage, ReplacementReceipt, RestoredNode},
     recovery_card::{PlaintextPaperConfirmation, RecoveryCard},
 };
 
@@ -161,7 +161,6 @@ pub async fn prepare_host_backup(
                 let bundle = services.snapshot(&node).await?;
                 let auth = services.access_shared(&node)?.auth.clone();
                 let local = node.status().node_id;
-                let (_, contact) = runtime.resources.invitation_contact()?;
                 let (admission, native_rotation) =
                     crate::native_control_backup::export(&node).await?;
                 let recoveries = node.store.export_recovery_evidence().await?;
@@ -183,7 +182,10 @@ pub async fn prepare_host_backup(
                     node: PortableNode {
                         key: *node.node_key.as_bytes(),
                         network: node.anchor,
-                        records: bundle.management,
+                        history: crate::device_operation::PortableHistory {
+                            records: bundle.management,
+                            operations: crate::native_device_management::load(&node)?,
+                        },
                         pending_records: node.store.unapplied_records().await?,
                         authorization: auth.authorization_origin_at(local, &auth.tips(), false),
                         generation: node.scope.secret_generation(),
@@ -199,13 +201,12 @@ pub async fn prepare_host_backup(
                         complete_invitation: crate::client_contact::load_invitation(&node)?,
                         services: bundle.services,
                         guest: services.guest.clone(),
-                        operations: crate::native_device_management::load(&node)?,
                         custody: read_or_default(&node.directory.join("credential.custody"))?,
                         recovery,
                         recoveries,
                         admission,
                         native_rotation,
-                        settings: portable_settings(&node, contact)?,
+                        settings: portable_settings(&node)?,
                     },
                 })
             })
@@ -390,6 +391,63 @@ impl LocalApiServer {
         }
     }
 
+    /// The Admin grant is checked before dispatch. A paused or retired source
+    /// must never be opened just to inspect it or finish a previous cleanup.
+    pub(super) async fn replacement_action(&self, action: LocalApiAdminAction) -> ApiResult {
+        self.check_archive_support(ArchiveOperation::ReplacementExport)?;
+        let server = self.clone();
+        let replacement = self
+            .archive_transition(async move {
+                use LocalApiAdminAction as Action;
+                use LocalApiReplacementStatus as Status;
+
+                if matches!(
+                    action,
+                    Action::AbortReplacement {
+                        target_not_activated: false,
+                        ..
+                    }
+                ) {
+                    return Err(error(
+                        Code::ConfirmationRequired,
+                        "confirm that the replacement target was never activated",
+                    ));
+                }
+                let identity = match &server.state.read().await.node {
+                    Node::Unconfigured if matches!(action, Action::ReplacementStatus) => {
+                        return Ok(Status::None);
+                    }
+                    Node::Running(active) if matches!(action, Action::ReplacementStatus) => {
+                        let runtime = active.client.runtime();
+                        let node = runtime.node.lock().await;
+                        let restored = read_or_default(
+                            &node
+                                .directory
+                                .join(crate::native_node_replacement::RESTORED),
+                        )
+                        .map_err(failed("could not read replacement state"))?;
+                        return target_status(restored, node.status().node_id, node.anchor);
+                    }
+                    Node::Down(identity) => identity.clone(),
+                    _ => return Err(error(Code::Conflict, "no paused replacement source")),
+                };
+                let profile = server.saved_node_dir()?;
+                let status = tokio::task::spawn_blocking(move || {
+                    stopped_replacement(&profile, identity, action)
+                })
+                .await
+                .map_err(|_| error(Code::Internal, "replacement worker stopped"))??;
+                if matches!(status, Status::SourceRetired { .. }) {
+                    server.state.write().await.node = Node::Down(None);
+                }
+                Ok(status)
+            })
+            .await?;
+        Ok(Response::AdminAction {
+            result: LocalApiAdminResult::ReplacementStatus { replacement },
+        })
+    }
+
     async fn export_replacement(
         &self,
         passphrase: RecoveryPassphrase,
@@ -453,6 +511,121 @@ impl LocalApiServer {
         })
         .await
         .map_err(|_| error(Code::Internal, "replacement export worker stopped"))?
+    }
+}
+
+fn target_status(
+    state: Option<RestoredNode>,
+    identity: p2panda_core::VerifyingKey,
+    anchor: crate::management_auth::NetworkAnchor,
+) -> ApiResult<LocalApiReplacementStatus> {
+    use LocalApiReplacementStatus as Status;
+
+    let Some(state) = state else {
+        return Ok(Status::None);
+    };
+    let package_id = DigestId::from_bytes(*state.package.id.as_bytes());
+    match state.qualified_receipt(identity, anchor) {
+        Ok(receipt) => Ok(Status::TargetReady {
+            package_id,
+            receipt: serde_json::to_string(receipt)
+                .map_err(|_| error(Code::Internal, "could not encode replacement receipt"))?
+                .into(),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            Ok(Status::TargetQualifying { package_id })
+        }
+        Err(_) => Err(error(
+            Code::Conflict,
+            "invalid restored node identity or receipt",
+        )),
+    }
+}
+
+fn stopped_replacement(
+    profile: &Path,
+    identity: Option<Identity>,
+    action: LocalApiAdminAction,
+) -> ApiResult<LocalApiReplacementStatus> {
+    use crate::{
+        native_migration::{active_node_directory, marker_present},
+        native_node_replacement::{RESTORED, RETIRED, SOURCE, replacement_paused},
+    };
+    use LocalApiAdminAction as Action;
+    use LocalApiReplacementStatus as Status;
+
+    let dir = active_node_directory(profile).map_err(failed("could not locate replacement"))?;
+    let conflict = || {
+        error(
+            Code::Conflict,
+            "replacement package or receipt does not match",
+        )
+    };
+    if !replacement_paused(&dir).map_err(|_| conflict())? {
+        if !matches!(action, Action::ReplacementStatus) {
+            return Err(conflict());
+        }
+        let state: Option<RestoredNode> = read_or_default(&dir.join(RESTORED))
+            .map_err(failed("could not read replacement state"))?;
+        let Some(state) = state else {
+            return Ok(Status::None);
+        };
+        let local = state.package.identity;
+        let anchor = state.package.network;
+        let expected = identity.ok_or_else(conflict)?;
+        if local.as_bytes() != expected.node_id.as_bytes()
+            || network_id(anchor) != expected.network_id
+        {
+            return Err(conflict());
+        }
+        return target_status(Some(state), local, anchor);
+    }
+    // replacement_paused verified this marker and either the persisted source
+    // identity or its tombstone. Only the package is needed for the UI.
+    #[derive(serde::Deserialize)]
+    struct Pause {
+        package: ReplacementPackage,
+    }
+    let pause: Pause = serde_json::from_slice(
+        &fs::read(dir.join(SOURCE)).map_err(|_| error(Code::Internal, "could not read pause"))?,
+    )
+    .map_err(|_| conflict())?;
+    let package_id = DigestId::from_bytes(*pause.package.id.as_bytes());
+    let prior = marker_present(&dir.join(RETIRED)).map_err(failed("could not read retirement"))?;
+    match action {
+        Action::ReplacementStatus if prior => Ok(Status::SourceRetired { package_id }),
+        Action::ReplacementStatus => Ok(Status::SourcePaused { package_id }),
+        Action::FinalizeReplacement { receipt } => {
+            let receipt: ReplacementReceipt = serde_json::from_str(receipt.as_str())
+                .map_err(|_| invalid("invalid replacement receipt"))?;
+            let saved =
+                if prior {
+                    Some(
+                        serde_json::from_slice(&fs::read(dir.join(RETIRED)).map_err(|_| {
+                            error(Code::Internal, "could not read retirement receipt")
+                        })?)
+                        .map_err(|_| conflict())?,
+                    )
+                } else {
+                    None
+                };
+            receipt
+                .retirement(&pause.package, saved.as_ref())
+                .map_err(|_| conflict())?;
+            NativeClient::finalize_node_replacement(profile, &receipt).map_err(failed(
+                "replacement cleanup incomplete; retry with the same receipt",
+            ))?;
+            Ok(Status::SourceRetired { package_id })
+        }
+        Action::AbortReplacement {
+            package_id: requested,
+            target_not_activated: true,
+        } if !prior && requested == package_id => {
+            NativeClient::abort_node_replacement(profile, pause.package.id, true)
+                .map_err(failed("could not abort the paused replacement"))?;
+            Ok(Status::None)
+        }
+        _ => Err(conflict()),
     }
 }
 

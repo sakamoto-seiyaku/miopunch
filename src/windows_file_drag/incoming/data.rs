@@ -254,8 +254,30 @@ impl Attachment {
         self.staged
             .get_or_init(|| {
                 let save = self.save.lock().unwrap().take().ok_or(STG_E_READFAULT)?;
+                let reservations = crate::file_transfer::reserve_staging(
+                    self.entries.iter().filter_map(|entry| entry.size),
+                    |size| {
+                        use crate::{file_transfer::FileError, spool_file};
+                        spool_file::SPOOL_BUDGET
+                            .reserve_file(size)
+                            .map_err(|limit| match limit {
+                                spool_file::SpoolLimit::PerFile => FileError::InvalidFile,
+                                spool_file::SpoolLimit::Process => FileError::Busy,
+                            })
+                    },
+                )
+                .map_err(|error| {
+                    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_BUSY};
+                    self.extraction.staging_finished(false);
+                    if matches!(error, crate::file_transfer::FileError::Busy) {
+                        HRESULT::from_win32(ERROR_BUSY.0)
+                    } else {
+                        E_INVALIDARG
+                    }
+                })?;
                 StagedSelection::receive(
                     save,
+                    reservations,
                     self.lifetime.clone(),
                     self.extraction.1.clone(),
                     self.extraction.clone(),
@@ -528,6 +550,7 @@ mod tests {
     fn fixture(
         fail: bool,
         body: &'static [u8],
+        size: u64,
         executor: tokio::runtime::Handle,
     ) -> (
         IDataObject,
@@ -539,7 +562,7 @@ mod tests {
             items: vec![DragFile {
                 id: "23400000000000000000000000000000".into(),
                 name: NAME.into(),
-                size: body.len() as u64,
+                size,
                 tree_entries: None,
                 preview: None,
             }],
@@ -601,13 +624,36 @@ mod tests {
     }
 
     #[test]
+    fn com_contents_rejects_oversize_staging_before_creating_a_directory() {
+        let _apartment = super::super::super::Apartment::open().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (object, extraction, calls, directory) = fixture(
+            false,
+            b"",
+            crate::spool_file::MAX_SPOOL_BYTES + 1,
+            runtime.handle().clone(),
+        );
+        extraction.begin_drop();
+        for _ in 0..2 {
+            let error = unsafe { object.GetData(&contents_format()) }.err().unwrap();
+            assert_eq!(error.code(), windows::Win32::Foundation::E_INVALIDARG);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(directory.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn com_contents_wait_for_drop_and_outlive_data_object_without_refetching() {
         let _apartment = super::super::super::Apartment::open().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let (object, extraction, calls, directory) = fixture(false, BODY, runtime.handle().clone());
+        let (object, extraction, calls, directory) =
+            fixture(false, BODY, BODY.len() as u64, runtime.handle().clone());
         let formats = Formats::register().unwrap();
         let contents = contents_format();
         unsafe {
@@ -712,7 +758,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (object, extraction, calls, directory) = fixture(true, BODY, runtime.handle().clone());
+        let (object, extraction, calls, directory) =
+            fixture(true, BODY, BODY.len() as u64, runtime.handle().clone());
         extraction.begin_drop();
         extraction.finish_drop(true);
         for _ in 0..2 {
@@ -741,7 +788,7 @@ mod tests {
             .build()
             .unwrap();
         for (fail, expected) in [(false, S_FALSE), (true, STG_E_READFAULT)] {
-            let (object, extraction, _, _) = fixture(fail, b"", runtime.handle().clone());
+            let (object, extraction, _, _) = fixture(fail, b"", 0, runtime.handle().clone());
             extraction.begin_drop();
             extraction.finish_drop(true);
             let mut medium = unsafe { object.GetData(&contents_format()).unwrap() };

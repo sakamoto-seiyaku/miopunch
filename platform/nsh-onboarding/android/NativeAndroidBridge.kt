@@ -120,12 +120,11 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeAbortHost(generation: Long, detail: String)
     @JvmStatic external fun nativeIsHostRunning(): Boolean
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
-    @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
+    @JvmStatic external fun nativeOnNetworkChanged(epoch: Long, sequence: Long, inventoryJson: String?)
 
     @JvmStatic private external fun nativeNotificationInit()
     @JvmStatic external fun nativeNotificationSession(lease: Long, flags: Int): Long
     @JvmStatic external fun nativeNotificationCurrent(lease: Long, session: Long, capture: Boolean): Boolean
-    @JvmStatic external fun nativeNotificationCanInvoke(lease: Long, session: Long, recipient: String): Boolean
     @JvmStatic external fun nativeNotificationEvent(lease: Long, event: String): Boolean
     @JvmStatic external fun nativeNotificationDetach(lease: Long)
 
@@ -204,8 +203,12 @@ object NativeAndroidBridge {
 
     @JvmStatic fun closeVpn(generation: Long): Boolean = MioCubeVpnService.close(generation)
 
-    @JvmStatic fun readNetworkInventoryJson(): String =
-        MioCubeVpnService.readNetworkInventoryJson(checkNotNull(appContext))
+    @JvmStatic fun readNetworkInventory(order: LongArray): String? {
+        val sample = MioCubeVpnService.readInventory(checkNotNull(appContext))
+        order[0] = sample.epoch
+        order[1] = sample.sequence
+        return sample.body
+    }
 
     @JvmStatic fun writeSecretClipboardText(text: String): Boolean =
         onMain(false) { AndroidClipboardBridge.writeSecretText(text) }
@@ -219,7 +222,7 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeProjectionConsent(id: Long, granted: Boolean): Boolean
     @JvmStatic external fun nativeProjectionStopped(id: Long, reason: String)
     @JvmStatic external fun nativeProjectionInputLost(id: Long)
-    @JvmStatic external fun nativeProjectionSound(id: Long, active: Boolean)
+    @JvmStatic external fun nativeProjectionSound(id: Long, generation: Long, active: Boolean)
     @JvmStatic external fun nativeProjectionBudget(
         id: Long, revision: Long, width: Int, height: Int, maxFps: Int, minKbps: Int, maxKbps: Int,
     ): Long
@@ -231,10 +234,13 @@ object NativeAndroidBridge {
         id: Long, ptsUs: Long, flags: Int, buffer: ByteBuffer, length: Int,
     ): Int
     @JvmStatic external fun nativeProjectionAudio(
-        id: Long, sequence: Int, ptsUs: Long, buffer: ByteBuffer?, length: Int,
+        id: Long, generation: Long, ptsUs: Long, buffer: ByteBuffer?, length: Int,
     ): Boolean
 
     @JvmStatic fun hostCodecs(): Int = StreamHostService.codecs()
+    @JvmStatic fun hostProfile(codec: Int, width: Int, height: Int, fps: Int, bitrate: Int): Boolean =
+        StreamHostService.supports(checkNotNull(appContext), HostPlan(codec, width, height, fps, bitrate, false))
+
     @JvmStatic fun hostOptions() {
         main.post {
             resumedActivity()?.let { it.startActivity(Intent(it, StreamHostActivity::class.java)) }

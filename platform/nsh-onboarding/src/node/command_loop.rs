@@ -61,6 +61,7 @@ pub(super) struct CommandLoop<A: Command> {
     epoch: NodeEpoch,
     sequence: u64,
     accepting: bool,
+    exit_only: bool,
     queue: VecDeque<(Class<A::Key>, A)>,
     running: Vec<(Ticket, Class<A::Key>)>,
 }
@@ -75,6 +76,7 @@ impl<A: Command> CommandLoop<A> {
             epoch: NodeEpoch::default(),
             sequence: 0,
             accepting: true,
+            exit_only: false,
             queue: VecDeque::new(),
             running: Vec::new(),
         }
@@ -94,7 +96,7 @@ impl<A: Command> CommandLoop<A> {
     }
 
     pub(super) fn can_publish(&self, ticket: Ticket) -> bool {
-        self.accepting && ticket.epoch == self.epoch
+        self.accepting && !self.exit_only && ticket.epoch == self.epoch
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -102,11 +104,14 @@ impl<A: Command> CommandLoop<A> {
     }
 
     pub(super) fn submit(&mut self, epoch: NodeEpoch, action: A) -> bool {
-        if !self.accepting || epoch != self.epoch {
+        // Exit belongs to this process, even if an exclusive open installed
+        // a new node between enqueue and admission. No edit crosses that fence.
+        let class = action.class();
+        if !self.accepting || (class != Class::Shutdown && (self.exit_only || epoch != self.epoch))
+        {
             action.reject();
             return false;
         }
-        let class = action.class();
         if class == Class::Shutdown {
             self.request_shutdown();
         }
@@ -167,6 +172,15 @@ impl<A: Command> CommandLoop<A> {
     pub(super) fn request_shutdown(&mut self) {
         self.accepting = false;
         self.advance_epoch();
+    }
+
+    pub(super) fn exit_only(&self) -> bool {
+        self.exit_only
+    }
+
+    pub(super) fn retry_exit_only(&mut self) {
+        self.exit_only = true;
+        self.accepting = true;
     }
 
     pub(super) fn resume_after_failed_shutdown(&mut self) {
@@ -245,6 +259,22 @@ mod tests {
         assert_eq!(commands.complete(second, 3), None);
         assert!(commands.idle());
         commands.resume_after_failed_shutdown();
+        assert!(commands.submit(commands.epoch(), Quit));
+    }
+
+    #[test]
+    fn process_exit_survives_open_and_cleanup_does_not_restore_edits() {
+        let mut commands = CommandLoop::new();
+        let opening = commands.epoch();
+        commands.advance_epoch();
+        assert!(!commands.submit(opening, Write(1, true)));
+        assert!(commands.submit(opening, Quit));
+        assert!(matches!(
+            commands.dispatch(),
+            Some(Dispatch::Shutdown(Quit))
+        ));
+        commands.retry_exit_only();
+        assert!(!commands.submit(commands.epoch(), Refresh));
         assert!(commands.submit(commands.epoch(), Quit));
     }
 

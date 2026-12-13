@@ -700,6 +700,26 @@ test -x /bin/bash
     }
 }
 
+#[cfg(test)]
+#[test]
+fn short_command_records_reach_the_pane_before_stdin_eof() {
+    let workspace = format!("mio-{}", "a".repeat(32));
+    // LocalAPI sends each padded base64 line as soon as stdin produces it.
+    for (line, keys) in [
+        (b"AA==\n".as_slice(), "41 41 3d 3d 0a"),
+        (b"/wo=\n".as_slice(), "2f 77 6f 3d 0a"),
+        (b".\n".as_slice(), "2e 0a"),
+    ] {
+        let input = TerminalInput::Bytes {
+            data: line.to_vec(),
+        };
+        assert_eq!(
+            ControlClient::encode(&workspace, &input).unwrap(),
+            format!("send-keys -t {workspace}:0.0 -H {keys}\n").into_bytes()
+        );
+    }
+}
+
 pub(crate) struct ControlClient {
     child: Child,
     pub input: Option<ChildStdin>,

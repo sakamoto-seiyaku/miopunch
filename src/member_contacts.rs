@@ -16,6 +16,7 @@ use std::{
 // fallback candidates and have to pass the ordinary handshake again.
 const RECENT_SECONDS: u64 = 300;
 const MAX_PEERS: usize = 64;
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 const MAX_ROUTES: usize = 8;
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedContact {
@@ -158,7 +159,7 @@ impl MemberContacts {
     ) -> io::Result<Self> {
         let file = directory.join("member.contacts.json");
         let saved: Vec<SavedContact> = match std::fs::read(&file) {
-            Ok(bytes) if bytes.len() <= 64 * 1024 => {
+            Ok(bytes) if bytes.len() <= MAX_SNAPSHOT_BYTES => {
                 serde_json::from_slice(&bytes).map_err(io::Error::other)?
             }
             Ok(_) => {
@@ -312,10 +313,54 @@ impl MemberContacts {
         Ok(())
     }
 
+    // Retain the live cache for current dials. On disk, spend bytes on
+    // recent verified routes first and spread equal-quality routes over peers.
+    fn snapshot(mut image: Vec<SavedContact>, now: u64) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&image).map_err(io::Error::other)?;
+        if bytes.len() <= MAX_SNAPSHOT_BYTES {
+            return Ok(bytes);
+        }
+        let mut candidates = Vec::new();
+        for (index, entry) in image.iter_mut().enumerate() {
+            for (rank, route) in entry.routes.drain(..).enumerate() {
+                candidates.push((index, rank, route));
+            }
+        }
+        candidates.sort_by_key(|(_, rank, route)| {
+            (
+                !route.is_recent(now),
+                !route.verified,
+                *rank,
+                std::cmp::Reverse(route.observed_at),
+            )
+        });
+        let mut size = 2; // JSON array brackets
+        let mut peers = 0;
+        for (index, _, route) in candidates {
+            let entry = &mut image[index];
+            let first = entry.routes.is_empty();
+            let overhead = if first {
+                serde_json::to_vec(entry).map_err(io::Error::other)?.len() + usize::from(peers > 0)
+            } else {
+                1 // separator inside routes
+            };
+            let added = overhead + serde_json::to_vec(&route).map_err(io::Error::other)?.len();
+            if size + added <= MAX_SNAPSHOT_BYTES {
+                size += added;
+                peers += usize::from(first);
+                entry.routes.push(route);
+            }
+        }
+        image.retain(|entry| !entry.routes.is_empty());
+        let bytes = serde_json::to_vec(&image).map_err(io::Error::other)?;
+        debug_assert_eq!(bytes.len(), size);
+        Ok(bytes)
+    }
+
     fn flush(&self, disk: &mut Persistence) -> io::Result<()> {
         if disk.dirty_since.is_some() {
             let image: Vec<_> = self.saved.lock().unwrap().values().cloned().collect();
-            let bytes = serde_json::to_vec(&image).map_err(io::Error::other)?;
+            let bytes = Self::snapshot(image, crate::service_policy::now())?;
             crate::native_files::write_private_atomic(&self.file, &bytes)?;
             *disk = Persistence::default();
         }
@@ -731,4 +776,37 @@ mod tests {
         resources.endpoint().close().await;
         node.close().await;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn long_relay_hints_fit_on_reopen_without_losing_verified_peers() {
+    let contacts = (0..MAX_PEERS)
+        .map(|peer| {
+            let mut routes = vec![SavedRoute {
+                address: TransportAddr::Ip("127.0.0.1:1234".parse().unwrap()),
+                verified: true,
+                observed_at: 20,
+            }];
+            for index in 1..MAX_ROUTES {
+                let url = format!("https://relay.example/{index}/{}", "x".repeat(160));
+                routes.push(SavedRoute {
+                    address: TransportAddr::Relay(url.parse().unwrap()),
+                    verified: false,
+                    observed_at: 20,
+                });
+            }
+            SavedContact {
+                id: iroh::SecretKey::from_bytes(&[peer as u8; 32]).public(),
+                routes,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(serde_json::to_vec(&contacts).unwrap().len() > MAX_SNAPSHOT_BYTES);
+    let bytes = MemberContacts::snapshot(contacts, 20).unwrap();
+    assert!(bytes.len() <= MAX_SNAPSHOT_BYTES);
+    let reopened: Vec<SavedContact> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reopened.len(), MAX_PEERS);
+    assert!(reopened.iter().all(|entry| entry.routes[0].verified));
+    assert_eq!(MemberContacts::snapshot(reopened, 20).unwrap(), bytes);
 }

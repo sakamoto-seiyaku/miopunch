@@ -240,8 +240,10 @@ pub trait MemberFusionAdmission: std::fmt::Debug + Send + Sync {
         None
     }
 
-    /// Subscribe to every effective UDP membership or observer-permission change.
-    /// Return None unless both are covered; legacy policies are rechecked periodically.
+    /// Subscribe once per round, before checking membership and observer permissions.
+    /// Notify on every effective change (including disable/re-enable), never on a
+    /// redundant write. Changes and sender closure invalidate the entire round.
+    /// Return None unless all sources are covered; those policies are rechecked periodically.
     fn udp_authorization_revision(&self, _connection: &Connection) -> Option<watch::Receiver<u64>> {
         None
     }
@@ -675,6 +677,13 @@ impl Drop for EndpointOwner {
 }
 
 impl MemberFusionEndpoint {
+    /// Idle sessions currently occupying this endpoint's standby pool.
+    /// Use live peer identities separately for deduplication. This snapshot
+    /// excludes pending dials and does not reserve a place for a new one.
+    pub fn standby_occupancy(&self) -> usize {
+        self.inner.fusion.standby.occupancy()
+    }
+
     /// TLS identity of this member endpoint.
     pub fn id(&self) -> EndpointId {
         self.inner.endpoint.id()

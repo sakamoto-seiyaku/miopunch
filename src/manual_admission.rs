@@ -555,6 +555,8 @@ impl NativeNetwork {
         Ok(())
     }
 
+    /// Stable network and issuer material for ordinary pairing. Live route
+    /// hints belong to the initial delivery, never to its eligibility check.
     pub fn manual_invitation(&self) -> Result<ManualInvitation, ManualAdmissionError> {
         if !self.is_admin(self.node_key.verifying_key()) {
             return Err(ManualAdmissionError::Rejected);
@@ -1009,7 +1011,16 @@ impl NativeNetwork {
             self.recover_admission_state().await?;
             self.store.ensure_admissions_open().await?;
             self.restricted_connection(&delivery.connection)?;
-            if self.node_key.verifying_key() != delivery.local
+            // Changing a precode can preserve both issuer and seed. A delayed
+            // material handle must still belong to the committed wire request.
+            let (attempt, _) = self
+                .store
+                .local_admission_progress()
+                .await?
+                .ok_or(ManualAdmissionError::Rejected)?;
+            if attempt.request_id != delivery.request_id
+                || attempt.progress == ApplicationProgress::Rejected
+                || self.node_key.verifying_key() != delivery.local
                 || self.join.map(|binding| binding.encode()) != Some(delivery.binding.encode())
                 || self.anchor != delivery.binding.invitation.anchor
                 || delivery.connection.remote_id() != delivery.binding.invitation.contact

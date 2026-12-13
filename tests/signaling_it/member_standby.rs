@@ -615,7 +615,7 @@ async fn first_product_ping_joins_crossed_background_dials() {
 
 #[tokio::test]
 async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session() {
-    use miocube_native::forwarding::Protocol;
+    use miocube_native::forwarding::{Exchange, Protocol};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (_root, relay, provider, consumer, release, proxy) = held_first_contact().await;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -628,6 +628,10 @@ async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session()
         target,
         consumer.status().await.node.node_id,
     )
+    .await
+    .unwrap();
+    provider
+        .enable_forwarding(Protocol::Tcp, vec![target])
         .await
         .unwrap();
     let address = iroh::EndpointAddr::new(provider.address().id);
@@ -637,10 +641,11 @@ async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session()
         let response = [sequence + 1; 19];
         let exchange = consumer.forward_exchange(
             address.clone(),
-            Protocol::Tcp,
+            Exchange::Tcp {
+                response_bytes: response.len(),
+            },
             target,
             &request,
-            response.len(),
         );
         tokio::pin!(exchange);
         if sequence == 0 {

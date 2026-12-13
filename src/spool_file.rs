@@ -15,8 +15,8 @@ const SPOOL_PREFIX: &str = ".miocube-spool-";
 const SPOOL_SUFFIX: &str = ".tmp";
 
 // Sequential clipboard reads don't use this budget. Only disk-backed staging does.
-pub(crate) const MAX_SPOOL_BYTES: u64 = miocube_types::host_ipc::LOCAL_API_MAX_FILE_BYTES;
-const MAX_ACTIVE_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_SPOOL_BYTES: u64 = miocube_types::host_ipc::MAX_STAGED_FILE_BYTES;
+const MAX_ACTIVE_SPOOL_BYTES: u64 = miocube_types::host_ipc::MAX_PROCESS_STAGED_BYTES;
 pub(crate) static SPOOL_BUDGET: SpoolBudget =
     SpoolBudget::new(MAX_SPOOL_BYTES, MAX_ACTIVE_SPOOL_BYTES);
 
@@ -513,6 +513,32 @@ mod tests {
         upload.append(b"abce").unwrap();
         assert!(upload.seal(4, &hash).is_err());
         assert_eq!(BUDGET.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn staging_shares_the_upload_budget_and_releases_only_with_the_last_reader() {
+        use crate::file_transfer::FileError;
+        use std::sync::Arc;
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 8);
+        let reserve = |sizes| {
+            crate::file_transfer::reserve_staging(sizes, |size| {
+                BUDGET.reserve_file(size).map_err(|limit| match limit {
+                    SpoolLimit::PerFile => FileError::InvalidFile,
+                    SpoolLimit::Process => FileError::Busy,
+                })
+            })
+        };
+        let upload = BUDGET.reserve_file(3).unwrap();
+        assert!(matches!(reserve([1, 5]), Err(FileError::InvalidFile)));
+        assert!(matches!(reserve([4, 2]), Err(FileError::Busy)));
+        let staged = Arc::new(reserve([4, 1]).unwrap());
+        let reader = staged.clone();
+        drop(staged);
+        assert!(matches!(BUDGET.reserve_file(1), Err(SpoolLimit::Process)));
+        drop(reader);
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 3);
+        drop(upload);
+        assert!(reserve([4, 4]).is_ok());
     }
 
     #[test]

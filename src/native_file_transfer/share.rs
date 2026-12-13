@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -22,7 +22,7 @@ use super::{
     SendSource,
 };
 use crate::{
-    file_transfer::{FileState, TASK_HISTORY},
+    file_transfer::{FileState, ShareBatch, TASK_HISTORY},
     native_client::ClientError,
 };
 
@@ -99,6 +99,30 @@ impl OwnedFileSelection {
                 })
                 .collect(),
         )
+    }
+
+    /// Each approval owns one source (index zero), unlike a multi-item drag.
+    /// Submit the returned selection once, not once per available worker.
+    #[cfg(any(windows, test))]
+    pub(crate) fn from_companion_share(
+        approved: Vec<(DragFile, Arc<dyn DragSource>)>,
+    ) -> Result<Self, FileError> {
+        if approved.is_empty() || approved.iter().any(|(file, _)| !file.valid()) {
+            return Err(FileError::InvalidFile);
+        }
+        Ok(Self(
+            approved
+                .into_iter()
+                .map(|(descriptor, reader)| SelectedFile {
+                    source: Ok(SendSource::Companion(CompanionSource {
+                        reader,
+                        index: 0,
+                        tree_entries: descriptor.tree_entries,
+                    })),
+                    descriptor,
+                })
+                .collect(),
+        ))
     }
 
     /// A system share can acknowledge handoff once all source handles are open.
@@ -180,6 +204,8 @@ type DropOutcome = Result<FileReceipt, FileError>;
 pub(crate) struct DropCompletion(tokio::sync::watch::Receiver<Option<DropOutcome>>);
 
 impl DropCompletion {
+    /// This is a subscription, not ownership of the accepted work. Losing
+    /// the request or dropping the waiter never cancels the group.
     pub async fn wait(mut self) -> DropOutcome {
         let result = self
             .0
@@ -230,33 +256,29 @@ impl FileShares {
         Ok(())
     }
 
-    pub(super) fn remove_task(&self, id: &str) {
+    pub(super) fn remove_task(&self, mut status: FileTaskStatus) {
         let mut groups = self.0.lock().unwrap();
-        if let Some(index) = groups.iter().position(|group| {
+        for group_index in 0..groups.len() {
+            let group = &groups[group_index];
             let mut items = group.items.lock().unwrap();
-            let Some(index) = items.iter().position(|item| item.task_id == id) else {
-                return false;
+            let Some(index) = items.iter().position(|item| item.task_id == status.id) else {
+                continue;
             };
             let mut hidden = group.hidden.lock().unwrap();
             hidden.insert(index);
+            status.retire_share_item(group.drop.is_some());
+            items[index].outcome = FileShareItemOutcome::Task {
+                status: Box::new(status),
+            };
             group.changed();
             if group.drop.is_some() {
-                let item = &mut items[index];
-                // Removing a saved row does not change the result of the
-                // accepted drop. An abandoned, unfinished item cannot succeed.
-                if matches!(&item.outcome, FileShareItemOutcome::Task { status }
-                    if status.state == FileState::Paused && !status.can_check_saved)
-                {
-                    item.outcome = FileShareItemOutcome::NotStarted {
-                        reason: FileError::Cancelled,
-                    };
-                }
                 group.publish_drop_result(&items);
-                return false;
+            } else if hidden.len() == items.len() && Arc::strong_count(group) == 1 {
+                drop(hidden);
+                drop(items);
+                groups.remove(group_index);
             }
-            hidden.len() == items.len() && Arc::strong_count(group) == 1
-        }) {
-            groups.remove(index);
+            return;
         }
     }
 
@@ -264,6 +286,10 @@ impl FileShares {
         for group in self.0.lock().unwrap().iter() {
             let mut items = group.items.lock().unwrap();
             if let Some(item) = items.iter_mut().find(|item| item.task_id == status.id) {
+                // A late worker snapshot must not reanimate an abandoned row.
+                if group.hidden.lock().unwrap().contains(&item.entry_id) {
+                    return;
+                }
                 item.outcome = FileShareItemOutcome::Task {
                     status: Box::new(status),
                 };
@@ -317,31 +343,44 @@ impl NativeFiles {
         selection: OwnedFileSelection,
         drop_result: Option<tokio::sync::watch::Sender<Option<DropOutcome>>>,
     ) -> Result<(), FileError> {
+        let batch = ShareBatch::admit(selection.0, |item| {
+            (&item.descriptor.id, &item.descriptor.name)
+        })?;
         let mut jobs = self.jobs.lock().unwrap();
         let peer = address.id.to_string();
         self.check_send(&peer)?;
         let mut groups = self.shares.0.lock().unwrap();
+        let ids: BTreeSet<_> = batch
+            .items()
+            .iter()
+            .map(|item| &item.descriptor.id)
+            .collect();
+        if groups.iter().any(|group| {
+            group.id == id
+                || group
+                    .items
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|item| ids.contains(&item.task_id))
+        }) {
+            return Err(FileError::Busy);
+        }
         FileShares::make_room(&mut groups)?;
         let group = Arc::new(FileShare {
             cancel_queued: CancellationToken::new(),
             drop: drop_result.map(|sender| DropResult {
-                original_id: selection
-                    .0
-                    .first()
-                    .expect("nonempty selection")
-                    .descriptor
-                    .id
-                    .clone(),
+                original_id: batch.items()[0].descriptor.id.clone(),
                 sender,
             }),
             id,
             peer,
             hidden: Default::default(),
-            remaining: AtomicUsize::new(selection.0.len()),
+            remaining: AtomicUsize::new(batch.items().len()),
             revision: self.shares.1.clone(),
             items: Mutex::new(
-                selection
-                    .0
+                batch
+                    .items()
                     .iter()
                     .enumerate()
                     .map(|(entry_id, file)| FileShareItem {
@@ -364,27 +403,7 @@ impl NativeFiles {
         jobs.retain(|job| !job.is_finished());
         jobs.push(tokio::spawn(async move {
             use futures_util::{StreamExt, stream};
-            // Preserve selection order inside each collision family. Long names
-            // can lose their distinguishing stem during suffix insertion.
-            let serialize = selection
-                .0
-                .iter()
-                .any(|file| file.descriptor.name.len() + 23 > crate::file_transfer::MAX_BASENAME);
-            let mut queues = Vec::<VecDeque<_>>::new();
-            let mut families = BTreeMap::new();
-            for (index, file) in selection.0.into_iter().enumerate() {
-                let key = if serialize {
-                    String::new()
-                } else {
-                    collision_family(&file.descriptor.name)
-                };
-                let lane = *families.entry(key).or_insert_with(|| {
-                    queues.push(VecDeque::new());
-                    queues.len() - 1
-                });
-                queues[lane].push_back((index, file));
-            }
-            stream::iter(queues)
+            stream::iter(batch.into_lanes())
                 .for_each_concurrent(super::ACTIVE_TASKS, |queue| {
                     let (group, service) = (&group, &service);
                     let (resources, address) = (&resources, &address);
@@ -485,19 +504,6 @@ impl NativeFiles {
     }
 }
 
-fn collision_family(name: &str) -> String {
-    let mut name = name.to_lowercase();
-    let dot = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
-    let extension = name.split_off(dot);
-    while let Some((stem, n)) = name.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
-        if n.parse::<u64>().is_err() {
-            break;
-        }
-        name.truncate(stem.len());
-    }
-    name + &extension
-}
-
 impl FileShare {
     fn changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);
@@ -534,7 +540,15 @@ impl FileShare {
                 outcome = Some(item_result);
             }
         }
-        drop.sender.send_replace(outcome);
+        // A late query subscribes to the same receipt. Retiring a visible
+        // task must not publish a second completion for the original drop.
+        drop.sender.send_if_modified(|previous| {
+            if *previous == outcome {
+                return false;
+            }
+            *previous = outcome;
+            true
+        });
     }
 
     async fn send_item(
@@ -656,11 +670,106 @@ mod tests {
 
     #[test]
     fn suffix_variants_share_a_queue() {
+        let files = ["Report (2) (3).PDF", "report.pdf", "other.pdf"]
+            .map(|name| (NativeFiles::new_task_id(), name));
+        let lanes = ShareBatch::admit(Vec::from(files), |(id, name)| (id.as_str(), *name))
+            .unwrap()
+            .into_lanes();
+        assert_eq!(lanes.len(), 2);
+        assert_eq!((lanes[0][0].0, lanes[0][1].0, lanes[1][0].0), (0, 1, 2));
+    }
+
+    #[test]
+    fn abandoned_rows_retire_but_live_pauses_block_eviction() {
+        let shares = FileShares::default();
+        let mut paused = Vec::new();
+        for index in 0..TASK_HISTORY as u64 {
+            let id = index.to_string();
+            let mut task = FileTaskStatus::new(id, "send", String::new(), "a".into(), 1);
+            task.state = FileState::Paused;
+            paused.push(task.clone());
+            let group = share(
+                index,
+                FileShareItemOutcome::Task {
+                    status: Box::new(task),
+                },
+            );
+            let mut sibling = FileTaskStatus::new(
+                format!("sibling-{index}"),
+                "send",
+                String::new(),
+                "b".into(),
+                1,
+            );
+            sibling.state = FileState::Complete;
+            group.items.lock().unwrap().push(FileShareItem {
+                entry_id: 1,
+                task_id: sibling.id.clone(),
+                name: sibling.name.clone(),
+                size: 1,
+                directory: false,
+                outcome: FileShareItemOutcome::Task {
+                    status: Box::new(sibling),
+                },
+            });
+            shares.0.lock().unwrap().push_back(group);
+        }
         assert_eq!(
-            collision_family("Report (2) (3).PDF"),
-            collision_family("report.pdf")
+            FileShares::make_room(&mut shares.0.lock().unwrap()),
+            Err(FileError::Busy)
         );
-        assert_ne!(collision_family("a.pdf"), collision_family("b.pdf"));
+        for status in paused {
+            shares.remove_task(status);
+        }
+        let mut groups = shares.0.lock().unwrap();
+        assert_eq!(groups.len(), TASK_HISTORY);
+        assert!(groups.iter().all(|group| {
+            group
+                .items
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|item| item.outcome.terminal())
+        }));
+        FileShares::make_room(&mut groups).unwrap();
+        assert_eq!(groups[0].id, 1);
+    }
+
+    #[tokio::test]
+    async fn losing_the_initial_drop_waiter_does_not_consume_the_result() {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let mut group = share(
+            7,
+            FileShareItemOutcome::Queued {
+                waiting_for_slot: false,
+            },
+        );
+        Arc::get_mut(&mut group).unwrap().drop = Some(DropResult {
+            original_id: "7".into(),
+            sender,
+        });
+        let initial = DropCompletion(receiver);
+        drop(initial);
+        let receipt = FileReceipt {
+            id: "7".into(),
+            size: 1,
+            sha256: "00".repeat(32),
+            saved_name: "a".into(),
+        };
+        let mut status = FileTaskStatus::new("7".into(), "send", String::new(), "a".into(), 1);
+        status.state = FileState::Complete;
+        status.receipt = Some(receipt.clone());
+        let shares = FileShares::default();
+        shares.0.lock().unwrap().push_back(group.clone());
+        // Retirement can run before the resume worker updates the group.
+        shares.remove_task(status.clone());
+        let observer = group.drop.as_ref().unwrap().sender.subscribe();
+        shares.update_task(status);
+        group.publish_drop_result(&group.items.lock().unwrap());
+        assert!(!observer.has_changed().unwrap());
+        let later = DropCompletion(observer);
+        assert_eq!(later.wait().await, Ok(receipt));
+        assert!(!group.cancel_queued.is_cancelled());
     }
 
     #[test]

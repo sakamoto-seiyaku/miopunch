@@ -10,6 +10,7 @@ private fun filters() {
     check(allow())
     check(!allow(app = own, op = null))
     check(!allow(op = own))
+    check(!allow(op = null))
     check(!allow(marked = true))
     check(!allow(mirror = true))
     check(!allow(profile = false))
@@ -114,6 +115,20 @@ private fun singleUse() {
 }
 
 private fun lifecycle() {
+    for (event in listOf("lock", "disconnect", "stop")) {
+        var live = true
+        afterNotificationBaseline({ live }, { live = false; mapOf("old" to 3L) }) {
+            error("published after $event")
+        }
+        val fresh = NotificationHandles<String>(10, 11)
+        afterNotificationBaseline({ true }, { mapOf("old" to 3L) }) { snapshot ->
+            snapshot.forEach { (key, time) -> fresh.suppress(key, time) }
+        }
+        fresh.remove("old", 2)
+        check(fresh.post("old", 3, 10, true, "baseline") == null)
+        fresh.remove("old", 3)
+        check(fresh.post("old", 4, 11, true, "new")?.lifetime == 1L)
+    }
     val old = NotificationHandles<String>(7, 9)
     old.suppress("offline")
     check(old.post("offline", 1, 1, true, "history") == null)

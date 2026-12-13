@@ -9,8 +9,8 @@ use std::{
 use tokio::sync::watch;
 
 pub use miocube_types::desktop_stream::{
-    AUDIO_VOLUME_STEPS, VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsPatch,
-    clamp_audio_volume_percent,
+    AUDIO_VOLUME_STEPS, VIEWER_PREFS_FILE_NAME, ViewerPrefs, ViewerPrefsEditId, ViewerPrefsEdits,
+    ViewerPrefsPatch, clamp_audio_volume_percent,
 };
 
 /// Persists normalized preferences atomically with private file permissions.
@@ -104,12 +104,49 @@ impl ViewerPrefsStore {
         &self,
         patch: ViewerPrefsPatch,
     ) -> io::Result<(u64, ViewerPrefs)> {
+        self.update_async(move |prefs| patch.apply(prefs)).await
+    }
+
+    /// The edit identity survives a no-op, persistence failure or join error.
+    pub async fn save_edit(
+        &self,
+        id: ViewerPrefsEditId,
+        patch: ViewerPrefsPatch,
+    ) -> (ViewerPrefsEditId, io::Result<(u64, ViewerPrefs)>) {
+        (id, self.apply_patch_async(patch).await)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) async fn adopt_display(
+        &self,
+        expected: Option<u32>,
+        active: u32,
+        available: Vec<u32>,
+    ) -> io::Result<(u64, ViewerPrefs)> {
+        self.update_async(move |prefs| {
+            // Compare inside the same critical section as atomic replacement.
+            // A newer panel pick wins unless this topology proves it is gone.
+            if prefs.display_id == expected
+                || prefs
+                    .display_id
+                    .is_some_and(|id| !available.is_empty() && !available.contains(&id))
+            {
+                prefs.display_id = Some(active);
+            }
+        })
+        .await
+    }
+
+    async fn update_async(
+        &self,
+        mutate: impl FnOnce(&mut ViewerPrefs) + Send + 'static,
+    ) -> io::Result<(u64, ViewerPrefs)> {
         let store = self.clone();
         let permit = self.persistence.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             // Retain order even if the submitting view closes during sync_all.
             let _permit = permit;
-            store.apply_patch(patch)
+            store.update(mutate)
         })
         .await
         .map_err(io::Error::other)?
@@ -502,5 +539,50 @@ mod tests {
         );
         assert_eq!(*rx.borrow_and_update(), (1, saved));
         assert_eq!(ViewerPrefs::load(&blocker), saved);
+    }
+
+    #[tokio::test]
+    async fn edits_settle_even_on_failure_and_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        let store = ViewerPrefsStore::open(path.clone());
+        fs::write(&path, b"not a directory").unwrap();
+        let mut edits = ViewerPrefsEdits::default();
+        let patch = ViewerPrefsPatch::Vsync(false);
+        let first = edits.begin(patch);
+        let later = edits.begin(ViewerPrefsPatch::AudioEnabled(false));
+        let (id, result) = store.save_edit(first, patch).await;
+        assert!(result.is_err());
+        edits.settle(id);
+        let effective = edits.effective(store.current());
+        assert!(effective.vsync && !effective.audio_enabled);
+        edits.settle(later);
+        fs::remove_file(&path).unwrap();
+        for _ in 0..2 {
+            let (id, saved) = store.save_edit(edits.begin(patch), patch).await;
+            assert_eq!(saved.unwrap().0, 1);
+            edits.settle(id);
+        }
+        assert!(!ViewerPrefsStore::open(path).current().vsync);
+    }
+
+    #[tokio::test]
+    async fn topology_cannot_overwrite_an_unread_available_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ViewerPrefsStore::open(dir.path().into());
+        store
+            .apply_patch(ViewerPrefsPatch::DisplayId(Some(2)))
+            .unwrap();
+        let mut watch = store.subscribe();
+        store
+            .apply_patch_async(ViewerPrefsPatch::DisplayId(Some(3)))
+            .await
+            .unwrap();
+        let snapshot = store.adopt_display(Some(2), 1, vec![1, 3]).await.unwrap();
+        assert_eq!(snapshot.1.display_id, Some(3));
+        assert_eq!(*watch.borrow_and_update(), snapshot);
+        assert_eq!(ViewerPrefs::load(dir.path()).display_id, Some(3));
+        let fallback = store.adopt_display(Some(2), 1, vec![1]).await.unwrap();
+        assert_eq!(fallback.1.display_id, Some(1));
     }
 }

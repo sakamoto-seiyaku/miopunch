@@ -212,7 +212,7 @@ impl FileSelection {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| file_transfer::is_basename(name))
+            .filter(|name| native_basename(name))
             .ok_or(FileError::InvalidFile)?
             .to_owned();
         let mut options = tokio::fs::OpenOptions::new();
@@ -676,35 +676,11 @@ pub(crate) fn publication_names<'a>(
 }
 
 fn native_basename(name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        // Win32 also reserves the device portion of names that have extensions.
-        let device = name
-            .split('.')
-            .next()
-            .unwrap_or(name)
-            .trim_end_matches(' ')
-            .to_ascii_uppercase();
-        if name.ends_with(['.', ' '])
-            || name.contains(['<', '>', '"', '|', '?', '*'])
-            || matches!(
-                device.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            )
-            || device
-                .strip_prefix("COM")
-                .or_else(|| device.strip_prefix("LPT"))
-                .is_some_and(|port| {
-                    matches!(
-                        port,
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    )
-                })
-        {
-            return false;
-        }
+    if cfg!(windows) {
+        file_transfer::is_windows_component(name)
+    } else {
+        file_transfer::is_basename(name)
     }
-    file_transfer::is_basename(name)
 }
 
 #[cfg(unix)]
@@ -881,6 +857,21 @@ impl ReceiveSink {
     }
 }
 impl FileSink for ReceiveSink {
+    fn verify_tree(&mut self) -> FileFuture<'_, ()> {
+        Box::pin(async move {
+            self.finish_start().await?;
+            self.sink().verify_tree().await
+        })
+    }
+
+    fn release_unpublished_name(&mut self) {
+        if let ReceiveAdapter::External(sink) | ReceiveAdapter::Companion { sink, .. } =
+            &mut self.adapter
+        {
+            sink.release_unpublished_name();
+        }
+    }
+
     fn publication_committed(&self) -> bool {
         if self.publication.is_some() {
             return true;
@@ -888,7 +879,10 @@ impl FileSink for ReceiveSink {
         match &self.adapter {
             ReceiveAdapter::File(sink) => sink.publication != Publication::Staged,
             ReceiveAdapter::Directory(sink) => sink.publication != Publication::Staged,
-            _ => false,
+            ReceiveAdapter::External(sink) | ReceiveAdapter::Companion { sink, .. } => {
+                sink.publication_committed()
+            }
+            ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => false,
         }
     }
 
@@ -1039,7 +1033,7 @@ impl FileSink for ReceiveSink {
                 };
                 let result = match &mut adapter {
                     ReceiveAdapter::File(sink) => sink.publish(size, before),
-                    ReceiveAdapter::Directory(sink) => sink.publish(before),
+                    ReceiveAdapter::Directory(sink) => sink.publish(&cancel, before),
                     _ => unreachable!("only local storage publishes here"),
                 };
                 (adapter, result)
@@ -1050,6 +1044,11 @@ impl FileSink for ReceiveSink {
 
     fn saved_during_close(&mut self) -> FileFuture<'_, Option<String>> {
         Box::pin(async move {
+            if let ReceiveAdapter::External(sink) | ReceiveAdapter::Companion { sink, .. } =
+                &mut self.adapter
+            {
+                return sink.saved_during_close().await;
+            }
             match self.join_publication().await {
                 Err(FileError::Interrupted) => {
                     // A close won before rename. Restore the owned handle so
@@ -1220,12 +1219,17 @@ pub(crate) struct DragFile {
 impl DragFile {
     pub fn valid(&self) -> bool {
         file_transfer::is_lowercase_hex(&self.id, 32)
-            && file_transfer::is_basename(&self.name)
+            && native_basename(&self.name)
             && self.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
             && self.preview.as_ref().is_none_or(|entries| {
                 self.tree_entries == Some(entries.len() as u64)
+                    && entries
+                        .iter()
+                        .filter_map(|entry| entry.size)
+                        .try_fold(0u64, u64::checked_add)
+                        == Some(self.size)
                     && entries.iter().enumerate().all(|(index, entry)| {
-                        file_transfer::is_basename(&entry.name)
+                        native_basename(&entry.name)
                             && entry.name.encode_utf16().count() <= file_transfer::MAX_BASENAME
                             && entry.parent <= index
                             && (entry.parent == 0 || entries[entry.parent - 1].size.is_none())
@@ -1682,7 +1686,7 @@ impl CompanionTreeUpload {
                 .copied()
                 .flatten()
                 .ok_or(FileError::InvalidFile)?;
-            if !file_transfer::is_basename(&item.name)
+            if !native_basename(&item.name)
                 || item.name.encode_utf16().count() > file_transfer::MAX_BASENAME
             {
                 return Err(FileError::InvalidFile);
@@ -1939,6 +1943,28 @@ impl Drop for ReceiveOwner {
     }
 }
 
+#[cfg(target_os = "android")]
+impl crate::native_client::NativeClient {
+    /// Capture the notification cursor before enumerating durable private files.
+    pub fn pending_file_exports(&self) -> (u64, Vec<file_transfer::ReceivedFile<PathBuf>>) {
+        let runtime = self.runtime();
+        let files = &runtime.files;
+        (
+            files.tasks.receipt_revision(),
+            files.journal.pending_exports(),
+        )
+    }
+
+    /// Call only after Downloads durably owns this exact source and its retry
+    /// state or terminal result. Re-acknowledge retained rows after each open.
+    pub fn acknowledge_file_export(
+        &self,
+        file: &file_transfer::ReceivedFile<PathBuf>,
+    ) -> Result<(), FileError> {
+        self.runtime().files.journal.acknowledge_export(file)
+    }
+}
+
 #[cfg(feature = "nat-lab-test-hooks")]
 impl crate::native_client::NativeClient {
     pub fn test_fail_file_settlement(&self, operation: &'static str) {
@@ -1971,7 +1997,7 @@ impl NativeFiles {
     ) -> io::Result<Self> {
         let metadata_only = external_backend.is_some();
         let journal = journal::Journal::open_with_mode(profile, metadata_only)?;
-        let tasks = FileTasks::default();
+        let tasks = FileTasks::with_quarantined_sends(journal.quarantined());
         let mut paused_sends = BTreeMap::new();
         for record in journal.restorable() {
             let (path, source_required) = match &record {
@@ -1984,8 +2010,10 @@ impl NativeFiles {
                         source: None,
                         commit_possible: checkpoint.commit_possible,
                     };
-                    let source_required = retained.needs_source();
-                    paused_sends.insert(retained.offer.id.clone(), retained);
+                    let source_required = !checkpoint.restart_required && retained.needs_source();
+                    if !checkpoint.restart_required {
+                        paused_sends.insert(retained.offer.id.clone(), retained);
+                    }
                     (None, source_required)
                 }
                 journal::Record::Receive { location, .. } => {
@@ -2372,7 +2400,11 @@ impl NativeFiles {
         let removal = self.tasks.begin_removal(id, None, false)?;
         self.journal.remove(id)?;
         self.paused_sends.lock().unwrap().remove(id);
-        self.shares.remove_task(id);
+        // The reservation excludes the next resume. The worker may still
+        // be publishing its final snapshot into the share.
+        if let Some(status) = self.tasks.status_for(id) {
+            self.shares.remove_task(status);
+        }
         removal.finish();
         Ok(())
     }
@@ -2598,13 +2630,11 @@ impl NativeFiles {
                 location: destination.clone(),
             })
             .await?;
-        self.tasks.update(id, |status| {
-            status.bytes = receipt.size;
-            status.state = file_transfer::FileState::Complete;
-            status.error = None;
-            status.local_path = Some(destination.0);
-            status.receipt = Some(receipt);
-        });
+        // The removal reservation still excludes any new owner. Finish also
+        // advances the receipt cursor watched by the Downloads worker.
+        self.tasks
+            .update(id, |status| status.local_path = Some(destination.0));
+        self.tasks.finish(id, &Ok(receipt));
         Ok(())
     }
 
@@ -2926,7 +2956,7 @@ impl NativeFiles {
         address: EndpointAddr,
         name: String,
         upload: crate::spool_file::SealedUpload,
-    ) -> Result<String, FileError> {
+    ) -> Result<(String, file_transfer::SendAttempt), FileError> {
         let (size, digest) = upload.metadata();
         let task = Self::send_task(&address.id.to_string(), name, size);
         let offer = FileOffer {
@@ -2938,7 +2968,9 @@ impl NativeFiles {
             sha256: digest.to_owned(),
         };
         offer.validate()?;
-        let cancel = self.begin_send(&task)?;
+        let mut jobs = self.jobs.lock().unwrap();
+        self.check_send(&task.peer)?;
+        let (cancel, attempt) = self.tasks.begin_send_attempt(task.clone())?;
         let source = SealedReader(Arc::new(Mutex::new(upload.into_reader())));
         let retained = RetainedSend {
             original: journal::Source {
@@ -2952,13 +2984,14 @@ impl NativeFiles {
         };
         let service = self.clone();
         let id = task.id.clone();
-        self.track_job(tokio::spawn(async move {
+        jobs.retain(|job| !job.is_finished());
+        jobs.push(tokio::spawn(async move {
             let result = service
                 .send_prepared(resources, retained, cancel, false)
                 .await;
             service.tasks.finish(&task.id, &result);
         }));
-        Ok(id)
+        Ok((id, attempt))
     }
 
     pub fn start_file(
@@ -3184,48 +3217,27 @@ impl NativeFiles {
                 }
                 self.paused_sends.lock().unwrap().insert(id, retained);
             }
+            file_transfer::AfterSend::RestartRequired(checkpoint) => {
+                // Keep identity in FileTasks, never a live source or reopenable path.
+                let mut source = retained.original;
+                drop(retained.source);
+                source.path = None;
+                source.blake3 = None;
+                if let Some(checkpoint) = checkpoint
+                    && let Err(error) = self
+                        .journal
+                        .commit(journal::Record::Send { checkpoint, source })
+                        .await
+                {
+                    use file_transfer::ReceiptJournal;
+                    self.journal
+                        .diagnostic(&id, "persist restart verdict", error);
+                }
+            }
             file_transfer::AfterSend::Remove => self.journal.remove_async(&id).await?,
             file_transfer::AfterSend::Done => {}
         }
         result
-    }
-
-    pub(crate) fn start_companion_share(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        address: EndpointAddr,
-        descriptor: DragFile,
-        source: Arc<dyn DragSource>,
-    ) -> Result<String, FileError> {
-        let mut task = FileTaskStatus::new(
-            descriptor.id.clone(),
-            "send",
-            address.id.to_string(),
-            descriptor.name.clone(),
-            descriptor.size,
-        );
-        task.directory = descriptor.tree_entries.is_some();
-        let id = task.id.clone();
-        let cancel = self.begin_send(&task)?;
-        let service = self.clone();
-        self.track_job(tokio::spawn(async move {
-            let result = service
-                .send_registered(
-                    resources,
-                    address,
-                    &task,
-                    SendSource::<NativeSource>::Companion(CompanionSource {
-                        reader: source,
-                        index: 0,
-                        tree_entries: descriptor.tree_entries,
-                    }),
-                    cancel,
-                    false,
-                )
-                .await;
-            service.tasks.finish(&task.id, &result);
-        }));
-        Ok(id)
     }
 
     async fn open_companion_source(
@@ -3323,20 +3335,27 @@ impl NativeFiles {
             Some((_, source)) => source,
             None => retained.source.as_mut().ok_or(FileError::SourceFailed)?,
         };
-        let (offer, blake3) = self
-            .prepare_offer(task, source, retained.offer.selected_destination)
-            .await?;
-        if offer != retained.offer
-            || retained
-                .original
-                .blake3
-                .is_some_and(|expected| Some(expected) != blake3)
-        {
-            return Err(FileError::IntegrityMismatch);
+        match source {
+            PreparedSource::Local(Outgoing::File(file)) | PreparedSource::CompanionFile(file) => {
+                file_transfer::verify_reselection(
+                    &retained.offer,
+                    retained.original.blake3,
+                    file.as_mut(),
+                    task.size,
+                )
+                .await?;
+            }
+            PreparedSource::Local(Outgoing::Directory(_)) | PreparedSource::CompanionTree(_) => {
+                let (offer, blake3) = self
+                    .prepare_offer(task, source, retained.offer.selected_destination)
+                    .await?;
+                if offer != retained.offer || blake3 != retained.original.blake3 {
+                    return Err(FileError::IntegrityMismatch);
+                }
+            }
         }
         if let Some((path, source)) = candidate {
             retained.original.path = path;
-            retained.original.blake3 = blake3;
             retained.source = Some(source);
         }
         Ok(())
@@ -3347,130 +3366,120 @@ impl NativeFiles {
         resources: Arc<ResourceEndpoint>,
         id: &str,
         recovery: SendRecovery,
-    ) -> Result<(), FileError> {
+    ) -> Result<file_transfer::SendAttempt, FileError> {
+        let mut jobs = self.jobs.lock().unwrap();
         let status = self.tasks.status_for(id).ok_or(FileError::UnknownTask)?;
         self.check_send(&status.peer)?;
-        let (mut retained, cancel) = {
+        if status.direction == "send" && status.error == Some(FileError::RestartRequired) {
+            return Err(FileError::RestartRequired);
+        }
+        let (retained, cancel, attempt) = {
             let mut paused = self.paused_sends.lock().unwrap();
             if !paused.contains_key(id) {
                 return Err(FileError::UnknownTask);
             }
-            let cancel = self.tasks.begin_resume(id)?;
+            let (cancel, attempt) = self.tasks.begin_resume_attempt(id)?;
             let task = paused.remove(id).expect("owned paused file source");
-            (task, cancel)
+            (task, cancel, attempt)
         };
         if let Some(current) = self.tasks.status_for(id) {
             self.shares.update_task(current);
         }
         let service = self.clone();
-        self.track_job(tokio::spawn(async move {
-            let id = status.id.clone();
-            {
-                let outcome = service
+        jobs.retain(|job| !job.is_finished());
+        jobs.push(tokio::spawn(async move {
+            let result = service
+                .resume_registered(resources, &status, retained, recovery, cancel)
+                .await;
+            if let Some(status) =
+                service
                     .tasks
-                    .check_saved_before_resume(
-                        &retained.offer,
-                        crate::connection_budget::DEFAULT,
-                        retained.commit_possible,
-                        matches!(recovery, SendRecovery::CheckResult),
-                        &cancel,
-                        |deadline| {
-                            service.open_file_for(
-                                resources.clone(),
-                                retained.original.address.clone(),
-                                deadline,
-                                Purpose::Transfer,
-                                service.tasks.send_scope(&id),
-                            )
-                        },
-                    )
-                    .await;
-                let keep = match outcome {
-                    file_transfer::ContinueFrom::Finish(result) => {
-                        let result = service.settle_send(retained, true, result).await;
-                        if let Some(status) =
-                            service
-                                .tasks
-                                .finish_with(&id, &result, FileTaskStatus::clone)
-                        {
-                            service.shares.update_task(status);
-                        }
-                        return;
-                    }
-                    file_transfer::ContinueFrom::Unconfirmed => Some(FileError::ResultUnconfirmed),
-                    file_transfer::ContinueFrom::RestartRequired => {
-                        service.tasks.update(&id, |status| {
-                            status.error = Some(FileError::RestartRequired);
-                            status.can_check_saved = false;
-                        });
-                        Some(FileError::Paused)
-                    }
-                    file_transfer::ContinueFrom::Partial => {
-                        retained.commit_possible = false;
-                        service.tasks.update(&id, |status| {
-                            status.can_check_saved = false;
-                            if retained.needs_source() {
-                                status.error = Some(FileError::SourceFailed);
-                            }
-                        });
-                        Some(FileError::Paused)
-                    }
-                    file_transfer::ContinueFrom::Resume => {
-                        retained.commit_possible = false;
-                        service.tasks.update(&id, |status| {
-                            status.can_check_saved = false;
-                            status.state = file_transfer::FileState::Preparing;
-                        });
-                        None
-                    }
-                };
-                if let Some(reason) = keep {
-                    service
-                        .paused_sends
-                        .lock()
-                        .unwrap()
-                        .insert(id.clone(), retained);
-                    if let Some(status) =
-                        service
-                            .tasks
-                            .finish_with(&id, &Err(reason), FileTaskStatus::clone)
-                    {
-                        service.shares.update_task(status);
-                    }
-                    return;
-                }
-            }
-            let checked = tokio::select! { biased;
-                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&id)),
-                result = service.recover_source(&status, &mut retained, recovery) => result,
-            };
-            let result = match checked {
-                Ok(()) => {
-                    service
-                        .send_prepared(resources, retained, cancel, true)
-                        .await
-                }
-                Err(reason)
-                    if !cancel.is_cancelled() || service.stopped.load(Ordering::Acquire) =>
-                {
-                    service
-                        .paused_sends
-                        .lock()
-                        .unwrap()
-                        .insert(id.clone(), retained);
-                    service.tasks.update(&id, |task| task.error = Some(reason));
-                    Err(FileError::Paused)
-                }
-                Err(reason) => service.journal.remove_async(&id).await.and(Err(reason)),
-            };
-            if let Some(status) = service
-                .tasks
-                .finish_with(&id, &result, FileTaskStatus::clone)
+                    .finish_with(&status.id, &result, FileTaskStatus::clone)
             {
                 service.shares.update_task(status);
             }
         }));
-        Ok(())
+        Ok(attempt)
+    }
+
+    async fn resume_registered(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        status: &FileTaskStatus,
+        mut retained: RetainedSend,
+        recovery: SendRecovery,
+        cancel: CancellationToken,
+    ) -> Result<FileReceipt, FileError> {
+        use file_transfer::ContinueFrom;
+        let id = &status.id;
+        let outcome = self
+            .tasks
+            .check_saved_before_resume(
+                &retained.offer,
+                crate::connection_budget::DEFAULT,
+                retained.commit_possible,
+                matches!(recovery, SendRecovery::CheckResult),
+                &cancel,
+                |deadline| {
+                    self.open_file_for(
+                        resources.clone(),
+                        retained.original.address.clone(),
+                        deadline,
+                        Purpose::Transfer,
+                        self.tasks.send_scope(id),
+                    )
+                },
+            )
+            .await;
+        let reason = match outcome {
+            ContinueFrom::Finish(result) => return self.settle_send(retained, true, result).await,
+            ContinueFrom::RestartRequired => {
+                // Both the explicit check and a late Resume refusal go through
+                // after_send, including the durable metadata-only transition.
+                retained.commit_possible = false;
+                return self
+                    .settle_send(retained, true, Err(FileError::Paused))
+                    .await;
+            }
+            ContinueFrom::Unconfirmed => FileError::ResultUnconfirmed,
+            ContinueFrom::Partial => {
+                retained.commit_possible = false;
+                self.tasks.update(id, |status| {
+                    status.can_check_saved = false;
+                    if retained.needs_source() {
+                        status.error = Some(FileError::SourceFailed);
+                    }
+                });
+                FileError::Paused
+            }
+            ContinueFrom::Resume => {
+                retained.commit_possible = false;
+                self.tasks.update(id, |status| {
+                    status.can_check_saved = false;
+                    status.state = file_transfer::FileState::Preparing;
+                });
+                let checked = tokio::select! { biased;
+                    _ = cancel.cancelled() => Err(self.tasks.stop_reason(id)),
+                    result = self.recover_source(status, &mut retained, recovery) => result,
+                };
+                match checked {
+                    Ok(()) => return self.send_prepared(resources, retained, cancel, true).await,
+                    Err(reason)
+                        if cancel.is_cancelled() && !self.stopped.load(Ordering::Acquire) =>
+                    {
+                        self.journal.remove_async(id).await?;
+                        return Err(reason);
+                    }
+                    Err(reason) => self.tasks.update(id, |task| task.error = Some(reason)),
+                }
+                FileError::Paused
+            }
+        };
+        self.paused_sends
+            .lock()
+            .unwrap()
+            .insert(id.clone(), retained);
+        Err(reason)
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -3484,9 +3493,9 @@ impl NativeFiles {
             return Err(FileError::Rejected);
         }
         self.authorize_file_contact(&peer, Purpose::Transfer)?;
-        let deadline = n0_future::time::Instant::now() + crate::connection_budget::DEFAULT;
+        let deadline = resources.contact_deadline();
         let contact = resources
-            .dial_service(address.clone(), MemberService::FileChannel)
+            .dial_service_until(address.clone(), MemberService::FileChannel, deadline)
             .await
             .map_err(file_contact_error)?;
         let initial = contact
@@ -3543,13 +3552,21 @@ impl NativeFiles {
         ),
         FileError,
     > {
+        // The queue, dial and initial handshake spend one contact budget.
+        // On Ready loss channel::open may shorten it further, never extend it.
+        let deadline = deadline.min(resources.contact_deadline());
+        if crate::connection_budget::remaining_at(deadline, n0_future::time::Instant::now())
+            .is_none()
+        {
+            return Err(FileError::Interrupted);
+        }
         tokio::time::timeout_at(deadline, async {
             let peer = address.id.to_string();
             self.authorize_file_contact(&peer, purpose)?;
             let (flow, stream, guest_grant) = if self.member_pair(&peer) {
                 scope.require(None)?;
                 let contact = resources
-                    .dial_service(address.clone(), MemberService::FileChannel)
+                    .dial_service_until(address.clone(), MemberService::FileChannel, deadline)
                     .await
                     .map_err(file_contact_error)?;
                 let initial = contact
@@ -3589,7 +3606,7 @@ impl NativeFiles {
                 // guest admission are independent per caller under its own budget.
                 let connection = self
                     .dials
-                    .connect(&resources, address, MemberService::Files)
+                    .connect_until(&resources, address, MemberService::Files, deadline)
                     .await
                     .map_err(file_contact_error)?;
                 let mut stream = connection.stream(true).await.map_err(|error| {
@@ -3931,14 +3948,23 @@ impl NativeFiles {
     /// listener may abort its finite handshakes, but never an in-flight
     /// filesystem open/write/save whose completion must be joined at close.
     pub fn receive(self: &Arc<Self>, connection: ServiceTransport) {
+        let scoped = if connection.is_member() {
+            // FileChannels must see the paired identity before charging new work.
+            None
+        } else {
+            match self.channels.admit_scoped() {
+                Ok(permit) => Some(permit),
+                Err(reason) => {
+                    Self::abort_receiver(&connection, reason);
+                    return;
+                }
+            }
+        };
+        let mut jobs = self.jobs.lock().unwrap();
         {
             let mut receivers = self.receivers.lock().unwrap();
             if self.stopped.load(Ordering::Acquire) {
                 Self::abort_receiver(&connection, FileError::ServiceDisabled);
-                return;
-            }
-            if receivers.len() >= 16 {
-                Self::abort_receiver(&connection, FileError::Busy);
                 return;
             }
             receivers.insert(connection.flow_id(), connection.clone());
@@ -3947,7 +3973,9 @@ impl NativeFiles {
             service: self.clone(),
             connection: connection.flow_id(),
         };
-        self.track_job(tokio::spawn(async move {
+        jobs.retain(|job| !job.is_finished());
+        jobs.push(tokio::spawn(async move {
+            let _permit = scoped;
             let owner = owner;
             owner.service.receive_inner(connection).await;
         }));
@@ -4052,18 +4080,14 @@ impl NativeFiles {
                     }
                 },
                 |offer| async move {
-                    if self.external_backend().is_none() {
-                        if self
-                            .recover_native_receipt(offer, peer, guest_grant)
-                            .await
-                            .is_err()
-                        {
-                            return file_transfer::ReceiveCleanup::Publishing;
-                        }
+                    let recovery = if self.external_backend().is_none() {
+                        self.recover_native_receipt(offer, peer, guest_grant).await
                     } else {
-                        let _ = self
-                            .recover_companion_receipt(offer, peer, guest_grant)
-                            .await;
+                        self.recover_companion_receipt(offer, peer, guest_grant)
+                            .await
+                    };
+                    if recovery.is_err() {
+                        return file_transfer::ReceiveCleanup::Publishing;
                     }
                     self.journal.cleanup(offer, peer, guest_grant)
                 },
@@ -4460,6 +4484,7 @@ mod guest_resume_tests {
                         bytes: 3,
                         resumed: 0,
                         commit_possible: false,
+                        restart_required: false,
                     },
                     source: (),
                 },
@@ -4716,6 +4741,53 @@ mod storage_tests {
         }
     }
 
+    #[tokio::test]
+    async fn receipt_write_failure_preserves_the_original_intent_until_reconciliation() {
+        let profile = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let id = NativeFiles::new_task_id();
+        let checkpoint = checkpoint(&id, "once.txt", b"body");
+        let task = &checkpoint.identity;
+        let mut sink = ReceiveSink {
+            pending_manifest: None,
+            publication: None,
+            task: id.clone(),
+            journal: journal::Journal::open(profile.path()).unwrap(),
+            adapter: ReceiveAdapter::File(NativeSink::new(user.path(), &task.offer).await.unwrap()),
+            active: None,
+        };
+        sink.write(0, b"body".to_vec()).await.unwrap();
+        sink.persist(&checkpoint).await.unwrap();
+        let name = sink.save_checkpoint(&checkpoint).await.unwrap();
+        let receipt = checkpoint.receipt(name);
+        let path = profile.path().join("file-tasks-v1");
+        let offline = profile.path().join("offline");
+        std::fs::rename(&path, &offline).unwrap();
+        assert_eq!(
+            sink.persist_receipt(&checkpoint, &receipt).await,
+            Err(FileError::SaveFailed)
+        );
+        assert!(matches!(
+            sink.journal.cleanup(&task.offer, &task.peer, None),
+            file_transfer::ReceiveCleanup::Publishing
+        ));
+        drop(sink);
+        std::fs::rename(offline, path).unwrap();
+        for _ in 0..2 {
+            let journal = journal::Journal::open(profile.path()).unwrap();
+            assert!(matches!(
+                journal.cleanup(&task.offer, &task.peer, None),
+                file_transfer::ReceiveCleanup::Saved { identity, receipt: saved }
+                    if &identity == task && saved == receipt
+            ));
+        }
+        assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(user.path().join("once.txt")).unwrap(),
+            b"body"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn published_file_and_tree_survive_sync_failure_without_a_second_name() {
@@ -4798,6 +4870,144 @@ mod storage_tests {
         }
     }
 
+    #[tokio::test]
+    async fn restart_verdict_releases_the_sealed_reader_and_survives_reopen() {
+        use crate::spool_file::{SpoolBudget, UploadSpool};
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 4);
+        let profile = tempfile::tempdir().unwrap();
+        let open = || {
+            NativeFiles::open(
+                test_gate(),
+                ChannelContext::new(Default::default()).unwrap(),
+                profile.path(),
+                None,
+            )
+            .unwrap()
+        };
+        let files = open();
+        let id = NativeFiles::new_task_id();
+        let identity = checkpoint(&id, "test.bin", b"body").identity;
+        let offer = identity.offer;
+        let mut upload = UploadSpool::create(profile.path(), &BUDGET).unwrap();
+        upload.append(b"body").unwrap();
+        let reader = upload
+            .seal(offer.size, &offer.sha256)
+            .unwrap()
+            .into_reader();
+        let mut status = FileTaskStatus::new(
+            id.clone(),
+            "send",
+            identity.peer.clone(),
+            offer.name.clone(),
+            offer.size,
+        );
+        status.attempts = 1;
+        let (_, first) = files.tasks.begin_send_attempt(status).unwrap();
+        let retained = RetainedSend {
+            original: journal::Source {
+                address: EndpointAddr::new(identity.peer.parse().unwrap()),
+                path: None,
+                blake3: None,
+            },
+            offer,
+            source: Some(PreparedSource::Local(Outgoing::File(Box::new(
+                SealedReader(Arc::new(Mutex::new(reader))),
+            )))),
+            commit_possible: false,
+        };
+        let result = files
+            .settle_send(retained, true, Err(FileError::Paused))
+            .await;
+        files.tasks.finish(&id, &result);
+        assert!(BUDGET.reserve_file(1).is_err());
+        let (_, second) = files.tasks.begin_resume_attempt(&id).unwrap();
+        assert!(!files.tasks.cancel_attempt(&first));
+        files.tasks.update(&id, |status| {
+            status.error = Some(FileError::RestartRequired)
+        });
+        let retained = files.paused_sends.lock().unwrap().remove(&id).unwrap();
+        let result = files
+            .settle_send(retained, true, Err(FileError::Paused))
+            .await;
+        files.tasks.finish(&id, &result);
+        assert!(BUDGET.reserve_file(4).is_ok());
+        assert_eq!(files.tasks.attempt_status(&first).unwrap().error, None);
+        assert_eq!(
+            files.tasks.attempt_status(&second).unwrap().error,
+            Some(FileError::RestartRequired)
+        );
+        drop(files);
+        let files = open();
+        assert!(!files.paused_sends.lock().unwrap().contains_key(&id));
+        assert_eq!(
+            files.tasks.retains_send(&id, &identity.peer, None),
+            Some(true)
+        );
+        assert_eq!(
+            files.tasks.status_for(&id).unwrap().error,
+            Some(FileError::RestartRequired)
+        );
+        files.abandon(&id).unwrap();
+        assert_eq!(
+            open().tasks.retains_send(&id, &identity.peer, None),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_reselection_uses_the_companion_proof_after_reopen() {
+        let profile = tempfile::tempdir().unwrap();
+        let id = NativeFiles::new_task_id();
+        let identity = checkpoint(&id, "source", b"body").identity;
+        let candidate = profile.path().join("candidate");
+        std::fs::write(&candidate, b"body").unwrap();
+        let mut original = FileSelection::open(candidate.clone()).await.unwrap().source;
+        let (sha, blake) = companion_file_digests(&mut original, 4).await.unwrap();
+        assert_eq!(sha, identity.offer.sha256);
+        journal::Journal::open(profile.path())
+            .unwrap()
+            .write(journal::Record::Send {
+                source: journal::Source {
+                    address: EndpointAddr::new(identity.peer.parse().unwrap()),
+                    path: None,
+                    blake3: Some(blake),
+                },
+                checkpoint: file_transfer::SendCheckpoint {
+                    identity,
+                    bytes: 2,
+                    resumed: 0,
+                    commit_possible: false,
+                    restart_required: false,
+                },
+            })
+            .unwrap();
+        let files = NativeFiles::open(
+            test_gate(),
+            ChannelContext::new(Default::default()).unwrap(),
+            profile.path(),
+            None,
+        )
+        .unwrap();
+        let task = files.tasks.status_for(&id).unwrap();
+        let mut retained = files.paused_sends.lock().unwrap().remove(&id).unwrap();
+        for bytes in [b"Body", b"body"] {
+            std::fs::write(&candidate, bytes).unwrap();
+            let recovery = SendRecovery::Staged {
+                size: 4,
+                source: Box::new(FileSelection::open(candidate.clone()).await.unwrap().source),
+            };
+            let result = files.recover_source(&task, &mut retained, recovery).await;
+            if bytes == b"Body" {
+                assert_eq!(result, Err(FileError::IntegrityMismatch));
+                assert!(retained.source.is_none());
+            } else {
+                result.unwrap();
+                assert!(retained.source.is_some());
+            }
+            assert_eq!(retained.original.blake3, Some(blake));
+        }
+    }
+
     #[test]
     fn abandon_removes_an_unconfirmed_sender_checkpoint_across_reopen() {
         let profile = tempfile::tempdir().unwrap();
@@ -4812,6 +5022,7 @@ mod storage_tests {
                     bytes: 5,
                     resumed: 2,
                     commit_possible: true,
+                    restart_required: false,
                 },
                 source: journal::Source {
                     address,
@@ -5104,7 +5315,7 @@ mod storage_tests {
         let mut stream = file_transfer::FileStream::from_data(stream);
         let mut answer = Box::pin(files.answer_receive_request(&request, &mut stream, &peer, None));
         assert!(futures_util::poll!(answer.as_mut()).is_pending());
-        policy.apply(rule(false, Some(revision))).await?;
+        let revoked = policy.apply(rule(false, Some(revision))).await?;
         assert!(files.enabled());
         release.cancel();
         assert!(answer.await.is_none());
@@ -5116,8 +5327,37 @@ mod storage_tests {
         );
         assert_eq!(
             files.tasks.status_for(&receipt.id).unwrap().receipt,
-            Some(receipt)
+            Some(receipt.clone())
         );
+
+        // Failed preparations churn only the in-memory task history. The
+        // same authorized query must still see the journal after eviction.
+        policy.apply(rule(true, Some(revoked))).await?;
+        for index in 1..=file_transfer::TASK_HISTORY {
+            let task = NativeFiles::send_task(&peer, "failed".into(), 1);
+            files.tasks.begin(task.clone())?;
+            files.tasks.finish(&task.id, &Err(FileError::SourceFailed));
+            if index >= file_transfer::TASK_HISTORY - 1 {
+                assert_eq!(
+                    files.tasks.status_for(&receipt.id).is_some(),
+                    index < file_transfer::TASK_HISTORY
+                );
+                let (stream, mut reply, _) = crate::data_stream::DataStream::local(4096);
+                let mut stream = file_transfer::FileStream::from_data(stream);
+                assert!(
+                    files
+                        .answer_receive_request(&request, &mut stream, &peer, None)
+                        .await
+                        .is_none()
+                );
+                let mut bytes = vec![0; reply.read_u32().await? as usize];
+                reply.read_exact(&mut bytes).await?;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes)?,
+                    serde_json::json!({"type": "saved", "receipt": receipt})
+                );
+            }
+        }
         drop(policy);
         Arc::into_inner(node).unwrap().into_inner().close().await;
         Ok(())
@@ -5182,6 +5422,15 @@ mod storage_tests {
         assert_eq!(next(), "demo (101).pdf");
         std::fs::remove_file(root.path().join("demo (51).pdf")).unwrap();
         assert_eq!(next(), "demo (51).pdf");
+    }
+
+    #[test]
+    fn native_components_apply_device_name_rules_only_on_windows() {
+        for name in ["COM0.txt", "COM1.txt", "LPT¹.txt", "尾随 ", "尾随."] {
+            assert_eq!(tree_fs::component(name).is_ok(), !cfg!(windows), "{name}");
+        }
+        assert!(tree_fs::component("普通文件.txt").is_ok());
+        assert!(tree_fs::component("非法/路径").is_err());
     }
 
     #[test]

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { createNodeOwner } from '../src/storage.js';
 
 // Execute the production page, including its lease and lifecycle handlers.
 // Supply the two page imports locally so plain node --test needs no WASM or DOM.
@@ -69,7 +70,10 @@ async function mount(permission = 'granted', stage = 'Complete') {
     navigator: { userActivation: { isActive: false }, onLine: true },
     requestAnimationFrame: fn => setImmediate(fn), cancelAnimationFrame: clearImmediate,
     init: async () => {}, createPlayer: async () => ({ runRust() {} }),
-    BrowserNetwork: class { static async start() { return node; } },
+    BrowserNetwork: class {
+      static node_owner = createNodeOwner;
+      static async start() { return node; }
+    },
   };
   for (const target of [window, context]) {
     for (const key of ['localStorage', 'sessionStorage', 'indexedDB', 'location', 'history']) {
@@ -251,5 +255,35 @@ test('guest membership cannot attach the private feed', async () => {
   assert.ok(!calls.includes('activate'));
   assert.equal(api.getNotificationStatus().receive, 'detached');
   assert.throws(() => api.setNotificationPreferences(peer, { enabled: true }));
+  await window.stop();
+});
+
+test('deferred drawer commands retain their original visible session', async () => {
+  const { api, document, window, fire } = await mount();
+  const backlog = [];
+  const off = api.onNotificationFeedChange(command => { if (command) backlog.push(command); });
+  const first = api.getNotificationSession();
+  const target = { open_device_detail: { origin_device_id: peer } };
+  fire('navigate', { target });
+  fire('pending', { origin_device_id: peer, epoch, item_id: itemId, request_id: request });
+  fire('result', { origin_device_id: peer, epoch, request_id: request, outcome: 'failed' });
+  await flush();
+  assert.equal(backlog.length, 3);
+  assert.ok(backlog.every(command => Object.values(command)[0].user_session === first));
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(api.getNotificationSession(), undefined);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await flush();
+  const current = api.getNotificationSession();
+  assert.ok(current && current !== first);
+  fire('navigate', { target }, first);
+  fire('navigate', { target });
+  await flush();
+  assert.equal(backlog.length, 4);
+  assert.deepEqual(backlog.filter(command => Object.values(command)[0].user_session === current)
+    .map(command => Object.keys(command)[0]), ['navigate']);
+  off();
   await window.stop();
 });

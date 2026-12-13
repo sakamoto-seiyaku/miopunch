@@ -84,6 +84,10 @@ fn project(mut web: Value) -> Snapshot {
     web["network"] = status["network"].clone();
     web["request_id"] = attempt["request_id"].clone();
     web["exported"] = status["recovery_exported"].clone();
+    web["guest_expired"] = json!(label == "GuestExpired");
+    if label == "GuestEnded" && status["departure"]["ended_locally"] == true {
+        web["departure"] = status["departure"].clone();
+    }
     if guest_mode || stage != Stage::Ready {
         web["desktop"] = Value::Null;
     }
@@ -209,12 +213,36 @@ mod tests {
             }))
         };
         let before = frame("a");
-        let after = frame("ab");
+        let tail = format!("😀{}", "a".repeat(4094));
+        let after = frame(&tail);
+        assert_eq!(after.stage, Stage::Ready);
+        assert_eq!(after.web["network"], "root");
+        assert_eq!(after.terminal_output.as_ref(), tail);
         assert_ne!(before.terminal_output, after.terminal_output);
         assert_eq!(before.web, after.web);
         assert_eq!(before.web_tasks, after.web_tasks);
         assert_eq!(after.web_tasks[0]["id"], "f");
         assert!(after.web_receiving);
+    }
+
+    #[test]
+    fn only_a_local_guest_exit_has_delivery_to_retry() {
+        let receipt = json!({
+            "ended_locally":true, "record":"original",
+            "delivery":[{"target":"issuer","saved":true},{"target":"provider","saved":false}]
+        });
+        let frame = |stage: &str| {
+            project(json!({"status":{
+                "running":true, "network":"root", "stage":stage, "departure":receipt
+            }}))
+        };
+        let ended = frame("GuestEnded");
+        assert_eq!(ended.stage, Stage::GuestEnded);
+        assert_eq!(ended.web["departure"], receipt);
+        let expired = frame("GuestExpired");
+        assert_eq!(expired.stage, Stage::GuestEnded);
+        assert_eq!(expired.web["guest_expired"], true);
+        assert!(expired.web["departure"].is_null());
     }
 
     #[test]
@@ -231,12 +259,14 @@ mod tests {
 // Private page-local feed. In particular, never put intents or replies in
 // Action::Web: the normal command queue outlives a visible page.
 use miocube_types::notifications::{
-    NotificationActionOutcomeDto, NotificationFeedItemDto, NotificationHostCommand,
-    NotificationHostEvent, NotificationHostStatus,
+    NotificationActionOutcomeDto, NotificationCounter, NotificationFeedItemDto,
+    NotificationHostCommand, NotificationHostEvent, NotificationHostStatus,
 };
 
 #[wasm_bindgen(raw_module = "./miocube_web_host.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = getNotificationSession)]
+    fn notification_session() -> Option<String>;
     #[wasm_bindgen(catch, js_name = getNotificationStatus)]
     fn notification_status() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = getNotificationCards)]
@@ -261,11 +291,21 @@ fn json_text(value: JsValue) -> Option<String> {
     js_sys::JSON::stringify(&value).ok()?.as_string()
 }
 
-pub(crate) fn read_notifications() -> Option<(NotificationHostStatus, Vec<NotificationFeedItemDto>)>
-{
+fn current_session() -> Option<NotificationCounter> {
+    let raw = notification_session()?;
+    serde_json::from_value(json!(raw)).ok()
+}
+
+pub(crate) fn read_notifications() -> Option<(
+    NotificationCounter,
+    NotificationHostStatus,
+    Vec<NotificationFeedItemDto>,
+)> {
+    let session = current_session()?;
     let status = json_text(notification_status().ok()?)?;
     let cards = json_text(notification_cards().ok()?)?;
     Some((
+        session,
         serde_json::from_str(&status).ok()?,
         serde_json::from_str(&cards).ok()?,
     ))
@@ -278,12 +318,16 @@ pub(crate) fn watch_notifications(ui: crate::Ui) {
     let callback = Closure::<dyn FnMut(JsValue)>::new(move |value| {
         let command = json_text(value)
             .and_then(|raw| serde_json::from_str::<NotificationHostCommand>(&raw).ok());
-        let _ = wake.try_send(command);
+        let _ = wake.try_send((current_session(), command));
     });
     nsh_core::prelude::spawn(async move {
-        while let Some(command) = changes.recv().await {
+        while let Some((session, command)) = changes.recv().await {
             if ui.state.with_untracked(|s| s.scope == ui.scope) {
-                ui.refresh_notifications(command);
+                // A stale wake can refresh/clear the drawer, never navigate
+                // or deliver feedback to a newly visible session.
+                ui.refresh_notifications(
+                    command.filter(|_| session.is_some() && session == current_session()),
+                );
             }
         }
     });
@@ -297,14 +341,21 @@ pub(crate) fn watch_notifications(ui: crate::Ui) {
 pub(crate) fn submit_notification(ui: crate::Ui, event: NotificationHostEvent) -> bool {
     match event {
         NotificationHostEvent::Preferences {
-            peer, preferences, ..
+            user_session,
+            peer,
+            preferences,
+            ..
         } => {
+            if current_session() != Some(user_session) {
+                return false;
+            }
             let Ok(value) = js_sys::JSON::parse(&json!(preferences).to_string()) else {
                 return false;
             };
             set_preferences(&peer.to_string(), &value).is_ok()
         }
         NotificationHostEvent::Intent {
+            user_session,
             origin_device_id,
             epoch,
             item_id,
@@ -312,6 +363,9 @@ pub(crate) fn submit_notification(ui: crate::Ui, event: NotificationHostEvent) -
             intent,
             ..
         } => {
+            if current_session() != Some(user_session) {
+                return false;
+            }
             let Ok(value) = js_sys::JSON::parse(&json!(intent).to_string()) else {
                 return false;
             };
@@ -331,10 +385,13 @@ pub(crate) fn submit_notification(ui: crate::Ui, event: NotificationHostEvent) -
                     Ok(value) => json_text(value).and_then(|raw| serde_json::from_str(&raw).ok()),
                     Err(_) => None,
                 };
-                ui.browser_outcome(
-                    key,
-                    outcome.unwrap_or(NotificationActionOutcomeDto::Unknown),
-                );
+                if current_session() == Some(user_session) {
+                    ui.browser_outcome(
+                        user_session,
+                        key,
+                        outcome.unwrap_or(NotificationActionOutcomeDto::Unknown),
+                    );
+                }
             });
             true
         }

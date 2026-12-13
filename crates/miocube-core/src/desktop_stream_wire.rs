@@ -42,7 +42,7 @@ pub use miocube_types::desktop_stream::{
     DisplayDescriptor, DisplayTopology, EncodeResolutionCap, HostDisplayMode, InputCapabilities,
     KeyframeReason, MAX_CONTACTS, MAX_TEXT_BYTES, MaxBitrate, MediaResetReason, MouseButton,
     Rotation, StreamIssue, StreamSettings, TargetFps, TextCommit, TouchContact, TouchFrame,
-    TouchPhase, TouchTool, VideoCaptureKind, ViewerEvent, decimal,
+    TouchPhase, TouchTool, VideoCaptureKind, ViewerAudioEffect, ViewerEvent, decimal,
 };
 use miocube_types::desktop_stream::{MAX_STREAM_HEIGHT, MAX_STREAM_WIDTH};
 
@@ -107,6 +107,25 @@ pub fn validate_stream_size(width: u32, height: u32) -> io::Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// One hardware-qualified startup combination. Never infer a cross product
+/// from the set of live codecs and the highest supported display mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VideoProfile {
+    pub codec: Codec,
+    pub resolution_cap: EncodeResolutionCap,
+    pub target_fps: TargetFps,
+}
+
+impl From<StreamSettings> for VideoProfile {
+    fn from(settings: StreamSettings) -> Self {
+        Self {
+            codec: settings.codec,
+            resolution_cap: settings.resolution_cap,
+            target_fps: settings.target_fps,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub version: u16,
@@ -114,6 +133,8 @@ pub struct ClientHello {
     pub session_id: u64,
     /// Ordered, unique, actually supported codecs, including live reconfiguration.
     pub codecs: Vec<Codec>,
+    /// In viewer preference order, with the requested settings first.
+    pub profiles: Vec<VideoProfile>,
     pub strict_codec: bool,
     pub settings: StreamSettings,
     pub inputs: InputCapabilities,
@@ -126,6 +147,11 @@ impl ClientHello {
         if self.version != PROTOCOL_VERSION
             || self.session_id == 0
             || self.codecs.first() != Some(&self.settings.codec)
+            || self.profiles.first() != Some(&VideoProfile::from(self.settings))
+            || self.profiles.len() > 36
+            || self.profiles.iter().enumerate().any(|(i, profile)| {
+                !self.codecs.contains(&profile.codec) || self.profiles[..i].contains(profile)
+            })
             || self.codecs.len() > 32
             || self
                 .codecs
@@ -141,23 +167,28 @@ impl ClientHello {
         Ok(())
     }
 
-    /// Initial hardware attempts, in preference order. Other advertised
-    /// codecs remain available to explicit in-session settings changes.
-    pub fn initial_codecs(&self) -> &[Codec] {
-        if self.strict_codec && !self.codecs.is_empty() {
-            &self.codecs[..1]
-        } else {
-            &self.codecs
-        }
+    pub fn initial_profiles(&self) -> impl Iterator<Item = VideoProfile> + '_ {
+        self.profiles
+            .iter()
+            .copied()
+            .filter(|profile| !self.strict_codec || profile.codec == self.settings.codec)
     }
 
-    pub fn select_codec(&self, available: &[Codec]) -> io::Result<Codec> {
+    pub fn select_profile(
+        &self,
+        mut supports: impl FnMut(VideoProfile) -> bool,
+    ) -> io::Result<StreamSettings> {
         self.validate()?;
-        self.initial_codecs()
-            .iter()
-            .find(|c| available.contains(c))
-            .copied()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "NoCommonVideo"))
+        let profile = self
+            .initial_profiles()
+            .find(|p| supports(*p))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "NoCommonVideo"))?;
+        Ok(StreamSettings {
+            codec: profile.codec,
+            resolution_cap: profile.resolution_cap,
+            target_fps: profile.target_fps,
+            ..self.settings
+        })
     }
 
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
@@ -170,7 +201,16 @@ impl ClientHello {
     }
 
     pub fn validate_ready(&self, ready: &ServerReady) -> io::Result<()> {
-        validate_host_ready(self.session_id, self.select_codec(&[ready.codec])?, ready)?;
+        let chosen = self.select_profile(|p| {
+            p.codec == ready.codec
+                && p.resolution_cap == ready.resolution_cap
+                && p.target_fps == ready.target_fps
+        })?;
+        validate_host_ready(self.session_id, chosen.codec, ready)?;
+        let (long, short) = chosen.resolution_cap.max_dimensions();
+        if ready.width.max(ready.height) > long || ready.width.min(ready.height) > short {
+            return Err(invalid("host exceeded negotiated video profile"));
+        }
         if ready.inputs.intersection(self.inputs) != ready.inputs
             || (ready.datagrams && !self.datagrams)
             || (!self.opus_48k_stereo && ready.audio_state.active())
@@ -199,6 +239,8 @@ pub struct HostReady {
     pub inputs: InputCapabilities,
     pub datagrams: bool,
     pub codec: Codec,
+    pub resolution_cap: EncodeResolutionCap,
+    pub target_fps: TargetFps,
     /// Optional diagnostic, not part of the media format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_name: Option<String>,
@@ -273,6 +315,11 @@ pub enum ViewerControl {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostControl<Shape = serde_json::Value> {
+    /// After releasing the old stamp, narrow the ceiling for this session,
+    /// including all future presentations and video epochs.
+    InputsChanged {
+        caps: InputCapabilities,
+    },
     InputGranted {
         stamp: InputStamp,
         caps: InputCapabilities,
@@ -559,6 +606,83 @@ impl AudioStreamHeader {
             session_id,
             audio_epoch,
         })
+    }
+}
+
+/// Session-local sequence across replaceable capture instances. Generation
+/// comes from the producer, not from observing an intermediate muted state.
+#[derive(Default)]
+pub struct AudioSourceSequence {
+    generation: u64,
+    active: bool,
+    next: u32,
+    discontinuity: bool,
+}
+
+impl AudioSourceSequence {
+    pub fn activate(&mut self, generation: u64) -> bool {
+        if generation <= self.generation {
+            return false;
+        }
+        self.discontinuity = self.generation != 0;
+        self.generation = generation;
+        self.active = true;
+        true
+    }
+
+    pub fn retire(&mut self, generation: u64) {
+        if generation >= self.generation {
+            self.generation = generation;
+            self.active = false;
+        }
+    }
+
+    /// Apply at the last handoff before the sender queue. A late old frame
+    /// cannot consume a sequence number or reset the new source.
+    pub fn admit(&mut self, generation: u64, mut frame: AudioFrame) -> Option<AudioFrame> {
+        if !self.active || generation != self.generation {
+            return None;
+        }
+        frame.seq = self.next;
+        self.next = self.next.wrapping_add(1);
+        if std::mem::take(&mut self.discontinuity) {
+            frame.flags |= AUDIO_FLAG_DISCONTINUITY;
+        }
+        Some(frame)
+    }
+}
+
+/// Host reports affect playback only. Only a local action changes the
+/// subscription; DisabledByViewer may describe an earlier local action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewerAudioIntent {
+    enabled: bool,
+    host: AudioHostState,
+}
+
+impl ViewerAudioIntent {
+    pub fn new(enabled: bool, host: AudioHostState) -> Self {
+        Self { enabled, host }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.enabled, enabled) != enabled
+    }
+
+    pub fn observe(&mut self, host: AudioHostState) -> bool {
+        if host.viewer_effect(self.enabled) == ViewerAudioEffect::Ignore {
+            return false;
+        }
+        self.host = host;
+        true
+    }
+
+    pub fn subscribed(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn playing(&self) -> bool {
+        self.host.viewer_effect(self.enabled) == ViewerAudioEffect::Resume
     }
 }
 
@@ -854,6 +978,57 @@ impl InputStamp {
             && self.media_epoch != 0
             && self.geometry_generation == self.media_epoch
             && self.input_epoch != 0
+    }
+}
+
+/// Keep this state for the whole session, not one video generation.
+pub struct LiveInputs {
+    current: InputCapabilities,
+    grant: Option<InputStamp>,
+}
+
+impl LiveInputs {
+    pub fn new(negotiated: InputCapabilities) -> Self {
+        Self {
+            current: negotiated,
+            grant: None,
+        }
+    }
+
+    pub fn current(&self) -> InputCapabilities {
+        self.current
+    }
+
+    /// Host: release held input and send Released for the old stamp before
+    /// InputsChanged. A late helper cannot upgrade a session.
+    pub fn restrict<Shape>(&mut self, available: InputCapabilities) -> Option<HostControl<Shape>> {
+        let caps = self.current.intersection(available);
+        if caps == self.current {
+            return None;
+        }
+        self.current = caps;
+        self.grant = None;
+        Some(HostControl::InputsChanged { caps })
+    }
+
+    /// Viewer: apply a downgrade or grant after session and epoch checks.
+    pub fn apply(&mut self, caps: InputCapabilities, grant: Option<InputStamp>) -> io::Result<()> {
+        if self.current.intersection(caps) != caps || grant.is_some_and(|s| !s.valid()) {
+            return Err(invalid("invalid desktop input capability change"));
+        }
+        self.current = caps;
+        self.grant = grant;
+        Ok(())
+    }
+
+    pub fn release(&mut self, stamp: InputStamp) {
+        if self.grant == Some(stamp) {
+            self.grant = None;
+        }
+    }
+
+    pub fn allows(&self, stamp: InputStamp, event: &ViewerEvent) -> bool {
+        self.grant == Some(stamp) && self.current.allows(event)
     }
 }
 
@@ -1155,6 +1330,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codec_selection_preserves_the_actual_decoder_profile() {
+        let settings = StreamSettings {
+            resolution_cap: EncodeResolutionCap::P1080,
+            target_fps: TargetFps::Fps60,
+            ..StreamSettings::with_codec(Codec::Hevc)
+        };
+        let fallback = VideoProfile {
+            codec: Codec::H264,
+            resolution_cap: EncodeResolutionCap::P720,
+            target_fps: TargetFps::Fps60,
+        };
+        let mut hello = ClientHello {
+            version: PROTOCOL_VERSION,
+            session_id: 1,
+            codecs: vec![Codec::Hevc, Codec::H264],
+            profiles: vec![settings.into(), fallback],
+            strict_codec: false,
+            settings,
+            inputs: InputCapabilities::default(),
+            opus_48k_stereo: true,
+            datagrams: true,
+        };
+        let only_h264 = |p: VideoProfile| p.codec == Codec::H264;
+        assert_eq!(hello.select_profile(|_| true).unwrap(), settings);
+        assert_eq!(
+            VideoProfile::from(hello.select_profile(only_h264).unwrap()),
+            fallback
+        );
+        assert!(hello.select_profile(|_| false).is_err());
+        hello.strict_codec = true;
+        assert!(hello.select_profile(only_h264).is_err());
+    }
+
+    #[test]
+    fn source_restart_and_delayed_mute_do_not_lose_new_audio() {
+        let mut source = AudioSourceSequence::default();
+        assert!(source.activate(1));
+        let frame = || AudioFrame::opus(0, 0, vec![1]);
+        for seq in 0..=1000 {
+            assert_eq!(source.admit(1, frame()).unwrap().seq, seq);
+        }
+        assert!(source.activate(2));
+        source.retire(1);
+        assert!(source.admit(1, frame()).is_none());
+        let next = source.admit(2, frame()).unwrap();
+        assert_eq!(next.seq, 1001);
+        assert!(next.is_discontinuity());
+        assert!(!source.admit(2, frame()).unwrap().is_discontinuity());
+
+        let mut intent = ViewerAudioIntent::new(true, AudioHostState::AndroidPlaybackCapture);
+        intent.set_enabled(false);
+        assert!(!intent.playing());
+        intent.set_enabled(true);
+        assert!(!intent.observe(AudioHostState::DisabledByViewer));
+        assert!(intent.playing());
+        assert!(intent.observe(AudioHostState::Unavailable));
+        assert!(!intent.playing());
+        assert!(intent.subscribed());
+    }
+
+    #[test]
+    fn view_only_survives_regrant_and_video_reset() {
+        let caps = InputCapabilities::WINDOWS;
+        let mut inputs = LiveInputs::new(caps);
+        let stamp = InputStamp::new(1, 1, 1);
+        inputs.apply(caps, Some(stamp)).unwrap();
+        let pointer = ViewerEvent::Pointer { x: 1, y: 1 };
+        assert!(inputs.allows(stamp, &pointer));
+        assert!(matches!(
+            inputs.restrict::<()>(InputCapabilities::default()),
+            Some(HostControl::InputsChanged { .. })
+        ));
+        assert!(!inputs.allows(stamp, &pointer));
+        assert!(inputs.restrict::<()>(caps).is_none());
+        let next = InputStamp::new(1, 2, 2);
+        assert!(inputs.apply(caps, Some(next)).is_err());
+        inputs.apply(inputs.current(), Some(next)).unwrap();
+        assert!(!inputs.allows(next, &pointer));
+    }
+
+    #[test]
+    fn reliable_wheel_replays_position_before_its_barrier() {
+        let stamp = InputStamp::new(1, 1, 1);
+        let caps = InputCapabilities::WINDOWS;
+        let packet = |seq, barrier, event| InputPacket {
+            stamp,
+            seq,
+            barrier,
+            event,
+        };
+        let a = packet(1, 0, ViewerEvent::Pointer { x: 1, y: 1 });
+        let b = packet(2, 0, ViewerEvent::Pointer { x: 2, y: 2 });
+        for timely in [true, false] {
+            let mut chain = InputSequence::default();
+            assert!(chain.accept(stamp, caps, &a, false).unwrap());
+            if timely {
+                assert!(chain.accept(stamp, caps, &b, false).unwrap());
+            }
+            let wheel = ViewerEvent::wheel_units(120, 120);
+            assert!(wheel.reliable_pointer_before(None).is_none());
+            let position = wheel.reliable_pointer_before(Some((2, 2))).unwrap();
+            assert_eq!(position, b.event);
+            assert!(
+                chain
+                    .accept(stamp, caps, &packet(3, 0, position), true)
+                    .unwrap()
+            );
+            assert!(
+                chain
+                    .accept(stamp, caps, &packet(4, 3, wheel), true)
+                    .unwrap()
+            );
+            assert!(!chain.accept(stamp, caps, &b, false).unwrap());
+        }
+    }
+
+    #[test]
     fn visibility_only_omits_pixels_and_restore_requests_one_bootstrap() {
         let mut state = ViewerPresentation::default();
         let hidden = ViewerPresentation {
@@ -1193,6 +1485,8 @@ mod tests {
             inputs: InputCapabilities::default(),
             datagrams: false,
             codec: Codec::H264,
+            resolution_cap: EncodeResolutionCap::P1080,
+            target_fps: TargetFps::Fps60,
             encoder_name: Some("libx264".into()),
             width: 1920,
             height: 1080,

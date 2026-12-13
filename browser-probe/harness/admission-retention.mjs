@@ -73,18 +73,24 @@ async function fill(page, active) {
   await page.evaluate(({ active, capacity }) => editStore(store => {
     const read = store.get('state');
     read.onsuccess = () => {
-      const state = JSON.parse(read.result);
-      const rejected = state.approvals.find(row => row.rejected);
-      const revoked = state.codes.find(code => code.revoked);
-      if (!rejected || !revoked) throw new Error('missing real terminal templates');
-      const id = (n, length) => [n & 255, n >> 8, ...Array(length - 2).fill(0)];
-      const completed = state.approvals.filter(row => row.complete);
-      if (completed.length !== (active ? 0 : 1)) throw new Error('unexpected delivery history');
-      state.approvals = completed.concat(Array.from({ length: capacity - completed.length },
-        (_, i) => ({ ...rejected, request: id(i, 16), rejected: !active })));
-      state.codes = Array.from({ length: capacity }, (_, i) =>
-        ({ ...revoked, token: id(i, 32), revoked: !active, stopped: false }));
-      store.put(JSON.stringify(state), 'state');
+      const head = JSON.parse(read.result);
+      const key = head.metadata ? 'replica-metadata' : 'state';
+      const snapshot = store.get(key);
+      snapshot.onsuccess = () => {
+        const node = JSON.parse(snapshot.result);
+        const state = node.admission;
+        const rejected = state.approvals.find(row => row.rejected);
+        const revoked = state.codes.find(code => code.revoked);
+        if (!rejected || !revoked) throw new Error('missing real terminal templates');
+        const id = (n, length) => [n & 255, n >> 8, ...Array(length - 2).fill(0)];
+        const completed = state.approvals.filter(row => row.complete);
+        if (completed.length !== (active ? 0 : 1)) throw new Error('unexpected delivery history');
+        state.approvals = completed.concat(Array.from({ length: capacity - completed.length },
+          (_, i) => ({ ...rejected, request: id(i, 16), rejected: !active })));
+        state.codes = Array.from({ length: capacity }, (_, i) =>
+          ({ ...revoked, token: id(i, 32), revoked: !active, stopped: false }));
+        store.put(JSON.stringify(node), key);
+      };
     };
   }), { active, capacity });
   await start(page, 'start');
@@ -93,7 +99,12 @@ async function fill(page, active) {
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const admin = await profile();
-  await start(admin, 'create');
+  await admin.evaluate(async config => {
+    window.node = await Network.create(JSON.stringify({
+      ...JSON.parse(config), business_channel: { recovery_ms: 1500 }, congestion_control: 'cubic',
+    }));
+  }, config);
+  await admin.waitForFunction(() => JSON.parse(node.path_diagnostics()).relayHome.connectedCount > 0);
   await admin.evaluate(async () => { await node.export_paper_recovery_card(true); });
   await call(admin, 'acknowledge_recovery_saved');
   const invitation = await call(admin, 'invitation');
@@ -108,8 +119,10 @@ try {
   await member.evaluate(async () => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (value, key) {
-      if (key === 'admission-receipts' && Object.keys(value).length)
-        window.retry = structuredClone(value);
+      if (key === 'state' || key === 'replica-metadata') {
+        const pending = JSON.parse(value).admission?.pending_receipts;
+        if (pending?.length) window.retry = pending;
+      }
       return put.apply(this, arguments);
     };
     try {
@@ -150,15 +163,38 @@ try {
   const backup = await call(admin, 'prepare_node_replacement', passphrase);
   const restored = await profile();
   await start(restored, 'restore_node_replacement', backup, passphrase);
+  assert.equal(JSON.parse(await call(restored, 'forwarding_status')).channel_buffers.policy.recovery_ms, 1500);
+  assert.equal(JSON.parse(await call(restored, 'resource_configuration')).congestion_control, 'cubic');
   const qualified = await call(restored, 'complete_node_replacement', await call(member, 'id'));
   assert.equal(JSON.parse(qualified).ready, true);
   const before = await requests(restored);
   assert.equal(before.length, capacity);
   assert(before.every(row => row.rejected && !row.approved));
   await call(member, 'close');
-  await member.evaluate(() => editStore(store => store.put(window.retry, 'admission-receipts')));
-  await start(member, 'start');
-  await member.waitForFunction(request => {
+  await member.evaluate(() => editStore(store => {
+    const read = store.get('state');
+    read.onsuccess = () => {
+      const key = JSON.parse(read.result).metadata ? 'replica-metadata' : 'state';
+      const snapshot = store.get(key);
+      snapshot.onsuccess = () => {
+        const current = JSON.parse(snapshot.result);
+        current.admission.pending_receipts = window.retry;
+        store.put(JSON.stringify(current), key);
+      };
+    };
+  }));
+  await call(restored, 'close');
+  // The pending receipt must travel with the applicant, not this profile.
+  await member.evaluate(async config => {
+    window.node = await Network.start(config);
+  }, config);
+  const secondBackup = await call(member, 'prepare_node_replacement', passphrase);
+  await start(restored, 'start');
+  const applicant = await profile();
+  await start(applicant, 'restore_node_replacement', secondBackup, passphrase);
+  assert.equal(JSON.parse(await call(applicant, 'complete_node_replacement',
+    await call(restored, 'id'))).ready, true);
+  await applicant.waitForFunction(request => {
     const reply = JSON.parse(node.path_diagnostics()).admissionReceipt;
     return reply?.request_id === request && reply.status === 'confirmed';
   }, original.request);
@@ -192,13 +228,25 @@ try {
   assert.deepEqual(await requests(restored), active);
   assert.equal(await call(restored, 'precode_usage', seeded(0)), 0n);
   await call(restored, 'revoke_precode', seeded(0));
-  const link = await call(restored, 'precode_invitation', expire(), 1n);
+  const link = await call(restored, 'precode_invitation', expire(), 2n);
   const prefix = 'miocube://invite/';
   assert(link.startsWith(prefix));
   const { precode } = JSON.parse(Buffer.from(link.slice(prefix.length), 'base64url').toString());
   await assert.rejects(call(restored, 'precode_usage', seeded(0)));
   assert.equal(await call(restored, 'precode_usage', precode), 0n);
 
+  const recipient = await profile();
+  await start(recipient, 'join', link);
+  await restored.evaluate(() => {
+    window.result = node.serve_admission(true).then(() => 'accepted', String);
+  });
+  await assert.rejects(call(recipient, 'request_join', false));
+  assert.match(await restored.evaluate(() => window.result), /no admission slot/);
+  await call(restored, 'close');
+  await start(restored, 'start');
+  assert.equal(await call(restored, 'precode_usage', precode), 0n);
+  assert.deepEqual(await requests(restored), active);
+  assert.equal(JSON.parse(await call(restored, 'forwarding_status')).channel_buffers.policy.recovery_ms, 1500);
   // Delivery slots are independent of code slots.
   await call(restored, 'reject_admission', active[0].applicant, active[0].request);
   assert.equal(await call(pressure, 'request_join', false), 'AwaitingApproval');
@@ -206,11 +254,10 @@ try {
   assert.equal(deliveries[0].request, active[1].request);
   const last = deliveries.at(-1);
   await call(restored, 'reject_admission', last.applicant, last.request);
-  const recipient = await profile();
-  await start(recipient, 'join', link);
+  assert.equal(await call(recipient, 'request_join', true), 'PendingMaterials');
   assert.equal(await call(recipient, 'request_join', false), 'Complete');
   assert.equal(await call(restored, 'precode_usage', precode), 1n);
-  for (const page of [restored, member, pressure, recipient]) await call(page, 'close');
+  for (const page of [restored, applicant, pressure, recipient]) await call(page, 'close');
   console.log('MioCube: terminal eviction, restored DONE and active capacity verified');
 } finally {
   await browser.close();

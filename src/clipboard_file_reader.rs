@@ -266,6 +266,27 @@ mod tests {
     }
 
     #[test]
+    fn one_byte_reads_only_verify_when_the_final_byte_and_end_are_consumed() {
+        let mut reader = ClipboardFileReader::new(2);
+        let mut chunks = [Some(b"AB".to_vec()), None].into_iter();
+        for (byte, verified) in [(b'A', false), (b'B', true)] {
+            let mut out = [0];
+            let count = reader
+                .read(
+                    &mut out,
+                    &mut chunks,
+                    || unreachable!(),
+                    |stream| Ok(stream.next().unwrap()),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(out, [byte]);
+            assert_eq!(reader.verified(), verified);
+            assert_eq!(chunks.len(), usize::from(!verified));
+        }
+    }
+
+    #[test]
     fn spool_overflow_discards_backing_and_stops_consuming_the_failed_stream() {
         use crate::spool_file::SpoolBudget;
 

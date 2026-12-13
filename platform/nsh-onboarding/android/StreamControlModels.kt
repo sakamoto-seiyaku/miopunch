@@ -116,6 +116,37 @@ internal class PadMotion(
     fun reset() { interval = 50 }
 }
 
+// All chunks and key pairs share one native queue reservation. An empty
+// replacement cancels composition; malformed text is not a cancellation.
+internal data class ImeEdit(val chunks: List<String>, val taps: List<Int>) {
+    companion object {
+        fun commit(text: CharSequence?): ImeEdit? {
+            if (text == null || text.length > 64 * 1024) return null
+            if (text.toString() == "\n") return ImeEdit(emptyList(), listOf(0x28))
+            val parts = commitChunks(text)
+            if ((text.isNotEmpty() && parts.isEmpty()) || parts.size > 64) return null
+            return ImeEdit(parts, emptyList())
+        }
+
+        fun delete(before: Int, after: Int): ImeEdit? {
+            if (before !in 0..32 || after !in 0..(32 - before)) return null
+            return ImeEdit(emptyList(), List(before) { 0x2a } + List(after) { 0x4c })
+        }
+    }
+}
+
+internal fun startupOffer(profiles: Set<Triple<Int, Int, Int>>, opus: Boolean): Int {
+    var bits = if (opus) 4096 else 0
+    for ((index, quality) in listOf(1080 to 60, 1080 to 30, 720 to 60, 720 to 30).withIndex()) {
+        for (codec in 1..3) {
+            if (Triple(codec, quality.first, quality.second) in profiles) {
+                bits = bits or (1 shl (3 * index + codec - 1))
+            }
+        }
+    }
+    return bits
+}
+
 // Android IMEs compose locally. Only a final commit reaches this UTF-8 byte budget.
 internal fun commitChunks(text: CharSequence?): List<String> {
     if (text.isNullOrEmpty() || '\u0000' in text) return emptyList()
@@ -142,4 +173,37 @@ internal fun commitChunks(text: CharSequence?): List<String> {
     }
     result.add(text.subSequence(start, index).toString())
     return result
+}
+
+// One instance per projection grant. Once restricted, later size equality
+// cannot turn app sharing into display-wide control.
+internal class ProjectionScope(private val defaultDisplayRequested: Boolean) {
+    enum class State { Waiting, Full, Restricted }
+
+    var state = State.Waiting
+        private set
+    private var confirmed: Pair<Int, Int>? = null
+    private var rotation = -1
+
+    fun observe(screen: Pair<Int, Int>, orientation: Int, content: Pair<Int, Int>?) {
+        if (state == State.Restricted) return
+        val old = confirmed
+        val same = state == State.Full && old == screen && rotation == orientation
+        val rotated = old != null && (rotation + orientation) % 2 == 1 &&
+            screen == (old.second to old.first)
+        val halfTurn = old == screen && kotlin.math.abs(rotation - orientation) == 2
+        if (defaultDisplayRequested && content == screen && (old == null || same || rotated || halfTurn)) {
+            confirmed = screen
+            rotation = orientation
+            state = State.Full
+        } else state = State.Waiting
+    }
+
+    fun pause() {
+        if (state == State.Full) state = State.Waiting
+    }
+
+    fun timeout() {
+        if (state == State.Waiting) state = State.Restricted
+    }
 }

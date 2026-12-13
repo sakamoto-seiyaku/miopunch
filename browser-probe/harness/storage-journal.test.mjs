@@ -114,14 +114,23 @@ test('strict replica journal preserves CAS, receipts, legacy baselines and lease
       const reopened = await storage.readNode(token);
       check(reopened.base === baseline && reopened.records === '[["first","body"],["second",""]]' && reopened.pending === '[[[7],null]]', 'settled originals and unresolved records survive lease handoff');
 
-      const replacement = '{"records":[["new",null]],"pending":[],"migration":{"inactive":{"records":[["old","retained"]]}}}';
-      await storage.saveNode(token, second, replacement, '["wire","contact"]');
-      check(await storage.readNode(token) === replacement, 'ordinary snapshot replacement preserves nested inactive history');
+      const receipt = { receipt: [1, 2, 3], contact: { node: 'ab'.repeat(32), relays: [], ips: [], custom: [] } };
+      const replacement = JSON.stringify({
+        records: [['new', null]], pending: [], migration: { inactive: { records: [['old', 'retained']] } },
+        admission: { pending_receipts: [receipt] },
+      });
+      await storage.saveNode(token, second, replacement);
+      const current = await storage.readNode(token);
+      check(current === replacement, 'ordinary snapshot replacement preserves nested inactive history');
       check(await read('replica-base') === undefined && await read(['replica-record', 0]) === undefined, 'folded journal reclaimed atomically');
-      check(JSON.parse(await storage.readAdmissionReceipts(token)).wire === 'contact', 'material receipt shares the snapshot transaction');
-      await storage.settleAdmissionReceipt(token, 'wire');
-      check(await storage.readAdmissionReceipts(token) === '{}', 'receipt settlement remains independent');
-      const rebased = await storage.saveReplica(token, replacement, '[["different","body"]]', '[]');
+      const snapshot = JSON.parse(current);
+      check(JSON.stringify(snapshot.admission.pending_receipts) === JSON.stringify([receipt]), 'material receipt shares the snapshot transaction');
+      snapshot.admission.pending_receipts = [];
+      const settled = JSON.stringify(snapshot);
+      await storage.saveNode(token, current, settled);
+      await rejects(() => storage.saveNode(token, current, replacement));
+      check(await storage.readNode(token) === settled, 'stale writes cannot restore a settled receipt');
+      const rebased = await storage.saveReplica(token, settled, '[["different","body"]]', '[]');
       check(rebased !== first, 'equal counts on different baselines must have distinct revisions');
       check(!await storage.checkNode(token, first), 'old equal-length journal version rejected after a full save');
       await rejects(() => storage.saveReplica(token, first, '[["stale-after-rebase",null]]', '[]'));

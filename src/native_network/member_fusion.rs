@@ -1,11 +1,4 @@
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use iroh::{
     Endpoint, RelayMode, SecretKey,
@@ -106,7 +99,7 @@ impl NativeNetwork {
                     allow_custom: false,
                     member_relay: None,
                     coordinator: None,
-                    udp: self.udp.fusion_permission(),
+                    udp: self.udp.fusion_permission(&self.gate),
                     udp_config,
                     tcp,
                 },
@@ -136,7 +129,7 @@ impl NativeNetwork {
                     allow_custom: true,
                     member_relay,
                     coordinator: Some(coordinator),
-                    udp: self.udp.fusion_permission(),
+                    udp: self.udp.fusion_permission(&self.gate),
                     udp_config: self.udp.fusion_config(resources)?,
                     tcp,
                 },
@@ -246,7 +239,7 @@ struct Authorization {
     resources: ResourceConfig,
     allow_custom: bool,
     member_relay: Option<crate::shared_member_relay::MemberRelay>,
-    udp: Arc<AtomicBool>,
+    udp: Arc<crate::nat_connection::UdpPermission>,
     udp_config: MemberUdpConfig,
     tcp: Option<crate::tcp_punch::TcpPunch>,
     coordinator: Option<crate::connection_coordinator::CoordinatorHook>,
@@ -401,12 +394,17 @@ impl MemberFusionAdmission for Authorization {
     }
 
     fn udp_scope(&self, connection: &Connection) -> Option<crate::nat_selector::LearningScope> {
-        // The live connector switch is an AtomicBool, not a notifying
-        // permission. Retain the guarded fallback until it can wake a watch.
-        if !self.udp.load(Ordering::Acquire) {
+        if !self.udp_config.enabled || !self.udp.enabled() {
             return None;
         }
         self.gate.member_learning_scope(connection)
+    }
+
+    fn udp_authorization_revision(
+        &self,
+        _connection: &Connection,
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.udp.subscribe())
     }
 
     fn business_released(&self, connection: &Connection) {
@@ -573,6 +571,34 @@ impl MemberDirectPaths for Authorization {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn udp_permission_survives_redundant_writes_but_not_disable_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(&dir.path().join("node"))
+            .await
+            .unwrap();
+        let udp = node.udp_connector();
+        let permission = udp.fusion_permission(&node.gate);
+        let old = permission.subscribe();
+        udp.set_udp_enabled(true);
+        assert!(!old.has_changed().unwrap());
+        // No yield between the two transitions: a level-only check would pass.
+        udp.set_udp_enabled(false);
+        udp.set_udp_enabled(true);
+        assert!(permission.enabled());
+        assert!(old.has_changed().unwrap());
+        let next = permission.subscribe();
+        let local = *node.status().node_id.as_bytes();
+        node.gate.update_authorization([local], []);
+        assert!(!next.has_changed().unwrap());
+        let other = *SecretKey::generate().public().as_bytes();
+        node.gate.update_authorization([local, other], []);
+        node.gate.update_authorization([local], []);
+        assert!(next.has_changed().unwrap());
+        assert!(!permission.subscribe().has_changed().unwrap());
+        node.close().await;
+    }
 
     #[test]
     fn preferred_tcp_binding_handles_dual_stack_and_ipv6_only_observers() {

@@ -296,6 +296,167 @@ impl SavedRotation {
 pub const COMPLETION_QUERY: u8 = 3;
 pub const MAX_QUERY_PROPOSALS: usize = 8;
 
+/// Persist with each staged secret, including when another proposal takes
+/// over. A durable local ACK is distinct from receiving the proposal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RoundEvidence {
+    pub proposal: Signed,
+    pub local_ack: Option<Signed>,
+}
+
+/// Rebuilt under the adapter's write lock before committing a query hit.
+/// The active generation owns all outstanding sibling rounds.
+pub struct Reconciliation {
+    anchor: NetworkAnchor,
+    local: VerifyingKey,
+    rounds: std::collections::BTreeMap<u64, (SavedRotation, bool)>,
+    high_water: u64,
+}
+
+pub struct RotationSettlement {
+    pub winner: SavedRotation,
+    pub retire: Vec<u64>,
+    pub high_water: u64,
+}
+
+pub fn next_generation(active: u64, high_water: u64) -> Result<u64, WireError> {
+    active
+        .max(high_water)
+        .checked_add(1)
+        .filter(|generation| *generation <= i64::MAX as u64)
+        .ok_or(WireError::Rejected)
+}
+
+impl Reconciliation {
+    /// Include the latest allocation in high_water even if it has no ACK yet.
+    pub fn from_staged<'a>(
+        anchor: NetworkAnchor,
+        active: u64,
+        local: VerifyingKey,
+        high_water: u64,
+        staged: impl IntoIterator<Item = &'a RoundEvidence>,
+    ) -> Result<Self, WireError> {
+        let mut rounds = std::collections::BTreeMap::new();
+        let mut high_water = high_water.max(active);
+        if high_water > i64::MAX as u64 {
+            return Err(WireError::Rejected);
+        }
+        for evidence in staged {
+            let proposal = verify_proposal(anchor, &evidence.proposal)?;
+            if proposal.previous_generation != active {
+                return Err(WireError::Rejected);
+            }
+            let generation = proposal.generation;
+            let round = SavedRotation::new(evidence.proposal.clone(), proposal, None)?;
+            let ack = evidence
+                .local_ack
+                .as_ref()
+                .map(|ack| verify_ack(ack, &round))
+                .transpose()?;
+            if ack.is_some_and(|id| id != *local.as_bytes())
+                || rounds.insert(generation, (round, ack.is_some())).is_some()
+            {
+                return Err(WireError::Rejected);
+            }
+            high_water = high_water.max(generation);
+        }
+        Ok(Self {
+            anchor,
+            local,
+            rounds,
+            high_water,
+        })
+    }
+
+    /// Issue each nonempty chunk as one CompletionQuery. No match means
+    /// retain all staged material and continue using the active generation.
+    pub fn queries(
+        &self,
+        auth: &crate::management_auth::ManagementAuth,
+    ) -> Result<std::collections::BTreeMap<VerifyingKey, Vec<[u8; 32]>>, WireError> {
+        if auth.anchor() != self.anchor {
+            return Err(WireError::Rejected);
+        }
+        let live = retained_members(auth, self.anchor.root);
+        let mut queries = std::collections::BTreeMap::<_, Vec<_>>::new();
+        if live.contains(self.local.as_bytes()) {
+            for (round, confirmed) in self.rounds.values() {
+                if !confirmed {
+                    continue;
+                }
+                for peer in keys(&round.proposal.retained)? {
+                    if peer != self.local && live.binary_search(peer.as_bytes()).is_ok() {
+                        queries.entry(peer).or_default().push(round.proposal_hash);
+                    }
+                }
+            }
+        }
+        Ok(queries)
+    }
+
+    /// Resolve the selected staged generation *before* proving possession.
+    pub fn selected(
+        &self,
+        auth: &crate::management_auth::ManagementAuth,
+        peer: VerifyingKey,
+        query: &CompletionQuery<'_>,
+        binding: [u8; 32],
+    ) -> Result<&SavedRotation, WireError> {
+        query.check_binding(binding)?;
+        if auth.anchor() != self.anchor || peer == self.local {
+            return Err(WireError::Rejected);
+        }
+        let live = retained_members(auth, self.anchor.root);
+        if !live.contains(self.local.as_bytes()) || !live.contains(peer.as_bytes()) {
+            return Err(WireError::Rejected);
+        }
+        self.rounds
+            .values()
+            .find_map(|(round, confirmed)| {
+                (*confirmed
+                    && round.proposal_hash == binding
+                    && round.proposal.retained.contains(peer.as_bytes()))
+                .then_some(round)
+            })
+            .ok_or(WireError::Rejected)
+    }
+
+    /// Recheck current membership and the exact batch sent to the peer.
+    /// Activate only the winner's fingerprint-checked staged secret and
+    /// retire all siblings in the same commit, including unacknowledged ones.
+    pub fn settle(
+        self,
+        auth: &crate::management_auth::ManagementAuth,
+        peer: VerifyingKey,
+        query: &CompletionQuery<'_>,
+        binding: [u8; 32],
+        decision: Signed,
+        staged: &crate::admission_proof::AdmissionSecret,
+    ) -> Result<RotationSettlement, WireError> {
+        let generation = self
+            .selected(auth, peer, query, binding)?
+            .proposal
+            .generation;
+        let mut rounds = self.rounds;
+        let (mut winner, _) = rounds.remove(&generation).ok_or(WireError::Rejected)?;
+        let completion = verify_completion(&winner, self.anchor.root, &decision)?;
+        let scope =
+            crate::admission_proof::AdmissionScope::new(winner.proposal.network, generation);
+        if staged.fingerprint(&scope) != winner.proposal.fingerprint
+            || !completion.retained.contains(self.local.as_bytes())
+            || !completion.retained.contains(peer.as_bytes())
+        {
+            return Err(WireError::Rejected);
+        }
+        winner.completion = Some(decision);
+        Ok(RotationSettlement {
+            winner,
+            retire: rounds.into_keys().collect(),
+            high_water: self.high_water,
+        })
+    }
+}
+
 /// Profile 3 names exact signed proposals, never just generation numbers.
 pub struct CompletionQuery<'a>(&'a [[u8; 32]]);
 
@@ -910,6 +1071,77 @@ mod tests {
         let rotation = SavedRotation::new(signed, verified, None).unwrap();
         let consent = CommitConsent::new(anchor, rotation.proposal_hash, root.clone()).unwrap();
         (rotation, consent)
+    }
+
+    #[test]
+    fn reopened_takeover_can_recover_the_first_decision_without_reusing_a_generation() {
+        let (anchor, records, root, admin) =
+            crate::admission_history_wire::test_fixtures::signed_history();
+        let mut auth =
+            crate::management_auth::ManagementAuth::replay_records(anchor, &records).unwrap();
+        let local = SigningKey::generate();
+        let grant = crate::management_auth::fixtures::author(
+            &auth,
+            &admin,
+            crate::management_action::ManagementAction::AddMember(local.verifying_key()),
+            None,
+            [91; 16],
+            None,
+        );
+        auth.accept(grant.header()).unwrap();
+        let retained = retained_members(&auth, anchor.root);
+        let staged = crate::admission_proof::AdmissionSecret::generate();
+        let stage = |generation| {
+            let proposal = Proposal {
+                previous_generation: 1,
+                generation,
+                id: [generation as u8; 16],
+                network: *anchor.root.as_bytes(),
+                genesis: *anchor.genesis.as_bytes(),
+                initiator: *admin.verifying_key().as_bytes(),
+                retained: retained.clone(),
+                fingerprint: staged.fingerprint(&crate::admission_proof::AdmissionScope::new(
+                    *anchor.root.as_bytes(),
+                    generation,
+                )),
+            };
+            let signed = Signed::sign(PROPOSAL_DOMAIN, &proposal, &root).unwrap();
+            let round = SavedRotation::new(signed.clone(), proposal, None).unwrap();
+            let evidence = RoundEvidence {
+                proposal: signed,
+                local_ack: Some(round.sign_ack(&local).unwrap()),
+            };
+            (round, evidence)
+        };
+        let (first, old) = stage(2);
+        let (_, new) = stage(3);
+        let bytes = serde_json::to_vec(&[old, new]).unwrap();
+        let saved: Vec<RoundEvidence> = serde_json::from_slice(&bytes).unwrap();
+        let plan =
+            Reconciliation::from_staged(anchor, 1, local.verifying_key(), 3, &saved).unwrap();
+        let peer = admin.verifying_key();
+        let queries = plan.queries(&auth).unwrap();
+        assert_eq!(queries[&peer].len(), 2);
+        let query = CompletionQuery::new(&queries[&peer]).unwrap();
+        let decision = Signed::sign(
+            COMMIT_DOMAIN,
+            &Completion {
+                proposal: first.proposal_hash,
+                retained: retained.clone(),
+                acknowledgements: vec![
+                    first.sign_ack(&local).unwrap(),
+                    first.sign_ack(&admin).unwrap(),
+                ],
+            },
+            &root,
+        )
+        .unwrap();
+        let result = plan
+            .settle(&auth, peer, &query, first.proposal_hash, decision, &staged)
+            .unwrap();
+        assert_eq!(result.winner.proposal.generation, 2);
+        assert_eq!(result.retire, vec![3]);
+        assert_eq!(next_generation(2, result.high_water).unwrap(), 4);
     }
 
     #[test]

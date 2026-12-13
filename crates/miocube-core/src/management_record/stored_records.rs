@@ -1,16 +1,13 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
+    Deserialize, Deserializer, Serializer,
     de::{Error, Visitor},
 };
 use std::fmt;
 
 type Record = (Vec<u8>, Option<Vec<u8>>);
 
-pub fn serialize<S: Serializer>(
-    records: &[Record],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+pub fn serialize<S: Serializer>(records: &[Record], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(records.iter().map(|(header, body)| {
         (
             STANDARD.encode(header),
@@ -55,6 +52,7 @@ pub fn json_size((header, body): &Record) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
 
     #[derive(Serialize, Deserialize)]
     struct Records(#[serde(with = "super")] Vec<Record>);

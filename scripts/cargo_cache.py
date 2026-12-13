@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -273,27 +272,19 @@ def directory_bytes(path):
 CACHE_SIZE_TTL_SECONDS = 300.0
 
 
-def _cache_size_stamp_path(target):
-    key = hashlib.sha256(str(cache_root(Path(target).resolve())).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"miocube-cache-size-{key}.json"
-
-
-def _write_cache_size_stamp(target, cache_bytes):
-    if not Path(target).resolve().is_dir():
-        return
-    try:
-        _cache_size_stamp_path(target).write_text(
-            json.dumps({"ts": time.time(), "cacheBytes": int(cache_bytes)}) + "\n"
-        )
-    except OSError:
-        pass
+@contextmanager
+def _size_stamp(root):
+    # The lock file is the stamp. Never replace its inode: all lanes serialize
+    # publication and invalidation, not compilation, on this one descriptor.
+    with (root / ".miocube-size.lock").open("a+") as stamp:
+        fcntl.flock(stamp, fcntl.LOCK_EX)
+        stamp.seek(0)
+        yield stamp
 
 
 def _invalidate_cache_size_stamp(target):
-    try:
-        _cache_size_stamp_path(target).unlink(missing_ok=True)
-    except OSError:
-        pass
+    with _size_stamp(cache_root(target.resolve())) as stamp:
+        stamp.truncate(0)
 
 
 def _live_free_bytes(target):
@@ -307,7 +298,6 @@ def disk_state(target, artifacts=None):
     target = cache_root(target.resolve())
     free = _live_free_bytes(target)
     size = directory_bytes(target) if target.exists() else 0
-    _write_cache_size_stamp(target, size)
     state = {"freeBytes": free, "cacheBytes": size}
     if artifacts is not None:
         art = Path(artifacts)
@@ -328,17 +318,24 @@ def cache_inventory(target, artifacts=None):
 
 def fast_disk_state(target, *, ttl_seconds=CACHE_SIZE_TTL_SECONDS):
     """Return live freeBytes (<1ms) and cached target size when recent, avoiding repeated 3s du walks."""
-    stamp = _cache_size_stamp_path(target)
-    if stamp.is_file():
+    root = cache_root(target.resolve())
+    if not root.is_dir():
+        return disk_state(root)
+    with _size_stamp(root) as stamp:
         try:
-            payload = json.loads(stamp.read_text())
-            ts = float(payload["ts"])
+            payload = json.load(stamp)
+            age = time.time() - float(payload["ts"])
             cached = int(payload["cacheBytes"])
-            if cached >= 0 and (time.time() - ts) <= ttl_seconds:
-                return {"freeBytes": _live_free_bytes(target), "cacheBytes": cached, "cached": True}
-        except (OSError, ValueError, KeyError, TypeError):
+            if cached >= 0 and 0 <= age <= ttl_seconds:
+                return {"freeBytes": _live_free_bytes(root), "cacheBytes": cached, "cached": True}
+        except (ValueError, KeyError, TypeError):
             pass
-    return disk_state(target)
+        # Only admission scans publish. A diagnostic du finishing after a
+        # writer can never resurrect its stale measurement.
+        state = disk_state(root)
+        stamp.truncate(0)
+        json.dump({"ts": time.time(), "cacheBytes": state["cacheBytes"]}, stamp)
+        return state
 
 
 def _prune_receipts_unlocked(receipts_root, keep):
@@ -406,17 +403,14 @@ def cache_limit():
 
 
 @contextmanager
-def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True):
+def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True, read_only=False):
     if max_cache is None:
         max_cache = cache_limit()
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         root = cache_root(target)
-        # Coalesce simultaneous cold size scans without holding a global build lock.
-        with (root / ".miocube-size.lock").open("a") as size_lock:
-            fcntl.flock(size_lock, fcntl.LOCK_EX)
-            state = fast_disk_state(root) if allow_cached_size else disk_state(root)
+        state = fast_disk_state(root) if allow_cached_size else disk_state(root)
         if state["freeBytes"] < min_free:
             raise CacheError(f"only {state['freeBytes'] / GIB:.2f} GiB free; need {min_free / GIB:.2f} GiB before compiling")
         if state["cacheBytes"] > max_cache:
@@ -426,6 +420,8 @@ def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=
             yield state
         finally:
             BUILD_TARGET.reset(token)
+            if not read_only:
+                _invalidate_cache_size_stamp(root)
 
 
 def cache_targets(target):
@@ -456,6 +452,7 @@ def maintenance_targets(target):
                 lock_for_cleanup(stack, path)
             except BlockingIOError:
                 raise CacheError(f"cache is in use: {path}") from None
+        stack.callback(_invalidate_cache_size_stamp, target)
         yield targets
 
 
@@ -793,6 +790,14 @@ def pin_executables(artifacts, destinations):
         pin_artifact(source, destination, store=ARTIFACTS)
 
 
+def pin_cdylib(artifacts, name, destination):
+    sources = {Path(path) for entry in artifacts if entry["target"]["name"] == name
+               for path in entry["filenames"] if path.endswith(".so")}
+    if len(sources) != 1:
+        raise CacheError(f"expected exactly one cdylib for {name}, got {len(sources)}")
+    return pin_artifact(sources.pop(), destination, store=ARTIFACTS)
+
+
 def run_cargo(
     arguments,
     target,
@@ -805,6 +810,7 @@ def run_cargo(
     timeout=None,
     build_jobs=None,
     executable_pins=None,
+    cdylib_pin=None,
 ):
     command = cargo_command(arguments, target)
     environment = build_environment(target, jobs=build_jobs)
@@ -838,13 +844,10 @@ def run_cargo(
                 if command[3] in ("build", "test", "rustc"):
                     bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
                 rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
-                if rebuilt_count == 0:
+                if not measure_after or (code == 0 and artifacts and rebuilt_count == 0):
                     after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
-                elif measure_after:
-                    after_state = disk_state(target)
                 else:
-                    _invalidate_cache_size_stamp(target)
-                    after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
+                    after_state = disk_state(target)
                 report.update(freshArtifacts=sum(entry["fresh"] is True for entry in artifacts),
                               rebuiltArtifacts=rebuilt_count,
                               rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
@@ -852,6 +855,8 @@ def run_cargo(
                               diskAfter=after_state)
                 if code == 0 and executable_pins:
                     pin_executables(artifacts, executable_pins)
+                if code == 0 and cdylib_pin:
+                    report["cdylibPin"] = str(pin_cdylib(artifacts, *cdylib_pin))
         except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
             report["failure"] = str(error)
             report["exit"] = report["exit"] or 1
@@ -867,6 +872,38 @@ def run_cargo(
 
 
 NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
+LINUX_CLI = "miocube"
+LINUX_GUI = "MioCube-Onboarding"
+GTK_MINIMUM = "4.14"
+
+
+def linux_gui_unavailable():
+    if not sys.platform.startswith("linux"):
+        return "Linux host required"
+    if not shutil.which("pkg-config") or subprocess.run(
+            ["pkg-config", f"--atleast-version={GTK_MINIMUM}", "gtk4"], check=False).returncode:
+        return f"requires pkg-config and GTK >= {GTK_MINIMUM} development files (libgtk-4-dev)"
+    return None
+
+
+def linux_delivery_targets(mode, with_gui, target=None):
+    """Both the daemon/admin CLI and the optional GTK entry use their shipping roots."""
+    flags = ["--locked", "--offline"]
+    if mode == "release":
+        flags.append("--release")
+    if target:
+        flags.extend(["--target", target])
+    command = "check" if mode == "check" else "build"
+    graphs = {LINUX_CLI: [command, *flags, "-p", "miocube-cli", "--bin", LINUX_CLI]}
+    if with_gui:
+        # The named manifest binary is Windows-only. Check lib.rs and link
+        # that same crate root as a binary for delivery.
+        entry = ["check"] if mode == "check" else ["rustc", "--crate-type", "bin"]
+        graphs[LINUX_GUI] = [*entry, *flags, "--manifest-path", NSH_MANIFEST,
+                             "--features", "linux-gui", "--lib"]
+    return graphs
+
+
 PLATFORM_CHECKS = {
     "nsh": (["--manifest-path", NSH_MANIFEST], ["--lib"]),
     "win": (["--manifest-path", NSH_MANIFEST, "--target", "x86_64-pc-windows-gnu"],
@@ -1160,8 +1197,6 @@ def build_suite(output, name, build, env, target, jobs):
         protected = [item["executable"] for item in artifacts if item.get("executable")]
         if protected:
             bound_profile_executables(target, protected_paths=protected)
-    if result["exit"] or result.get("rebuiltArtifacts"):
-        _invalidate_cache_size_stamp(target)
     return result
 
 
@@ -1338,6 +1373,7 @@ def gate_steps(with_windows=False, root=ROOT):
                              "--features", "rtc-probe", "--bins", "--tests"]),
         ("nsh-host", platform_check("nsh", ["--lib", "--bins"])),
         ("nsh-ui-pure", cross["nsh-ui-pure"]),
+        ("nsh-linux-gui", linux_delivery_targets("check", True)[LINUX_GUI]),
         ("browser-wasm", cross["wasm"]),
         ("browser-wasm-rtc-probe", [*cross["wasm"], "--lib", "--features", "rtc-probe"]),
     ]
@@ -1386,7 +1422,12 @@ def run_gate(target, with_windows=False):
                           "totalSteps": 0, "seconds": round(time.monotonic() - started, 3)}))
         return 1
     steps = gate_steps(with_windows=with_windows, root=ROOT)
-    lanes = gate_lanes(steps)
+    missing = linux_gui_unavailable()
+    uncovered = {}
+    if missing:
+        uncovered["nsh-linux-gui"] = missing
+        print(f"gate-nsh-linux-gui: not covered: {missing}", file=sys.stderr)
+    lanes = gate_lanes([(name, args) for name, args in steps if name not in uncovered])
     concurrency, jobs = build_lane_plan(lanes)
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         workers = [pool.submit(run_gate_lane, lane_target_directory(target, lane), batch, jobs[lane])
@@ -1395,7 +1436,7 @@ def run_gate(target, with_windows=False):
     passed = sum(count for count, _ in results)
     code = next((error for _, error in results if error), 0)
     print(json.dumps({"check": "gate", "exit": code, "passedSteps": passed,
-                      "totalSteps": len(steps), "seconds": round(time.monotonic() - started, 3)}))
+                      "totalSteps": len(steps), "uncovered": uncovered, "seconds": round(time.monotonic() - started, 3)}))
     return code
 
 
@@ -1411,6 +1452,8 @@ def main():
     run.add_argument("--output", type=Path, help="optional receipt directory (defaults to rotating .artifacts/receipts/)")
     run.add_argument("--min-free-gib", type=float, default=MIN_FREE / GIB)
     run.add_argument("--max-cache-gib", type=float, help=f"override MIOCUBE_MAX_CACHE_GIB (default: {MAX_CACHE // GIB} GiB)")
+    run.add_argument("--pin-cdylib", nargs=2, metavar=("TARGET_NAME", "DESTINATION"),
+                     help="pin the sole .so for a Cargo target before releasing the build lease")
     run.add_argument("cargo", nargs=argparse.REMAINDER)
 
     quick = sub.add_parser("quick", help="fast inner-loop incremental cargo check on a single target")
@@ -1460,7 +1503,8 @@ def main():
             arguments = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
             max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
             out = args.output.resolve() if args.output is not None else None
-            return run_cargo(arguments, target, out, int(args.min_free_gib * GIB), max_cache, args.isolation_reason)
+            return run_cargo(arguments, target, out, int(args.min_free_gib * GIB), max_cache, args.isolation_reason,
+                             cdylib_pin=args.pin_cdylib)
         if args.action == "quick":
             out = args.output.resolve() if args.output is not None else None
             return run_cargo(quick_arguments(args), lane_target_directory(target, quick_lane(args)), out, label="quick")

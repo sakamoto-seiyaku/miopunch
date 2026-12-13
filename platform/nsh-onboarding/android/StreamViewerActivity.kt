@@ -118,7 +118,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private external fun nativeOffer(handle: Long, mask: Int)
     private external fun nativeCaps(handle: Long): Int
     external fun nativeControl(handle: Long, kind: Int, a: Int, b: Int)
-    private external fun nativeText(handle: Long, text: String)
+    private external fun nativeText(handle: Long, chunks: Array<String>, taps: IntArray): Boolean
     private external fun nativeTouch(handle: Long, gesture: Long, sample: Long, contacts: IntArray)
     private external fun nativeAudio(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
 
@@ -142,10 +142,22 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 else -> "—"
             }
             val flags = nativeCaps(handle)
+            val live = StreamCaps(flags and 0x3fff)
+            if (toolbar != null && live != caps) {
+                releaseAllInputs()
+                caps = live
+                toolbar?.let { controls.removeView(it) }
+                toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
+                if (!caps.supports(mode)) {
+                    mode = StreamMode.entries.firstOrNull(caps::supports) ?: StreamMode.DirectTouch
+                    pad.visibility = View.GONE
+                }
+                hud.refresh()
+            }
             val state = when {
                 displayedEpoch == 0L -> "等待画面"
+                !StreamMode.entries.any(caps::supports) && !caps.keyboard && !caps.text -> "仅观看"
                 flags and 32768 == 0 -> "等待控制授权"
-                !StreamMode.entries.any(caps::supports) -> "仅观看"
                 else -> mode.title
             }
             val sound = when {
@@ -180,13 +192,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         }
         val id = handle
         decoder = StreamDecoder(
-            this, id, main, offer = { mask ->
-                main.post {
-                    if (mask and 16 != 0) resolution = 720
-                    if (mask and 32 != 0) fps = 30
-                }
-                nativeOffer(id, mask)
-            },
+            this, id, main, offer = { mask -> nativeOffer(id, mask) },
             onFormat = { codec, width, height, degrees ->
                 videoCodec = codec
                 videoWidth = width
@@ -217,7 +223,10 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     }
 
     private fun negotiated(id: Long) {
-        caps = StreamCaps(nativeCaps(id))
+        val flags = nativeCaps(id)
+        resolution = if (flags and 65536 != 0) 720 else 1080
+        fps = if (flags and 131072 != 0) 30 else 60
+        caps = StreamCaps(flags and 0x3fff)
         val saved = preferences.getString("mode.$peer", null)
         val preferred = StreamMode.entries.find { it.name == saved }
             ?: if (caps.android && caps.contacts > 0) StreamMode.NativeMultiTouch else StreamMode.DirectTouch
@@ -258,7 +267,11 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             holder.addCallback(this@StreamViewerActivity)
             contentDescription = "远程桌面"
             setOnTouchListener { _, e -> hardware.event(e, false) || touch(e) }
-            setOnGenericMotionListener { _, e -> hardware.event(e, false) }
+            setOnGenericMotionListener { _, e ->
+                if (e.actionMasked == MotionEvent.ACTION_SCROLL && e.hardware() && !hasPointerCapture() &&
+                    canPoint() && caps.absolute && !point(e.x, e.y, false)
+                ) true else hardware.event(e, false)
+            }
             setOnHoverListener { _, e -> hardware.event(e, false) }
             setOnCapturedPointerListener { _, e -> hardware.event(e, true) }
         }
@@ -307,7 +320,9 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             )
             insets
         }
-        editor = StreamImeInput(this, keys, ::canType) { nativeText(handle, it) }
+        editor = StreamImeInput(this, keys, ::canType) {
+            nativeText(handle, it.chunks.toTypedArray(), it.taps.toIntArray())
+        }
         controls.addView(editor, FrameLayout.LayoutParams(1, 1))
         pad = StreamOnScreenTouchpad(controls, sink, ::canPoint) { trackpad.route(it) }
         hud = StreamHudOverlay(controls, { opened ->
@@ -1518,14 +1533,7 @@ private class StreamDecoder(
             }
         }
         profiles = supported
-        for ((h, rate) in listOf(1080 to 60, 1080 to 30, 720 to 60, 720 to 30)) {
-            var mask = 0
-            for (codec in CODEC_H264..CODEC_AV1) {
-                if (supports(codec, h, rate)) mask = mask or (1 shl (codec - 1))
-            }
-            if (mask != 0) return mask or audio or (if (h == 720) 16 else 0) or (if (rate == 30) 32 else 0)
-        }
-        return 0
+        return startupOffer(supported, audio != 0)
     }
 
     private fun isHardware(info: MediaCodecInfo): Boolean =

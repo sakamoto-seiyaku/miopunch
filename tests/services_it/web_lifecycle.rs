@@ -127,6 +127,43 @@ impl Target {
     }
 }
 
+async fn greet_socket(stream: &mut TcpStream) -> Result<(), ClientError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 8192 {
+            return Err("owned WS pressure header bound".into());
+        }
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        head.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let key = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim().to_owned())
+        })
+        .ok_or("missing Sec-WebSocket-Key")?;
+    let mut combined = key.into_bytes();
+    combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &combined);
+    let accept_key = STANDARD.encode(digest.as_ref());
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).await?;
+    let greeting = b"owned M119 ready";
+    let mut frame = Vec::with_capacity(2 + greeting.len());
+    frame.push(0x81);
+    frame.push(greeting.len() as u8);
+    frame.extend_from_slice(greeting);
+    stream.write_all(&frame).await?;
+    Ok(())
+}
+
 struct PressureTarget {
     url: String,
     stop: watch::Sender<bool>,
@@ -134,7 +171,6 @@ struct PressureTarget {
 }
 impl PressureTarget {
     async fn start(release: std::path::PathBuf) -> Result<Self, ClientError> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/", listener.local_addr()?);
         let (stop, mut stopped) = watch::channel(false);
@@ -144,38 +180,7 @@ impl PressureTarget {
                 accepted = listener.accept() => accepted?,
             };
             let (mut stream, _) = accept;
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                if head.len() >= 8192 {
-                    return Err("owned WS pressure header bound".into());
-                }
-                let mut byte = [0];
-                stream.read_exact(&mut byte).await?;
-                head.push(byte[0]);
-            }
-            let text = String::from_utf8_lossy(&head);
-            let key = text
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("sec-websocket-key")
-                        .then(|| value.trim().to_owned())
-                })
-                .ok_or("missing Sec-WebSocket-Key")?;
-            let mut combined = key.into_bytes();
-            combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &combined);
-            let accept_key = STANDARD.encode(digest.as_ref());
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
-            );
-            stream.write_all(response.as_bytes()).await?;
-            let greeting = b"owned M119 ready";
-            let mut frame = Vec::with_capacity(2 + greeting.len());
-            frame.push(0x81);
-            frame.push(greeting.len() as u8);
-            frame.extend_from_slice(greeting);
-            stream.write_all(&frame).await?;
+            greet_socket(&mut stream).await?;
             // Intentionally stop reading until released so outgoing backpressure builds.
             loop {
                 if release.exists() {
@@ -351,6 +356,96 @@ async fn owned_web_future_cancel_close_drop_and_reopen_are_bounded() {
     assert!(
         result.is_ok() && sdk_cleanup.is_ok() && target_cleanup.is_ok(),
         "Web primary={result:?}; SDK cleanup={sdk_cleanup:?}; target cleanup={target_cleanup:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_socket_close_releases_capacity_without_discarding_a_siblings_messages() {
+    use std::{future::Future, task::Poll};
+    let temp = tempfile::tempdir().unwrap();
+    let mut pair = Pair::create(temp.path()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
+        let provider = pair.provider.as_ref().unwrap();
+        let consumer = pair.consumer.as_ref().unwrap();
+        grant_member_service(
+            provider,
+            service_policy::Service::Web,
+            [consumer.status().await.node.node_id],
+        )
+        .await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        provider
+            .enable_web(vec![format!("http://{address}/")], vec![])
+            .await?;
+        let open = || async {
+            let client =
+                consumer.open_web_socket(provider.address(), format!("ws://{address}/"), vec![]);
+            let accept = async {
+                let (mut stream, _) = listener.accept().await?;
+                greet_socket(&mut stream).await?;
+                Ok::<_, ClientError>(stream)
+            };
+            let (opened, stream) = tokio::try_join!(client, accept)?;
+            Ok::<_, ClientError>((opened["id"].as_str().unwrap().to_owned(), stream))
+        };
+        let (sibling, mut remote) = open().await?;
+        for _ in 0..17 {
+            let (id, target) = open().await?;
+            let greeting = consumer
+                .read_web_socket(&id, Duration::from_secs(2))
+                .await?;
+            assert_eq!(greeting["message"]["text"], "owned M119 ready");
+            let mut close = Box::pin(consumer.close_web_socket(&id));
+            std::future::poll_fn(|cx| {
+                assert!(close.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(close);
+            assert!(consumer.read_web_socket(&id, Duration::ZERO).await.is_err());
+            while consumer.web_status()["active_flows"] != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(consumer.web_status()["socket_handles"], 1);
+            drop(target);
+        }
+        // Remote close leaves the earlier greeting and Close readable in order.
+        remote.write_all(&[0x88, 2, 0x03, 0xe8]).await?;
+        while consumer.web_status()["active_flows"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let greeting = consumer
+            .read_web_socket(&sibling, Duration::from_secs(2))
+            .await?;
+        assert_eq!(greeting["message"]["text"], "owned M119 ready");
+        let end = consumer
+            .read_web_socket(&sibling, Duration::from_secs(2))
+            .await?;
+        assert_eq!(end["closed"], true);
+        assert_eq!(end["message"]["code"], 1000);
+        assert_eq!(consumer.close_web_socket(&sibling).await?["failed"], false);
+        assert_eq!(consumer.web_status()["socket_handles"], 0);
+
+        // A transport EOF instead of a Close frame still retires the handle,
+        // but must not be reported as a successful handshake.
+        let (id, mut target) = open().await?;
+        let (closed, ()) = tokio::join!(consumer.close_web_socket(&id), async {
+            let mut first = [0];
+            target.read_exact(&mut first).await.unwrap();
+            assert_eq!(first[0] & 0x0f, 8);
+            drop(target);
+        });
+        assert_eq!(closed?["failed"], true);
+        assert_eq!(consumer.web_status()["active_flows"], 0);
+        assert_eq!(consumer.web_status()["socket_handles"], 0);
+        Ok::<_, ClientError>(())
+    })
+    .await;
+    let cleanup = pair.close().await;
+    assert!(
+        matches!(result, Ok(Ok(()))) && cleanup.is_ok(),
+        "abandoned close={result:?}; SDK cleanup={cleanup:?}"
     );
 }
 

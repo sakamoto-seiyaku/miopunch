@@ -456,15 +456,18 @@ pub async fn consume_socket(
 }
 
 /// Enqueue and handshake share a deadline. The host supplies the exact owner
-/// to join and retires its handle on either outcome.
+/// to join. Retire the public handle synchronously on the first poll; the
+/// caller's private slot still holds the real handshake outcome.
 pub async fn close_socket(
     cancel: &CancellationToken,
     outgoing: &mpsc::Sender<WebSocketMessage>,
     joined: impl Future<Output = ()>,
+    retire: impl FnOnce(),
 ) -> Result<(), &'static str> {
     use n0_future::time::timeout;
 
     let _close_owner = cancel.clone().drop_guard();
+    retire();
     tokio::pin!(joined);
     let protocol = async {
         if !cancel.is_cancelled() {
@@ -596,6 +599,20 @@ mod socket_tests {
     }
 
     #[tokio::test]
+    async fn abandoned_close_retires_only_the_explicit_handle() {
+        let cancel = CancellationToken::new();
+        let (send, _recv) = mpsc::channel(1);
+        let mut handles = vec![1, 2];
+        let mut close = Box::pin(close_socket(&cancel, &send, std::future::pending(), || {
+            handles.retain(|id| *id != 1);
+        }));
+        assert!(futures_util::poll!(close.as_mut()).is_pending());
+        drop(close);
+        assert!(cancel.is_cancelled());
+        assert_eq!(handles, [2]);
+    }
+
+    #[tokio::test]
     async fn local_close_drains_the_partial_read_before_acknowledging() {
         let (stream, mut wire, mut peer) = DataStream::local(64);
         let (mut writer, mut reader) = stream.split();
@@ -604,9 +621,14 @@ mod socket_tests {
         let cancel = CancellationToken::new();
         peer.write_all(&[0, 0]).await.unwrap();
         let consumer = consume_socket(&mut writer, &mut reader, outgoing, &incoming, true);
-        let close = close_socket(&cancel, &send, async {
-            consumer.await.unwrap();
-        });
+        let close = close_socket(
+            &cancel,
+            &send,
+            async {
+                consumer.await.unwrap();
+            },
+            || {},
+        );
         let target = async {
             let mut local = [0; 7];
             wire.read_exact(&mut local).await.unwrap();

@@ -63,7 +63,6 @@ pub const FILE_DRAG_UNAVAILABLE_ERROR: &str =
     "target user session unavailable for file drag-and-drop";
 pub const SERVICE_DRAG_FILE_IO_UNAVAILABLE: &str = "Session 0 service refuses direct file drag I/O; file transfer must run in the User Companion process";
 const DRAG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const DRAG_SAVE_RPC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 // This limits active selections, not the number of roots in one gesture.
 const MAX_ACTIVE_DRAG_SESSIONS: usize = 64;
 
@@ -75,6 +74,10 @@ const DROP_RECORD: u64 = u64::MAX;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum DragStreamControl {
+    SaveFinished {
+        drop_id: u64,
+        result: Result<(), String>,
+    },
     Selected {
         id: u64,
         cursor: Point,
@@ -385,6 +388,17 @@ impl RemoteDropSink {
 }
 
 impl FileSink for RemoteDropSink {
+    fn verify_tree(&mut self) -> FileFuture<'_, ()> {
+        // Only the companion holds staging handles. Its inventory walk gates
+        // the saved-path reply after the final body marker.
+        Box::pin(async move {
+            if self.pending_entry.is_some() {
+                return Err(FileError::IntegrityMismatch);
+            }
+            Ok(())
+        })
+    }
+
     fn begin_entry(&mut self, entry: &TreeEntry) -> Result<(), FileError> {
         self.pending_entry = Some(entry.clone());
         Ok(())
@@ -790,20 +804,51 @@ impl CompanionDesktopDragHost {
                 return;
             }
         };
+        self.admit_save(
+            conn,
+            bridge_id,
+            drop_id,
+            req_id,
+            save(directory).map_err(|error| error.to_string()),
+        );
+    }
+
+    fn admit_save(
+        &self,
+        conn: &Arc<CollabConn>,
+        bridge_id: u64,
+        drop_id: u64,
+        req_id: u64,
+        result: Result<oneshot::Receiver<Result<(), String>>, String>,
+    ) {
+        let completion = match result {
+            Err(error) => {
+                finish_service_drop_for_bridge(&self.state, bridge_id, drop_id, false);
+                conn.send_control_reliable(CollabControl::DragDropSaveReply {
+                    req_id,
+                    result: Err(error),
+                });
+                return;
+            }
+            Ok(completion) => completion,
+        };
+        // Release the control permit at admission. Files owns all waiting and
+        // progress from here, including an outcome arriving after OLE returns.
+        conn.send_control_reliable(CollabControl::DragDropSaveReply {
+            req_id,
+            result: Ok(()),
+        });
         let state = self.state.clone();
         let conn = conn.clone();
         tokio::spawn(async move {
-            let result = match save(directory) {
-                Ok(rx) => tokio::select! {
-                    biased;
-                    _ = conn.cancel_token().cancelled() => Err(FILE_DRAG_UNAVAILABLE_ERROR.into()),
-                    res = rx => res.unwrap_or_else(|_| Err("drop save cancelled".into())),
-                },
-                Err(err) => Err(err.to_string()),
+            let result = tokio::select! {
+                biased;
+                _ = conn.cancel_token().cancelled() => return,
+                res = completion => res.unwrap_or_else(|_| Err("drop result unconfirmed".into())),
             };
             finish_service_drop_for_bridge(&state, bridge_id, drop_id, result.is_ok());
             let _ = conn
-                .send_control(CollabControl::DragDropSaveReply { req_id, result })
+                .send_control(DragStreamControl::SaveFinished { drop_id, result }.encode())
                 .await;
         });
     }
@@ -1358,28 +1403,12 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
                     .filter(|active| active.bridge_id == bridge_id)
                     .and_then(|active| active.receive.take());
                 if let Some(receive) = receiver {
-                    let state = self.state.clone();
-                    let conn = conn.clone();
-                    tokio::spawn(async move {
-                        let outcome = match receive(Arc::new(RemoteDropStorage {
-                            conn: conn.clone(),
-                            drop_id,
-                        })) {
-                            Ok(result) => tokio::select! {
-                                biased;
-                                _ = conn.cancel_token().cancelled() => Err(FILE_DRAG_UNAVAILABLE_ERROR.into()),
-                                result = result => result.unwrap_or_else(|_| Err("drop save cancelled".into())),
-                            },
-                            Err(error) => Err(error.to_string()),
-                        };
-                        finish_service_drop_for_bridge(&state, bridge_id, drop_id, outcome.is_ok());
-                        let _ = conn
-                            .send_control(CollabControl::DragDropSaveReply {
-                                req_id,
-                                result: outcome,
-                            })
-                            .await;
-                    });
+                    let result = receive(Arc::new(RemoteDropStorage {
+                        conn: conn.clone(),
+                        drop_id,
+                    }))
+                    .map_err(|error| error.to_string());
+                    self.admit_save(conn, bridge_id, drop_id, req_id, result);
                     return true;
                 }
 
@@ -1542,6 +1571,7 @@ struct CompanionDropEntry {
     selection: DragSelection,
     resolved: bool,
     destination: Option<PathBuf>,
+    completion: Option<oneshot::Sender<Result<(), String>>>,
     opened: HashSet<String>,
 }
 
@@ -1840,6 +1870,18 @@ impl CompanionDragRunner {
                 kind, payload_json, ..
             } if kind == DRAG_STREAM_KIND => {
                 match serde_json::from_str(&payload_json) {
+                    Ok(DragStreamControl::SaveFinished { drop_id, result }) => {
+                        let done = self
+                            .drops
+                            .lock()
+                            .unwrap()
+                            .active
+                            .get_mut(&drop_id)
+                            .and_then(|entry| entry.completion.take());
+                        if let Some(done) = done {
+                            let _ = done.send(result);
+                        }
+                    }
                     Ok(DragStreamControl::Read {
                         id,
                         index,
@@ -1904,6 +1946,7 @@ impl CompanionDragRunner {
                         selection: selection.clone(),
                         resolved: false,
                         destination: None,
+                        completion: None,
                         opened: HashSet::new(),
                     },
                 );
@@ -2235,6 +2278,7 @@ impl CompanionDragRunner {
                     })
                     .await
                     .map_err(|error| error.to_string())??;
+                    let (done, completion) = oneshot::channel();
                     {
                         let drops = save_drops.upgrade().ok_or("file drop cancelled")?;
                         let mut drops = drops.lock().unwrap();
@@ -2243,6 +2287,7 @@ impl CompanionDragRunner {
                             .get_mut(&drop_id)
                             .ok_or("file drop cancelled")?;
                         entry.destination = Some(directory.clone());
+                        entry.completion = Some(done);
                     }
                     let reply = save_conn
                         .call(
@@ -2251,13 +2296,18 @@ impl CompanionDragRunner {
                                 drop_id,
                                 directory: directory.to_string_lossy().into_owned(),
                             },
-                            DRAG_SAVE_RPC_TIMEOUT,
+                            DRAG_RPC_TIMEOUT,
                         )
                         .await
                         .map_err(|error| error.to_string())?;
                     match reply {
-                        CollabControl::DragDropSaveReply { result, .. } => result,
-                        _ => Err("unexpected protocol reply to DragDropSave".into()),
+                        CollabControl::DragDropSaveReply { result, .. } => result?,
+                        _ => return Err("unexpected protocol reply to DragDropSave".into()),
+                    }
+                    tokio::select! {
+                        biased;
+                        result = completion => result.unwrap_or_else(|_| Err("drop result unconfirmed".into())),
+                        _ = save_conn.cancel_token().cancelled() => Err("drop result unconfirmed".into()),
                     }
                 };
                 let result = tokio::select! {
@@ -2507,6 +2557,11 @@ async fn verify_drop_body(
     if received != offer.size || !verified {
         return Err(FileError::IntegrityMismatch.to_string());
     }
+    if offer.tree_entries.is_some() {
+        sink.verify_tree()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
@@ -2598,13 +2653,26 @@ mod tests {
             1001,
             1,
             vec![CAP_FILE_DRAG_V1.to_owned()],
-            cancel,
+            cancel.child_token(),
         )
         .await
         .expect("connect collab");
-        while hub.active().is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        assert!(
+            client
+                .conn()
+                .capabilities()
+                .iter()
+                .any(|c| c == CAP_FILE_DRAG_V1),
+            "register a drag handler before connecting the companion"
+        );
+        client.conn().publish_drag_ready(true).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hub.drag_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         (client, inbox, server_task)
     }
 
@@ -2655,7 +2723,8 @@ mod tests {
                 }
             }
         });
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // Ten seconds of real work plus the simulated transfer interval.
+        tokio::time::timeout(Duration::from_secs(1811), async {
             let workspace = tempfile::tempdir().unwrap();
             let input = workspace.path().join("companion-source.bin");
             let destination = workspace.path().join("interactive-destination");
@@ -2812,6 +2881,17 @@ mod tests {
                                 for chunk in compare.chunks(COLLAB_CHUNK_MAX_PAYLOAD) {
                                     sink.write(offset, chunk.to_vec()).await?;
                                     offset += chunk.len() as u64;
+                                    if offset < offer.size {
+                                        // Nine gaps, all with real progress, span 1,801 s.
+                                        let seconds = if offset == chunk.len() as u64 {
+                                            201
+                                        } else {
+                                            200
+                                        };
+                                        tokio::time::pause();
+                                        tokio::time::advance(Duration::from_secs(seconds)).await;
+                                        tokio::time::resume();
+                                    }
                                 }
                                 let name = sink.save().await?;
                                 assert_eq!(name, offer.name);
@@ -3071,6 +3151,7 @@ mod tests {
         struct StaleBridgeForwarder {
             host: Arc<CompanionDesktopDragHost>,
             spoofed_bridge_id: u64,
+            ended: Arc<Notify>,
         }
 
         impl CollabSubsystemHandler for StaleBridgeForwarder {
@@ -3088,9 +3169,14 @@ mod tests {
                 conn: &Arc<CollabConn>,
                 message: &CollabControl,
             ) -> bool {
-                self.host
-                    .clone()
-                    .handle_message(self.spoofed_bridge_id, conn, message)
+                let handled =
+                    self.host
+                        .clone()
+                        .handle_message(self.spoofed_bridge_id, conn, message);
+                if matches!(message, CollabControl::DragDropEnded { .. }) {
+                    self.ended.notify_one();
+                }
+                handled
             }
         }
 
@@ -3108,9 +3194,11 @@ mod tests {
         let active_bridge_id = hub.active().expect("active bridge").bridge_id;
 
         let stale_hub = Arc::new(CollabHub::new());
+        let stale_ended = Arc::new(Notify::new());
         stale_hub.register_handler(Arc::new(StaleBridgeForwarder {
             host: host.clone(),
             spoofed_bridge_id: active_bridge_id + 1,
+            ended: stale_ended.clone(),
         }));
         let (stale_client, _stale_inbox, stale_server) =
             connect_test_collab(&stale_hub, cancel.clone()).await;
@@ -3133,14 +3221,6 @@ mod tests {
         let save_invoked_cb = save_invoked.clone();
         let discard_invoked = Arc::new(AtomicBool::new(false));
         let discard_invoked_cb = discard_invoked.clone();
-        let reply_task = tokio::spawn(async move {
-            while let Some(msg) = active_inbox.recv().await {
-                if let CollabControl::DragPrepareDrop { req_id, .. } = msg {
-                    return req_id;
-                }
-            }
-            0
-        });
         let prep_host = host.clone();
         let prep_fut = tokio::spawn(async move {
             prep_host
@@ -3163,10 +3243,15 @@ mod tests {
                 )
                 .await
         });
-        let req_id = tokio::time::timeout(Duration::from_secs(2), reply_task)
+        // Keep the inbox alive for SaveFinished, separate from the admission RPC.
+        let Some(CollabControl::DragPrepareDrop {
+            req_id, drop_id: 1, ..
+        }) = tokio::time::timeout(Duration::from_secs(2), active_inbox.recv())
             .await
             .unwrap()
-            .unwrap();
+        else {
+            panic!("expected DragPrepareDrop for the active drop");
+        };
         active_client
             .conn()
             .send_control(CollabControl::DragPrepareDropReply {
@@ -3247,7 +3332,9 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(2), stale_ended.notified())
+            .await
+            .expect("stale DragDropEnded was not dispatched");
         assert!(!discard_invoked.load(Ordering::Acquire));
         assert!(host.state.lock().unwrap().active_drops.contains_key(&1));
 
@@ -3268,6 +3355,20 @@ mod tests {
             CollabControl::DragDropSaveReply { result: Ok(()), .. } => {}
             other => panic!("expected active Ok(()) reply, got {other:?}"),
         }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), active_inbox.recv())
+                .await
+                .expect("active save did not finish"),
+            Some(
+                DragStreamControl::SaveFinished {
+                    drop_id: 1,
+                    result: Ok(())
+                }
+                .encode()
+            )
+        );
+        assert!(active_client.conn().is_open());
+        assert!(!host.state.lock().unwrap().active_drops.contains_key(&1));
         assert!(save_invoked.load(Ordering::Acquire));
         assert!(!discard_invoked.load(Ordering::Acquire));
 
@@ -3312,6 +3413,7 @@ mod tests {
         }
 
         let hub = Arc::new(CollabHub::new());
+        hub.register_handler(CompanionDesktopDragHost::new_fail_closed(hub.clone()));
         let cancel = CancellationToken::new();
         let (client, _inbox, server) = connect_test_collab(&hub, cancel.clone()).await;
 
@@ -3386,6 +3488,7 @@ mod tests {
                         selection: sample_drag_selection(),
                         resolved: false,
                         destination: None,
+                        completion: None,
                         opened: HashSet::new(),
                     },
                 )

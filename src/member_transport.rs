@@ -26,12 +26,12 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, PollSender};
 
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
     feature = "miocube-test-hooks",
     feature = "member-signaling-test-hooks"
 ))]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
 pub use miocube_core::transport_ids::MEMBER_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
@@ -233,6 +233,7 @@ impl ForwardEpoch {
 
 #[derive(Debug)]
 struct ForwardLink {
+    stop: CancellationToken,
     connection: Connection,
     sender: mpsc::Sender<Packet>,
     expires: Option<tokio::time::Instant>,
@@ -471,7 +472,9 @@ impl MemberForwarder {
         let expires = lifetime.map(|lifetime| tokio::time::Instant::now() + lifetime);
         let activated = Arc::new(AtomicBool::new(false));
         let data_route_released = Arc::new(AtomicBool::new(false));
+        let stop = CancellationToken::new();
         let link = Arc::new(ForwardLink {
+            stop: stop.clone(),
             connection: connection.clone(),
             sender,
             expires,
@@ -543,7 +546,6 @@ impl MemberForwarder {
         let forward_delay_ms = self.forward_delay_ms.clone();
         #[cfg(feature = "member-signaling-test-hooks")]
         let faults = self.faults.clone();
-        let stop = CancellationToken::new();
         let epoch = ForwardEpoch {
             permission: enabled.clone(),
             stop: stop.clone(),
@@ -609,9 +611,7 @@ impl MemberForwarder {
                             false
                         };
                         drop(links);
-                        if evicted
-                            && let Some(data_routes) = &receive_data_routes
-                        {
+                        if evicted && let Some(data_routes) = &receive_data_routes {
                             release_data_route(
                                 data_routes,
                                 route,
@@ -1137,6 +1137,79 @@ impl MemberDataRelay {
         self.0.accept_link(connection, lifetime).await
     }
 
+    /// One FIND admission permit covers both endpoints. No registry guard
+    /// crosses the round trip, and the owner must consent for this exact route.
+    pub(crate) async fn make_room(
+        &self,
+        relay: &crate::shared_member_relay::MemberRelay,
+        source: EndpointId,
+        destination: EndpointId,
+    ) -> io::Result<()> {
+        let mut asked = HashSet::new();
+        loop {
+            let (route, target) = {
+                let links = self.0.links.lock().unwrap();
+                let registered = links
+                    .values()
+                    .map(|link| link.connection.remote_id())
+                    .collect();
+                if crate::shared_member_relay::registration_shortfall(
+                    &registered,
+                    MAX_LINKS,
+                    source,
+                    destination,
+                )? == 0
+                {
+                    return Ok(());
+                }
+                links
+                    .iter()
+                    .find_map(|(&route, link)| {
+                        let peer = link.connection.remote_id();
+                        (peer != source
+                            && peer != destination
+                            && link.expires.is_none()
+                            && link.activated.load(Ordering::Acquire)
+                            && link.sender.capacity() == link.sender.max_capacity()
+                            && asked.insert(route))
+                        .then(|| (route, link.clone()))
+                    })
+                    .ok_or(io::ErrorKind::AlreadyExists)?
+            };
+            let Some(outer) = relay.outer(target.connection.remote_id()) else {
+                continue;
+            };
+            if outer.connection.stable_id() != target.connection.stable_id()
+                || self
+                    .0
+                    .carrier
+                    .check(&self.0.gate, &target.connection)
+                    .is_err()
+                || !matches!(
+                    crate::shared_member_relay::request_idle_release(&outer.connection, route)
+                        .await,
+                    Ok(true)
+                )
+            {
+                continue;
+            }
+            let mut links = self.0.links.lock().unwrap();
+            if remove_registration_if_current(&mut links, &route, &target) {
+                target.stop.cancel();
+                release_data_route(
+                    &self.0.data_routes,
+                    route,
+                    &target.data_route_released,
+                    true,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn permission(&self) -> watch::Receiver<bool> {
+        self.0.enabled.subscribe()
+    }
+
     pub(crate) fn registered_route(&self, connection: &Connection) -> Option<Route> {
         self.0.carrier.check(&self.0.gate, connection).ok()?;
         self.0
@@ -1537,7 +1610,9 @@ mod readiness_tests {
 
         // Failed handshake rollback releases active slot without retiring the route.
         let rolled_back = [0x99u8; 16];
-        registry.reserve(rolled_back).expect("reserve before handshake");
+        registry
+            .reserve(rolled_back)
+            .expect("reserve before handshake");
         assert_eq!(registry.active.len(), 1);
         registry.release(rolled_back, false);
         assert!(registry.active.is_empty());
@@ -1604,7 +1679,12 @@ mod readiness_tests {
         // At capacity, reserving another route fails.
         let overflow_route = [0xFEu8; 16];
         assert_eq!(
-            data_routes.lock().unwrap().reserve(overflow_route).unwrap_err().kind(),
+            data_routes
+                .lock()
+                .unwrap()
+                .reserve(overflow_route)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
 

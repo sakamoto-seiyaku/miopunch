@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,13 +12,10 @@ import subprocess
 import tempfile
 import time
 
-from build_windows_media_backend import FFMPEG_DLLS
-from pin_artifact import ROOT, STORE, create_artifact_directory, pin_artifact, sha256
+from build_windows_media_backend import INSTALLER_SCRIPT as SCRIPT, MEDIA_DLLS, ROOT_FILES
+from pin_artifact import ROOT, STORE, create_artifact_directory, hold_run, pin_artifact, sha256
 
 MAKENSIS = "/usr/bin/makensis"
-SCRIPT = ROOT / "packaging/windows/miocube.nsi"
-BINARIES = ("MioCube-Onboarding.exe", "miocube.exe", "wintun.dll", "WINTUN-LICENSE.txt")
-MEDIA = ("miocube_ffmpeg_bridge.dll", *FFMPEG_DLLS)
 
 
 def validate_path(name):
@@ -36,8 +32,8 @@ def release_manifest(bundle, version):
     media = bundle / "media-runtime"
     if bundle.is_symlink() or media.is_symlink() or not media.is_dir():
         raise ValueError("missing or unsafe media-runtime")
-    paths = [bundle / name for name in BINARIES]
-    for name in MEDIA:
+    paths = [bundle / name for name in ROOT_FILES]
+    for name in MEDIA_DLLS:
         if not (media / name).is_file():
             raise ValueError(f"missing media-runtime/{name}")
     seen = set()
@@ -62,9 +58,7 @@ def build(bundle, version, *, store=STORE):
     bundle = Path(bundle).absolute()
     run = store / "runs" / f"win-installer-{time.time_ns()}-{os.getpid()}"
     with ExitStack() as stack:
-        if (bundle / ".active").is_file():
-            marker = stack.enter_context((bundle / ".active").open("rb"))
-            fcntl.flock(marker, fcntl.LOCK_SH)
+        hold_run(bundle, stack, store=store)
         manifest = release_manifest(bundle, version)
         compiler = subprocess.check_output([MAKENSIS, "-VERSION"], text=True).strip()
         create_artifact_directory(run, stack, store=store)
@@ -87,7 +81,7 @@ def build(bundle, version, *, store=STORE):
                                 f"-DVERSION={version}", str(SCRIPT)], check=True, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True)
                 shutil.rmtree(payload)
-                pin_artifact(setup, output, store=store, keep_runs=3)
+                pin_artifact(setup, output, store=store)
             receipt = {**manifest, "bundle": str(bundle), "installer": str(output),
                        "sha256": sha256(output), "bytes": output.stat().st_size,
                        "makensis": compiler}

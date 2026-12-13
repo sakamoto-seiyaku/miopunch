@@ -1389,18 +1389,17 @@ mod tests {
                     .unwrap(),
                 OriginalReachability::Responsive
             ));
-            let pool = &members.inner.fusion.standby;
-            assert_eq!(pool.len(), 1);
+            assert_eq!(members.standby_occupancy(), 1);
             pair.local.record_vn_activity();
             pair.local.record_vn_activity();
-            assert_eq!(pool.len(), 0);
+            assert_eq!(members.standby_occupancy(), 0);
             pair.local.clear_vn_activity();
             pair.local.0.activity.offer_standby();
-            assert_eq!(pool.len(), 1);
+            assert_eq!(members.standby_occupancy(), 1);
             // A protected data peer doesn't consume the sole idle slot.
             pair.local.record_vn_activity();
             let second = connect_peer(&members).await;
-            assert_eq!(pool.len(), 1);
+            assert_eq!(members.standby_occupancy(), 1);
             assert!(pair.local.close_reason().is_none());
             pair.local.record_vn_activity();
             let (outbound, inbound) =
@@ -1411,6 +1410,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(second.local.close_reason().is_none());
+            assert_eq!(members.standby_occupancy(), 1);
             second.peer.close().await;
             members.close().await;
             pair.peer.close().await;

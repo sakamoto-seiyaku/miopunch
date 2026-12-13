@@ -24,9 +24,10 @@ pub use crate::admission_rotation_wire::{
 };
 use crate::admission_rotation_wire::{
     COMPLETION_QUERY, CommitConsent, CommitDecision, CompletionQuery, MAX_QUERY_PROPOSALS,
-    PROPOSAL_DOMAIN, Proposal, RotationExchange, RotationHistory, SavedRotation, Signed,
-    TakeoverSearch, WireError, decode, encode, retained_members, rotation_deadline, send_history,
-    verify_ack, verify_completion, verify_proposal, wire_io,
+    PROPOSAL_DOMAIN, Proposal, Reconciliation, RotationExchange, RotationHistory, RoundEvidence,
+    SavedRotation, Signed, TakeoverSearch, WireError, decode, encode, next_generation,
+    retained_members, rotation_deadline, send_history, verify_ack, verify_completion,
+    verify_proposal, wire_io,
 };
 use crate::daily_management::{ManagementAction, ManagementError, ManagementSession};
 use crate::genesis_recovery::GenesisCredential;
@@ -352,6 +353,20 @@ impl ManagementStore {
         rotation: &SavedRotation,
         member: VerifyingKey,
     ) -> Result<bool, RotationError> {
+        let Some(ack) = self.rotation_ack(rotation, member).await? else {
+            return Ok(false);
+        };
+        if verify_ack(&ack, rotation)? != *member.as_bytes() {
+            return Err(RotationError::Rejected);
+        }
+        Ok(true)
+    }
+
+    async fn rotation_ack(
+        &self,
+        rotation: &SavedRotation,
+        member: VerifyingKey,
+    ) -> Result<Option<Signed>, RotationError> {
         let saved: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT acknowledgement FROM admission_rotation_acks WHERE rotation=? AND member=?",
         )
@@ -360,13 +375,7 @@ impl ManagementStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(StoreError::from)?;
-        match saved {
-            None => Ok(false),
-            Some(bytes) if verify_ack(&decode(&bytes)?, rotation)? == *member.as_bytes() => {
-                Ok(true)
-            }
-            Some(_) => Err(RotationError::Rejected),
-        }
+        Ok(saved.as_deref().map(decode).transpose()?)
     }
 
     async fn save_rotation_ack(
@@ -434,6 +443,7 @@ impl ManagementStore {
         rotation: &SavedRotation,
         signed: &Signed,
         accept_fenced: bool,
+        settlement: Option<(u64, &[u64])>,
     ) -> Result<(), RotationError> {
         verify_completion(rotation, self.anchor().root, signed)?;
         let bytes = encode(signed)?;
@@ -479,13 +489,26 @@ impl ManagementStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(StoreError::from)?;
+        let mut retired = Vec::new();
         for bytes in discarded {
             let proposal = verify_proposal(self.anchor(), &decode(&bytes)?)?;
+            retired.push(proposal.generation);
             sqlx::query("DELETE FROM admission_rotation_acks WHERE rotation=?")
                 .bind(proposal.id.as_slice())
                 .execute(&mut *tx)
                 .await
                 .map_err(StoreError::from)?;
+        }
+        if let Some((high_water, siblings)) = settlement {
+            retired.sort_unstable();
+            let fence: i64 =
+                sqlx::query_scalar("SELECT generation FROM admission_rotation_high_water")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(StoreError::from)?;
+            if retired != siblings || fence != high_water as i64 {
+                return Err(RotationError::Rejected);
+            }
         }
         tx.commit().await.map_err(StoreError::from)?;
         #[cfg(feature = "replica-test-hooks")]
@@ -907,11 +930,8 @@ impl NativeNetwork {
         author: SigningKey,
     ) -> Result<RotationProgress, RotationError> {
         let active_generation = self.scope.secret_generation();
-        let generation = active_generation
-            .max(self.store.rotation_high_water().await?)
-            .checked_add(1)
-            .filter(|generation| *generation <= i64::MAX as u64)
-            .ok_or(RotationError::Rejected)?;
+        let generation =
+            next_generation(active_generation, self.store.rotation_high_water().await?)?;
         let scope = AdmissionScope::new(*self.anchor.root.as_bytes(), generation);
         // A crash before publishing a proposal can leave the private staged
         // material for this still-unused generation.
@@ -1222,7 +1242,7 @@ impl NativeNetwork {
                 CommitDecision::Ready(decision) => decision,
             };
             self.store
-                .save_rotation_completion(&rotation, &decision, false)
+                .save_rotation_completion(&rotation, &decision, false, None)
                 .await?;
             session.rotation = None;
         }
@@ -1494,36 +1514,43 @@ impl NativeNetwork {
         ))
     }
 
+    async fn reconciliation(
+        &self,
+        rounds: Vec<SavedRotation>,
+    ) -> Result<Reconciliation, RotationError> {
+        let local = self.node_key.verifying_key();
+        let mut evidence = Vec::with_capacity(rounds.len());
+        for round in rounds {
+            evidence.push(RoundEvidence {
+                local_ack: self.store.rotation_ack(&round, local).await?,
+                proposal: round.signed,
+            });
+        }
+        Ok(Reconciliation::from_staged(
+            self.anchor,
+            self.scope.secret_generation(),
+            local,
+            self.store.rotation_high_water().await?,
+            &evidence,
+        )?)
+    }
+
     pub(crate) async fn rotation_reconciliation_plan(
         &self,
-        after_takeover: bool,
     ) -> Result<BTreeMap<iroh::EndpointId, Vec<[u8; 32]>>, RotationError> {
-        let mut rotations = self.store.pending_rotations().await?;
-        let local = self.node_key.verifying_key();
-        let mut peers = BTreeMap::<_, Vec<_>>::new();
-        if (after_takeover && rotations.len() < 2) || !self.is_member(local) {
-            return Ok(peers);
+        let rotations = self.store.pending_rotations().await?;
+        if rotations.len() < 2 {
+            return Ok(BTreeMap::new());
         }
-        if !after_takeover {
-            rotations.truncate(1);
-        }
-        for rotation in rotations {
-            if !self.store.has_rotation_ack(&rotation, local).await? {
-                continue;
-            }
-            for peer in &rotation.proposal.retained {
-                let key = VerifyingKey::from_bytes(peer).map_err(|_| RotationError::Rejected)?;
-                if key != local && self.is_member(key) {
-                    let endpoint =
-                        iroh::EndpointId::from_bytes(peer).map_err(|_| RotationError::Rejected)?;
-                    peers
-                        .entry(endpoint)
-                        .or_default()
-                        .push(rotation.proposal_hash);
-                }
-            }
-        }
-        Ok(peers)
+        let plan = self.reconciliation(rotations).await?;
+        plan.queries(&self.store.authorization())?
+            .into_iter()
+            .map(|(peer, proposals)| {
+                let endpoint = iroh::EndpointId::from_bytes(peer.as_bytes())
+                    .map_err(|_| RotationError::Rejected)?;
+                Ok((endpoint, proposals))
+            })
+            .collect()
     }
 
     /// Ask a known member whether it has committed one of our exact staged
@@ -1566,26 +1593,13 @@ impl NativeNetwork {
         let (scope, secret) = {
             let state = node.access(deadline).await?;
             state.check_rotation_sender(connection, peer)?;
-            let rotation = state
-                .store
-                .pending_rotations()
-                .await?
-                .into_iter()
-                .find(|rotation| {
-                    rotation.proposal_hash == binding
-                        && rotation.proposal.retained.contains(peer.as_bytes())
-                })
-                .ok_or(RotationError::Rejected)?;
-            if !state
-                .store
-                .has_rotation_ack(&rotation, state.node_key.verifying_key())
-                .await?
-            {
-                return Err(RotationError::Rejected);
-            }
+            let plan = state
+                .reconciliation(state.store.pending_rotations().await?)
+                .await?;
+            let rotation = plan.selected(&state.store.authorization(), peer, &query, binding)?;
             (
                 AdmissionScope::new(rotation.proposal.network, rotation.proposal.generation),
-                staged_material(&state.directory, &rotation)?,
+                staged_material(&state.directory, rotation)?,
             )
         };
         let _proof = crate::admission_proof::prove_client(connection, &scope, &secret)
@@ -1597,7 +1611,7 @@ impl NativeNetwork {
             &exchange,
             ReceiptMode::Normal,
             None,
-            Some(binding),
+            Some((&query, binding)),
         )
         .await?;
         // The proof owns this connection. Let the server receive RCVD before
@@ -1786,7 +1800,7 @@ impl NativeNetwork {
         exchange: &RotationExchange,
         mode: ReceiptMode,
         profile: Option<u8>,
-        queried_proposal: Option<[u8; 32]>,
+        queried_proposal: Option<(&CompletionQuery<'_>, [u8; 32])>,
     ) -> Result<RotationProgress, RotationError> {
         let deadline = exchange.deadline;
         let offer = RotationHistory::decode(&exchange.read_frame().await?)?;
@@ -1799,7 +1813,7 @@ impl NativeNetwork {
                 state.check_original_rotation_provider(profile, connection.remote_id())?;
             }
             let proposal = verify_proposal(state.anchor, &offer.proposal)?;
-            if let Some(binding) = queried_proposal {
+            if let Some((_, binding)) = queried_proposal {
                 offer.check_query_hit(state.anchor, binding)?;
             }
             let initiator = VerifyingKey::from_bytes(&proposal.initiator)
@@ -1919,9 +1933,41 @@ impl NativeNetwork {
                     .await?
                     .filter(|rotation| rotation.signed == signed)
                     .ok_or(RotationError::Rejected)?;
-                state
-                    .accept_rotation_completion(rotation, completion)
-                    .await?;
+                if let Some((query, selected)) = queried_proposal {
+                    // History may have changed membership during the proof. Rebuild
+                    // from durable evidence while holding the final writer lease.
+                    let plan = state
+                        .reconciliation(state.store.pending_rotations().await?)
+                        .await?;
+                    let secret = staged_material(&state.directory, &rotation)?;
+                    let settlement = plan.settle(
+                        &state.store.authorization(),
+                        peer,
+                        query,
+                        selected,
+                        completion,
+                        &secret,
+                    )?;
+                    let decision = settlement
+                        .winner
+                        .completion
+                        .as_ref()
+                        .ok_or(RotationError::Rejected)?;
+                    state
+                        .store
+                        .save_rotation_completion(
+                            &rotation,
+                            decision,
+                            true,
+                            Some((settlement.high_water, &settlement.retire)),
+                        )
+                        .await?;
+                    state.resume_rotation_activation().await?;
+                } else {
+                    state
+                        .accept_rotation_completion(rotation, completion)
+                        .await?;
+                }
                 None
             } else {
                 let initiator = VerifyingKey::from_bytes(&proposal.initiator)
@@ -2113,7 +2159,7 @@ impl NativeNetwork {
             staged_material(&self.directory, &rotation)?;
         }
         self.store
-            .save_rotation_completion(&rotation, &signed, true)
+            .save_rotation_completion(&rotation, &signed, true, None)
             .await?;
         self.resume_rotation_activation().await
     }
@@ -2501,7 +2547,7 @@ mod paged_rotation_tests {
         let b_endpoint = b.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
         let c_endpoint = c.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
         let proposals = c
-            .rotation_reconciliation_plan(true)
+            .rotation_reconciliation_plan()
             .await
             .unwrap()
             .remove(&b_endpoint.id())

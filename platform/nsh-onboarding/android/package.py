@@ -165,8 +165,9 @@ def run_host_lifecycle_test(args, work):
     sources = [SOURCE.parent / "android-tests" / f"{suite}.kt" for suite in suites]
     compile_kotlin(args, tests, [app], sources, f"-Xfriend-paths={app}")
     cp = os.pathsep.join(map(str, (tests, app, args.kotlin_stdlib)))
-    for suite in suites:
-        run(jdk_tool("java"), "-cp", cp, f"org.miocube.onboarding.{suite}Kt")
+    entries = [f"{suite}Kt" for suite in suites] + ["RecoveryPickerTest", "ProjectionUpdateTest"]
+    for entry in entries:
+        run(jdk_tool("java"), "-cp", cp, f"org.miocube.onboarding.{entry}")
 
 
 def compile_dex(args, work):
@@ -334,7 +335,10 @@ def main():
         parser.error("--lib and --aapt2 are required unless --kotlin-only is set")
     out = args.output.resolve()
     try:
-        out.mkdir(parents=True, exist_ok=True)
+        # The build driver owns the entire run, including DEX-only outputs.
+        # Never recreate a disappeared slot outside the rotation lease.
+        if ROOT / ".artifacts" / "runs" not in out.parents:
+            out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as temporary:
             work = Path(temporary)
             dex_files = compile_dex(args, work)

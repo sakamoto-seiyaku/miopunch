@@ -877,6 +877,9 @@ fn native_and_browser_selectors_resolve_only_their_observed_carrier() {
 #[tokio::test]
 async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
     let mut pair = Pair::new(true).await;
+    // Keep automatic traversal enabled, but advertise only the loopback
+    // binding so a host IPv6 interface cannot win this two-carrier test.
+    pair.reconfigure(vec![]).await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
     wait_paths(&client, |c| {
@@ -891,18 +894,31 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
     let mut before = [0; 4];
     receive.read_exact(&mut before).await.unwrap();
     assert_eq!(u32::from_be_bytes(before), 0);
-    let udp = pair.server.endpoint().bound_sockets()[0];
+    let [udp] = pair.server.endpoint().bound_sockets()[..] else {
+        panic!("expected a single UDP loopback binding");
+    };
+    assert_eq!(udp.ip(), Ipv4Addr::LOCALHOST);
     pair.client
         .endpoint()
         .open_data_path(&client, udp)
         .await
         .unwrap();
-    wait_paths(&client, |c| {
-        c.paths()
-            .iter()
-            .any(|p| p.is_ip() && p.stats().acknowledgment.is_some())
+    // Require a new ACK on the exact UDP path before removing TCP.
+    let udp_id = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut paths = client.paths_stream();
+        let path = paths
+            .wait_any(|p| p.remote_addr() == &TransportAddr::Ip(udp))
+            .await
+            .expect("original connection closed before UDP validation");
+        let probe = path.start_return_path_probe().unwrap();
+        while !probe.is_acknowledged().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(path.stats().acknowledgment.is_some());
+        path.id()
     })
-    .await;
+    .await
+    .expect("UDP path must validate and return a fresh ACK before TCP closes");
     chunk(&mut send, &mut receive, &1u32.to_be_bytes()).await;
     assert!(
         client
@@ -918,24 +934,12 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
         path.close().unwrap();
     }
     wait_paths(&client, |c| {
-        c.paths().iter().any(|p| p.is_ip() && p.is_selected())
+        c.paths()
+            .get(udp_id)
+            .is_some_and(|p| p.remote_addr() == &TransportAddr::Ip(udp) && p.is_selected())
     })
     .await;
-    let selected = client
-        .paths()
-        .iter()
-        .find(|p| p.is_ip() && p.is_selected())
-        .unwrap()
-        .id();
-    let received = || {
-        server
-            .paths()
-            .get(selected)
-            .unwrap()
-            .stats()
-            .frame_rx
-            .stream
-    };
+    let received = || server.paths().get(udp_id).unwrap().stats().frame_rx.stream;
     let frames = received();
     for sequence in 2u32..10 {
         chunk(&mut send, &mut receive, &sequence.to_be_bytes()).await;

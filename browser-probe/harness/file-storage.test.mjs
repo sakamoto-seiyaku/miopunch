@@ -280,6 +280,122 @@ async function interrupt(receiver, sender, name, after) {
     return id;
 }
 
+// Hold the continuation, not the transaction: Publishing has committed,
+// but the sink has not yet started its OPFS move.
+async function pauseBeforePublish(receiver, sender, provider, name) {
+    await receiver.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        const complete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+        IDBObjectStore.prototype.put = function (rows, key) {
+            if (key?.[0] === 'file-tasks-v1' && JSON.parse(rows[key[2]].record).state === 'publishing') {
+                this.transaction.holdPublish = true;
+            }
+            return put.apply(this, arguments);
+        };
+        Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+            ...complete,
+            set(callback) {
+                complete.set.call(this, event => {
+                    if (!this.holdPublish) return callback.call(this, event);
+                    IDBObjectStore.prototype.put = put;
+                    Object.defineProperty(IDBTransaction.prototype, 'oncomplete', complete);
+                    window.finishPublish = () => callback.call(this, event);
+                });
+            },
+        });
+    });
+    const id = await sender.evaluate(([peer, name]) =>
+        node.send_file(peer, new File(['original'], name)), [provider, name]);
+    await receiver.waitForFunction(() => !!window.finishPublish);
+    assert.equal((await journalRow(receiver, id)).state, 'publishing');
+    await receiver.evaluate(async () => {
+        // A forced checkpoint on the original OPFS writer proves the
+        // receive loop has left publish(). The next IDB write is queued
+        // behind our held completion, so waiting for that write would hang.
+        const post = Worker.prototype.postMessage;
+        const checkpoint = Promise.withResolvers();
+        Worker.prototype.postMessage = function (message) {
+            if (message.operation === 'checkpoint') checkpoint.resolve();
+            return post.apply(this, arguments);
+        };
+        const timer = setTimeout(() => checkpoint.reject(new Error('missing pause checkpoint')), 10000);
+        const stopped = node.close();
+        try {
+            await checkpoint.promise;
+        } finally {
+            clearTimeout(timer);
+            Worker.prototype.postMessage = post;
+            window.finishPublish();
+            delete window.finishPublish;
+        }
+        await stopped;
+        node.free();
+        delete window.node;
+    });
+    const partial = await journalRow(receiver, id);
+    assert.equal(partial.state, 'receive');
+    assert.equal(partial.checkpoint.offset, 'original'.length);
+    return id;
+}
+
+async function changeSenderRecord(sender, id, corrupt) {
+    await sender.evaluate(async ([id, corrupt]) => {
+        const keys = await store('readonly', table =>
+            table.getAllKeys(IDBKeyRange.bound(['file-tasks-v1'], ['file-tasks-v1', []])));
+        const key = keys.find(key => key[2] === id);
+        const row = await store('readonly', table => table.get(key));
+        if (corrupt) window.originalSend = row[id].record;
+        row[id].record = corrupt ? '{broken' : window.originalSend;
+        await store('readwrite', table => table.put(row, key));
+    }, [id, corrupt]);
+}
+
+async function retainedPartials(receiver, sender, provider, {start, close, call, online}) {
+    const reopen = async () => {
+        await start(receiver);
+        await online(receiver);
+        await call(receiver, 'enable_files');
+        await call(sender, 'sync_services', provider);
+    };
+    const kept = await pauseBeforePublish(receiver, sender, provider, 'report.pdf');
+    await reopen();
+    const released = await pauseBeforePublish(receiver, sender, provider, 'released.txt');
+    const before = await journalRow(receiver, kept);
+    await close(sender);
+    await changeSenderRecord(sender, kept, true);
+    await start(sender);
+    await online(sender);
+    await call(sender, 'abandon_file', released);
+    await reopen();
+    const fresh = await sender.evaluate(peer =>
+        node.send_file(peer, new File(['new'], 'report.pdf')), provider);
+    await receiver.waitForFunction(id => JSON.parse(node.file_status()).tasks
+        .some(t => t.id === id && t.state === 'complete'), fresh);
+    await receiver.waitForFunction(id => !JSON.parse(node.file_status()).tasks.some(t => t.id === id),
+        released, {timeout: 45000});
+    assert.deepEqual(await journalRow(receiver, kept), before);
+    const contents = await receiver.evaluate(async ([provider, id]) => {
+        const root = await navigator.storage.getDirectory();
+        const read = async (directory, name) => {
+            const dir = await root.getDirectoryHandle(directory + provider);
+            return (await (await dir.getFileHandle(name)).getFile()).text();
+        };
+        return Promise.all([read('miocube-file-partials-', '.partial-' + id),
+            read('miocube-files-', 'report.pdf')]);
+    }, [provider, kept]);
+    assert.deepEqual(contents, ['original', 'new']);
+    await close(sender);
+    await changeSenderRecord(sender, kept, false);
+    await start(sender);
+    await online(sender);
+    await call(sender, 'sync_services', provider);
+    await sender.evaluate(id => node.continue_file(id, new File(['original'], 'report.pdf')), kept);
+    await receiver.waitForFunction(id => JSON.parse(node.file_status()).tasks
+        .some(t => t.id === id && t.state === 'complete'), kept);
+    assert.equal(await receiver.evaluate(async () => (await node.received_file('report (2).pdf')).text()),
+        'original');
+}
+
 async function publicationRecovery(profile, scenario, sdk) {
     const {admit, allowFiles, call, close, online, start} = sdk;
     let receiver = await profile();
@@ -293,6 +409,7 @@ async function publicationRecovery(profile, scenario, sdk) {
     await allowFiles(receiver, [await call(sender, 'id')]);
     await call(receiver, 'enable_files');
     await call(sender, 'sync_services', provider);
+    if (scenario === 'retained') return retainedPartials(receiver, sender, provider, sdk);
     const other = await sender.evaluate(peer => node.send_file(peer, new File(['other'], 'other.txt')), provider);
     await receiver.waitForFunction(id => JSON.parse(node.file_status()).tasks
         .some(t => t.id === id && t.state === 'complete'), other);
@@ -442,7 +559,7 @@ test('browser transfers cross the storage boundary and survive an OPFS restart',
     });
 });
 
-for (const scenario of ['partial', 'moved', 'mismatch', 'abort', 'abandon']) {
+for (const scenario of ['partial', 'moved', 'mismatch', 'abort', 'abandon', 'retained']) {
     test('browser publication recovery: ' + scenario, {
         skip: !process.env.MIOCUBE_WEB_APP_DIR && 'requires assembled web-app and MIOCUBE_TEST_RELAY',
     }, async () => {

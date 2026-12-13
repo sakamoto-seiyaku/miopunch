@@ -5,10 +5,12 @@
 //! cancellation-safe; gateway probing is opt-in.
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use iroh::endpoint::{RestrictedEndpoint, UdpObservation};
+pub use miocube_types::host_ipc::RelayProbeOutcome;
 use n0_watcher::Watcher as _;
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
+    io,
     net::SocketAddr,
     pin::Pin,
     sync::Arc,
@@ -37,8 +39,8 @@ pub struct RelayLatencyEntry {
     pub name: String,
     /// Scheme, host and port only.
     pub url: String,
-    pub rtt_ms: Option<u64>,
-    pub reachable: bool,
+    #[serde(flatten)]
+    pub probe: RelayProbeOutcome,
     pub preferred: bool,
 }
 
@@ -98,7 +100,7 @@ impl NetcheckReport {
         report.preferred_relay = report
             .relays
             .iter()
-            .find(|r| r.preferred && r.reachable)
+            .find(|r| r.preferred && r.probe.rtt_ms().is_some())
             .map(|r| r.name.clone());
         report.summary_zh = summary(report.summary_code).into();
         report.diagnostics_redacted = true;
@@ -142,10 +144,12 @@ impl NetcheckReport {
             report.summary_zh
         );
         for relay in &report.relays {
-            let latency = relay
-                .rtt_ms
-                .map(|v| format!("{v} ms"))
-                .unwrap_or_else(|| "不可达或超时".into());
+            let latency = match relay.probe {
+                RelayProbeOutcome::NotProbed => "未探测".into(),
+                RelayProbeOutcome::TimedOut => "探测超时".into(),
+                RelayProbeOutcome::Unreachable => "不可达".into(),
+                RelayProbeOutcome::Reachable { rtt_ms } => format!("{rtt_ms} ms"),
+            };
             out.push_str(&format!(
                 "  Relay {}: {} ({}){}\n",
                 relay.name,
@@ -235,7 +239,9 @@ pub trait NetcheckProbe: Send + Sync {
     fn probe_port_mapping(&self) -> ProbeFuture<'_, PortMappingSummary> {
         Box::pin(async { PortMappingSummary::default() })
     }
-    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>>;
+    /// Called only when a slot is actually polled. Report setup skips separately
+    /// from a started probe that timed out or failed.
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome>;
 }
 
 #[derive(Default)]
@@ -250,7 +256,7 @@ enum RelayProtocols {
 }
 
 impl NetcheckProbe for NetworkProbe {
-    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
         network_relay_probe(url, RelayProtocols::HttpOnly)
     }
 }
@@ -260,7 +266,7 @@ impl NetcheckProbe for NetworkProbe {
 struct ConfiguredNetworkProbe;
 
 impl NetcheckProbe for ConfiguredNetworkProbe {
-    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
         network_relay_probe(url, RelayProtocols::IncludeTcp)
     }
 }
@@ -271,7 +277,7 @@ tokio::task_local! {
     static HTTP_CLIENT: std::sync::OnceLock<Option<reqwest::Client>>;
 }
 
-fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, Option<Duration>> {
+fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, RelayProbeOutcome> {
     Box::pin(probe_relay_with(
         url,
         protocols,
@@ -296,30 +302,50 @@ async fn probe_relay_with<F>(
     timeout: Duration,
     connect_tcp: impl FnOnce(url::Url) -> F,
     client: impl FnOnce() -> Option<reqwest::Client>,
-) -> Option<Duration>
+) -> RelayProbeOutcome
 where
-    F: Future<Output = Option<()>>,
+    F: Future<Output = io::Result<()>>,
 {
-    tokio::time::timeout(timeout, async {
-        let (origin, _) = public_origin(input)?;
-        if origin.scheme() == "tcp" {
+    use RelayProbeOutcome::*;
+    let Some((origin, _)) = public_origin(input) else {
+        return NotProbed;
+    };
+    let probe = async {
+        let start = if origin.scheme() == "tcp" {
             if matches!(protocols, RelayProtocols::HttpOnly) {
-                return None;
+                return NotProbed;
             }
             let start = Instant::now();
-            connect_tcp(origin).await?;
-            return Some(start.elapsed());
+            if let Err(error) = connect_tcp(origin).await {
+                return if error.kind() == io::ErrorKind::TimedOut {
+                    TimedOut
+                } else {
+                    Unreachable
+                };
+            }
+            start
+        } else {
+            let Some(client) = client() else {
+                return NotProbed;
+            };
+            // Any HTTP status establishes reachability, regardless of its body.
+            let start = Instant::now();
+            if let Err(error) = client.get(origin).send().await {
+                return if error.is_timeout() {
+                    TimedOut
+                } else {
+                    Unreachable
+                };
+            }
+            start
+        };
+        Reachable {
+            rtt_ms: start.elapsed().as_millis() as u64,
         }
-
-        let client = client()?;
-        // Any HTTP status establishes reachability, regardless of its body.
-        let start = Instant::now();
-        client.get(origin).send().await.ok()?;
-        Some(start.elapsed())
-    })
-    .await
-    .ok()
-    .flatten()
+    };
+    tokio::time::timeout(timeout, probe)
+        .await
+        .unwrap_or(TimedOut)
 }
 
 fn http_client(roots: rustls::RootCertStore) -> Option<reqwest::Client> {
@@ -340,16 +366,15 @@ fn http_client(roots: rustls::RootCertStore) -> Option<reqwest::Client> {
         .ok()
 }
 
-async fn connect_tcp_origin(origin: url::Url) -> Option<()> {
-    let port = origin.port()?;
+async fn connect_tcp_origin(origin: url::Url) -> io::Result<()> {
+    let port = origin.port().ok_or(io::ErrorKind::InvalidInput)?;
     // URL host strings include brackets for IPv6, unlike a TCP socket address.
-    match origin.host()? {
+    match origin.host().ok_or(io::ErrorKind::InvalidInput)? {
         url::Host::Ipv4(ip) => tokio::net::TcpStream::connect((ip, port)).await,
         url::Host::Ipv6(ip) => tokio::net::TcpStream::connect((ip, port)).await,
         url::Host::Domain(host) => tokio::net::TcpStream::connect((host, port)).await,
-    }
-    .ok()?;
-    Some(())
+    }?;
+    Ok(())
 }
 
 pub struct NetcheckConfig {
@@ -392,7 +417,7 @@ enum Event {
     LocalUnavailable,
     Nat(NatObservation),
     Mapping(PortMappingSummary),
-    Relay(Vec<usize>, Option<Duration>),
+    Relay,
 }
 
 pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
@@ -418,12 +443,22 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
             RelayLatencyEntry {
                 name,
                 url,
-                rtt_ms: None,
-                reachable: false,
+                probe: RelayProbeOutcome::NotProbed,
                 preferred: false,
             }
         })
         .collect();
+    let mut origins = std::collections::HashMap::<&str, usize>::new();
+    let mut groups = Vec::<(String, Vec<usize>, RelayProbeOutcome)>::new();
+    for (index, relay) in relays.iter().enumerate() {
+        if !relay.url.is_empty() {
+            let group = *origins.entry(&relay.url).or_insert_with(|| {
+                groups.push((relay.url.clone(), Vec::new(), RelayProbeOutcome::NotProbed));
+                groups.len() - 1
+            });
+            groups[group].1.push(index);
+        }
+    }
     let mut jobs: FuturesUnordered<ProbeFuture<'_, Event>> = FuturesUnordered::new();
     jobs.push(Box::pin(async {
         let found =
@@ -442,21 +477,17 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
     jobs.push(Box::pin(async {
         Event::Mapping(config.probe.probe_port_mapping().await)
     }));
-    let mut origins = std::collections::HashMap::<&str, usize>::new();
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    for (index, relay) in relays.iter().enumerate() {
-        if !relay.url.is_empty() {
-            let group = *origins.entry(&relay.url).or_insert_with(|| {
-                groups.push((relay.url.clone(), Vec::new()));
-                groups.len() - 1
-            });
-            groups[group].1.push(index);
-        }
-    }
-    let mut probes = groups.into_iter().map(|(url, indices)| {
+    let mut probes = groups.iter_mut().map(|(url, _, outcome)| {
         let probe = &config.probe;
-        Box::pin(async move { Event::Relay(indices, probe.probe_relay(&url).await) })
-            as ProbeFuture<'_, Event>
+        Box::pin(async move {
+            // Merely joining the concurrent window is not a measurement.
+            // If the overall timer drops this future mid-probe, retain TimedOut.
+            if tokio::time::Instant::now() < deadline {
+                *outcome = RelayProbeOutcome::TimedOut;
+                *outcome = probe.probe_relay(url).await;
+            }
+            Event::Relay
+        }) as ProbeFuture<'_, Event>
     });
     jobs.extend(probes.by_ref().take(4));
     let mut nat = NatObservation::default();
@@ -471,13 +502,7 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
                 Some(Event::LocalUnavailable) => {},
                 Some(Event::Nat(value)) => nat = value,
                 Some(Event::Mapping(value)) => mapping = value,
-                Some(Event::Relay(indices, result)) => {
-                    if let Some(duration) = result {
-                        for index in indices {
-                            relays[index].reachable = true;
-                            relays[index].rtt_ms = Some(duration.as_millis().min(u64::MAX as u128) as u64);
-                        }
-                    }
+                Some(Event::Relay) => {
                     if let Some(next) = probes.next() {
                         jobs.push(next);
                     }
@@ -487,8 +512,13 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         }
     }
     drop(jobs);
-    relays.sort_by_key(|r| (!r.reachable, r.rtt_ms));
-    if let Some(first) = relays.first_mut().filter(|r| r.reachable) {
+    for (_, indices, outcome) in groups {
+        for index in indices {
+            relays[index].probe = outcome;
+        }
+    }
+    relays.sort_by_key(|r| (r.probe.rtt_ms().is_none(), r.probe.rtt_ms()));
+    if let Some(first) = relays.first_mut().filter(|r| r.probe.rtt_ms().is_some()) {
         first.preferred = true;
     }
     let preferred_relay = relays.iter().find(|r| r.preferred).map(|r| r.name.clone());
@@ -589,17 +619,17 @@ mod tests {
         fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
             Box::pin(async { self.nat.clone() })
         }
-        fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+        fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
             Box::pin(async move {
                 if self.hang && url.contains("slow.example") {
                     return std::future::pending().await;
                 }
                 if url.contains("fast.example") {
-                    Some(Duration::from_millis(12))
+                    RelayProbeOutcome::Reachable { rtt_ms: 12 }
                 } else if url.contains("middle.example") {
-                    Some(Duration::from_millis(35))
+                    RelayProbeOutcome::Reachable { rtt_ms: 35 }
                 } else {
-                    None
+                    RelayProbeOutcome::Unreachable
                 }
             })
         }
@@ -621,10 +651,10 @@ mod tests {
     async fn duplicate_origins_share_a_probe_but_keep_their_rows() {
         struct Count(std::sync::atomic::AtomicUsize);
         impl NetcheckProbe for Count {
-            fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+            fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
                 assert_eq!(url, "https://example.com/");
                 self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Box::pin(async { Some(Duration::from_millis(12)) })
+                Box::pin(async { RelayProbeOutcome::Reachable { rtt_ms: 12 } })
             }
         }
         let probe = Arc::new(Count(Default::default()));
@@ -639,7 +669,65 @@ mod tests {
         .await;
         assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(report.relays.len(), 2);
-        assert!(report.relays.iter().all(|row| row.rtt_ms == Some(12)));
+        assert!(
+            report
+                .relays
+                .iter()
+                .all(|row| row.probe.rtt_ms() == Some(12))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_started_origins_time_out_and_completion_refills_the_window() {
+        struct Window {
+            complete_first: bool,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl NetcheckProbe for Window {
+            fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move {
+                    match url {
+                        "https://r1.example/" if self.complete_first => {
+                            RelayProbeOutcome::Unreachable
+                        }
+                        "https://r5.example/" => RelayProbeOutcome::Reachable { rtt_ms: 0 },
+                        _ => std::future::pending().await,
+                    }
+                })
+            }
+        }
+        for complete_first in [false, true] {
+            let probe = Arc::new(Window {
+                complete_first,
+                calls: Default::default(),
+            });
+            let report = run_netcheck(NetcheckConfig {
+                timeout: Duration::from_millis(50),
+                relay_urls: (1..=5).map(|i| format!("https://r{i}.example")).collect(),
+                probe: probe.clone(),
+            })
+            .await;
+            let calls = probe.calls.load(std::sync::atomic::Ordering::Relaxed);
+            if complete_first {
+                assert_eq!(calls, 5);
+                assert_eq!(report.preferred_relay.as_deref(), Some("r5.example"));
+                assert_eq!(report.relays[0].probe.rtt_ms(), Some(0));
+                assert_eq!(report.relays[1].probe, RelayProbeOutcome::Unreachable);
+            } else {
+                assert_eq!(calls, 4);
+                assert!(report.preferred_relay.is_none());
+                assert!(
+                    report.relays[..4]
+                        .iter()
+                        .all(|r| r.probe == RelayProbeOutcome::TimedOut)
+                );
+                assert_eq!(report.relays[4].probe, RelayProbeOutcome::NotProbed);
+                assert!(report.format_human().contains("r5.example: 未探测"));
+                assert!(report.to_sanitized_json().contains("not_probed"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -656,9 +744,8 @@ mod tests {
         );
         assert_eq!(report.preferred_relay.as_deref(), Some("fast.example"));
         assert!(report.relays[0].preferred);
-        assert_eq!(report.relays[0].rtt_ms, Some(12));
-        assert!(!report.relays[2].reachable);
-        assert_eq!(report.relays[2].rtt_ms, None);
+        assert_eq!(report.relays[0].probe.rtt_ms(), Some(12));
+        assert_eq!(report.relays[2].probe, RelayProbeOutcome::TimedOut);
     }
 
     #[tokio::test]
@@ -735,7 +822,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.summary_code, NetcheckSummaryCode::Offline);
-        assert!(!report.relays[0].reachable);
+        assert_eq!(report.relays[0].probe, RelayProbeOutcome::TimedOut);
     }
 
     async fn assert_origin_request(stream: impl AsyncRead + AsyncWrite + Unpin) {
@@ -775,13 +862,16 @@ mod tests {
             NetworkProbe.probe_relay(&url),
         );
         served.unwrap();
-        assert!(latency.is_some());
+        assert!(latency.rtt_ms().is_some());
         for invalid in [
             format!("tcp://{}", listener.local_addr().unwrap()),
             "ftp://127.0.0.1/secret".into(),
             "https://".into(),
         ] {
-            assert!(NetworkProbe.probe_relay(&invalid).await.is_none());
+            assert_eq!(
+                NetworkProbe.probe_relay(&invalid).await,
+                RelayProbeOutcome::NotProbed
+            );
         }
     }
 
@@ -823,7 +913,7 @@ mod tests {
             ),
         );
         served.unwrap();
-        assert!(latency.is_some());
+        assert!(latency.rtt_ms().is_some());
     }
 
     #[tokio::test]
@@ -838,7 +928,7 @@ mod tests {
                 |origin| {
                     connect_started.set(true);
                     assert_eq!(origin.as_str(), "tcp://127.0.0.1:2345");
-                    std::future::pending::<Option<()>>()
+                    std::future::pending::<io::Result<()>>()
                 },
                 || panic!("TCP probes do not use TLS roots"),
             ),
@@ -846,7 +936,7 @@ mod tests {
         .await
         .expect("the probe must finish without the outer timeout");
         assert!(connect_started.get());
-        assert!(result.is_none());
+        assert_eq!(result, RelayProbeOutcome::TimedOut);
     }
 
     #[tokio::test]
@@ -859,8 +949,7 @@ mod tests {
             ..Default::default()
         };
         let report = run_netcheck(cfg).await;
-        assert!(report.relays[0].reachable);
-        assert!(report.relays[0].rtt_ms.is_some());
+        assert!(report.relays[0].probe.rtt_ms().is_some());
         assert!(report.relays[0].preferred);
     }
 }
