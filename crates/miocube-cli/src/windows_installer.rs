@@ -6,6 +6,10 @@ use std::{
 
 use clap::Subcommand;
 use miocube_native::windows_service::config::install_plan::release::*;
+#[cfg(any(windows, test))]
+use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use serde_json::Value;
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
@@ -126,6 +130,80 @@ fn apply_steps(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Service {
+    command: String,
+    account: String,
+    start: String,
+    running: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct State {
+    service: Option<Service>,
+    path: String,
+    kind: String,
+    arp: Value,
+    tray: Option<String>,
+    sas: Option<u32>,
+    shortcut: bool,
+    #[serde(default)]
+    aumid: Option<String>,
+    #[serde(default)]
+    activator: Option<String>,
+    #[serde(default)]
+    toast_server: Option<String>,
+}
+
+// Windows PowerShell 5.1 can serialize a function's empty pipeline as {}
+// inside a hashtable. Each reader must emit exactly one scalar or explicit $null.
+#[cfg(any(windows, test))]
+const STATE_READERS: &str = r#"
+function Read-ToastServer {
+    $key = $lm.OpenSubKey($toastClass)
+    if (!$key) { return $null }
+    try {
+        if ($key.ValueCount -or @($key.GetSubKeyNames() | Where-Object { $_ -ne 'LocalServer32' }).Count) {
+            throw 'Foreign Toast class registration'
+        }
+        $server = $key.OpenSubKey('LocalServer32')
+        if (!$server) { return $null }
+        try {
+            if ($server.SubKeyCount -or @($server.GetValueNames() | Where-Object { $_ -ne '' }).Count) {
+                throw 'Foreign Toast server registration'
+            }
+            if (!$server.ValueCount) { return $null }
+            if ($server.GetValueKind('') -ne 'String') { throw 'Foreign Toast server type' }
+            $command = $server.GetValue('')
+            if ($null -eq $command) { return $null }
+            if ($command -isnot [string]) { throw 'Foreign Toast server type' }
+            if ($command -eq '') { return $null }
+            if ($command -ne ('"' + $exe + '" --tray')) { throw 'Foreign Toast server command' }
+            return $command
+        } finally { $server.Dispose() }
+    } finally { $key.Dispose() }
+}
+function Read-LinkProperty($id) {
+    $text = [LinkProperties]::Read($link, $id)
+    if ([string]::IsNullOrEmpty($text)) { return $null }
+    return $text
+}
+function Read-Raw($key, $value, [type]$expected = [string]) {
+    $k = $lm.OpenSubKey($key)
+    if (!$k) { return $null }
+    try {
+        $data = $k.GetValue($value, $null, 'DoNotExpandEnvironmentNames')
+        if ($null -eq $data) { return $null }
+        if ($data -isnot $expected) { throw "Unexpected registry value type: $key\$value" }
+        # An empty machine Path and a zero SAS policy are real values.
+        if ($key -eq $run -and $data -eq '') { return $null }
+        return $data
+    } finally { $k.Dispose() }
+}
+"#;
+
 #[cfg(windows)]
 mod machine {
     use super::*;
@@ -134,8 +212,7 @@ mod machine {
         config::win32_wide_path,
         scm::{ServiceProcessStatus, try_query_service_process_status},
     };
-    use serde::{Deserialize, Serialize};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::{
         ffi::OsString,
         fs::{self, File},
@@ -293,29 +370,6 @@ $task = $env:MIO_TASK
 $helper = Join-Path $env:MIO_WORK 'recover.exe'
 $toastClass = 'SOFTWARE\Classes\CLSID\{742484b1-611b-4db4-b0cf-0ecb8e3fba79}'
 $toastServer = "$toastClass\LocalServer32"
-function Read-ToastServer {
-    $key = $lm.OpenSubKey($toastClass)
-    if (!$key) { return }
-    try {
-        if ($key.ValueCount -or ($key.GetSubKeyNames() | Where-Object { $_ -ne 'LocalServer32' })) {
-            throw 'Foreign Toast class registration'
-        }
-        $server = $key.OpenSubKey('LocalServer32')
-        if (!$server) { return }
-        try {
-            if ($server.SubKeyCount -or ($server.GetValueNames() | Where-Object { $_ -ne '' })) {
-                throw 'Foreign Toast server registration'
-            }
-            if ($server.ValueCount) {
-                $command = $server.GetValue('')
-                if ($server.GetValueKind('') -ne 'String' -or $command -ne ('"' + $exe + '" --tray')) {
-                    throw 'Foreign Toast server command'
-                }
-                return $command
-            }
-        } finally { $server.Dispose() }
-    } finally { $key.Dispose() }
-}
 function Load-LinkProperties {
     # System.AppUserModel.ID (5), System.AppUserModel.ToastActivatorCLSID (26).
     Add-Type -TypeDefinition @'
@@ -398,10 +452,6 @@ function Get-Companions {
         $_.CommandLine -notmatch '\s--(desktop-agent|service|standalone)(\s|$)'
     }
 }
-function Read-Raw($key, $value) {
-    $k = $lm.OpenSubKey($key)
-    if ($k) { try { $k.GetValue($value, $null, 'DoNotExpandEnvironmentNames') } finally { $k.Dispose() } }
-}
 function Put($key, $value, $data, $kind) {
     $k = $lm.CreateSubKey($key)
     try {
@@ -456,7 +506,7 @@ function Set-ProgramAcl($p) {
             let shell = system.join(r"WindowsPowerShell\v1.0");
             let output = Command::new(shell.join("powershell.exe"))
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("{PRELUDE}\n{script}"))
+                .arg(format!("{PRELUDE}\n{STATE_READERS}\n{script}"))
                 .current_dir(&system)
                 .env("PSModulePath", shell.join("Modules"))
                 .env("MIO_TARGET", &self.target)
@@ -530,39 +580,14 @@ if ($t) {
 "#)?;
             Ok(())
         }
-    }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    struct Service {
-        command: String,
-        account: String,
-        start: String,
-        running: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    struct State {
-        service: Option<Service>,
-        path: String,
-        kind: String,
-        arp: Value,
-        tray: Option<String>,
-        sas: Option<u32>,
-        shortcut: bool,
-        #[serde(default)]
-        aumid: Option<String>,
-        #[serde(default)]
-        activator: Option<String>,
-        #[serde(default)]
-        toast_server: Option<String>,
-    }
-
-    impl Paths {
         fn state(&self) -> Result<State> {
             let raw = self.ps(r#"
-$s = Get-CimInstance Win32_Service -Filter "Name='MioCubeHostService'"
+$services = @(Get-CimInstance Win32_Service -Filter "Name='MioCubeHostService'")
 $svc = $null
-if ($s) {
+if ($services.Count -gt 1) { throw 'Ambiguous service registration' }
+if ($services.Count -eq 1) {
+    $s = $services[0]
     if ($s.ServiceType -ne 'Own Process' -or $s.State -notin @('Running','Stopped')) {
         throw 'Unexpected service type or transitional state'
     }
@@ -594,11 +619,11 @@ $app = $null
 $clsid = $null
 if ($shortcut) {
     Load-LinkProperties
-    $app = [LinkProperties]::Read($link,5)
-    $clsid = [LinkProperties]::Read($link,26)
+    $app = Read-LinkProperty 5
+    $clsid = Read-LinkProperty 26
 }
 @{aumid=$app; activator=$clsid; toast_server=(Read-ToastServer); service=$svc; path=(Read-Raw $environment 'Path'); kind=$kind; arp=$values;
-  tray=(Read-Raw $run 'MioCube'); sas=(Read-Raw $policy 'SoftwareSASGeneration');
+  tray=(Read-Raw $run 'MioCube'); sas=(Read-Raw $policy 'SoftwareSASGeneration' ([int]));
   shortcut=$shortcut} | ConvertTo-Json -Compress -Depth 5
 "#)?;
             let state: State = serde_json::from_str(&raw)?;
@@ -635,7 +660,7 @@ if ($current -cne $v.path) {
     Put $environment 'Path' $v.path $v.kind
 }
 if ((Read-Raw $run 'MioCube') -cne $v.tray) { Put $run 'MioCube' $v.tray 'String' }
-$sas = Read-Raw $policy 'SoftwareSASGeneration'
+$sas = Read-Raw $policy 'SoftwareSASGeneration' ([int])
 if ($sas -ne $v.sas) {
     if ($sas -ne $j.before.sas) { throw 'SAS policy changed concurrently' }
     Put $policy 'SoftwareSASGeneration' $v.sas 'DWord'
@@ -1948,6 +1973,73 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
 mod tests {
     use super::*;
     use clap::Parser;
+    use serde_json::json;
+
+    #[test]
+    fn optional_registration_strings_accept_null_missing_or_text_only() {
+        let mut raw = json!({
+            "service": null, "path": "", "kind": "String", "arp": null,
+            "sas": null, "shortcut": false
+        });
+        let absent: State = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(absent.tray, None);
+        assert_eq!(absent.aumid, None);
+        assert_eq!(absent.activator, None);
+        assert_eq!(absent.toast_server, None);
+        for field in ["tray", "aumid", "activator", "toast_server"] {
+            raw[field] = Value::Null;
+            assert_eq!(
+                serde_json::from_value::<State>(raw.clone()).unwrap(),
+                absent
+            );
+            for invalid in [json!({}), json!([]), json!(["single"])] {
+                raw[field] = invalid;
+                assert!(
+                    serde_json::from_value::<State>(raw.clone()).is_err(),
+                    "{field}"
+                );
+            }
+            raw[field] = Value::Null;
+        }
+
+        let command = r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#;
+        let app = "MioCube.Desktop.Companion";
+        let clsid = "{742484b1-611b-4db4-b0cf-0ecb8e3fba79}";
+        raw["shortcut"] = true.into();
+        raw["tray"] = command.into();
+        raw["aumid"] = app.into();
+        raw["activator"] = clsid.into();
+        raw["toast_server"] = command.into();
+        raw["sas"] = 0.into();
+        let installed: State = serde_json::from_value(raw).unwrap();
+        assert_eq!(installed.tray.as_deref(), Some(command));
+        assert_eq!(installed.aumid.as_deref(), Some(app));
+        assert_eq!(installed.activator.as_deref(), Some(clsid));
+        assert_eq!(installed.toast_server.as_deref(), Some(command));
+        assert_eq!(installed.sas, Some(0));
+    }
+
+    #[test]
+    fn powershell_state_readers_never_return_an_empty_pipeline() {
+        for reader in ["Read-ToastServer", "Read-LinkProperty", "Read-Raw"] {
+            let body = STATE_READERS
+                .split_once(&format!("function {reader}"))
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            assert!(body.contains("return $null"), "{reader}");
+        }
+        for line in STATE_READERS.lines() {
+            for value in line.to_ascii_lowercase().split("return").skip(1) {
+                assert!(
+                    value.trim_start().starts_with('$'),
+                    "unexpected return: {line}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn hidden_command_accepts_global_data_dir() {

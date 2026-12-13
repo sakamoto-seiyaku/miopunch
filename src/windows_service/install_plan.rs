@@ -1082,6 +1082,7 @@ pub mod release {
                 || matches!(
                     name,
                     ".wintun-owner.json"
+                        | "miocube-wintun.owner"
                         | "media-runtime/FFmpeg-LICENSE.txt"
                         | "media-runtime/MioCube-bridge-LICENSE-MIT.txt"
                         | "media-runtime/ffmpeg-receipt.json"
@@ -1571,7 +1572,7 @@ pub mod release {
             for foreign in [
                 "notes.txt",
                 "media-runtime/photo.jpg",
-                "miocube-wintun.owner",
+                "miocube-wintun.owner.bak",
                 UNINSTALL,
                 MANIFEST,
             ] {
@@ -1605,6 +1606,51 @@ pub mod release {
         }
 
         #[test]
+        fn pre_nsis_upgrade_retires_only_the_snapshotted_regular_wintun_lock() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("MioCube");
+            let backup = temp.path().join("previous");
+            fs::create_dir(&root).unwrap();
+            for name in [HOST, CLI, "wintun.dll"] {
+                fs::write(root.join(name), b"old").unwrap();
+            }
+            let lock = root.join("miocube-wintun.owner");
+            fs::create_dir(&lock).unwrap();
+            assert!(InstalledRelease::inspect(&root, true).is_err());
+            fs::remove_dir(&lock).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(root.join(HOST), &lock).unwrap();
+                assert!(InstalledRelease::inspect(&root, true).is_err());
+                fs::remove_file(&lock).unwrap();
+            }
+            fs::write(&lock, b"").unwrap();
+            assert!(InstalledRelease::inspect(&root, false).is_err());
+            let (old, inventory) = InstalledRelease::inspect(&root, true).unwrap();
+            assert_eq!(old, InstalledRelease::PreNsis);
+            assert!(
+                inventory
+                    .iter()
+                    .any(|f| f.path == "miocube-wintun.owner" && f.size == 0)
+            );
+            old.validate_snapshot(&inventory).unwrap();
+            fs::write(root.join("unknown.dat"), b"keep").unwrap();
+            assert!(InstalledRelease::inspect(&root, true).is_err());
+            assert!(old.check_partial(&root, &inventory).is_err());
+            assert_eq!(fs::read(root.join("unknown.dat")).unwrap(), b"keep");
+            fs::remove_file(root.join("unknown.dat")).unwrap();
+
+            fs::rename(&root, &backup).unwrap();
+            let manifest = install_fixture(&root);
+            fs::write(root.join(UNINSTALL), b"uninstall").unwrap();
+            manifest.verify(&root, true).unwrap();
+            assert!(!lock.exists());
+            old.check_partial(&backup, &inventory).unwrap();
+            fs::remove_file(backup.join("miocube-wintun.owner")).unwrap();
+            old.check_partial(&backup, &inventory).unwrap();
+        }
+
+        #[test]
         fn adoption_rolls_back_the_exact_manifestless_tree_and_managed_inventory_stays_strict() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("MioCube");
@@ -1617,6 +1663,7 @@ pub mod release {
             {
                 fs::write(root.join(name), b"old").unwrap();
             }
+            fs::write(root.join("miocube-wintun.owner"), b"").unwrap();
             let (old, inventory) = InstalledRelease::inspect(&root, true).unwrap();
             assert_eq!(old, InstalledRelease::PreNsis);
             old.validate_snapshot(&inventory).unwrap();
@@ -1650,6 +1697,7 @@ pub mod release {
             assert_eq!(old.inventory(&root).unwrap(), inventory);
             assert!(!root.join(MANIFEST).exists());
             assert_eq!(fs::read(root.join(".wintun-owner.json")).unwrap(), b"old");
+            assert_eq!(fs::read(root.join("miocube-wintun.owner")).unwrap(), b"");
         }
 
         #[test]
