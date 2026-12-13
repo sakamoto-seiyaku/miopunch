@@ -2,9 +2,9 @@
 //! desktop streaming.
 //!
 //! Pure, deterministic state machine with zero OS dependencies:
-//! - Bounds effective bitrate within `[MIN_BITRATE_KBPS (2_000), effective_ceiling_kbps]`.
+//! - Intersects the policy budget (2 Mbps to the negotiated ceiling) with encoder limits.
 //! - Fast step-down on media backlog/reset, RTT inflation, or packet loss.
-//! - Drops effective FPS (`120 -> 60 -> 30`) only after bitrate hits the 2 Mbps floor.
+//! - Drops effective FPS (`120 -> 60 -> 30`) only after bitrate hits the feasible floor.
 //! - Smooth, conservative step-up recovery only after sustained healthy steady state.
 //! - Enforces hysteresis (`>= 20%` delta) and cooldown (`>= 1.8 s`) for encoder
 //!   reopen (AMD AMF), plus conservative rate-limiting for in-place bitrate updates
@@ -112,6 +112,19 @@ pub struct TransportSample {
     pub path_id: Option<u32>,
 }
 
+/// Latest service observation. Both totals are scoped to one selected path.
+/// The sender clock is used for ordering, never as a local Instant.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamObservation {
+    pub path_generation: u64,
+    pub sample_ms: u64,
+    pub packet_loss_total: u64,
+    pub delivered_total: u64,
+    pub route: Option<MemberPathKind>,
+    pub path_id: Option<u32>,
+    pub rtt_ms: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RateAction {
     None,
@@ -132,11 +145,17 @@ pub struct CongestionRateController {
     route: Option<MemberPathKind>,
     path_id: Option<u32>,
     ceiling_kbps: u32,
+    floor_kbps: u32,
+    fps_limit: TargetFps,
     target_bitrate_kbps: u32,
     effective_fps: TargetFps,
     applied_bitrate_kbps: u32,
     applied_fps: TargetFps,
     baseline_rtt_ms: Option<u64>,
+    plateau: Option<RttPlateau>,
+    last_observation: Option<Instant>,
+    remote: Option<StreamObservation>,
+    sustained_kbps: u32,
     last_step_down_at: Option<Instant>,
     healthy_since: Option<Instant>,
     last_applied_at: Option<Instant>,
@@ -145,6 +164,14 @@ pub struct CongestionRateController {
     loss_streak: u32,
     /// Consecutive telemetry intervals with RTT above the inflation threshold.
     rtt_streak: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RttPlateau {
+    rtt: u64,
+    since: Instant,
+    samples: u32,
+    probing: bool,
 }
 
 impl CongestionRateController {
@@ -161,11 +188,17 @@ impl CongestionRateController {
             route,
             path_id: None,
             ceiling_kbps,
+            floor_kbps: MIN_BITRATE_KBPS,
+            fps_limit: settings.target_fps,
             target_bitrate_kbps: ceiling_kbps,
             effective_fps: settings.target_fps,
             applied_bitrate_kbps: ceiling_kbps,
             applied_fps: settings.target_fps,
             baseline_rtt_ms: None,
+            plateau: None,
+            last_observation: None,
+            remote: None,
+            sustained_kbps: 0,
             last_step_down_at: None,
             healthy_since: Some(now),
             last_applied_at: Some(now),
@@ -215,6 +248,8 @@ impl CongestionRateController {
         self.settings = settings;
         self.route = route;
         self.ceiling_kbps = effective_ceiling_kbps(settings, width, height, route);
+        self.floor_kbps = MIN_BITRATE_KBPS;
+        self.fps_limit = settings.target_fps;
         self.effective_fps = settings.target_fps;
         if max_bitrate_changed || self.ceiling_kbps != old_ceiling {
             self.target_bitrate_kbps = self.ceiling_kbps;
@@ -232,13 +267,103 @@ impl CongestionRateController {
             || self.effective_fps != self.applied_fps;
     }
 
+    /// Plan a hardware candidate without committing a failed encoder attempt.
+    /// The configured FPS prices Auto; only the achievable cadence limits recovery.
+    pub fn for_encoder(
+        mut self,
+        settings: StreamSettings,
+        size: (u32, u32),
+        max_fps: TargetFps,
+        kbps: std::ops::RangeInclusive<u32>,
+    ) -> Option<Self> {
+        let ceiling = effective_ceiling_kbps(settings, size.0, size.1, self.route).min(*kbps.end());
+        let floor = MIN_BITRATE_KBPS.max(*kbps.start());
+        if ceiling < floor {
+            return None;
+        }
+        let fps_limit = settings.target_fps.min(max_fps);
+        self.effective_fps = if settings.target_fps != self.settings.target_fps
+            || self.effective_fps == self.fps_limit
+        {
+            fps_limit
+        } else {
+            self.effective_fps.min(fps_limit)
+        };
+        self.target_bitrate_kbps = if settings.max_bitrate != self.settings.max_bitrate
+            || self.target_bitrate_kbps == self.ceiling_kbps
+        {
+            ceiling
+        } else {
+            self.target_bitrate_kbps.clamp(floor, ceiling)
+        };
+        self.settings = settings;
+        self.floor_kbps = floor;
+        self.ceiling_kbps = ceiling;
+        self.fps_limit = fps_limit;
+        Some(self)
+    }
+
     /// Record a send-backlog drop or media-stream backlog reset signal.
     pub fn on_backlog_reset(&mut self, now: Instant) {
+        self.plateau = None;
         self.trigger_congestion(now);
     }
 
     /// Feed periodic transport telemetry (RTT, packet loss delta, route, path id).
     pub fn on_transport_sample(&mut self, now: Instant, sample: TransportSample) {
+        self.observe_delivery(now, sample, false);
+    }
+
+    pub(crate) fn observe_remote(&mut self, now: Instant, next: StreamObservation) {
+        if let Some(prev) = self.remote
+            && (next.path_generation < prev.path_generation || next.sample_ms <= prev.sample_ms)
+        {
+            return;
+        }
+        let previous = self.remote.replace(next).filter(|prev| {
+            prev.path_generation == next.path_generation
+                && prev.route == next.route
+                && prev.path_id == next.path_id
+        });
+        if previous.is_none() {
+            self.baseline_rtt_ms = None;
+            self.loss_streak = 0;
+            self.rtt_streak = 0;
+            self.healthy_since = None;
+            self.plateau = None;
+            self.sustained_kbps = 0;
+        }
+        let sample = TransportSample {
+            route: next.route,
+            path_id: next.path_id,
+            rtt_ms: next.rtt_ms,
+            packet_loss_delta: next
+                .packet_loss_total
+                .saturating_sub(previous.map_or(0, |p| p.packet_loss_total)),
+        };
+        self.observe_delivery(
+            now,
+            sample,
+            previous.is_some_and(|p| next.delivered_total > p.delivered_total),
+        );
+    }
+
+    pub(crate) fn observe_delivery(
+        &mut self,
+        now: Instant,
+        sample: TransportSample,
+        drained: bool,
+    ) {
+        if self
+            .last_observation
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) > RECOVERY_STEADY_DURATION)
+        {
+            self.healthy_since = None;
+            self.plateau = None;
+            self.loss_streak = 0;
+            self.rtt_streak = 0;
+        }
         let path_switched = match (self.path_id, sample.path_id) {
             (Some(prev), Some(next)) => prev != next,
             _ => false,
@@ -255,6 +380,9 @@ impl CongestionRateController {
             // legitimate 5 ms LAN -> 80 ms Overlay/Relay switch never traps
             // bitrate/FPS at the 2 Mbps / 30 FPS congestion floor.
             self.baseline_rtt_ms = sample.rtt_ms;
+            self.plateau = None;
+            self.sustained_kbps = 0;
+            self.healthy_since = None;
             self.loss_streak = 0;
             self.rtt_streak = 0;
         }
@@ -269,6 +397,9 @@ impl CongestionRateController {
         }
         let mut congested = sample.packet_loss_delta >= LOSS_BURST_PACKETS
             || self.loss_streak >= SUSTAINED_INTERVALS;
+        if !drained || sample.packet_loss_delta != 0 || sample.rtt_ms.is_none() {
+            self.plateau = None;
+        }
         if let Some(rtt_ms) = sample.rtt_ms {
             match self.baseline_rtt_ms {
                 None => {
@@ -277,7 +408,21 @@ impl CongestionRateController {
                 Some(baseline) => {
                     let threshold = baseline.saturating_mul(2).max(baseline.saturating_add(40));
                     let severe = baseline.saturating_mul(3).max(baseline.saturating_add(80));
+                    if rtt_ms <= threshold {
+                        self.plateau = None;
+                    }
                     if rtt_ms > threshold {
+                        // Require sustained ACK movement at a reduced applied
+                        // rate, then verify a small upward probe before rebasing.
+                        if drained
+                            && sample.packet_loss_delta == 0
+                            && rtt_ms <= 500
+                            && (self.plateau.is_some()
+                                || self.applied_bitrate_kbps < self.ceiling_kbps)
+                            && self.stable_after_cut(now, rtt_ms)
+                        {
+                            return;
+                        }
                         self.rtt_streak = self.rtt_streak.saturating_add(1);
                         if rtt_ms > severe || self.rtt_streak >= SUSTAINED_INTERVALS {
                             congested = true;
@@ -300,9 +445,26 @@ impl CongestionRateController {
             return;
         }
 
+        if sample.packet_loss_delta > 0 || self.rtt_streak > 0 {
+            self.healthy_since = None;
+            return;
+        }
+        if sample.rtt_ms.is_none() && !drained {
+            self.healthy_since = None;
+            return;
+        }
         // Healthy sample: track sustained steady state before stepping up.
         let healthy_since = *self.healthy_since.get_or_insert(now);
-        if now.saturating_duration_since(healthy_since) >= RECOVERY_STEADY_DURATION {
+        let verified = drained && self.target_bitrate_kbps < self.sustained_kbps;
+        let interval = if verified {
+            Duration::from_secs(1)
+        } else {
+            RECOVERY_STEADY_DURATION
+        };
+        if now.saturating_duration_since(healthy_since) >= interval {
+            if drained {
+                self.sustained_kbps = self.sustained_kbps.max(self.applied_bitrate_kbps);
+            }
             self.step_up_recovery(now);
         }
     }
@@ -312,7 +474,7 @@ impl CongestionRateController {
     pub fn poll_action(&self, now: Instant, supports_inplace_bitrate: bool) -> RateAction {
         let target_kbps = self
             .target_bitrate_kbps
-            .clamp(MIN_BITRATE_KBPS, self.ceiling_kbps);
+            .clamp(self.floor_kbps, self.ceiling_kbps);
         let target_fps = self.effective_fps;
         let vbv_buffer_bits = tight_vbv_buffer_bits(target_kbps, target_fps.as_u32());
 
@@ -356,7 +518,7 @@ impl CongestionRateController {
         }
 
         let rel_delta = relative_delta(self.applied_bitrate_kbps, target_kbps);
-        let hits_boundary = target_kbps == MIN_BITRATE_KBPS || target_kbps == self.ceiling_kbps;
+        let hits_boundary = target_kbps == self.floor_kbps || target_kbps == self.ceiling_kbps;
 
         if supports_inplace_bitrate {
             if self
@@ -401,6 +563,48 @@ impl CongestionRateController {
         self.force_immediate_apply = false;
     }
 
+    fn stable_after_cut(&mut self, now: Instant, rtt: u64) -> bool {
+        if self
+            .plateau
+            .as_ref()
+            .is_some_and(|p| p.rtt.abs_diff(rtt) > 3)
+        {
+            self.plateau = None;
+            return false;
+        }
+        let plateau = self.plateau.get_or_insert(RttPlateau {
+            rtt,
+            since: now,
+            samples: 0,
+            probing: false,
+        });
+        self.healthy_since = None;
+        if self.applied_bitrate_kbps != self.target_bitrate_kbps {
+            plateau.since = now;
+            plateau.samples = 0;
+            return true;
+        }
+        plateau.samples += 1;
+        if plateau.samples >= 6
+            && now.saturating_duration_since(plateau.since) >= Duration::from_secs(2)
+        {
+            if plateau.probing {
+                self.baseline_rtt_ms = Some(plateau.rtt);
+                self.rtt_streak = 0;
+                self.plateau = None;
+                self.healthy_since = Some(now);
+            } else {
+                // Reach the reopen threshold even on encoders without live RC.
+                self.target_bitrate_kbps =
+                    (self.target_bitrate_kbps * 5 / 4).min(self.ceiling_kbps);
+                plateau.probing = true;
+                plateau.since = now;
+                plateau.samples = 0;
+            }
+        }
+        true
+    }
+
     fn trigger_congestion(&mut self, now: Instant) {
         self.healthy_since = None;
         if self
@@ -411,19 +615,19 @@ impl CongestionRateController {
         }
         self.last_step_down_at = Some(now);
 
-        if self.target_bitrate_kbps > MIN_BITRATE_KBPS {
+        if self.target_bitrate_kbps > self.floor_kbps {
             let reduced = ((f64::from(self.target_bitrate_kbps)) * STEP_DOWN_FACTOR).round() as u32;
-            self.target_bitrate_kbps = reduced.clamp(MIN_BITRATE_KBPS, self.ceiling_kbps);
+            self.target_bitrate_kbps = reduced.clamp(self.floor_kbps, self.ceiling_kbps);
         } else if let Some(lower_fps) = self.effective_fps.step_down() {
-            // Only drop FPS once bitrate has already reached the 2 Mbps floor.
+            // Only drop FPS once bitrate has already reached the feasible bitrate floor.
             self.effective_fps = lower_fps;
         }
     }
 
     fn step_up_recovery(&mut self, now: Instant) {
-        if self.effective_fps < self.settings.target_fps {
+        if self.effective_fps < self.fps_limit {
             if let Some(higher_fps) = self.effective_fps.step_up() {
-                self.effective_fps = higher_fps.min(self.settings.target_fps);
+                self.effective_fps = higher_fps.min(self.fps_limit);
                 self.healthy_since = Some(now);
                 return;
             }
@@ -449,6 +653,39 @@ fn relative_delta(from: u32, to: u32) -> f64 {
 mod tests {
     use super::*;
     use crate::desktop_stream_wire::{EncodeResolutionCap, MaxBitrate};
+
+    #[test]
+    fn remote_samples_coalesce_without_replaying_loss_or_crossing_paths() {
+        let now = Instant::now();
+        let settings = StreamSettings::with_codec(Codec::H264);
+        let mut rate = CongestionRateController::new(settings, 1920, 1080, None, now);
+        let ceiling = rate.target_bitrate_kbps();
+        let mut sample = StreamObservation {
+            path_generation: 1,
+            sample_ms: 250,
+            packet_loss_total: 1,
+            delivered_total: 1,
+            route: Some(MemberPathKind::Direct),
+            path_id: Some(7),
+            rtt_ms: Some(10),
+        };
+        rate.observe_remote(now, sample);
+        rate.observe_remote(now + Duration::from_millis(300), sample);
+        assert_eq!(rate.last_observation, Some(now));
+        assert_eq!(rate.target_bitrate_kbps(), ceiling);
+        sample.sample_ms = 1000;
+        sample.packet_loss_total += LOSS_BURST_PACKETS;
+        rate.observe_remote(now + Duration::from_millis(750), sample);
+        let reduced = rate.target_bitrate_kbps();
+        assert!(reduced < ceiling);
+        sample.sample_ms = 1750;
+        sample.path_generation += 1;
+        sample.packet_loss_total = 0;
+        sample.rtt_ms = Some(120);
+        rate.observe_remote(now + Duration::from_millis(1500), sample);
+        assert_eq!(rate.baseline_rtt_ms, Some(120));
+        assert_eq!(rate.target_bitrate_kbps(), reduced);
+    }
 
     #[test]
     fn auto_ceiling_scales_by_resolution_codec_and_fps_regardless_of_route() {
@@ -682,6 +919,34 @@ mod tests {
     }
 
     #[test]
+    fn same_path_shift_requires_delivery_and_a_stable_rate_probe() {
+        let start = Instant::now();
+        for (growing, drained) in [(false, true), (true, true), (false, false)] {
+            let mut rc = CongestionRateController::new(
+                constant_settings(),
+                1920,
+                1080,
+                Some(MemberPathKind::Direct),
+                start,
+            );
+            rc.observe_delivery(start, sample(10, 0), true);
+            for tick in 1..=28 {
+                let t = start + Duration::from_millis(tick * 250);
+                let rtt = if growing { 60 + tick * 5 } else { 60 };
+                rc.observe_delivery(t, sample(rtt, 0), drained);
+                rc.mark_applied(t, rc.target_bitrate_kbps(), rc.effective_fps());
+            }
+            if growing || !drained {
+                assert_eq!(rc.baseline_rtt_ms, Some(10));
+                assert_eq!(rc.target_bitrate_kbps(), MIN_BITRATE_KBPS);
+            } else {
+                assert_eq!(rc.baseline_rtt_ms, Some(60));
+                assert!(rc.target_bitrate_kbps() > 7_000);
+            }
+        }
+    }
+
+    #[test]
     fn isolated_wifi_packet_loss_does_not_step_down_but_sustained_or_burst_loss_does() {
         let t0 = Instant::now();
         let mut rc = CongestionRateController::new(
@@ -806,9 +1071,9 @@ mod tests {
         // One recovery step raises 7_000 -> 8_050 (15% delta < 20% AMF hysteresis).
         // Even after cooldown elapses, AMF reopen stays suppressed until delta >= 20%!
         let t3 = t2 + Duration::from_secs(1);
-        rc.on_transport_sample(t3, TransportSample::default());
+        rc.on_transport_sample(t3, sample(10, 0));
         let t4 = t3 + RECOVERY_STEADY_DURATION;
-        rc.on_transport_sample(t4, TransportSample::default());
+        rc.on_transport_sample(t4, sample(10, 0));
         assert_eq!(rc.target_bitrate_kbps(), 8_050);
         assert_eq!(rc.poll_action(t4, false), RateAction::None);
         // NVENC/QSV accepts 15% >= 10% in-place.
@@ -822,7 +1087,7 @@ mod tests {
 
         // Second recovery step raises 8_050 -> 9_258 (~32% delta >= 20%) -> AMF reopens!
         let t5 = t4 + RECOVERY_STEADY_DURATION;
-        rc.on_transport_sample(t5, TransportSample::default());
+        rc.on_transport_sample(t5, sample(10, 0));
         assert!(rc.target_bitrate_kbps() >= 9_250);
         assert!(matches!(
             rc.poll_action(t5, false),
@@ -915,18 +1180,18 @@ mod tests {
         // Two healthy recovery intervals bring target from 7_000 -> 8_050 -> 9_258,
         // apply at 9_258 (~7.4% below the 10_000 ceiling).
         let t2 = t1 + Duration::from_secs(1);
-        rc.on_transport_sample(t2, TransportSample::default());
+        rc.on_transport_sample(t2, sample(10, 0));
         let t3 = t2 + RECOVERY_STEADY_DURATION;
-        rc.on_transport_sample(t3, TransportSample::default());
+        rc.on_transport_sample(t3, sample(10, 0));
         let t4 = t3 + RECOVERY_STEADY_DURATION;
-        rc.on_transport_sample(t4, TransportSample::default());
+        rc.on_transport_sample(t4, sample(10, 0));
         let applied_mid = rc.target_bitrate_kbps();
         assert!(applied_mid >= 9_200 && applied_mid < 10_000);
         rc.mark_applied(t4, applied_mid, TargetFps::Fps60);
 
         // Next recovery reaches exact ceiling (10_000, < 20% delta from ~9_258).
         let t5 = t4 + RECOVERY_STEADY_DURATION;
-        rc.on_transport_sample(t5, TransportSample::default());
+        rc.on_transport_sample(t5, sample(10, 0));
         assert_eq!(rc.target_bitrate_kbps(), 10_000);
 
         // Before REOPEN_COOLDOWN (reset by setting mark_applied right before boundary),

@@ -128,7 +128,59 @@ pub struct FileReader {
     idle_timeout: Duration,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrefixProgress {
+    verified_prefix: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Preparation {
+    Reply(super::Reply),
+    Progress(PrefixProgress),
+}
+
 impl FileStream {
+    /// Negotiated resume only. This is a liveness signal, never a durable
+    /// offset, a Ready, or permission to truncate the receiver's object.
+    pub async fn report_verified_prefix(&mut self, verified_prefix: u64) -> io::Result<()> {
+        self.write_control(&PrefixProgress { verified_prefix })
+            .await
+    }
+
+    /// Read the initial response under the usual per-record idle timeout.
+    /// Require at least 1 MiB of new readback per notice (except the end),
+    /// at most 4096 notices, and never accept a Ready behind the readback.
+    pub async fn read_preparation(&mut self, size: u64) -> io::Result<super::Reply> {
+        let mut previous = 0;
+        let minimum = size.div_ceil(4096).max(1024 * 1024);
+        loop {
+            match self.read_control::<Preparation>().await? {
+                Preparation::Reply(reply) => {
+                    let ready = match &reply {
+                        super::Reply::Ready { offset } => Some(*offset),
+                        super::Reply::TreeReady { received, .. } => Some(*received),
+                        _ => None,
+                    };
+                    if ready.is_some_and(|offset| offset < previous || offset > size) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    return Ok(reply);
+                }
+                Preparation::Progress(PrefixProgress { verified_prefix }) => {
+                    if verified_prefix <= previous
+                        || verified_prefix > size
+                        || (verified_prefix != size && verified_prefix - previous < minimum)
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    previous = verified_prefix;
+                }
+            }
+        }
+    }
+
     pub fn from_data(stream: DataStream) -> Self {
         let (writer, reader) = stream.split();
         Self {
@@ -1065,6 +1117,35 @@ mod tests {
     use super::*;
     use crate::business_channel;
 
+    #[tokio::test]
+    async fn prefix_progress_cannot_repeat_or_replace_ready() {
+        use tokio::io::AsyncWriteExt;
+        let size = 4_u64 << 30;
+        for repeat in [true, false] {
+            let (stream, _, mut peer) = DataStream::local(4096);
+            let mut stream = FileStream::from_data(stream);
+            let progress = serde_json::to_vec(&PrefixProgress {
+                verified_prefix: size,
+            })
+            .unwrap();
+            let ready = serde_json::to_vec(&super::super::Reply::Ready { offset: size }).unwrap();
+            for bytes in [&progress, if repeat { &progress } else { &ready }] {
+                peer.write_all(&(bytes.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                peer.write_all(bytes).await.unwrap();
+            }
+            let result = stream.read_preparation(size).await;
+            if repeat {
+                assert!(result.is_err());
+            } else {
+                assert!(
+                    matches!(result, Ok(super::super::Reply::Ready { offset }) if offset == size)
+                );
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct Stub;
     impl FileTransport for Stub {
@@ -1184,6 +1265,26 @@ mod tests {
         short.recovery_ms = 1_500;
         let short_budget = ChannelContext::new(short).unwrap();
         assert_eq!(channel_idle_timeout(&short_budget), STREAM_IDLE);
+    }
+
+    #[tokio::test]
+    async fn a_single_raw_delivery_can_be_drained_in_browser_storage_slices() {
+        let budget = ChannelContext::new(Default::default()).unwrap();
+        let channel = Arc::new(BusinessChannel::file_transfer(budget));
+        let bytes: Vec<u8> = (0..FILE_BODY_CHUNK_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        channel.test_push_received(Bytes::from(bytes.clone()), true);
+        let (writer, reader) = BusinessChannel::direct_io(channel);
+        let mut stream = FileStream::from_channel(writer, reader, BodyMode::RawStream, STREAM_IDLE);
+        let mut saved = Vec::new();
+        while saved.len() < bytes.len() {
+            let chunk = stream.read_body_chunk(65536).await.unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= 65536);
+            saved.extend(chunk);
+        }
+        stream.read_body_end().await.unwrap();
+        assert_eq!(saved, bytes);
     }
 
     #[tokio::test]

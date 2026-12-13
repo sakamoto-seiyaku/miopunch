@@ -29,11 +29,7 @@ const FUSED_TCP_HAS_V6: u8 = 1 << 1;
 const FUSED_TCP_PRIMARY_V6: u8 = 1 << 2;
 const FUSED_TCP_MASK_VALID: u8 = FUSED_TCP_HAS_V4 | FUSED_TCP_HAS_V6 | FUSED_TCP_PRIMARY_V6;
 
-fn encode_fused_family_bits(
-    has_v4: bool,
-    has_v6: bool,
-    primary_family: ObservationFamily,
-) -> u8 {
+fn encode_fused_family_bits(has_v4: bool, has_v6: bool, primary_family: ObservationFamily) -> u8 {
     u8::from(has_v4)
         | (u8::from(has_v6) << 1)
         | (u8::from(primary_family == ObservationFamily::Ipv6) << 2)
@@ -316,7 +312,8 @@ impl PreparedTcpPath {
     ) -> io::Result<()> {
         self.check(connection, gate)?;
         if let Some(claim) = &self.claim {
-            self.punch.release_claim(claim, connection)?;
+            self.punch
+                .release_claims(std::slice::from_ref(claim), connection)?;
             self.check(connection, gate)?;
         }
         let Some(claim) = self.claim else {
@@ -371,6 +368,15 @@ impl TcpPunch {
         &self,
         connection: &ControlHandle,
     ) -> io::Result<()> {
+        self.retain_existing_after(connection, std::future::ready(Ok(())))
+            .await
+    }
+
+    pub(crate) async fn retain_existing_after<T>(
+        &self,
+        connection: &ControlHandle,
+        qualification: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
         let mut routes = Vec::new();
         for path in connection.paths().iter() {
             if let TransportAddr::Custom(address) = path.remote_addr()
@@ -389,17 +395,15 @@ impl TcpPunch {
         if routes.is_empty() {
             return Err(io::Error::other("TCP path disappeared"));
         }
-        let mut claims = Vec::new();
-        for ipv6 in route_families(&routes) {
-            claims.push(self.claim(connection, ipv6).await?);
-        }
+        let claims = self.claim_families(connection, route_families(&routes))?;
         let mut circuits = Vec::new();
         for socket_addr in routes {
             circuits.push(self.transport.retain_existing(socket_addr)?);
         }
-        for claim in &claims {
-            self.release_claim(claim, connection)?;
-        }
+        // The authenticated original must finish fresh qualification while
+        // competing claims are still replaceable. Cancellation releases all.
+        let outcome = qualification.await?;
+        self.release_claims(&claims, connection)?;
         let closed = connection.weak_handle();
         let drained = connection.transport_drained();
         tokio::spawn(async move {
@@ -408,7 +412,7 @@ impl TcpPunch {
             drained.await;
             drop(circuits);
         });
-        Ok(())
+        Ok(outcome)
     }
 
     pub(crate) fn new(
@@ -424,46 +428,65 @@ impl TcpPunch {
         }
     }
 
-    fn release_claim(&self, claim: &AttemptClaim, connection: &ControlHandle) -> io::Result<()> {
+    fn release_claims(
+        &self,
+        claims: &[AttemptClaim],
+        connection: &ControlHandle,
+    ) -> io::Result<()> {
         let mut attempts = self.attempts.lock().unwrap();
-        let attempt = attempts
-            .get_mut(&claim.key)
-            .filter(|attempt| attempt.token == claim.token && connection.close_reason().is_none())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "TCP peer attempt no longer owns release",
-                )
-            })?;
-        attempt.released = true;
+        if connection.close_reason().is_some()
+            || claims.iter().any(|claim| {
+                attempts
+                    .get(&claim.key)
+                    .is_none_or(|attempt| attempt.token != claim.token)
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "TCP peer attempt no longer owns release",
+            ));
+        }
+        for claim in claims {
+            attempts.get_mut(&claim.key).unwrap().released = true;
+        }
         Ok(())
     }
 
-    async fn claim(&self, connection: &ControlHandle, ipv6: bool) -> io::Result<AttemptClaim> {
-        let key = (connection.remote_id(), connection.alpn().to_vec(), ipv6);
+    fn claim_families(
+        &self,
+        connection: &ControlHandle,
+        families: Vec<bool>,
+    ) -> io::Result<Vec<AttemptClaim>> {
         let preferred = connection.side().is_client() == (connection.id() < connection.remote_id());
         let mut token = [0; 16];
         connection
             .export_keying_material(&mut token, b"miocube-tcp-attempt-choice-v1", b"")
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        let keys: Vec<_> = families
+            .into_iter()
+            .map(|ipv6| (connection.remote_id(), connection.alpn().to_vec(), ipv6))
+            .collect();
+        let mut attempts = self.attempts.lock().unwrap();
+        // Preflight both families before replacing either. Preference and the
+        // TLS exporter are identical on the two authenticated endpoints.
+        if connection.close_reason().is_some()
+            || keys.iter().any(|key| {
+                attempts.get(key).is_some_and(|old| {
+                    old.connection.is_open()
+                        && (old.released
+                            || (old.preferred && !preferred)
+                            || (old.preferred == preferred && old.token <= token))
+                })
+            })
         {
-            let mut attempts = self.attempts.lock().unwrap();
-            if let Some(old) = attempts.get(&key)
-                && old.connection.is_open()
-            {
-                if old.released
-                    || (old.preferred && !preferred)
-                    || (old.preferred == preferred && old.token < token)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "duplicate TCP peer attempt",
-                    ));
-                }
-                old.connection
-                    .close(0u32.into(), b"superseded duplicate TCP peer attempt");
-            }
-            attempts.insert(
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "duplicate TCP peer attempt",
+            ));
+        }
+        let mut claims = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(old) = attempts.insert(
                 key.clone(),
                 PeerAttempt {
                     preferred,
@@ -471,33 +494,20 @@ impl TcpPunch {
                     connection: connection.weak_handle(),
                     released: false,
                 },
-            );
+            ) {
+                old.connection
+                    .close(0u32.into(), b"superseded duplicate TCP peer attempt");
+            }
+            claims.push(AttemptClaim {
+                attempts: self.attempts.clone(),
+                key,
+                token,
+            });
         }
-        let claim = AttemptClaim {
-            attempts: self.attempts.clone(),
-            key,
-            token,
-        };
-        // Both endpoints choose the same TLS-exporter token when simultaneous
-        // same-direction duplicates tie. No unauthenticated route chooses a peer.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if connection.close_reason().is_some()
-            || !self
-                .attempts
-                .lock()
-                .unwrap()
-                .get(&claim.key)
-                .is_some_and(|attempt| attempt.token == token)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "TCP peer attempt superseded",
-            ));
-        }
-        Ok(claim)
+        Ok(claims)
     }
 
-    /// Existing observation/coordination algorithm, without releasing the
+    /// The protected candidate exchange must complete under the
     /// original connection's attempt claim before common path commitment.
     pub(crate) async fn prepare_control(
         &self,
@@ -790,15 +800,14 @@ impl TcpPunch {
         let has_family_listener = self.transport.bound_socket_addr_for_family(ipv6).is_some();
         // Active work already holds the exact M's reservation. Initial
         // contact deduplication must never replace or pin another living M.
-        // Skip the 200ms deduplication wait when punching is unsupported or
-        // this family has no local listener (unavailable frame is guaranteed).
+        // Unsupported families only send the unavailable frame.
         let claim = if should_claim_initial(
             initial,
             self.transport.supports_punching(),
             has_family_listener,
         ) {
-            match self.claim(connection, ipv6).await {
-                Ok(claim) => Some(claim),
+            match self.claim_families(connection, vec![ipv6]) {
+                Ok(mut claims) => claims.pop(),
                 Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
             }
         } else {
@@ -1041,6 +1050,11 @@ impl TcpPunch {
                     }
                     None => self.transport.prime(remote)?,
                 };
+                use futures_util::StreamExt;
+                let mut readiness = primed.handshake_changes();
+                let mut paths = connection.path_events();
+                let mut opened_path = false;
+                let mut authorization = gate.path_qualification(connection).map(|p| p.updates());
                 if let Some(active) = &mut active {
                     active.circuit = Some(primed);
                 } else {
@@ -1086,7 +1100,7 @@ impl TcpPunch {
                                 "TCP observation invalidated during punching",
                             ));
                         }
-                        if connection.side().is_client() {
+                        if connection.side().is_client() && !opened_path {
                             let opened = if let Some(active) = &mut active {
                                 if active.opened.is_none() {
                                     connection
@@ -1100,7 +1114,7 @@ impl TcpPunch {
                                 connection.open_control_path(route.clone()).await
                             };
                             match opened {
-                                Ok(()) => {}
+                                Ok(()) => opened_path = true,
                                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                                 Err(error) => return Err(error),
                             }
@@ -1141,7 +1155,29 @@ impl TcpPunch {
                                 "TCP punching path validation timed out",
                             ));
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {}
+                            _ = connection.closed() => return Err(io::ErrorKind::NotConnected.into()),
+                            _ = exchange_control.closed() => return Err(io::ErrorKind::NotConnected.into()),
+                            _ = exclusions.updated() => return Err(io::ErrorKind::Interrupted.into()),
+                            _ = connection.wait_network_generation_change(&generation) => {}
+                            _ = readiness.changed() => {}
+                            event = paths.next() => {
+                                if event.is_none() {
+                                    return Err(io::ErrorKind::NotConnected.into());
+                                }
+                            }
+                            _ = async {
+                                if let Some(updates) = &mut authorization {
+                                    let _ = updates.updated().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                            // WouldBlock has no readiness edge for path-ID credit.
+                            _ = tokio::time::sleep(Duration::from_millis(50)),
+                                if connection.side().is_client() && !opened_path => {}
+                        }
                     }
                 })
                 .await

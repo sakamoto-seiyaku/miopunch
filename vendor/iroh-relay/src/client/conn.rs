@@ -158,7 +158,7 @@ impl Sink<ClientToRelayMsg> for Conn {
         );
 
         Pin::new(&mut self.conn)
-            .start_send(frame.to_bytes().freeze())
+            .start_send(frame.into_wire())
             .map_err(Into::into)
     }
 

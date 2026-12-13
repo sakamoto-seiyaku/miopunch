@@ -38,7 +38,7 @@ use super::{
     },
     ipc::{
         BinaryChannelKind, BinaryFrame, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
-        IPC_VERSION, IpcError, IpcFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
+        IPC_VERSION, IpcError, IpcFrame, OwnedFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
         write_control_with_timeout, write_frame_with_timeout,
     },
 };
@@ -62,8 +62,11 @@ pub struct CollabChunkPacket {
     pub payload: Vec<u8>,
 }
 
+type ChunkBody = miocube_types::host_ipc::frame::BinaryPayload<zeroize::Zeroizing<Vec<u8>>>;
+type RoutedChunk = (u64, ChunkBody);
+
 struct IncomingStreamSink {
-    tx: mpsc::Sender<Result<CollabChunkPacket, IpcError>>,
+    tx: mpsc::Sender<Result<RoutedChunk, IpcError>>,
     expected_channel: BinaryChannelKind,
     expected_subkind: u8,
     terminal: Arc<Mutex<Option<IpcError>>>,
@@ -74,10 +77,42 @@ struct OutgoingStreamState {
     cancel: CancellationToken,
 }
 
+// A successful pin stays provisional through oneshot delivery. A missing
+// waiter and cancellation after send both drop the same generation's reply.
+struct PendingReply {
+    message: Option<CollabControl>,
+    outbound: mpsc::Sender<IpcFrame>,
+    cancel: CancellationToken,
+}
+
+impl PendingReply {
+    fn adopt(mut self) -> CollabControl {
+        self.message.take().expect("unconsumed collab reply")
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if let Some(CollabControl::ClipboardPinFilesResponse {
+            result: Ok((selection_id, _)),
+            ..
+        }) = self.message.take()
+        {
+            let frame = IpcFrame::Control(ControlMessage::CollabMessage {
+                message: CollabControl::ClipboardUnpinFiles { selection_id },
+            });
+            if self.outbound.try_send(frame).is_err() {
+                // A lost lifecycle edge requires physical teardown.
+                self.cancel.cancel();
+            }
+        }
+    }
+}
+
 struct ConnSharedState {
     closed: AtomicBool,
     terminal_reason: Mutex<Option<&'static str>>,
-    pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<CollabControl, IpcError>>>>,
+    pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<PendingReply, IpcError>>>>,
     incoming_streams: Mutex<HashMap<u64, IncomingStreamSink>>,
     outgoing_streams: Mutex<HashMap<u64, Arc<OutgoingStreamState>>>,
     pending_credits: Mutex<HashMap<u64, u32>>,
@@ -488,7 +523,7 @@ impl CollabConn {
             _ = self.cancel.cancelled() => Err(closed_err()),
             res = tokio::time::timeout_at(deadline, rx) => {
                 match res {
-                    Ok(Ok(reply)) => reply,
+                    Ok(Ok(reply)) => reply.map(PendingReply::adopt),
                     Ok(Err(_)) => Err(closed_err()),
                     Err(_) => Err(IpcError::Timeout("collab RPC reply")),
                 }
@@ -598,7 +633,7 @@ impl CollabConn {
 pub struct IncomingCollabStream {
     conn: Arc<CollabConn>,
     stream_id: u64,
-    rx: mpsc::Receiver<Result<CollabChunkPacket, IpcError>>,
+    rx: mpsc::Receiver<Result<RoutedChunk, IpcError>>,
     terminal: Arc<Mutex<Option<IpcError>>>,
     finished: bool,
 }
@@ -611,6 +646,16 @@ impl IncomingCollabStream {
     /// Reads the next chunk (`Ok(Some(packet))`), clean EOF (`Ok(None)`), or error.
     /// Records returned credit synchronously before yielding the chunk.
     pub async fn next_chunk(&mut self) -> Result<Option<CollabChunkPacket>, IpcError> {
+        Ok(self
+            .next_owned_chunk()
+            .await?
+            .map(|(offset_or_seq, body)| CollabChunkPacket {
+                offset_or_seq,
+                payload: body.payload().to_vec(),
+            }))
+    }
+
+    pub(crate) async fn next_owned_chunk(&mut self) -> Result<Option<RoutedChunk>, IpcError> {
         if self.finished {
             return Ok(None);
         }
@@ -708,18 +753,6 @@ impl OutgoingCollabStream {
                 limit: COLLAB_CHUNK_MAX_PAYLOAD,
             });
         }
-        let encoded = CollabChunkHeader {
-            subkind: self.subkind,
-            stream_id: self.stream_id,
-            offset_or_seq,
-        }
-        .encode(payload)?;
-
-        let frame = IpcFrame::Binary(BinaryFrame {
-            channel: self.channel,
-            payload: encoded,
-        });
-
         loop {
             let outbound = tokio::select! {
                 biased;
@@ -728,7 +761,16 @@ impl OutgoingCollabStream {
             };
             match self.state.credits.try_acquire() {
                 Ok(credit) => {
-                    outbound.send(frame);
+                    // Never retain an encoded copy while waiting for credit or a slot.
+                    let header = CollabChunkHeader {
+                        subkind: self.subkind,
+                        stream_id: self.stream_id,
+                        offset_or_seq,
+                    };
+                    outbound.send(IpcFrame::Binary(BinaryFrame {
+                        channel: self.channel,
+                        payload: header.encode(payload)?,
+                    }));
                     credit.forget();
                     return Ok(());
                 }
@@ -862,7 +904,7 @@ where
         let frame = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            res = reader.read_frame(&mut read_half) => match res {
+            res = reader.read_owned_frame(&mut read_half) => match res {
                 Ok(frame) => frame,
                 Err(IpcError::Io(err))
                     if matches!(
@@ -879,23 +921,28 @@ where
         };
 
         match frame {
-            IpcFrame::Control(ControlMessage::Ping { seq }) => {
+            OwnedFrame::Control(ControlMessage::Ping { seq }) => {
                 let _ = outbound_tx.try_send(IpcFrame::Control(ControlMessage::Pong { seq }));
             }
-            IpcFrame::Control(ControlMessage::Pong { .. }) => {}
-            IpcFrame::Control(ControlMessage::Shutdown { reason }) => {
+            OwnedFrame::Control(ControlMessage::Pong { .. }) => {}
+            OwnedFrame::Control(ControlMessage::Shutdown { reason }) => {
                 debug!(?reason, "Conn #3 received Shutdown");
                 return Ok(());
             }
-            IpcFrame::Control(ControlMessage::CollabMessage { message }) => {
+            OwnedFrame::Control(ControlMessage::CollabMessage { message }) => {
                 if let Some(req_id) = message.response_req_id() {
                     let waiter = shared
                         .pending_rpcs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&req_id);
+                    let reply = PendingReply {
+                        message: Some(message),
+                        outbound: outbound_tx.clone(),
+                        cancel: cancel.clone(),
+                    };
                     if let Some(tx) = waiter {
-                        let _ = tx.send(Ok(message));
+                        let _ = tx.send(Ok(reply));
                     }
                     continue;
                 }
@@ -957,13 +1004,13 @@ where
                     }
                 }
             }
-            IpcFrame::Binary(bin)
+            OwnedFrame::Binary(bin)
                 if matches!(
                     bin.channel,
                     BinaryChannelKind::ClipboardChunk | BinaryChannelKind::FileChunk
                 ) =>
             {
-                let (header, payload) = CollabChunkHeader::decode(&bin.payload)?;
+                let (header, bin) = CollabChunkHeader::decode_owned(bin)?;
                 let target = {
                     let map = shared
                         .incoming_streams
@@ -992,10 +1039,7 @@ where
                         }));
                         return Err(IpcError::ProtocolViolation(reason));
                     }
-                    let packet = CollabChunkPacket {
-                        offset_or_seq: header.offset_or_seq,
-                        payload: payload.to_vec(),
-                    };
+                    let packet = (header.offset_or_seq, bin);
                     let cancel_reason = match tx.try_send(Ok(packet)) {
                         Ok(()) => None,
                         Err(mpsc::error::TrySendError::Closed(_)) => Some("receiver_closed"),
@@ -1036,9 +1080,8 @@ where
                     );
                 }
             }
-            unexpected => {
-                let reason =
-                    format!("disallowed frame on PipeRole::UserCollab connection: {unexpected:?}");
+            _ => {
+                let reason = "disallowed frame on PipeRole::UserCollab connection".to_owned();
                 let _ = outbound_tx.try_send(IpcFrame::Control(ControlMessage::Shutdown {
                     reason: Some(reason.clone()),
                 }));
@@ -1781,7 +1824,21 @@ pub async fn run_windows_companion_collab_session(
             session.clone(),
         ) => result?,
     };
-    let (client, drag) = start_companion_drag(client, WindowsCompanionDragBackend::start).await?;
+    // Never queue a second STA install behind an abandoned startup.
+    static INSTALL: Semaphore = Semaphore::const_new(1);
+    let (client, pending) = start_companion_drag(client, || {
+        let permit = INSTALL.try_acquire().map_err(std::io::Error::other)?;
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_blocking(move || {
+            let _permit = permit;
+            WindowsCompanionDragBackend::start()
+        });
+        Ok(jobs)
+    })
+    .await?;
+    let mut drag_start = pending.unwrap_or_default();
+    let mut pending_edge = None;
+    let mut drag = None;
     let conn = client.conn();
     let bridge_id = conn.bridge_id();
     let clipboard_negotiated = conn
@@ -1792,20 +1849,35 @@ pub async fn run_windows_companion_collab_session(
     let mut clipboard_start = tokio::task::JoinSet::new();
     let mut retry_clipboard = tokio::time::interval(Duration::from_secs(2));
     retry_clipboard.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let drag = drag.map(|backend| {
-        let events = backend.events();
-        let runner = CompanionDragRunner::new(conn.clone(), backend);
-        let forwarder = runner.spawn_capture_forwarder(events);
-        (runner, forwarder)
-    });
-
-    let result = if !clipboard_negotiated && drag.is_none() && !session.is_cancelled() {
+    let mut startup_error = None;
+    let result = if !clipboard_negotiated && drag_start.is_empty() && !session.is_cancelled() {
         Err(std::io::Error::other("no Conn #3 companion backend available").into())
     } else {
         loop {
             let control = tokio::select! {
                 biased;
                 _ = session.cancelled() => break,
+                _ = conn.cancel_token().cancelled() => break,
+                started = drag_start.join_next(), if !drag_start.is_empty() => {
+                    let result = started.expect("drag startup in flight")
+                        .map_err(std::io::Error::other).and_then(|result| result);
+                    match result {
+                        Ok(backend) => {
+                            let events = backend.events();
+                            let runner = CompanionDragRunner::new(conn.clone(), backend);
+                            let forwarder = runner.spawn_capture_forwarder(events);
+                            if let Some(edge) = pending_edge.take() {
+                                runner.handle_control(edge).await;
+                            }
+                            drag = Some((runner, forwarder));
+                        }
+                        Err(error) => {
+                            startup_error = Some(error);
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 _ = retry_clipboard.tick(), if clipboard_negotiated && clipboard.is_none() && clipboard_start.is_empty() => {
                     // STA initialization waits for a Win32 thread. Keep reading
                     // drag controls while it starts or the clipboard is busy.
@@ -1840,6 +1912,15 @@ pub async fn run_windows_companion_collab_session(
             {
                 continue;
             }
+            if drag.is_none()
+                && matches!(
+                    control,
+                    CollabControl::DragArmEdge { .. } | CollabControl::DragClearEdge
+                )
+            {
+                pending_edge = Some(control);
+                continue;
+            }
             if let Some((runner, _)) = &drag
                 && runner.handle_control(control.clone()).await
             {
@@ -1851,10 +1932,17 @@ pub async fn run_windows_companion_collab_session(
                 break;
             }
         }
-        Ok(())
+        match startup_error {
+            Some(error) => Err(std::io::Error::other(format!(
+                "Conn #3 companion file drag backend failed to start: {error}"
+            ))
+            .into()),
+            None => Ok(()),
+        }
     };
 
     session.cancel();
+    drop(drag_start);
     if let Some((runner, forwarder)) = drag {
         runner.cancel_all();
         let _ = forwarder.await;
@@ -2170,6 +2258,42 @@ mod tests {
         conn.close("test_complete");
     }
 
+    #[test]
+    fn cancelled_pins_return_to_the_same_connection_even_after_oneshot_send() {
+        let (conn, mut outbound) = test_conn(1);
+        for selection_id in 1..=24 {
+            let reply = PendingReply {
+                message: Some(CollabControl::ClipboardPinFilesResponse {
+                    req_id: selection_id,
+                    result: Ok((
+                        selection_id,
+                        crate::clipboard::FileSelectionManifest { entries: vec![] },
+                    )),
+                }),
+                outbound: conn.outbound_tx.clone(),
+                cancel: conn.cancel.clone(),
+            };
+            let (tx, rx) = oneshot::channel();
+            match selection_id % 3 {
+                0 => drop(reply),
+                1 => {
+                    drop(rx);
+                    assert!(tx.send(reply).is_err());
+                }
+                _ => {
+                    assert!(tx.send(reply).is_ok());
+                    drop(rx);
+                }
+            }
+            assert!(matches!(outbound.try_recv(), Ok(IpcFrame::Control(
+                ControlMessage::CollabMessage {
+                    message: CollabControl::ClipboardUnpinFiles { selection_id: id }
+                }
+            )) if id == selection_id));
+            assert!(conn.is_open());
+        }
+    }
+
     #[tokio::test]
     async fn receive_timeout_does_not_consume_a_later_chunk_or_its_credit() {
         let (conn, _outbound) = test_conn(1);
@@ -2193,12 +2317,12 @@ mod tests {
             .unwrap()
             .tx
             .clone();
-        sender
-            .try_send(Ok(CollabChunkPacket {
-                offset_or_seq: 0,
-                payload: vec![42],
-            }))
-            .unwrap();
+        let body = BinaryFrame::decode_owned(zeroize::Zeroizing::new(vec![
+            BinaryChannelKind::FileChunk as u8,
+            42,
+        ]))
+        .unwrap();
+        assert!(sender.try_send(Ok((0, body))).is_ok());
         let packet = tokio::time::timeout(Duration::from_secs(1), incoming.next_chunk())
             .await
             .unwrap()

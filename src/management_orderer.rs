@@ -10,7 +10,16 @@ use crate::{
 };
 
 pub(crate) async fn initialize(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    initialize_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn initialize_in(db: &mut SqliteConnection) -> Result<(), StoreError> {
     for statement in [
+        "CREATE INDEX IF NOT EXISTS management_rejected
+            ON management_records(id) WHERE rejected_reason IS NOT NULL",
         "CREATE TABLE IF NOT EXISTS management_requirements (
             record BLOB NOT NULL, dependency BLOB NOT NULL,
             PRIMARY KEY(record, dependency))",
@@ -26,7 +35,7 @@ pub(crate) async fn initialize(pool: &SqlitePool) -> Result<(), StoreError> {
             records INTEGER NOT NULL, bytes INTEGER NOT NULL)",
         "INSERT OR IGNORE INTO management_pending_budget VALUES(1,0,0)",
     ] {
-        sqlx::query(statement).execute(pool).await?;
+        sqlx::query(statement).execute(&mut *db).await?;
     }
     Ok(())
 }
@@ -72,7 +81,7 @@ async fn enqueue(
 
 /// Existing databases can hold originals from before the readiness index. Verify
 /// each pending original once on open and rebuild the derived rows atomically.
-/// Fetch one body at a time; a previously uncapped database need not fit in RAM.
+/// Page by arrival so a previously uncapped database need not fit in RAM.
 pub(crate) async fn restore(pool: &SqlitePool, anchor: NetworkAnchor) -> Result<(), StoreError> {
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM management_requirements")
@@ -83,34 +92,41 @@ pub(crate) async fn restore(pool: &SqlitePool, anchor: NetworkAnchor) -> Result<
         .await?;
     let mut cursor = 0i64;
     loop {
-        let Some(row) = sqlx::query(
+        let rows = sqlx::query(
             "SELECT arrival,id,header,body FROM management_records
              WHERE arrival>? AND applied_order IS NULL AND rejected_reason IS NULL
-             ORDER BY arrival LIMIT 1",
+             ORDER BY arrival LIMIT 64",
         )
         .bind(cursor)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            break;
-        };
-        let bytes: Vec<u8> = row.try_get("header")?;
-        let body: Option<Vec<u8>> = row.try_get("body")?;
-        let header = decode_complete(&bytes, body.as_deref(), anchor)?;
-        let id: Vec<u8> = row.try_get("id")?;
-        if id != header.hash().as_bytes() {
-            return Err(StoreError::Corrupt(
-                "pending record id differs from signed header",
-            ));
-        }
-        cursor = row.try_get("arrival")?;
-        enqueue(
-            &mut tx,
-            &header,
-            cursor,
-            (bytes.len() + body.as_ref().map_or(0, Vec::len)) as i64,
-        )
+        .fetch_all(&mut *tx)
         .await?;
+        if rows.is_empty() {
+            break;
+        }
+        let page = tokio::task::spawn_blocking(move || {
+            let mut page = Vec::with_capacity(rows.len());
+            for row in rows {
+                let bytes: Vec<u8> = row.try_get("header")?;
+                let body: Option<Vec<u8>> = row.try_get("body")?;
+                let header = decode_complete(&bytes, body.as_deref(), anchor)?;
+                let id: Vec<u8> = row.try_get("id")?;
+                if id != header.hash().as_bytes() {
+                    return Err(StoreError::Corrupt(
+                        "pending record id differs from signed header",
+                    ));
+                }
+                let arrival: i64 = row.try_get("arrival")?;
+                let size = (bytes.len() + body.as_ref().map_or(0, Vec::len)) as i64;
+                page.push((arrival, header, size));
+            }
+            Ok(page)
+        })
+        .await
+        .map_err(|_| StoreError::Corrupt("pending verification worker stopped"))??;
+        for (arrival, header, size) in page {
+            cursor = arrival;
+            enqueue(&mut tx, &header, cursor, size).await?;
+        }
     }
     quarantine_dependents(&mut tx).await?;
     // Old held originals can exceed today's limit. Preserve them and permit a
@@ -310,6 +326,17 @@ mod tests {
         .await
         .unwrap();
         initialize(&pool).await.unwrap();
+        let mut db = pool.acquire().await.unwrap();
+        quarantine_dependents(&mut db).await.unwrap();
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM management_records INDEXED BY management_rejected
+             WHERE rejected_reason IS NOT NULL",
+        )
+        .fetch_all(&mut *db)
+        .await
+        .unwrap();
+        assert!(ids.is_empty());
+        drop(db);
         sqlx::query(
             "INSERT INTO management_records (id,header,body,applied_order,rejected_reason) VALUES
              ('a',X'aa',X'bb',NULL,'invalid'),

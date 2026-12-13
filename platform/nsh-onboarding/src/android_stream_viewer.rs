@@ -13,6 +13,7 @@ pub(crate) const ERROR: i32 = 6;
 #[cfg(target_os = "android")]
 const CURSOR: i32 = 7;
 const VIDEO_LIMIT: usize = 8;
+const VIDEO_BYTES: usize = 8 * 1024 * 1024;
 const AUDIO_LIMIT: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -87,6 +88,7 @@ struct Mailbox {
     events: VecDeque<Event>,
     cursor: Option<Event>,
     video_epoch: u64,
+    bootstrap_received: bool,
     waiting_for_keyframe: bool,
 }
 
@@ -98,6 +100,7 @@ impl Mailbox {
 
     fn reset_video(&mut self, format: VideoFormat) {
         self.video_epoch = format.epoch;
+        self.bootstrap_received = false;
         self.events.retain(|event| event.code != EPOCH_RESET);
         self.forget_video();
         self.events
@@ -113,9 +116,12 @@ impl Mailbox {
         if keyframe {
             // A newer random-access point makes the unconsumed old chain obsolete.
             self.forget_video();
+            self.bootstrap_received = true;
             self.waiting_for_keyframe = false;
         } else if self.waiting_for_keyframe
             || self.events.iter().filter(|e| e.code == VIDEO_FRAME).count() >= VIDEO_LIMIT
+            || self.events.iter().map(|e| e.data.len()).sum::<usize>() + event.data.len()
+                > VIDEO_BYTES
         {
             // Dropping one delta would leave undecodable dependent deltas behind.
             self.forget_video();
@@ -177,7 +183,6 @@ mod transport {
     const TERMINATED_LIMIT: usize = 8;
     #[cfg(target_os = "android")]
     const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
-    const KEYFRAME_INTERVAL: Duration = Duration::from_millis(400);
     #[cfg(target_os = "android")]
     const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
     #[cfg(target_os = "android")]
@@ -387,11 +392,17 @@ mod transport {
         inputs: VecDeque<Input>,
         motion: Option<(u16, u16)>,
         presented: Option<(u64, u64)>,
+        receipt_sent: Option<Instant>,
+        receipt_retried: bool,
+        #[cfg(target_os = "android")]
+        surfaced: bool,
+        #[cfg(target_os = "android")]
+        decoder_interrupt: bool,
         highest_presented: Option<u64>,
         input_granted: bool,
         suspended: bool,
         keyframe: Option<(u64, KeyframeReason)>,
-        last_keyframe: Option<(u64, Instant)>,
+        last_keyframe: Option<u64>,
     }
 
     pub(crate) struct AndroidStreamSession {
@@ -400,6 +411,8 @@ mod transport {
         state: Mutex<State>,
         decoder_ready: Condvar,
         audio_ready: Condvar,
+        #[cfg(target_os = "android")]
+        cursor_ready: Condvar,
         input_ready: Notify,
         stopping: Notify,
     }
@@ -420,6 +433,8 @@ mod transport {
                 state: Mutex::new(state),
                 decoder_ready: Condvar::new(),
                 audio_ready: Condvar::new(),
+                #[cfg(target_os = "android")]
+                cursor_ready: Condvar::new(),
                 input_ready: Notify::new(),
                 stopping: Notify::new(),
             }
@@ -499,6 +514,8 @@ mod transport {
             }
             self.decoder_ready.notify_all();
             self.audio_ready.notify_all();
+            #[cfg(target_os = "android")]
+            self.cursor_ready.notify_all();
             self.stopping.notify_one();
             self.input_ready.notify_one();
         }
@@ -510,10 +527,10 @@ mod transport {
                 && state.highest_presented.is_none_or(|old| sequence > old)
             {
                 state.highest_presented = Some(sequence);
-                if !state.suspended {
-                    state.presented = Some((epoch, sequence));
+                if !state.suspended && !state.input_granted && state.receipt_sent.is_none() {
+                    state.presented.get_or_insert((epoch, sequence));
+                    self.input_ready.notify_one();
                 }
-                self.input_ready.notify_one();
             }
         }
 
@@ -522,10 +539,9 @@ mod transport {
             if state.terminal.is_some()
                 || epoch == 0
                 || state.mailbox.video_epoch != epoch
+                || (!state.mailbox.bootstrap_received && matches!(reason, KeyframeReason::Explicit))
                 || state.keyframe.is_some()
-                || state.last_keyframe.is_some_and(|(old_epoch, at)| {
-                    old_epoch == epoch && at.elapsed() < KEYFRAME_INTERVAL
-                })
+                || state.last_keyframe == Some(epoch)
             {
                 return;
             }
@@ -618,6 +634,8 @@ mod transport {
             {
                 let mut state = self.state.lock().unwrap();
                 state.suspended = true;
+                state.receipt_sent = None;
+                state.receipt_retried = false;
                 state.presented = None;
             }
             self.send_reliable(Input::Event(ViewerEvent::ReleaseInput));
@@ -721,6 +739,10 @@ mod transport {
                             if state.terminal.is_some() {
                                 return Ok(());
                             }
+                            if !state.surfaced {
+                                state.mailbox.bootstrap_received |= event.meta[3] != 0;
+                                continue;
+                            }
                             state.mailbox.push_video(event)
                         };
                         if recover {
@@ -755,6 +777,8 @@ mod transport {
                         state.inputs.clear();
                         state.motion = None;
                         state.highest_presented = None;
+                        state.receipt_sent = None;
+                        state.receipt_retried = false;
                         state.input_granted = false;
                         state.keyframe = None;
                         self.decoder_ready.notify_one();
@@ -789,7 +813,7 @@ mod transport {
                                 cursor.data = shape.data;
                             }
                         }
-                        self.decoder_ready.notify_one();
+                        self.cursor_ready.notify_one();
                     }
                     ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
                         self.state.lock().unwrap().mailbox.forget_video();
@@ -834,7 +858,12 @@ mod transport {
                 };
                 {
                     let mut state = self.state.lock().unwrap();
-                    if state.terminal.is_none() {
+                    if state.terminal.is_none()
+                        && (event.code == AUDIO_RESET
+                            || state
+                                .settings
+                                .is_some_and(|settings| settings.audio_enabled))
+                    {
                         state.audio.push_audio(event);
                     }
                 }
@@ -855,6 +884,19 @@ mod transport {
                     if state.terminal.is_some() {
                         return Ok(());
                     }
+                    // Reuse the keepalive deadline for one lost grant, even on a static screen.
+                    if !state.suspended
+                        && !state.input_granted
+                        && !state.receipt_retried
+                        && state
+                            .receipt_sent
+                            .is_some_and(|at| at.elapsed() >= CONTROL_TIMEOUT)
+                    {
+                        state.receipt_retried = true;
+                        state.presented = state
+                            .highest_presented
+                            .map(|s| (state.mailbox.video_epoch, s));
+                    }
                     if tokio::time::Instant::now() >= pulse_due {
                         Some(Input::Event(ViewerEvent::KeepAlive))
                     } else if let Some(settings) = state.update.take() {
@@ -862,12 +904,13 @@ mod transport {
                     } else if let Some(enabled) = state.audio_toggle.take() {
                         Some(Input::Audio(enabled))
                     } else if let Some((media_epoch, sequence)) = state.presented.take() {
+                        state.receipt_sent = Some(Instant::now());
                         Some(Input::Event(ViewerEvent::Presented {
                             media_epoch,
                             sequence,
                         }))
                     } else if let Some((media_epoch, reason)) = state.keyframe.take() {
-                        state.last_keyframe = Some((media_epoch, Instant::now()));
+                        state.last_keyframe = Some(media_epoch);
                         Some(Input::Event(ViewerEvent::RequestKeyframe {
                             media_epoch,
                             reason,
@@ -919,14 +962,17 @@ mod transport {
                         .input_stamp()
                         .is_some_and(|stamp| stamp.media_epoch == state.mailbox.video_epoch)
                     {
+                        if state.input_granted || release {
+                            state.receipt_sent = None;
+                            state.receipt_retried = false;
+                            if !state.suspended {
+                                state.presented = state
+                                    .highest_presented
+                                    .map(|s| (state.mailbox.video_epoch, s));
+                            }
+                        }
                         state.input_granted = false;
                         state.touch = None;
-                        if release && !state.suspended {
-                            // A static desktop may not produce another frame after local UI ownership.
-                            state.presented = state
-                                .highest_presented
-                                .map(|seq| (state.mailbox.video_epoch, seq));
-                        }
                         state.inputs.clear();
                         state.motion = None;
                     } else if presented
@@ -1059,41 +1105,44 @@ mod transport {
         session: &AndroidStreamSession,
         offer: tokio::sync::oneshot::Receiver<i32>,
     ) -> Result<Viewer, String> {
-        let mask = tokio::time::timeout(Duration::from_secs(10), offer)
-            .await
-            .map_err(|_| "等待 Android 解码器超时。")?
-            .map_err(|_| "远程桌面窗口已关闭。")?;
-        let codecs: Vec<_> = [Codec::H264, Codec::Hevc, Codec::Av1]
-            .into_iter()
-            .filter(|codec| mask & (1 << (*codec as u8 - 1)) != 0)
-            .collect();
-        let preferred = *codecs.first().ok_or("此设备没有可用的视频硬解码器。")?;
-        let mut settings = StreamSettings::with_codec(preferred);
-        settings.resolution_cap = if mask & 16 != 0 {
-            EncodeResolutionCap::P720
-        } else {
-            EncodeResolutionCap::P1080
-        };
-        if mask & 32 != 0 {
-            settings.target_fps = TargetFps::Fps30;
-        }
-        settings.audio_enabled = mask & 8 != 0;
-        session.state.lock().unwrap().settings = Some(settings);
-        let caps = ViewerCapabilities {
-            codecs,
-            strict_codec: false,
-            opus_48k_stereo: settings.audio_enabled,
-            datagrams: true,
-            inputs: InputCapabilities::WINDOWS,
+        let offer = async move {
+            let mask = tokio::time::timeout(Duration::from_secs(10), offer)
+                .await
+                .map_err(|_| "等待 Android 解码器超时。")?
+                .map_err(|_| "远程桌面窗口已关闭。")?;
+            let codecs: Vec<_> = [Codec::H264, Codec::Hevc, Codec::Av1]
+                .into_iter()
+                .filter(|codec| mask & (1 << (*codec as u8 - 1)) != 0)
+                .collect();
+            let preferred = *codecs.first().ok_or("此设备没有可用的视频硬解码器。")?;
+            let mut settings = StreamSettings::with_codec(preferred);
+            settings.resolution_cap = if mask & 16 != 0 {
+                EncodeResolutionCap::P720
+            } else {
+                EncodeResolutionCap::P1080
+            };
+            if mask & 32 != 0 {
+                settings.target_fps = TargetFps::Fps30;
+            }
+            settings.audio_enabled = mask & 8 != 0;
+            session.state.lock().unwrap().settings = Some(settings);
+            let caps = ViewerCapabilities {
+                codecs,
+                strict_codec: false,
+                opus_48k_stereo: settings.audio_enabled,
+                datagrams: true,
+                inputs: InputCapabilities::WINDOWS,
+            };
+            Ok((settings, caps))
         };
         client
-            .open_desktop_stream_with_capabilities_at(peer.into(), settings, caps)
+            .open_desktop_stream_with_offer_at(peer.into(), offer)
             .await
             .map_err(|error| error.to_string())
     }
 
     /// The launch bridge has no codec probe. Reserve the active slot first; the decoder
-    /// worker supplies the offer before dialing, and only HostReady publishes a format.
+    /// worker probes alongside authorized acquisition. Only HostReady publishes a format.
     #[cfg(target_os = "android")]
     pub(crate) async fn open_remote_desktop_stream(
         peer: EndpointId,
@@ -1212,6 +1261,12 @@ mod transport {
                         3 => KeyframeReason::Explicit,
                         _ => return Ok(()),
                     };
+                    if matches!(reason, KeyframeReason::DecoderError) {
+                        let mut state = session.state.lock().unwrap();
+                        if state.mailbox.video_epoch == epoch as u64 {
+                            state.mailbox.forget_video();
+                        }
+                    }
                     session.request_keyframe(epoch as u64, reason);
                 }
                 Ok(())
@@ -1251,17 +1306,120 @@ mod transport {
             handle: i64,
             buffer: JByteBuffer,
             meta: JLongArray,
+            timeout_ms: i64,
         ) -> i32 {
             jni_boundary(&mut env, ERROR, |env| {
+                let Some(session) = SESSIONS.get_for_poll(handle) else {
+                    return Ok(CLOSED);
+                };
+                if env.get_array_length(&meta)? != 8 {
+                    return Ok(ERROR);
+                }
+                // Peek before leasing an input buffer. A concurrent reset or replacement
+                // invalidates the peek; never copy the replacement into an old lease.
+                if buffer.is_null() {
+                    if timeout_ms < 0 {
+                        let mut expected = [0; 8];
+                        env.get_long_array_region(&meta, 0, &mut expected)?;
+                        let mut state = session.state.lock().unwrap();
+                        if state
+                            .mailbox
+                            .events
+                            .front()
+                            .is_some_and(|e| e.code == VIDEO_FRAME && e.meta[..7] == expected[..7])
+                        {
+                            state.mailbox.forget_video();
+                        }
+                        return Ok(TIMEOUT);
+                    }
+                    let state = session.state.lock().unwrap();
+                    let (mut state, _) = session
+                        .decoder_ready
+                        .wait_timeout_while(
+                            state,
+                            Duration::from_millis(timeout_ms.clamp(0, 86_400_000) as u64),
+                            |s| {
+                                s.terminal.is_none()
+                                    && !s.decoder_interrupt
+                                    && s.mailbox.events.is_empty()
+                            },
+                        )
+                        .unwrap();
+                    if let Some(code) = state.terminal {
+                        return Ok(code);
+                    }
+                    if std::mem::take(&mut state.decoder_interrupt) {
+                        return Ok(TIMEOUT);
+                    }
+                    let Some(front) = state.mailbox.events.front() else {
+                        return Ok(TIMEOUT);
+                    };
+                    let mut values = front.meta;
+                    values[7] = front.data.len() as i64;
+                    let code = front.code;
+                    if code != VIDEO_FRAME {
+                        state.mailbox.events.pop_front();
+                    }
+                    drop(state);
+                    env.set_long_array_region(&meta, 0, &values)?;
+                    return Ok(code);
+                }
+                let mut expected = [0; 8];
+                env.get_long_array_region(&meta, 0, &mut expected)?;
                 let size = env.get_direct_buffer_capacity(&buffer)?;
-                if size != 4 * 1024 * 1024 || env.get_array_length(&meta)? != 8 {
+                let ptr = env.get_direct_buffer_address(&buffer)?;
+                let mut state = session.state.lock().unwrap();
+                if !state.surfaced
+                    || !state.mailbox.events.front().is_some_and(|e| {
+                        e.code == VIDEO_FRAME
+                            && e.meta[..7] == expected[..7]
+                            && e.data.len() == expected[7] as usize
+                            && e.data.len() <= size
+                    })
+                {
+                    return Ok(TIMEOUT);
+                }
+                let event = state.mailbox.events.pop_front().unwrap();
+                drop(state);
+                // SAFETY: the decode owner lends a writable direct buffer until return.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(event.data.as_ptr(), ptr, event.data.len())
+                };
+                Ok(VIDEO_FRAME)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeCursor(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            buffer: JByteBuffer,
+            meta: JLongArray,
+        ) -> i32 {
+            jni_boundary(&mut env, ERROR, |env| {
+                let Some(session) = SESSIONS.get(handle) else {
+                    return Ok(CLOSED);
+                };
+                let mut state = session
+                    .cursor_ready
+                    .wait_while(session.state.lock().unwrap(), |s| {
+                        s.terminal.is_none() && s.mailbox.cursor.is_none()
+                    })
+                    .unwrap();
+                let Some(event) = state.mailbox.cursor.take() else {
+                    return Ok(CLOSED);
+                };
+                drop(state);
+                let size = env.get_direct_buffer_capacity(&buffer)?;
+                if size != 262_144 || env.get_array_length(&meta)? != 8 {
                     return Ok(ERROR);
                 }
                 let ptr = env.get_direct_buffer_address(&buffer)?;
-                // SAFETY: only the decoder owns this fixed writable direct buffer.
+                // SAFETY: this buffer belongs exclusively to the cursor worker.
                 let dst = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
                 let mut values = [0; 8];
-                let code = SESSIONS.poll_event(handle, dst, &mut values, POLL_TIMEOUT);
+                let code = event.copy_to(dst, &mut values).unwrap_or(ERROR);
                 env.set_long_array_region(&meta, 0, &values)?;
                 Ok(code)
             })
@@ -1281,9 +1439,9 @@ mod transport {
                 };
                 let event = {
                     let state = session.state.lock().unwrap();
-                    let (mut state, _) = session
+                    let mut state = session
                         .audio_ready
-                        .wait_timeout_while(state, POLL_TIMEOUT, |state| {
+                        .wait_while(state, |state| {
                             state.terminal.is_none() && state.audio.events.is_empty()
                         })
                         .unwrap();
@@ -1357,6 +1515,34 @@ mod transport {
                     }
                     9 if (1..=255).contains(&a) => session.send_key(a as u16, b != 0),
                     10 => session.release_input(),
+                    12 => {
+                        let mut state = session.state.lock().unwrap();
+                        state.surfaced = a != 0;
+                        state.mailbox.forget_video();
+                        state.highest_presented = None;
+                        state.presented = None;
+                        state.decoder_interrupt = true;
+                        let epoch = state.mailbox.video_epoch;
+                        let recover = state.surfaced && state.mailbox.bootstrap_received;
+                        drop(state);
+                        session.decoder_ready.notify_one();
+                        if recover {
+                            session.request_keyframe(epoch, KeyframeReason::Explicit);
+                        }
+                    }
+                    13 => {
+                        session.state.lock().unwrap().decoder_interrupt = true;
+                        session.decoder_ready.notify_one();
+                    }
+                    14 => {
+                        session
+                            .state
+                            .lock()
+                            .unwrap()
+                            .audio
+                            .push_audio(Event::reset(AUDIO_RESET, [0; 8]));
+                        session.audio_ready.notify_one();
+                    }
                     11 => {
                         let mut state = session.state.lock().unwrap();
                         if state.suspended {
@@ -1390,6 +1576,8 @@ mod transport {
                             state.audio_toggle = None;
                         } else {
                             settings.audio_enabled = a != 0 && state.capabilities & 4096 != 0;
+                            state.audio.push_audio(Event::reset(AUDIO_RESET, [0; 8]));
+                            session.audio_ready.notify_one();
                             if state.update.is_some() {
                                 state.update = Some(settings);
                             } else {
@@ -1534,6 +1722,37 @@ mod transport {
             assert!(!merge_delta(&mut last, &wheel(-1, -4)));
             assert!(!merge_delta(&mut last, &wheel(i32::MAX, -4)));
             assert_eq!(last, wheel(6, -7));
+        }
+
+        #[test]
+        fn attach_does_not_request_another_epoch_before_the_first_complete_idr() {
+            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            session.request_keyframe(5, KeyframeReason::Explicit);
+            assert!(session.state.lock().unwrap().keyframe.is_none());
+            session
+                .state
+                .lock()
+                .unwrap()
+                .mailbox
+                .push_video(Event::video(FORMAT, 1, 0, true, vec![1]));
+            session.request_keyframe(5, KeyframeReason::Explicit);
+            assert!(session.state.lock().unwrap().keyframe.is_some());
+        }
+
+        #[test]
+        fn grant_suppresses_receipts_but_not_local_progress() {
+            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            session.report_presented(5, 1);
+            session.report_presented(5, 2);
+            {
+                let mut state = session.state.lock().unwrap();
+                assert_eq!(state.presented.take(), Some((5, 1)));
+                state.input_granted = true;
+            }
+            session.report_presented(5, 3);
+            let state = session.state.lock().unwrap();
+            assert_eq!(state.highest_presented, Some(3));
+            assert_eq!(state.presented, None);
         }
 
         #[test]
@@ -1745,6 +1964,24 @@ mod tests {
         assert_eq!(dst, [1, 2, 3, 0]);
         assert_eq!(event().copy_to(&mut dst[..2], &mut meta), Err(3));
         assert_eq!(dst, [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn byte_limit_drops_dependent_video_without_losing_format() {
+        let mut mailbox = Mailbox::default();
+        mailbox.reset_video(FORMAT);
+        for sequence in 0..2 {
+            assert!(!mailbox.push_video(Event::video(
+                FORMAT,
+                sequence,
+                0,
+                sequence == 0,
+                vec![1; VIDEO_BYTES / 2],
+            )));
+        }
+        assert!(mailbox.push_video(Event::video(FORMAT, 2, 0, false, vec![1])));
+        assert_eq!(mailbox.events.len(), 1);
+        assert_eq!(mailbox.events.front().unwrap().code, EPOCH_RESET);
     }
 
     #[test]

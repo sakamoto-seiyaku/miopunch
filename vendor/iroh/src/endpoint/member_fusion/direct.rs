@@ -728,10 +728,14 @@ pub(super) async fn verify_direct(
         probe,
     };
     verified.check(control)?;
-    while !verified.probe.is_acknowledged().map_err(io::Error::other)? {
-        verified.check(control)?;
-        time::sleep(Duration::from_millis(15)).await;
+    tokio::select! {
+        biased;
+        _ = control.endpoint.inner.wait_for_binding_loss(&verified.generation) => {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        result = verified.probe.wait_acknowledged() => result.map_err(io::Error::other)?,
     }
+    verified.check(control)?;
     Ok(verified)
 }
 
@@ -1418,9 +1422,7 @@ async fn validate(
             None
         }
     };
-    while !probe.is_acknowledged().map_err(io::Error::other)? {
-        time::sleep(Duration::from_millis(15)).await;
-    }
+    probe.wait_acknowledged().await.map_err(io::Error::other)?;
     let custom = match &remote {
         TransportAddr::Custom(address) => Some(address.id()),
         _ => None,

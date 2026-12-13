@@ -1,9 +1,9 @@
 use crate::{
-    receiver::{interface_receiver, receiver, ReceiverError},
+    Discoverer,
+    receiver::{ReceiverError, interface_receiver, receiver},
     sender::{self, sender},
     socket::Sockets,
     updater::updater,
-    Discoverer,
 };
 use acto::{AcTokioRuntime, ActoCell, ActoId, ActoInput, ActoRef};
 use hickory_proto::rr::Name;
@@ -14,6 +14,7 @@ use std::{
 };
 
 pub enum Input {
+    Refresh,
     Interfaces(InterfaceUpdate),
     Advertisement(AdvertisementUpdate),
 }
@@ -79,6 +80,9 @@ pub async fn guardian(
     });
     loop {
         match ctx.recv().await {
+            ActoInput::Message(Input::Refresh) => {
+                snd_ref.send(sender::MdnsMsg::Refresh);
+            }
             ActoInput::Message(Input::Interfaces(update)) => {
                 interfaces.send(update);
             }
@@ -143,6 +147,7 @@ async fn manage_interfaces(
                     &mut receivers,
                     &mut retired,
                 );
+                sender.send(sender::MdnsMsg::Refresh);
             }
         }
     }

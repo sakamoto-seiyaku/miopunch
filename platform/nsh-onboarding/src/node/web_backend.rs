@@ -25,15 +25,22 @@ async fn resolve(promise: js_sys::Promise) -> Result<JsValue, String> {
 fn project(mut web: Value) -> Snapshot {
     let status = web["status"].take();
     let label = status["stage"].as_str().unwrap_or_default();
+    let attempt = &status["admission_attempt"];
     let stage = match label {
         _ if status["running"] != true => Stage::Down,
+        "Removed" => Stage::Removed,
         _ if status["network"].is_null() => Stage::New,
         "AwaitingRecoverySave" => Stage::Recovery,
         "GuestPending" => Stage::Contacting,
-        "AwaitingApproval" | "PendingMaterials" => Stage::AwaitingApproval,
+        "PendingMaterials" => Stage::Saving,
+        "AwaitingApproval" => match attempt["progress"].as_str() {
+            Some("Rejected") => Stage::Rejected,
+            Some("Authorized" | "Complete") => Stage::Saving,
+            Some("Delivered") => Stage::AwaitingApproval,
+            _ => Stage::Contacting,
+        },
         "Rejected" => Stage::Rejected,
         "Complete" | "GuestActive" => Stage::Ready,
-        "Removed" => Stage::Removed,
         "GuestExpired" | "GuestEnded" => Stage::GuestEnded,
         _ => Stage::Unavailable,
     };
@@ -75,11 +82,28 @@ fn project(mut web: Value) -> Snapshot {
         .collect();
     web["id"] = status["id"].clone();
     web["network"] = status["network"].clone();
+    web["request_id"] = attempt["request_id"].clone();
     web["exported"] = status["recovery_exported"].clone();
     if guest_mode || stage != Stage::Ready {
         web["desktop"] = Value::Null;
     }
+    let mut files = web["files"].take();
+    let tasks = match files["tasks"].take() {
+        Value::Array(items) => items.into_iter().map(Arc::new).collect(),
+        _ => Vec::new(),
+    };
+    let output = web
+        .get_mut("terminal")
+        .and_then(|terminal| terminal.get_mut("output"))
+        .map(Value::take);
     Snapshot {
+        web_tasks: tasks,
+        web_receiving: files["enabled"] == true,
+        terminal_output: output
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
         stage,
         administrator: devices.iter().any(|d| d.own && d.administrator),
         holds_genesis: web["device_operations"]["holds_genesis"] == true,
@@ -87,8 +111,12 @@ fn project(mut web: Value) -> Snapshot {
         requests,
         devices,
         display_name: status["display_name"].as_str().map(str::to_owned),
-        message: web["message"].as_str().unwrap_or_default().into(),
-        web,
+        message: web["message"].take().as_str().unwrap_or_default().into(),
+        web_forward: Arc::new(web["forward"].take()),
+        web: {
+            web["replaced"] = Value::Null;
+            Arc::new(web)
+        },
         ..Snapshot::default()
     }
 }
@@ -139,4 +167,63 @@ impl local::LocalHost for Browser {
 
 pub fn worker() -> &'static Worker {
     local::install(Browser, Snapshot::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_durable_evidence_advances_the_current_request() {
+        for (label, progress, expected) in [
+            ("AwaitingApproval", "Created", Stage::Contacting),
+            ("AwaitingApproval", "Delivered", Stage::AwaitingApproval),
+            ("AwaitingApproval", "Authorized", Stage::Saving),
+            ("PendingMaterials", "Authorized", Stage::Saving),
+            ("Complete", "Complete", Stage::Ready),
+            ("Rejected", "Rejected", Stage::Rejected),
+            ("Removed", "Complete", Stage::Removed),
+        ] {
+            let id = "ab".repeat(16);
+            let snapshot = project(json!({
+                "status": {
+                    "running": true, "network": "root", "stage": label,
+                    "admission_attempt": {"progress": progress, "request_id": id},
+                    "secret_saved": progress == "Complete", "recovery_saved": false
+                },
+                "message": "离线或暂时无法连接"
+            }));
+            assert_eq!(snapshot.stage, expected);
+            assert_eq!(snapshot.web["request_id"], id);
+            assert!(!snapshot.guest_mode);
+        }
+    }
+
+    #[test]
+    fn terminal_frames_do_not_invalidate_routes_or_transfer_rows() {
+        let frame = |output: &str| {
+            project(json!({
+                "status": {"running": true, "network": "root", "stage": "Complete"},
+                "terminal": {"peer":"p", "workspace":"w", "output":output},
+                "files": {"enabled":true, "tasks":[{"id":"f", "state":"paused"}]}
+            }))
+        };
+        let before = frame("a");
+        let after = frame("ab");
+        assert_ne!(before.terminal_output, after.terminal_output);
+        assert_eq!(before.web, after.web);
+        assert_eq!(before.web_tasks, after.web_tasks);
+        assert_eq!(after.web_tasks[0]["id"], "f");
+        assert!(after.web_receiving);
+    }
+
+    #[test]
+    fn guest_contact_has_no_ordinary_application() {
+        let snapshot = project(json!({"status": {
+            "running": true, "network": "root", "stage": "GuestPending", "admission_attempt": null
+        }}));
+        assert_eq!(snapshot.stage, Stage::Contacting);
+        assert!(snapshot.guest_mode);
+        assert!(snapshot.web["request_id"].is_null());
+    }
 }

@@ -1,6 +1,27 @@
 // One origin owns one node identity. A page holds the Web Lock for its lifetime;
 // browser reclamation releases it. Other pages fail promptly rather than opening
 // competing endpoints under the same key. No storage or keys go to the server.
+// The export destination is fixed by the packaged page, never supplied by
+// a command. Terminate on page retirement, failure and successful completion.
+export async function encryptRecovery(seed, genesis, passphrase) {
+  const url = new URL('./miocube_recovery_worker.js', location.href);
+  if (url.origin !== location.origin) throw new Error('invalid worker origin');
+  const worker = new Worker(url, {type: 'module'});
+  const abort = new AbortController();
+  try {
+    return await new Promise((resolve, reject) => {
+      const fail = () => reject(new Error('recovery export failed'));
+      window.addEventListener('pagehide', fail, {once: true, signal: abort.signal});
+      worker.onerror = worker.onmessageerror = fail;
+      worker.onmessage = ({data}) => typeof data === 'string' && data ? resolve(data) : fail();
+      worker.postMessage({seed, genesis, passphrase}, [seed.buffer]);
+    });
+  } finally {
+    abort.abort();
+    worker.terminate();
+  }
+}
+
 const leases = new Map();
 let nextLease = 1;
 
@@ -28,7 +49,10 @@ function releaseLease(token) {
     lease.releasing = true;
     // A dropped Rust future cannot cancel an IndexedDB transaction. The next
     // owner must open only after any save already started by this lease settles.
-    Promise.allSettled(lease.saves).then(lease.release);
+    Promise.allSettled(lease.saves).then(async () => {
+      try { (await lease.db)?.close(); } catch { /* open failed */ }
+      finally { lease.release(); }
+    });
   }
   return lease.closed;
 }
@@ -42,17 +66,22 @@ export async function releaseNodeAndWait(token) {
   await releaseLease(token);
 }
 
-function database() {
-  return new Promise((resolve, reject) => {
+function database(lease) {
+  return lease.db ??= new Promise((resolve, reject) => {
     const request = indexedDB.open('miocube-browser-network', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('node');
     request.onerror = () => reject(new Error('browser storage unavailable'));
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
     request.onblocked = () => reject(new Error('browser storage blocked by another page'));
   });
 }
 
 const replicaBase = 'replica-base';
+const replicaMetadata = 'replica-metadata';
 const replicaRecord = 'replica-record';
 const replicaPrefix = '{"miocube_replica_history":1,';
 const allReplicaRecords = () => IDBKeyRange.bound([replicaRecord, 0], [replicaRecord, Number.MAX_SAFE_INTEGER]);
@@ -73,23 +102,23 @@ function expectedVersion(lease, expected) {
 export async function readNode(token, key = 'state') {
   const lease = leases.get(token);
   if (!lease) throw new Error('identity lease ended');
-  const db = await database();
+  const db = await database(lease);
   return new Promise((resolve, reject) => {
     const transaction = db.transaction('node', 'readonly');
     const store = transaction.objectStore('node');
     const request = store.get(key);
-    let head, base, records;
+    let head, base, records, metadata;
     request.onsuccess = () => {
       if (key !== 'state' || request.result === lease.snapshot?.version && lease.snapshot?.raw !== undefined) return;
       try { head = replicaHead(request.result); }
       catch { transaction.abort(); return; }
       if (head) {
         base = store.get(replicaBase);
+        if (head.metadata) metadata = store.get(replicaMetadata);
         if (head.count) records = store.getAll(IDBKeyRange.bound([replicaRecord, 0], [replicaRecord, head.count], false, true));
       }
     };
     transaction.oncomplete = () => {
-      db.close();
       try {
         const version = request.result ?? null;
         if (key !== 'state') { resolve(version); return; }
@@ -100,7 +129,8 @@ export async function readNode(token, key = 'state') {
           if (typeof base.result !== 'string' || appended.length !== head.count) throw new Error('browser replica history corrupt');
           // Rust's existing serde decoder reconstructs the complete node once
           // when reopening, preserving its exact integer and record formats.
-          raw = { version, base: base.result, records: JSON.stringify(appended), pending: head.pending };
+          if (metadata && typeof metadata.result !== 'string') throw new Error('browser metadata missing');
+          raw = { version, base: base.result, metadata: metadata?.result, records: JSON.stringify(appended), pending: head.pending };
           lease.snapshot = { version, raw: undefined };
           resolve(raw);
           return;
@@ -109,7 +139,7 @@ export async function readNode(token, key = 'state') {
         resolve(raw);
       } catch (error) { reject(error); }
     };
-    transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser storage read failed')); };
+    transaction.onabort = transaction.onerror = () => { reject(new Error('browser storage read failed')); };
   });
 }
 
@@ -127,12 +157,12 @@ export function cacheNode(token, version, raw) {
 export async function checkNode(token, expected) {
   const lease = leases.get(token);
   if (!lease || lease.releasing) throw new Error('identity lease ended');
-  const db = await database();
+  const db = await database(lease);
   return new Promise((resolve, reject) => {
     const transaction = db.transaction('node', 'readonly');
     const request = transaction.objectStore('node').get('state');
-    transaction.oncomplete = () => { db.close(); resolve((request.result ?? null) === expectedVersion(lease, expected)); };
-    transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser storage read failed')); };
+    transaction.oncomplete = () => { resolve((request.result ?? null) === expectedVersion(lease, expected)); };
+    transaction.onabort = transaction.onerror = () => { reject(new Error('browser storage read failed')); };
   });
 }
 
@@ -154,59 +184,95 @@ export async function readAdmissionReceipts(token) {
 }
 
 export function settleAdmissionReceipt(token, wire) {
-  return trackSave(token, () => writeNode(store => {
+  return trackSave(token, () => writeNode(leases.get(token), store => {
     updateReceipts(store, receipts => { delete receipts[wire]; });
   }));
 }
 
-const fileTasksKey = scope => ['file-tasks-v1', scope];
+// Keep the legacy prefix and singleton dictionary shape for diagnostics.
+// A scope's old dictionary is split atomically on its first open.
+const fileKey = (scope, id) => ['file-tasks-v1', scope, id];
+const indexKey = scope => ['file-visible', scope];
+const fileIndex = row => ({ saved: row?.saved === true, updated: row?.updated ?? 0 });
 
 export async function readFileTasks(token, scope) {
-  const tasks = await readNode(token, fileTasksKey(scope));
-  return Object.values(tasks ?? {}).sort((a, b) => Number(!!b?.saved) - Number(!!a?.saved)
-    || (a?.updated ?? 0) - (b?.updated ?? 0));
+  const lease = leases.get(token);
+  let tasks;
+  await trackSave(token, () => writeNode(lease, store => {
+    const key = ['file-tasks-v1', scope];
+    const legacy = store.get(key);
+    legacy.onsuccess = () => {
+      if (legacy.result) {
+        const visible = {};
+        for (const [id, row] of Object.entries(legacy.result)) {
+          store.add({ [id]: row }, fileKey(scope, id));
+          if (!row?.cleared) visible[id] = fileIndex(row);
+        }
+        store.put(visible, indexKey(scope));
+        store.delete(key);
+      }
+      tasks = store.getAll(IDBKeyRange.bound(key, fileKey(scope, []), true));
+    };
+  }));
+  return tasks.result.flatMap(set => Object.values(set))
+    .sort((a, b) => Number(!!b?.saved) - Number(!!a?.saved) || (a?.updated ?? 0) - (b?.updated ?? 0));
 }
 
 export async function readFileTask(token, scope, id) {
-  const tasks = await readNode(token, fileTasksKey(scope));
-  return tasks && Object.hasOwn(tasks, id) ? tasks[id] : null;
+  const entry = await readNode(token, fileKey(scope, id));
+  return entry && Object.hasOwn(entry, id) ? entry[id] : null;
 }
 
-function updateFileTasks(token, scope, edit) {
-  const key = fileTasksKey(scope);
+// IDB orders overlapping readwrite transactions. A per-row tail additionally
+// fences a dropped Rust waiter against a subsequent cancel or replacement.
+function editFileTask(token, scope, id, edit) {
+  const lease = leases.get(token);
   return trackSave(token, () => {
-    const lease = leases.get(token);
-    // Rust can cancel a storage future, not the transaction it started.
-    // Serialize writes so a later cancel's removal cannot precede that save.
-    lease.fileWrites = (lease.fileWrites ?? Promise.resolve()).catch(() => {}).then(() => writeNode(store => {
-      const request = store.get(key);
+    const tails = lease.fileWrites ??= new Map();
+    const key = JSON.stringify([scope, id]);
+    const previous = tails.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(() => writeNode(lease, store => {
+      const request = store.get(indexKey(scope));
       request.onsuccess = () => {
-        const tasks = request.result ?? {};
-        try { edit(tasks); }
-        catch { store.transaction.abort(); return; }
-        store.put(tasks, key);
+        const visible = request.result ?? {};
+        try {
+          edit(store, visible);
+          store.put(visible, indexKey(scope));
+        } catch { store.transaction.abort(); }
       };
-    }));
-    return lease.fileWrites;
+    })).finally(() => { if (tails.get(key) === next) tails.delete(key); });
+    tails.set(key, next);
+    return next;
   });
 }
 
 export function saveFileTask(token, scope, id, record, handle, saved, cleared, limit) {
-  return updateFileTasks(token, scope, tasks => {
-    const visible = Object.keys(tasks).filter(key => !tasks[key].cleared);
-    if (!(id in tasks) && !cleared && visible.length >= limit) {
-      const oldest = visible.filter(key => tasks[key].saved)
-        .reduce((oldest, key) => !oldest || tasks[key].updated < tasks[oldest].updated ? key : oldest, null);
+  return editFileTask(token, scope, id, (store, visible) => {
+    const keys = Object.keys(visible);
+    if (!Object.hasOwn(visible, id) && !cleared && keys.length >= limit) {
+      const oldest = keys.filter(key => visible[key].saved)
+        .reduce((a, b) => !a || visible[b].updated < visible[a].updated ? b : a, null);
       if (!oldest) throw new Error('file task history full');
-      delete tasks[oldest];
+      delete visible[oldest];
+      store.delete(fileKey(scope, oldest));
     }
-    tasks[id] = { record, handle, saved, cleared, updated: Date.now() };
+    const row = { record, handle, saved, cleared, updated: Date.now() };
+    if (cleared) delete visible[id];
+    else visible[id] = fileIndex(row);
+    store.put({ [id]: row }, fileKey(scope, id));
   });
 }
 
 export function removeFileTask(token, scope, id, onlyCleared) {
-  return updateFileTasks(token, scope, tasks => {
-    if (!onlyCleared || tasks[id]?.cleared) delete tasks[id];
+  return editFileTask(token, scope, id, (store, visible) => {
+    const key = fileKey(scope, id);
+    if (onlyCleared) {
+      const request = store.get(key);
+      request.onsuccess = () => { if (request.result?.[id]?.cleared) store.delete(key); };
+    } else {
+      delete visible[id];
+      store.delete(key);
+    }
   });
 }
 
@@ -221,13 +287,14 @@ function updateReceipts(store, update) {
 
 export function saveNode(token, previous, next, receipt) {
   const lease = leases.get(token);
-  return trackSave(token, () => writeNode(store => {
+  return trackSave(token, () => writeNode(leases.get(token), store => {
     const request = store.get('state');
     request.onsuccess = () => {
       if ((request.result ?? null) !== expectedVersion(lease, previous)) { store.transaction.abort(); return; }
       store.put(next, 'state');
       if (replicaHead(request.result)) {
         store.delete(replicaBase);
+        store.delete(replicaMetadata);
         store.delete(allReplicaRecords());
       }
       if (receipt) {
@@ -241,30 +308,43 @@ export function saveNode(token, previous, next, receipt) {
 // The baseline snapshot remains immutable while Replica writes only newly
 // applied originals and its bounded unresolved set. The head is the CAS token;
 // its count references ordered record keys without a growing list of IDs.
-export function saveReplica(token, previous, added, pending) {
+export function saveReplica(token, previous, added, pending, metadata) {
   const lease = leases.get(token);
   let next;
-  return trackSave(token, () => writeNode(store => {
+  return trackSave(token, () => writeNode(lease, store => {
     const request = store.get('state');
     request.onsuccess = () => {
       if ((request.result ?? null) !== expectedVersion(lease, previous)) { store.transaction.abort(); return; }
       const head = replicaHead(request.result);
-      if (!head) store.put(request.result, replicaBase);
+      if (metadata !== undefined && !head?.metadata) {
+        // Retain only the encoded original tuples, never superseded credentials.
+        const split = raw => {
+          const { records } = JSON.parse(raw);
+          if (!Array.isArray(records)) throw new Error('missing originals');
+          store.put(JSON.stringify(records), replicaBase);
+        };
+        if (head) {
+          const base = store.get(replicaBase);
+          base.onsuccess = () => split(base.result);
+        } else split(request.result);
+      } else if (!head) store.put(request.result, replicaBase);
       const additions = JSON.parse(added);
       let count = head?.count ?? 0;
       for (const record of additions) store.put(record, [replicaRecord, count++]);
-      next = JSON.stringify({ miocube_replica_history: 1, count, pending, revision: crypto.randomUUID() });
+      if (metadata !== undefined) store.put(metadata, replicaMetadata);
+      next = JSON.stringify({ miocube_replica_history: 1, count, pending,
+        metadata: metadata !== undefined || !!head?.metadata, revision: crypto.randomUUID() });
       store.put(next, 'state');
     };
   }, () => { lease.snapshot = null; })).then(() => next);
 }
 
-async function writeNode(write, complete = () => {}) {
-  const db = await database();
+async function writeNode(lease, write, complete = () => {}) {
+  const db = await database(lease);
   return new Promise((resolve, reject) => {
     const transaction = db.transaction('node', 'readwrite', { durability: 'strict' });
     write(transaction.objectStore('node'));
-    transaction.oncomplete = () => { db.close(); complete(); resolve(); };
-    transaction.onabort = transaction.onerror = () => { db.close(); reject(new Error('browser material commit failed or storage changed')); };
+    transaction.oncomplete = () => { complete(); resolve(); };
+    transaction.onabort = transaction.onerror = () => { reject(new Error('browser material commit failed or storage changed')); };
   });
 }

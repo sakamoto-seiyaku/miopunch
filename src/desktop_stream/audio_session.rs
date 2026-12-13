@@ -438,11 +438,12 @@ pub(super) struct AudioRenderHandoff {
     reset: Option<(ViewerAudioEvent, Instant)>,
     host_state: Option<(ViewerAudioEvent, Instant)>,
     frames: VecDeque<(ViewerAudioEvent, Instant)>,
+    dropped: bool,
 }
 
 #[cfg(any(windows, test))]
 impl AudioRenderHandoff {
-    const FRAME_CAPACITY: usize = 64;
+    const FRAME_CAPACITY: usize = 8;
 
     pub(super) fn new(epoch: u64) -> Self {
         Self {
@@ -450,6 +451,7 @@ impl AudioRenderHandoff {
             reset: None,
             host_state: None,
             frames: VecDeque::with_capacity(Self::FRAME_CAPACITY),
+            dropped: false,
         }
     }
 
@@ -459,6 +461,7 @@ impl AudioRenderHandoff {
                 if audio_epoch > self.epoch {
                     self.epoch = audio_epoch;
                     self.frames.clear();
+                    self.dropped = false;
                     self.reset = Some((event, arrived_at));
                 }
             }
@@ -468,6 +471,7 @@ impl AudioRenderHandoff {
             ViewerAudioEvent::Frame { audio_epoch, .. } => {
                 if audio_epoch == self.epoch {
                     if self.frames.len() == Self::FRAME_CAPACITY {
+                        self.dropped = true;
                         self.frames.pop_front();
                     }
                     self.frames.push_back((event, arrived_at));
@@ -483,6 +487,19 @@ impl AudioRenderHandoff {
     pub(super) fn drain_into(&mut self, batch: &mut Vec<(ViewerAudioEvent, Instant)>) {
         batch.extend(self.reset.take());
         batch.extend(self.host_state.take());
+        let now = Instant::now();
+        while self.frames.front().is_some_and(|(_, at)| {
+            now.saturating_duration_since(*at) >= DEFAULT_AUDIO_BACKLOG_BUDGET
+        }) {
+            self.frames.pop_front();
+            self.dropped = true;
+        }
+        if self.dropped
+            && let Some((ViewerAudioEvent::Frame { frame, .. }, _)) = self.frames.front_mut()
+        {
+            frame.flags |= AUDIO_FLAG_DISCONTINUITY;
+            self.dropped = false;
+        }
         batch.extend(self.frames.drain(..));
     }
 }
@@ -784,6 +801,13 @@ struct AudioSenderWorker {
 }
 
 impl AudioSenderWorker {
+    fn eligible(&self) -> bool {
+        self.ready
+            && self.enabled
+            && self.host_state.active()
+            && self.settings_rx.borrow().audio_enabled
+    }
+
     async fn wait_backlog(signal: &BacklogSignal) {
         loop {
             if signal.take() {
@@ -832,7 +856,7 @@ impl AudioSenderWorker {
                     self.handle_command(cmd).await;
                 }
                 _ = Self::wait_backlog(&self.backlog_signal), if self.ready => {
-                    if self.enabled && self.host_state != AudioHostState::Unavailable {
+                    if self.eligible() {
                         let _ = self
                             .reset_epoch_and_discard_queued(
                                 AudioResetReason::SendBacklog,
@@ -885,7 +909,15 @@ impl AudioSenderWorker {
                     AudioResetReason::ViewerResumed => AUDIO_RESET_DISABLED,
                     AudioResetReason::DeviceChanged => AUDIO_RESET_DEVICE_CHANGED,
                 };
-                let res = self.reset_epoch_and_discard_queued(reason, code).await;
+                let res = async {
+                    let before = self.audio_epoch;
+                    self.sync_settings().await?;
+                    if self.audio_epoch != before {
+                        return Ok(self.audio_epoch);
+                    }
+                    self.reset_epoch_and_discard_queued(reason, code).await
+                }
+                .await;
                 let _ = reply.send(res);
             }
             SenderCommand::SetBacklogBudget(budget) => {
@@ -907,6 +939,7 @@ impl AudioSenderWorker {
             if let Some(mut writer) = self.writer.take() {
                 writer.reset(AUDIO_RESET_DISABLED);
             }
+            self.backlog_signal.take();
             let _ = self.queue.drain_with(AudioSendOutcome::Paused);
             if self.ready {
                 let _ = self
@@ -927,7 +960,7 @@ impl AudioSenderWorker {
             *self.host_status.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((self.host_state, self.host_muted));
             if self.ready {
-                if self.host_state != AudioHostState::Unavailable {
+                if self.eligible() {
                     let _ = self
                         .reset_epoch_and_discard_queued(
                             AudioResetReason::ViewerResumed,
@@ -955,6 +988,7 @@ impl AudioSenderWorker {
         state: AudioHostState,
         host_muted: bool,
     ) -> io::Result<()> {
+        let before = self.audio_epoch;
         let prev = self.host_state;
         self.host_state = state;
         self.host_muted = host_muted;
@@ -972,7 +1006,10 @@ impl AudioSenderWorker {
             },
             host_muted,
         ));
-        if state == AudioHostState::Unavailable {
+        if !state.active() {
+            // The receiver retires even an unused epoch on Unavailable.
+            self.needs_discontinuity = false;
+            self.backlog_signal.take();
             if let Some(mut writer) = self.writer.take() {
                 writer.reset(AUDIO_RESET_DEVICE_CHANGED);
             }
@@ -1003,10 +1040,8 @@ impl AudioSenderWorker {
                 }
             }
         }
-        if prev == AudioHostState::Unavailable
-            && state != AudioHostState::Unavailable
-            && self.enabled
-        {
+        self.sync_settings().await?;
+        if !prev.active() && self.eligible() && self.audio_epoch == before {
             let _ = self
                 .reset_epoch_and_discard_queued(
                     AudioResetReason::DeviceChanged,
@@ -1038,11 +1073,27 @@ impl AudioSenderWorker {
         reason: AudioResetReason,
         code: u32,
     ) -> io::Result<u64> {
+        let unopened = self.writer.is_none();
         if let Some(mut old) = self.writer.take() {
             old.reset(code);
         }
         let _ = self.backlog_signal.take();
-        self.audio_epoch = self.audio_epoch.saturating_add(1).max(1);
+        if !self.eligible() {
+            self.queue.drain_with(AudioSendOutcome::Paused);
+            return Ok(self.audio_epoch);
+        }
+        // A recovery/resume already advertised an unused replacement. A device
+        // change before its first packet invalidates samples, not the epoch.
+        if reason == AudioResetReason::DeviceChanged && self.needs_discontinuity && unopened {
+            self.queue.drain_with(AudioSendOutcome::ResetBacklog {
+                new_epoch: self.audio_epoch,
+            });
+            return Ok(self.audio_epoch);
+        }
+        self.audio_epoch = self
+            .audio_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("audio epoch exhausted"))?;
         self.shared
             .audio_epoch
             .store(self.audio_epoch, Ordering::Release);
@@ -1093,7 +1144,7 @@ impl AudioSenderWorker {
             send_reply(reply, Err(err));
             return;
         }
-        if !self.enabled || self.host_state == AudioHostState::Unavailable {
+        if !self.eligible() {
             let _ = self.queue.drain_with(AudioSendOutcome::Paused);
             send_reply(reply, Ok(AudioSendOutcome::Paused));
             return;
@@ -1447,9 +1498,8 @@ impl AudioStreamSender {
         rx.await.unwrap_or(Ok(()))
     }
 
-    /// Resets the current audio stream (`RESET_STREAM`), discards queued stale
-    /// frames, increments `audio_epoch`, and notifies the viewer via
-    /// `HostControl::AudioReset` on the control stream. Never touches video.
+    /// Discard stale capture work. Only an active track announces a replacement
+    /// on the control stream; otherwise the returned wire epoch is unchanged.
     pub async fn reset_epoch(&mut self, reason: AudioResetReason) -> io::Result<u64> {
         let (tx, rx) = oneshot::channel();
         if self
@@ -1475,11 +1525,35 @@ impl AudioStreamSender {
             let _ = tx.send(Ok(AudioSendOutcome::Cancelled));
             return Ok(rx);
         }
+        if !self.is_enabled() || !self.host_state().active() {
+            let _ = tx.send(Ok(AudioSendOutcome::Paused));
+            return Ok(rx);
+        }
+        self.queue_validated(frame, enqueued_at, Some(tx));
+        Ok(rx)
+    }
+
+    /// Queue a frame without waiting for a send receipt. The backlog budget
+    /// starts at `enqueued_at`; inactive or cancelled tracks discard valid frames.
+    pub fn enqueue_realtime_at(&self, frame: AudioFrame, enqueued_at: Instant) -> io::Result<()> {
+        frame.validate()?;
+        if !self.cancel.is_cancelled() && self.is_enabled() && self.host_state().active() {
+            self.queue_validated(frame, enqueued_at, None);
+        }
+        Ok(())
+    }
+
+    fn queue_validated(
+        &self,
+        frame: AudioFrame,
+        enqueued_at: Instant,
+        reply: Option<oneshot::Sender<io::Result<AudioSendOutcome>>>,
+    ) {
         if let Some(evicted) = self.queue.push(
             QueuedAudioFrame {
                 frame,
                 enqueued_at,
-                reply: Some(tx),
+                reply,
             },
             &self.backlog_signal,
         ) {
@@ -1492,7 +1566,6 @@ impl AudioStreamSender {
                 }));
             }
         }
-        Ok(rx)
     }
 
     /// Enqueues a validated `AudioFrame` stamped with `Instant::now()`.
@@ -1933,7 +2006,18 @@ impl AudioTelemetryBridge {
         jitter: &mut AdaptiveJitterBuffer,
         arrival_us: u64,
         status: Option<&PlaybackStatus>,
-        mut decode_opus: impl FnMut(&[u8]) -> Option<Vec<f32>>,
+        decode_opus: impl FnMut(&[u8]) -> Option<Vec<f32>>,
+    ) {
+        self.ingest_pcm(event, jitter, arrival_us, status, decode_opus);
+    }
+
+    pub(super) fn ingest_pcm<T: AsRef<[f32]>>(
+        &mut self,
+        event: &ViewerAudioEvent,
+        jitter: &mut AdaptiveJitterBuffer,
+        arrival_us: u64,
+        status: Option<&PlaybackStatus>,
+        decode_opus: impl FnOnce(&[u8]) -> Option<T>,
     ) {
         match event {
             ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
@@ -1969,7 +2053,12 @@ impl AudioTelemetryBridge {
                     self.record_payload_bytes_at(now, frame.payload.len());
                     if let Some(pcm) = decode_opus(&frame.payload) {
                         let unwrapped_seq = self.seq_unwrapper.unwrap(*audio_epoch, frame.seq);
-                        jitter.push_audio_in_epoch(*audio_epoch, unwrapped_seq, &pcm, arrival_us);
+                        jitter.push_audio_in_epoch(
+                            *audio_epoch,
+                            unwrapped_seq,
+                            pcm.as_ref(),
+                            arrival_us,
+                        );
                     }
                 }
                 if let Some(status) = status {
@@ -2039,7 +2128,13 @@ mod tests {
             )
         );
         for (item, seq) in batch[2..].iter().zip(3..capacity + 3) {
-            assert_eq!(*item, (render_frame(2, seq), at(100 + u64::from(seq))));
+            let mut expected = render_frame(2, seq);
+            if seq == 3
+                && let ViewerAudioEvent::Frame { frame, .. } = &mut expected
+            {
+                frame.flags |= AUDIO_FLAG_DISCONTINUITY;
+            }
+            assert_eq!(*item, (expected, at(100 + u64::from(seq))));
         }
         assert!(handoff.is_empty());
     }

@@ -586,12 +586,28 @@ impl AdmissionGate {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn member_contact_peers(&self) -> Vec<EndpointId> {
+        self.contact_snapshot()
+    }
+
+    /// Reuse a sorted view until membership, lifecycle or credential changes.
+    /// This is scheduling data only; actual attempts recheck live admission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn member_contact_snapshot(
+        &self,
+        previous: Option<u64>,
+    ) -> Option<(u64, BTreeSet<EndpointId>)> {
+        let revision = self.path_revision.load(Ordering::Acquire);
+        (previous != Some(revision)).then(|| (revision, self.contact_snapshot()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn contact_snapshot<T: FromIterator<EndpointId> + Default>(&self) -> T {
         let state = self.state.lock().expect("admission policy lock");
         if state.policy.secret.is_none()
             || !state.policy.members.contains(&state.policy.local_id)
             || state.policy.removed.contains(&state.policy.local_id)
         {
-            return Vec::new();
+            return T::default();
         }
         state
             .policy
@@ -687,9 +703,22 @@ impl AdmissionGate {
         &self,
         connection: &(impl AuthenticatedControl + ?Sized),
     ) -> Option<LearningScope> {
+        self.learning_scope(connection, false)
+    }
+
+    pub(crate) fn member_learning_scope(&self, connection: &Connection) -> Option<LearningScope> {
+        self.learning_scope(connection, true)
+    }
+
+    fn learning_scope(
+        &self,
+        connection: &(impl AuthenticatedControl + ?Sized),
+        member_only: bool,
+    ) -> Option<LearningScope> {
         let state = self.state.lock().expect("admission policy lock");
         let session = state.sessions.get(&connection.stable_id())?;
         if session.peer != *connection.remote_id().as_bytes()
+            || (member_only && session.scope != ProtocolScope::Member)
             || !matches!(
                 session.scope,
                 ProtocolScope::Bootstrap | ProtocolScope::Member

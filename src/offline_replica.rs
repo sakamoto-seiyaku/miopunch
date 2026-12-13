@@ -59,16 +59,21 @@ impl ReplicaStore for NativeReplicaStore<'_> {
         self.0.get_record(id).await
     }
 
+    async fn applied_page(
+        &self,
+        ids: &[Hash],
+    ) -> Result<Vec<Option<ManagementRecord>>, StoreError> {
+        self.0.applied_page(ids).await
+    }
+
     async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), StoreError> {
         self.0.ingest_replica(original).await?;
         self.0.apply_ready().await?;
-        self.0.publish_authorization();
         Ok(())
     }
 
     async fn settle(&mut self) -> Result<RetainedIds, StoreError> {
         self.0.apply_ready().await?;
-        self.0.publish_authorization();
         self.0.retained_ids().await
     }
 }
@@ -160,7 +165,16 @@ impl NativeNetwork {
         &mut self,
         connection: &(impl AuthenticatedControl + ?Sized),
     ) -> Result<ReplicaOutcome, ReplicaError> {
-        self.sync_replica_until(connection, None).await
+        self.sync_replica_until(connection, None, false).await
+    }
+
+    /// Use only when the admitted peer has negotiated RPL2.
+    pub async fn sync_replica_resuming(
+        &mut self,
+        connection: &(impl AuthenticatedControl + ?Sized),
+        deadline: Option<n0_future::time::Instant>,
+    ) -> Result<ReplicaOutcome, ReplicaError> {
+        self.sync_replica_until(connection, deadline, true).await
     }
 
     /// A fresh foreground exchange keeps the caller's already running clock.
@@ -169,13 +183,15 @@ impl NativeNetwork {
         connection: &(impl AuthenticatedControl + ?Sized),
         deadline: n0_future::time::Instant,
     ) -> Result<ReplicaOutcome, ReplicaError> {
-        self.sync_replica_until(connection, Some(deadline)).await
+        self.sync_replica_until(connection, Some(deadline), false)
+            .await
     }
 
     async fn sync_replica_until(
         &mut self,
         connection: &(impl AuthenticatedControl + ?Sized),
         deadline: Option<n0_future::time::Instant>,
+        resume: bool,
     ) -> Result<ReplicaOutcome, ReplicaError> {
         let remaining = deadline.map_or(TIMEOUT, |deadline| {
             TIMEOUT.min(deadline.saturating_duration_since(n0_future::time::Instant::now()))
@@ -188,17 +204,28 @@ impl NativeNetwork {
                 .open_control_exchange()
                 .await
                 .map_err(|_| ReplicaError::Transport)?;
-            receive_snapshot(
-                &exchange,
-                &mut NativeReplicaStore(&mut self.store),
-                ExchangeScope {
-                    source: connection.remote_id(),
-                    anchor: self.anchor,
-                    allowed: || replica_allowed(&self.gate, connection),
-                },
-                &mut ReplicaProgress::default(),
-            )
-            .await
+            let scope = ExchangeScope {
+                source: connection.remote_id(),
+                anchor: self.anchor,
+                allowed: || replica_allowed(&self.gate, connection),
+            };
+            let mut progress = ReplicaProgress::default();
+            let applied = resume
+                .then(|| self.store.authorization_arc())
+                .filter(|auth| !auth.headers().is_empty());
+            let mut store = NativeReplicaStore(&mut self.store);
+            if let Some(applied) = applied {
+                crate::replica_snapshot::receive_snapshot_resuming(
+                    &exchange,
+                    &mut store,
+                    scope,
+                    &mut progress,
+                    &applied,
+                )
+                .await
+            } else {
+                receive_snapshot(&exchange, &mut store, scope, &mut progress).await
+            }
             .map_err(ReplicaError::from)
         })
         .await
@@ -339,6 +366,15 @@ mod projection_tests {
         assert_eq!(reopened.anchor(), anchor);
         assert_eq!(reopened.tips(), vec![Hash::digest(records[4].header())]);
         let replica = NativeReplicaStore(&mut reopened);
+        let ids = [
+            Hash::digest(records[3].header()),
+            Hash::digest(b"missing"),
+            Hash::digest(records[0].header()),
+        ];
+        assert_eq!(
+            replica.applied_page(&ids).await.unwrap(),
+            vec![Some(records[3].clone()), None, Some(records[0].clone())]
+        );
         for record in records {
             let id = Hash::digest(record.header());
             assert_eq!(replica.applied_record(id).await.unwrap(), Some(record));

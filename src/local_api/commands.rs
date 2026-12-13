@@ -342,10 +342,13 @@ impl LocalApiServer {
                 allowed_peers,
             } => {
                 let (protocol, target) = parse_serve_target(target)?;
-                let candidates = peers(client).await?;
+                let snapshot = remote_members(client).await?;
+                let candidates = peer_candidates(&snapshot);
                 let mut allowed = BTreeSet::new();
                 for selector in allowed_peers {
-                    allowed.insert(key(resolve_peer(&candidates, selector)?)?);
+                    let id =
+                        crate::peer_selection::resolve_candidates(candidates.clone(), selector)?;
+                    allowed.insert(key(id)?);
                 }
                 add_serve_rule(client, protocol, target, label.as_deref(), allowed).await?;
                 Ok(Response::Ok)
@@ -414,6 +417,13 @@ impl LocalApiServer {
             }
             Request::AdminAction { action } => admin(client, action).await,
             Request::VirtualNetworkStatus
+            | Request::SubnetRoutes
+            | Request::SubnetConflicts { .. }
+            | Request::VirtualNetworkAclBy { .. }
+            | Request::SetVirtualIpRuleBy { .. }
+            | Request::SetSubnetRuleBy { .. }
+            | Request::WithdrawSubnetRouteBy { .. }
+            | Request::ApproveSubnetRouteBy { .. }
             | Request::VirtualNetworkAcl { .. }
             | Request::SetVirtualNetworkEnabled { .. }
             | Request::ClaimVirtualIp { .. }
@@ -633,10 +643,7 @@ pub(super) fn endpoint(id: NodeId) -> ApiResult<EndpointId> {
 }
 
 async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
-    let snapshot = client
-        .membership_view(ViewScope::Members)
-        .await
-        .map_err(failed("could not read members"))?;
+    let snapshot = remote_members(client).await?;
     let links = client.member_links().await;
     let online: BTreeSet<_> = links
         .peers
@@ -674,51 +681,38 @@ async fn peers(client: &NativeClient) -> ApiResult<Vec<LocalApiPeerDto>> {
         .collect())
 }
 
-pub(super) async fn resolve(client: &NativeClient, selector: &str) -> ApiResult<NodeId> {
-    resolve_peer(&peers(client).await?, selector)
+async fn remote_members(
+    client: &NativeClient,
+) -> ApiResult<crate::native_client::NativeMembershipSnapshot> {
+    client
+        .membership_view(ViewScope::Members)
+        .await
+        .map_err(failed("could not read members"))
 }
 
-pub(super) fn resolve_peer(peers: &[LocalApiPeerDto], selector: &str) -> ApiResult<NodeId> {
-    let selector = selector.trim();
-    if selector.is_empty() {
-        return Err(invalid("peer must not be empty"));
-    }
-    if let Ok(exact) = selector.to_ascii_lowercase().parse::<NodeId>()
-        && peers.iter().any(|peer| peer.node_id == exact)
-    {
-        return Ok(exact);
-    }
-    let id_prefix = selector.to_ascii_lowercase();
-    let matching_ids = peers.iter().filter(|peer| {
-        peer.node_id.to_string().starts_with(&id_prefix)
-            || endpoint(peer.node_id)
-                .is_ok_and(|id| id.to_string().to_ascii_lowercase().starts_with(&id_prefix))
-    });
-    let alias_prefix = selector.to_lowercase();
-    let matching_aliases = peers.iter().filter(|peer| {
-        peer.alias
-            .as_ref()
-            .is_some_and(|alias| alias.to_lowercase().starts_with(&alias_prefix))
-    });
-    let ids: BTreeSet<_> = matching_ids
-        .chain(matching_aliases)
-        .map(|peer| peer.node_id)
-        .collect();
-    match ids.len() {
-        0 => Err(error(Code::PeerNotFound, "no peer matches the selector")),
-        1 => Ok(*ids.first().expect("one matching peer")),
-        _ => Err(error(
-            Code::AmbiguousPeer,
-            format!(
-                "ambiguous peer; candidates: {}",
-                ids.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )),
-    }
+fn peer_candidates(
+    snapshot: &crate::native_client::NativeMembershipSnapshot,
+) -> impl Iterator<Item = (NodeId, Option<&str>)> + Clone {
+    snapshot
+        .view
+        .members
+        .iter()
+        .filter(|member| !member.current)
+        .map(|member| {
+            (
+                NodeId::from_bytes(*member.id.as_bytes()),
+                member.display_name.as_deref(),
+            )
+        })
 }
+
+pub(super) async fn resolve(client: &NativeClient, selector: &str) -> ApiResult<NodeId> {
+    let snapshot = remote_members(client).await?;
+    crate::peer_selection::resolve_candidates(peer_candidates(&snapshot), selector)
+}
+
+#[cfg(test)]
+pub(super) use crate::peer_selection::resolve_peer;
 
 fn parse_service(name: &str) -> ApiResult<Service> {
     ACL_SERVICES
@@ -748,8 +742,87 @@ async fn local_virtual_network(
 ) -> ApiResult {
     use UserControlRequest as User;
 
+    let runtime = client.runtime();
+    let network = &runtime.virtual_network;
+    let resolve = |selector: &LocalApiPeerSelector| {
+        client
+            .resolve_virtual_network_peer(selector)
+            .map_err(|code| {
+                error(
+                    code,
+                    "select a unique virtual network peer by signing-key ID",
+                )
+            })
+    };
+    let offer_id = |offer: &LocalApiOfferSelector, provider: &Option<LocalApiPeerSelector>| {
+        let provider = provider.as_ref().map(resolve).transpose()?;
+        client
+            .resolve_virtual_network_offer(offer, provider)
+            .map_err(|code| {
+                error(
+                    code,
+                    "select a unique route offer using offer:<digest> or --provider <PEER>",
+                )
+            })
+    };
     let request = match request {
         Request::VirtualNetworkStatus => User::VirtualNetworkStatus,
+        Request::SubnetRoutes => {
+            network
+                .reject_guest()
+                .map_err(|err| virtual_network_failure(err.into()))?;
+            return Ok(Response::SubnetRoutes {
+                routes: client
+                    .list_virtual_network_routes()
+                    .await
+                    .map_err(virtual_network_failure)?,
+            });
+        }
+        Request::SubnetConflicts { query } => User::SubnetConflicts {
+            query: query.clone(),
+        },
+        Request::VirtualNetworkAclBy { provider } => User::VirtualNetworkAcl {
+            provider: Some(resolve(provider)?),
+        },
+        Request::SetVirtualIpRuleBy {
+            provider,
+            peer,
+            selector,
+            effect,
+        } => User::SetVirtualIpRule {
+            provider: provider.as_ref().map(resolve).transpose()?,
+            peer: resolve(peer)?,
+            selector: selector.clone(),
+            effect: *effect,
+        },
+        Request::SetSubnetRuleBy {
+            provider,
+            route_id,
+            peer,
+            sub_prefix,
+            selector,
+            effect,
+        } => User::SetSubnetRule {
+            provider: provider.as_ref().map(resolve).transpose()?,
+            route_id: route_id.clone(),
+            peer: resolve(peer)?,
+            sub_prefix: sub_prefix.clone(),
+            selector: selector.clone(),
+            effect: *effect,
+        },
+        Request::WithdrawSubnetRouteBy { offer, provider } => User::WithdrawSubnetRoute {
+            offer_id: offer_id(offer, provider)?,
+        },
+        Request::ApproveSubnetRouteBy {
+            offer,
+            provider,
+            approve_as_backup_for,
+            priority,
+        } => User::ApproveSubnetRoute {
+            offer_id: offer_id(offer, provider)?,
+            approve_as_backup_for: approve_as_backup_for.clone(),
+            priority: *priority,
+        },
         Request::VirtualNetworkAcl { provider } => User::VirtualNetworkAcl {
             provider: *provider,
         },
@@ -845,6 +918,7 @@ async fn local_virtual_network(
     };
     Ok(match call_virtual_network(client, tier, request).await? {
         UserControlResponse::Ok => Response::Ok,
+        UserControlResponse::SubnetConflicts { page } => Response::SubnetConflicts { page },
         UserControlResponse::VirtualNetworkStatus { status } => {
             Response::VirtualNetworkStatus { status }
         }
@@ -895,6 +969,12 @@ pub(crate) async fn call_virtual_network(
         User::VirtualNetworkStatus => Ok(Reply::VirtualNetworkStatus {
             status: virtual_network_status_for_caller(client.virtual_network_status().await, tier),
         }),
+        User::SubnetConflicts { query } => {
+            let page = client.subnet_conflicts(&query).map_err(|code| {
+                error(code, "could not read route conflicts; refresh route status")
+            })?;
+            Ok(Reply::SubnetConflicts { page })
+        }
         User::VirtualNetworkAcl { provider } => {
             let provider = provider.map(virtual_network_key).transpose()?;
             let snapshot = client
@@ -1119,7 +1199,7 @@ fn virtual_network_failure(err: ClientError) -> Failure {
 }
 
 async fn acl_get(client: &NativeClient) -> ApiResult {
-    let acl = local_acl(client, true, cfg!(windows)).await?;
+    let acl = local_acl(client, true, false).await?;
     let services = acl
         .services
         .into_iter()
@@ -1165,7 +1245,7 @@ async fn set_service(
     }
 
     let snapshot = client
-        .local_service_snapshot(true, cfg!(windows))
+        .local_service_snapshot(true, false)
         .await
         .map_err(failed("could not read service status"))?;
     if snapshot
@@ -1423,11 +1503,12 @@ pub(super) async fn add_host_serve_rule(
     allowed_peers: &[NodeId],
 ) -> ApiResult<()> {
     let (protocol, address) = parse_serve_target(target)?;
-    let candidates = peers(client).await?;
+    let snapshot = remote_members(client).await?;
+    let candidates: BTreeSet<_> = peer_candidates(&snapshot).map(|(id, _)| id).collect();
     let allowed = allowed_peers
         .iter()
         .map(|id| {
-            if candidates.iter().any(|peer| peer.node_id == *id) {
+            if candidates.contains(id) {
                 key(*id)
             } else {
                 Err(error(Code::PeerNotFound, "peer is not a remote member"))
@@ -1539,7 +1620,7 @@ pub async fn read_host_features(
                 .await
                 .ok(),
             Some(remote_acl(access)),
-            guest_inventory(access, node_dir).await.ok(),
+            guest_inventory(client, access, node_dir).await.ok(),
         )
     } else {
         (None, None, None)
@@ -1564,17 +1645,72 @@ fn precode_note_path(node_dir: &Path, id: DigestId) -> PathBuf {
     node_dir.join(format!("precode-note-{id}.txt"))
 }
 
-async fn read_note(path: PathBuf) -> ApiResult<Option<String>> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(error(Code::Internal, "could not read the inventory note")),
+// Notes are immutable, create-only profile files. Scope both hits and
+// misses to the owning runtime. Do not cache grants, expiry or usage counts.
+#[derive(Default)]
+struct Notes {
+    revision: u64,
+    owner: std::sync::Weak<crate::native_client::NativeClientRuntime>,
+    entries: BTreeMap<PathBuf, Option<String>>,
+}
+
+static NOTES: std::sync::LazyLock<Mutex<Notes>> = std::sync::LazyLock::new(Default::default);
+
+async fn read_notes(
+    runtime: &Arc<crate::native_client::NativeClientRuntime>,
+    paths: Vec<PathBuf>,
+) -> ApiResult<Vec<Option<String>>> {
+    let owner = Arc::downgrade(runtime);
+    let mut values = vec![None; paths.len()];
+    let mut missing = Vec::new();
+    let revision = {
+        let mut notes = NOTES.lock().unwrap();
+        if !notes.owner.ptr_eq(&owner) {
+            notes.owner = owner.clone();
+            notes.entries.clear();
+        }
+        for (index, path) in paths.into_iter().enumerate() {
+            if let Some(value) = notes.entries.get(&path) {
+                values[index] = value.clone();
+            } else {
+                missing.push((index, path));
+            }
+        }
+        notes.revision
+    };
+    if missing.is_empty() {
+        return Ok(values);
     }
+    tokio::task::spawn_blocking(move || {
+        for (index, path) in missing {
+            let value = match fs::read_to_string(&path) {
+                Ok(value) => Some(value),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err(error(Code::Internal, "could not read the inventory note")),
+            };
+            let mut notes = NOTES.lock().unwrap();
+            if notes.owner.ptr_eq(&owner)
+                && notes.revision == revision
+                && notes.entries.len() < 4096
+                && value.as_ref().is_none_or(|text| text.len() <= 1024)
+            {
+                notes.entries.insert(path, value.clone());
+            }
+            values[index] = value;
+        }
+        Ok(values)
+    })
+    .await
+    .map_err(|_| error(Code::Internal, "inventory note reader stopped"))?
 }
 
 async fn write_note(path: PathBuf, note: String) -> ApiResult<()> {
     tokio::task::spawn_blocking(move || {
-        crate::native_files::write_private_new_atomic(&path, note.as_bytes())
+        let result = crate::native_files::write_private_new_atomic(&path, note.as_bytes());
+        let mut notes = NOTES.lock().unwrap();
+        notes.revision = notes.revision.wrapping_add(1);
+        notes.entries.remove(&path);
+        result
     })
     .await
     .ok()
@@ -1672,8 +1808,23 @@ async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> 
     let (directory, mut summaries) = {
         let node = runtime.node.lock().await;
         let failure = |_| error(Code::Internal, "could not read precodes");
-        let rows = sqlx::query("SELECT token, origin, expires, max_uses, used, revoked FROM precodes ORDER BY rowid DESC")
-            .fetch_all(&node.store.pool).await.map_err(failure)?;
+        // Project the same receipt consistency predicate as precode_usage_status
+        // in one SQLite snapshot, rather than issuing another query per token.
+        let rows = sqlx::query(
+            "SELECT token, origin, expires, max_uses, used, revoked,
+                    NOT stopped AND used>=0
+                    AND used=(SELECT count(*) FROM precode_redemptions r WHERE r.token=precodes.token)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM precode_redemptions r
+                        LEFT JOIN admission_deliveries d
+                        ON d.applicant=r.applicant AND d.request_id=r.request_id
+                        WHERE r.token=precodes.token AND (d.authorization IS NULL OR d.phase<1)
+                    ) AS trusted
+             FROM precodes ORDER BY rowid DESC",
+        )
+        .fetch_all(&node.store.pool)
+        .await
+        .map_err(failure)?;
         let invitation = node.manual_invitation().ok();
         let redeemer = node.node_key.verifying_key();
         let now = service_policy::now();
@@ -1694,11 +1845,8 @@ async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> 
             let saved_uses = u64::try_from(row.try_get::<i64, _>("used").map_err(failure)?).ok();
             let revoked: bool = row.try_get("revoked").map_err(failure)?;
             let count_trusted = if let Some(invitation) = invitation {
-                let code = precode_from_token(invitation, &token)?;
-                node.precode_usage_status(&code)
-                    .await
-                    .map_err(|_| error(Code::Internal, "could not read the precode usage ledger"))?
-                    .count_trusted
+                precode_from_token(invitation, &token)?;
+                row.try_get::<bool, _>("trusted").map_err(failure)?
             } else {
                 false
             };
@@ -1729,8 +1877,12 @@ async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> 
         }
         (node.directory.clone(), summaries)
     };
-    for summary in &mut summaries {
-        summary.note = read_note(precode_note_path(&directory, summary.id)).await?;
+    let paths = summaries
+        .iter()
+        .map(|summary| precode_note_path(&directory, summary.id))
+        .collect();
+    for (summary, note) in summaries.iter_mut().zip(read_notes(&runtime, paths).await?) {
+        summary.note = note;
     }
     Ok(summaries)
 }
@@ -1868,21 +2020,28 @@ fn guest_issue_failure(err: ClientError) -> Failure {
 }
 
 async fn guest_inventory(
+    client: &NativeClient,
     access: &service_policy::ServiceAccess,
     node_dir: &Path,
 ) -> ApiResult<Vec<GuestSummary>> {
     let mut guests = Vec::new();
+    let mut paths = Vec::new();
     for (grant, active) in access.managed_guests() {
+        paths.push(guest_alias_path(node_dir, grant.invitation));
         guests.push(GuestSummary {
             id: DigestId::from_bytes(*grant.invitation.as_bytes()),
             node: grant.guest.map(|node| NodeId::from_bytes(*node.as_bytes())),
-            alias: read_note(guest_alias_path(node_dir, grant.invitation)).await?,
+            alias: None,
             provider: NodeId::from_bytes(*grant.provider.as_bytes()),
             service: acl_service(grant.service),
             expires_at_unix_ms: grant.expires.saturating_mul(1000),
             active,
             ended: grant.ended,
         });
+    }
+    let aliases = read_notes(&client.runtime(), paths).await?;
+    for (guest, alias) in guests.iter_mut().zip(aliases) {
+        guest.alias = alias;
     }
     Ok(guests)
 }
@@ -1891,7 +2050,7 @@ pub(crate) async fn list_host_guests(
     client: &NativeClient,
     node_dir: &Path,
 ) -> ApiResult<Vec<GuestSummary>> {
-    guest_inventory(&*host_access(client).await?, node_dir).await
+    guest_inventory(client, &*host_access(client).await?, node_dir).await
 }
 
 pub(super) async fn revoke_host_guest(client: &NativeClient, id: DigestId) -> ApiResult<()> {

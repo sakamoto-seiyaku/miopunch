@@ -23,8 +23,10 @@ impl ManagementAuth {
     }
 
     pub fn target_access(&self, target: VerifyingKey) -> Option<Access> {
-        self.devices_in(&self.state)
-            .find_map(|(id, access)| (id == target).then_some(access))
+        self.devices
+            .get_or_init(|| self.devices_in(&self.state).collect())
+            .get(&target)
+            .cloned()
     }
 
     pub fn confirmation_fingerprint(&self, action: ManagementAction) -> Result<Hash, AuthError> {

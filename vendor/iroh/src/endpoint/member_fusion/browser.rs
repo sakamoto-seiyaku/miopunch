@@ -459,7 +459,7 @@ impl MemberConnection {
         priority: i32,
         defer_business: bool,
     ) -> io::Result<MemberStream> {
-        let (send, recv) = kind.open_bi(&self.0.connection).await?;
+        let (send, recv) = kind.open_bi(&self.0.connection, defer_business).await?;
         let opening = OpeningFence::new(&send);
         let mut stream =
             MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;

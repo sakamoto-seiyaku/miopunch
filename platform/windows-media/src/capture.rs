@@ -9,6 +9,7 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     slice,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use windows::{
@@ -19,9 +20,9 @@ use windows::{
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
-                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+                D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+                ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -31,8 +32,8 @@ use windows::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_MORE_DATA,
                 DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput6,
-                DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutputDuplication,
+                DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter1,
+                IDXGIFactory1, IDXGIOutput1, IDXGIOutput6, IDXGIOutputDuplication,
             },
         },
     },
@@ -93,8 +94,30 @@ pub struct DesktopCapture {
     cached_frame: Option<ID3D11Texture2D>,
     info: DisplayInfo,
     acquired: bool,
+    quiet_timeouts: u8,
     pointer: crate::PointerUpdate,
     _thread: PhantomData<Rc<()>>,
+}
+
+fn change_wait(motion: Duration, budget: Duration, quiet_timeouts: u8) -> Duration {
+    if quiet_timeouts >= 3 {
+        budget.min(Duration::from_millis(100))
+    } else {
+        motion.min(budget)
+    }
+}
+
+fn current_revision<T>(
+    revision: &AtomicU64,
+    scan: impl FnOnce() -> io::Result<T>,
+) -> io::Result<Option<(u64, T)>> {
+    let before = revision.load(Ordering::Acquire);
+    // Never hide a desktop access/binding failure behind invalidation.
+    let result = scan()?;
+    if before != revision.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    Ok(Some((before, result)))
 }
 
 impl DesktopCapture {
@@ -127,6 +150,15 @@ impl DesktopCapture {
             .into_iter()
             .map(|entry| entry.info)
             .collect())
+    }
+
+    /// Scan on an independently authorized, desktop-bound worker. Increment
+    /// revision on display/session notifications. Discard invalidated scans and
+    /// compare the returned revision again at publication on the owner thread.
+    pub fn enumerate_displays_at_revision(
+        revision: &AtomicU64,
+    ) -> io::Result<Option<(u64, Vec<DisplayInfo>)>> {
+        current_revision(revision, Self::enumerate_displays)
     }
 
     /// Synchronizes the caller's windowless thread with the active input desktop
@@ -206,96 +238,92 @@ impl DesktopCapture {
         let mut entries: Vec<OutputEntry> = Vec::new();
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(capture_error)?;
-            // Physical adapters first so a duplicated output name prefers them.
-            for allow_software_capture in [false, true] {
-                let mut adapter_index = 0;
+            // Enumerate once, then prefer physical adapters for duplicate names.
+            let mut adapters = Vec::new();
+            for index in 0.. {
+                let adapter = match factory.EnumAdapters1(index) {
+                    Ok(adapter) => adapter,
+                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(err) => return Err(capture_error(err)),
+                };
+                let desc = adapter.GetDesc1().map_err(capture_error)?;
+                adapters.push((adapter, desc));
+            }
+            adapters.sort_by_key(|(_, desc)| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32);
+            for (adapter, adapter_desc) in adapters {
+                let mut output_index = 0;
                 loop {
-                    let adapter = match factory.EnumAdapters1(adapter_index) {
-                        Ok(adapter) => adapter,
+                    let output = match adapter.EnumOutputs(output_index) {
+                        Ok(output) => output,
                         Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
                         Err(err) => return Err(capture_error(err)),
                     };
-                    adapter_index += 1;
-                    let adapter_desc = adapter.GetDesc1().map_err(capture_error)?;
-                    let is_software =
-                        adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
-                    if is_software != allow_software_capture {
+                    output_index += 1;
+                    let desc = output.GetDesc().map_err(capture_error)?;
+                    if !desc.AttachedToDesktop.as_bool() {
                         continue;
                     }
-                    let mut output_index = 0;
-                    loop {
-                        let output = match adapter.EnumOutputs(output_index) {
-                            Ok(output) => output,
-                            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                            Err(err) => return Err(capture_error(err)),
-                        };
-                        output_index += 1;
-                        let desc = output.GetDesc().map_err(capture_error)?;
-                        if !desc.AttachedToDesktop.as_bool() {
-                            continue;
-                        }
-                        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
-                            && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
-                        {
-                            continue;
-                        }
-                        let Ok(color) = output
-                            .cast::<IDXGIOutput6>()
-                            .and_then(|output| output.GetDesc1())
-                        else {
-                            continue;
-                        };
-                        if color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
-                            continue;
-                        }
-                        let name = utf16_name(&desc.DeviceName);
-                        if entries.iter().any(|entry| entry.info.name == name) {
-                            continue;
-                        }
-                        let rect = desc.DesktopCoordinates;
-                        // GDI reports the physical mode and desktop position;
-                        // DXGI coordinates can be DPI-virtualised, so only fall
-                        // back to them when GDI has no record.
-                        let (width, height, refresh_hz, origin) =
-                            match crate::display_mode::current_display_mode(&name) {
-                                Some(record) => (
-                                    record.mode.width,
-                                    record.mode.height,
-                                    record.mode.refresh_hz,
-                                    (record.position_x, record.position_y),
-                                ),
-                                None => (
-                                    (rect.right - rect.left).max(0) as u32,
-                                    (rect.bottom - rect.top).max(0) as u32,
-                                    0,
-                                    (rect.left, rect.top),
-                                ),
-                            };
-                        let info = DisplayInfo {
-                            id: crate::display_mode::display_id_from_device_name(&name),
-                            name,
-                            width,
-                            height,
-                            refresh_hz,
-                            origin,
-                            primary: origin == (0, 0),
-                            color_space: color.ColorSpace.0,
-                            bits_per_color: color.BitsPerColor,
-                            adapter: AdapterInfo {
-                                name: utf16_name(&adapter_desc.Description),
-                                luid: (((adapter_desc.AdapterLuid.HighPart as u32) as u64) << 32
-                                    | (adapter_desc.AdapterLuid.LowPart as u64))
-                                    as i64,
-                                vendor_id: adapter_desc.VendorId,
-                                device_id: adapter_desc.DeviceId,
-                            },
-                        };
-                        entries.push(OutputEntry {
-                            info,
-                            adapter: adapter.clone(),
-                            output: output.cast().map_err(capture_error)?,
-                        });
+                    if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                        && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
+                    {
+                        continue;
                     }
+                    let Ok(color) = output
+                        .cast::<IDXGIOutput6>()
+                        .and_then(|output| output.GetDesc1())
+                    else {
+                        continue;
+                    };
+                    if color.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 {
+                        continue;
+                    }
+                    let name = utf16_name(&desc.DeviceName);
+                    if entries.iter().any(|entry| entry.info.name == name) {
+                        continue;
+                    }
+                    let rect = desc.DesktopCoordinates;
+                    // GDI reports the physical mode and desktop position;
+                    // DXGI coordinates can be DPI-virtualised, so only fall
+                    // back to them when GDI has no record.
+                    let (width, height, refresh_hz, origin) =
+                        match crate::display_mode::current_display_mode(&name) {
+                            Some(record) => (
+                                record.mode.width,
+                                record.mode.height,
+                                record.mode.refresh_hz,
+                                (record.position_x, record.position_y),
+                            ),
+                            None => (
+                                (rect.right - rect.left).max(0) as u32,
+                                (rect.bottom - rect.top).max(0) as u32,
+                                0,
+                                (rect.left, rect.top),
+                            ),
+                        };
+                    let info = DisplayInfo {
+                        id: crate::display_mode::display_id_from_device_name(&name),
+                        name,
+                        width,
+                        height,
+                        refresh_hz,
+                        origin,
+                        primary: origin == (0, 0),
+                        color_space: color.ColorSpace.0,
+                        bits_per_color: color.BitsPerColor,
+                        adapter: AdapterInfo {
+                            name: utf16_name(&adapter_desc.Description),
+                            luid: (((adapter_desc.AdapterLuid.HighPart as u32) as u64) << 32
+                                | (adapter_desc.AdapterLuid.LowPart as u64))
+                                as i64,
+                            vendor_id: adapter_desc.VendorId,
+                            device_id: adapter_desc.DeviceId,
+                        },
+                    };
+                    entries.push(OutputEntry {
+                        info,
+                        adapter: adapter.clone(),
+                        output: output.cast().map_err(capture_error)?,
+                    });
                 }
             }
         }
@@ -372,6 +400,7 @@ impl DesktopCapture {
                 cached_frame: None,
                 info,
                 acquired: false,
+                quiet_timeouts: 0,
                 pointer: crate::PointerUpdate::default(),
                 _thread: PhantomData,
             })
@@ -414,6 +443,18 @@ impl DesktopCapture {
             }
         };
         Ok(acquired.map(|acquired| self.fresh_frame(acquired)))
+    }
+
+    /// Change-driven steady state only. Supply the remaining control/recovery
+    /// budget, including the maximum tolerable stop/PLI latency: DXGI cannot
+    /// interrupt an outstanding acquire. Pointer activity resets the quiet run.
+    pub fn next_frame_change_driven(
+        &mut self,
+        motion_timeout: Duration,
+        control_budget: Duration,
+    ) -> io::Result<Option<CapturedFrame<'_>>> {
+        let timeout = change_wait(motion_timeout, control_budget, self.quiet_timeouts);
+        self.next_frame_with_initial(timeout, false)
     }
 
     /// Constant-FPS acquisition (`恒定帧率`). Every accepted fresh frame is
@@ -539,8 +580,16 @@ impl DesktopCapture {
                 .duplication
                 .AcquireNextFrame(timeout_ms, &mut metadata, &mut resource)
             {
-                Ok(()) => self.acquired = true,
-                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Ok(()) => {
+                    self.acquired = true;
+                    self.quiet_timeouts = 0;
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if timeout_ms != 0 {
+                        self.quiet_timeouts = self.quiet_timeouts.saturating_add(1);
+                    }
+                    return Ok(None);
+                }
                 Err(err) => return Err(capture_error(err)),
             }
             // Pointer visibility and shape ride on every acquisition, including
@@ -876,4 +925,37 @@ fn capture_error(error: Error) -> io::Error {
             error.code().0 as u32
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_wait_decouples_from_fps_but_respects_deadlines() {
+        let ms = Duration::from_millis;
+        for period in [8, 16, 33] {
+            assert_eq!(change_wait(ms(period), ms(150), 2), ms(period));
+            assert_eq!(change_wait(ms(period), ms(150), 3), ms(100));
+            assert_eq!(change_wait(ms(period), ms(3), 255), ms(3));
+            assert_eq!(change_wait(ms(period), ms(0), 0), ms(0));
+        }
+    }
+
+    #[test]
+    fn invalidation_discards_a_scan_without_retrying_on_the_frame_thread() {
+        let revision = AtomicU64::new(4);
+        let result = current_revision(&revision, || {
+            revision.fetch_add(1, Ordering::Release);
+            Ok("old")
+        });
+        assert_eq!(result.unwrap(), None);
+        let fresh = current_revision(&revision, || Ok("new")).unwrap();
+        assert_eq!(fresh, Some((5, "new")));
+        let lost = current_revision::<()>(&revision, || {
+            revision.fetch_add(1, Ordering::Release);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 }

@@ -16,8 +16,8 @@ use miocube_native::{
         AudioResetReason, AudioSendOutcome, AudioStreamReceiver, AudioStreamSender,
         AudioTelemetryBridge, BacklogSignal, Codec, DEFAULT_AUDIO_BACKLOG_BUDGET,
         DesktopStreamHost, Frame, HostSession, HostStreamItem, MediaResetReason, PROTOCOL_VERSION,
-        PlaybackStatus, StreamSettings, VerifiedCapture, ViewerAudioEvent, ViewerEvent,
-        ViewerMediaEvent,
+        PlaybackStatus, StreamSettings, VerifiedCapture, ViewerAudioEvent, ViewerCapabilities,
+        ViewerEvent, ViewerMediaEvent,
         audio_engine::{AUDIO_FRAME_INTERLEAVED_SAMPLES, AdaptiveJitterBuffer, PopMode},
     },
     manual_admission::AdmissionStage,
@@ -51,6 +51,7 @@ fn local_config() -> ResourceConfig {
 }
 
 struct AudioHostHandles {
+    inputs: mpsc::UnboundedReceiver<ViewerEvent>,
     video_tx: mpsc::Sender<io::Result<HostStreamItem>>,
     video_backlog: BacklogSignal,
     audio_sender: AudioStreamSender,
@@ -71,11 +72,14 @@ impl DesktopStreamHost for AudioTestHost {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
             let _guard = DropSignal(self.closed_tx.clone());
+            session
+                .set_input_capabilities(miocube_native::desktop_stream::InputCapabilities::WINDOWS);
             session.set_initial_audio_state(self.initial_audio_state, self.initial_host_muted);
             let audio_sender = session.audio_sender();
             let video_backlog = session.backlog_signal();
             let settings_rx = session.settings_updates();
             let (video_tx, video_rx) = mpsc::channel(16);
+            let (input_tx, inputs) = mpsc::unbounded_channel();
 
             video_tx
                 .send(Ok(HostStreamItem::Frame(Frame {
@@ -89,6 +93,7 @@ impl DesktopStreamHost for AudioTestHost {
 
             if let Some(tx) = self.handles_tx.lock().unwrap().take() {
                 let _ = tx.send(AudioHostHandles {
+                    inputs,
                     video_tx,
                     video_backlog,
                     audio_sender,
@@ -101,7 +106,7 @@ impl DesktopStreamHost for AudioTestHost {
                     VerifiedCapture::fixture(Codec::Av1, 1920, 1080, Some("custom-av1")),
                     video_rx,
                     None,
-                    |_event| Ok(()),
+                    move |event| input_tx.send(event).map_err(io::Error::other),
                 )
                 .await
         })
@@ -502,6 +507,8 @@ async fn audio_stream_decoupled_from_video_resets_toggles_and_revocation() {
         AudioSendOutcome::Paused
     );
 
+    exercise_disabled_devices(&mut handles.audio_sender, &mut audio, 2).await;
+
     // Video keeps flowing on media_epoch 2 while audio is paused.
     handles
         .video_tx
@@ -550,6 +557,16 @@ async fn audio_stream_decoupled_from_video_resets_toggles_and_revocation() {
         }
     );
     assert!(!audio.is_paused());
+    // A racing device notification is folded into this unused activation.
+    assert_eq!(
+        handles
+            .audio_sender
+            .reset_epoch(AudioResetReason::DeviceChanged)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(handles.audio_sender.resets(), 2);
 
     let resumed_frame = AudioFrame::opus(9, 180_000, vec![0x99; 100]);
     assert_eq!(
@@ -930,6 +947,8 @@ async fn audio_initial_disabled_reports_honest_host_muted_and_resumes_cleanly() 
         AudioSendOutcome::Paused
     );
 
+    exercise_disabled_devices(&mut handles.audio_sender, &mut audio, 0).await;
+
     // Enable audio mid-session without touching or polling `video`.
     input.set_audio_enabled(true).await.unwrap();
     tokio::time::timeout(BUDGET, handles.settings_rx.changed())
@@ -973,6 +992,59 @@ async fn audio_initial_disabled_reports_honest_host_muted_and_resumes_cleanly() 
         }
     );
 
+    // The capture worker announces DeviceChanged before it reports a healthy
+    // device. No replacement is usable until that second notification.
+    let sender = &mut handles.audio_sender;
+    sender
+        .update_host_state(AudioHostState::Unavailable, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_audio_only(&mut audio).await,
+        ViewerAudioEvent::StateChanged {
+            state: AudioHostState::Unavailable,
+            host_muted: false,
+        }
+    );
+    for reason in [
+        AudioResetReason::SendBacklog,
+        AudioResetReason::DeviceChanged,
+    ] {
+        assert_eq!(sender.reset_epoch(reason).await.unwrap(), 1);
+    }
+    sender
+        .update_host_state(AudioHostState::ProcessLoopback, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_audio_only(&mut audio).await,
+        ViewerAudioEvent::EpochReset {
+            audio_epoch: 2,
+            reason: Some(AudioResetReason::DeviceChanged),
+        }
+    );
+    assert_eq!(
+        next_audio_only(&mut audio).await,
+        ViewerAudioEvent::StateChanged {
+            state: AudioHostState::ProcessLoopback,
+            host_muted: true,
+        }
+    );
+    assert_eq!(sender.resets(), 2);
+    let mut recovered = AudioFrame::opus(3, 60_000, vec![0x33; 64]);
+    assert_eq!(
+        sender.send_frame(recovered.clone()).await.unwrap(),
+        AudioSendOutcome::Sent { audio_epoch: 2 }
+    );
+    recovered.flags |= AUDIO_FLAG_DISCONTINUITY;
+    assert_eq!(
+        next_audio_only(&mut audio).await,
+        ViewerAudioEvent::Frame {
+            audio_epoch: 2,
+            frame: recovered
+        }
+    );
+
     // Video remained cleanly on media_epoch 1 the whole time.
     assert!(matches!(
         tokio::time::timeout(BUDGET, video.next_event())
@@ -984,4 +1056,110 @@ async fn audio_initial_disabled_reports_honest_host_muted_and_resumes_cleanly() 
             frame: Frame { sequence: 1, .. }
         }
     ));
+}
+
+async fn exercise_disabled_devices(
+    sender: &mut AudioStreamSender,
+    audio: &mut AudioStreamReceiver,
+    epoch: u64,
+) {
+    let resets = sender.resets();
+    for (state, muted) in [
+        (AudioHostState::Unavailable, false),
+        (AudioHostState::ProcessLoopback, true),
+    ] {
+        assert_eq!(
+            sender
+                .reset_epoch(AudioResetReason::DeviceChanged)
+                .await
+                .unwrap(),
+            epoch
+        );
+        sender.update_host_state(state, muted).await.unwrap();
+        assert_eq!(
+            next_audio_only(audio).await,
+            ViewerAudioEvent::StateChanged {
+                state: AudioHostState::DisabledByViewer,
+                host_muted: muted,
+            }
+        );
+        assert_eq!(sender.audio_epoch(), epoch);
+        assert_eq!(sender.resets(), resets);
+        assert_eq!(
+            sender
+                .send_frame(AudioFrame::opus(20, 400_000, vec![1; 64]))
+                .await
+                .unwrap(),
+            AudioSendOutcome::Paused
+        );
+    }
+}
+
+#[tokio::test]
+async fn video_only_offer_survives_device_loss_and_recovery_with_input() {
+    let (_root, host, viewer, _, _) = setup_admitted_pair().await;
+    let (handles_tx, handles_rx) = oneshot::channel();
+    let (closed_tx, _) = mpsc::unbounded_channel();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(AudioTestHost {
+            initial_audio_state: AudioHostState::ProcessLoopback,
+            initial_host_muted: true,
+            handles_tx: Arc::new(std::sync::Mutex::new(Some(handles_tx))),
+            closed_tx,
+        })),
+    )
+    .await
+    .unwrap();
+    let mut settings = StreamSettings::with_codec(Codec::Av1);
+    settings.audio_enabled = false;
+    let mut caps = ViewerCapabilities::desktop(Codec::Av1);
+    caps.opus_48k_stereo = false;
+    let view = viewer
+        .open_desktop_stream_with_capabilities_at(host.address(), settings, caps)
+        .await
+        .unwrap();
+    assert_eq!(view.initial_audio_epoch(), 0);
+    let (mut video, mut input, mut audio) = view.into_parts_with_audio();
+    let mut handles = handles_rx.await.unwrap();
+    assert_eq!(video.next().await.unwrap().sequence, 1);
+    input
+        .send(ViewerEvent::Presented {
+            media_epoch: 1,
+            sequence: 1,
+        })
+        .await
+        .unwrap();
+    let stamp = input.input_stamp().unwrap();
+    exercise_disabled_devices(&mut handles.audio_sender, &mut audio, 0).await;
+    handles
+        .video_tx
+        .send(Ok(HostStreamItem::Frame(Frame {
+            sequence: 2,
+            capture_us: 32_000,
+            random_access: false,
+            data: valid_av1_delta(),
+        })))
+        .await
+        .unwrap();
+    assert_eq!(video.next().await.unwrap().sequence, 2);
+    assert_eq!(input.input_stamp(), Some(stamp));
+    let key = ViewerEvent::Key {
+        usage: 4,
+        down: true,
+    };
+    input.send(key.clone()).await.unwrap();
+    input.send(ViewerEvent::ReleaseInput).await.unwrap();
+    for expected in [key, ViewerEvent::ReleaseInput] {
+        assert_eq!(
+            tokio::time::timeout(BUDGET, handles.inputs.recv())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(handles.audio_sender.sent_frames(), 0);
+    drop((video, input, audio));
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
 }

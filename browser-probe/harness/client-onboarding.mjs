@@ -830,8 +830,9 @@ async function dispatch(command) {
             const tx = db.transaction('node', seed ? 'readwrite' : 'readonly');
             const store = tx.objectStore('node');
             if (seed) store.add(seed, key);
-            const request = store.get(key);
-            tx.oncomplete = () => resolve(request.result);
+            // Accept both the pre-migration dictionary and scoped task rows.
+            const request = store.getAll(IDBKeyRange.bound(key, [...key, []]));
+            tx.oncomplete = () => resolve(Object.assign({}, ...request.result));
             tx.onabort = () => reject(tx.error);
           });
         }

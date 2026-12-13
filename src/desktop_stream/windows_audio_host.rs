@@ -84,7 +84,7 @@ impl AudioHostSink for AudioStreamSender {
     }
 
     fn enqueue_audio(&self, frame: AudioFrame) {
-        let _ = AudioStreamSender::enqueue_frame(self, frame);
+        let _ = self.enqueue_realtime_at(frame, Instant::now());
     }
 
     fn publish_host_state(
@@ -254,6 +254,16 @@ fn run_host_audio_thread<S: AudioHostSink>(
     let mut pts_samples: i64 = 0;
     let started_at = Instant::now();
     let mut last_idle_tick = Instant::now();
+    let mut packet = miocube_windows_media::CapturedAudioPacket {
+        pcm_f32: Vec::new(),
+        silent: false,
+        capture_us: 0,
+    };
+    let mut device_events = Win32MuteEndpoint::watch_default_render_device().ok();
+    let mut next_pref_read = started_at;
+    let mut mute_enabled = false;
+    let mut next_device_probe = started_at;
+    let mut default_device = None;
     let mut next_control_poll = started_at;
     let mut next_open = started_at;
     let mut was_viewer_enabled = audio_sender.is_enabled();
@@ -262,14 +272,46 @@ fn run_host_audio_thread<S: AudioHostSink>(
 
     while !cancel.is_cancelled() {
         let now = Instant::now();
+        if let Some(wait) = device_events.as_mut() {
+            match wait(Duration::ZERO) {
+                Ok(true) => {
+                    next_device_probe = now;
+                    next_control_poll = now;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    device_events = None;
+                    next_device_probe = now;
+                }
+            }
+        }
         if now >= next_control_poll {
+            if host_mute_rx.is_some() || now >= next_pref_read {
+                mute_enabled = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
+                next_pref_read = now + Duration::from_secs(2);
+            }
+            let needed = audio_sender.is_enabled() || mute_enabled;
+            if now >= next_device_probe || device_invalidated {
+                default_device = Win32MuteEndpoint::default_render_device_id().ok().flatten();
+                next_device_probe = now
+                    + if device_events.is_some() {
+                        Duration::from_secs(5)
+                    } else {
+                        CONTROL_POLL_INTERVAL
+                    };
+            }
             let observed = CaptureBinding {
-                device_id: Win32MuteEndpoint::default_render_device_id().ok().flatten(),
+                device_id: default_device.clone(),
                 exclude_pid: exclude_pid_rx.as_ref().and_then(|rx| *rx.borrow()),
             };
             let changed =
                 device_invalidated || binding.as_ref().is_some_and(|old| old != &observed);
-            let device_id = if changed || (pipeline.is_none() && now >= next_open) {
+            let device_id = if !needed {
+                drop(pipeline.take());
+                binding = None;
+                next_open = now;
+                observed.device_id
+            } else if changed || (pipeline.is_none() && now >= next_open) {
                 drop(pipeline.take());
                 pcm_accum.clear();
                 accum_all_silent = true;
@@ -283,7 +325,8 @@ fn run_host_audio_thread<S: AudioHostSink>(
                 // WASAPI activation can outlast a default-device change. Keep
                 // the opening binding for hot-switch detection, but never mute
                 // an endpoint based on the pre-open observation.
-                Win32MuteEndpoint::default_render_device_id().ok().flatten()
+                default_device = Win32MuteEndpoint::default_render_device_id().ok().flatten();
+                default_device.clone()
             } else {
                 observed.device_id
             };
@@ -291,7 +334,6 @@ fn run_host_audio_thread<S: AudioHostSink>(
             // Reconcile after opening: the actual capture mode, not the previous
             // pipeline or the viewer's audio toggle, determines mute eligibility.
             let capture_mode = pipeline.as_ref().map(|p| p.capture.mode());
-            let mute_enabled = read_host_mute_pref(host_mute_rx.as_ref(), &data_dir);
             if cancel.is_cancelled() {
                 break;
             }
@@ -301,6 +343,9 @@ fn run_host_audio_thread<S: AudioHostSink>(
                 mute_enabled,
             });
             next_control_poll = Instant::now() + CONTROL_POLL_INTERVAL;
+            if let Some(retry) = mute_ctrl.acquisition_retry_at() {
+                next_control_poll = next_control_poll.min(retry);
+            }
 
             let state = match capture_mode {
                 Some(AudioCaptureMode::ProcessLoopback) => AudioHostState::ProcessLoopback,
@@ -322,12 +367,34 @@ fn run_host_audio_thread<S: AudioHostSink>(
             encoder: enc,
         }) = pipeline.as_mut()
         else {
-            thread::sleep(DEGRADED_SLEEP);
+            let wait = next_control_poll.saturating_duration_since(Instant::now());
+            if let Some(notify) = device_events.as_mut() {
+                match notify(wait) {
+                    Ok(true) => {
+                        next_device_probe = Instant::now();
+                        next_control_poll = next_device_probe;
+                    }
+                    Ok(false) => {}
+                    Err(_) => device_events = None,
+                }
+            } else {
+                thread::sleep(wait);
+            }
             continue;
         };
 
-        match cap.capture_next(CAPTURE_WAIT_TIMEOUT) {
-            Ok(Some(packet)) => {
+        if !audio_sender.is_enabled() {
+            was_viewer_enabled = false;
+            if let Err(err) = cap.drain_pending() {
+                device_invalidated = err.is_device_invalidated();
+                pipeline = None;
+                next_control_poll = Instant::now();
+            }
+            thread::sleep(DEGRADED_SLEEP);
+            continue;
+        }
+        match cap.capture_next_into(CAPTURE_WAIT_TIMEOUT, &mut packet) {
+            Ok(true) => {
                 last_idle_tick = Instant::now();
                 let viewer_enabled = audio_sender.is_enabled();
                 if !viewer_enabled {
@@ -352,22 +419,23 @@ fn run_host_audio_thread<S: AudioHostSink>(
                 pcm_accum.extend_from_slice(&packet.pcm_f32);
 
                 let mut encode_degraded = false;
-                while pcm_accum.len() >= AUDIO_FRAME_INTERLEAVED_SAMPLES {
+                let mut consumed = 0;
+                while pcm_accum.len() - consumed >= AUDIO_FRAME_INTERLEAVED_SAMPLES {
                     if cancel.is_cancelled() {
                         break;
                     }
-                    let chunk: Vec<f32> =
-                        pcm_accum.drain(..AUDIO_FRAME_INTERLEAVED_SAMPLES).collect();
+                    let chunk = &pcm_accum[consumed..consumed + AUDIO_FRAME_INTERLEAVED_SAMPLES];
+                    consumed += AUDIO_FRAME_INTERLEAVED_SAMPLES;
                     let chunk_silent = accum_all_silent;
-                    if pcm_accum.is_empty() {
+                    if consumed == pcm_accum.len() {
                         accum_all_silent = true;
                     } else {
                         accum_all_silent = packet.silent;
                     }
 
                     let ts_us = started_at.elapsed().as_micros() as u64;
-                    match silence_tracker.observe_frame(&chunk, chunk_silent, frame_duration) {
-                        SilenceDecision::Encode => match enc.encode(&chunk, pts_samples) {
+                    match silence_tracker.observe_frame(chunk, chunk_silent, frame_duration) {
+                        SilenceDecision::Encode => match enc.encode(chunk, pts_samples) {
                             Ok(packets) => {
                                 consecutive_encode_errors = 0;
                                 for encoded in packets {
@@ -397,11 +465,12 @@ fn run_host_audio_thread<S: AudioHostSink>(
                     }
                     pts_samples = pts_samples.saturating_add(AUDIO_FRAME_SAMPLES_PER_CH as i64);
                 }
+                pcm_accum.drain(..consumed);
                 if !encode_degraded {
                     continue;
                 }
             }
-            Ok(None) => {
+            Ok(false) => {
                 // WASAPI loopback yields 0 packets while the endpoint is completely
                 // idle/silent. Advance monotonic elapsed silence so the viewer
                 // receives `AUDIO_FLAG_SILENCE_HEARTBEAT` every 250 ms without

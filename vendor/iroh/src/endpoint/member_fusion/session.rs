@@ -1144,6 +1144,7 @@ impl OriginalProbe {
     async fn confirm_unresponsive(&mut self) -> OriginalReachability {
         // The enclosing admission attempt owns the absolute deadline. An
         // invalidated watermark or new binding needs a fresh, real probe.
+        let mut changes = self.original.0.connection.paths_stream();
         loop {
             if self.original.close_reason().is_some() {
                 return OriginalReachability::Unresponsive;
@@ -1172,7 +1173,22 @@ impl OriginalProbe {
             if every_path_checked && Instant::now() >= self.valid_after {
                 return OriginalReachability::Unresponsive;
             }
-            time::sleep(Duration::from_millis(10)).await;
+            let mut proofs = self
+                .probes
+                .iter()
+                .map(|(_, probe)| probe.wait_acknowledged())
+                .collect::<futures_util::stream::FuturesUnordered<_>>();
+            tokio::select! {
+                _ = proofs.next(), if !proofs.is_empty() => {},
+                event = changes.next() => {
+                    if event.is_none() {
+                        return OriginalReachability::Unresponsive;
+                    }
+                }
+                _ = time::sleep_until(self.valid_after), if every_path_checked => {},
+                // A failed probe start has no waiter to signal a retry.
+                _ = time::sleep(Duration::from_millis(10)), if !every_path_checked => {},
+            }
         }
     }
 }
@@ -1356,6 +1372,48 @@ mod tests {
                 local: local.unwrap(),
                 remote: remote.unwrap().unwrap(),
             }
+        }
+
+        #[tokio::test]
+        async fn standby_data_lease_and_fresh_proof() {
+            let members = builder()
+                .member_fusion(ALPN, Loopback)
+                .bind_with_retention(MemberRetention::Standby(1))
+                .await
+                .unwrap();
+            let pair = connect_peer(&members).await;
+            let mut original = OriginalProbe::new(pair.local.clone());
+            assert!(matches!(
+                time::timeout(IDLE, original.confirm_unresponsive())
+                    .await
+                    .unwrap(),
+                OriginalReachability::Responsive
+            ));
+            let pool = &members.inner.fusion.standby;
+            assert_eq!(pool.len(), 1);
+            pair.local.record_vn_activity();
+            pair.local.record_vn_activity();
+            assert_eq!(pool.len(), 0);
+            pair.local.clear_vn_activity();
+            pair.local.0.activity.offer_standby();
+            assert_eq!(pool.len(), 1);
+            // A protected data peer doesn't consume the sole idle slot.
+            pair.local.record_vn_activity();
+            let second = connect_peer(&members).await;
+            assert_eq!(pool.len(), 1);
+            assert!(pair.local.close_reason().is_none());
+            pair.local.record_vn_activity();
+            let (outbound, inbound) =
+                tokio::join!(pair.local.open_maintenance_bi(), pair.remote.accept_bi());
+            drop((outbound.unwrap(), inbound.unwrap()));
+            assert!(pair.local.close_reason().is_none());
+            time::timeout(Duration::from_secs(10), pair.local.closed())
+                .await
+                .unwrap();
+            assert!(second.local.close_reason().is_none());
+            second.peer.close().await;
+            members.close().await;
+            pair.peer.close().await;
         }
 
         #[tokio::test]

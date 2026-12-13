@@ -97,8 +97,8 @@ mod tests {
         let mut position = 0;
         let mut sni_range = None;
         while position < extensions.len() {
-            let len = u16::from_be_bytes([extensions[position + 2], extensions[position + 3]])
-                as usize;
+            let len =
+                u16::from_be_bytes([extensions[position + 2], extensions[position + 3]]) as usize;
             let end = position + 4 + len;
             if extensions[position..position + 2] == [0, 0] {
                 sni_range = Some(position..end);
@@ -149,7 +149,10 @@ mod tests {
             ranges.push(tail_start..tail_end);
             assert_eq!(pending.len(), if sni_first { 3 } else { 2 });
             assert_eq!(pending.len(), ranges.len());
-            assert_eq!(&pending.back().unwrap().data[..], &host.as_bytes()[host.len() / 2..]);
+            assert_eq!(
+                &pending.back().unwrap().data[..],
+                &host.as_bytes()[host.len() / 2..]
+            );
             let mut reconstructed = vec![0; hello.len()];
             for (fragment, range) in pending.into_iter().zip(ranges) {
                 assert_eq!(fragment.offset, range.start as u64);

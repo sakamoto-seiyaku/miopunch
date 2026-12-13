@@ -269,7 +269,10 @@ impl ServerCredentials {
         let (mut client_key, mut server_key) = tools::derive_keys::<Sha256>(&salted);
         salted.as_mut_slice().zeroize();
         let stored_key = Sha256::digest(client_key.as_slice()).into();
-        let server_key_bytes = server_key.as_slice().try_into().expect("SHA-256 key length");
+        let server_key_bytes = server_key
+            .as_slice()
+            .try_into()
+            .expect("SHA-256 key length");
         client_key.as_mut_slice().zeroize();
         server_key.as_mut_slice().zeroize();
         Self {
@@ -471,6 +474,29 @@ pub async fn prove_fusion_member(
     }
 }
 
+// Admission and execution both consume the enclosing proof timeout.
+// A cancelled waiter must not free a CPU slot while the KDF still runs.
+#[cfg(not(target_arch = "wasm32"))]
+async fn derive<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ProofError> {
+    static CPU: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = CPU.acquire().await.map_err(|_| ProofError::Busy)?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !send.is_closed() {
+            let _ = send.send(job());
+        }
+    });
+    receive.await.map_err(|_| ProofError::Transport)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn derive<T>(job: impl FnOnce() -> T) -> Result<T, ProofError> {
+    Ok(job())
+}
+
 async fn prove_client_inner(
     connection: &(impl AuthenticatedControl + ?Sized),
     scope: &AdmissionScope,
@@ -516,14 +542,18 @@ async fn prove_client_inner(
                     return Err(ProofFailure::Protocol);
                 }
 
-                let mut final_message = Vec::new();
-                if !session
-                    .step(Some(&server_first), &mut final_message)
-                    .map_err(|_| ProofFailure::Protocol)?
-                    .is_running()
-                {
-                    return Err(ProofFailure::Protocol);
-                }
+                let (mut session, final_message) = derive(move || {
+                    let mut message = Zeroizing::new(Vec::new());
+                    if !session
+                        .step(Some(&server_first), &mut *message)
+                        .map_err(|_| ProofFailure::Protocol)?
+                        .is_running()
+                    {
+                        return Err(ProofFailure::Protocol);
+                    }
+                    Ok((session, message))
+                })
+                .await??;
 
                 send_frame(&exchange, &final_message).await?;
 
@@ -598,7 +628,9 @@ async fn prove_server_inner(
             async {
                 let binding = exporter(connection)?;
 
-                let credentials = ServerCredentials::new(scope, secret);
+                let scope = scope.clone();
+                let secret = secret.clone();
+                let credentials = derive(move || ServerCredentials::new(&scope, &secret)).await?;
 
                 let sasl = SASLServer::<ProofValidation, _>::with_cb(
                     config(credentials)?,
@@ -670,6 +702,16 @@ async fn prove_server_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn derivation_runs_off_the_proof_worker() {
+        let worker = std::thread::current().id();
+        assert_ne!(
+            derive(|| std::thread::current().id()).await.unwrap(),
+            worker
+        );
+    }
 
     #[test]
     fn scram_sha256_matches_rfc_7677_server_verifier() {

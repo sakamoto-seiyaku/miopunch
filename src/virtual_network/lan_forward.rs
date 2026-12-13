@@ -6,16 +6,17 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
 use miocube_core::virtual_network::{
     acl_conntrack::{L3_TCP_CLOSING, L3_TCP_ESTABLISHED, L3_TCP_HANDSHAKE},
-    ip_pool::{Ipv4Cidr, VirtualNetworkPool},
+    fragment::tcp_read_cap,
+    ip_pool::{Ipv4Cidr, VirtualNetworkPool, encode_via6},
     packet::{
-        IpVersion, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, VN_MTU, VnProto, ipv4_header_checksum,
-        parse_unicast_l3_packet, translate_ipv4_to_via6, transport_checksum_v4,
+        IpVersion, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, VN_MTU, ValidatedPacket, VnProto,
+        build_transport_reply, ipv4_header_checksum, translate_ipv4_to_via6, transport_checksum_v4,
     },
 };
 use p2panda_core::{Hash, VerifyingKey};
@@ -30,10 +31,10 @@ use serde::{Deserialize, Serialize};
 use socket2::Domain;
 use socket2::{Protocol, Socket, Type};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{TcpSocket, TcpStream, UdpSocket},
-    sync::{Semaphore, mpsc},
-    time::{Instant, sleep_until, timeout, timeout_at},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::{Instant, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +58,20 @@ const TCP_MSS_VIA6: u16 = 1200;
 const TCP_BUFFER: usize = u16::MAX as usize;
 const MAX_FLIGHTS: usize = 128;
 const FLOW_INBOX: usize = 16;
+const UDP_SEND_LIMIT: Duration = Duration::from_millis(250);
+const LOCAL_RETRY: Duration = Duration::from_millis(5);
+const LARGE_QUEUE: usize = 16 * 1024;
+const TRIM_THRESHOLD: usize = 4096;
+// Only large formerly active queues participate. Small streams never touch
+// this lock; the pool retains at most eight 64 KiB backing allocations.
+static LAN_BUFFERS: Mutex<Vec<VecDeque<u8>>> = Mutex::new(Vec::new());
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Accepted,
+    Backpressured,
+    Revoked,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LanInterfaceBinding {
@@ -103,17 +118,87 @@ enum TransportKey {
     Echo { id: u16 },
 }
 
+// A directory entry owns the only live gate for this incarnation. Session
+// rollover updates it in place; revocation closes it before removing the key.
+type Gate = Arc<Mutex<Option<u64>>>;
+type ReplyCredit<'a> = Option<mpsc::Permit<'a, LanReplyPacket>>;
+type Inbox = mpsc::Receiver<(u64, Outbound, Option<OwnedSemaphorePermit>)>;
+
+/// The host must reauthorize under its own lock at final admission. These
+/// callbacks run without any directory or flow gate held.
+pub(super) trait TcpDownstream: Send + Sync {
+    fn datagram_budget(&self, meta: &SnatFlowMeta) -> usize;
+    /// WouldBlock means no bytes were admitted. Other errors retire the flow.
+    fn try_enqueue(&self, reply: &LanReplyPacket) -> io::Result<()>;
+}
+
 struct Flow {
     generation: u64,
     meta: SnatFlowMeta,
     binding: LanInterfaceBinding,
     cancel: CancellationToken,
-    inbox: mpsc::Sender<(u64, Outbound)>,
+    gate: Gate,
+    bytes: Option<Arc<Semaphore>>,
+    inbox: mpsc::Sender<(u64, Outbound, Option<OwnedSemaphorePermit>)>,
+}
+
+impl Flow {
+    fn enqueue(
+        &self,
+        meta: &SnatFlowMeta,
+        binding: &LanInterfaceBinding,
+        outbound: Outbound,
+    ) -> io::Result<()> {
+        if &self.meta != meta || &self.binding != binding {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "LAN flow binding or authorization changed",
+            ));
+        }
+        let charge = match (&outbound, &self.bytes) {
+            (Outbound::Tcp(segment), Some(bytes)) if !segment.payload.is_empty() => Some(
+                bytes
+                    .clone()
+                    .try_acquire_many_owned(segment.payload.len() as u32)
+                    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "SNAT byte limit"))?,
+            ),
+            _ => None,
+        };
+        self.inbox
+            .try_send((meta.session_generation, outbound, charge))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "SNAT flow inbox full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "SNAT flow closed")
+                }
+            })?;
+        Ok(())
+    }
+
+    fn revoke(&self) {
+        *self.gate.lock().unwrap() = None;
+        self.cancel.cancel();
+    }
+
+    fn reconcile(&mut self, generation: Option<u64>) -> bool {
+        if let Some(generation) = generation {
+            if self.meta.session_generation != generation {
+                *self.gate.lock().unwrap() = Some(generation);
+                self.meta.session_generation = generation;
+            }
+            true
+        } else {
+            self.revoke();
+            false
+        }
+    }
 }
 
 struct State {
     pool: VirtualNetworkPool,
-    flows: HashMap<FlowKey, Flow>,
+    flows: HashMap<VerifyingKey, HashMap<FlowKey, Flow>>,
     next_generation: u64,
     oversized_lan_replies: u64,
     peer_slots: HashMap<VerifyingKey, Weak<Semaphore>>,
@@ -122,22 +207,33 @@ struct State {
 
 impl State {
     fn revoke(&mut self, predicate: impl Fn(&SnatFlowMeta) -> bool) -> usize {
-        let before = self.flows.len();
-        self.flows.retain(|_, flow| {
-            if predicate(&flow.meta) {
-                flow.cancel.cancel();
-                false
-            } else {
-                true
-            }
+        let mut retired = 0;
+        self.flows.retain(|_, flows| {
+            flows.retain(|_, flow| {
+                if predicate(&flow.meta) {
+                    flow.revoke();
+                    retired += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !flows.is_empty()
         });
-        before - self.flows.len()
+        retired
     }
 }
 
-#[cfg(test)]
-type EchoResponder =
-    Arc<dyn Fn(&LanInterfaceBinding, Ipv4Addr, &[u8]) -> io::Result<Vec<u8>> + Send + Sync>;
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+const ECHO_WINDOW: usize = 16;
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+struct EchoProbe {
+    session: u64,
+    request: Vec<u8>,
+    sent: Instant,
+    deadline: Instant,
+}
 
 // The test clock advances only flow lifetimes, not QUIC leases, LAN I/O or RTOs.
 #[derive(Clone, Default)]
@@ -187,13 +283,14 @@ impl FlowClock {
 
 pub struct LanForwarder {
     pub(super) clock: FlowClock,
-    state: Arc<Mutex<State>>,
+    state: Arc<RwLock<State>>,
     reply_tx: mpsc::Sender<LanReplyPacket>,
     slots: Arc<Semaphore>,
+    pub(super) downstream: Option<Arc<dyn TcpDownstream>>,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(super) allow_loopback_lan: bool,
     #[cfg(test)]
-    echo_responder: Option<EchoResponder>,
+    echo_target: Option<SocketAddrV4>,
 }
 
 impl LanForwarder {
@@ -204,7 +301,7 @@ impl LanForwarder {
     ) -> Self {
         Self {
             clock: FlowClock::default(),
-            state: Arc::new(Mutex::new(State {
+            state: Arc::new(RwLock::new(State {
                 pool,
                 flows: HashMap::new(),
                 next_generation: 0,
@@ -214,23 +311,12 @@ impl LanForwarder {
             })),
             reply_tx,
             slots: Arc::new(Semaphore::new(MAX_SNAT_FLOWS)),
+            downstream: None,
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             allow_loopback_lan,
             #[cfg(test)]
-            echo_responder: None,
+            echo_target: None,
         }
-    }
-
-    #[cfg(test)]
-    fn with_echo_responder(
-        mut self,
-        echo: impl Fn(&LanInterfaceBinding, Ipv4Addr, &[u8]) -> io::Result<Vec<u8>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.echo_responder = Some(Arc::new(echo));
-        self
     }
 
     /// Enqueue traffic already authorized for this peer, route and epoch.
@@ -242,6 +328,25 @@ impl LanForwarder {
         binding: &LanInterfaceBinding,
         local_interface_ips: &BTreeSet<IpAddr>,
     ) -> io::Result<()> {
+        let view = ValidatedPacket::parse(raw_ipv4_packet, VN_MTU.into())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let IpAddr::V4(src) = view.parsed().src else {
+            return Err(invalid_packet("SNAT requires IPv4"));
+        };
+        if view.parsed().dst != IpAddr::V4(meta.dst_ipv4) {
+            return Err(invalid_packet("unauthorized LAN destination"));
+        }
+        self.handle_view(meta, &view, src, binding, local_interface_ips)
+    }
+
+    pub(super) fn handle_view(
+        &self,
+        meta: SnatFlowMeta,
+        view: &ValidatedPacket<'_>,
+        src: Ipv4Addr,
+        binding: &LanInterfaceBinding,
+        local_interface_ips: &BTreeSet<IpAddr>,
+    ) -> io::Result<()> {
         if meta.dst_ipv4 == binding.local_ip
             || local_interface_ips.contains(&IpAddr::V4(meta.dst_ipv4))
         {
@@ -250,8 +355,16 @@ impl LanForwarder {
                 "LAN destination is a provider-local interface address",
             ));
         }
-        let (key, outbound) = Self::parse_outbound(&meta, raw_ipv4_packet, binding)?;
-        let mut state = self.state.lock().unwrap();
+        let (key, outbound) = Self::parse_outbound(&meta, view, src, binding)?;
+        {
+            let state = self.state.read().unwrap();
+            if let Some(flow) = state.flows.get(&key.peer).and_then(|flows| flows.get(&key)) {
+                return flow.enqueue(&meta, binding, outbound);
+            }
+        }
+        // Only first packets need exclusive access. Recheck after upgrading
+        // because another producer may have opened this tuple.
+        let mut state = self.state.write().unwrap();
         if state.stopped {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -259,24 +372,8 @@ impl LanForwarder {
             ));
         }
 
-        if let Some(flow) = state.flows.get(&key) {
-            if flow.meta != meta || &flow.binding != binding {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "LAN flow binding or authorization changed",
-                ));
-            }
-            flow.inbox
-                .try_send((meta.session_generation, outbound))
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => {
-                        io::Error::new(io::ErrorKind::WouldBlock, "SNAT flow inbox full")
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "SNAT flow closed")
-                    }
-                })?;
-            return Ok(());
+        if let Some(flow) = state.flows.get(&key.peer).and_then(|flows| flows.get(&key)) {
+            return flow.enqueue(&meta, binding, outbound);
         }
         if matches!(&outbound, Outbound::Tcp(segment) if !segment.is_initial_syn()) {
             return Ok(());
@@ -305,8 +402,23 @@ impl LanForwarder {
         state.next_generation = generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("SNAT generations exhausted"))?;
-        let (inbox, recv) = mpsc::channel(FLOW_INBOX);
+        let tcp = matches!(&outbound, Outbound::Tcp(_));
+        let (inbox, recv) = mpsc::channel(if tcp { MAX_FLIGHTS } else { FLOW_INBOX });
+        let gate = Arc::new(Mutex::new(Some(meta.session_generation)));
+        #[cfg(target_os = "android")]
+        let vpn = super::tun::android::with_binding(binding, Some(key.dst), |lease| lease)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        #[cfg(target_os = "android")]
+        let permits = Arc::new((permit, peer_permit));
+        #[cfg(not(target_os = "android"))]
+        let permits = (permit, peer_permit);
         let context = FlowContext {
+            gate: gate.clone(),
+            downstream: self.downstream.clone(),
+            #[cfg(target_os = "android")]
+            vpn,
+            #[cfg(target_os = "android")]
+            permits: Some(permits.clone()),
             clock: self.clock.clone(),
             key: key.clone(),
             generation,
@@ -318,14 +430,16 @@ impl LanForwarder {
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             allow_loopback_lan: self.allow_loopback_lan,
             #[cfg(test)]
-            echo_responder: self.echo_responder.clone(),
+            echo_target: self.echo_target,
         };
-        state.flows.insert(
+        state.flows.entry(key.peer).or_default().insert(
             key,
             Flow {
                 generation,
                 meta,
                 binding: binding.clone(),
+                gate,
+                bytes: tcp.then(|| Arc::new(Semaphore::new(TCP_BUFFER))),
                 cancel: cancel.clone(),
                 inbox,
             },
@@ -334,7 +448,7 @@ impl LanForwarder {
         tokio::spawn(async move {
             // Revocation removes the lookup entry immediately; only the worker
             // can release capacity, after the socket future and context drop.
-            let _permits = (permit, peer_permit);
+            let _permits = permits;
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(()),
@@ -355,15 +469,17 @@ impl LanForwarder {
 
     fn parse_outbound(
         meta: &SnatFlowMeta,
-        raw: &[u8],
+        view: &ValidatedPacket<'_>,
+        src: Ipv4Addr,
         binding: &LanInterfaceBinding,
     ) -> io::Result<(FlowKey, Outbound)> {
-        let translation_overhead = if meta.via6_peer_src.is_some() {
-            IPV6_HEADER - IPV4_HEADER
-        } else {
-            0
-        };
-        if raw.len() > usize::from(VN_MTU) - translation_overhead {
+        let translation_overhead =
+            if meta.via6_peer_src.is_some() && view.parsed().version == IpVersion::V4 {
+                IPV6_HEADER - IPV4_HEADER
+            } else {
+                0
+            };
+        if view.parsed().total_len > usize::from(VN_MTU) - translation_overhead {
             return Err(invalid_packet("LAN packet exceeds the inner MTU"));
         }
         if !binding.subnet.contains_unicast_host(meta.dst_ipv4)
@@ -386,21 +502,13 @@ impl LanForwarder {
             return Err(invalid_packet("invalid 4via6 reply endpoint"));
         }
 
-        let parsed = parse_unicast_l3_packet(raw)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let IpAddr::V4(src) = parsed.src else {
-            return Err(invalid_packet("SNAT requires IPv4"));
-        };
-        if parsed.version != IpVersion::V4
-            || parsed.dst != IpAddr::V4(meta.dst_ipv4)
-            || parsed.proto != meta.proto
-            || parsed.dst_port != meta.dst_port
-        {
+        let parsed = view.parsed();
+        if parsed.proto != meta.proto || parsed.dst_port != meta.dst_port {
             return Err(invalid_packet(
                 "inner packet disagrees with authorized LAN destination",
             ));
         }
-        let segment = &raw[parsed.header_len..];
+        let segment = view.transport();
         let (transport, outbound) = match parsed.proto {
             VnProto::Tcp | VnProto::Udp => {
                 let src = parsed
@@ -447,28 +555,43 @@ impl LanForwarder {
     /// Cancel OS work and forbid further reply publication for matching flows.
     /// Replies handed to the caller earlier remain tagged for its epoch check.
     pub fn revoke_flows(&self, predicate: impl Fn(&SnatFlowMeta) -> bool) -> usize {
-        self.state.lock().unwrap().revoke(predicate)
+        self.state.write().unwrap().revoke(predicate)
     }
 
     /// Revalidate active sockets and tag subsequent replies with the current
     /// session. Replies already in the handoff queue keep their old generation.
     pub fn reconcile_sessions(&self, generation: impl Fn(&SnatFlowMeta) -> Option<u64>) -> usize {
-        let mut state = self.state.lock().unwrap();
-        let before = state.flows.len();
-        state.flows.retain(|_, flow| {
-            if let Some(generation) = generation(&flow.meta) {
-                flow.meta.session_generation = generation;
-                true
-            } else {
-                flow.cancel.cancel();
-                false
-            }
+        let mut state = self.state.write().unwrap();
+        let mut retired = 0;
+        state.flows.retain(|_, flows| {
+            let before = flows.len();
+            flows.retain(|_, flow| flow.reconcile(generation(&flow.meta)));
+            retired += before - flows.len();
+            !flows.is_empty()
         });
-        before - state.flows.len()
+        retired
+    }
+
+    pub(super) fn reconcile_peer(
+        &self,
+        peer: VerifyingKey,
+        generation: impl Fn(&SnatFlowMeta) -> Option<u64>,
+    ) -> usize {
+        let mut state = self.state.write().unwrap();
+        let Some(flows) = state.flows.get_mut(&peer) else {
+            return 0;
+        };
+        let before = flows.len();
+        flows.retain(|_, flow| flow.reconcile(generation(&flow.meta)));
+        let retired = before - flows.len();
+        if flows.is_empty() {
+            state.flows.remove(&peer);
+        }
+        retired
     }
 
     pub fn update_pool(&self, pool: VirtualNetworkPool) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         if state.pool != pool {
             state.revoke(|_| true);
             state.pool = pool;
@@ -476,11 +599,17 @@ impl LanForwarder {
     }
 
     pub fn active_flow_count(&self) -> usize {
-        self.state.lock().unwrap().flows.len()
+        self.state
+            .read()
+            .unwrap()
+            .flows
+            .values()
+            .map(HashMap::len)
+            .sum()
     }
 
     pub fn shutdown(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.write().unwrap();
         state.stopped = true;
         state.revoke(|_| true);
     }
@@ -499,10 +628,16 @@ enum Outbound {
 }
 
 struct FlowContext {
+    gate: Gate,
+    downstream: Option<Arc<dyn TcpDownstream>>,
+    #[cfg(target_os = "android")]
+    vpn: u64,
+    #[cfg(target_os = "android")]
+    permits: Option<Arc<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>,
     clock: FlowClock,
     key: FlowKey,
     generation: u64,
-    state: Weak<Mutex<State>>,
+    state: Weak<RwLock<State>>,
     meta: SnatFlowMeta,
     binding: LanInterfaceBinding,
     pool: VirtualNetworkPool,
@@ -510,19 +645,23 @@ struct FlowContext {
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     allow_loopback_lan: bool,
     #[cfg(test)]
-    echo_responder: Option<EchoResponder>,
+    echo_target: Option<SocketAddrV4>,
 }
 
 impl Drop for FlowContext {
     fn drop(&mut self) {
+        *self.gate.lock().unwrap() = None;
         if let Some(state) = self.state.upgrade() {
-            let mut state = state.lock().unwrap();
-            if state
-                .flows
-                .get(&self.key)
-                .is_some_and(|flow| flow.generation == self.generation)
+            let mut state = state.write().unwrap();
+            if let Some(flows) = state.flows.get_mut(&self.key.peer)
+                && flows
+                    .get(&self.key)
+                    .is_some_and(|flow| flow.generation == self.generation)
             {
-                state.flows.remove(&self.key);
+                flows.remove(&self.key);
+                if flows.is_empty() {
+                    state.flows.remove(&self.key.peer);
+                }
             }
         }
     }
@@ -532,44 +671,51 @@ impl FlowContext {
     // Revoke and a single nonblocking OS submission share one linearization
     // point. Never hold the flow table across readiness waits or reply().
     async fn submit<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.submit_while(operation, |_| true)
+            .await
+            .map(|result| result.expect("unconditional submission"))
+    }
+
+    async fn submit_while<T>(
+        &self,
+        operation: impl Future<Output = io::Result<T>>,
+        current: impl Fn(u64) -> bool,
+    ) -> io::Result<Option<T>> {
         let mut operation = std::pin::pin!(operation);
         std::future::poll_fn(|cx| {
-            let Some(state) = self.state.upgrade() else {
-                return std::task::Poll::Ready(Err(io::Error::other("LAN forwarder closed")));
+            let gate = self.gate.lock().unwrap();
+            let Some(session) = *gate else {
+                return std::task::Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()));
             };
-            let state = state.lock().unwrap();
-            if !state
-                .flows
-                .get(&self.key)
-                .is_some_and(|flow| flow.generation == self.generation)
-            {
-                return std::task::Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "LAN flow revoked",
-                )));
+            if !current(session) {
+                return std::task::Poll::Ready(Ok(None));
             }
+            let mut poll = || operation.as_mut().poll(cx).map(|result| result.map(Some));
             #[cfg(target_os = "android")]
-            if !super::tun::android::current_binding(&self.binding, Some(self.key.dst)) {
-                return std::task::Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
-            }
-            operation.as_mut().poll(cx)
+            return super::tun::android::with_binding(&self.binding, Some(self.key.dst), |lease| {
+                if lease == self.vpn {
+                    poll()
+                } else {
+                    std::task::Poll::Ready(Err(io::ErrorKind::NotConnected.into()))
+                }
+            })
+            .unwrap_or_else(|| std::task::Poll::Ready(Err(io::ErrorKind::NotConnected.into())));
+            #[cfg(not(target_os = "android"))]
+            poll()
         })
         .await
     }
 
-    async fn next(&self, inbox: &mut mpsc::Receiver<(u64, Outbound)>) -> Option<Outbound> {
+    async fn next(&self, inbox: &mut Inbox) -> Option<Outbound> {
         loop {
-            let (generation, packet) = inbox.recv().await?;
-            let state = self.state.upgrade()?;
-            let state = state.lock().unwrap();
-            let flow = state.flows.get(&self.key)?;
-            if flow.generation == self.generation && flow.meta.session_generation == generation {
+            let (generation, packet, _charge) = inbox.recv().await?;
+            if *self.gate.lock().unwrap() == Some(generation) {
                 return Some(packet);
             }
         }
     }
 
-    async fn run(&self, first: Outbound, inbox: mpsc::Receiver<(u64, Outbound)>) -> io::Result<()> {
+    async fn run(&self, first: Outbound, inbox: Inbox) -> io::Result<()> {
         match first {
             Outbound::Udp(payload) => self.run_udp(payload, inbox).await,
             Outbound::Tcp(syn) => self.run_tcp(syn, inbox).await,
@@ -577,7 +723,11 @@ impl FlowContext {
         }
     }
 
-    fn transport_socket(&self, kind: Type, proto: Protocol) -> io::Result<(Socket, SocketAddrV4)> {
+    async fn transport_socket(
+        &self,
+        kind: Type,
+        proto: Protocol,
+    ) -> io::Result<(Socket, SocketAddrV4)> {
         let port = self
             .meta
             .dst_port
@@ -590,7 +740,7 @@ impl FlowContext {
             socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
             return Ok((socket, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
         }
-        let socket = self.open_socket(kind, proto)?;
+        let socket = self.open_socket(kind, proto).await?;
         Ok((socket, SocketAddrV4::new(self.key.dst, port)))
     }
 
@@ -598,28 +748,51 @@ impl FlowContext {
     fn report_binding_failure(&self, error: &io::Error) {
         // A surviving flow can have a newer session after an ACL edit.
         // Never call the owner while holding the forwarder's lock.
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let meta = state
-            .lock()
-            .unwrap()
-            .flows
-            .get(&self.key)
-            .filter(|flow| flow.generation == self.generation)
-            .map(|flow| flow.meta.clone());
-        if let Some(meta) = meta {
+        if let Some(meta) = self.live_meta() {
             super::tun::android::binding_failed(&self.binding, &meta, error);
         }
     }
 
-    fn open_socket(&self, kind: Type, proto: Protocol) -> io::Result<Socket> {
-        let result = scoped_socket(&self.binding, kind, proto);
+    fn live_meta(&self) -> Option<SnatFlowMeta> {
+        let session_generation = (*self.gate.lock().unwrap())?;
+        Some(SnatFlowMeta {
+            session_generation,
+            ..self.meta.clone()
+        })
+    }
+
+    async fn open_socket(&self, kind: Type, proto: Protocol) -> io::Result<Socket> {
+        #[cfg(not(target_os = "android"))]
+        return scoped_socket(&self.binding, kind, proto);
         #[cfg(target_os = "android")]
-        if let Err(error) = &result {
-            self.report_binding_failure(error);
+        {
+            static SETUP: Semaphore = Semaphore::const_new(8);
+            let permit = SETUP.acquire().await.map_err(io::Error::other)?;
+            let binding = self.binding.clone();
+            let slots = self.permits.clone();
+            let gate = self.gate.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                // A cancelled waiter cannot release capacity while JNI owns the fd.
+                let guard = (slots, permit);
+                if gate.lock().unwrap().is_none() {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                scoped_socket(&binding, kind, proto).map(|socket| (socket, guard))
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if let Err(error) = &result {
+                self.report_binding_failure(error);
+            }
+            let (socket, _guard) = result?;
+            if self.gate.lock().unwrap().is_none()
+                || super::tun::android::with_binding(&self.binding, Some(self.key.dst), |id| id)
+                    != Some(self.vpn)
+            {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            Ok(socket)
         }
-        result
     }
 
     fn reply_ip_header_len(&self) -> usize {
@@ -641,7 +814,7 @@ impl FlowContext {
     fn record_oversize_reply(&self) {
         if let Some(state) = self.state.upgrade() {
             let count = {
-                let mut state = state.lock().unwrap();
+                let mut state = state.write().unwrap();
                 state.oversized_lan_replies = state.oversized_lan_replies.saturating_add(1);
                 state.oversized_lan_replies
             };
@@ -655,34 +828,71 @@ impl FlowContext {
         }
     }
 
-    fn reply(&self, segment: Vec<u8>) {
+    fn transport_reply(&self, header: &[u8], payload: &[u8], credit: ReplyCredit<'_>) -> Admission {
+        let (src, dst) = match self.meta.via6_peer_src {
+            Some(peer) => (
+                IpAddr::V6(encode_via6(&self.pool, self.meta.site_id, self.key.dst)),
+                IpAddr::V6(peer),
+            ),
+            None => (IpAddr::V4(self.key.dst), IpAddr::V4(self.key.src)),
+        };
+        let Ok(packet) = build_transport_reply(src, dst, self.meta.proto, header, payload) else {
+            return Admission::Revoked;
+        };
+        self.publish(packet, None, credit)
+    }
+
+    fn publish(&self, packet: Vec<u8>, session: Option<u64>, credit: ReplyCredit<'_>) -> Admission {
+        let gate = self.gate.lock().unwrap();
+        let Some(live) = *gate else {
+            return Admission::Revoked;
+        };
+        if session.is_some_and(|id| id != live) {
+            return Admission::Revoked;
+        }
+        let reply = LanReplyPacket {
+            meta: SnatFlowMeta {
+                session_generation: live,
+                ..self.meta.clone()
+            },
+            inner_ip_packet: packet,
+        };
+        if self.meta.proto == VnProto::Tcp
+            && let Some(sink) = &self.downstream
+        {
+            drop(gate);
+            return match sink.try_enqueue(&reply) {
+                Ok(()) => Admission::Accepted,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Admission::Backpressured,
+                Err(_) => Admission::Revoked,
+            };
+        }
+        if let Some(permit) = credit {
+            permit.send(reply);
+            return Admission::Accepted;
+        }
+        match self.reply_tx.try_send(reply) {
+            Ok(()) => Admission::Accepted,
+            Err(mpsc::error::TrySendError::Full(_)) => Admission::Backpressured,
+            Err(mpsc::error::TrySendError::Closed(_)) => Admission::Revoked,
+        }
+    }
+
+    fn publish_reply(&self, segment: Vec<u8>, session: Option<u64>) -> bool {
         if self.reply_ip_header_len() + segment.len() > usize::from(VN_MTU) {
             self.record_oversize_reply();
-            return;
+            return false;
         }
         let mut packet = ipv4_packet(self.key.dst, self.key.src, self.meta.proto, segment);
         if let Some(peer_v6) = self.meta.via6_peer_src {
             let Ok(translated) =
                 translate_ipv4_to_via6(&packet, &self.pool, self.meta.site_id, peer_v6)
             else {
-                return;
+                return false;
             };
             packet = translated;
         }
-        if let Some(state) = self.state.upgrade() {
-            let state = state.lock().unwrap();
-            if let Some(flow) = state
-                .flows
-                .get(&self.key)
-                .filter(|flow| flow.generation == self.generation)
-            {
-                // Publication is ordered against revoke/update_pool/shutdown.
-                let _ = self.reply_tx.try_send(LanReplyPacket {
-                    meta: flow.meta.clone(),
-                    inner_ip_packet: packet,
-                });
-            }
-        }
+        self.publish(packet, session, None) == Admission::Accepted
     }
 
     fn reply_ports(&self) -> (u16, u16) {
@@ -692,16 +902,35 @@ impl FlowContext {
         }
     }
 
-    async fn run_udp(
-        &self,
-        first: Vec<u8>,
-        mut inbox: mpsc::Receiver<(u64, Outbound)>,
-    ) -> io::Result<()> {
-        let (socket, dst) = self.transport_socket(Type::DGRAM, Protocol::UDP)?;
+    async fn run_udp(&self, first: Vec<u8>, inbox: Inbox) -> io::Result<()> {
+        let (socket, dst) = self.transport_socket(Type::DGRAM, Protocol::UDP).await?;
         let socket = UdpSocket::from_std(socket.into())?;
         self.submit(socket.connect(dst)).await?;
+        self.udp_loop(
+            socket,
+            first,
+            inbox,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn udp_loop(
+        &self,
+        socket: UdpSocket,
+        first: Vec<u8>,
+        mut inbox: Inbox,
+        #[cfg(test)] stall_after_first: Option<(&tokio::sync::Notify, &tokio::sync::Notify)>,
+    ) -> io::Result<()> {
         let mut idle = Instant::now() + UDP_SNAT_IDLE_TIMEOUT;
-        timeout_at(idle, self.submit(socket.send(&first))).await??;
+        let mut pending = Some((self.meta.session_generation, first));
+        let mut expires = Instant::now() + UDP_SEND_LIMIT;
+        let mut sent_once = false;
+        let mut header = [0; UDP_HEADER];
+        let (src, dst) = self.reply_ports();
+        put_u16(&mut header, 0, src);
+        put_u16(&mut header, 2, dst);
         let max_payload = usize::from(VN_MTU) - self.reply_ip_header_len() - UDP_HEADER;
         // The extra byte detects truncation on Unix. Winsock instead reports
         // WSAEMSGSIZE for any datagram that overflows the receive buffer.
@@ -709,16 +938,38 @@ impl FlowContext {
         loop {
             tokio::select! {
                 _ = sleep_until(idle) => return Ok(()),
-                next = self.next(&mut inbox) => {
-                    let Some(Outbound::Udp(payload)) = next else { return Ok(()) };
-                    timeout_at(idle, self.submit(socket.send(&payload))).await??;
-                    idle = Instant::now() + UDP_SNAT_IDLE_TIMEOUT;
+                next = inbox.recv(), if pending.is_none() => {
+                    let Some((session, Outbound::Udp(payload), _)) = next else { return Ok(()) };
+                    pending = Some((session, payload));
+                    expires = Instant::now() + UDP_SEND_LIMIT;
                 }
-                recv = socket.recv(&mut buffer) => {
+                _ = sleep_until(expires), if pending.is_some() => pending = None,
+                result = async {
+                    let (session, data) = pending.as_ref().unwrap();
+                    let send = socket.send(data);
+                    #[cfg(test)]
+                    let send = async {
+                        if sent_once && let Some((stalled, release)) = stall_after_first {
+                            stalled.notify_one();
+                            release.notified().await;
+                        }
+                        send.await
+                    };
+                    self.submit_while(send, |live| {
+                        *session == live && Instant::now() < expires.min(idle)
+                    }).await
+                }, if pending.is_some() => {
+                    pending = None;
+                    if result?.is_some() {
+                        sent_once = true;
+                        idle = Instant::now() + UDP_SNAT_IDLE_TIMEOUT;
+                    }
+                }
+                recv = socket.recv(&mut buffer), if sent_once => {
                     match recv {
                         Ok(len) if len <= max_payload => {
                             idle = Instant::now() + UDP_SNAT_IDLE_TIMEOUT;
-                            self.reply(udp_segment(self.reply_ports(), &buffer[..len]));
+                            self.transport_reply(&header, &buffer[..len], None);
                         }
                         Ok(_) => self.record_oversize_reply(),
                         #[cfg(windows)]
@@ -730,77 +981,145 @@ impl FlowContext {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
-    async fn run_echo(
-        &self,
-        mut request: Vec<u8>,
-        mut inbox: mpsc::Receiver<(u64, Outbound)>,
-    ) -> io::Result<()> {
+    async fn run_echo(&self, request: Vec<u8>, inbox: Inbox) -> io::Result<()> {
         #[cfg(test)]
-        if let Some(echo) = &self.echo_responder {
-            loop {
-                let reply = echo(&self.binding, self.key.dst, &request)?;
-                self.reply(matching_echo_reply(
-                    &request,
-                    &reply,
-                    read_u16(&request, 4),
-                )?);
-                let Ok(Some(Outbound::Echo(next))) =
-                    timeout(ICMP_SNAT_IDLE_TIMEOUT, self.next(&mut inbox)).await
-                else {
-                    return Ok(());
-                };
-                request = next;
-            }
+        if let Some(target) = self.echo_target {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            return self
+                .echo_loop(EchoSocket::Direct(socket), target, 0xabcd, request, inbox)
+                .await;
         }
-        #[cfg(any(target_os = "linux", target_os = "android", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let kind = Type::DGRAM;
-            #[cfg(windows)]
-            let kind = Type::RAW;
-            let socket = UdpSocket::from_std(self.open_socket(kind, Protocol::ICMPV4)?.into())?;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let socket = self.open_socket(Type::DGRAM, Protocol::ICMPV4).await?;
+            let socket = UdpSocket::from_std(socket.into())?;
             let wire_id = socket.local_addr()?.port();
-            #[cfg(windows)]
-            let lease = EchoId::reserve()?;
-            #[cfg(windows)]
-            let wire_id = lease.0;
-            loop {
-                let reply = timeout(
-                    ICMP_SNAT_IDLE_TIMEOUT,
-                    scoped_echo(
-                        self,
-                        &socket,
-                        &self.binding,
-                        self.key.dst,
-                        &request,
-                        wire_id,
-                    ),
-                )
-                .await??;
-                self.reply(reply);
-                let Ok(Some(Outbound::Echo(next))) =
-                    timeout(ICMP_SNAT_IDLE_TIMEOUT, self.next(&mut inbox)).await
-                else {
-                    return Ok(());
-                };
-                request = next;
-            }
+            let target = SocketAddrV4::new(self.key.dst, 0);
+            self.echo_loop(EchoSocket::Direct(socket), target, wire_id, request, inbox)
+                .await
+        }
+        #[cfg(windows)]
+        {
+            let subscription = EchoSubscription::open(&self.binding, self.key.dst)?;
+            let wire_id = subscription.id.0;
+            let target = SocketAddrV4::new(self.key.dst, 0);
+            self.echo_loop(
+                EchoSocket::Shared(subscription),
+                target,
+                wire_id,
+                request,
+                inbox,
+            )
+            .await
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "scoped ICMP is unavailable on this platform",
-        ))
+        {
+            let _ = (request, inbox);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "scoped ICMP is unavailable on this platform",
+            ))
+        }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", windows, test)))]
-    async fn run_echo(&self, _: Vec<u8>, _: mpsc::Receiver<(u64, Outbound)>) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "scoped ICMP is unavailable on this platform",
-        ))
+    #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+    async fn echo_loop(
+        &self,
+        mut endpoint: EchoSocket,
+        target: SocketAddrV4,
+        wire_id: u16,
+        first: Vec<u8>,
+        mut inbox: Inbox,
+    ) -> io::Result<()> {
+        let (socket, mut replies) = endpoint.parts();
+        let mut idle = self.clock.now() + ICMP_SNAT_IDLE_TIMEOUT;
+        let mut response_limit = Duration::from_secs(2);
+        let mut window = VecDeque::<EchoProbe>::with_capacity(ECHO_WINDOW);
+        let mut pending = Some((self.meta.session_generation, echo_on_wire(first, wire_id)));
+        let mut buffer = [0; VN_MTU as usize + 60];
+        loop {
+            let now = self.clock.now();
+            if now >= idle {
+                return Ok(());
+            }
+            window.retain(|probe| now < probe.deadline);
+            let deadline = window
+                .iter()
+                .map(|probe| probe.deadline)
+                .fold(idle, Instant::min);
+            tokio::select! {
+                _ = self.clock.wait_until(deadline) => continue,
+                next = inbox.recv(), if pending.is_none() => {
+                    let Some((session, Outbound::Echo(request), _)) = next else { return Ok(()) };
+                    // Never let an old generation occupy the new window. Drop
+                    // excess probes without evicting an outstanding request.
+                    window.retain(|probe| probe.session == session);
+                    if window.len() < ECHO_WINDOW
+                        && !window.iter().any(|probe| probe.request[6..] == request[6..])
+                    {
+                        pending = Some((session, echo_on_wire(request, wire_id)));
+                    }
+                }
+                sent = async {
+                    let (session, request) = pending.as_ref().unwrap();
+                    self.submit_while(socket.send_to(request, target), |live| {
+                        live == *session && self.clock.now() < idle
+                    }).await
+                }, if pending.is_some() => {
+                    let (session, mut request) = pending.take().unwrap();
+                    if sent?.is_none() {
+                        continue;
+                    }
+                    let TransportKey::Echo { id } = self.key.transport else { unreachable!() };
+                    put_u16(&mut request, 4, id);
+                    let sent = self.clock.now();
+                    idle = sent + ICMP_SNAT_IDLE_TIMEOUT;
+                    window.push_back(EchoProbe { session, request, sent, deadline: sent + response_limit });
+                }
+                received = async {
+                    if let Some(rx) = &mut replies {
+                        let bytes = rx.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+                        buffer[..bytes.len()].copy_from_slice(&bytes);
+                        Ok((bytes.len(), target.into()))
+                    } else {
+                        socket.recv_from(&mut buffer).await
+                    }
+                } => {
+                    let (len, from) = match received {
+                        #[cfg(windows)]
+                        Err(error) if error.raw_os_error() == Some(10040) => continue,
+                        result => result?,
+                    };
+                    if from.ip() != IpAddr::V4(*target.ip()) {
+                        continue;
+                    }
+                    let reply = &buffer[..len];
+                    #[cfg(windows)]
+                    let Some(reply) = raw_icmp_payload(reply, self.key.dst, self.binding.local_ip) else {
+                        continue;
+                    };
+                    if reply.len() < 8 || read_u16(reply, 4) != wire_id {
+                        continue;
+                    }
+                    let now = self.clock.now();
+                    let Some(index) = window.iter().position(|probe| {
+                        now < probe.deadline && reply.get(6..) == Some(&probe.request[6..])
+                    }) else { continue };
+                    let probe = &window[index];
+                    let Ok(reply) = matching_echo_reply(&probe.request, reply, wire_id) else {
+                        continue;
+                    };
+                    if self.publish_reply(reply, Some(probe.session)) {
+                        idle = now + ICMP_SNAT_IDLE_TIMEOUT;
+                        // Smooth four RTTs, with room for a slow or reordered LAN reply.
+                        let sample = now.saturating_duration_since(probe.sent);
+                        response_limit = (response_limit * 3 / 4 + sample)
+                            .clamp(Duration::from_millis(500), Duration::from_secs(3));
+                    }
+                    window.remove(index);
+                }
+            }
+        }
     }
 }
 
@@ -894,39 +1213,150 @@ fn scoped_socket(binding: &LanInterfaceBinding, kind: Type, proto: Protocol) -> 
     Ok(socket)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-async fn scoped_echo(
-    flow: &FlowContext,
-    socket: &UdpSocket,
-    _binding: &LanInterfaceBinding,
-    dst: Ipv4Addr,
-    request: &[u8],
-    wire_id: u16,
-) -> io::Result<Vec<u8>> {
-    let target = SocketAddrV4::new(dst, 0);
-    let mut wire_request = request.to_vec();
-    put_u16(&mut wire_request, 4, wire_id);
-    wire_request[2..4].fill(0);
-    let sum = ipv4_header_checksum(&wire_request);
-    put_u16(&mut wire_request, 2, sum);
-    flow.submit(socket.send_to(&wire_request, target)).await?;
-    let mut buffer = [0; VN_MTU as usize + 60];
-    loop {
-        let (len, from) = match socket.recv_from(&mut buffer).await {
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+fn echo_on_wire(mut request: Vec<u8>, wire_id: u16) -> Vec<u8> {
+    put_u16(&mut request, 4, wire_id);
+    put_u16(&mut request, 2, 0);
+    let sum = ipv4_header_checksum(&request);
+    put_u16(&mut request, 2, sum);
+    request
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+enum EchoSocket {
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    Direct(UdpSocket),
+    #[cfg(windows)]
+    Shared(EchoSubscription),
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
+impl EchoSocket {
+    fn parts(&mut self) -> (&UdpSocket, Option<&mut mpsc::Receiver<Vec<u8>>>) {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "android", test))]
+            Self::Direct(socket) => (socket, None),
             #[cfg(windows)]
-            Err(error) if error.raw_os_error() == Some(10040) => continue,
-            result => result?,
-        };
-        if from.ip() != IpAddr::V4(dst) {
-            continue;
+            Self::Shared(sub) => (&sub.hub.socket, Some(&mut sub.rx)),
         }
-        let reply = &buffer[..len];
-        #[cfg(windows)]
-        let Some(reply) = raw_icmp_payload(reply, dst, _binding.local_ip) else {
-            continue;
+    }
+}
+
+#[cfg(windows)]
+struct EchoHub {
+    socket: Arc<UdpSocket>,
+    members: Mutex<HashMap<u16, (Ipv4Addr, mpsc::Sender<Vec<u8>>)>>,
+    stop: CancellationToken,
+}
+
+#[cfg(windows)]
+impl Drop for EchoHub {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+#[cfg(windows)]
+struct EchoSubscription {
+    id: EchoId,
+    hub: Arc<EchoHub>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+#[cfg(windows)]
+impl Drop for EchoSubscription {
+    fn drop(&mut self) {
+        self.hub.members.lock().unwrap().remove(&self.id.0);
+    }
+}
+
+#[cfg(windows)]
+impl EchoSubscription {
+    fn open(pin: &LanInterfaceBinding, target: Ipv4Addr) -> io::Result<Self> {
+        type Key = (u32, String, Ipv4Addr);
+        static HUBS: std::sync::LazyLock<Mutex<HashMap<Key, Weak<EchoHub>>>> =
+            std::sync::LazyLock::new(Default::default);
+        let id = EchoId::reserve()?;
+        let key = (
+            pin.interface_index,
+            pin.interface_name.clone(),
+            pin.local_ip,
+        );
+        let mut hubs = HUBS.lock().unwrap();
+        let hub = if let Some(hub) = hubs
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .filter(|hub| !hub.stop.is_cancelled())
+        {
+            hub
+        } else {
+            let socket = scoped_socket(pin, Type::RAW, Protocol::ICMPV4)?;
+            let socket = Arc::new(UdpSocket::from_std(socket.into())?);
+            let hub = Arc::new(EchoHub {
+                socket: socket.clone(),
+                members: Mutex::default(),
+                stop: CancellationToken::new(),
+            });
+            hubs.retain(|_, hub| hub.strong_count() != 0);
+            hubs.insert(key, Arc::downgrade(&hub));
+            tokio::spawn(Self::dispatch(
+                socket,
+                Arc::downgrade(&hub),
+                pin.local_ip,
+                hub.stop.clone(),
+            ));
+            hub
         };
-        if let Ok(reply) = matching_echo_reply(request, reply, wire_id) {
-            return Ok(reply);
+        let (tx, rx) = mpsc::channel(ECHO_WINDOW);
+        {
+            let mut members = hub.members.lock().unwrap();
+            if hub.stop.is_cancelled() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            members.insert(id.0, (target, tx));
+        }
+        Ok(Self { id, hub, rx })
+    }
+
+    async fn dispatch(
+        socket: Arc<UdpSocket>,
+        hub: Weak<EchoHub>,
+        local: Ipv4Addr,
+        stop: CancellationToken,
+    ) {
+        let mut buf = [0; VN_MTU as usize + 60];
+        loop {
+            let received = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                result = socket.recv_from(&mut buf) => result,
+            };
+            let Some(hub) = hub.upgrade() else { return };
+            let (len, source) = match received {
+                Ok(pair) => pair,
+                Err(error) if error.raw_os_error() == Some(10040) => continue,
+                Err(_) => {
+                    hub.stop.cancel();
+                    hub.members.lock().unwrap().clear();
+                    return;
+                }
+            };
+            let IpAddr::V4(src) = source.ip() else {
+                continue;
+            };
+            let Some(reply) = raw_icmp_payload(&buf[..len], src, local) else {
+                continue;
+            };
+            if reply.len() < 8 || reply[..2] != [0, 0] {
+                continue;
+            }
+            let members = hub.members.lock().unwrap();
+            if let Some((expected, tx)) = members.get(&read_u16(reply, 4))
+                && *expected == src
+                && let Ok(permit) = tx.try_reserve()
+            {
+                permit.send(buf[..len].to_vec());
+            }
         }
     }
 }
@@ -1144,22 +1574,51 @@ struct TcpHeader {
 }
 
 impl TcpHeader {
-    fn encode(self, ports: (u16, u16), payload: &[u8]) -> Vec<u8> {
+    fn write(self, ports: (u16, u16), out: &mut [u8; TCP_HEADER + 4]) -> &[u8] {
         let header_len = TCP_HEADER + if self.mss.is_some() { 4 } else { 0 };
-        let mut segment = vec![0; header_len];
-        put_u16(&mut segment, 0, ports.0);
-        put_u16(&mut segment, 2, ports.1);
-        put_u32(&mut segment, 4, self.seq);
-        put_u32(&mut segment, 8, self.ack);
+        let segment = &mut out[..header_len];
+        put_u16(segment, 0, ports.0);
+        put_u16(segment, 2, ports.1);
+        put_u32(segment, 4, self.seq);
+        put_u32(segment, 8, self.ack);
         segment[12] = (header_len as u8 / 4) << 4;
         segment[13] = self.flags;
-        put_u16(&mut segment, 14, self.window);
+        put_u16(segment, 14, self.window);
         if let Some(mss) = self.mss {
             segment[20..22].copy_from_slice(&[2, 4]);
-            put_u16(&mut segment, 22, mss);
+            put_u16(segment, 22, mss);
         }
+        segment
+    }
+
+    #[cfg(test)]
+    fn encode(self, ports: (u16, u16), payload: &[u8]) -> Vec<u8> {
+        let mut segment = self.write(ports, &mut [0; TCP_HEADER + 4]).to_vec();
         segment.extend_from_slice(payload);
         segment
+    }
+}
+
+#[derive(Default)]
+struct Rtt {
+    estimate: Option<(Duration, Duration)>,
+}
+
+impl Rtt {
+    fn observe(&mut self, sample: Duration) {
+        self.estimate = Some(match self.estimate {
+            None => (sample, sample / 2),
+            Some((mean, deviation)) => (
+                (mean * 7 + sample) / 8,
+                (deviation * 3 + mean.abs_diff(sample)) / 4,
+            ),
+        });
+    }
+
+    fn timeout(&self) -> Duration {
+        self.estimate.map_or(TCP_RETRY, |(mean, deviation)| {
+            (mean + deviation * 4).clamp(Duration::from_millis(100), TCP_RETRY * 8)
+        })
     }
 }
 
@@ -1169,6 +1628,7 @@ struct Flight {
     payload: Vec<u8>,
     deadline: Instant,
     retries: u8,
+    sample_from: Option<Instant>,
 }
 
 struct TcpBridge<'a> {
@@ -1180,6 +1640,14 @@ struct TcpBridge<'a> {
     snd_una: u32,
     snd_nxt: u32,
     duplicate_acks: u8,
+    data_acked: u16,
+    gap_end: Option<u32>,
+    rtt: Rtt,
+    unsent: Option<(u8, Vec<u8>)>,
+    ack_pending: bool,
+    local_retry: Option<Instant>,
+    local_delay: Duration,
+    trim_at: Option<Instant>,
     established: bool,
     member_fin: bool,
     lan_fin: bool,
@@ -1203,6 +1671,14 @@ impl<'a> TcpBridge<'a> {
             snd_una: iss,
             snd_nxt: iss,
             duplicate_acks: 0,
+            data_acked: 0,
+            gap_end: None,
+            rtt: Rtt::default(),
+            unsent: None,
+            ack_pending: false,
+            local_retry: None,
+            local_delay: LOCAL_RETRY,
+            trim_at: None,
             established: false,
             member_fin: false,
             lan_fin: false,
@@ -1214,7 +1690,17 @@ impl<'a> TcpBridge<'a> {
         }
     }
 
-    fn emit(&self, seq: u32, flags: u8, data: &[u8]) {
+    fn emit(&self, seq: u32, flags: u8, data: &[u8]) -> Admission {
+        self.emit_with_credit(seq, flags, data, None)
+    }
+
+    fn emit_with_credit(
+        &self,
+        seq: u32,
+        flags: u8,
+        data: &[u8],
+        credit: ReplyCredit<'_>,
+    ) -> Admission {
         self.flow.reply_tcp(
             TcpHeader {
                 seq,
@@ -1224,11 +1710,29 @@ impl<'a> TcpBridge<'a> {
                 mss: (flags & TCP_SYN != 0).then(|| self.flow.member_mss()),
             },
             data,
-        );
+            credit,
+        )
     }
 
-    fn ack(&self) {
-        self.emit(self.snd_nxt, TCP_ACK, &[]);
+    fn retry_local(&mut self) {
+        if self.local_retry.is_none() {
+            self.local_retry = Some(Instant::now() + self.local_delay);
+            self.local_delay = (self.local_delay * 2).min(Duration::from_millis(100));
+        }
+    }
+
+    fn ack(&mut self) {
+        if self.ack_pending {
+            return;
+        }
+        match self.emit(self.snd_nxt, TCP_ACK, &[]) {
+            Admission::Accepted => self.local_delay = LOCAL_RETRY,
+            Admission::Revoked => self.reset = true,
+            Admission::Backpressured => {
+                self.ack_pending = true;
+                self.retry_local();
+            }
+        }
     }
 
     fn window(&self) -> u16 {
@@ -1240,39 +1744,111 @@ impl<'a> TcpBridge<'a> {
     }
 
     fn send_new(&mut self, flags: u8, payload: Vec<u8>) {
+        self.send_with_credit(flags, payload, None);
+    }
+
+    fn send_with_credit(&mut self, flags: u8, payload: Vec<u8>, credit: ReplyCredit<'_>) {
         let seq = self.snd_nxt;
+        match self.emit_with_credit(seq, flags, &payload, credit) {
+            Admission::Revoked => {
+                self.reset = true;
+                return;
+            }
+            Admission::Backpressured => {
+                self.unsent = Some((flags, payload));
+                self.retry_local();
+                return;
+            }
+            Admission::Accepted => {}
+        }
+        self.ack_pending = false;
+        self.local_delay = LOCAL_RETRY;
         let advance = payload.len() as u32 + u32::from(flags & (TCP_SYN | TCP_FIN) != 0);
         self.snd_nxt = seq.wrapping_add(advance);
-        self.emit(seq, flags, &payload);
+        let now = Instant::now();
         self.flights.push_back(Flight {
             seq,
             flags,
             payload,
-            deadline: Instant::now() + TCP_RETRY,
+            deadline: now + self.rtt.timeout(),
             retries: 0,
+            sample_from: Some(now),
         });
     }
 
+    fn flush_local(&mut self) {
+        self.local_retry = None;
+        if self.ack_pending {
+            self.ack_pending = false;
+            self.ack();
+        }
+        if self.ack_pending || self.reset {
+            return;
+        }
+        if let Some((flags, mut payload)) = self.unsent.take() {
+            // A member window can shrink while waiting for downstream credit.
+            let credit = self.credit();
+            if flags & TCP_SYN == 0 && (credit == 0 || self.flights.len() >= MAX_FLIGHTS) {
+                self.unsent = Some((flags, payload));
+                return;
+            }
+            if payload.len() > credit {
+                let tail = payload.split_off(credit);
+                self.send_new(flags, payload);
+                if let Some((_, head)) = &mut self.unsent {
+                    head.extend(tail);
+                } else {
+                    self.unsent = Some((flags, tail));
+                }
+            } else {
+                self.send_new(flags, payload);
+            }
+        }
+    }
+
     fn retransmit(&mut self) -> io::Result<()> {
-        let flight = self.flights.front_mut().unwrap();
+        let Some(flight) = self.flights.front() else {
+            // A duplicate SYN while its first reply still awaits local credit.
+            return Ok(());
+        };
         if flight.retries >= TCP_MAX_RETRIES {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "member did not ACK TCP segment",
             ));
         }
-        flight.retries += 1;
-        flight.deadline = Instant::now() + TCP_RETRY * (1 << flight.retries.min(3));
-        let flight = self.flights.front().unwrap();
-        self.emit(flight.seq, flight.flags, &flight.payload);
+        let status = self.emit(flight.seq, flight.flags, &flight.payload);
+        let flight = self.flights.front_mut().unwrap();
+        match status {
+            Admission::Accepted => {
+                self.local_delay = LOCAL_RETRY;
+                flight.sample_from = None;
+                flight.retries += 1;
+                let delay = self.rtt.timeout() * (1 << flight.retries.min(3));
+                flight.deadline = Instant::now() + delay.min(TCP_RETRY * 8);
+                self.ack_pending = false;
+            }
+            Admission::Backpressured => {
+                flight.deadline = Instant::now() + self.local_delay;
+                self.local_delay = (self.local_delay * 2).min(Duration::from_millis(100));
+            }
+            Admission::Revoked => self.reset = true,
+        }
         Ok(())
     }
 
     fn slide(&mut self, ack: u32) {
         let mut bytes = ack.wrapping_sub(self.snd_una) as usize;
+        let mut sample = None;
+        let mut ambiguous = false;
         while bytes != 0 {
             let flight = self.flights.front_mut().unwrap();
             let span = flight.payload.len() + usize::from(flight.flags & (TCP_SYN | TCP_FIN) != 0);
+            self.data_acked = self
+                .data_acked
+                .saturating_add(bytes.min(flight.payload.len()) as u16);
+            ambiguous |= flight.sample_from.is_none();
+            sample = flight.sample_from.take();
             if bytes < span {
                 // SYN and FIN always occupy their own segment.
                 flight.payload.drain(..bytes);
@@ -1282,8 +1858,11 @@ impl<'a> TcpBridge<'a> {
             bytes -= span;
             self.flights.pop_front();
         }
+        if !ambiguous && let Some(sent) = sample {
+            self.rtt.observe(sent.elapsed());
+        }
         if let Some(head) = self.flights.front_mut() {
-            head.deadline = Instant::now() + TCP_RETRY;
+            head.deadline = Instant::now() + self.rtt.timeout();
             head.retries = 0;
         }
         self.snd_una = ack;
@@ -1293,20 +1872,55 @@ impl<'a> TcpBridge<'a> {
     fn wrote_to_lan(&mut self, written: usize) {
         let reopen = self.window() == 0 && !self.member_fin;
         self.to_lan.drain(..written);
+        if self.to_lan.len() <= TRIM_THRESHOLD && self.to_lan.capacity() > LARGE_QUEUE {
+            self.trim_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+        }
         if reopen {
             self.ack();
         }
     }
 
-    fn read_limit(&self) -> usize {
-        if !self.established || self.lan_fin || self.flights.len() >= MAX_FLIGHTS {
+    fn trim_queue(&mut self) {
+        self.trim_at = None;
+        let small = self.to_lan.drain(..).collect();
+        let large = std::mem::replace(&mut self.to_lan, small);
+        let mut pool = LAN_BUFFERS.lock().unwrap();
+        if pool.len() < 8 && large.capacity() <= TCP_BUFFER + 1 {
+            pool.push(large);
+        }
+    }
+
+    fn credit(&self) -> usize {
+        let outstanding = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        usize::from(self.peer_window).saturating_sub(outstanding)
+    }
+
+    fn read_credit(&self) -> usize {
+        if !self.established
+            || self.lan_fin
+            || self.flights.len() >= MAX_FLIGHTS
+            || self.unsent.is_some()
+            || self.ack_pending
+        {
             return 0;
         }
-        let outstanding = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
-        usize::from(self.peer_window)
-            .min(TCP_BUFFER)
-            .saturating_sub(outstanding)
-            .min(self.send_mss)
+        self.credit().min(self.send_mss)
+    }
+
+    fn read_limit(&self) -> usize {
+        let limit = self.read_credit();
+        if limit == 0 {
+            return 0;
+        }
+        let Some(sink) = &self.flow.downstream else {
+            return limit;
+        };
+        let Some(meta) = self.flow.live_meta() else {
+            return 0;
+        };
+        let budget = sink.datagram_budget(&meta);
+        tcp_read_cap(limit, budget, self.flow.meta.via6_peer_src.is_some())
     }
 
     fn activity(&mut self, was_closing: bool) {
@@ -1336,8 +1950,27 @@ impl<'a> TcpBridge<'a> {
             return Ok(());
         }
         let closing = self.member_fin && self.lan_fin;
-        if !segment.has(TCP_ACK) || acked > outstanding {
+        if !segment.has(TCP_ACK) || (!self.established && outstanding == 0) {
             return Ok(());
+        }
+        let stale = acked > outstanding;
+        if stale {
+            // A later in-window segment advanced the opposite ACK first.
+            // Only a contiguous fill inside that observed gap is eligible.
+            let behind = self.snd_una.wrapping_sub(segment.ack);
+            if !self.established
+                || self.member_fin
+                || self.lan_fin
+                || segment.flags & !(TCP_ACK | TCP_PSH) != 0
+                || segment.payload.is_empty()
+                || segment.seq != self.rcv_nxt
+                || !(1..=u32::from(self.data_acked)).contains(&behind)
+                || !self.gap_end.is_some_and(|end| {
+                    segment.payload.len() <= end.wrapping_sub(self.rcv_nxt) as usize
+                })
+            {
+                return Ok(());
+            }
         }
         if self.established
             && segment.seq == self.rcv_nxt.wrapping_sub(1)
@@ -1357,6 +1990,31 @@ impl<'a> TcpBridge<'a> {
         // never append it twice; gaps and fully old segments only elicit an ACK.
         let skip = self.rcv_nxt.wrapping_sub(segment.seq) as usize;
         let span = segment.payload.len() + usize::from(fin);
+        let ahead = segment.seq.wrapping_sub(self.rcv_nxt) as usize;
+        if self.established
+            && !self.member_fin
+            && !self.lan_fin
+            && !stale
+            && segment.flags & !(TCP_ACK | TCP_PSH) == 0
+            && span != 0
+            && ahead > 0
+            && ahead.saturating_add(span) <= usize::from(self.window())
+        {
+            // Record the hole, not the suffix: the spec still requires
+            // in-order upload acceptance and cumulative confirmation only.
+            if self
+                .gap_end
+                .is_none_or(|end| ahead > end.wrapping_sub(self.rcv_nxt) as usize)
+            {
+                self.gap_end = Some(segment.seq);
+            }
+            if acked != 0 {
+                self.slide(segment.ack);
+                self.peer_window = segment.window;
+            }
+            self.ack();
+            return Ok(());
+        }
         if skip > span || (span != 0 && skip == span) || span - skip > usize::from(self.window()) {
             self.ack();
             return Ok(());
@@ -1366,6 +2024,46 @@ impl<'a> TcpBridge<'a> {
         }
 
         self.established = true;
+        if !stale {
+            self.peer_window_update(&segment, acked, outstanding, span)?;
+        }
+        if span != 0 {
+            let data = &segment.payload[skip..];
+            if self.to_lan.capacity() <= LARGE_QUEUE
+                && self.to_lan.len() + data.len() > LARGE_QUEUE
+                && let Some(mut large) = LAN_BUFFERS.lock().unwrap().pop()
+            {
+                large.append(&mut self.to_lan);
+                self.to_lan = large;
+            }
+            self.to_lan.extend(data);
+            if self.to_lan.len() > TRIM_THRESHOLD {
+                self.trim_at = None;
+            }
+            let advance = (span - skip) as u32;
+            if self
+                .gap_end
+                .is_some_and(|end| advance >= end.wrapping_sub(self.rcv_nxt))
+            {
+                self.gap_end = None;
+            }
+            self.rcv_nxt = self.rcv_nxt.wrapping_add(advance);
+            self.member_fin |= fin;
+            self.ack();
+        }
+        if !stale {
+            self.activity(closing);
+        }
+        Ok(())
+    }
+
+    fn peer_window_update(
+        &mut self,
+        segment: &TcpSegment,
+        acked: u32,
+        outstanding: u32,
+        span: usize,
+    ) -> io::Result<()> {
         if acked != 0 {
             self.slide(segment.ack);
         } else if outstanding != 0 && span == 0 && segment.window == self.peer_window {
@@ -1377,24 +2075,15 @@ impl<'a> TcpBridge<'a> {
             self.duplicate_acks = 0;
         }
         self.peer_window = segment.window;
-        if span != 0 {
-            self.to_lan.extend(&segment.payload[skip..]);
-            self.rcv_nxt = self.rcv_nxt.wrapping_add((span - skip) as u32);
-            self.member_fin |= fin;
-            self.ack();
-        }
-        self.activity(closing);
         Ok(())
     }
 
-    async fn run(
-        &mut self,
-        stream: TcpStream,
-        mut inbox: mpsc::Receiver<(u64, Outbound)>,
-    ) -> io::Result<()> {
-        let (mut read, mut write) = stream.into_split();
-        let mut buffer = [0; TCP_MSS_V4 as usize];
-        let mut probe_at = Instant::now() + TCP_RETRY;
+    async fn run(&mut self, stream: TcpStream, mut inbox: Inbox) -> io::Result<()> {
+        let (read, mut write) = stream.into_split();
+        let flow = self.flow;
+        let mut probe_at = None;
+        let mut probe_delay = TCP_RETRY;
+        let mut peek = [0; 1];
         self.idle = self.flow.clock.now() + L3_TCP_HANDSHAKE;
         self.send_new(TCP_SYN | TCP_ACK, Vec::new());
         loop {
@@ -1405,22 +2094,61 @@ impl<'a> TcpBridge<'a> {
                 self.flow.submit(write.shutdown()).await?;
                 self.lan_write_closed = true;
             }
-            if self.lan_write_closed && self.lan_fin && self.flights.is_empty() {
+            if self.unsent.is_some()
+                && self.local_retry.is_none()
+                && self.credit() != 0
+                && self.flights.len() < MAX_FLIGHTS
+            {
+                self.flush_local();
+                continue;
+            }
+            if self.lan_write_closed
+                && self.lan_fin
+                && self.flights.is_empty()
+                && self.unsent.is_none()
+                && !self.ack_pending
+            {
                 return Ok(());
             }
-            let limit = self.read_limit();
+            let can_read = self.read_credit() != 0;
             let pending = self.to_lan.as_slices().0;
             let deadline = self.flights.front().map(|flight| flight.deadline);
-            let probing =
-                self.established && !self.lan_fin && deadline.is_none() && self.peer_window == 0;
+            let probing = self.established
+                && (!self.lan_fin || self.unsent.is_some())
+                && deadline.is_none()
+                && self.peer_window == 0;
+            if !probing {
+                probe_at = None;
+                probe_delay = TCP_RETRY;
+            } else if self.unsent.is_some() && probe_at.is_none() {
+                probe_at = Some(Instant::now() + probe_delay);
+            }
+            let wake = [deadline, probe_at, self.local_retry, self.trim_at]
+                .into_iter()
+                .flatten()
+                .min();
             tokio::select! {
                 _ = self.flow.clock.wait_until(self.idle) => return Ok(()),
-                _ = sleep_until(deadline.unwrap_or(probe_at)), if deadline.is_some() => {
-                    self.retransmit()?;
+                _ = sleep_until(wake.unwrap_or(self.idle)), if wake.is_some() => {
+                    let now = Instant::now();
+                    if self.trim_at.is_some_and(|at| at <= now) {
+                        self.trim_queue();
+                    }
+                    if deadline.is_some_and(|at| at <= now) {
+                        self.retransmit()?;
+                    }
+                    if self.local_retry.is_some_and(|at| at <= now) {
+                        self.flush_local();
+                    }
+                    if probe_at.is_some_and(|at| at <= now) && self.flights.is_empty() {
+                        self.emit(self.snd_nxt.wrapping_sub(1), TCP_ACK, &[]);
+                        probe_delay = (probe_delay * 2).min(Duration::from_secs(30));
+                        probe_at = Some(now + probe_delay);
+                    }
                 }
-                _ = sleep_until(probe_at), if probing => {
-                    self.emit(self.snd_nxt.wrapping_sub(1), TCP_ACK, &[]);
-                    probe_at = Instant::now() + TCP_RETRY * 4;
+                demand = read.as_ref().peek(&mut peek), if probing && probe_at.is_none() => {
+                    demand?; // Both data and EOF need send credit.
+                    probe_at = Some(Instant::now() + probe_delay);
                 }
                 next = self.flow.next(&mut inbox) => {
                     let Some(Outbound::Tcp(segment)) = next else { return Ok(()) };
@@ -1434,15 +2162,36 @@ impl<'a> TcpBridge<'a> {
                     }
                     self.wrote_to_lan(written);
                 }
-                result = read.read(&mut buffer[..limit]), if limit != 0 => {
-                    let len = result?;
-                    if self.flow.clock.now() >= self.idle { return Ok(()); }
-                    if len == 0 {
-                        self.lan_fin = true;
-                        self.send_new(TCP_FIN | TCP_ACK, Vec::new());
-                    } else {
-                        self.send_new(TCP_PSH | TCP_ACK, buffer[..len].to_vec());
+                result = async {
+                    read.readable().await?;
+                    let limit = self.read_limit();
+                    if limit == 0 {
+                        return Err(io::ErrorKind::PermissionDenied.into());
                     }
+                    // Reserve only after readiness, and keep the permit until
+                    // publication. A false positive returns it without a read.
+                    let credit = if flow.downstream.is_none() {
+                        Some(flow.reply_tx.reserve().await.map_err(|_| io::ErrorKind::BrokenPipe)?)
+                    } else {
+                        None
+                    };
+                    let mut payload = vec![0; limit];
+                    let len = read.try_read(&mut payload)?;
+                    payload.truncate(len);
+                    Ok::<_, io::Error>((payload, credit))
+                }, if can_read => {
+                    let (payload, credit) = match result {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                        result => result?,
+                    };
+                    if self.flow.clock.now() >= self.idle { return Ok(()); }
+                    let flags = if payload.is_empty() {
+                        self.lan_fin = true;
+                        TCP_FIN | TCP_ACK
+                    } else {
+                        TCP_PSH | TCP_ACK
+                    };
+                    self.send_with_credit(flags, payload, credit);
                     self.activity(false);
                 }
             }
@@ -1451,19 +2200,16 @@ impl<'a> TcpBridge<'a> {
 }
 
 impl FlowContext {
-    fn reply_tcp(&self, header: TcpHeader, payload: &[u8]) {
-        self.reply(header.encode(self.reply_ports(), payload));
+    fn reply_tcp(&self, header: TcpHeader, payload: &[u8], credit: ReplyCredit<'_>) -> Admission {
+        let mut buf = [0; TCP_HEADER + 4];
+        self.transport_reply(header.write(self.reply_ports(), &mut buf), payload, credit)
     }
 
-    async fn run_tcp(
-        &self,
-        syn: TcpSegment,
-        mut inbox: mpsc::Receiver<(u64, Outbound)>,
-    ) -> io::Result<()> {
+    async fn run_tcp(&self, syn: TcpSegment, mut inbox: Inbox) -> io::Result<()> {
         let iss = rand::random();
         let mut bridge = TcpBridge::new(self, &syn, iss);
         let connect = timeout(TCP_CONNECT_TIMEOUT, async {
-            let (socket, dst) = self.transport_socket(Type::STREAM, Protocol::TCP)?;
+            let (socket, dst) = self.transport_socket(Type::STREAM, Protocol::TCP).await?;
             socket.set_tcp_nodelay(true)?;
             self.submit(TcpSocket::from_std_stream(socket.into()).connect(dst.into()))
                 .await
@@ -1493,6 +2239,7 @@ impl FlowContext {
                         mss: None,
                     },
                     &[],
+                    None,
                 );
                 return Err(error);
             }
@@ -1513,9 +2260,12 @@ impl FlowContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miocube_core::virtual_network::{ip_pool::decode_via6, packet::transport_checksum_v6};
+    use miocube_core::virtual_network::{
+        ip_pool::decode_via6,
+        packet::{parse_unicast_l3_packet, transport_checksum_v6},
+    };
     use p2panda_core::SigningKey;
-    use tokio::{net::TcpListener, task::yield_now};
+    use tokio::{io::AsyncReadExt, net::TcpListener, task::yield_now};
 
     const WAIT: Duration = Duration::from_secs(3);
     const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -1694,17 +2444,33 @@ mod tests {
                 dst: 445,
             },
         };
-        forwarder.state.lock().unwrap().flows.insert(
-            key.clone(),
-            Flow {
-                generation: 1,
-                meta: meta.clone(),
-                binding: binding.clone(),
-                cancel: CancellationToken::new(),
-                inbox: mpsc::channel(1).0,
-            },
-        );
+        let gate = Arc::new(Mutex::new(Some(meta.session_generation)));
+        forwarder
+            .state
+            .write()
+            .unwrap()
+            .flows
+            .entry(key.peer)
+            .or_default()
+            .insert(
+                key.clone(),
+                Flow {
+                    generation: 1,
+                    meta: meta.clone(),
+                    binding: binding.clone(),
+                    gate: gate.clone(),
+                    bytes: None,
+                    cancel: CancellationToken::new(),
+                    inbox: mpsc::channel(1).0,
+                },
+            );
         FlowContext {
+            gate,
+            downstream: forwarder.downstream.clone(),
+            #[cfg(target_os = "android")]
+            vpn: 0,
+            #[cfg(target_os = "android")]
+            permits: None,
             clock: forwarder.clock.clone(),
             key,
             generation: 1,
@@ -1714,8 +2480,198 @@ mod tests {
             pool: pool(),
             reply_tx: forwarder.reply_tx.clone(),
             allow_loopback_lan: true,
-            echo_responder: None,
+            echo_target: None,
         }
+    }
+
+    #[tokio::test]
+    async fn refused_handoff_charges_nothing_and_retries_the_current_ack_only() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let forwarder = LanForwarder::new(tx, pool(), true);
+        let ctx = bridge_context(&forwarder);
+        let syn = test_segment(MEMBER_ISS, 0, TCP_SYN, &[]);
+        let mut bridge = TcpBridge::new(&ctx, &syn, 42);
+        let blocked = ctx.reply_tx.reserve().await.unwrap();
+        bridge.send_new(TCP_SYN | TCP_ACK, Vec::new());
+        assert!(bridge.flights.is_empty());
+        assert_eq!(bridge.snd_nxt, 42);
+        bridge
+            .receive(test_segment(bridge.rcv_nxt, 42, TCP_ACK, &[]))
+            .unwrap();
+        assert!(!bridge.established);
+        drop(blocked);
+        bridge.flush_local();
+        assert_eq!(bridge.snd_nxt, 43);
+        let member = bridge.rcv_nxt;
+        bridge
+            .receive(test_segment(member, 43, TCP_ACK, &[]))
+            .unwrap();
+        bridge.send_new(TCP_PSH | TCP_ACK, b"retained".to_vec());
+        assert!(bridge.flights.is_empty());
+        assert_eq!(bridge.snd_nxt, 43);
+        assert_eq!(bridge.read_limit(), 0);
+        for data in [b"a", b"b"] {
+            bridge
+                .receive(test_segment(bridge.rcv_nxt, 43, TCP_ACK, data))
+                .unwrap();
+        }
+        assert!(bridge.ack_pending);
+        assert_eq!(
+            receive_tcp(&mut rx, &ctx.meta).await.flags,
+            TCP_SYN | TCP_ACK
+        );
+        bridge.flush_local();
+        assert_eq!(
+            receive_tcp(&mut rx, &ctx.meta).await.ack,
+            member.wrapping_add(2)
+        );
+        assert!(bridge.flights.is_empty());
+        bridge.flush_local();
+        assert_eq!(bridge.flights.len(), 1);
+        bridge.retransmit().unwrap();
+        assert_eq!(bridge.flights[0].retries, 0);
+        assert_eq!(receive_tcp(&mut rx, &ctx.meta).await.payload, b"retained");
+        assert_eq!(forwarder.revoke_flows(|_| true), 1);
+        bridge.retransmit().unwrap();
+        assert!(bridge.reset);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn budget_caps_only_new_data_and_scheduler_refusal_keeps_sequence_space_free() {
+        struct Sink(usize);
+        impl TcpDownstream for Sink {
+            fn datagram_budget(&self, _: &SnatFlowMeta) -> usize {
+                self.0
+            }
+            fn try_enqueue(&self, _: &LanReplyPacket) -> io::Result<()> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        for (budget, v4, v6) in [(1200, 1148, 1128), (1272, 1220, 1200)] {
+            for (via6, expected) in [(false, v4), (true, v6)] {
+                let (mut forwarder, _rx) = forwarder();
+                forwarder.downstream = Some(Arc::new(Sink(budget)));
+                let mut ctx = bridge_context(&forwarder);
+                if via6 {
+                    ctx.meta.via6_peer_src = Some("fd12:3456:789a:1::5".parse().unwrap());
+                }
+                let syn = test_segment(MEMBER_ISS, 0, TCP_SYN, &[]);
+                let mut b = TcpBridge::new(&ctx, &syn, 42);
+                b.established = true;
+                assert_eq!(b.read_limit(), expected);
+                b.send_new(TCP_PSH | TCP_ACK, vec![1; expected]);
+                assert_eq!(b.snd_nxt, 42);
+                assert!(b.flights.is_empty());
+                assert_eq!(b.unsent.as_ref().unwrap().1.len(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_ack_only_fills_an_observed_gap_without_moving_credit_or_idle() {
+        for reordered in [false, true] {
+            let (forwarder, _rx) = forwarder();
+            let ctx = bridge_context(&forwarder);
+            ctx.clock.advance(Duration::ZERO);
+            let syn = test_segment(MEMBER_ISS, 0, TCP_SYN, &[]);
+            let mut b = TcpBridge::new(&ctx, &syn, u32::MAX - 2);
+            b.send_new(TCP_SYN | TCP_ACK, Vec::new());
+            let start = b.rcv_nxt;
+            let old = b.snd_nxt;
+            b.receive(test_segment(start, old, TCP_ACK, &[])).unwrap();
+            b.send_new(TCP_ACK, b"wire".to_vec());
+            let end = b.snd_nxt;
+            let later = || {
+                let mut data = test_segment(start.wrapping_add(4), end, TCP_ACK, b"B");
+                data.window = 71;
+                data
+            };
+            let deadline = b.idle;
+            ctx.clock.advance(Duration::from_secs(1));
+            if reordered {
+                b.receive(later()).unwrap();
+                assert!(b.to_lan.is_empty());
+                assert_eq!((b.snd_una, b.peer_window), (end, 71));
+                for ack in [end.wrapping_add(1), old.wrapping_sub(1)] {
+                    b.receive(test_segment(start, ack, TCP_ACK, b"fake"))
+                        .unwrap();
+                }
+                b.receive(test_segment(start, old, TCP_FIN | TCP_ACK, &[]))
+                    .unwrap();
+                assert!(!b.member_fin && b.to_lan.is_empty());
+            }
+            b.receive(test_segment(start, old, TCP_PSH | TCP_ACK, b"fill"))
+                .unwrap();
+            if reordered {
+                assert_eq!((b.snd_una, b.peer_window, b.idle), (end, 71, deadline));
+            }
+            b.receive(later()).unwrap();
+            assert!(b.to_lan.iter().copied().eq(b"fillB".iter().copied()));
+            assert_eq!(b.snd_una, end);
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_at_confirmed_upload_edge_releases_silent_socket_and_permits() {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (forwarder, mut rx) = forwarder();
+        let meta = meta(VnProto::Tcp, Some(listener.local_addr().unwrap().port()));
+        let (mut lan, member, ack) = establish_tcp(&forwarder, &mut rx, &listener, &meta).await;
+        outbound_tcp(&forwarder, &meta, member, ack, TCP_ACK, b"data");
+        let edge = member.wrapping_add(4);
+        outbound_tcp(
+            &forwarder,
+            &meta,
+            edge.wrapping_add(1),
+            ack,
+            TCP_RST | TCP_ACK,
+            &[],
+        );
+        let mut bytes = [0; 4];
+        timeout(WAIT, lan.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"data");
+        assert_eq!(receive_tcp(&mut rx, &meta).await.ack, edge);
+        outbound_tcp(&forwarder, &meta, edge, ack, TCP_RST | TCP_ACK, &[]);
+        let _slots = timeout(WAIT, forwarder.slots.acquire_many(MAX_SNAT_FLOWS as u32))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(forwarder.active_flow_count(), 0);
+        assert_eq!(
+            timeout(WAIT, lan.read(&mut bytes)).await.unwrap().unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_waits_for_lan_demand_then_recovers_without_consuming_the_probe_byte() {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (forwarder, mut rx) = forwarder();
+        let meta = meta(VnProto::Tcp, Some(listener.local_addr().unwrap().port()));
+        let (mut lan, member, ack) = establish_tcp(&forwarder, &mut rx, &listener, &meta).await;
+        let closed = TcpHeader {
+            seq: member,
+            ack,
+            flags: TCP_ACK,
+            window: 0,
+            mss: None,
+        }
+        .encode((MEMBER_PORT, meta.dst_port.unwrap()), &[]);
+        let packet = ipv4_packet(VIP, LAN, VnProto::Tcp, closed);
+        forwarder
+            .handle_outbound_from_member(meta.clone(), &packet, &binding(), &BTreeSet::new())
+            .unwrap();
+        assert!(timeout(TCP_RETRY * 2, rx.recv()).await.is_err());
+        lan.write_all(b"x").await.unwrap();
+        let probe = receive_tcp(&mut rx, &meta).await;
+        assert_eq!(probe.seq, ack.wrapping_sub(1));
+        assert!(probe.payload.is_empty());
+        outbound_tcp(&forwarder, &meta, member, ack, TCP_ACK, &[]);
+        assert_eq!(receive_tcp(&mut rx, &meta).await.payload, b"x");
     }
 
     #[tokio::test]
@@ -1811,6 +2767,12 @@ mod tests {
         b.wrote_to_lan(137);
         let reopened = receive_tcp(&mut rx, &ctx.meta).await;
         assert_eq!((reopened.ack, reopened.window), (b.rcv_nxt, 137));
+        b.wrote_to_lan(b.to_lan.len() - 3);
+        assert!(b.trim_at.is_some());
+        let tail = b.to_lan.clone();
+        b.trim_queue();
+        assert_eq!(b.to_lan, tail);
+        assert!(b.to_lan.capacity() <= TRIM_THRESHOLD);
     }
 
     #[test]
@@ -1939,6 +2901,41 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn pending_udp_send_allows_reverse_receive_and_rechecks_revoke() {
+        let (forwarder, mut replies) = forwarder();
+        let mut ctx = bridge_context(&forwarder);
+        ctx.meta.proto = VnProto::Udp;
+        let socket = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        let lan = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        socket.connect(lan.local_addr().unwrap()).await.unwrap();
+        let (tx, inbox) = mpsc::channel(1);
+        let stalled = tokio::sync::Notify::new();
+        let release = tokio::sync::Notify::new();
+        let run = ctx.udp_loop(socket, vec![1], inbox, Some((&stalled, &release)));
+        let exercise = async {
+            let mut buf = [0; 1];
+            let (_, source) = lan.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf, [1]);
+            tx.send((ctx.meta.session_generation, Outbound::Udp(vec![2]), None))
+                .await
+                .unwrap();
+            stalled.notified().await;
+            lan.send_to(b"x", source).await.unwrap();
+            let reply = receive_reply(&mut replies, &ctx.meta).await;
+            assert_eq!(reply.last(), Some(&b'x'));
+            assert_eq!(forwarder.revoke_flows(|_| true), 1);
+            release.notify_one();
+        };
+        timeout(WAIT, async {
+            let (result, ()) = tokio::join!(run, exercise);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn udp_snat_forwards_to_local_echo_server_and_translates_4via6() {
         let lan = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -1978,7 +2975,7 @@ mod tests {
         assert_eq!(read_u16(udp, 2), MEMBER_PORT);
         assert_eq!(usize::from(read_u16(udp, 4)), udp.len());
         assert_eq!(&udp[UDP_HEADER..], b"4via6");
-        assert_eq!(forwarder.state.lock().unwrap().oversized_lan_replies, 1);
+        assert_eq!(forwarder.state.read().unwrap().oversized_lan_replies, 1);
         assert!(receiver.try_recv().is_err());
     }
 
@@ -2182,39 +3179,199 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn icmp_echo_preserves_id_sequence_and_payload_in_both_ip_families() {
-        let (forwarder, mut receiver) = forwarder();
-        let forwarder = forwarder.with_echo_responder(|bound, dst, request| {
-            assert_eq!(bound.local_ip, LAN_SOURCE);
-            assert_eq!(dst, LAN);
-            assert_eq!(request[..2], [8, 0]);
-            assert_eq!(ipv4_header_checksum(request), 0);
-            let mut reply = request.to_vec();
-            reply[..4].fill(0);
-            let sum = ipv4_header_checksum(&reply);
-            put_u16(&mut reply, 2, sum);
-            Ok(reply)
-        });
-        let mut meta = meta(VnProto::Icmp, None);
-        let echo = [8, 0, 0, 0, 0x12, 0x34, 0xab, 0xcd, b'e', b'c', b'h', b'o'];
-        let request = ipv4_packet(VIP, LAN, VnProto::Icmp, echo.to_vec());
-        forwarder
-            .handle_outbound_from_member(meta.clone(), &request, &binding(), &BTreeSet::new())
-            .unwrap();
-        let reply = receive_reply(&mut receiver, &meta).await;
-        check_v4(&reply, VnProto::Icmp);
-        assert_eq!(&reply[IPV4_HEADER..IPV4_HEADER + 2], &[0, 0]);
-        assert_eq!(&reply[IPV4_HEADER + 4..], &echo[4..]);
+    async fn echo_fixture() -> (LanForwarder, mpsc::Receiver<LanReplyPacket>, UdpSocket) {
+        let (mut forwarder, replies) = forwarder();
+        let lan = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        forwarder.echo_target = Some(SocketAddrV4::new(
+            LOOPBACK,
+            lan.local_addr().unwrap().port(),
+        ));
+        forwarder.clock.advance(Duration::ZERO);
+        (forwarder, replies, lan)
+    }
 
-        meta.route_id = "office-via6".into();
-        meta.via6_peer_src = Some("fd12:3456:789a:1::5".parse().unwrap());
+    fn ping(forwarder: &LanForwarder, meta: &SnatFlowMeta, sequence: u8) {
+        let echo = vec![8, 0, 0, 0, 0x12, 0x34, 0, sequence, b'p', sequence];
+        let packet = ipv4_packet(VIP, LAN, VnProto::Icmp, echo);
         forwarder
-            .handle_outbound_from_member(meta.clone(), &request, &binding(), &BTreeSet::new())
+            .handle_outbound_from_member(meta.clone(), &packet, &binding(), &BTreeSet::new())
             .unwrap();
-        let reply = receive_reply(&mut receiver, &meta).await;
-        check_via6(&reply, &meta, 58);
-        assert_eq!(&reply[IPV6_HEADER..IPV6_HEADER + 2], &[129, 0]);
-        assert_eq!(&reply[IPV6_HEADER + 4..], &echo[4..]);
+    }
+
+    async fn wire_echo(lan: &UdpSocket, sequence: u8) -> (std::net::SocketAddr, Vec<u8>) {
+        let mut buf = [0; 128];
+        let (len, from) = timeout(WAIT, lan.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reply = buf[..len].to_vec();
+        assert_eq!(&reply[..2], &[8, 0]);
+        assert_eq!(&reply[4..], &[0xab, 0xcd, 0, sequence, b'p', sequence]);
+        assert_eq!(ipv4_header_checksum(&reply), 0);
+        reply[..4].fill(0);
+        let sum = ipv4_header_checksum(&reply);
+        put_u16(&mut reply, 2, sum);
+        #[cfg(windows)]
+        let reply = ipv4_packet(LAN, LAN_SOURCE, VnProto::Icmp, reply);
+        (from, reply)
+    }
+
+    #[tokio::test]
+    async fn echo_loss_reordering_and_expiry_share_one_socket_in_both_families() {
+        for via6 in [None, Some("fd12:3456:789a:1::5".parse().unwrap())] {
+            let (forwarder, mut replies, lan) = echo_fixture().await;
+            let mut meta = meta(VnProto::Icmp, None);
+            meta.via6_peer_src = via6;
+            ping(&forwarder, &meta, 1);
+            let (source, lost) = wire_echo(&lan, 1).await;
+            forwarder.clock.advance(Duration::from_secs(5));
+            ping(&forwarder, &meta, 2);
+            ping(&forwarder, &meta, 3);
+            let (second, two) = wire_echo(&lan, 2).await;
+            let (third, three) = wire_echo(&lan, 3).await;
+            assert_eq!((second, third), (source, source));
+            assert_eq!(forwarder.active_flow_count(), 1);
+            let mut corrupt = two.clone();
+            let checksum = corrupt.len() - 8;
+            corrupt[checksum] ^= 1;
+            lan.send_to(&corrupt, source).await.unwrap();
+            #[cfg(target_os = "linux")]
+            UdpSocket::bind(("127.0.0.2", 0))
+                .await
+                .unwrap()
+                .send_to(&two, source)
+                .await
+                .unwrap();
+            lan.send_to(&three, source).await.unwrap();
+            lan.send_to(&three, source).await.unwrap();
+            lan.send_to(&two, source).await.unwrap();
+            for sequence in [3, 2] {
+                let packet = receive_reply(&mut replies, &meta).await;
+                let echo = if via6.is_some() {
+                    check_via6(&packet, &meta, 58);
+                    assert_eq!(&packet[IPV6_HEADER..IPV6_HEADER + 2], &[129, 0]);
+                    &packet[IPV6_HEADER..]
+                } else {
+                    check_v4(&packet, VnProto::Icmp);
+                    assert_eq!(&packet[IPV4_HEADER..IPV4_HEADER + 2], &[0, 0]);
+                    &packet[IPV4_HEADER..]
+                };
+                assert_eq!(&echo[4..], &[0x12, 0x34, 0, sequence, b'p', sequence]);
+            }
+            forwarder.clock.advance(Duration::from_secs(10));
+            lan.send_to(&lost, source).await.unwrap();
+            ping(&forwarder, &meta, 4);
+            let (fourth, four) = wire_echo(&lan, 4).await;
+            assert_eq!(fourth, source);
+            lan.send_to(&four, source).await.unwrap();
+            assert_eq!(receive_reply(&mut replies, &meta).await.last(), Some(&4));
+            forwarder.clock.advance(ICMP_SNAT_IDLE_TIMEOUT);
+            timeout(WAIT, async {
+                while forwarder.active_flow_count() != 0 {
+                    yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(replies.try_recv().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn one_echo_receiver_dispatches_only_to_the_reserved_wire_id() {
+        for count in [1u16, 64] {
+            let socket = Arc::new(UdpSocket::bind((LOOPBACK, 0)).await.unwrap());
+            let from = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+            let hub = Arc::new(EchoHub {
+                socket: socket.clone(),
+                members: Mutex::default(),
+                stop: CancellationToken::new(),
+            });
+            let mut receivers = Vec::new();
+            for id in 1..=count {
+                let (tx, rx) = mpsc::channel(1);
+                hub.members.lock().unwrap().insert(id, (LOOPBACK, tx));
+                receivers.push(rx);
+            }
+            let task = tokio::spawn(EchoSubscription::dispatch(
+                socket.clone(),
+                Arc::downgrade(&hub),
+                LAN_SOURCE,
+                hub.stop.clone(),
+            ));
+            let mut echo = vec![0; 8];
+            put_u16(&mut echo, 4, count);
+            let packet = ipv4_packet(LOOPBACK, LAN_SOURCE, VnProto::Icmp, echo);
+            from.send_to(&packet, socket.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut matching = receivers.pop().unwrap();
+            assert_eq!(timeout(WAIT, matching.recv()).await.unwrap(), Some(packet));
+            assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
+            drop(hub);
+            timeout(WAIT, task).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn echo_recovers_after_a_full_window_of_losses_before_idle_expiry() {
+        for via6 in [None, Some("fd12:3456:789a:1::5".parse().unwrap())] {
+            let (forwarder, mut replies, lan) = echo_fixture().await;
+            let mut meta = meta(VnProto::Icmp, None);
+            meta.via6_peer_src = via6;
+            ping(&forwarder, &meta, 1);
+            let (source, late) = wire_echo(&lan, 1).await;
+            for seq in 2..=ECHO_WINDOW as u8 {
+                ping(&forwarder, &meta, seq);
+                assert_eq!(wire_echo(&lan, seq).await.0, source);
+            }
+            forwarder.clock.advance(Duration::from_secs(3));
+            lan.send_to(&late, source).await.unwrap();
+            ping(&forwarder, &meta, 17);
+            let (same, current) = wire_echo(&lan, 17).await;
+            assert_eq!(source, same);
+            lan.send_to(&current, source).await.unwrap();
+            assert_eq!(receive_reply(&mut replies, &meta).await.last(), Some(&17));
+        }
+    }
+
+    #[tokio::test]
+    async fn echo_window_does_not_evict_or_cross_a_session_fence() {
+        let (forwarder, mut replies, lan) = echo_fixture().await;
+        let mut meta = meta(VnProto::Icmp, None);
+        ping(&forwarder, &meta, 1);
+        let (source, first) = wire_echo(&lan, 1).await;
+        for seq in 2..=ECHO_WINDOW as u8 {
+            ping(&forwarder, &meta, seq);
+            assert_eq!(wire_echo(&lan, seq).await.0, source);
+        }
+        ping(&forwarder, &meta, 100);
+        assert!(
+            timeout(Duration::from_millis(100), lan.recv_from(&mut [0; 128]))
+                .await
+                .is_err()
+        );
+        lan.send_to(&first, source).await.unwrap();
+        assert_eq!(receive_reply(&mut replies, &meta).await.last(), Some(&1));
+        ping(&forwarder, &meta, 101);
+        let (_, stale) = wire_echo(&lan, 101).await;
+        meta.session_generation += 1;
+        forwarder.reconcile_sessions(|_| Some(meta.session_generation));
+        lan.send_to(&stale, source).await.unwrap();
+        ping(&forwarder, &meta, 102);
+        let (same, fresh) = wire_echo(&lan, 102).await;
+        assert_eq!(same, source);
+        lan.send_to(&fresh, source).await.unwrap();
+        assert_eq!(receive_reply(&mut replies, &meta).await.last(), Some(&102));
+        ping(&forwarder, &meta, 103);
+        let (_, revoked) = wire_echo(&lan, 103).await;
+        assert_eq!(forwarder.revoke_flows(|_| true), 1);
+        lan.send_to(&revoked, source).await.unwrap();
+        let _all = timeout(WAIT, forwarder.slots.acquire_many(MAX_SNAT_FLOWS as u32))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replies.try_recv().is_err());
     }
 }

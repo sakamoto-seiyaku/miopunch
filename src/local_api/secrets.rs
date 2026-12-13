@@ -10,7 +10,7 @@ use super::*;
 
 // Argon2 deliberately consumes substantial memory. A connection limit alone
 // is not an adequate bound on concurrent recovery/backup operations.
-static SECRET_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+use crate::native_client::SECRET_WORKER;
 
 fn reserve_worker() -> ApiResult<tokio::sync::SemaphorePermit<'static>> {
     SECRET_WORKER.try_acquire().map_err(|_| {
@@ -199,7 +199,7 @@ pub async fn prepare_host_backup(
                         complete_invitation: crate::client_contact::load_invitation(&node)?,
                         services: bundle.services,
                         guest: services.guest.clone(),
-                        operations: read_or_default(&node.directory.join("device.operations"))?,
+                        operations: crate::native_device_management::load(&node)?,
                         custody: read_or_default(&node.directory.join("credential.custody"))?,
                         recovery,
                         recoveries,
@@ -351,7 +351,7 @@ impl LocalApiServer {
         envelope: LocalApiSecret,
         passphrase: RecoveryPassphrase,
     ) -> ApiResult {
-        let worker = reserve_worker()?;
+        // Native replacement owns SECRET_WORKER. Never reserve it recursively.
         let target = {
             let mut state = self.state.write().await;
             if !matches!(state.node, Node::Unconfigured) {
@@ -366,7 +366,6 @@ impl LocalApiServer {
         };
         let handle = tokio::runtime::Handle::current();
         let imported = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
             handle
                 .block_on(NativeClient::restore_node_replacement(
                     &envelope,
@@ -395,7 +394,7 @@ impl LocalApiServer {
         &self,
         passphrase: RecoveryPassphrase,
     ) -> ApiResult<LocalApiSecret> {
-        let worker = reserve_worker()?;
+        // retry_node_replacement_backup acquires the shared permit itself.
         let dir = match self.active().await {
             Ok(active) => {
                 let pause = active.client.pause_for_replacement().await.map_err(|err| {
@@ -426,7 +425,6 @@ impl LocalApiServer {
         let handle = tokio::runtime::Handle::current();
         let scratch_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let _worker = worker;
             let scratch = Scratch::create(&scratch_dir)
                 .map_err(|_| error(Code::Internal, "could not allocate replacement staging"))?;
             let archive = scratch.0.join("archive");
@@ -468,6 +466,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn create(parent: &Path) -> io::Result<Self> {
         let dir = parent.join(format!(".localapi-backup-{:032x}", rand::random::<u128>()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

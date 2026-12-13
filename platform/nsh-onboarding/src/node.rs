@@ -33,7 +33,8 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 #[cfg(feature = "host-runtime")]
 pub(crate) mod backend;
 mod command_loop;
-use command_loop::{Class, Command, CommandLoop, Dispatch, NodeEpoch, Ticket};
+pub(crate) use command_loop::NodeEpoch;
+use command_loop::{Class, Command, CommandLoop, Dispatch, Ticket};
 #[cfg(feature = "host-runtime")]
 mod runtime;
 #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
@@ -272,12 +273,28 @@ pub(crate) async fn read_android_boot(
     let boot = read.await;
     let mut state = state.lock().expect("onboarding view state");
     state.auto_start_on_boot.get_or_insert(boot);
+    drop(state);
+    view_updates().send_replace(());
 }
+
+pub(crate) type ConflictDetail = (
+    miocube_types::virtual_network::SubnetConflictQuery,
+    Arc<miocube_types::virtual_network::SubnetConflictPage>,
+);
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub(crate) scope: NodeEpoch,
     #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-    pub(crate) web: serde_json::Value,
+    pub(crate) web: Arc<serde_json::Value>,
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) web_forward: Arc<serde_json::Value>,
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) web_tasks: Vec<Arc<serde_json::Value>>,
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) web_receiving: bool,
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) terminal_output: Arc<str>,
     #[cfg(any(target_os = "android", test))]
     pub(crate) virtual_network_runtime:
         Option<miocube_types::virtual_network::VirtualNetworkRuntimeDto>,
@@ -301,6 +318,9 @@ pub struct Snapshot {
     pub network_paused: bool,
     pub guest_mode: bool,
     pub virtual_network: Option<VirtualNetworkStatusDto>,
+    pub(crate) conflict_page: Option<ConflictDetail>,
+    #[cfg(all(feature = "host-runtime", target_os = "android"))]
+    pub wifi_selection: Option<miocube_native::native_client::WifiSelection>,
     pub(crate) provider_acl: ProviderAcl,
     pub virtual_network_stale: bool,
     pub netcheck: NetcheckState,
@@ -535,6 +555,8 @@ pub struct PreparedRecoveryFile {
 
 #[cfg(feature = "host-runtime")]
 pub enum RecoveryFileOrigin {
+    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+    Uds(linux_companion::RecoveryOrigin),
     Standalone(miocube_native::native_client::RecoveryExportOrigin),
     #[cfg(any(not(target_os = "android"), test))]
     Service {
@@ -555,6 +577,7 @@ pub enum Action {
     SetAutoStartOnBoot(bool),
     RunNetcheck,
     RefreshVirtualNetwork,
+    SubnetConflicts(miocube_types::virtual_network::SubnetConflictQuery),
     SetVirtualNetworkEnabled(bool),
     SetVirtualNetworkPool {
         ipv4_cidr: String,
@@ -565,6 +588,8 @@ pub enum Action {
         ipv6: Option<String>,
     },
     AdvertiseSubnetRoute {
+        #[cfg(all(feature = "host-runtime", target_os = "android"))]
+        selection: Option<miocube_native::native_client::WifiSelection>,
         cidr: String,
         label: Option<String>,
         backup_for: Option<String>,
@@ -730,8 +755,44 @@ pub enum Action {
 #[cfg(all(windows, feature = "host-runtime"))]
 type ActiveClient = Arc<Mutex<backend::ActiveHandle>>;
 
+pub(crate) struct Submission {
+    pub(crate) scope: NodeEpoch,
+    pub(crate) action: Action,
+}
+
+impl Worker {
+    pub(crate) fn submit(&self, scope: NodeEpoch, action: Action) -> Result<(), ()> {
+        self.sender
+            .send(Submission { scope, action })
+            .map_err(|error| {
+                error.0.action.reject();
+            })
+    }
+
+    #[cfg(any(windows, test, all(target_os = "linux", feature = "linux-gui")))]
+    pub(crate) fn observed_scope(&self) -> NodeEpoch {
+        self.state.lock().expect("onboarding view state").scope
+    }
+}
+
+// One worker per process; each mounted root has its own cursor. Coalesce
+// native command bursts and web projections before borrowing the shared view.
+pub(super) fn view_updates() -> &'static tokio::sync::watch::Sender<()> {
+    static UPDATES: OnceLock<tokio::sync::watch::Sender<()>> = OnceLock::new();
+    UPDATES.get_or_init(|| tokio::sync::watch::channel(()).0)
+}
+
+// Presentation demand for the process-wide worker. Never gates service
+// authority, delivery of commands, or the lifetime of a transfer.
+#[cfg(feature = "host-runtime")]
+pub(super) static VN_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+pub(super) static TRAY_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct Worker {
-    pub sender: UnboundedSender<Action>,
+    pub(crate) sender: UnboundedSender<Submission>,
     pub state: Arc<Mutex<Snapshot>>,
     #[cfg(all(windows, feature = "host-runtime"))]
     pub(crate) active_client: ActiveClient,
@@ -755,6 +816,43 @@ pub(super) enum ObjectKey {
 
 impl Command for Action {
     type Key = ObjectKey;
+
+    fn reject(self) {
+        let message = "节点或连接已变化，请刷新后重试。";
+        match self {
+            Self::PrepareRecoveryFile { receipt, .. } => {
+                let _ = receipt.send(Err(message.into()));
+            }
+            #[cfg(any(not(target_os = "android"), test))]
+            Self::SaveRecoveryFile { receipt, .. } => {
+                let _ = receipt.send(Err(message.into()));
+            }
+            #[cfg(all(feature = "host-runtime", any(windows, test)))]
+            Self::ExportDiagnosticLog { receipt, .. } => {
+                let _ = receipt.send(Err(message.into()));
+            }
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::Quit(done) => {
+                let _ = done.send(Err(message.into()));
+            }
+            #[cfg(all(windows, feature = "host-runtime"))]
+            Self::ExternalShare(_, done) => {
+                let _ = done.send(Err(message.into()));
+            }
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::DesktopInput(crate::desktop_input::Action::Save { done, .. }) => {
+                let _ = done.send(Err(message.into()));
+            }
+            #[cfg(all(
+                any(windows, test, not(feature = "host-runtime")),
+                any(not(target_os = "android"), test)
+            ))]
+            Self::Files(crate::shares::Action::SavedPath { reply, .. }) => {
+                let _ = reply.send(Err(message.into()));
+            }
+            _ => {}
+        }
+    }
 
     fn class(&self) -> Class<ObjectKey> {
         use ObjectKey::*;
@@ -810,7 +908,8 @@ impl Command for Action {
             Self::RefreshVirtualNetworkAcl { provider }
             | Self::SetVirtualIpRule { provider, .. }
             | Self::SetSubnetRule { provider, .. } => VirtualAcl(*provider),
-            Self::SetVirtualNetworkEnabled(_)
+            Self::SubnetConflicts(_)
+            | Self::SetVirtualNetworkEnabled(_)
             | Self::SetVirtualNetworkPool { .. }
             | Self::ClaimVirtualIpConflict { .. }
             | Self::AdvertiseSubnetRoute { .. }
@@ -836,13 +935,13 @@ enum Event<T> {
 /// Poll on the owning executor. Dropping the set releases all borrowed host
 /// resources synchronously, including native client Arcs needed by close().
 struct Driver<T> {
-    receiver: UnboundedReceiver<Action>,
+    receiver: UnboundedReceiver<Submission>,
     epoch: NodeEpoch,
     jobs: Vec<(Ticket, LocalJob<T>)>,
 }
 
 impl<T> Driver<T> {
-    fn new(receiver: UnboundedReceiver<Action>) -> Self {
+    fn new(receiver: UnboundedReceiver<Submission>) -> Self {
         Self {
             receiver,
             epoch: NodeEpoch::default(),
@@ -859,14 +958,17 @@ impl<T> Driver<T> {
     ) -> bool {
         if result.is_ok() {
             self.receiver.close();
+            while let Ok(unread) = self.receiver.try_recv() {
+                unread.action.reject();
+            }
             let _ = done.send(result);
             return true;
         }
         // Nothing submitted during the shutdown decision should be replayed.
         // Reopen before sending the rejection so a user retry cannot be lost.
         for _ in 0..self.receiver.len() {
-            if self.receiver.try_recv().is_err() {
-                break;
+            if let Ok(unread) = self.receiver.try_recv() {
+                unread.action.reject();
             }
         }
         commands.resume_after_failed_shutdown();
@@ -893,8 +995,8 @@ impl<T> Driver<T> {
             let mut registered = false;
             for _ in 0..=self.receiver.len() {
                 match self.receiver.poll_recv(cx) {
-                    Poll::Ready(Some(action)) => {
-                        commands.submit(self.epoch, action);
+                    Poll::Ready(Some(Submission { scope, action })) => {
+                        commands.submit(scope, action);
                         if self.epoch != commands.epoch() {
                             self.sync_epoch(commands.epoch());
                             break;
@@ -1014,11 +1116,13 @@ pub(crate) mod local {
                 .await
             };
             let result = match event {
-                Err((snapshot, replaced)) => {
+                Err((mut snapshot, replaced)) => {
                     if replaced {
                         commands.advance_epoch();
                     }
+                    snapshot.scope = commands.epoch();
                     *state.lock().unwrap() = snapshot;
+                    super::view_updates().send_replace(());
                     observation = host.observe();
                     continue;
                 }
@@ -1032,6 +1136,8 @@ pub(crate) mod local {
                     if driver.finish_shutdown(&mut commands, done, host.close().await) {
                         break;
                     }
+                    state.lock().unwrap().scope = commands.epoch();
+                    super::view_updates().send_replace(());
                     observation = host.observe();
                     continue;
                 }
@@ -1045,6 +1151,7 @@ pub(crate) mod local {
             };
             if let Err(message) = result {
                 state.lock().unwrap().message = message;
+                super::view_updates().send_replace(());
             }
         }
     }
@@ -1058,31 +1165,45 @@ pub(crate) mod local {
             task::{Context, Waker},
         };
 
-        struct Host(Rc<Cell<bool>>);
+        #[derive(Default)]
+        struct Host {
+            observation: Cell<Option<bool>>,
+            calls: Cell<u32>,
+            finish: Cell<bool>,
+        }
 
-        impl LocalHost for Host {
+        impl LocalHost for Rc<Host> {
             fn observe(&self) -> LocalJob<(Snapshot, bool)> {
-                if self.0.replace(false) {
-                    Box::pin(async {
-                        (
-                            Snapshot {
-                                stage: Stage::Ready,
-                                ..Snapshot::default()
-                            },
-                            true,
-                        )
-                    })
-                } else {
-                    Box::pin(std::future::pending())
-                }
+                let host = self.clone();
+                Box::pin(poll_fn(move |_| {
+                    let Some(replaced) = host.observation.take() else {
+                        return Poll::Pending;
+                    };
+                    Poll::Ready((
+                        Snapshot {
+                            stage: Stage::Ready,
+                            display_name: Some(if replaced { "new" } else { "renamed" }.into()),
+                            ..Snapshot::default()
+                        },
+                        replaced,
+                    ))
+                }))
             }
 
-            fn execute(&self, _: Action) -> LocalJob<Result<(), String>> {
-                let local = self.0.clone();
-                Box::pin(async move {
-                    assert!(!local.get());
-                    std::future::pending().await
-                })
+            fn execute(&self, action: Action) -> LocalJob<Result<(), String>> {
+                assert!(
+                    matches!(action, Action::ClipboardEnabled(false)),
+                    "old view dispatched"
+                );
+                self.calls.set(self.calls.get() + 1);
+                let host = self.clone();
+                Box::pin(poll_fn(move |_| {
+                    if host.finish.get() {
+                        Poll::Ready(Err("current job finished".into()))
+                    } else {
+                        Poll::Pending
+                    }
+                }))
             }
 
             fn close(&self) -> LocalJob<Result<(), String>> {
@@ -1092,17 +1213,50 @@ pub(crate) mod local {
 
         let (sender, receiver) = unbounded_channel();
         let state = Arc::new(Mutex::new(Snapshot::default()));
-        let mut task = std::pin::pin!(run(
-            Host(Rc::new(Cell::new(true))),
-            Driver::new(receiver),
-            state.clone(),
-        ));
+        let host = Rc::new(Host::default());
+        host.observation.set(Some(true));
+        let mut task = std::pin::pin!(run(host.clone(), Driver::new(receiver), state.clone(),));
         let mut cx = Context::from_waker(Waker::noop());
-        sender.send(Action::ClipboardEnabled(true)).unwrap();
+        let worker = Worker {
+            sender,
+            state: state.clone(),
+        };
+        let old = worker.observed_scope();
+        worker.submit(old, Action::ClipboardEnabled(true)).unwrap();
         assert!(task.as_mut().poll(&mut cx).is_pending());
         assert_eq!(state.lock().unwrap().stage, Stage::Ready);
+        assert_eq!(host.calls.get(), 0);
         let (done, mut reply) = oneshot::channel();
-        sender.send(Action::Quit(done)).unwrap();
+        let current = worker.observed_scope();
+        assert_ne!(old, current);
+        worker
+            .submit(current, Action::ClipboardEnabled(false))
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.calls.get(), 1);
+        // A cursor update on the same lease must not retire an unrelated job.
+        host.observation.set(Some(false));
+        host.finish.set(true);
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(worker.observed_scope(), current);
+        {
+            let view = state.lock().unwrap();
+            assert_eq!(view.display_name.as_deref(), Some("renamed"));
+            assert_eq!(view.message, "current job finished");
+        }
+        let (receipt, mut stale) = oneshot::channel();
+        worker
+            .submit(
+                old,
+                Action::PrepareRecoveryFile {
+                    passphrase: Default::default(),
+                    receipt,
+                },
+            )
+            .unwrap();
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert!(stale.try_recv().unwrap().is_err());
+        worker.submit(current, Action::Quit(done)).unwrap();
         assert!(task.as_mut().poll(&mut cx).is_ready());
         assert_eq!(reply.try_recv().unwrap(), Ok(()));
     }
@@ -1111,8 +1265,8 @@ pub(crate) mod local {
 #[cfg(all(target_os = "linux", feature = "linux-gui"))]
 pub(super) mod linux {
     use super::{
-        Action, Device, LocalApiAccessTier as Tier, NetcheckState, RuntimeMode, Snapshot, Stage,
-        SubnetAcceptMode, Worker,
+        Action, Command, Device, LocalApiAccessTier as Tier, NetcheckState, RuntimeMode, Snapshot,
+        Stage, Submission, SubnetAcceptMode, Worker,
         linux_companion::{Companion, Launch},
         runtime,
     };
@@ -1199,6 +1353,7 @@ pub(super) mod linux {
 
     fn publish(view: &View, snapshot: Snapshot) {
         *view.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        super::view_updates().send_replace(());
     }
 
     pub fn worker(base: PathBuf) -> &'static Worker {
@@ -1287,7 +1442,7 @@ pub(super) mod linux {
         Ok(Launch::Standalone(lease))
     }
 
-    async fn run(base: PathBuf, mut rx: UnboundedReceiver<Action>, view: View) {
+    async fn run(base: PathBuf, mut rx: UnboundedReceiver<Submission>, view: View) {
         let base = OPTIONS.get().map_or(base, |o| o.base.clone());
         let mut managed = false;
         let mut attached = loop {
@@ -1314,15 +1469,19 @@ pub(super) mod linux {
                     publish(&view, disconnected(error));
                 }
             }
-            tokio::select! {
-                _ = EXIT.notified() => { DONE.store(true,Ordering::Release); return; },
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            let retry = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(retry);
+            loop {
+                tokio::select! {
+                    _ = EXIT.notified() => { DONE.store(true,Ordering::Release); return; },
+                    _ = &mut retry => break,
+                    Some(unread) = rx.recv() => unread.action.reject(),
+                }
             }
-            while rx.try_recv().is_ok() {}
         };
-        let mut clock = tokio::time::interval(Duration::from_secs(2));
+        let period = Duration::from_secs(2);
+        let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = attached.generation;
         let mut snapshot = project(&attached);
         publish(&view, snapshot.clone());
         loop {
@@ -1332,73 +1491,119 @@ pub(super) mod linux {
                 _ = clock.tick() => None,
                 action = rx.recv() => match action {Some(a)=>Some(a),None=>break},
             };
-            if let Some(Action::RefreshVirtualNetworkAcl { provider }) = &action {
+            let action = match action {
+                Some(Submission { scope, action })
+                    if scope != attached.generation || attached.view().is_none() =>
+                {
+                    action.reject();
+                    continue;
+                }
+                Some(submission) => Some(submission),
+                None => None,
+            };
+            let starts_pairing = matches!(
+                &action,
+                Some(Submission {
+                    action: Action::Pair(_),
+                    ..
+                })
+            ) && snapshot.stage == Stage::New;
+            if let Some(Submission {
+                action: Action::RefreshVirtualNetworkAcl { provider },
+                ..
+            }) = &action
+            {
                 snapshot.provider_acl.begin_read(*provider);
             }
-            let update = async {
-                let result = match action {
-                    Some(a) => Some(dispatch(&mut attached, a).await),
-                    None => None,
-                };
-                let refresh = attached.refresh().await;
-                (result, refresh)
+            let conflict_query = match &action {
+                Some(Submission {
+                    action: Action::SubnetConflicts(query),
+                    ..
+                }) => Some(query.clone()),
+                _ => None,
             };
-            let (result, refresh) = tokio::select! {
+            let result = match action {
+                Some(submission) => Some(dispatch(&mut attached, submission).await),
+                None => None,
+            };
+            let refresh = tokio::select! {
                 biased;
                 _ = EXIT.notified() => break,
-                outcome = update => outcome,
+                refresh = attached.refresh() => refresh,
             };
             if let Err(error) = refresh {
                 snapshot = disconnected(error);
-                while rx.try_recv().is_ok() {}
             } else {
-                let mut next = project(&attached);
-                if previous == attached.generation {
-                    next.code = snapshot.code;
-                    next.netcheck = snapshot.netcheck;
-                    next.provider_acl = snapshot.provider_acl;
-                    if result.is_none() {
-                        next.message = snapshot.message;
-                    }
-                } else {
-                    previous = attached.generation;
-                    while rx.try_recv().is_ok() {}
+                if let Some(query) = conflict_query {
+                    snapshot.conflict_page = match &result {
+                        Some(Ok(Response::SubnetConflicts { page }))
+                            if page.revision == query.revision =>
+                        {
+                            Some((query, Arc::new(page.clone())))
+                        }
+                        _ => None,
+                    };
                 }
-                match result {
-                    Some(Ok(Response::PairingStarted { pairing_text }))
-                        if next.stage == Stage::Pairing =>
-                    {
-                        next.code = pairing_text.as_str().into()
-                    }
-                    Some(Ok(Response::Invitation { invitation_text }))
-                        if next.stage == Stage::Ready =>
-                    {
-                        next.code = invitation_text.as_str().into()
-                    }
-                    Some(Ok(Response::VirtualNetworkAcl { snapshot: rules }))
-                        if next.acl_view().selected() == Some(rules.provider) =>
-                    {
-                        next.provider_acl.rules = Some(rules);
-                        next.provider_acl.freshness = super::AclFreshness::Current;
-                    }
-                    Some(Ok(Response::Netcheck { report })) => {
-                        next.netcheck = NetcheckState::Ready(report)
-                    }
-                    Some(Ok(Response::Error { message, .. })) | Some(Err(message)) => {
-                        next.message = crate::sanitize_diagnostic_text(&message)
-                    }
-                    _ => {}
-                }
-                snapshot = next;
+                snapshot = merge_reply(snapshot, project(&attached), starts_pairing, result);
             }
-            publish(&view, snapshot.clone());
+            if *view.lock().unwrap_or_else(|e| e.into_inner()) != snapshot {
+                publish(&view, snapshot.clone());
+            }
+        }
+        rx.close();
+        while let Ok(unread) = rx.try_recv() {
+            unread.action.reject();
         }
         let _ = attached.exit(|| Ok(()));
         DONE.store(true, Ordering::Release);
     }
 
-    async fn standalone(lease: HostLease, mut rx: UnboundedReceiver<Action>, view: View) {
-        let owner = runtime::worker(lease.directory().to_owned());
+    fn merge_reply(
+        snapshot: Snapshot,
+        mut next: Snapshot,
+        starts_pairing: bool,
+        result: Option<Result<Response, String>>,
+    ) -> Snapshot {
+        let same = snapshot.scope == next.scope;
+        if same {
+            next.code = snapshot.code;
+            next.netcheck = snapshot.netcheck;
+            next.provider_acl = snapshot.provider_acl;
+            next.conflict_page = snapshot.conflict_page;
+            if result.is_none() {
+                next.message = snapshot.message;
+            }
+        }
+        // PairStart deliberately changes Unconfigured to Pairing on this
+        // live connection. No other old-owner result crosses a revision.
+        let pairing = starts_pairing
+            && next.stage == Stage::Pairing
+            && next.service_access_tier == Some(Tier::Admin)
+            && matches!(result, Some(Ok(Response::PairingStarted { .. })));
+        match result.filter(|_| same || pairing) {
+            Some(Ok(Response::PairingStarted { pairing_text })) if next.stage == Stage::Pairing => {
+                next.code = pairing_text.as_str().into()
+            }
+            Some(Ok(Response::Invitation { invitation_text })) if next.stage == Stage::Ready => {
+                next.code = invitation_text.as_str().into()
+            }
+            Some(Ok(Response::VirtualNetworkAcl { snapshot: rules }))
+                if next.acl_view().selected() == Some(rules.provider) =>
+            {
+                next.provider_acl.rules = Some(rules);
+                next.provider_acl.freshness = super::AclFreshness::Current;
+            }
+            Some(Ok(Response::Netcheck { report })) => next.netcheck = NetcheckState::Ready(report),
+            Some(Ok(Response::Error { message, .. })) | Some(Err(message)) => {
+                next.message = crate::sanitize_diagnostic_text(&message)
+            }
+            _ => {}
+        }
+        next
+    }
+
+    async fn standalone(lease: HostLease, mut rx: UnboundedReceiver<Submission>, view: View) {
+        let owner = runtime::standalone_worker(lease.directory().to_owned(), view);
         let mut clock = tokio::time::interval(Duration::from_millis(150));
         let mut closing = false;
         loop {
@@ -1409,19 +1614,18 @@ pub(super) mod linux {
                     let stage = owner.state.lock().unwrap_or_else(|e|e.into_inner()).stage.clone();
                     match stage {
                         Stage::New | Stage::Down | Stage::Unavailable => break,
-                        Stage::Pairing => {let _ = owner.sender.send(Action::CancelPair);}
-                        _ => {let _ = owner.sender.send(Action::PauseNetwork);}
+                        Stage::Pairing => {let _ = owner.submit(owner.observed_scope(), Action::CancelPair);}
+                        _ => {let _ = owner.submit(owner.observed_scope(), Action::PauseNetwork);}
                     }
                 }
-                _ = clock.tick() => {
-                    let snapshot = owner.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if closing && matches!(snapshot.stage,Stage::Down | Stage::New | Stage::Unavailable) { break; }
-                    if snapshot.last_error.is_some() {closing = false;}
-                    publish(&view,snapshot);
+                _ = clock.tick(), if closing => {
+                    let snapshot = owner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(snapshot.stage, Stage::Down | Stage::New | Stage::Unavailable) { break; }
+                    if snapshot.last_error.is_some() { closing = false; }
                 }
                 action = rx.recv(), if !closing => {
                     let Some(action) = action else {break};
-                    if owner.sender.send(action).is_err() {break;}
+                    if owner.submit(action.scope, action.action).is_err() {break;}
                 }
             }
         }
@@ -1476,6 +1680,7 @@ pub(super) mod linux {
             administrator: peer.role == MemberRoleDto::Administrator,
         }));
         Snapshot {
+            scope: companion.generation,
             runtime_mode: mode(true),
             service_access_tier: Some(status.access_tier),
             network_paused: stage == Stage::Down,
@@ -1497,8 +1702,16 @@ pub(super) mod linux {
         }
     }
 
-    async fn dispatch(companion: &mut Companion, action: Action) -> Result<Response, String> {
+    async fn dispatch(
+        companion: &mut Companion,
+        submission: Submission,
+    ) -> Result<Response, String> {
         use Action::*;
+        let Submission { scope, action } = submission;
+        if scope != companion.generation || companion.view().is_none() {
+            action.reject();
+            return Err("节点或连接已变化，请刷新后重试。".into());
+        }
         let tier = companion
             .view()
             .ok_or("连接已断开，请等待原服务恢复")?
@@ -1507,6 +1720,7 @@ pub(super) mod linux {
         let alias = |value: String| (!value.is_empty()).then_some(value);
         let request = match action {
             Retry | RefreshVirtualNetwork => Request::Status,
+            SubnetConflicts(query) => Request::SubnetConflicts { query },
             RunNetcheck => Request::Netcheck,
             RefreshVirtualNetworkAcl { provider } => Request::VirtualNetworkAcl { provider },
             PauseNetwork => Request::Down,
@@ -1524,6 +1738,21 @@ pub(super) mod linux {
             },
             Pair(name) => Request::PairStart { alias: alias(name) },
             CancelPair => Request::PairCancel,
+            PrepareRecoveryFile {
+                passphrase,
+                receipt,
+            } => {
+                let _ = receipt.send(companion.prepare_recovery(scope, passphrase).await);
+                return Ok(Response::Ok);
+            }
+            SaveRecoveryFile {
+                file,
+                destination,
+                receipt,
+            } => {
+                let _ = receipt.send(companion.save_recovery(scope, file, destination).await);
+                return Ok(Response::Ok);
+            }
             RecoverySaved => Request::AcknowledgeRecoverySaved,
             Invite => Request::InviteOneTime,
             Decide(applicant, request_id, true) => Request::ApproveRequest {
@@ -1623,7 +1852,13 @@ pub(super) mod linux {
             _ => return Err("本机守护进程的 LocalAPI 不支持此操作，请使用 miocube CLI。".into()),
         };
         match (&request, tier) {
-            (Request::Status | Request::Netcheck | Request::VirtualNetworkAcl { .. }, _) => {}
+            (
+                Request::Status
+                | Request::Netcheck
+                | Request::SubnetConflicts { .. }
+                | Request::VirtualNetworkAcl { .. },
+                _,
+            ) => {}
             (_, Tier::ReadOnly) => return Err("仅可查看诊断信息，需要本机操作员权限。".into()),
             (
                 Request::Init { .. }
@@ -1638,8 +1873,276 @@ pub(super) mod linux {
             _ => {}
         }
         companion
-            .dispatch(companion.generation, request)
+            .dispatch(scope, request)
             .await
             .map_err(|_| "连接或权限已变化，请刷新后重试。".into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use miocube_native::unix_local_api::{
+            CancellationToken, UnixDaemonConfig, run_unix_daemon,
+        };
+        use tokio::sync::oneshot;
+
+        #[test]
+        fn only_expected_pairing_receipt_crosses_the_transition() {
+            let previous = Snapshot {
+                stage: Stage::New,
+                ..Default::default()
+            };
+            let mut next = Snapshot {
+                stage: Stage::Pairing,
+                service_access_tier: Some(Tier::Admin),
+                ..Default::default()
+            };
+            next.scope.advance();
+            let receipt = || {
+                Some(Ok(Response::PairingStarted {
+                    pairing_text: String::from("pair").into(),
+                }))
+            };
+            assert!(
+                merge_reply(previous.clone(), next.clone(), false, receipt())
+                    .code
+                    .is_empty()
+            );
+            assert_eq!(merge_reply(previous, next, true, receipt()).code, "pair");
+        }
+
+        async fn prepare(companion: &mut Companion) -> super::super::PreparedRecoveryFile {
+            let (receipt, reply) = oneshot::channel();
+            let submission = Submission {
+                scope: companion.generation,
+                action: Action::PrepareRecoveryFile {
+                    passphrase: String::from("test-passphrase").into(),
+                    receipt,
+                },
+            };
+            dispatch(companion, submission).await.unwrap();
+            reply.await.unwrap().unwrap()
+        }
+
+        #[tokio::test]
+        async fn attached_creator_exports_locally_and_old_view_cannot_write_after_reconnect() {
+            use std::{
+                fs,
+                time::{SystemTime, UNIX_EPOCH},
+            };
+            let id = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("miocube-uds-{}-{id}", std::process::id()));
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let socket = dir.join("run/api.sock");
+            let launch = |name: &str| {
+                let stop = CancellationToken::new();
+                let task = tokio::spawn(run_unix_daemon(
+                    UnixDaemonConfig {
+                        data_dir: dir.join(name),
+                        socket_path: socket.clone(),
+                        operator_uid: None,
+                    },
+                    stop.clone(),
+                ));
+                (stop, task)
+            };
+            let wait = async || {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !socket.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            };
+            let (stop, task) = launch("a");
+            wait().await;
+            let Launch::Attached(mut companion) =
+                Launch::resolve(Some(&socket), false).await.unwrap()
+            else {
+                panic!()
+            };
+            let create = async |owner: &mut Companion, name: &str| {
+                let submission = Submission {
+                    scope: owner.generation,
+                    action: Action::Create(name.into()),
+                };
+                assert!(matches!(
+                    dispatch(owner, submission).await.unwrap(),
+                    Response::Ok
+                ));
+                owner.refresh().await.unwrap();
+                assert_eq!(project(owner).stage, Stage::Recovery);
+            };
+            create(&mut companion, "alpha").await;
+            let scope = companion.generation;
+            let network = companion.view().unwrap().status.network_id.unwrap();
+            let save = async |owner: &mut Companion, destination: PathBuf| {
+                let scope = owner.generation;
+                let file = prepare(owner).await;
+                let (receipt, reply) = oneshot::channel();
+                dispatch(
+                    owner,
+                    Submission {
+                        scope,
+                        action: Action::SaveRecoveryFile {
+                            file,
+                            destination,
+                            receipt,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+                reply.await.unwrap()
+            };
+            drop(prepare(&mut companion).await); // picker cancelled
+            assert!(save(&mut companion, dir.clone()).await.is_err());
+            companion.refresh().await.unwrap();
+            assert!(
+                companion
+                    .view()
+                    .unwrap()
+                    .status
+                    .pending_actions
+                    .contains(&Pending::RecoveryCardExport)
+            );
+            let path = dir.join("card");
+            save(&mut companion, path.clone()).await.unwrap();
+            let card = miocube_native::recovery_card::RecoveryCard::import_encrypted(
+                &fs::read_to_string(path).unwrap(),
+                "test-passphrase",
+            )
+            .unwrap();
+            assert_eq!(miocube_types::NetworkId::from(card.anchor()), network);
+            assert!(
+                companion
+                    .view()
+                    .unwrap()
+                    .status
+                    .pending_actions
+                    .contains(&Pending::ConfirmRecoveryCard)
+            );
+            assert!(matches!(
+                dispatch(
+                    &mut companion,
+                    Submission {
+                        scope,
+                        action: Action::RecoverySaved
+                    }
+                )
+                .await
+                .unwrap(),
+                Response::Ok
+            ));
+            companion.refresh().await.unwrap();
+            let old = project(&companion);
+            assert_eq!(old.stage, Stage::Ready);
+            let file = prepare(&mut companion).await;
+            let saved = prepare(&mut companion).await;
+            let super::super::RecoveryFileOrigin::Uds(saved_origin) = saved.origin else {
+                panic!()
+            };
+            let saved_path = dir.join("saved-without-receipt");
+            miocube_native::windows_service::user_bridge::write_recovery_card_file(
+                &saved_path,
+                &saved.ciphertext,
+            )
+            .unwrap();
+            let invitation = dispatch(
+                &mut companion,
+                Submission {
+                    scope: old.scope,
+                    action: Action::Invite,
+                },
+            )
+            .await;
+            assert!(matches!(&invitation, Ok(Response::Invitation { .. })));
+            stop.cancel();
+            task.await.unwrap().unwrap();
+            let error = companion
+                .confirm_saved_recovery(old.scope, saved_origin)
+                .await
+                .unwrap_err();
+            assert!(error.contains("文件已保存") && error.contains("未确认"));
+            assert_eq!(fs::read_to_string(saved_path).unwrap(), saved.ciphertext);
+            assert!(companion.view().is_none());
+            let (stop, task) = launch("b");
+            wait().await;
+            companion.refresh().await.unwrap();
+            create(&mut companion, "beta").await;
+            let (receipt, reply) = oneshot::channel();
+            let destination = dir.join("stale");
+            assert!(
+                dispatch(
+                    &mut companion,
+                    Submission {
+                        scope: old.scope,
+                        action: Action::SaveRecoveryFile {
+                            file,
+                            destination: destination.clone(),
+                            receipt,
+                        }
+                    }
+                )
+                .await
+                .is_err()
+            );
+            assert!(reply.await.unwrap().is_err());
+            assert!(!destination.exists());
+            assert!(
+                dispatch(
+                    &mut companion,
+                    Submission {
+                        scope: old.scope,
+                        action: Action::SaveAlias("stale".into()),
+                    }
+                )
+                .await
+                .is_err()
+            );
+            companion.refresh().await.unwrap();
+            assert_eq!(
+                companion.view().unwrap().status.alias.as_deref(),
+                Some("beta")
+            );
+            assert!(
+                companion
+                    .view()
+                    .unwrap()
+                    .status
+                    .pending_actions
+                    .contains(&Pending::RecoveryCardExport)
+            );
+            save(&mut companion, dir.join("beta-card")).await.unwrap();
+            let new_scope = companion.generation;
+            assert!(matches!(
+                dispatch(
+                    &mut companion,
+                    Submission {
+                        scope: new_scope,
+                        action: Action::RecoverySaved
+                    }
+                )
+                .await
+                .unwrap(),
+                Response::Ok
+            ));
+            companion.refresh().await.unwrap();
+            let replacement = project(&companion);
+            assert_eq!(replacement.stage, Stage::Ready);
+            assert!(
+                merge_reply(old, replacement, false, Some(invitation))
+                    .code
+                    .is_empty()
+            );
+            stop.cancel();
+            task.await.unwrap().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

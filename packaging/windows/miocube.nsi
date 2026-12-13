@@ -18,6 +18,9 @@ ShowUninstDetails show
 Var Purge
 Var PurgeBox
 Var ResultCode
+Var HelperCommand
+Var HelperOutput
+Var FailureLog
 Var Quiet
 
 !insertmacro MUI_PAGE_WELCOME
@@ -95,18 +98,40 @@ Function un.IdentityLeave
   ${EndIf}
 FunctionEnd
 
-!macro FinishTransaction
+!macro FinishTransaction Step
+  ; ExecToStack returns the exit code first, then combined stdout/stderr.
   Pop $ResultCode
+  Pop $HelperOutput
   ${If} $ResultCode == "error"
   ${OrIf} $ResultCode == "timeout"
+    StrCpy $HelperOutput "nsExec: $ResultCode $HelperOutput"
     StrCpy $ResultCode 2
   ${EndIf}
   SetErrorLevel $ResultCode
   ${If} $ResultCode == 3010
     SetRebootFlag true
   ${ElseIf} $ResultCode != 0
-    MessageBox MB_ICONSTOP "MioCube 操作失败，代码 $ResultCode。代码 4 表示需要恢复，请保留安装备份。" /SD IDOK
-    Abort
+    DetailPrint "miocube.exe internal-installer ${Step} (exit=$ResultCode): $HelperOutput"
+    ; Use a new file per attempt, outside the self-cleaning plugin directory.
+    ClearErrors
+    GetTempFileName $FailureLog "$TEMP"
+    ${IfNot} ${Errors}
+      FileOpen $0 "$FailureLog" w
+      ${IfNot} ${Errors}
+        FileWriteUTF16LE /BOM $0 "step=${Step} exit=$ResultCode$\r$\n"
+        FileWriteUTF16LE $0 "$HelperCommand$\r$\n"
+        FileWriteUTF16LE $0 "$HelperOutput"
+        FileClose $0
+        Rename "$FailureLog" "$FailureLog.MioCube-${Step}.log"
+        ${IfNot} ${Errors}
+          StrCpy $FailureLog "$FailureLog.MioCube-${Step}.log"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    MessageBox MB_ICONSTOP "MioCube ${Step} 失败，代码 $ResultCode。代码 4 表示需要恢复，请保留安装备份。$\r$\n$FailureLog$\r$\n$HelperOutput" /SD IDOK
+    Quit
+  ${Else}
+    DetailPrint "$HelperOutput"
   ${EndIf}
 !macroend
 
@@ -117,8 +142,9 @@ Section "MioCube ${VERSION}"
   File /r "${PAYLOAD}/*.*"
   WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
   SetOutPath "$PLUGINSDIR"
-  nsExec::ExecToLog '"$PLUGINSDIR\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
-  !insertmacro FinishTransaction
+  StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
+  nsExec::ExecToStack $HelperCommand
+  !insertmacro FinishTransaction apply
 SectionEnd
 
 Function LaunchCompanion
@@ -132,6 +158,7 @@ FunctionEnd
 Section "Uninstall"
   SetOutPath "$PLUGINSDIR"
   File "/oname=miocube.exe" "${PAYLOAD}/miocube.exe"
-  nsExec::ExecToLog '"$PLUGINSDIR\miocube.exe" internal-installer uninstall --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Purge'
-  !insertmacro FinishTransaction
+  StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer uninstall --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Purge'
+  nsExec::ExecToStack $HelperCommand
+  !insertmacro FinishTransaction uninstall
 SectionEnd

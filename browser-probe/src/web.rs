@@ -407,6 +407,36 @@ impl BrowserNetwork {
         Ok(serde_json::json!({"id":id.to_string(),"pending":true}).to_string())
     }
 
+    /// undefined = pending, string = head, Uint8Array = bytes, null = EOF.
+    /// ResponseBody enforces MAX_BODY before queueing each binary chunk.
+    pub async fn read_web_binary(&self, id: String) -> Result<JsValue, JsValue> {
+        let id = id.parse::<u64>().map_err(error)?;
+        let slot = self
+            .web
+            .responses
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(rejected)?;
+        match slot.read_event().await.map_err(error)? {
+            None => Ok(JsValue::UNDEFINED),
+            Some(web::ResponseEvent::Head { response }) => Ok(JsValue::from_str(
+                &serde_json::to_string(&response).map_err(error)?,
+            )),
+            Some(web::ResponseEvent::Chunk { body }) => {
+                Ok(js_sys::Uint8Array::from(body.as_slice()).into())
+            }
+            Some(event) => {
+                self.web.responses.borrow_mut().remove(&id);
+                if matches!(event, web::ResponseEvent::Finished) {
+                    Ok(JsValue::NULL)
+                } else {
+                    Err(error("Web response failed"))
+                }
+            }
+        }
+    }
+
     /// Poll one response event. Finished/error retires this response handle.
     pub async fn read_web_response(&self, id: String) -> Result<String, JsValue> {
         let id = id.parse::<u64>().map_err(error)?;

@@ -3,7 +3,7 @@
 use super::{MouseButton, TouchFrame, TouchPhase, ViewerEvent, display_routing::DesktopRect};
 use crate::{
     desktop_input::{Button, Input, Point, Rect},
-    windows_desktop_input::{inject_event, inject_unicode, inject_wheel, monitor_rects},
+    windows_desktop_input::{PhysicalPixels, inject_event, inject_unicode, inject_wheel},
 };
 use miocube_types::desktop_stream::MAX_CONTACTS;
 use std::{
@@ -12,6 +12,52 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::{POINT, RECT};
+
+/// Validate the leased physical target without enumerating every display.
+/// Query live virtual bounds too: adding a monitor to the left changes
+/// absolute SendInput scaling even when the target itself did not move.
+pub(crate) fn point_bounds(target: Rect) -> io::Result<Option<Rect>> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint},
+        UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        },
+    };
+    let _physical = PhysicalPixels::enter()?;
+    let origin = POINT {
+        x: target.left,
+        y: target.top,
+    };
+    // SAFETY: user32 receives a point by value and a correctly sized local
+    // MONITORINFO; the monitor handle is borrowed, never retained.
+    unsafe {
+        let handle = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if handle.is_null() || GetMonitorInfoW(handle, &mut info) == 0 {
+            return Ok(None);
+        }
+        let r = info.rcMonitor;
+        if target != Rect::new(r.left, r.top, r.right, r.bottom) {
+            return Ok(None);
+        }
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let (Some(right), Some(bottom)) = (x.checked_add(width), y.checked_add(height)) else {
+            return Ok(None);
+        };
+        Ok((width > 0
+            && height > 0
+            && x <= r.left
+            && y <= r.top
+            && right >= r.right
+            && bottom >= r.bottom)
+            .then(|| Rect::new(x, y, right, bottom)))
+    }
+}
 
 // user32 ABI: the workspace enables KeyboardAndMouse but not the optional
 // windows-sys UI_Input_Pointer module. No pointer data crosses IPC.
@@ -107,6 +153,10 @@ pub(crate) struct StreamInjector {
 }
 
 impl StreamInjector {
+    pub(crate) fn needs_refresh(&self) -> bool {
+        !self.contacts.is_empty()
+    }
+
     pub(crate) fn release(&mut self) -> io::Result<()> {
         self.remainder = [0; 4];
         self.display = None;
@@ -189,7 +239,7 @@ impl StreamInjector {
         let target = display.ok_or_else(invalid)?;
         let (right, bottom) = target.edges().ok_or_else(invalid)?;
         if self.display.is_some_and(|old| old != target)
-            || !monitor_rects()?.contains(&Rect::new(target.x, target.y, right, bottom))
+            || point_bounds(Rect::new(target.x, target.y, right, bottom))?.is_none()
         {
             return Err(invalid());
         }

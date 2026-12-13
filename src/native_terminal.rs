@@ -46,8 +46,64 @@ struct Attachment {
     outgoing: mpsc::Sender<TerminalInput>,
     incoming: AsyncMutex<mpsc::Receiver<TerminalOutput>>,
     cancel: CancellationToken,
+    input_closed: CancellationToken,
     outcome: Arc<Mutex<Option<bool>>>,
 }
+
+pub(crate) enum TerminalRead {
+    Pending,
+    Message(TerminalOutput),
+    Ended { failed: bool },
+}
+
+impl TerminalRead {
+    fn into_json(self) -> Value {
+        match self {
+            Self::Pending => json!({"pending":true,"attached":true}),
+            Self::Message(message) => {
+                json!({"pending":false,"attached":!message.detached(),"message":message})
+            }
+            Self::Ended { failed } => json!({"pending":false,"attached":false,"failed":failed}),
+        }
+    }
+}
+
+impl Attachment {
+    async fn send(
+        &self,
+        message: TerminalInput,
+        stop: &CancellationToken,
+    ) -> Result<(), ClientError> {
+        tokio::select! { biased;
+            _ = stop.cancelled() => Err("terminal attachment ended".into()),
+            result = self.outgoing.send(message) => result.map_err(|_| "terminal attachment ended".into()),
+        }
+    }
+
+    async fn detach(&self, joined: impl Future<Output = ()>) -> Result<(), &'static str> {
+        // Interrupt queued writers without cancelling the protocol receipt.
+        self.input_closed.cancel();
+        terminal::detach_attachment(
+            &self.cancel,
+            &self.incoming,
+            self.send(TerminalInput::Detach, &self.cancel),
+            joined,
+        )
+        .await
+    }
+
+    async fn read(&self, timeout: Duration) -> TerminalRead {
+        let waiting = async { self.incoming.lock().await.recv().await };
+        match tokio::time::timeout(timeout, waiting).await {
+            Err(_) => TerminalRead::Pending,
+            Ok(Some(message)) => TerminalRead::Message(message),
+            Ok(None) => TerminalRead::Ended {
+                failed: *self.outcome.lock().unwrap() != Some(true),
+            },
+        }
+    }
+}
+
 struct RetainedTerminal {
     peer: VerifyingKey,
     workspace: String,
@@ -56,7 +112,7 @@ struct RetainedTerminal {
 }
 #[derive(Default)]
 struct State {
-    access: Option<ServiceAccess>,
+    access: Option<Arc<ServiceAccess>>,
     backend: Option<Arc<Tmux>>,
     enabled: bool,
     closed: bool,
@@ -87,6 +143,10 @@ pub(crate) struct NativeTerminal {
     input_paused: std::sync::atomic::AtomicBool,
     #[cfg(feature = "nat-lab-test-hooks")]
     input_waiting: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "nat-lab-test-hooks")]
+    lose_create_reply: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "nat-lab-test-hooks")]
+    hold_create_ack: Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
 }
 pub(crate) struct TerminalOwner(pub Arc<NativeTerminal>);
 impl Drop for TerminalOwner {
@@ -154,6 +214,10 @@ impl NativeTerminal {
             input_paused: Default::default(),
             #[cfg(feature = "nat-lab-test-hooks")]
             input_waiting: Default::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
+            lose_create_reply: Default::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
+            hold_create_ack: Default::default(),
             gate,
             tasks: Default::default(),
             configuring: Default::default(),
@@ -174,6 +238,9 @@ impl NativeTerminal {
                     && access.permits_service(Service::Terminal, flow.peer))
     }
     pub fn enforce_access(&self, access: &ServiceAccess) {
+        self.enforce_shared_access(Arc::new(access.clone()));
+    }
+    pub(crate) fn enforce_shared_access(&self, access: Arc<ServiceAccess>) {
         self.gate.update_service_policy(
             terminal::TERMINAL_ALPN,
             access.guest_pairs_for(Service::Terminal),
@@ -181,11 +248,11 @@ impl NativeTerminal {
         );
         let mut state = self.state.lock().unwrap();
         for flow in state.active.values() {
-            if !Self::permitted(&state, access, flow) {
+            if !Self::permitted(&state, &access, flow) {
                 flow.stop(b"Terminal authorization ended");
             }
         }
-        state.access = Some(access.clone());
+        state.access = Some(access);
     }
     fn disable_provider(&self) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -382,6 +449,7 @@ impl NativeTerminal {
         Ok(())
     }
     async fn serve(self: Arc<Self>, mut owner: Operation, connection: ServiceTransport) {
+        let mut provisional = None;
         let result = async {
             if let Some(mut channel) = connection.take_channel()? {
                 let request = tokio::select! { biased;
@@ -409,7 +477,16 @@ impl NativeTerminal {
             if !matches!(request, TerminalRequest::AttachChannel {..}) { self.activate(&owner)?; }
             let backend = self.authorize(&owner)?;
             let reply = match request {
-                TerminalRequest::Create => json!({"ok":true,"workspace":backend.create(&owner.cancel).await?,"retained":true}),
+                TerminalRequest::Create => {
+                    let created = backend.create(&owner.cancel).await?;
+                    let reply = json!({"ok":true,"workspace":created.name(),"retained":true});
+                    provisional = Some(created);
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    if self.lose_create_reply.swap(false, Ordering::SeqCst) {
+                        return Err("interrupted terminal creation reply".into());
+                    }
+                    reply
+                }
                 TerminalRequest::List => json!({"ok":true,"workspaces":backend.list(&owner.cancel).await?}),
                 TerminalRequest::End { workspace } => {
                     backend.end(&workspace, &owner.cancel).await?;
@@ -447,12 +524,24 @@ impl NativeTerminal {
                 _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),
                 result = async { stream.write_control(&reply).await?; stream.finish() } => result?,
             }
-            if !tokio::time::timeout(Duration::from_secs(5),
-                connection.received(b"Terminal operation completed", stream.read_chunk())).await? {
-                return Err("terminal consumer did not acknowledge operation".into());
+            tokio::select! {
+                biased;
+                received = tokio::time::timeout(Duration::from_secs(5),
+                    connection.received(b"Terminal operation completed", stream.read_chunk())) => {
+                    if !received? {
+                        return Err("terminal consumer did not acknowledge operation".into());
+                    }
+                }
+                _ = owner.cancel.cancelled() => return Err("terminal operation cancelled".into()),
             }
             Ok(())
         }.await;
+        if let Some(created) = provisional
+            && let Err(error) = created.settle(result.is_ok()).await
+        {
+            eprintln!("TERMINAL_CREATE_CLEANUP {error}");
+            return;
+        }
         if let Err(error) = &result {
             eprintln!("TERMINAL_PROVIDER_ENDED {error}");
         }
@@ -495,14 +584,7 @@ impl NativeTerminal {
             let reading = async {
                 while let Some(bytes) = terminal_tmux::read_output(output).await? {
                     self.authorize(owner)?;
-                    for chunk in bytes.chunks(terminal::MAX_BYTES) {
-                        events
-                            .send(TerminalOutput::Bytes {
-                                data: chunk.to_vec(),
-                            })
-                            .await
-                            .map_err(|_| "terminal output consumer ended")?;
-                    }
+                    queue_output(&events, bytes).await?;
                 }
                 drop(events);
                 Ok::<_, ClientError>(())
@@ -751,6 +833,21 @@ impl NativeClient {
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_lose_terminal_create_reply(&self) {
+        self.runtime()
+            .terminal
+            .lose_create_reply
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub fn test_hold_terminal_create_ack(&self) -> tokio::sync::oneshot::Receiver<String> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.runtime().terminal.hold_create_ack.lock().unwrap() = Some(send);
+        receive
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_terminal_ready(&self, paused: bool) {
         self.runtime().terminal.ready_hook.set_paused(paused);
     }
@@ -780,7 +877,7 @@ impl NativeClient {
         let _configuring = client_runtime.terminal.configuring.lock().await;
         let owner = {
             let node = client_runtime.node.lock().await;
-            let access = client_runtime.services.lock().await.access(&node).await?;
+            let access = client_runtime.services.lock().await.access_shared(&node)?;
             if !access.member(access.local) {
                 return Err("only members provide terminals".into());
             }
@@ -803,7 +900,7 @@ impl NativeClient {
         };
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
+        let access = services.access_shared(&node)?;
         if !access.member(access.local) {
             return Err("terminal provider membership ended".into());
         }
@@ -823,7 +920,7 @@ impl NativeClient {
         }
         client_runtime
             .terminal
-            .enforce_access(&services.access(&node).await?);
+            .enforce_shared_access(services.access_shared(&node)?);
         Ok(client_runtime.terminal.status())
     }
     pub async fn disable_terminal(&self) -> Result<Value, ClientError> {
@@ -832,8 +929,10 @@ impl NativeClient {
         let capable = client_runtime.terminal.disable_provider();
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
-        client_runtime.terminal.enforce_access(&access);
+        let access = services.access_shared(&node)?;
+        client_runtime
+            .terminal
+            .enforce_shared_access(access.clone());
         if let Some(change) = access.declaration_change(Service::Terminal, capable, false) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
@@ -851,8 +950,8 @@ impl NativeClient {
         client_runtime.require_ready()?;
         let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
         let node = client_runtime.node.lock().await;
-        let access = client_runtime.services.lock().await.access(&node).await?;
-        client_runtime.terminal.enforce_access(&access);
+        let access = client_runtime.services.lock().await.access_shared(&node)?;
+        client_runtime.terminal.enforce_shared_access(access);
         client_runtime.terminal.claim(peer, false)
     }
     pub async fn request_terminal(
@@ -875,6 +974,14 @@ impl NativeClient {
                 let connection = { let _contact = owner.contact.as_ref().expect("terminal contact owner").lock().await; client_runtime.resources.connect_service(address, MemberService::Terminal).await? };
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
                 let (mut stream, response) = terminal::open_on_stream(connection.stream(true).await?, &request).await?;
+                #[cfg(feature = "nat-lab-test-hooks")]
+                if matches!(request, TerminalRequest::Create) {
+                    let hold = client_runtime.terminal.hold_create_ack.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        let _ = hold.send(response["workspace"].as_str().unwrap().to_owned());
+                        std::future::pending::<()>().await;
+                    }
+                }
                 if connection.is_member() {
                     stream.write_chunk(&[]).await?;
                     stream.finish()?;
@@ -942,6 +1049,7 @@ impl NativeClient {
             outgoing: sender,
             incoming: AsyncMutex::new(receiver),
             cancel: owner.cancel.clone(),
+            input_closed: owner.cancel.child_token(),
             outcome: outcome.clone(),
         });
         let mut tasks = client_runtime.terminal.tasks.lock().await;
@@ -988,57 +1096,48 @@ impl NativeClient {
         let client_runtime = self.runtime();
         message.validate()?;
         let slot = client_runtime.terminal.attachment(id)?;
-        Self::send_to_terminal(&slot, message).await
+        slot.send(message, &slot.input_closed).await
     }
 
-    async fn send_to_terminal(
-        slot: &Attachment,
-        message: TerminalInput,
-    ) -> Result<(), ClientError> {
-        tokio::select! { biased;
-            _ = slot.cancel.cancelled() => Err("terminal attachment ended".into()),
-            result = slot.outgoing.send(message) => result.map_err(|_| "terminal attachment ended".into()),
-        }
-    }
-    pub async fn read_terminal(&self, id: &str, timeout: Duration) -> Result<Value, ClientError> {
+    pub(crate) async fn read_terminal_output(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<TerminalRead, ClientError> {
         let client_runtime = self.runtime();
         if timeout > Duration::from_secs(5) {
             return Err("terminal read wait too long".into());
         }
         let slot = client_runtime.terminal.attachment(id)?;
-        if !client_runtime
-            .terminal
-            .state
-            .lock()
-            .unwrap()
-            .access
-            .as_ref()
-            .is_some_and(|access| terminal::peer_permitted(access, slot.peer))
-        {
-            return Ok(json!({"pending":false,"attached":false,"failed":true}));
+        let permitted = || {
+            let state = client_runtime.terminal.state.lock().unwrap();
+            !state.closed
+                && state
+                    .access
+                    .as_ref()
+                    .is_some_and(|access| terminal::peer_permitted(access, slot.peer))
+        };
+        if !permitted() {
+            return Ok(TerminalRead::Ended { failed: true });
         }
-        let waiting = async { slot.incoming.lock().await.recv().await };
-        match tokio::time::timeout(timeout, waiting).await {
-            Err(_) => Ok(json!({"pending":true,"attached":true})),
-            Ok(Some(message)) => {
-                Ok(json!({"pending":false,"attached":!message.detached(),"message":message}))
-            }
-            Ok(None) => Ok(
-                json!({"pending":false,"attached":false,"failed":*slot.outcome.lock().unwrap() != Some(true)}),
-            ),
+        let output = slot.read(timeout).await;
+        // A grant can expire or be revoked while the read waits for data.
+        if !permitted() {
+            return Ok(TerminalRead::Ended { failed: true });
         }
+        Ok(output)
+    }
+
+    pub async fn read_terminal(&self, id: &str, timeout: Duration) -> Result<Value, ClientError> {
+        Ok(self.read_terminal_output(id, timeout).await?.into_json())
     }
     pub async fn detach_terminal(&self, id: &str) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         let slot = client_runtime.terminal.attachment(id)?;
         let identifier = id.parse::<u64>()?;
-        let detached = terminal::detach_attachment(
-            &slot.cancel,
-            &slot.incoming,
-            Self::send_to_terminal(&slot, TerminalInput::Detach),
-            client_runtime.terminal.joined(Some(identifier)),
-        )
-        .await;
+        let detached = slot
+            .detach(client_runtime.terminal.joined(Some(identifier)))
+            .await;
         client_runtime
             .terminal
             .state
@@ -1071,6 +1170,66 @@ impl NativeClient {
             .remove(&identifier);
         Ok(json!({"attached":false,"workspace_ended":false,"cancelled":true}))
     }
+}
+
+/// Encode a validated terminal byte record. The control client supplies its
+/// parser's per-command argument limit and owns the timed write to the pipe.
+pub(crate) fn encode_tmux_bytes(
+    workspace: &str,
+    data: &[u8],
+    command_bytes: usize,
+) -> Result<Vec<u8>, ClientError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const PREFIX: &[u8] = b"send-keys -t ";
+    const TARGET: &[u8] = b":0.0 -H";
+    terminal::validate_workspace(workspace)?;
+    if data.len() > terminal::MAX_BYTES || command_bytes == 0 {
+        return Err("invalid terminal input size".into());
+    }
+    let overhead = PREFIX.len() + workspace.len() + TARGET.len() + 1;
+    let mut encoded =
+        Vec::with_capacity(data.len() * 3 + overhead * data.len().div_ceil(command_bytes));
+    for chunk in data.chunks(command_bytes) {
+        encoded.extend_from_slice(PREFIX);
+        encoded.extend_from_slice(workspace.as_bytes());
+        encoded.extend_from_slice(TARGET);
+        for &byte in chunk {
+            encoded.extend_from_slice(&[
+                b' ',
+                HEX[(byte >> 4) as usize],
+                HEX[(byte & 15) as usize],
+            ]);
+        }
+        encoded.push(b'\n');
+    }
+    Ok(encoded)
+}
+
+async fn queue_output(
+    events: &mpsc::Sender<TerminalOutput>,
+    bytes: Vec<u8>,
+) -> Result<(), ClientError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    // tmux reserves the escaped line length, which can exceed the decoded
+    // record bound. Only retain that allocation when it fits one queue slot.
+    if bytes.capacity() <= terminal::MAX_BYTES {
+        events
+            .send(TerminalOutput::Bytes { data: bytes })
+            .await
+            .map_err(|_| "terminal output consumer ended")?;
+    } else {
+        for chunk in bytes.chunks(terminal::MAX_BYTES) {
+            events
+                .send(TerminalOutput::Bytes {
+                    data: chunk.to_vec(),
+                })
+                .await
+                .map_err(|_| "terminal output consumer ended")?;
+        }
+    }
+    Ok(())
 }
 
 async fn send_output_records(
@@ -1134,6 +1293,114 @@ async fn receive_detach_receipt(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn tmux_hex_preserves_binary_and_command_boundaries() {
+        let workspace = "mio-0123456789abcdef0123456789abcdef";
+        assert!(encode_tmux_bytes(workspace, &[], 1024).unwrap().is_empty());
+        let mut data: Vec<_> = (0..=255u8).cycle().take(terminal::MAX_BYTES).collect();
+        data[1024] = 0xfe;
+        let encoded = encode_tmux_bytes(workspace, &data, 1024).unwrap();
+        assert_eq!(encoded.len(), encoded.capacity());
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.lines().count(), 16);
+        let prefix = format!("send-keys -t {workspace}:0.0 -H ");
+        for (line, chunk) in text.lines().zip(data.chunks(1024)) {
+            let hex = line.strip_prefix(prefix.as_str()).unwrap();
+            assert_eq!(hex.len(), 3 * 1024 - 1);
+            assert_eq!(hex::decode(hex.replace(' ', "")).unwrap(), chunk);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_moves_small_output_and_bounds_large_lines() {
+        let (events, mut incoming) = mpsc::channel(2);
+        let bytes = vec![0, 0xff, b'\n'];
+        let allocation = bytes.as_ptr();
+        queue_output(&events, bytes).await.unwrap();
+        let TerminalOutput::Bytes { data } = incoming.try_recv().unwrap() else {
+            panic!("expected output bytes");
+        };
+        assert_eq!(data.as_ptr(), allocation);
+        assert_eq!(data, [0, 0xff, b'\n']);
+
+        queue_output(&events, Vec::new()).await.unwrap();
+        assert!(incoming.try_recv().is_err());
+        let mut line = vec![1; terminal::MAX_BYTES];
+        line.push(2);
+        queue_output(&events, line).await.unwrap();
+        for expected in [vec![1; terminal::MAX_BYTES], vec![2]] {
+            let TerminalOutput::Bytes { data } = incoming.try_recv().unwrap() else {
+                panic!("expected split output bytes");
+            };
+            assert_eq!(data, expected);
+            assert!(data.capacity() <= terminal::MAX_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_resize_does_not_block_output_or_take_detach_credit() {
+        let (outgoing, mut input) = mpsc::channel(1);
+        let (output, incoming) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let slot = Attachment {
+            peer: VerifyingKey::from_bytes(iroh::SecretKey::generate().public().as_bytes())
+                .unwrap(),
+            outgoing,
+            incoming: AsyncMutex::new(incoming),
+            input_closed: cancel.child_token(),
+            cancel,
+            outcome: Default::default(),
+        };
+        slot.outgoing
+            .try_send(TerminalInput::Bytes { data: vec![1] })
+            .unwrap();
+        let resize = slot.send(
+            TerminalInput::Resize {
+                columns: 80,
+                rows: 24,
+            },
+            &slot.input_closed,
+        );
+        tokio::pin!(resize);
+        assert!(futures_util::poll!(&mut resize).is_pending());
+        output
+            .try_send(TerminalOutput::Bytes { data: vec![0xff] })
+            .unwrap();
+        let read = slot.read(Duration::from_secs(1)).await;
+        assert!(
+            matches!(read, TerminalRead::Message(TerminalOutput::Bytes { data }) if data == [0xff])
+        );
+
+        let detach = slot.detach(std::future::ready(()));
+        tokio::pin!(detach);
+        assert!(futures_util::poll!(&mut detach).is_pending());
+        assert!(matches!(
+            futures_util::poll!(&mut resize),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(!slot.cancel.is_cancelled());
+        assert!(matches!(input.try_recv(), Ok(TerminalInput::Bytes { .. })));
+        detach.await.unwrap();
+        assert!(matches!(input.try_recv(), Ok(TerminalInput::Detach)));
+    }
+
+    #[test]
+    fn terminal_json_preserves_pending_message_and_end_states() {
+        assert_eq!(
+            TerminalRead::Pending.into_json(),
+            json!({"pending":true,"attached":true})
+        );
+        assert_eq!(
+            TerminalRead::Message(TerminalOutput::Detached).into_json(),
+            json!({"pending":false,"attached":false,"message":{"type":"detached"}})
+        );
+        assert_eq!(
+            TerminalRead::Ended { failed: true }.into_json(),
+            json!({"pending":false,"attached":false,"failed":true})
+        );
+    }
 
     #[tokio::test]
     async fn normal_detach_finishes_partial_output_before_detached() {

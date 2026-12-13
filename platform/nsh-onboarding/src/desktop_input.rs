@@ -1,8 +1,3 @@
-#[cfg(not(feature = "host-runtime"))]
-use miocube_types::desktop_input::{
-    Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
-};
-use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect};
 #[cfg(feature = "host-runtime")]
 use miocube_native::{
     desktop_input::{
@@ -10,6 +5,11 @@ use miocube_native::{
     },
     native_client::ClientError,
 };
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_input::{
+    Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
+};
+use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect};
 use nsh_base::{ButtonElement, button, input};
 use nsh_core::{
     Color, PointerEvents,

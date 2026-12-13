@@ -84,23 +84,25 @@ impl ViewerAudioSource {
 
 const OUTPUT_FIFO_MAX_SAMPLES: usize = 4 * AUDIO_FRAME_INTERLEAVED_SAMPLES;
 const WASAPI_WAIT_TIMEOUT: Duration = Duration::from_millis(10);
-const MUTED_IDLE_WAIT: Duration = Duration::from_millis(super::audio_engine::AUDIO_FRAME_MS as u64);
+const MUTED_IDLE_WAIT: Duration = Duration::from_secs(1);
 const RETRY_OPEN_INTERVAL: Duration = Duration::from_secs(2);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const RENDER_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 5;
 
-/// Lock-free live viewer audio controls shared between the viewer window/prefs
+/// Live viewer audio controls shared between the viewer window/prefs
 /// loop and the dedicated WASAPI render thread.
 #[derive(Clone)]
 pub(super) struct ViewerAudioControls {
     enabled: Arc<AtomicBool>,
     volume_percent: Arc<AtomicU8>,
+    queue: Arc<Mutex<std::sync::Weak<AudioEventQueue>>>,
 }
 
 impl ViewerAudioControls {
     pub(super) fn from_prefs(prefs: ViewerPrefs) -> Self {
         Self {
+            queue: Arc::default(),
             enabled: Arc::new(AtomicBool::new(prefs.audio_enabled)),
             volume_percent: Arc::new(AtomicU8::new(clamp_audio_volume_percent(
                 prefs.audio_volume_percent,
@@ -114,6 +116,9 @@ impl ViewerAudioControls {
             clamp_audio_volume_percent(prefs.audio_volume_percent),
             Ordering::Release,
         );
+        if let Some(queue) = self.queue.lock().unwrap().upgrade() {
+            queue.wake();
+        }
     }
 
     fn snapshot(&self) -> (bool, u8) {
@@ -127,6 +132,7 @@ impl ViewerAudioControls {
 struct AudioEventQueue {
     events: Mutex<AudioRenderHandoff>,
     notify: Condvar,
+    control_pending: AtomicBool,
 }
 
 impl AudioEventQueue {
@@ -134,6 +140,7 @@ impl AudioEventQueue {
         Self {
             events: Mutex::new(AudioRenderHandoff::new(initial_epoch)),
             notify: Condvar::new(),
+            control_pending: AtomicBool::new(false),
         }
     }
 
@@ -154,7 +161,10 @@ impl AudioEventQueue {
 
     fn wait_timeout(&self, timeout: Duration, cancel: &CancellationToken) {
         let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() && !cancel.is_cancelled() {
+        if guard.is_empty()
+            && !cancel.is_cancelled()
+            && !self.control_pending.swap(false, Ordering::AcqRel)
+        {
             let _ = self.notify.wait_timeout(guard, timeout);
         }
     }
@@ -162,6 +172,7 @@ impl AudioEventQueue {
     fn wake(&self) {
         // Pair with the cancellation check under the lock before waiting.
         let _guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        self.control_pending.store(true, Ordering::Release);
         self.notify.notify_all();
     }
 }
@@ -207,7 +218,13 @@ impl Drop for ViewerAudioWorker {
             feeder.abort();
         }
         if let Some(handle) = self.render_thread.take() {
-            let _ = handle.join();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = handle.join();
+                });
+            } else {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -232,6 +249,7 @@ pub(super) fn spawn_viewer_audio(
     status.set_audio_playback_error(None);
 
     let queue = Arc::new(AudioEventQueue::new(initial_epoch));
+    *controls.queue.lock().unwrap() = Arc::downgrade(&queue);
     let feeder_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let started_at = Instant::now();
 
@@ -251,6 +269,7 @@ pub(super) fn spawn_viewer_audio(
                 thread_cancel,
                 started_at,
                 initial_epoch,
+                initial_state.active(),
             );
         }) {
         Ok(handle) => Some(handle),
@@ -299,6 +318,7 @@ pub(super) fn spawn_viewer_audio(
     }
 }
 
+#[derive(Default)]
 struct RenderPipeline {
     decoder: Option<OpusDecoder>,
     resampler: Option<AudioResampler>,
@@ -307,17 +327,6 @@ struct RenderPipeline {
 }
 
 impl RenderPipeline {
-    fn open(backend: &HwBackend) -> Self {
-        let mut pipeline = Self {
-            decoder: None,
-            resampler: None,
-            player: None,
-            last_error: None,
-        };
-        let _ = pipeline.ensure_open(backend);
-        pipeline
-    }
-
     fn is_ready(&self) -> bool {
         self.decoder.is_some() && self.resampler.is_some() && self.player.is_some()
     }
@@ -415,8 +424,9 @@ fn run_viewer_audio_thread(
     cancel: CancellationToken,
     started_at: Instant,
     initial_epoch: u64,
+    mut host_active: bool,
 ) {
-    let mut pipeline = RenderPipeline::open(&backend);
+    let mut pipeline = RenderPipeline::default();
     publish_effective_playback_error(&status, &feeder_error, pipeline.last_error.as_deref());
 
     let mut jitter = AdaptiveJitterBuffer::new();
@@ -440,7 +450,10 @@ fn run_viewer_audio_thread(
     let mut write_scratch: Vec<f32> = Vec::with_capacity(AUDIO_FRAME_INTERLEAVED_SAMPLES);
     let mut non_silent_frames: u64 = 0;
     let mut consecutive_decode_errors: u32 = 0;
-    let mut last_retry = Instant::now();
+    let mut decoded = Vec::new();
+    let mut rendered = Vec::new();
+    let mut last_retry = Instant::now() - RETRY_OPEN_INTERVAL;
+    let mut demand = false;
     let mut last_metrics = Instant::now();
     let mut last_render_progress = Instant::now();
 
@@ -448,7 +461,33 @@ fn run_viewer_audio_thread(
         // 1. Drain incoming network audio events (control + frames).
         pending.clear();
         queue.drain_into(&mut pending);
+        let (enabled, vol_pct) = controls.snapshot();
         for (event, arrived_at) in pending.drain(..) {
+            if let ViewerAudioEvent::StateChanged { state, .. } = &event {
+                host_active = state.active();
+            }
+            if enabled && host_active && !demand {
+                last_retry = Instant::now();
+                pipeline.ensure_open(&backend);
+                publish_effective_playback_error(
+                    &status,
+                    &feeder_error,
+                    pipeline.last_error.as_deref(),
+                );
+                demand = true;
+                last_render_progress = Instant::now();
+            }
+            if let ViewerAudioEvent::Frame { audio_epoch, frame } = &event
+                && frame.is_discontinuity()
+            {
+                jitter = AdaptiveJitterBuffer::new();
+                jitter.begin_epoch(*audio_epoch);
+                if let Some(decoder) = pipeline.decoder.as_mut() {
+                    decoder.reset();
+                }
+                drift.reset();
+                output_fifo.clear();
+            }
             let arrival_us = arrived_at.duration_since(started_at).as_micros() as u64;
             if matches!(event, ViewerAudioEvent::EpochReset { .. }) {
                 if let Some(decoder) = pipeline.decoder.as_mut() {
@@ -461,12 +500,15 @@ fn run_viewer_audio_thread(
             // Always pass `&status` so remote `audio_state`, `host_muted`, and
             // network bitrate/jitter telemetry remain truthful even when local
             // viewer audio playback is degraded.
-            telemetry.ingest_event(&event, &mut jitter, arrival_us, Some(&status), |payload| {
+            telemetry.ingest_pcm(&event, &mut jitter, arrival_us, Some(&status), |payload| {
+                if !enabled || !host_active {
+                    return None;
+                }
                 let dec = pipeline.decoder.as_mut()?;
-                match dec.decode(payload) {
-                    Ok(pcm) => {
+                match dec.decode_into(payload, &mut decoded) {
+                    Ok(()) => {
                         consecutive_decode_errors = 0;
-                        Some(pcm)
+                        Some(decoded.as_slice())
                     }
                     Err(err) => {
                         consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
@@ -490,7 +532,7 @@ fn run_viewer_audio_thread(
         }
 
         // 2. Apply live viewer mute/volume controls via smooth 5 ms gain ramp.
-        let (enabled, vol_pct) = controls.snapshot();
+        let enabled = enabled && host_active;
         if enabled != last_enabled || vol_pct != last_vol {
             last_enabled = enabled;
             last_vol = vol_pct;
@@ -500,11 +542,24 @@ fn run_viewer_audio_thread(
             }
         }
 
+        if !enabled && (!pipeline.is_ready() || !volume_ramp.is_ramping()) {
+            if demand {
+                pipeline = RenderPipeline::default();
+                demand = false;
+                last_retry = Instant::now() - RETRY_OPEN_INTERVAL;
+                drift.reset();
+                output_fifo.clear();
+                jitter = AdaptiveJitterBuffer::new();
+            }
+            queue.wait_timeout(MUTED_IDLE_WAIT, &cancel);
+            continue;
+        }
         // 3. If any local playback component is degraded, retry periodically
         //    without mutating remote `audio_state` or clearing a terminal feeder error.
         if !pipeline.is_ready() {
             if last_retry.elapsed() >= RETRY_OPEN_INTERVAL {
                 last_retry = Instant::now();
+                demand = true;
                 if pipeline.ensure_open(&backend) {
                     output_fifo.clear();
                     drift.reset();
@@ -527,30 +582,12 @@ fn run_viewer_audio_thread(
                 );
             }
             if !pipeline.is_ready() {
-                queue.wait_timeout(MUTED_IDLE_WAIT, &cancel);
+                queue.wait_timeout(
+                    RETRY_OPEN_INTERVAL.saturating_sub(last_retry.elapsed()),
+                    &cancel,
+                );
                 continue;
             }
-        }
-
-        // 4. When viewer sound is fully muted, idle cleanly on the event queue
-        //    (zero WASAPI chatter, zero stale PCM upon unmute).
-        let fully_muted =
-            !enabled && !volume_ramp.is_ramping() && volume_ramp.current_gain() == 0.0;
-        if fully_muted {
-            output_fifo.clear();
-            last_render_progress = Instant::now();
-            if last_metrics.elapsed() >= METRICS_REFRESH_INTERVAL {
-                last_metrics = Instant::now();
-                publish_audio_metrics(
-                    &mut telemetry,
-                    &jitter,
-                    &status,
-                    last_metrics,
-                    non_silent_frames,
-                );
-            }
-            queue.wait_timeout(MUTED_IDLE_WAIT, &cancel);
-            continue;
         }
 
         // 5. Closed-loop WASAPI-demand rendering: wait for actual WASAPI render
@@ -628,9 +665,9 @@ fn run_viewer_audio_thread(
                 break;
             }
 
-            let mut rendered = match pipeline.resampler.as_mut() {
-                Some(resampler) => match resampler.process(&pcm_frame) {
-                    Ok(out) => out,
+            match pipeline.resampler.as_mut() {
+                Some(resampler) => match resampler.process_into(&pcm_frame, &mut rendered) {
+                    Ok(()) => {}
                     Err(err) => {
                         resampler_failed = Some(format!("音频重采样失败: {err}"));
                         break;
@@ -649,7 +686,7 @@ fn run_viewer_audio_thread(
             }
 
             volume_ramp.apply_interleaved(&mut rendered);
-            output_fifo.extend(rendered);
+            output_fifo.extend(rendered.iter().copied());
 
             while output_fifo.len() > OUTPUT_FIFO_MAX_SAMPLES {
                 let overflow = output_fifo.len() - OUTPUT_FIFO_MAX_SAMPLES;

@@ -96,15 +96,87 @@ pub struct SubnetRule {
     pub effect: VnRuleEffect,
 }
 
+// Published together with the signed rules. A wildcard protocol/port
+// also matches a missing port; an interval never does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PortIndex {
+    wildcard: Option<VnRuleEffect>,
+    protocols: BTreeMap<VnProto, ProtocolRules>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProtocolRules {
+    all: Option<VnRuleEffect>,
+    intervals: BTreeMap<VnRuleEffect, Vec<(u16, u16)>>,
+}
+
+impl PortIndex {
+    fn insert(&mut self, selector: VirtualIpSelector, effect: VnRuleEffect) {
+        if selector.validate().is_err() {
+            return;
+        }
+        let Some(proto) = selector.proto else {
+            self.wildcard = self.wildcard.max(Some(effect));
+            return;
+        };
+        let bucket = self.protocols.entry(proto).or_default();
+        if let Some(range) = selector.port_start.zip(selector.port_end) {
+            bucket.intervals.entry(effect).or_default().push(range);
+        } else {
+            bucket.all = bucket.all.max(Some(effect));
+        }
+    }
+
+    fn compile(&mut self) {
+        for ranges in self
+            .protocols
+            .values_mut()
+            .flat_map(|p| p.intervals.values_mut())
+        {
+            ranges.sort_unstable();
+            ranges.dedup_by(|later, earlier| {
+                if later.0 > earlier.1.saturating_add(1) {
+                    return false;
+                }
+                earlier.1 = earlier.1.max(later.1);
+                true
+            });
+        }
+    }
+
+    fn effect(&self, proto: VnProto, port: Option<u16>) -> Option<VnRuleEffect> {
+        let Some(bucket) = self.protocols.get(&proto) else {
+            return self.wildcard;
+        };
+        let mut result = self.wildcard.max(bucket.all);
+        if let Some(port) = port {
+            for (&effect, ranges) in bucket.intervals.iter().rev() {
+                let end = ranges.partition_point(|&(start, _)| start <= port);
+                if end > 0 && ranges[end - 1].1 >= port {
+                    result = result.max(Some(effect));
+                    break;
+                }
+            }
+        }
+        result
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectiveVirtualIpAcl {
     rules: Vec<VirtualIpRule>,
+    index: PortIndex,
 }
 
 impl EffectiveVirtualIpAcl {
     pub(crate) fn new(mut rules: Vec<VirtualIpRule>) -> Self {
         rules.sort_by_key(|r| (r.selector.specificity(), r.selector));
-        Self { rules }
+        let mut index = PortIndex::default();
+        for rule in &rules {
+            index.insert(rule.selector, rule.effect);
+        }
+        index.compile();
+        Self { rules, index }
     }
 
     pub fn rules(&self) -> &[VirtualIpRule] {
@@ -112,18 +184,16 @@ impl EffectiveVirtualIpAcl {
     }
 
     pub fn is_allowed(&self, proto: VnProto, dst_port: Option<u16>) -> bool {
-        deny_first(
-            self.rules
-                .iter()
-                .filter(|r| r.selector.matches(proto, dst_port))
-                .map(|r| r.effect),
-        )
+        self.index.effect(proto, dst_port) == Some(VnRuleEffect::Allow)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EffectiveSubnetAcl {
     rules: Vec<SubnetRule>,
+    // Group by approval first: its network and broadcast exclusions are
+    // independent of the optional sub-prefix used for matching.
+    prefixes: BTreeMap<Ipv4Cidr, BTreeMap<u8, BTreeMap<Ipv4Addr, PortIndex>>>,
 }
 
 impl EffectiveSubnetAcl {
@@ -136,7 +206,27 @@ impl EffectiveSubnetAcl {
                 r.selector,
             )
         });
-        Self { rules }
+        let mut acl = Self {
+            rules,
+            ..Self::default()
+        };
+        for rule in &acl.rules {
+            let prefix = rule.sub_prefix.unwrap_or(rule.approved_prefix);
+            acl.prefixes
+                .entry(rule.approved_prefix)
+                .or_default()
+                .entry(prefix.prefix_len())
+                .or_default()
+                .entry(prefix.addr())
+                .or_default()
+                .insert(rule.selector, rule.effect);
+        }
+        for lengths in acl.prefixes.values_mut() {
+            for bucket in lengths.values_mut().flat_map(|nets| nets.values_mut()) {
+                bucket.compile();
+            }
+        }
+        acl
     }
 
     pub fn rules(&self) -> &[SubnetRule] {
@@ -144,17 +234,26 @@ impl EffectiveSubnetAcl {
     }
 
     pub fn is_allowed(&self, dst_ipv4: Ipv4Addr, proto: VnProto, dst_port: Option<u16>) -> bool {
-        deny_first(
-            self.rules
-                .iter()
-                .filter(|r| {
-                    r.approved_prefix.contains_unicast_host(dst_ipv4)
-                        && r.sub_prefix
-                            .is_none_or(|prefix| prefix.contains_ip(dst_ipv4))
-                        && r.selector.matches(proto, dst_port)
-                })
-                .map(|r| r.effect),
-        )
+        let mut allowed = false;
+        for (approved, lengths) in &self.prefixes {
+            if !approved.contains_unicast_host(dst_ipv4) {
+                continue;
+            }
+            for (&len, nets) in lengths {
+                let addr = Ipv4Cidr::new(dst_ipv4, len)
+                    .expect("canonical prefix length")
+                    .addr();
+                match nets
+                    .get(&addr)
+                    .and_then(|index| index.effect(proto, dst_port))
+                {
+                    Some(VnRuleEffect::Deny) => return false,
+                    Some(VnRuleEffect::Allow) => allowed = true,
+                    None => {}
+                }
+            }
+        }
+        allowed
     }
 }
 
@@ -189,6 +288,16 @@ impl VnPolicySnapshot {
                 .or_default()
                 .rules
                 .push(rule);
+        }
+        for acl in snapshot.l1.values_mut() {
+            *acl = EffectiveVirtualIpAcl::new(std::mem::take(&mut acl.rules));
+        }
+        for acl in snapshot
+            .subnet
+            .values_mut()
+            .flat_map(|routes| routes.values_mut())
+        {
+            *acl = EffectiveSubnetAcl::new(std::mem::take(&mut acl.rules));
         }
         snapshot
     }
@@ -247,17 +356,6 @@ impl VnPolicySnapshot {
         self.subnet_acl(provider, peer, route_id)
             .is_some_and(|acl| acl.is_allowed(dst, proto, port))
     }
-}
-
-fn deny_first(effects: impl Iterator<Item = VnRuleEffect>) -> bool {
-    let mut allowed = false;
-    for effect in effects {
-        match effect {
-            VnRuleEffect::Deny => return false,
-            VnRuleEffect::Allow => allowed = true,
-        }
-    }
-    allowed
 }
 
 pub const MAX_CONNTRACK_FLOWS: usize = 4096;
@@ -515,6 +613,10 @@ struct L3Tcp {
     ends: [StreamEnd; 2], // member, bridge
     syn: u32,
     syn_ack: Option<u32>,
+    // Reordering can leave holes below the bridge high-water mark. Never
+    // accept an old ACK above the last observed hole or before this SYN.
+    gap_end: Option<u32>,
+    upload_acked: u16,
     state: TcpState,
 }
 
@@ -561,6 +663,8 @@ impl L3Flow {
                         ends,
                         syn: seg.seq,
                         syn_ack: None,
+                        gap_end: None,
+                        upload_acked: 0,
                         state: TcpState::SynSeen,
                     }),
                 )
@@ -572,6 +676,11 @@ impl L3Flow {
             deadline: now + limit,
             tcp,
         })
+    }
+
+    /// Keep retired datagrams indexed at this original deadline.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     pub fn alive(&self, now: Instant) -> bool {
@@ -610,6 +719,213 @@ impl L3Flow {
                 };
         }
         Some(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Recovery {
+    Abort { edge: u32 },
+    FinalAck { member: u32, bridge: u32 },
+}
+
+struct Receipt<G> {
+    grant: G,
+    until: Instant,
+    action: Recovery,
+    raw: Vec<u8>,
+}
+
+/// One bounded control-only receipt per tuple, separate from live grants.
+/// G must identify the exact provider, route, session, authorization epoch and
+/// binding handles. Invalidate before tuple reuse and on any grant teardown.
+/// Returned packets still require normal authorization and queue admission.
+pub struct TcpRecovery<G> {
+    receipts: BTreeMap<FlowTuple, Receipt<G>>,
+    deadlines: BTreeSet<(Instant, FlowTuple)>,
+}
+
+impl<G> Default for TcpRecovery<G> {
+    fn default() -> Self {
+        Self {
+            receipts: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+        }
+    }
+}
+
+impl<G: Eq> TcpRecovery<G> {
+    pub fn invalidate(&mut self, tuple: FlowTuple) {
+        if let Some(old) = self.receipts.remove(&tuple) {
+            self.deadlines.remove(&(old.until, tuple));
+        }
+    }
+
+    pub fn retain_grants(&mut self, mut valid: impl FnMut(&FlowTuple, &G) -> bool) {
+        self.receipts.retain(|tuple, receipt| {
+            if valid(tuple, &receipt.grant) {
+                return true;
+            }
+            self.deadlines.remove(&(receipt.until, *tuple));
+            false
+        });
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.first().map(|entry| entry.0)
+    }
+
+    pub fn purge_expired(&mut self, now: Instant) {
+        while let Some(&(until, tuple)) = self.deadlines.first() {
+            if until > now {
+                break;
+            }
+            self.invalidate(tuple);
+        }
+    }
+
+    fn remember(&mut self, tuple: FlowTuple, receipt: Receipt<G>, now: Instant) {
+        self.purge_expired(now);
+        self.invalidate(tuple);
+        if self.receipts.len() == MAX_CONNTRACK_FLOWS {
+            let &(_, oldest) = self.deadlines.first().unwrap();
+            self.invalidate(oldest);
+        }
+        self.deadlines.insert((receipt.until, tuple));
+        self.receipts.insert(tuple, receipt);
+    }
+
+    /// Only call for a rejected outbound reset on the exact live flow.
+    pub fn defer_abort(&mut self, flow: &L3Flow, grant: G, raw: &[u8], now: Instant) -> bool {
+        let Some(tcp) = flow.tcp else { return false };
+        let [member, bridge] = tcp.ends;
+        let Ok(packet) = super::packet::parse_unicast_l3_packet(raw) else {
+            return false;
+        };
+        let Some(seg) = WireTcp::from_packet(&packet, raw) else {
+            return false;
+        };
+        if !flow.alive(now)
+            || tcp.state != TcpState::Established
+            || member.una == member.next
+            || seg.seq != member.next
+            || seg.len != 0
+            || (seg.flags != TCP_RST && seg.flags != (TCP_RST | TCP_ACK))
+            || (seg.flags & TCP_ACK != 0
+                && seg.ack.wrapping_sub(bridge.una) > bridge.next.wrapping_sub(bridge.una))
+        {
+            return false;
+        }
+        let tuple = FlowTuple::from_packet(&packet, false).unwrap();
+        self.remember(
+            tuple,
+            Receipt {
+                grant,
+                until: flow.deadline.min(now + Duration::from_secs(3)),
+                action: Recovery::Abort { edge: member.next },
+                raw: raw.to_vec(),
+            },
+            now,
+        );
+        true
+    }
+
+    /// Call after committing an inbound ACK. Consume at most once; re-run
+    /// the ordinary outbound path, including the exact reset check, on replay.
+    pub fn take_abort(
+        &mut self,
+        tuple: FlowTuple,
+        grant: &G,
+        flow: &L3Flow,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let receipt = self.receipts.get(&tuple)?;
+        let Recovery::Abort { edge } = receipt.action else {
+            return None;
+        };
+        let tcp = flow.tcp?;
+        if receipt.until <= now
+            || &receipt.grant != grant
+            || !flow.alive(now)
+            || tcp.ends[0].next != edge
+            || tcp.state != TcpState::Established
+        {
+            self.invalidate(tuple);
+            return None;
+        }
+        if tcp.ends[0].una != edge {
+            return None;
+        }
+        self.deadlines.remove(&(receipt.until, tuple));
+        let raw = self.receipts.remove(&tuple)?.raw;
+        let packet = super::packet::parse_unicast_l3_packet(&raw).ok()?;
+        let closed = flow.observe(&packet, &raw, false, now)?;
+        (!closed.alive(now)).then_some(raw)
+    }
+
+    /// Supply the pre-commit flow only after the final ACK was admitted.
+    /// The caller removes the live grant immediately, regardless of this result.
+    pub fn remember_final_ack(
+        &mut self,
+        flow: &L3Flow,
+        grant: G,
+        raw: &[u8],
+        now: Instant,
+    ) -> bool {
+        let Some(tcp) = flow.tcp else { return false };
+        let [member, bridge] = tcp.ends;
+        let Ok(packet) = super::packet::parse_unicast_l3_packet(raw) else {
+            return false;
+        };
+        let Some(seg) = WireTcp::from_packet(&packet, raw) else {
+            return false;
+        };
+        if tcp.state != TcpState::Closing
+            || seg.flags != TCP_ACK
+            || seg.len != 0
+            || member.fin != Some(seg.seq)
+            || member.una != seg.seq
+            || bridge.fin != Some(seg.ack)
+            || bridge.una == seg.ack
+            || !flow
+                .observe(&packet, raw, false, now)
+                .is_some_and(|next| !next.alive(now))
+        {
+            return false;
+        }
+        let tuple = FlowTuple::from_packet(&packet, false).unwrap();
+        self.remember(
+            tuple,
+            Receipt {
+                grant,
+                until: now + L3_TCP_CLOSING,
+                action: Recovery::FinalAck {
+                    member: seg.seq,
+                    bridge: seg.ack,
+                },
+                raw: raw.to_vec(),
+            },
+            now,
+        );
+        true
+    }
+
+    /// Match only an exact, data-free retransmission. Never deliver the FIN
+    /// to the TUN, renew this receipt or create another live flow.
+    pub fn duplicate_fin_ack(&self, grant: &G, raw: &[u8], now: Instant) -> Option<&[u8]> {
+        let packet = super::packet::parse_unicast_l3_packet(raw).ok()?;
+        let tuple = FlowTuple::from_packet(&packet, true)?;
+        let receipt = self.receipts.get(&tuple)?;
+        let Recovery::FinalAck { member, bridge } = receipt.action else {
+            return None;
+        };
+        let seg = WireTcp::from_packet(&packet, raw)?;
+        (receipt.until > now
+            && &receipt.grant == grant
+            && seg.len == 0
+            && seg.flags == (TCP_ACK | TCP_FIN)
+            && seg.seq.wrapping_add(1) == bridge
+            && seg.ack == member)
+            .then_some(receipt.raw.as_slice())
     }
 }
 
@@ -653,8 +969,29 @@ impl L3Tcp {
             };
             return (valid && flags & TCP_FIN == 0).then_some(Some(Duration::ZERO));
         }
-        if flags & TCP_ACK == 0 || !valid_ack {
+        if flags & TCP_ACK == 0 {
             return None;
+        }
+        if !valid_ack {
+            // A later download segment can acknowledge more of the upload
+            // before a missing segment arrives. Only forward data inside
+            // already observed sequence space, never update ACK/window/idle.
+            let offset = seg.seq.wrapping_sub(sent.una);
+            let behind = peer.una.wrapping_sub(seg.ack);
+            return (returning
+                && self.state == TcpState::Established
+                && flags == TCP_ACK
+                && seg.len != 0
+                && (1..=u32::from(self.upload_acked)).contains(&behind)
+                && offset.checked_add(seg.len).is_some_and(|end| {
+                    end <= u32::from(sent.window)
+                        && self
+                            .gap_end
+                            .is_some_and(|gap| end <= gap.wrapping_sub(sent.una))
+                        && end <= sent.next.wrapping_sub(sent.una)
+                        && sent.fin.is_none_or(|fin| end < fin.wrapping_sub(sent.una))
+                }))
+            .then_some(None);
         }
         let handshake = self.state == TcpState::SynSeen;
         if handshake && (returning || self.syn_ack.is_none() || seg.seq != sent.una) {
@@ -666,8 +1003,7 @@ impl L3Tcp {
             if returning {
                 return Some(None);
             }
-            self.ends[other].una = seg.ack;
-            self.ends[other].window = seg.window;
+            self.acknowledge(other, acked, &seg);
             return Some((self.state != TcpState::Closing).then_some(L3_TCP_ESTABLISHED));
         }
         let fin = flags & TCP_FIN != 0;
@@ -699,13 +1035,15 @@ impl L3Tcp {
         }
         let progress = span != 0 && right > high;
         if progress {
+            if returning && offset > high {
+                self.gap_end = Some(seg.seq);
+            }
             self.ends[side].next = end;
         }
         if fin {
             self.ends[side].fin = Some(end);
         }
-        self.ends[other].una = seg.ack;
-        self.ends[other].window = seg.window;
+        self.acknowledge(other, acked, &seg);
         if self.ends.iter().all(|e| e.fin.is_some()) {
             if self.ends.iter().all(|e| e.fin == Some(e.una)) {
                 return Some(Some(Duration::ZERO));
@@ -719,6 +1057,20 @@ impl L3Tcp {
         // itself is not evidence that the LAN endpoint is still active.
         let activity = handshake || progress || (span == 0 && (!returning || acked != 0));
         Some(activity.then_some(L3_TCP_ESTABLISHED))
+    }
+
+    fn acknowledge(&mut self, side: usize, acked: u32, seg: &WireTcp) {
+        let end = &mut self.ends[side];
+        if side == 0 {
+            self.upload_acked = self.upload_acked.saturating_add(acked as u16);
+        } else if self
+            .gap_end
+            .is_some_and(|gap| gap.wrapping_sub(end.una) <= acked)
+        {
+            self.gap_end = None;
+        }
+        end.una = seg.ack;
+        end.window = seg.window;
     }
 }
 
@@ -757,6 +1109,9 @@ impl PendingOutbound {
 pub struct ConntrackTable {
     flows: BTreeMap<FlowKey, Flow>,
     capacity_policy: CapacityPolicy,
+    deadlines: BTreeSet<(Instant, FlowKey)>,
+    next: Option<Instant>,
+    oldest: BTreeSet<(Instant, FlowKey)>,
 }
 
 impl ConntrackTable {
@@ -773,6 +1128,9 @@ impl ConntrackTable {
 
     pub fn clear(&mut self) {
         self.flows.clear();
+        self.deadlines.clear();
+        self.oldest.clear();
+        self.next = None;
     }
 
     pub fn active_count(&mut self, now: Instant) -> usize {
@@ -810,21 +1168,19 @@ impl ConntrackTable {
         policy_epoch: u64,
         now: Instant,
     ) -> FlowDecision {
-        let candidate = Self::classify(peer, pkt, true, now, |key| {
+        let candidate = Self::classify(peer, pkt, true, now, self.has_capacity(now), |key| {
             let flow = *self.flows.get(&key)?;
             if flow.active(key, now) {
                 Some(flow)
             } else {
-                self.flows.remove(&key);
+                self.remove(key);
                 None
             }
         });
         let Some((key, mut flow)) = candidate else {
             return FlowDecision::Deny;
         };
-        if !allowed(key.direction, key.tuple.proto, flow.dst_port)
-            || !self.has_capacity_for(key, now)
-        {
+        if !allowed(key.direction, key.tuple.proto, flow.dst_port) {
             return FlowDecision::Deny;
         }
         let decision = match key.direction {
@@ -856,10 +1212,10 @@ impl ConntrackTable {
         pkt: &ParsedPacket,
         now: Instant,
     ) -> PendingOutbound {
-        let candidate = Self::classify(peer, pkt, false, now, |key| {
+        let candidate = Self::classify(peer, pkt, false, now, self.has_capacity(now), |key| {
             self.flows.get(&key).copied().filter(|f| f.active(key, now))
         });
-        PendingOutbound(candidate.filter(|(key, _)| self.has_capacity_for(*key, now)))
+        PendingOutbound(candidate)
     }
 
     fn classify(
@@ -867,6 +1223,7 @@ impl ConntrackTable {
         pkt: &ParsedPacket,
         inbound: bool,
         now: Instant,
+        can_insert: bool,
         mut active: impl FnMut(FlowKey) -> Option<Flow>,
     ) -> Option<(FlowKey, Flow)> {
         if let Some(tuple) = FlowTuple::for_return(pkt, inbound) {
@@ -900,15 +1257,14 @@ impl ConntrackTable {
         if let Some(mut flow) = active(key) {
             return flow.observe(pkt, false, now).then_some((key, flow));
         }
-        Flow::initiating_packet(pkt).then(|| (key, Flow::new(pkt, 0, now)))
+        (can_insert && Flow::initiating_packet(pkt)).then(|| (key, Flow::new(pkt, 0, now)))
     }
 
-    fn has_capacity_for(&self, key: FlowKey, now: Instant) -> bool {
+    fn has_capacity(&self, now: Instant) -> bool {
         // Preflight may reuse an expired slot, but never changes the table.
         self.capacity_policy == CapacityPolicy::EvictOldest
             || self.flows.len() < MAX_CONNTRACK_FLOWS
-            || self.flows.contains_key(&key)
-            || self.flows.iter().any(|(k, f)| !f.active(*k, now))
+            || self.next.is_some_and(|deadline| deadline <= now)
     }
 
     pub fn commit_outbound(&mut self, pending: PendingOutbound) {
@@ -938,7 +1294,7 @@ impl ConntrackTable {
 
     fn commit(&mut self, key: FlowKey, flow: Flow) {
         if flow.tcp == Some(TcpState::Closed) {
-            self.flows.remove(&key);
+            self.remove(key);
             return;
         }
         if self.flows.len() >= MAX_CONNTRACK_FLOWS && !self.flows.contains_key(&key) {
@@ -948,20 +1304,61 @@ impl ConntrackTable {
                 if self.capacity_policy == CapacityPolicy::RejectNew {
                     return;
                 }
-                let oldest = self
-                    .flows
-                    .iter()
-                    .min_by_key(|(_, flow)| flow.last_seen)
-                    .map(|(key, _)| *key)
-                    .unwrap();
-                self.flows.remove(&oldest);
+                let &(_, oldest) = self.oldest.first().expect("full table");
+                self.remove(oldest);
             }
         }
-        self.flows.insert(key, flow);
+        if let Some(old) = self.flows.insert(key, flow) {
+            self.unindex(key, old);
+        }
+        let deadline = flow.last_seen + flow.idle_limit(key.tuple.proto);
+        self.deadlines.insert((deadline, key));
+        if self.capacity_policy == CapacityPolicy::EvictOldest {
+            self.oldest.insert((flow.last_seen, key));
+        }
+        self.next = self.deadlines.first().map(|entry| entry.0);
+    }
+
+    fn unindex(&mut self, key: FlowKey, flow: Flow) {
+        self.deadlines
+            .remove(&(flow.last_seen + flow.idle_limit(key.tuple.proto), key));
+        self.oldest.remove(&(flow.last_seen, key));
+    }
+
+    fn remove(&mut self, key: FlowKey) {
+        if let Some(flow) = self.flows.remove(&key) {
+            self.unindex(key, flow);
+            self.next = self.deadlines.first().map(|entry| entry.0);
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.next
     }
 
     pub fn purge_expired(&mut self, now: Instant) {
-        self.flows.retain(|key, flow| flow.active(*key, now));
+        while self.next.is_some_and(|deadline| deadline <= now) {
+            let &(_, key) = self.deadlines.first().unwrap();
+            self.remove(key);
+        }
+    }
+
+    /// Batch host invalidation without allocating a discarded revocation list.
+    pub fn purge_peers(&mut self, peers: &BTreeSet<VerifyingKey>) {
+        self.retain_flows(|key, _| !peers.contains(&key.peer));
+    }
+
+    fn retain_flows(&mut self, mut keep: impl FnMut(&FlowKey, &mut Flow) -> bool) {
+        self.flows.retain(|key, flow| {
+            if keep(key, flow) {
+                return true;
+            }
+            self.deadlines
+                .remove(&(flow.last_seen + flow.idle_limit(key.tuple.proto), *key));
+            self.oldest.remove(&(flow.last_seen, *key));
+            false
+        });
+        self.next = self.deadlines.first().map(|entry| entry.0);
     }
 
     /// Call on every effective L1 policy change before releasing queued data.
@@ -1010,7 +1407,7 @@ impl ConntrackTable {
         mut should_revoke: impl FnMut(&FlowKey, &mut Flow) -> bool,
     ) -> Vec<RevokedFlow> {
         let mut revoked = Vec::new();
-        self.flows.retain(|key, flow| {
+        self.retain_flows(|key, flow| {
             if !should_revoke(key, flow) {
                 return true;
             }
@@ -1092,21 +1489,156 @@ mod tests {
         parse_unicast_l3_packet(&raw_packet(proto, inbound, mode, 0)).unwrap()
     }
 
+    fn segment(back: bool, seq: u32, ack: u32, flags: u8, len: usize, window: u16) -> Vec<u8> {
+        let mut raw = raw_packet(VnProto::Tcp, back, flags, len);
+        raw[24..28].copy_from_slice(&seq.to_be_bytes());
+        raw[28..32].copy_from_slice(&ack.to_be_bytes());
+        raw[34..36].copy_from_slice(&window.to_be_bytes());
+        raw[36..38].fill(0);
+        let (src, dst) = if back {
+            (REMOTE, LOCAL)
+        } else {
+            (LOCAL, REMOTE)
+        };
+        let sum = transport_checksum_v4(src, dst, 6, &raw[20..]);
+        raw[36..38].copy_from_slice(&sum.to_be_bytes());
+        raw
+    }
+
+    fn established(member: u32, bridge: u32, now: Instant) -> L3Flow {
+        let syn = segment(false, member.wrapping_sub(1), 0, TCP_SYN, 0, 4096);
+        let reply = segment(
+            true,
+            bridge.wrapping_sub(1),
+            member,
+            TCP_SYN | TCP_ACK,
+            0,
+            4096,
+        );
+        let ack = segment(false, member, bridge, TCP_ACK, 0, 4096);
+        L3Flow::start(&parse_unicast_l3_packet(&syn).unwrap(), &syn, now)
+            .unwrap()
+            .observe(&parse_unicast_l3_packet(&reply).unwrap(), &reply, true, now)
+            .unwrap()
+            .observe(&parse_unicast_l3_packet(&ack).unwrap(), &ack, false, now)
+            .unwrap()
+    }
+
+    #[test]
+    fn download_gap_fill_does_not_roll_back_ack_credit_or_refresh_activity() {
+        let now = Instant::now();
+        for (m, b) in [(100u32, 1000u32), (u32::MAX - 50, u32::MAX - 600)] {
+            let flow = established(m, b, now);
+            let upload = segment(false, m, b, TCP_ACK, 100, 4096);
+            let flow = flow
+                .observe(
+                    &parse_unicast_l3_packet(&upload).unwrap(),
+                    &upload,
+                    false,
+                    now,
+                )
+                .unwrap();
+            let apply = |flow: L3Flow, seq, ack, len, flags, window, at| {
+                let raw = segment(true, seq, ack, flags, len, window);
+                flow.observe(&parse_unicast_l3_packet(&raw).unwrap(), &raw, true, at)
+            };
+            let first = |f, t| apply(f, b, m, 1200, TCP_ACK, u16::MAX, t).unwrap();
+            let second = |f| {
+                apply(
+                    f,
+                    b.wrapping_add(1200),
+                    m.wrapping_add(100),
+                    1200,
+                    TCP_ACK,
+                    17,
+                    now,
+                )
+                .unwrap()
+            };
+            let later = now + Duration::from_secs(5);
+            let reordered = second(flow);
+            let filled = first(reordered, later);
+            assert_eq!(filled.deadline(), reordered.deadline());
+            for state in [filled, second(first(flow, now))] {
+                let [member, bridge] = state.tcp.unwrap().ends;
+                assert_eq!((member.una, member.window), (m.wrapping_add(100), 17));
+                assert_eq!(bridge.next, b.wrapping_add(2400));
+            }
+            for (ack, len, flags) in [
+                (m, 0, TCP_ACK),
+                (m, 1, TCP_ACK | TCP_FIN),
+                (m, 1, TCP_ACK | TCP_RST),
+                (m.wrapping_add(101), 1, TCP_ACK),
+                (m.wrapping_sub(1), 1, TCP_ACK),
+                (m.wrapping_sub(65536), 1, TCP_ACK),
+            ] {
+                assert!(apply(reordered, b, ack, len, flags, 17, later).is_none());
+            }
+            assert!(apply(reordered, b.wrapping_add(2400), m, 1, TCP_ACK, 17, later).is_none());
+            assert!(apply(reordered, b.wrapping_add(1200), m, 1, TCP_ACK, 17, later).is_none());
+            assert!(apply(second(first(flow, now)), b, m, 1, TCP_ACK, 17, later).is_none());
+        }
+    }
+
+    #[test]
+    fn lost_final_ack_and_in_transit_abort_are_control_only_and_generation_bound() {
+        let now = Instant::now();
+        let initial = established(1000, 80, now);
+        let apply = |f: L3Flow, raw: &[u8], back| {
+            f.observe(&parse_unicast_l3_packet(raw).unwrap(), raw, back, now)
+        };
+        let mut recovery = TcpRecovery::default();
+        let upload = segment(false, 1000, 80, TCP_ACK, 1200, 4096);
+        let flow = apply(initial, &upload, false).unwrap();
+        let tuple =
+            FlowTuple::from_packet(&parse_unicast_l3_packet(&upload).unwrap(), false).unwrap();
+        let abort = segment(false, 2200, 80, TCP_RST | TCP_ACK, 0, 0);
+        assert!(apply(flow, &abort, false).is_none());
+        for seq in [1000, 2199, 2201] {
+            assert!(!recovery.defer_abort(&flow, 1, &segment(false, seq, 80, TCP_RST, 0, 0), now));
+        }
+        assert!(recovery.defer_abort(&flow, 1, &abort, now));
+        let ack = |seq| apply(flow, &segment(true, 80, seq, TCP_ACK, 0, 4096), true).unwrap();
+        assert!(recovery.take_abort(tuple, &1, &ack(2000), now).is_none());
+        assert_eq!(
+            recovery.take_abort(tuple, &1, &ack(2200), now),
+            Some(abort.clone())
+        );
+        assert!(recovery.take_abort(tuple, &1, &ack(2200), now).is_none());
+        assert!(recovery.defer_abort(&flow, 1, &abort, now));
+        assert!(recovery.take_abort(tuple, &2, &ack(2200), now).is_none());
+        assert!(recovery.next_deadline().is_none());
+
+        let member_fin = segment(false, 1000, 80, TCP_ACK | TCP_FIN, 0, 4096);
+        let fin = segment(true, 80, 1001, TCP_ACK | TCP_FIN, 0, 4096);
+        let closing = apply(apply(initial, &member_fin, false).unwrap(), &fin, true).unwrap();
+        let final_ack = segment(false, 1001, 81, TCP_ACK, 0, 4096);
+        assert!(!apply(closing, &final_ack, false).unwrap().alive(now));
+        assert!(recovery.remember_final_ack(&closing, 7, &final_ack, now));
+        let retry = now + Duration::from_millis(350);
+        assert_eq!(
+            recovery.duplicate_fin_ack(&7, &fin, retry),
+            Some(final_ack.as_slice())
+        );
+        assert!(recovery.duplicate_fin_ack(&8, &fin, retry).is_none());
+        for (seq, ack, len) in [(81, 1001, 0), (80, 1000, 0), (80, 1001, 1)] {
+            let wrong = segment(true, seq, ack, TCP_ACK | TCP_FIN, len, 4096);
+            assert!(recovery.duplicate_fin_ack(&7, &wrong, retry).is_none());
+        }
+        assert!(
+            recovery
+                .duplicate_fin_ack(&7, &fin, now + L3_TCP_CLOSING)
+                .is_none()
+        );
+        recovery.retain_grants(|_, _| false);
+        assert!(recovery.duplicate_fin_ack(&7, &fin, retry).is_none());
+        assert!(recovery.next_deadline().is_none());
+    }
+
     #[test]
     fn l3_binding_distinguishes_peer_activity_from_bridge_retries_and_persist_probes() {
         let wire = |back, seq: u32, ack: u32, flags, len| {
-            let mut raw = raw_packet(VnProto::Tcp, back, flags, len);
-            raw[24..28].copy_from_slice(&seq.to_be_bytes());
-            raw[28..32].copy_from_slice(&ack.to_be_bytes());
-            raw[34..36].copy_from_slice(&4096u16.to_be_bytes());
-            raw[36..38].fill(0);
-            let (src, dst) = if back {
-                (REMOTE, LOCAL)
-            } else {
-                (LOCAL, REMOTE)
-            };
-            let sum = transport_checksum_v4(src, dst, 6, &raw[20..]);
-            raw[36..38].copy_from_slice(&sum.to_be_bytes());
+            let raw = segment(back, seq, ack, flags, len, 4096);
             (parse_unicast_l3_packet(&raw).unwrap(), raw)
         };
         let start = Instant::now();
@@ -1139,6 +1671,61 @@ mod tests {
                 .unwrap()
                 .alive(at(1500))
         );
+    }
+
+    #[test]
+    fn indexed_policy_matches_deny_first_across_interval_boundaries() {
+        let provider = peer();
+        let remote = peer();
+        let rules: Vec<_> = [
+            (1, 20, VnRuleEffect::Allow),
+            (10, 30, VnRuleEffect::Allow),
+            (31, 31, VnRuleEffect::Allow),
+            (16, 25, VnRuleEffect::Deny),
+            (65534, 65535, VnRuleEffect::Allow),
+        ]
+        .into_iter()
+        .map(|(start, end, effect)| VirtualIpRule {
+            provider,
+            peer: remote,
+            selector: VirtualIpSelector {
+                proto: Some(VnProto::Tcp),
+                port_start: Some(start),
+                port_end: Some(end),
+            },
+            effect,
+        })
+        .collect();
+        let snapshot =
+            VnPolicySnapshot::from_rules(provider, rules.iter().copied(), std::iter::empty());
+        for port in [
+            None,
+            Some(0),
+            Some(1),
+            Some(16),
+            Some(25),
+            Some(26),
+            Some(30),
+            Some(31),
+            Some(32),
+            Some(65535),
+        ] {
+            let expected = rules
+                .iter()
+                .filter(|rule| rule.selector.matches(VnProto::Tcp, port))
+                .map(|rule| rule.effect)
+                .max();
+            assert_eq!(
+                snapshot.allows_l1(FlowDirection::InboundInitiated, remote, VnProto::Tcp, port),
+                expected == Some(VnRuleEffect::Allow)
+            );
+            assert!(!snapshot.allows_l1(
+                FlowDirection::InboundInitiated,
+                remote,
+                VnProto::Icmp,
+                port
+            ));
+        }
     }
 
     #[test]
@@ -1219,6 +1806,23 @@ mod tests {
         assert!(!acl.is_allowed("10.0.0.129".parse().unwrap(), VnProto::Tcp, Some(443)));
         assert!(acl.is_allowed("10.0.0.127".parse().unwrap(), VnProto::Tcp, Some(443)));
         assert!(acl.is_allowed("10.0.0.129".parse().unwrap(), VnProto::Udp, Some(443)));
+        let snapshot =
+            VnPolicySnapshot::from_rules(provider, std::iter::empty(), acl.rules().iter().cloned());
+        for (addr, expected) in [
+            ("10.0.0.0", false),
+            ("10.0.0.127", true),
+            ("10.0.0.129", false),
+        ] {
+            assert_eq!(
+                snapshot.allows_subnet(
+                    provider,
+                    peer,
+                    "office",
+                    (addr.parse().unwrap(), VnProto::Tcp, Some(443))
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1520,6 +2124,11 @@ mod tests {
         );
         assert_eq!(table.flows.len(), 2);
         assert_eq!(table.active_count(expiry), 2);
+        assert_eq!(table.next_deadline(), Some(expiry + L3_TCP_HANDSHAKE));
+        assert_eq!(table.deadlines.len(), 2);
+        table.purge_peers(&BTreeSet::from([remote]));
+        assert!(table.next_deadline().is_none());
+        assert!(table.flows.is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::management_auth::{ManagementAuth, NetworkAnchor};
 use crate::service_protocol::*;
 use p2panda_core::Hash;
 use std::io;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 async fn transfer(sync: &MemberSync, anchor: NetworkAnchor) -> io::Result<MemberSync> {
     let (mut sending, mut wire, _unused) = DataStream::local(128 * 1024);

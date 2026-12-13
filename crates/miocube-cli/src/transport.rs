@@ -18,9 +18,9 @@ use crate::{
 };
 
 #[cfg(unix)]
-type Connection = tokio::net::UnixStream;
+pub(crate) type Connection = tokio::net::UnixStream;
 #[cfg(windows)]
-type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
+pub(crate) type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
 
 #[cfg(unix)]
 pub(crate) fn runtime_socket() -> Option<std::path::PathBuf> {
@@ -48,8 +48,63 @@ fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
 }
 
 #[cfg(unix)]
+type Address = std::path::PathBuf;
+#[cfg(windows)]
+type Address = miocube_types::host_ipc::CliPipeTarget;
+
+/// One command owns discovery. Control RPCs share a connection until a stream
+/// consumes it; subsequent streams reconnect only to the selected address.
+pub(crate) struct Session<'a> {
+    endpoint: &'a Endpoint,
+    address: Option<Address>,
+    connection: Option<Connection>,
+}
+
+impl<'a> Session<'a> {
+    pub fn new(endpoint: &'a Endpoint) -> Self {
+        Self {
+            endpoint,
+            address: None,
+            connection: None,
+        }
+    }
+
+    pub async fn control(&mut self) -> Result<&mut Connection> {
+        if self.connection.is_none() {
+            self.connection = Some(match &self.address {
+                Some(address) => connect_at(address).await?,
+                None => {
+                    let (address, connection) = self.endpoint.select().await?;
+                    self.address = Some(address);
+                    connection
+                }
+            });
+        }
+        Ok(self.connection.as_mut().unwrap())
+    }
+
+    pub async fn stream(&mut self) -> Result<Connection> {
+        self.control().await?;
+        Ok(self.connection.take().unwrap())
+    }
+}
+
 impl Endpoint {
     pub async fn connect(&self) -> Result<Connection> {
+        self.select().await.map(|(_, connection)| connection)
+    }
+}
+
+#[cfg(unix)]
+async fn connect_at(path: &Address) -> Result<Connection> {
+    Connection::connect(path)
+        .await
+        .map_err(|error| connect_error(path.display(), error))
+}
+
+#[cfg(unix)]
+impl Endpoint {
+    async fn select(&self) -> Result<(Address, Connection)> {
         use miocube_types::host_ipc::default_socket_path;
 
         if self.pipe.is_some() || self.service_name.is_some() {
@@ -58,15 +113,12 @@ impl Endpoint {
             ));
         }
         if let Some(path) = &self.socket {
-            return Connection::connect(path)
-                .await
-                .map_err(|error| connect_error(path.display(), error));
+            return Ok((path.clone(), connect_at(path).await?));
         }
         if let Some(dir) = &self.data_dir {
             let path = default_socket_path(dir);
-            return Connection::connect(&path)
-                .await
-                .map_err(|error| connect_error(path.display(), error));
+            let connection = connect_at(&path).await?;
+            return Ok((path, connection));
         }
         let paths = runtime_socket()
             .into_iter()
@@ -75,7 +127,7 @@ impl Endpoint {
         let mut attempted = Vec::new();
         for path in paths {
             match Connection::connect(&path).await {
-                Ok(connection) => return Ok(connection),
+                Ok(connection) => return Ok((path, connection)),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -93,6 +145,9 @@ impl Endpoint {
         ))
     }
 }
+
+#[cfg(windows)]
+use windows::connect_at;
 
 #[cfg(windows)]
 mod windows {
@@ -130,13 +185,13 @@ mod windows {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
     impl Endpoint {
-        pub async fn connect(&self) -> Result<Connection> {
+        pub(super) async fn select(&self) -> Result<(Address, Connection)> {
             if self.socket.is_some() {
                 return Err(CliError::usage(
                     "--socket is a Unix option; use --pipe on Windows",
                 ));
             }
-            if self.pipe.is_none()
+            let target = if self.pipe.is_none()
                 && let Some(dir) = &self.data_dir
             {
                 if self.service_name.is_some() {
@@ -148,14 +203,20 @@ mod windows {
                 let sid = current_user_sid()
                     .map_err(|error| CliError::io(error, "read Windows user SID"))?;
                 let path = CliPipeTarget::profile_path(&sid, &profile).map_err(CliError::usage)?;
-                return connect_standalone(&path).await;
-            }
-            match CliPipeTarget::resolve(self.pipe.as_deref(), self.service_name.as_deref())
-                .map_err(CliError::usage)?
-            {
-                CliPipeTarget::Managed { path, service } => connect_service(&path, &service).await,
-                CliPipeTarget::Standalone { path } => connect_standalone(&path).await,
-            }
+                CliPipeTarget::Standalone { path }
+            } else {
+                CliPipeTarget::resolve(self.pipe.as_deref(), self.service_name.as_deref())
+                    .map_err(CliError::usage)?
+            };
+            let connection = connect_at(&target).await?;
+            Ok((target, connection))
+        }
+    }
+
+    pub(super) async fn connect_at(target: &Address) -> Result<Connection> {
+        match target {
+            CliPipeTarget::Managed { path, service } => connect_service(path, service).await,
+            CliPipeTarget::Standalone { path } => connect_standalone(path).await,
         }
     }
 
@@ -496,8 +557,10 @@ pub(crate) struct StreamReader<R> {
     stream_id: u64,
 }
 
+pub(crate) type StreamData = miocube_types::host_ipc::frame::BinaryPayload<Zeroizing<Vec<u8>>>;
+
 pub(crate) enum StreamFrame {
-    Data(Vec<u8>),
+    Data(StreamData),
     Event(LocalApiEvent),
     Closed { exit_code: Option<i32> },
 }
@@ -513,13 +576,11 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
                 .map_err(ipc_error)?;
             match kind {
                 FrameKind::BinaryPayload => {
-                    let Ok(BinaryFrame {
-                        channel: BinaryChannelKind::LocalApiStream,
-                        payload,
-                    }) = BinaryFrame::decode(payload)
-                    else {
+                    let payload =
+                        BinaryFrame::decode_owned(Zeroizing::new(payload)).map_err(ipc_error)?;
+                    if payload.channel != BinaryChannelKind::LocalApiStream {
                         return Err(CliError::failed("unexpected LocalAPI binary channel"));
-                    };
+                    }
                     return Ok(StreamFrame::Data(payload));
                 }
                 FrameKind::ControlJson => match decode_message(payload)? {

@@ -1,9 +1,9 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -13,7 +13,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const SHARE_SLOT_WAIT: Duration = Duration::from_secs(30);
-const SHARE_SLOT_RETRY: Duration = Duration::from_millis(100);
 
 use super::tree::{Outgoing, Root};
 #[cfg(any(windows, test))]
@@ -196,17 +195,19 @@ struct FileShare {
     id: u64,
     peer: String,
     items: Mutex<Vec<FileShareItem>>,
+    hidden: Mutex<BTreeSet<usize>>,
+    remaining: AtomicUsize,
+    revision: Arc<AtomicU64>,
     cancel_queued: CancellationToken,
 }
 
 struct DropResult {
     original_id: String,
-    hidden: Mutex<BTreeSet<usize>>,
     sender: tokio::sync::watch::Sender<Option<DropOutcome>>,
 }
 
 #[derive(Default)]
-pub(super) struct FileShares(Mutex<VecDeque<Arc<FileShare>>>);
+pub(super) struct FileShares(Mutex<VecDeque<Arc<FileShare>>>, Arc<AtomicU64>);
 
 impl FileShares {
     fn make_room(groups: &mut VecDeque<Arc<FileShare>>) -> Result<(), FileError> {
@@ -236,9 +237,11 @@ impl FileShares {
             let Some(index) = items.iter().position(|item| item.task_id == id) else {
                 return false;
             };
-            if let Some(result) = &group.drop {
+            let mut hidden = group.hidden.lock().unwrap();
+            hidden.insert(index);
+            group.changed();
+            if group.drop.is_some() {
                 let item = &mut items[index];
-                result.hidden.lock().unwrap().insert(item.entry_id);
                 // Removing a saved row does not change the result of the
                 // accepted drop. An abandoned, unfinished item cannot succeed.
                 if matches!(&item.outcome, FileShareItemOutcome::Task { status }
@@ -251,8 +254,7 @@ impl FileShares {
                 group.publish_drop_result(&items);
                 return false;
             }
-            items.remove(index);
-            items.is_empty() && Arc::strong_count(group) == 1
+            hidden.len() == items.len() && Arc::strong_count(group) == 1
         }) {
             groups.remove(index);
         }
@@ -265,6 +267,7 @@ impl FileShares {
                 item.outcome = FileShareItemOutcome::Task {
                     status: Box::new(status),
                 };
+                group.changed();
                 group.publish_drop_result(&items);
                 return;
             }
@@ -329,11 +332,13 @@ impl NativeFiles {
                     .descriptor
                     .id
                     .clone(),
-                hidden: Default::default(),
                 sender,
             }),
             id,
             peer,
+            hidden: Default::default(),
+            remaining: AtomicUsize::new(selection.0.len()),
+            revision: self.shares.1.clone(),
             items: Mutex::new(
                 selection
                     .0
@@ -353,25 +358,64 @@ impl NativeFiles {
             ),
         });
         groups.push_back(group.clone());
+        group.changed();
         drop(groups);
         let service = self.clone();
         jobs.retain(|job| !job.is_finished());
         jobs.push(tokio::spawn(async move {
-            for (entry_id, file) in selection.0.into_iter().enumerate() {
-                let _ = group
-                    .send_item(
-                        &service,
-                        &resources,
-                        &address,
-                        entry_id,
-                        file,
-                        group.drop.is_some(),
-                    )
-                    .await;
-                group.publish_drop_result(&group.items.lock().unwrap());
+            use futures_util::{StreamExt, stream};
+            // Preserve selection order inside each collision family. Long names
+            // can lose their distinguishing stem during suffix insertion.
+            let serialize = selection
+                .0
+                .iter()
+                .any(|file| file.descriptor.name.len() + 23 > crate::file_transfer::MAX_BASENAME);
+            let mut queues = Vec::<VecDeque<_>>::new();
+            let mut families = BTreeMap::new();
+            for (index, file) in selection.0.into_iter().enumerate() {
+                let key = if serialize {
+                    String::new()
+                } else {
+                    collision_family(&file.descriptor.name)
+                };
+                let lane = *families.entry(key).or_insert_with(|| {
+                    queues.push(VecDeque::new());
+                    queues.len() - 1
+                });
+                queues[lane].push_back((index, file));
             }
+            stream::iter(queues)
+                .for_each_concurrent(super::ACTIVE_TASKS, |queue| {
+                    let (group, service) = (&group, &service);
+                    let (resources, address) = (&resources, &address);
+                    async move {
+                        for (entry_id, file) in queue {
+                            let _ = group
+                                .send_item(
+                                    service,
+                                    resources,
+                                    address,
+                                    entry_id,
+                                    file,
+                                    group.drop.is_some(),
+                                )
+                                .await;
+                            group.changed();
+                            if group.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                group.publish_drop_result(&group.items.lock().unwrap());
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                })
+                .await;
         }));
         Ok(())
+    }
+
+    /// Capture before projecting; an unchanged pair permits snapshot reuse.
+    pub(crate) fn share_revision(&self) -> (u64, u64) {
+        (self.shares.1.load(Ordering::Acquire), self.tasks.revision())
     }
 
     pub fn share_status(&self) -> Vec<FileShareStatus> {
@@ -380,11 +424,14 @@ impl NativeFiles {
             .iter()
             .filter_map(|group| {
                 let state = group.items.lock().unwrap();
-                let mut items = state.clone();
-                if let Some(drop) = &group.drop {
-                    let hidden = drop.hidden.lock().unwrap();
-                    items.retain(|item| !hidden.contains(&item.entry_id));
-                }
+                let hidden = group.hidden.lock().unwrap();
+                let mut items: Vec<_> = state
+                    .iter()
+                    .filter(|item| !hidden.contains(&item.entry_id))
+                    .cloned()
+                    .collect();
+                drop(hidden);
+                drop(state);
                 if items.is_empty() {
                     return None;
                 }
@@ -433,13 +480,34 @@ impl NativeFiles {
             }
         }
         group.cancel_queued.cancel();
+        group.changed();
         error.map_or(Ok(changed), Err)
     }
 }
 
+fn collision_family(name: &str) -> String {
+    let mut name = name.to_lowercase();
+    let dot = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+    let extension = name.split_off(dot);
+    while let Some((stem, n)) = name.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
+        if n.parse::<u64>().is_err() {
+            break;
+        }
+        name.truncate(stem.len());
+    }
+    name + &extension
+}
+
 impl FileShare {
+    fn changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
     fn publish_drop_result(&self, items: &[FileShareItem]) {
         let Some(drop) = &self.drop else { return };
+        if self.remaining.load(Ordering::Acquire) != 0 {
+            return;
+        }
         let mut outcome = None;
         for item in items {
             let item_result = match &item.outcome {
@@ -482,10 +550,7 @@ impl FileShare {
             Ok(source) => source,
             Err(detail) => {
                 let mut items = self.items.lock().unwrap();
-                let item = items
-                    .iter_mut()
-                    .find(|item| item.entry_id == entry_id)
-                    .expect("queued share entry");
+                let item = &mut items[entry_id];
                 if matches!(item.outcome, FileShareItemOutcome::Queued { .. }) {
                     item.outcome = FileShareItemOutcome::InvalidSource { detail };
                 }
@@ -506,11 +571,7 @@ impl FileShare {
             {
                 // Starting and cancelling an item take the same group lock.
                 let mut items = self.items.lock().unwrap();
-                let outcome = &mut items
-                    .iter_mut()
-                    .find(|item| item.entry_id == entry_id)
-                    .expect("queued share entry")
-                    .outcome;
+                let outcome = &mut items[entry_id].outcome;
                 let FileShareItemOutcome::Queued { waiting_for_slot } = outcome else {
                     return Err(FileError::Cancelled);
                 };
@@ -525,9 +586,13 @@ impl FileShare {
                         *outcome = FileShareItemOutcome::Task {
                             status: Box::new(task.clone()),
                         };
+                        self.changed();
                         break cancel;
                     }
-                    Err(FileError::Busy) => *waiting_for_slot = true,
+                    Err(FileError::Busy) => {
+                        *waiting_for_slot = true;
+                        self.changed();
+                    }
                     Err(reason) => {
                         *outcome = FileShareItemOutcome::FailedToStart { reason };
                         return Err(reason);
@@ -539,7 +604,8 @@ impl FileShare {
             tokio::select! {
                 biased;
                 _ = self.cancel_queued.cancelled() => return Err(FileError::Cancelled),
-                _ = tokio::time::sleep_until(deadline.min(Instant::now() + SHARE_SLOT_RETRY)) => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = service.tasks.wait_for_slot(&task.id) => {}
             }
         };
         let result = service
@@ -557,11 +623,7 @@ impl FileShare {
             .tasks
             .finish_with(&task.id, &result, FileTaskStatus::clone)
             .expect("a running send owns its task slot until it finishes");
-        items
-            .iter_mut()
-            .find(|item| item.entry_id == entry_id)
-            .expect("running share entry")
-            .outcome = FileShareItemOutcome::Task {
+        items[entry_id].outcome = FileShareItemOutcome::Task {
             status: Box::new(status),
         };
         result
@@ -575,6 +637,9 @@ mod tests {
     fn share(id: u64, outcome: FileShareItemOutcome) -> Arc<FileShare> {
         Arc::new(FileShare {
             drop: None,
+            remaining: Default::default(),
+            revision: Default::default(),
+            hidden: Default::default(),
             id,
             peer: String::new(),
             cancel_queued: CancellationToken::new(),
@@ -587,6 +652,15 @@ mod tests {
                 outcome,
             }]),
         })
+    }
+
+    #[test]
+    fn suffix_variants_share_a_queue() {
+        assert_eq!(
+            collision_family("Report (2) (3).PDF"),
+            collision_family("report.pdf")
+        );
+        assert_ne!(collision_family("a.pdf"), collision_family("b.pdf"));
     }
 
     #[test]

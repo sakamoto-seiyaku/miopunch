@@ -19,53 +19,60 @@ pub(super) fn sample_keyframe(codec: Codec) -> Vec<u8> {
 }
 
 #[test]
-fn viewer_frame_chain_waits_for_a_valid_idr_after_a_gap() {
-    let now = Instant::now();
-    let mut chain = VideoFrameChain::new(now);
-    let codec = Codec::H264;
-    let frame = |sequence, random_access| Frame {
-        sequence,
-        capture_us: 0,
-        random_access,
-        data: if random_access {
-            sample_keyframe(codec)
-        } else {
-            Vec::new()
-        },
+fn video_epoch_requires_a_unique_reader_and_a_presented_bootstrap() {
+    let header = MediaHeader {
+        session_id: 1,
+        media_epoch: 3,
+        codec: Codec::H264,
+        width: 1280,
+        height: 720,
     };
-    assert!(chain.push(codec, 3, frame(1, false)).unwrap().is_none());
-    chain.invalidate(); // a replacement stream in the same epoch does not extend the deadline
-    assert_eq!(chain.first_frame_deadline, Some(now + VIDEO_IDLE));
-    assert!(matches!(
-        chain.push(codec, 3, frame(2, true)).unwrap(),
-        Some(ViewerMediaEvent::Frame { media_epoch: 3, .. })
-    ));
-    assert_eq!(chain.first_frame_deadline, None);
-    assert!(matches!(
-        chain.push(codec, 3, frame(4, false)).unwrap(),
-        Some(ViewerMediaEvent::SequenceGap {
-            expected: 3,
-            got: 4,
-            ..
-        })
-    ));
-    assert!(chain.push(codec, 3, frame(5, false)).unwrap().is_none());
-    assert!(matches!(
-        chain.push(codec, 3, frame(6, true)).unwrap(),
-        Some(ViewerMediaEvent::Frame { media_epoch: 3, .. })
-    ));
+    let mut epoch = wire::VideoEpoch::announced(header);
+    assert!(
+        epoch
+            .attach(MediaHeader {
+                width: 1920,
+                ..header
+            })
+            .is_err()
+    );
+    assert!(epoch.attach(header).unwrap());
+    assert!(!epoch.attach(header).unwrap());
+    let mut frame = Frame {
+        sequence: 2,
+        capture_us: 0,
+        random_access: true,
+        data: sample_keyframe(header.codec),
+    };
+    assert!(!epoch.present(3, 2));
+    epoch.accept(&frame).unwrap();
+    assert!(!epoch.allows_input(3));
+    assert!(!epoch.present(3, 1));
+    assert!(epoch.present(3, 2));
+    assert!(epoch.allows_input(3));
+    assert!(!epoch.retire(2));
+    frame.sequence = 4;
+    assert!(epoch.accept(&frame).is_err());
+    assert!(epoch.retire(3));
+    assert!(!epoch.retire(3));
+    assert!(!epoch.attach(header).unwrap());
+    assert!(!epoch.present(3, 2));
+    assert!(!epoch.allows_input(3));
 
-    assert!(matches!(
-        chain.push(codec, 3, frame(8, true)).unwrap(),
-        Some(ViewerMediaEvent::SequenceGap {
-            expected: 7,
-            got: 8,
-            ..
+    let mut next = wire::VideoEpoch::announced(MediaHeader {
+        media_epoch: 4,
+        ..header
+    });
+    assert!(
+        next.attach(MediaHeader {
+            media_epoch: 4,
+            ..header
         })
-    ));
-    let pending = chain.pending_keyframe.take().unwrap();
-    assert!(matches!(chain.push(codec, 3, pending).unwrap(),
-        Some(ViewerMediaEvent::Frame { frame, .. }) if frame.sequence == 8));
+        .unwrap()
+    );
+    frame.random_access = false;
+    assert!(next.accept(&frame).is_err());
+    assert!(!next.allows_input(4));
 }
 
 #[tokio::test]
@@ -168,8 +175,7 @@ fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences
     let other_peer = *p2panda_core::SigningKey::generate()
         .verifying_key()
         .as_bytes();
-    let (motion_tx, mut motion_rx) = mpsc::channel(8);
-    let fence = MotionFence::new(peer, 42, motion_tx);
+    let fence = MotionFence::new(peer, 42);
     let stamp = InputStamp::new(42, 1, 1);
     let point = InputPacket {
         stamp,
@@ -192,7 +198,7 @@ fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences
         }
     ));
     assert!(fence.on_datagram(peer, point.clone()));
-    let received = motion_rx.try_recv().unwrap();
+    let received = fence.motion.lock().unwrap().pop_front().unwrap();
     assert_eq!(received, point);
     assert!(
         fence
@@ -205,19 +211,30 @@ fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences
         ..point.clone()
     };
     assert!(fence.on_datagram(peer, queued.clone()));
-    fence.begin_reset(2);
+    assert!(fence.on_datagram(
+        peer,
+        InputPacket {
+            seq: 3,
+            ..queued.clone()
+        }
+    ));
+    assert!(!fence.on_datagram(peer, queued.clone()));
+    assert_eq!(fence.motion.lock().unwrap().len(), 1);
+    let stale = fence.motion.lock().unwrap().front().unwrap().clone();
+    assert_eq!(stale.seq, 3);
+    assert!(fence.begin_reset(2));
+    assert!(fence.motion.lock().unwrap().is_empty());
     assert!(fence.grant().is_none());
     assert_eq!(fence.mark_presented(1, 10), None);
     fence.mark_sent(2, 12);
     let next = InputStamp::new(42, 2, 2);
     assert_eq!(fence.mark_presented(2, 12), Some(next));
+    assert!(!fence.begin_reset(2));
+    assert!(!fence.begin_reset(1));
+    assert_eq!(fence.grant(), Some(next));
     assert!(
         !fence
-            .accept(
-                &motion_rx.try_recv().unwrap(),
-                InputCapabilities::WINDOWS,
-                false
-            )
+            .accept(&stale, InputCapabilities::WINDOWS, false)
             .unwrap()
     );
     assert!(!fence.on_datagram(peer, queued));
@@ -228,6 +245,12 @@ fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences
             ..point
         }
     ));
+    assert_eq!(fence.revoke(), Some(next));
+    assert!(!fence.begin_reset(3));
+    assert_eq!(fence.mark_presented(2, 12), None);
+    fence.mark_sent(3, 13);
+    assert_eq!(fence.mark_presented(3, 13), Some(InputStamp::new(42, 3, 3)));
+    assert!(fence.begin_reset(4));
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -507,6 +530,7 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             );
             assert_eq!(observation(&mut events).await, Observed::Released);
             let stopped = video.next().await.unwrap_err();
+            assert_eq!(stopped.kind(), io::ErrorKind::TimedOut, "{stopped}");
             assert!(stopped.to_string().contains("fresh keyframe"), "{stopped}");
             assert_eq!(host.desktop_stream_status().last_issue, None);
         }
@@ -651,12 +675,16 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
     host.close().await.unwrap();
 }
 
+type RecoverySignals = (
+    Arc<AtomicBool>,
+    Arc<std::sync::atomic::AtomicU64>,
+    tokio::sync::watch::Receiver<Option<u64>>,
+);
+
 struct ResettableTestHost {
     events: mpsc::UnboundedSender<Observed>,
     frames_rx: Mutex<Option<mpsc::Receiver<io::Result<Frame>>>>,
-    keyframe_out: Mutex<
-        Option<tokio::sync::oneshot::Sender<(Arc<AtomicBool>, Arc<std::sync::atomic::AtomicU64>)>>,
-    >,
+    keyframe_out: Mutex<Option<tokio::sync::oneshot::Sender<RecoverySignals>>>,
     backlog_budget: Duration,
 }
 
@@ -675,7 +703,11 @@ impl DesktopStreamHost for ResettableTestHost {
             self.events.send(Observed::Started(codec)).unwrap();
             session.set_backlog_budget(budget);
             if let Some(tx) = keyframe_tx {
-                let _ = tx.send((session.keyframe_request(), session.media_backlog_resets()));
+                let _ = tx.send((
+                    session.keyframe_request(),
+                    session.media_backlog_resets(),
+                    session.recovery_epochs(),
+                ));
             }
             session
                 .serve_capture(
@@ -749,10 +781,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         observation(&mut events).await,
         Observed::Started(Codec::Av1)
     );
-    let (keyframe_flag, media_backlog_resets) = tokio::time::timeout(Duration::from_secs(5), kf_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    let (keyframe_flag, media_backlog_resets, mut recovery) =
+        tokio::time::timeout(Duration::from_secs(5), kf_rx)
+            .await
+            .unwrap()
+            .unwrap();
     let (video, controls) = view.parts();
 
     // Receive epoch 1 IDR, present it, confirm input works.
@@ -811,6 +844,9 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         keyframe_flag.swap(false, Ordering::AcqRel),
         "host must request forced IDR from encoder on media reset"
     );
+    // No telemetry poll runs in this host. A reset wakes its own consumer.
+    assert!(recovery.has_changed().unwrap());
+    assert_eq!(*recovery.borrow_and_update(), Some(2));
     // B1: Host must immediately release held keys/buttons on media epoch reset.
     assert_eq!(
         observation(&mut events).await,
@@ -833,6 +869,16 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         })
         .await
         .unwrap();
+
+    controls
+        .request_keyframe(2, KeyframeReason::Explicit)
+        .await
+        .unwrap();
+    assert_eq!(
+        controls.requested_epoch,
+        Some(1),
+        "no speculative PLI while waiting for bytes"
+    );
 
     // Stale non-IDR frame is dropped by host; forced IDR opens epoch 2 media stream.
     frame_tx
@@ -872,6 +918,8 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         ),
         "expected epoch 2 IDR, got {ev2:?}"
     );
+    assert!(recovery.has_changed().unwrap());
+    assert_eq!(*recovery.borrow_and_update(), None);
     controls
         .send(ViewerEvent::Presented {
             media_epoch: 2,
@@ -1014,13 +1062,16 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         "time-based backlog reset must release held button on the host"
     );
 
-    // Now supply epoch 4 forced IDR and resume reading on the viewer.
+    // A recovery OBU larger than fresh stream credit must progress across
+    // multiple credit updates instead of inheriting the 80 ms delta clock.
+    let mut recovery_data = vec![0x0a, 1, 4, 0x32, 0x80, 0x80, 0xc0, 1, 0x10];
+    recovery_data.resize(8 + 3 * 1024 * 1024, 0);
     frame_tx
         .send(Ok(Frame {
             sequence: seq,
             capture_us: seq * 16_000,
             random_access: true,
-            data: sample_keyframe(Codec::Av1),
+            data: recovery_data,
         }))
         .await
         .unwrap();
@@ -1049,9 +1100,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
                 frame:
                     Frame {
                         random_access: true,
+                        data,
                         ..
                     },
             } => {
+                assert_eq!(data.len(), 8 + 3 * 1024 * 1024);
                 saw_epoch4_idr = true;
             }
             _ => {}
@@ -1073,6 +1126,8 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
 }
 
 struct HeldVideoControls {
+    fence: Arc<MotionFence>,
+    inputs: mpsc::UnboundedReceiver<ViewerEvent>,
     held: mpsc::Receiver<HostControl>,
     forward: mpsc::Sender<HostControl>,
     connection: MemberConnection,
@@ -1091,11 +1146,15 @@ impl DesktopStreamHost for MediaFirstHost {
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         let codec = session.initial_settings().codec;
         let frames = self.frames.lock().unwrap().take().unwrap();
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
         let (forward, rx) = mpsc::channel(8);
         let held = std::mem::replace(&mut session.control_out_rx, rx);
+        let (input_tx, inputs) = mpsc::unbounded_channel();
         let gate = self.gate.lock().unwrap().take().unwrap();
         assert!(
             gate.send(HeldVideoControls {
+                fence: session.motion_fence.clone(),
+                inputs,
                 held,
                 forward,
                 connection: session.connection.clone(),
@@ -1106,13 +1165,13 @@ impl DesktopStreamHost for MediaFirstHost {
             VerifiedCapture::fixture(codec, 1920, 1080, Some("custom-av1")),
             frames,
             None,
-            |_| Ok(()),
+            move |event| input_tx.send(event).map_err(io::Error::other),
         ))
     }
 }
 
 #[tokio::test]
-async fn replacement_video_before_settings_control_delivers_one_reset_and_the_entire_idr() {
+async fn both_video_arrival_orders_preserve_idr_and_loss_fences_input_despite_heartbeats() {
     let root = tempfile::tempdir().unwrap();
     let config = local_test_config();
     let host = NativeClient::create_with_resources(
@@ -1158,6 +1217,8 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         .await
         .unwrap();
     let HeldVideoControls {
+        fence,
+        mut inputs,
         mut held,
         forward,
         connection,
@@ -1236,7 +1297,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
 
     assert_eq!(view.encoder_name(), Some("custom-hevc"));
 
-    // A replacement may omit its binary reason tag but still needs reliable metadata.
+    // Control-first uses exactly the same framing as media-first.
     let header = MediaHeader {
         session_id: view.session_id(),
         media_epoch: 3,
@@ -1244,25 +1305,6 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         width: 1280,
         height: 720,
     };
-    let mut bare = open_media_stream_cancellable(
-        &connection,
-        &header,
-        None,
-        &CancellationToken::new(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let first = idr(11, Codec::Hevc);
-    wire::write_media_frame(&mut bare.writer, &first)
-        .await
-        .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), view.next_event())
-            .await
-            .is_err()
-    );
     forward
         .send(HostControl::MediaReset {
             media_epoch: 3,
@@ -1284,6 +1326,19 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
             ..
         }
     ));
+    let mut bare = open_media_stream_cancellable(
+        &connection,
+        &header,
+        &CancellationToken::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first = idr(11, Codec::Hevc);
+    wire::write_media_frame(&mut bare.writer, &first)
+        .await
+        .unwrap();
     assert_eq!(
         view.next_event().await.unwrap(),
         ViewerMediaEvent::Frame {
@@ -1292,7 +1347,117 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         }
     );
     assert_eq!(view.parts().0.rotation(), Rotation::R90);
-    drop(bare);
+    // This track was written directly. Register its sent range just as the
+    // normal generation writer does, then use the real host grant and sink.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), inputs.recv())
+            .await
+            .unwrap(),
+        Some(ViewerEvent::ReleaseInput)
+    );
+    fence.begin_reset(3);
+    fence.mark_sent(3, 11);
+    let (video, input) = view.parts();
+    let (grant, presented) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let control = held.recv().await.unwrap();
+                if matches!(control, HostControl::InputGranted { .. }) {
+                    forward.send(control.clone()).await.unwrap();
+                    break control;
+                }
+            }
+        }),
+        input.send(ViewerEvent::Presented {
+            media_epoch: 3,
+            sequence: 11
+        }),
+    );
+    let grant = grant.unwrap();
+    presented.unwrap();
+    let stamp = input.input_stamp().unwrap();
+    assert_eq!(stamp.media_epoch, 3);
+    let key = ViewerEvent::Key {
+        usage: 4,
+        down: true,
+    };
+    input.send(key.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), inputs.recv())
+            .await
+            .unwrap(),
+        Some(key.clone())
+    );
+    // An open, motionless desktop is usable; a partial frame followed by
+    // FIN must synchronously revoke input on detection, even without reset.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), video.next_event())
+            .await
+            .is_err()
+    );
+    assert_eq!(input.input_stamp(), Some(stamp));
+    bare.writer.write_raw(&[0, 0, 0]).await.unwrap();
+    bare.writer.finish().unwrap();
+    let started = Instant::now();
+    tokio::select! {
+        result = video.next_event() => panic!("unexpected event {result:?}"),
+        _ = async {
+            while input.input_stamp().is_some() {
+                assert!(started.elapsed()<Duration::from_secs(2));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    input
+        .send(ViewerEvent::Presented {
+            media_epoch: 3,
+            sequence: 11,
+        })
+        .await
+        .unwrap();
+    // The host lease is still live. The ordered release must arrive without
+    // polling video again, before lease expiration could mask a lost release.
+    assert_eq!(
+        tokio::time::timeout(INPUT_LEASE / 2, inputs.recv())
+            .await
+            .unwrap(),
+        Some(ViewerEvent::ReleaseInput)
+    );
+    forward.send(grant).await.unwrap();
+    let mut stale = open_media_stream_cancellable(
+        &connection,
+        &header,
+        &CancellationToken::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = wire::write_media_frame(&mut stale.writer, &idr(12, Codec::Hevc)).await;
+    let traffic = async {
+        loop {
+            forward
+                .send(HostControl::AudioState {
+                    state: AudioHostState::Unavailable,
+                    host_muted: false,
+                })
+                .await
+                .unwrap();
+            forward.send(HostControl::KeepAlive).await.unwrap();
+            input.send(ViewerEvent::KeepAlive).await.unwrap();
+            assert!(input.input_stamp().is_none());
+            input.send(key.clone()).await.unwrap();
+            assert!(inputs.try_recv().is_err());
+            while held.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        result = video.next_event() => assert_eq!(result.unwrap_err().kind(),io::ErrorKind::TimedOut),
+        _ = traffic => unreachable!(),
+        _ = tokio::time::sleep(VIDEO_IDLE + Duration::from_secs(1)) => panic!("control extended recovery"),
+    }
+    assert!(started.elapsed() >= VIDEO_IDLE);
 
     drop(view);
     drop(items);
@@ -1304,8 +1469,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
 async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enqueue() {
     let (tx, mut rx) = mpsc::channel(1);
     let control = audio_session::HostControlSender::new(tx.clone());
-    let (motion_tx, _) = mpsc::channel(1);
-    let fence = MotionFence::new([0; 32], 42, motion_tx);
+    let fence = MotionFence::new([0; 32], 42);
     let keyframe_requested = AtomicBool::new(false);
     let header = MediaHeader {
         session_id: 42,
@@ -1322,12 +1486,12 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
     let mut video = VideoGeneration {
         writer: None,
         header,
-        reset_reason: None,
         first_frame_deadline: deadline,
         last_sequence: None,
         fence: &fence,
         release: &Notify::new(),
         keyframe_requested: &keyframe_requested,
+        recovery_epoch: &watch::channel(None).0,
         encoder_status: &encoder_status,
         backlog: &BacklogSignal::default(),
         control: &control,
@@ -1761,4 +1925,35 @@ async fn desktop_stream_controls_channel_delivers_cursor_and_displays_independen
         .unwrap();
     viewer.close().await.unwrap();
     host.close().await.unwrap();
+}
+
+#[test]
+fn snapshot_pressure_is_not_a_capability_loss() {
+    assert!(!lost_datagram_capability(io::ErrorKind::WouldBlock));
+    assert!(lost_datagram_capability(io::ErrorKind::Unsupported));
+    assert!(lost_datagram_capability(io::ErrorKind::BrokenPipe));
+}
+
+#[test]
+fn admission_does_not_rewind_delta_age_or_expire_a_progressing_bootstrap() {
+    let start = Instant::now();
+    let mut flight = VideoFlight::new(start);
+    let budget = DEFAULT_BACKLOG_BUDGET;
+    flight.bootstrap = Some((3_145_728, start + VIDEO_IDLE));
+    for i in 1..=3 {
+        let now = start + Duration::from_millis(800 * i);
+        flight.observe(now, i * 1_000_000);
+        assert!(flight.deadline(budget, Some(start)).unwrap() > now);
+    }
+    let drained = start + Duration::from_millis(2600);
+    flight.observe(drained, 3_145_728);
+    assert!(flight.deltas.record(3_200_000, drained));
+    assert!(flight.deltas.record(3_300_000, drained + budget / 2));
+    flight.observe(drained + budget, 3_199_999);
+    assert_eq!(flight.deadline(budget, None), Some(drained + budget));
+    flight.observe(drained + budget, 3_200_000);
+    assert_eq!(
+        flight.deadline(budget, None),
+        Some(drained + budget + budget / 2)
+    );
 }

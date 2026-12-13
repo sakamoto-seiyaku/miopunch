@@ -35,9 +35,10 @@ pub const GUEST_ALPN: &[u8] = b"miocube/guest-invitation/1";
 pub const MAX_RECORDS: usize = 4096;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 // A single signed update can observe a full frontier of 4,096 digests.
-const MAX_VIRTUAL_RECORD_BYTES: usize = MAX_RECORD_BYTES + MAX_RECORDS * 40;
+const MAX_SIGNED_RECORD_BYTES: usize = MAX_RECORD_BYTES + MAX_RECORDS * 40;
 const MAX_HISTORY_BYTES: usize = MAX_RECORD_BYTES * MAX_RECORDS;
 const MAX_PENDING_VIRTUAL: usize = 256;
+const MAX_PENDING_RULES: usize = 256;
 const EMERGENCY_SLOTS: usize = 64;
 const EMERGENCY_BYTES: usize = EMERGENCY_SLOTS * MAX_RECORD_BYTES;
 
@@ -69,29 +70,7 @@ impl GuestInvitation {
         Hash::digest(&self.record)
     }
     pub fn details(&self) -> Result<GuestStatus, PolicyError> {
-        self.validate()?;
-        let header = Header::<Extension>::decode(&self.record)?;
-        if let ServiceAction::InviteGuest {
-            provider,
-            service,
-            created,
-            expires,
-            ..
-        } = header.extensions.command
-        {
-            Ok(GuestStatus {
-                invitation: self.id(),
-                issuer: header.verifying_key,
-                provider,
-                service,
-                created,
-                expires,
-                guest: None,
-                ended: false,
-            })
-        } else {
-            Err(PolicyError::Rejected)
-        }
+        self.validate()
     }
     pub fn encode(&self) -> Result<Vec<u8>, PolicyError> {
         self.validate()?;
@@ -147,7 +126,7 @@ impl GuestInvitation {
         )
         .map_err(|_| PolicyError::Rejected)
     }
-    fn validate(&self) -> Result<(), PolicyError> {
+    fn validate(&self) -> Result<GuestStatus, PolicyError> {
         if self.record.len() > 16 * 1024
             || self.issuer.addrs.len() > 32
             || self.provider.addrs.len() > 32
@@ -179,7 +158,16 @@ impl GuestInvitation {
                 && token_hash == Hash::digest(self.token.as_slice())
                 && created < expires =>
             {
-                Ok(())
+                Ok(GuestStatus {
+                    invitation: self.id(),
+                    issuer: header.verifying_key,
+                    provider,
+                    service,
+                    created,
+                    expires,
+                    guest: None,
+                    ended: false,
+                })
             }
             _ => Err(PolicyError::Rejected),
         }
@@ -347,20 +335,22 @@ struct Extension {
     nonce: [u8; 16],
     management: Vec<Hash>,
     command: ServiceAction,
-    /// Signed service history observed by this virtual network write. Legacy
-    /// actions retain their original encoding and predecessor rules.
+    /// Canonical observed frontier for a service register. The field names
+    /// on the wire are shared with virtual network records.
     #[serde(
         default,
+        rename = "vn_dependencies",
         deserialize_with = "present_dependencies",
         skip_serializing_if = "Vec::is_empty"
     )]
-    vn_dependencies: Vec<Hash>,
+    dependencies: Vec<Hash>,
     #[serde(
         default,
+        rename = "vn_dependency_chunks",
         deserialize_with = "present_chunks",
         skip_serializing_if = "Option::is_none"
     )]
-    vn_dependency_chunks: Option<Vec<Vec<Hash>>>,
+    dependency_chunks: Option<Vec<Vec<Hash>>>,
 }
 
 fn present_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Hash>, D::Error> {
@@ -381,9 +371,219 @@ type DecodedRecord<'a> = (&'a [u8], Header<Extension>);
 type VirtualRecords<'a> = BTreeMap<Hash, DecodedRecord<'a>>;
 
 #[derive(Clone)]
-struct VirtualRecord {
+struct SignedRecord {
     bytes: Vec<u8>,
     header: Header<Extension>,
+}
+
+type RuleKey = (VerifyingKey, Service);
+type RuleRecords = BTreeMap<Hash, Arc<SignedRecord>>;
+
+impl SignedRecord {
+    fn rule_key(&self) -> RuleKey {
+        let ServiceAction::SetRule {
+            provider, service, ..
+        } = self.header.extensions.command
+        else {
+            unreachable!("only rule records enter a rule history")
+        };
+        (provider, service)
+    }
+}
+
+/// A register replaces only the heads actually observed by its author.
+/// Records stay indexed by their real signed IDs, never by a revision token.
+#[derive(Clone, Default)]
+struct RuleHistory {
+    reduced: Arc<ServiceRule>,
+    records: RuleRecords,
+    heads: BTreeSet<Hash>,
+}
+
+impl RuleHistory {
+    fn closing_cost(&self) -> (usize, usize) {
+        let r = &self.reduced;
+        let grants = usize::from(r.guests) + r.allowed.difference(&r.denied).count();
+        if grants == 0 {
+            (0, 0)
+        } else {
+            (grants, MAX_RECORD_BYTES * grants + 40 * self.heads.len())
+        }
+    }
+
+    fn token(heads: &[Hash]) -> Option<Hash> {
+        match heads {
+            [] => None,
+            [id] => Some(*id),
+            _ => {
+                let mut bytes = b"miocube/service-rule/frontier/1\0".to_vec();
+                for id in heads {
+                    bytes.extend_from_slice(id.as_bytes());
+                }
+                Some(Hash::digest(bytes))
+            }
+        }
+    }
+
+    fn observed(history: Option<&Self>, previous: Option<Hash>) -> Result<Vec<Hash>, PolicyError> {
+        let heads = history
+            .into_iter()
+            .flat_map(|h| h.heads.iter().copied())
+            .collect::<Vec<_>>();
+        if Self::token(&heads) != previous {
+            return Err(PolicyError::StaleRevision);
+        }
+        Ok(heads)
+    }
+
+    fn revision(&self) -> Option<Hash> {
+        Self::token(&self.heads.iter().copied().collect::<Vec<_>>())
+    }
+
+    fn effective(&self) -> ServiceRule {
+        let mut heads = self.heads.iter().map(|id| {
+            let ServiceAction::SetRule { rule, .. } = &self.records[id].header.extensions.command
+            else {
+                unreachable!("only rule records enter a rule history")
+            };
+            rule
+        });
+        let Some(first) = heads.next() else {
+            return ServiceRule::default();
+        };
+        let mut result = first.clone();
+        result.members = false;
+        for head in heads {
+            result.guests &= head.guests;
+            result.allowed.retain(|peer| head.allowed.contains(peer));
+            result.denied.extend(head.denied.iter().copied());
+        }
+        if self.heads.len() > 1 {
+            result.allowed.retain(|peer| !result.denied.contains(peer));
+        }
+        result
+    }
+
+    fn validate(
+        &self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        header: &Header<Extension>,
+    ) -> Result<(), PolicyError> {
+        ServiceLedger::validate_header(anchor, header)?;
+        let e = &header.extensions;
+        let ServiceAction::SetRule {
+            provider,
+            previous,
+            rule,
+            ..
+        } = &e.command
+        else {
+            return Err(PolicyError::Rejected);
+        };
+        let parents: Vec<_> = e.parents().collect();
+        if *previous != Self::token(&parents) || rule.allowed.len() + rule.denied.len() > 256 {
+            return Err(PolicyError::Rejected);
+        }
+        let nodes = auth
+            .nodes_at(&e.management)
+            .map_err(|_| PolicyError::History)?;
+        if !nodes.iter().any(|(node, _)| node == provider)
+            || (header.verifying_key != *provider
+                && !nodes.contains(&(header.verifying_key, Access::manage())))
+        {
+            return Err(PolicyError::Rejected);
+        }
+        for parent in &parents {
+            let record = self.records.get(parent).ok_or(PolicyError::History)?;
+            if !auth.covers(&e.management, &record.header.extensions.management) {
+                return Err(PolicyError::Rejected);
+            }
+        }
+        // The signed set must be a frontier, not an ancestor and its descendant.
+        if parents.len() > 1 {
+            let mut seen = BTreeSet::new();
+            let mut stack = parents.clone();
+            while let Some(id) = stack.pop() {
+                if seen.insert(id) {
+                    for parent in self.records[&id].header.extensions.parents() {
+                        if parents.binary_search(&parent).is_ok() {
+                            return Err(PolicyError::Rejected);
+                        }
+                        stack.push(parent);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reduce(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        incoming: RuleRecords,
+        replay: bool,
+        retries: &BTreeSet<Hash>,
+        pending: &mut RuleRecords,
+        error: &mut Option<PolicyError>,
+    ) {
+        let graph: BTreeMap<_, BTreeSet<_>> = incoming
+            .iter()
+            .filter(|(id, _)| !self.records.contains_key(*id))
+            .map(|(&id, record)| (id, record.header.extensions.parents().collect()))
+            .collect();
+        let order = topological_order(&graph);
+        if order.len() != graph.len() {
+            error.get_or_insert(PolicyError::History);
+        }
+        let mut qualified = BTreeSet::new();
+        let mut verified = Vec::new();
+        for id in order {
+            let record = &incoming[&id];
+            let header = &record.header;
+            match self.validate(anchor, auth, header) {
+                Ok(()) => {
+                    self.records.insert(id, record.clone());
+                    verified.push(id);
+                    if replay || ServiceLedger::current_rule_authority(auth, header) {
+                        qualified.insert(id);
+                    }
+                }
+                Err(reason) => {
+                    if !replay
+                        && matches!(reason, PolicyError::History)
+                        && ServiceLedger::current_rule_authority(auth, header)
+                        && pending.len() < MAX_PENDING_RULES
+                    {
+                        pending.insert(id, record.clone());
+                    }
+                    if !retries.contains(&id) {
+                        error.get_or_insert(reason);
+                    }
+                }
+            }
+        }
+        // Historical authority alone can justify a dependency, never a new
+        // head. An authorized sibling cannot carry a demoted author's edit.
+        for &id in verified.iter().rev() {
+            if qualified.contains(&id) {
+                qualified.extend(graph[&id].iter().copied());
+            } else {
+                self.records.remove(&id);
+                error.get_or_insert(PolicyError::Rejected);
+            }
+        }
+        for id in verified {
+            if qualified.contains(&id) {
+                for parent in &graph[&id] {
+                    self.heads.remove(parent);
+                }
+                self.heads.insert(id);
+            }
+        }
+        self.reduced = Arc::new(self.effective());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -456,7 +656,6 @@ impl Guest {
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 enum PolicyStream {
     Declaration(VerifyingKey, Service),
-    Rule(VerifyingKey, Service),
     Guest(Hash),
 }
 
@@ -673,14 +872,13 @@ impl ServiceAction {
 
 impl Extension {
     fn check_frontier(&self) -> Result<(), PolicyError> {
-        let canonical = match &self.vn_dependency_chunks {
+        let canonical = match &self.dependency_chunks {
             None => {
-                self.vn_dependencies.len() <= 512
-                    && self.vn_dependencies.windows(2).all(|p| p[0] < p[1])
+                self.dependencies.len() <= 512 && self.dependencies.windows(2).all(|p| p[0] < p[1])
             }
             Some(chunks) => {
                 let total: usize = chunks.iter().map(Vec::len).sum();
-                self.vn_dependencies.is_empty()
+                self.dependencies.is_empty()
                     && (513..=MAX_RECORDS).contains(&total)
                     && chunks.iter().enumerate().all(|(i, chunk)| {
                         chunk.len()
@@ -699,9 +897,9 @@ impl Extension {
         };
         let target = self.implicit_parent();
         if target.is_some_and(|id| {
-            self.vn_dependencies.contains(&id)
+            self.dependencies.contains(&id)
                 || self
-                    .vn_dependency_chunks
+                    .dependency_chunks
                     .iter()
                     .flatten()
                     .flatten()
@@ -709,7 +907,7 @@ impl Extension {
         }) {
             return Err(PolicyError::Rejected);
         }
-        (canonical && self.virtual_parents().count() <= MAX_RECORDS)
+        (canonical && self.parents().count() <= MAX_RECORDS)
             .then_some(())
             .ok_or(PolicyError::Rejected)
     }
@@ -721,23 +919,17 @@ impl Extension {
         }
     }
 
-    fn virtual_parents(&self) -> impl Iterator<Item = Hash> + '_ {
+    fn parents(&self) -> impl Iterator<Item = Hash> + '_ {
         self.implicit_parent()
             .into_iter()
-            .chain(self.vn_dependencies.iter().copied())
-            .chain(
-                self.vn_dependency_chunks
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .copied(),
-            )
+            .chain(self.dependencies.iter().copied())
+            .chain(self.dependency_chunks.iter().flatten().flatten().copied())
     }
 }
 
 fn unpack_records(entry: &[u8]) -> Result<Vec<&[u8]>, PolicyError> {
     let Some(mut block) = entry.strip_prefix(WITNESS_BLOCK) else {
-        return (entry.len() <= MAX_VIRTUAL_RECORD_BYTES)
+        return (entry.len() <= MAX_SIGNED_RECORD_BYTES)
             .then(|| vec![entry])
             .ok_or(PolicyError::History);
     };
@@ -760,12 +952,14 @@ fn unpack_records(entry: &[u8]) -> Result<Vec<&[u8]>, PolicyError> {
     Ok(records)
 }
 
+#[cfg(test)]
 fn flush_witnesses(output: &mut Vec<Vec<u8>>, block: &mut Vec<u8>) {
     if !block.is_empty() {
         output.push(std::mem::take(block));
     }
 }
 
+#[cfg(test)]
 fn pack_witness(output: &mut Vec<Vec<u8>>, block: &mut Vec<u8>, record: &[u8]) {
     if block.len() + 2 + record.len() > MAX_RECORD_BYTES {
         flush_witnesses(output, block);
@@ -831,7 +1025,7 @@ fn order_legacy_records(records: &[DecodedRecord<'_>]) -> Vec<usize> {
         .map(|(position, (_, header))| {
             use ServiceAction::*;
             let predecessor = match &header.extensions.command {
-                Declare { previous, .. } | SetRule { previous, .. } => *previous,
+                Declare { previous, .. } => *previous,
                 BindGuest { invitation, .. } | EndGuest { invitation } => Some(*invitation),
                 _ => None,
             };
@@ -1091,19 +1285,97 @@ impl VirtualNetworkState {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct LegacyRecord {
+    bytes: Arc<[u8]>,
+    declaration: Option<Hash>,
+}
+
+impl LegacyRecord {
+    fn new(bytes: &[u8], header: &Header<Extension>) -> Self {
+        Self {
+            bytes: Arc::from(bytes),
+            declaration: matches!(header.extensions.command, ServiceAction::Declare { .. })
+                .then(|| header.hash()),
+        }
+    }
+}
+
+// Use the same packing decisions for capacity trials and publication. Trials
+// advance lengths only; no signed witness bytes are copied into scratch blocks.
+#[derive(Default)]
+struct Packing {
+    output: Option<Vec<Vec<u8>>>,
+    block: Vec<u8>,
+    pending: usize,
+    slots: usize,
+    bytes: usize,
+}
+
+impl Packing {
+    fn new(materialize: bool) -> Self {
+        Self {
+            output: materialize.then(Vec::new),
+            ..Default::default()
+        }
+    }
+
+    fn plain(&mut self, record: &[u8]) {
+        self.slots += 1;
+        self.bytes += record.len();
+        if let Some(output) = &mut self.output {
+            output.push(record.to_vec());
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending != 0 {
+            self.slots += 1;
+            self.bytes += std::mem::take(&mut self.pending);
+            if let Some(output) = &mut self.output {
+                output.push(std::mem::take(&mut self.block));
+            }
+        }
+    }
+
+    fn witness(&mut self, record: &[u8]) {
+        if self.pending + 2 + record.len() > MAX_RECORD_BYTES {
+            self.flush();
+        }
+        if WITNESS_BLOCK.len() + 2 + record.len() > MAX_RECORD_BYTES {
+            self.plain(record);
+            return;
+        }
+        if self.pending == 0 {
+            self.pending = WITNESS_BLOCK.len();
+            if self.output.is_some() {
+                self.block.extend_from_slice(WITNESS_BLOCK);
+            }
+        }
+        self.pending += 2 + record.len();
+        if self.output.is_some() {
+            self.block
+                .extend_from_slice(&(record.len() as u16).to_be_bytes());
+            self.block.extend_from_slice(record);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ServiceLedger {
-    records: Vec<Vec<u8>>,
-    legacy_records: Vec<Vec<u8>>,
+    records: Arc<Vec<Vec<u8>>>,
+    packed_cost: (usize, usize),
+    legacy_records: Vec<LegacyRecord>,
     ids: BTreeSet<Hash>,
     management: BTreeMap<Hash, Vec<Hash>>,
-    rules: BTreeMap<(VerifyingKey, Service), (Hash, ServiceRule)>,
+    rules: BTreeMap<RuleKey, RuleHistory>,
+    pending_rules: RuleRecords,
     declarations: BTreeMap<(VerifyingKey, Service), ServiceDeclaration>,
     guests: BTreeMap<Hash, Guest>,
     anchor: Option<NetworkAnchor>,
     virtual_network: VirtualNetworkState,
-    virtual_history: BTreeMap<Hash, VirtualRecord>,
-    pending_virtual: BTreeMap<Hash, VirtualRecord>,
+    virtual_history: BTreeMap<Hash, Arc<SignedRecord>>,
+    pending_virtual: BTreeMap<Hash, Arc<SignedRecord>>,
     previously_approved_offers: BTreeSet<Hash>,
 }
 
@@ -1126,11 +1398,15 @@ impl ServiceAccess {
     /// A member pair or a current guest grant can contact the service in either
     /// direction. Opening a local target still requires the provider's ACL.
     pub fn can_contact_service(&self, service: Service, peer: VerifyingKey) -> bool {
-        self.member(self.local) && self.member(peer)
+        if self.member(self.local) && self.member(peer) {
+            return true;
+        }
+        let current = now();
+        self.ledger
+            .guest_access(self.local, service, peer, &self.auth, current)
             || self
-                .guest_pairs_for(service)
-                .iter()
-                .any(|(id, _)| id == peer.as_bytes())
+                .ledger
+                .guest_access(peer, service, self.local, &self.auth, current)
     }
 
     /// One signed provider rule, including a guest's exact invited service.
@@ -1335,7 +1611,7 @@ impl ServiceAccess {
         })
     }
     pub fn member(&self, peer: VerifyingKey) -> bool {
-        self.auth.nodes().iter().any(|(id, _)| *id == peer)
+        self.auth.target_access(peer).is_some()
     }
     pub fn can_receive(&self, peer: VerifyingKey) -> bool {
         self.permits_service(Service::Files, peer)
@@ -1783,7 +2059,7 @@ impl ServiceLedger {
         let mut ledger = Self::for_network(anchor);
         ledger.refresh_virtual_members(auth);
         let mut error = None;
-        let (legacy, virtual_records) = Self::decode_records(records, &mut error);
+        let (legacy, rules, virtual_records) = Self::decode_records(records, &mut error);
         if let Some(error) = error {
             return Err(error);
         }
@@ -1791,12 +2067,13 @@ impl ServiceLedger {
             let (bytes, header) = &legacy[index];
             ledger.accept_decoded(anchor, auth, bytes, header)?;
         }
+        ledger.reduce_rules(anchor, auth, rules, true, &mut error);
         ledger.reconcile_virtual_records(anchor, auth, virtual_records, true, &mut error);
         if let Some(error) = error {
             return Err(error);
         }
         ledger.pack_records();
-        if !ledger.history_fits() {
+        if !ledger.history_fits() || !ledger.frontiers_encodable() {
             return Err(PolicyError::History);
         }
         Ok(ledger)
@@ -1809,25 +2086,29 @@ impl ServiceLedger {
 
     /// Number of verified signed records represented by the replay entries.
     pub fn signed_record_count(&self) -> usize {
-        self.legacy_records.len() + self.virtual_history.len()
+        self.legacy_records.len()
+            + self.virtual_history.len()
+            + self.rules.values().map(|h| h.records.len()).sum::<usize>()
     }
     pub fn rule(&self, provider: VerifyingKey, service: Service) -> RuleStatus {
-        let (revision, mut rule) = self
-            .rules
-            .get(&(provider, service))
-            .map(|(id, rule)| (Some(*id), rule.clone()))
-            .unwrap_or_default();
-        // Report the effective policy without rewriting signed history.
-        // Editors which used this bit to decide whether to add a device
-        // must now always make the device grant explicit.
-        rule.members = false;
+        let history = self.rules.get(&(provider, service));
         RuleStatus {
             provider,
             service,
-            revision,
-            rule,
+            revision: history.and_then(RuleHistory::revision),
+            rule: history.map(|h| (*h.reduced).clone()).unwrap_or_default(),
         }
     }
+    /// Earliest outstanding signed deadline. Recompute on policy change,
+    /// after waking, and when the host detects a wall-clock adjustment.
+    pub fn next_guest_expiry(&self, current: u64) -> Option<u64> {
+        self.guests
+            .values()
+            .filter(|g| !g.status.ended && g.status.expires > current)
+            .map(|g| g.status.expires)
+            .min()
+    }
+
     pub fn guests(&self) -> Vec<GuestStatus> {
         self.guests
             .values()
@@ -1841,8 +2122,12 @@ impl ServiceLedger {
         })
     }
     pub fn guest_end_record(&self, invitation: Hash) -> Option<Vec<u8>> {
-        self.legacy_records.iter().rev().find(|bytes| Header::<Extension>::decode(bytes).is_ok_and(|header|
-            matches!(header.extensions.command, ServiceAction::EndGuest { invitation: id } if id == invitation))).cloned()
+        let id = self.guests.get(&invitation)?.ended_by?;
+        self.legacy_records
+            .iter()
+            .rev()
+            .find(|r| Hash::digest(&*r.bytes) == id)
+            .map(|r| r.bytes.to_vec())
     }
     pub fn author(
         &self,
@@ -1862,17 +2147,27 @@ impl ServiceLedger {
             return Err(PolicyError::Rejected);
         }
         let virtual_action = command.is_virtual_network();
-        let vn_dependencies = self.virtual_network.dependencies_for(&command);
-        if vn_dependencies.len() > MAX_RECORDS {
+        let dependencies = if let ServiceAction::SetRule {
+            provider,
+            service,
+            previous,
+            ..
+        } = &command
+        {
+            RuleHistory::observed(self.rules.get(&(*provider, *service)), *previous)?
+        } else {
+            self.virtual_network.dependencies_for(&command)
+        };
+        if dependencies.len() > MAX_RECORDS {
             return Err(PolicyError::History);
         }
-        let (vn_dependencies, vn_dependency_chunks) = if vn_dependencies.len() > 512 {
+        let (dependencies, dependency_chunks) = if dependencies.len() > 512 {
             (
                 Vec::new(),
-                Some(vn_dependencies.chunks(256).map(<[Hash]>::to_vec).collect()),
+                Some(dependencies.chunks(256).map(<[Hash]>::to_vec).collect()),
             )
         } else {
-            (vn_dependencies, None)
+            (dependencies, None)
         };
         let extension = Extension {
             version: if matches!(command, ServiceAction::ApproveSubnetOffer { .. }) {
@@ -1884,8 +2179,8 @@ impl ServiceLedger {
             nonce: rand::random(),
             management: auth.tips(),
             command,
-            vn_dependencies,
-            vn_dependency_chunks,
+            dependencies,
+            dependency_chunks,
         };
         let bytes = Header::<Extension>::builder()
             .build(key, extension)
@@ -1906,15 +2201,12 @@ impl ServiceLedger {
             ServiceAction::Declare {
                 provider, service, ..
             } => (PolicyStream::Declaration(*provider, *service), false),
-            ServiceAction::SetRule {
-                provider, service, ..
-            } => (PolicyStream::Rule(*provider, *service), false),
             ServiceAction::InviteGuest { .. } => (PolicyStream::Guest(header.hash()), false),
             ServiceAction::BindGuest { invitation, .. } => {
                 (PolicyStream::Guest(*invitation), false)
             }
             ServiceAction::EndGuest { invitation } => (PolicyStream::Guest(*invitation), true),
-            _ => unreachable!("virtual records use their signed service dependencies"),
+            _ => unreachable!("causal registers have their own reducer"),
         }
     }
     pub fn merge(
@@ -1926,6 +2218,17 @@ impl ServiceLedger {
         let (next, error) = self.reconcile(anchor, auth, records);
         if let Some(error) = error {
             return Err(error);
+        }
+        // Strict append is also the commit half of local compare-and-set.
+        // Replication uses reconcile and retains concurrent signed heads.
+        if next.rules.iter().any(|(key, history)| {
+            history.heads.len() > 1
+                && self
+                    .rules
+                    .get(key)
+                    .is_none_or(|old| old.heads != history.heads)
+        }) {
+            return Err(PolicyError::StaleRevision);
         }
         Ok(next)
     }
@@ -1942,7 +2245,7 @@ impl ServiceLedger {
         committed.anchor = Some(anchor);
         committed.refresh_virtual_members(auth);
         let mut first_error = None;
-        let (legacy, virtual_records) = Self::decode_records(records, &mut first_error);
+        let (legacy, rules, virtual_records) = Self::decode_records(records, &mut first_error);
         let mut stream_indices: BTreeMap<PolicyStream, usize> = BTreeMap::new();
         let mut streams: Vec<Vec<(&[u8], bool)>> = Vec::new();
         for index in order_legacy_records(&legacy) {
@@ -2035,10 +2338,11 @@ impl ServiceLedger {
                 }
             }
         }
+        committed.reduce_rules(anchor, auth, rules, false, &mut first_error);
         committed.reconcile_virtual_records(anchor, auth, virtual_records, false, &mut first_error);
-        committed.pack_records();
+        committed.project_packing(false);
         if !committed.history_fits()
-            || committed.spends_reserve(self)
+            || committed.spends_reserve(self.packed_cost)
             || !committed.has_revocation_budget()
         {
             let full = committed;
@@ -2068,13 +2372,56 @@ impl ServiceLedger {
                 {
                     continue;
                 }
-                trial.pack_records();
+                trial.project_packing(false);
                 if (tightening && trial.can_pay_close(&committed))
-                    || (!trial.spends_reserve(&committed)
+                    || (!trial.spends_reserve(committed.packed_cost)
                         && trial.has_revocation_budget()
                         && trial.history_fits())
                 {
                     committed = trial;
+                }
+            }
+            // Budget whole verified streams, not individual replacement
+            // values. A sibling that grants more in isolation can still
+            // revoke access in the common projection. A resolution also
+            // needs every one of its signed ancestors.
+            committed.pending_rules = full.pending_rules.clone();
+            let mut reserved = committed.reserved_cost();
+            for (&key, history) in &full.rules {
+                if committed
+                    .rules
+                    .get(&key)
+                    .is_some_and(|old| old.heads == history.heads)
+                {
+                    continue;
+                }
+                // A rule trial touches one independent stream. Roll back that
+                // slot alone and carry the unchanged reserve across trials.
+                let closing = committed.closes_rule_access(key, history, auth);
+                let before = committed.packed_cost;
+                let old_deficit = committed.deficit_with(reserved);
+                let old = committed.rules.insert(key, history.clone());
+                let removed = old.as_ref().map_or((0, 0), RuleHistory::closing_cost);
+                let added = history.closing_cost();
+                let next = (
+                    reserved.0 - removed.0 + added.0,
+                    reserved.1 - removed.1 + added.1,
+                );
+                committed.project_packing(false);
+                let deficit = committed.deficit_with(next);
+                let affordable =
+                    closing && deficit.0 <= old_deficit.0 && deficit.1 <= old_deficit.1
+                        || (!committed.spends_reserve(before) && deficit == (0, 0));
+                if affordable && committed.history_fits() && committed.frontiers_encodable() {
+                    reserved = next;
+                } else {
+                    committed.packed_cost = before;
+                    if let Some(old) = old {
+                        committed.rules.insert(key, old);
+                    } else {
+                        committed.rules.remove(&key);
+                    }
+                    first_error.get_or_insert(PolicyError::History);
                 }
             }
             let graph: BTreeMap<_, _> = full
@@ -2144,7 +2491,7 @@ impl ServiceLedger {
                 {
                     continue;
                 }
-                trial.pack_records();
+                trial.project_packing(false);
                 // A closure without a prepaid object may not consume space
                 // owed to another provider's still-open grants.
                 if trial.can_pay_close(&committed) {
@@ -2155,7 +2502,6 @@ impl ServiceLedger {
                 .into_iter()
                 .filter(|(id, _)| full.pending_virtual.contains_key(id))
                 .collect();
-            committed.pack_records();
             if committed.legacy_records != full.legacy_records
                 || committed
                     .virtual_history
@@ -2169,6 +2515,7 @@ impl ServiceLedger {
                 first_error.get_or_insert(PolicyError::History);
             }
         }
+        committed.pack_records();
         (committed, first_error)
     }
 
@@ -2485,14 +2832,15 @@ impl ServiceLedger {
     fn decode_records<'a>(
         entries: &'a [Vec<u8>],
         first_error: &mut Option<PolicyError>,
-    ) -> (Vec<DecodedRecord<'a>>, VirtualRecords<'a>) {
+    ) -> (Vec<DecodedRecord<'a>>, RuleRecords, VirtualRecords<'a>) {
+        let mut rules = RuleRecords::new();
         let mut legacy = Vec::new();
         let mut virtual_records = BTreeMap::new();
         if entries.len() > MAX_RECORDS
             || entries.iter().map(Vec::len).sum::<usize>() > MAX_HISTORY_BYTES
         {
             first_error.get_or_insert(PolicyError::History);
-            return (legacy, virtual_records);
+            return (legacy, rules, virtual_records);
         }
         let mut seen = BTreeSet::new();
         for entry in entries {
@@ -2506,6 +2854,20 @@ impl ServiceLedger {
                         match Header::<Extension>::decode(bytes) {
                             Ok(header) if header.extensions.command.is_virtual_network() => {
                                 virtual_records.insert(header.hash(), (bytes, header));
+                            }
+                            Ok(header)
+                                if matches!(
+                                    header.extensions.command,
+                                    ServiceAction::SetRule { .. }
+                                ) =>
+                            {
+                                rules.insert(
+                                    id,
+                                    Arc::new(SignedRecord {
+                                        bytes: bytes.to_vec(),
+                                        header,
+                                    }),
+                                );
                             }
                             Ok(header) if bytes.len() <= MAX_RECORD_BYTES => {
                                 legacy.push((bytes, header))
@@ -2524,7 +2886,52 @@ impl ServiceLedger {
                 }
             }
         }
-        (legacy, virtual_records)
+        (legacy, rules, virtual_records)
+    }
+
+    fn reduce_rules(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        incoming: RuleRecords,
+        replay: bool,
+        error: &mut Option<PolicyError>,
+    ) {
+        let mut streams = BTreeMap::<RuleKey, RuleRecords>::new();
+        for (id, record) in incoming {
+            streams
+                .entry(record.rule_key())
+                .or_default()
+                .insert(id, record);
+        }
+        // An out-of-order child is provisional and never part of records().
+        // Retry it with the same stream, without blocking unrelated work.
+        let staged = std::mem::take(&mut self.pending_rules);
+        let mut retries = BTreeSet::new();
+        for (id, record) in staged {
+            if let Some(records) = streams.get_mut(&record.rule_key()) {
+                if records.insert(id, record).is_none() {
+                    retries.insert(id);
+                }
+            } else {
+                self.pending_rules.insert(id, record);
+            }
+        }
+        for (key, records) in streams {
+            let history = self.rules.entry(key).or_default();
+            history.reduce(
+                anchor,
+                auth,
+                records,
+                replay,
+                &retries,
+                &mut self.pending_rules,
+                error,
+            );
+            if history.records.is_empty() {
+                self.rules.remove(&key);
+            }
+        }
     }
 
     fn reconcile_virtual_records(
@@ -2543,18 +2950,18 @@ impl ServiceLedger {
                 continue;
             }
             arrived.insert(id);
-            pending_candidates
-                .entry(id)
-                .or_insert_with(|| VirtualRecord {
+            pending_candidates.entry(id).or_insert_with(|| {
+                Arc::new(SignedRecord {
                     bytes: bytes.to_vec(),
                     header,
-                });
+                })
+            });
         }
         candidates.append(&mut pending_candidates);
 
         let graph: BTreeMap<_, BTreeSet<_>> = candidates
             .iter()
-            .map(|(&id, record)| (id, record.header.extensions.virtual_parents().collect()))
+            .map(|(&id, record)| (id, record.header.extensions.parents().collect()))
             .collect();
         let order = topological_order(&graph);
         if order.len() != candidates.len() {
@@ -2817,39 +3224,33 @@ impl ServiceLedger {
     }
 
     fn pack_records(&mut self) {
+        self.project_packing(true);
+    }
+
+    fn project_packing(&mut self, materialize: bool) {
         let compact = self.signed_record_count() > MAX_RECORDS - EMERGENCY_SLOTS;
-        let mut records = Vec::new();
-        let mut block = Vec::new();
-        if compact {
-            let heads: BTreeSet<_> = self
-                .rules
-                .values()
-                .map(|(id, _)| *id)
-                .chain(
-                    self.declarations
-                        .values()
-                        .map(|declaration| declaration.revision),
-                )
-                .collect();
-            for bytes in &self.legacy_records {
-                let header = Header::<Extension>::decode(bytes).expect("verified legacy header");
-                if matches!(
-                    header.extensions.command,
-                    ServiceAction::Declare { .. } | ServiceAction::SetRule { .. }
-                ) && !heads.contains(&header.hash())
-                {
-                    pack_witness(&mut records, &mut block, bytes);
+        let mut records = Packing::new(materialize);
+        let heads: BTreeSet<_> = self.declarations.values().map(|d| d.revision).collect();
+        for record in &self.legacy_records {
+            if compact && record.declaration.is_some_and(|id| !heads.contains(&id)) {
+                records.witness(&record.bytes);
+            } else {
+                records.flush();
+                records.plain(&record.bytes);
+            }
+        }
+        records.flush();
+        for history in self.rules.values() {
+            for record in history.records.values() {
+                if compact {
+                    records.witness(&record.bytes);
                 } else {
-                    flush_witnesses(&mut records, &mut block);
-                    records.push(bytes.clone());
+                    records.plain(&record.bytes);
                 }
             }
-            flush_witnesses(&mut records, &mut block);
-        } else {
-            records.extend_from_slice(&self.legacy_records);
         }
-
-        let virtual_start = records.len();
+        records.flush();
+        let virtual_start = (records.slots, records.bytes);
         let vn = &self.virtual_network;
         let mut heads: BTreeSet<_> = vn.pool.frontier.keys().copied().collect();
         heads.extend(
@@ -2876,34 +3277,41 @@ impl ServiceLedger {
         }
         for (&id, record) in &self.virtual_history {
             if compact && !heads.contains(&id) {
-                pack_witness(&mut records, &mut block, &record.bytes);
+                records.witness(&record.bytes);
             } else {
-                records.push(record.bytes.clone());
+                records.plain(&record.bytes);
             }
         }
-        flush_witnesses(&mut records, &mut block);
-        if records.len() > MAX_RECORDS - EMERGENCY_SLOTS && virtual_start < records.len() {
+        records.flush();
+        if records.slots > MAX_RECORDS - EMERGENCY_SLOTS && virtual_start.0 < records.slots {
             // A wide concurrent frontier can use most of the entry budget
             // by itself. Keep every head, packing rather than dropping it.
-            let mut packed = Vec::new();
+            let mut packed = Packing::new(materialize);
             for record in self.virtual_history.values() {
-                pack_witness(&mut packed, &mut block, &record.bytes);
+                packed.witness(&record.bytes);
             }
-            flush_witnesses(&mut packed, &mut block);
-            if virtual_start + packed.len() < records.len() {
-                records.truncate(virtual_start);
-                records.extend(packed);
+            packed.flush();
+            if virtual_start.0 + packed.slots < records.slots {
+                records.slots = virtual_start.0 + packed.slots;
+                records.bytes = virtual_start.1 + packed.bytes;
+                if let (Some(output), Some(tail)) = (&mut records.output, packed.output) {
+                    output.truncate(virtual_start.0);
+                    output.extend(tail);
+                }
             }
         }
-        self.records = records;
+        self.packed_cost = (records.slots, records.bytes);
+        if let Some(output) = records.output {
+            self.records = Arc::new(output);
+        }
     }
 
     fn history_fits(&self) -> bool {
-        self.records.len() <= MAX_RECORDS && self.history_bytes() <= MAX_HISTORY_BYTES
+        self.packed_cost.0 <= MAX_RECORDS && self.history_bytes() <= MAX_HISTORY_BYTES
     }
 
     fn history_bytes(&self) -> usize {
-        self.records.iter().map(Vec::len).sum()
+        self.packed_cost.1
     }
 
     fn legacy_tightens(&self, action: &ServiceAction, auth: &ManagementAuth) -> bool {
@@ -2921,42 +3329,52 @@ impl ServiceLedger {
                 .declarations
                 .get(&(*provider, *service))
                 .is_some_and(|d| d.enabled),
-            ServiceAction::SetRule {
-                provider,
-                service,
-                rule,
-                ..
-            } => {
-                let old = self.rule(*provider, *service).rule;
-                let allowed = |r: &ServiceRule| {
-                    r.allowed
-                        .difference(&r.denied)
-                        .filter(|peer| self.virtual_network.member(**peer))
-                        .copied()
-                        .collect::<BTreeSet<_>>()
-                };
-                let (before, after) = (allowed(&old), allowed(rule));
-                if !after.is_subset(&before) || (!old.guests && rule.guests) {
-                    return false;
-                }
-                let now = now();
-                let mut shrinks = before != after || (old.guests && !rule.guests);
-                for guest in self
-                    .guests
-                    .values()
-                    .filter(|g| g.status.provider == *provider && g.status.service == *service)
-                {
-                    let before = Self::live_under_rule(guest, auth, now, &old);
-                    let after = Self::live_under_rule(guest, auth, now, rule);
-                    if !before && after {
-                        return false;
-                    }
-                    shrinks |= before && !after;
-                }
-                shrinks
-            }
             _ => false,
         }
+    }
+
+    fn closes_rule_access(
+        &self,
+        (provider, service): RuleKey,
+        next: &RuleHistory,
+        auth: &ManagementAuth,
+    ) -> bool {
+        let Some(current) = self.rules.get(&(provider, service)) else {
+            return false;
+        };
+        let old = &*current.reduced;
+        let rule = &*next.reduced;
+        // A conflict may be resolved to its existing restrictive projection
+        // even at the reserve boundary. A redundant single-head edit cannot.
+        if current.heads.len() > next.heads.len() && old == rule {
+            return true;
+        }
+        let allowed = |r: &ServiceRule| {
+            r.allowed
+                .difference(&r.denied)
+                .filter(|peer| self.virtual_network.member(**peer))
+                .copied()
+                .collect::<BTreeSet<_>>()
+        };
+        let (before, after) = (allowed(old), allowed(rule));
+        if !after.is_subset(&before) || (!old.guests && rule.guests) {
+            return false;
+        }
+        let now = now();
+        let mut shrinks = before != after || (old.guests && !rule.guests);
+        for guest in self
+            .guests
+            .values()
+            .filter(|g| g.status.provider == provider && g.status.service == service)
+        {
+            let before = Self::live_under_rule(guest, auth, now, old);
+            let after = Self::live_under_rule(guest, auth, now, rule);
+            if !before && after {
+                return false;
+            }
+            shrinks |= before && !after;
+        }
+        shrinks
     }
 
     /// Keep a close operation encodable for every live object. A wide
@@ -2978,12 +3396,6 @@ impl ServiceLedger {
             if d.enabled {
                 reserve(0, 1);
             }
-        }
-        for (_, r) in self.rules.values() {
-            reserve(
-                0,
-                usize::from(r.guests) + r.allowed.difference(&r.denied).count(),
-            );
         }
         let vn = &self.virtual_network;
         let receipted: BTreeSet<_> = self
@@ -3020,13 +3432,21 @@ impl ServiceLedger {
                 }
             }
         }
+        for history in self.rules.values() {
+            let cost = history.closing_cost();
+            slots += cost.0;
+            bytes += cost.1;
+        }
         (slots, bytes)
     }
 
     fn budget_deficit(&self) -> (usize, usize) {
-        let (slots, bytes) = self.reserved_cost();
+        self.deficit_with(self.reserved_cost())
+    }
+
+    fn deficit_with(&self, (slots, bytes): (usize, usize)) -> (usize, usize) {
         (
-            (self.records.len() + slots).saturating_sub(MAX_RECORDS),
+            (self.packed_cost.0 + slots).saturating_sub(MAX_RECORDS),
             (self.history_bytes() + bytes).saturating_sub(MAX_HISTORY_BYTES),
         )
     }
@@ -3036,11 +3456,13 @@ impl ServiceLedger {
     }
 
     fn frontiers_encodable(&self) -> bool {
-        self.virtual_network
-            .virtual_rules
-            .values()
-            .chain(self.virtual_network.subnet_rules.values())
-            .all(|r| r.frontier.len() <= MAX_RECORDS)
+        self.rules.values().all(|h| h.heads.len() <= MAX_RECORDS)
+            && self
+                .virtual_network
+                .virtual_rules
+                .values()
+                .chain(self.virtual_network.subnet_rules.values())
+                .all(|r| r.frontier.len() <= MAX_RECORDS)
             && self
                 .virtual_network
                 .offers
@@ -3065,7 +3487,7 @@ impl ServiceLedger {
                 continue;
             }
             let e = &self.virtual_history.get(&id)?.header.extensions;
-            for parent in e.virtual_parents() {
+            for parent in e.parents() {
                 if base.virtual_history.contains_key(&parent) {
                     continue;
                 }
@@ -3128,7 +3550,7 @@ impl ServiceLedger {
                 let Some(offer) = vn.offers.get(offer_id) else {
                     return false;
                 };
-                let parents: Vec<_> = e.virtual_parents().collect();
+                let parents: Vec<_> = e.parents().collect();
                 let signed = full.virtual_network.approval_view(&parents);
                 if matches!(command, WithdrawSubnetOffer { .. }) {
                     offer.withdrawals.is_empty()
@@ -3185,7 +3607,7 @@ impl ServiceLedger {
         let Some(reg) = reg else {
             return false;
         };
-        let observed = full.virtual_network.ancestors(e.virtual_parents());
+        let observed = full.virtual_network.ancestors(e.parents());
         if reg.frontier.values().copied().flatten().max() != Some(VnRuleEffect::Allow) {
             return false;
         }
@@ -3231,11 +3653,10 @@ impl ServiceLedger {
         }
     }
 
-    fn spends_reserve(&self, previous: &Self) -> bool {
-        let bytes = self.history_bytes();
-        (self.records.len() > MAX_RECORDS - EMERGENCY_SLOTS
-            && (self.records.len() > previous.records.len() || bytes > previous.history_bytes()))
-            || (bytes > MAX_HISTORY_BYTES - EMERGENCY_BYTES && bytes > previous.history_bytes())
+    fn spends_reserve(&self, (slots, bytes): (usize, usize)) -> bool {
+        let (next_slots, next_bytes) = self.packed_cost;
+        (next_slots > MAX_RECORDS - EMERGENCY_SLOTS && (next_slots > slots || next_bytes > bytes))
+            || (next_bytes > MAX_HISTORY_BYTES - EMERGENCY_BYTES && next_bytes > bytes)
     }
 
     fn accept_virtual_network(
@@ -3281,7 +3702,7 @@ impl ServiceLedger {
             return Err(PolicyError::Rejected);
         }
 
-        let parents = e.virtual_parents().collect::<Vec<_>>();
+        let parents = e.parents().collect::<Vec<_>>();
         let vn = &mut self.virtual_network;
         for parent in &parents {
             if !vn.parents.contains_key(parent) {
@@ -3525,7 +3946,6 @@ impl ServiceLedger {
         let actor = header.verifying_key;
         let provider = match &e.command {
             ServiceAction::Declare { provider, .. }
-            | ServiceAction::SetRule { provider, .. }
             | ServiceAction::InviteGuest { provider, .. } => *provider,
             ServiceAction::BindGuest { invitation, .. }
             | ServiceAction::EndGuest { invitation } => {
@@ -3539,12 +3959,27 @@ impl ServiceLedger {
             }
             _ => unreachable!("virtual records use virtual authority"),
         };
+        Self::check_manager(auth, actor, provider, &e.management)
+    }
+
+    fn current_rule_authority(auth: &ManagementAuth, header: &Header<Extension>) -> bool {
+        let e = &header.extensions;
+        matches!(e.command, ServiceAction::SetRule { provider, .. }
+            if Self::check_manager(auth, header.verifying_key, provider, &e.management).is_ok())
+    }
+
+    fn check_manager(
+        auth: &ManagementAuth,
+        actor: VerifyingKey,
+        provider: VerifyingKey,
+        management: &[Hash],
+    ) -> Result<(), PolicyError> {
         if !auth.nodes().iter().any(|(id, _)| *id == provider) {
             return Err(PolicyError::Rejected);
         }
         let administrator = actor != provider;
         let origin = auth
-            .authorization_origin_at(actor, &e.management, administrator)
+            .authorization_origin_at(actor, management, administrator)
             .ok_or(PolicyError::Rejected)?;
         let valid = if administrator {
             auth.administrator_authorization_valid(origin, actor)
@@ -3572,10 +4007,13 @@ impl ServiceLedger {
     ) -> Result<(), PolicyError> {
         let e = &header.extensions;
         e.check_frontier()?;
-        if header.size() as usize > MAX_RECORD_BYTES + 40 * e.virtual_parents().count() {
+        if header.size() as usize > MAX_RECORD_BYTES + 40 * e.parents().count() {
             return Err(PolicyError::History);
         }
-        if !e.command.is_virtual_network() && e.virtual_parents().next().is_some() {
+        if !e.command.is_virtual_network()
+            && !matches!(e.command, ServiceAction::SetRule { .. })
+            && e.parents().next().is_some()
+        {
             return Err(PolicyError::Rejected);
         }
         if !(e.version == 1
@@ -3607,9 +4045,7 @@ impl ServiceLedger {
             .nodes_at(&e.management)
             .map_err(|_| PolicyError::History)?;
         let predecessor = match &e.command {
-            ServiceAction::Declare { previous, .. } | ServiceAction::SetRule { previous, .. } => {
-                *previous
-            }
+            ServiceAction::Declare { previous, .. } => *previous,
             ServiceAction::BindGuest { invitation, .. } => Some(*invitation),
             ServiceAction::EndGuest { invitation } => Some(
                 self.guests
@@ -3648,9 +4084,9 @@ impl ServiceLedger {
                     let slot = self
                         .legacy_records
                         .iter_mut()
-                        .find(|record| Hash::digest(record) == existing_end)
+                        .find(|record| Hash::digest(&*record.bytes) == existing_end)
                         .ok_or(PolicyError::History)?;
-                    *slot = bytes.to_vec();
+                    *slot = LegacyRecord::new(bytes, header);
                     self.ids.remove(&existing_end);
                     self.management.remove(&existing_end);
                     self.ids.insert(id);
@@ -3665,7 +4101,7 @@ impl ServiceLedger {
             entry.revision = id;
             self.ids.insert(id);
             self.management.insert(id, e.management.clone());
-            self.legacy_records.push(bytes.to_vec());
+            self.legacy_records.push(LegacyRecord::new(bytes, header));
             return Ok(());
         }
         match &e.command {
@@ -3693,20 +4129,6 @@ impl ServiceLedger {
                         enabled: *enabled,
                     },
                 );
-            }
-            ServiceAction::SetRule {
-                provider,
-                service,
-                previous,
-                rule,
-            } => {
-                if !manager(*provider) || rule.denied.len() + rule.allowed.len() > 256 {
-                    return Err(PolicyError::Rejected);
-                }
-                if self.rule(*provider, *service).revision != *previous {
-                    return Err(PolicyError::StaleRevision);
-                }
-                self.rules.insert((*provider, *service), (id, rule.clone()));
             }
             ServiceAction::InviteGuest {
                 provider,
@@ -3770,7 +4192,7 @@ impl ServiceLedger {
         }
         self.ids.insert(id);
         self.management.insert(id, e.management.clone());
-        self.legacy_records.push(bytes.to_vec());
+        self.legacy_records.push(LegacyRecord::new(bytes, header));
         Ok(())
     }
     pub fn redeem(
@@ -3787,11 +4209,10 @@ impl ServiceLedger {
             || match entry.status.guest {
                 Some(bound) => bound != guest,
                 None => {
-                    self.rule(entry.status.provider, entry.status.service)
-                        .rule
-                        .denied
-                        .contains(&guest)
-                        || auth.nodes().iter().any(|(id, _)| *id == guest)
+                    self.rules
+                        .get(&(entry.status.provider, entry.status.service))
+                        .is_none_or(|h| h.reduced.denied.contains(&guest))
+                        || auth.target_access(guest).is_some()
                         || auth.known_removed(guest)
                 }
             }
@@ -3801,13 +4222,13 @@ impl ServiceLedger {
         Ok(entry.status.guest.is_none())
     }
     fn invitation_live(&self, entry: &Guest, auth: &ManagementAuth, now: u64) -> bool {
-        let rule = self.rule(entry.status.provider, entry.status.service).rule;
-        Self::live_under_rule(entry, auth, now, &rule)
+        self.rules
+            .get(&(entry.status.provider, entry.status.service))
+            .is_some_and(|history| Self::live_under_rule(entry, auth, now, &history.reduced))
     }
 
     fn live_under_rule(entry: &Guest, auth: &ManagementAuth, now: u64, rule: &ServiceRule) -> bool {
         let s = &entry.status;
-        let nodes = auth.nodes();
         // Losing the issuing role or membership invalidates its old invitations.
         let issuer_live = if s.issuer == s.provider {
             auth.membership_authorization_valid(entry.authority, s.issuer)
@@ -3817,12 +4238,12 @@ impl ServiceLedger {
         !s.ended
             && now < s.expires
             && issuer_live
-            && nodes.iter().any(|(id, _)| *id == s.provider)
+            && auth.target_access(s.provider).is_some()
             && rule.guests
             && s.guest.is_none_or(|guest| {
                 // Removing a member cannot bring an old guest grant back to life.
                 !rule.denied.contains(&guest)
-                    && !nodes.iter().any(|(id, _)| *id == guest)
+                    && auth.target_access(guest).is_none()
                     && !auth.known_removed(guest)
             })
     }
@@ -3849,12 +4270,13 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         now: u64,
     ) -> bool {
-        let nodes = auth.nodes();
-        if !nodes.iter().any(|(id, _)| *id == provider) {
+        if auth.target_access(provider).is_none() {
             return false;
         }
-        if nodes.iter().any(|(id, _)| *id == peer) {
-            self.rule(provider, service).rule.allows_member(peer)
+        if auth.target_access(peer).is_some() {
+            self.rules
+                .get(&(provider, service))
+                .is_some_and(|h| h.reduced.allows_member(peer))
         } else {
             self.guest_access(provider, service, peer, auth, now)
         }
@@ -4153,6 +4575,8 @@ mod tests {
             true,
             false,
         );
+        assert_eq!(access.ledger.next_guest_expiry(expires - 1), Some(expires));
+        assert_eq!(access.ledger.next_guest_expiry(expires), None);
         let expired = access.local_guest_status_at(&inv_b, expires).unwrap();
         assert_eq!(expired.phase, GuestPhase::Expired);
         assert_eq!(expired.to_json()["stage"], "GuestExpired");
@@ -4269,7 +4693,7 @@ mod virtual_network_tests {
             &self,
             actor: &SigningKey,
             command: ServiceAction,
-            vn_dependencies: Vec<Hash>,
+            dependencies: Vec<Hash>,
         ) -> Vec<u8> {
             Header::builder()
                 .build(
@@ -4280,8 +4704,8 @@ mod virtual_network_tests {
                         nonce: rand::random(),
                         management: self.auth.tips(),
                         command,
-                        vn_dependencies,
-                        vn_dependency_chunks: None,
+                        dependencies,
+                        dependency_chunks: None,
                     },
                 )
                 .encode()
@@ -4980,8 +5404,8 @@ mod virtual_network_tests {
                     nonce: [0; 16],
                     management: vec![network.anchor.genesis],
                     command: network.l1(Some(VnRuleEffect::Allow)),
-                    vn_dependencies: Vec::new(),
-                    vn_dependency_chunks: None,
+                    dependencies: Vec::new(),
+                    dependency_chunks: None,
                 },
             )
             .encode();
@@ -5077,8 +5501,8 @@ mod virtual_network_tests {
                         selector: VirtualIpSelector::default(),
                         effect: Some(VnRuleEffect::Allow),
                     },
-                    vn_dependencies: vec![old_id],
-                    vn_dependency_chunks: None,
+                    dependencies: vec![old_id],
+                    dependency_chunks: None,
                 },
             )
             .encode();
@@ -5207,6 +5631,35 @@ mod virtual_network_tests {
                 .merge(network.anchor, &network.auth, &[record]),
             Err(PolicyError::Rejected)
         ));
+    }
+
+    #[test]
+    fn trial_packing_matches_exact_witness_bytes_without_materializing() {
+        let mut expected = Vec::new();
+        let mut block = Vec::new();
+        let mut cost = Packing::new(false);
+        let mut actual = Packing::new(true);
+        for n in [
+            11,
+            4096,
+            MAX_RECORD_BYTES - 1,
+            500,
+            23,
+            MAX_RECORD_BYTES,
+            100,
+        ] {
+            let record = vec![1; n];
+            pack_witness(&mut expected, &mut block, &record);
+            cost.witness(&record);
+            actual.witness(&record);
+        }
+        flush_witnesses(&mut expected, &mut block);
+        cost.flush();
+        actual.flush();
+        assert_eq!(cost.slots, expected.len());
+        assert_eq!(cost.bytes, expected.iter().map(Vec::len).sum::<usize>());
+        assert_eq!(actual.output.unwrap(), expected);
+        assert!(cost.output.is_none() && cost.block.capacity() == 0);
     }
 
     #[test]
@@ -5519,17 +5972,17 @@ mod virtual_network_tests {
                 )
                 .unwrap();
             let ext = Header::<Extension>::decode(&deny).unwrap().extensions;
-            assert_eq!(ext.virtual_parents().count(), count);
-            assert_eq!(ext.vn_dependency_chunks.is_some(), count > 512);
-            if let Some(chunks) = &ext.vn_dependency_chunks {
+            assert_eq!(ext.parents().count(), count);
+            assert_eq!(ext.dependency_chunks.is_some(), count > 512);
+            if let Some(chunks) = &ext.dependency_chunks {
                 let mut malformed = ext.clone();
                 let mut duplicate = chunks.clone();
                 duplicate[1][0] = duplicate[0][255];
-                malformed.vn_dependency_chunks = Some(duplicate);
+                malformed.dependency_chunks = Some(duplicate);
                 assert!(malformed.check_frontier().is_err());
                 let mut short = chunks.clone();
                 short[0].pop();
-                malformed.vn_dependency_chunks = Some(short);
+                malformed.dependency_chunks = Some(short);
                 assert!(malformed.check_frontier().is_err());
             }
             let closed = ledger.merge(n.anchor, &n.auth, &[deny]).unwrap();
@@ -5711,6 +6164,54 @@ mod virtual_network_tests {
         ]);
         let base = ServiceLedger::replay(n.anchor, &n.auth, &history).unwrap();
         assert_eq!(base.records().len(), MAX_RECORDS - EMERGENCY_SLOTS);
+        // Cross the reserve boundary with an actual conflicting ACL. The
+        // original guest grant and its concurrent denial must both survive.
+        let deny = n.raw(
+            &n.admin,
+            ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule::default(),
+            },
+        );
+        let (fork, error) = base.reconcile(n.anchor, &n.auth, &[deny, end(live_id)]);
+        assert!(error.is_none());
+        assert!(fork.guests[&live_id].status.ended);
+        let status = fork.rule(provider, Service::Files);
+        assert!(!status.rule.guests);
+        assert_ne!(
+            status.revision,
+            base.rule(provider, Service::Files).revision
+        );
+        let copy = ServiceLedger::replay(n.anchor, &n.auth, fork.records()).unwrap();
+        assert_eq!(
+            copy.rule(provider, Service::Files).revision,
+            status.revision
+        );
+        assert!(!copy.rule(provider, Service::Files).rule.guests);
+        let resolution = copy
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: status.revision,
+                    rule: status.rule,
+                },
+            )
+            .unwrap();
+        let resolved = copy
+            .merge(n.anchor, &n.auth, std::slice::from_ref(&resolution))
+            .unwrap();
+        assert_eq!(
+            resolved.rule(provider, Service::Files).revision,
+            Some(Hash::digest(resolution))
+        );
+        assert!(!resolved.rule(provider, Service::Files).rule.guests);
+
         let new_parent = n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow)));
         let new_id = Hash::digest(&new_parent);
         let unauthorized =
@@ -6018,8 +6519,8 @@ mod virtual_network_tests {
                     nonce: [4; 16],
                     management: network.auth.tips(),
                     command,
-                    vn_dependencies: Vec::new(),
-                    vn_dependency_chunks: None,
+                    dependencies: Vec::new(),
+                    dependency_chunks: None,
                 },
             )
             .encode();

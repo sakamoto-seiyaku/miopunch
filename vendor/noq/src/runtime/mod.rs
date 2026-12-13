@@ -113,6 +113,22 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
         self.poll_recv(cx, bufs, meta)
     }
 
+    /// Receive a mixed batch. For each returned slot, either put exactly
+    /// `meta[i].len` bytes in `owned[i]` or fill the corresponding scratch
+    /// iovec. The endpoint supplies empty owned slots. Return metadata and
+    /// socket identity for both forms, including GRO stride. Only transfer
+    /// ownership on Ready(Ok(n)), for slots below n.
+    fn poll_recv_with_owned(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        sockets: &mut [Option<crate::LocalSocketId>],
+        _owned: &mut [Option<bytes::BytesMut>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_recv_with_sockets(cx, bufs, meta, sockets)
+    }
+
     /// Look up the local IP address and port used by this socket
     fn local_addr(&self) -> io::Result<SocketAddr>;
 

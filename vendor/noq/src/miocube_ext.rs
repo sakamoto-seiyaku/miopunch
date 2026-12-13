@@ -21,7 +21,7 @@ use crate::{
     ClientConfig, ClosedStream, ConnectError, Connecting, Connection, ConnectionError, Dir,
     Duration, Endpoint, FourTuple, Instant, OpenBi, OpenPath, PathId, PathStatus, SendStream,
     Stopped, StreamId, UdpSender, VarInt, WeakConnectionHandle,
-    connection::{ConnectionRef, normalize_network_path},
+    connection::{ConnectionRef, OpenMode, normalize_network_path},
     send_stream::send_stream_stopped,
     udp_transmit,
 };
@@ -122,12 +122,10 @@ impl Connection {
         action()
     }
 
-    /// Opt this connection into one extra bidirectional control credit.
+    /// Reserve bidirectional credit for maintenance and pairing or path repair.
     /// Both shared-session peers enable this before delivering application streams.
-    /// Nonzero configured and later bidi limits count application streams plus
-    /// this one control credit; zero retains its original disabling behavior.
-    /// Application streams use `open_bi_with_control_reserve`; bounded internal
-    /// control exchanges use ordinary `open_bi`.
+    /// Initial and subsequent limits follow [`Self::set_max_concurrent_bi_streams`].
+    /// Repeated calls do not add more credit.
     #[doc(hidden)]
     pub fn enable_bi_control_reserve(&self) {
         self.0
@@ -136,11 +134,28 @@ impl Connection {
             .enable_bi_control_reserve();
     }
 
-    /// Open an application stream without consuming the installed control credit.
-    /// Its credit check and allocation share the original connection lock.
+    /// Leave room for both lease maintenance and pairing on a member session.
     #[doc(hidden)]
-    pub fn open_bi_with_control_reserve(&self) -> OpenBi<'_> {
-        OpenBi::new(&self.0, true)
+    pub fn open_member_business(&self) -> OpenBi<'_> {
+        OpenBi::new(&self.0, OpenMode::Ordinary)
+    }
+
+    /// A one-stream business leaves the same control slots as ordinary member opens.
+    #[doc(hidden)]
+    pub fn open_single_business(&self) -> OpenBi<'_> {
+        OpenBi::new(&self.0, OpenMode::SingleBusiness)
+    }
+
+    /// Allocate a data carrier that will need a separate control stream.
+    #[doc(hidden)]
+    pub fn open_paired_data(&self) -> OpenBi<'_> {
+        OpenBi::new(&self.0, OpenMode::PairedData)
+    }
+
+    /// Lease maintenance may use the penultimate credit but not the pairing slot.
+    #[doc(hidden)]
+    pub fn open_member_maintenance(&self) -> OpenBi<'_> {
+        OpenBi::new(&self.0, OpenMode::Maintenance)
     }
 
     /// Open a tentative path while leaving one more usable path ID and remote
@@ -562,6 +577,11 @@ pub struct StreamControl {
 }
 
 impl StreamControl {
+    /// Snapshot [`SendStream::delivery_progress`] even while a write is pending.
+    pub fn delivery_progress(&self) -> Option<(u64, u64, u64)> {
+        crate::send_stream::delivery_progress(&self.conn, self.stream, self.is_0rtt)
+    }
+
     /// Configured outgoing transport-buffer capacity, in bytes.
     pub fn send_window(&self) -> u64 {
         self.conn

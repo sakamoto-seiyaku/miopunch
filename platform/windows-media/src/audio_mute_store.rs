@@ -12,6 +12,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -177,12 +178,19 @@ enum SpeakerState {
     CleanupPending,
 }
 
+struct AcquisitionRetry {
+    device_id: String,
+    delay: Duration,
+    deadline: Instant,
+}
+
 /// Pure, crash-safe host auto-mute controller.
 pub struct HostAudioMuteController<B: MuteEndpointBackend> {
     backend: B,
     store: AudioMuteRestoreStore,
     state: SpeakerState,
     user_overridden: bool,
+    retry: Option<AcquisitionRetry>,
 }
 
 impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
@@ -192,6 +200,7 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
             store,
             state: SpeakerState::Unchecked,
             user_overridden: false,
+            retry: None,
         }
     }
 
@@ -249,8 +258,23 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
     /// Recompute the target every tick, including after a failed apply. A
     /// rolled-back mute leaves no ownership, not a request to restore.
     pub fn reconcile(&mut self, session: SpeakerSession) -> Result<MuteAction, AudioMuteError> {
+        self.reconcile_at(session, Instant::now())
+    }
+
+    /// The next failed-acquisition retry. Restoration and override observation
+    /// must still run on their own schedules and on binding/intent changes.
+    pub fn acquisition_retry_at(&self) -> Option<Instant> {
+        self.retry.as_ref().map(|retry| retry.deadline)
+    }
+
+    fn reconcile_at(
+        &mut self,
+        session: SpeakerSession,
+        now: Instant,
+    ) -> Result<MuteAction, AudioMuteError> {
         let target = match session {
             SpeakerSession::Disconnected => {
+                self.retry = None;
                 self.user_overridden = false;
                 return self.release();
             }
@@ -269,6 +293,9 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
             SpeakerSession::Viewing { .. } => None,
         };
 
+        if self.retry.as_ref().map(|retry| &retry.device_id) != target.as_ref() {
+            self.retry = None;
+        }
         let mut previous = None;
         // Observe the previous endpoint before a toggle, downgrade or switch
         // can discard the evidence of a local unmute.
@@ -299,10 +326,30 @@ impl<B: MuteEndpointBackend> HostAudioMuteController<B> {
 
         // Never acquire the new endpoint until the old record is retired.
         let released = self.release()?;
-        match target {
-            Some(id) => self.mute_new_device(id, previous),
-            None => Ok(released),
+        let Some(id) = target else {
+            return Ok(released);
+        };
+        if self
+            .retry
+            .as_ref()
+            .is_some_and(|retry| now < retry.deadline)
+        {
+            return Ok(released);
         }
+        let result = self.mute_new_device(id.clone(), previous);
+        if result.is_err() {
+            let delay = self.retry.as_ref().map_or(Duration::from_secs(1), |retry| {
+                (retry.delay * 2).min(Duration::from_secs(30))
+            });
+            self.retry = Some(AcquisitionRetry {
+                device_id: id,
+                delay,
+                deadline: now.max(Instant::now()) + delay,
+            });
+        } else {
+            self.retry = None;
+        }
+        result
     }
 
     /// Record a manual unmute reported by an endpoint volume notification.
@@ -983,8 +1030,14 @@ mod tests {
         assert_eq!(store.load().unwrap(), None);
 
         // Only the endpoint failure clears. Capture and preference never change.
+        let retry = ctrl.acquisition_retry_at().unwrap();
         mock.0.borrow_mut().fail_set_muted_for = None;
-        ctrl.reconcile(mock.process(true)).unwrap();
+        ctrl.reconcile_at(mock.process(true), retry - Duration::from_millis(1))
+            .unwrap();
+        assert!(!mock.is_endpoint_muted("spk-1"));
+        assert_eq!(store.load().unwrap(), None);
+        ctrl.reconcile_at(mock.process(true), retry).unwrap();
+        assert_eq!(ctrl.acquisition_retry_at(), None);
         assert!(mock.is_endpoint_muted("spk-1"));
         assert_eq!(ctrl.active_device_id(), Some("spk-1"));
         assert_eq!(
@@ -1000,6 +1053,40 @@ mod tests {
         assert_eq!(store.load().unwrap(), None);
         drop(ctrl);
         assert_eq!(mock.log(), ["mute spk-1", "unmute spk-1"]);
+    }
+
+    #[test]
+    fn acquisition_backoff_caps_and_resets_on_preference_or_endpoint_change() {
+        let mock = MockMuteBackend::with_endpoints(Some("a"), &[("a", false), ("b", false)]);
+        let mut ctrl = HostAudioMuteController::new(mock.clone(), temp_store("backoff"));
+        mock.0.borrow_mut().fail_set_muted_for = Some("a".into());
+        let mut now = Instant::now() + Duration::from_secs(60);
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            assert!(ctrl.reconcile_at(mock.process(true), now).is_err());
+            let next = now + Duration::from_secs(seconds);
+            assert_eq!(ctrl.acquisition_retry_at(), Some(next));
+            for tick in 1..5 * seconds {
+                let at = now + Duration::from_millis(200 * tick);
+                assert_eq!(
+                    ctrl.reconcile_at(mock.process(true), at).unwrap(),
+                    MuteAction::Idle
+                );
+            }
+            now = next;
+        }
+        now -= Duration::from_secs(1);
+        ctrl.reconcile_at(mock.process(false), now).unwrap();
+        assert!(ctrl.reconcile_at(mock.process(true), now).is_err());
+        assert_eq!(
+            ctrl.acquisition_retry_at(),
+            Some(now + Duration::from_secs(1))
+        );
+        mock.set_default(Some("b"));
+        ctrl.reconcile_at(mock.process(true), now).unwrap();
+        assert_eq!(ctrl.active_device_id(), Some("b"));
+        ctrl.reconcile_at(SpeakerSession::Disconnected, now)
+            .unwrap();
+        assert!(!mock.is_endpoint_muted("b"));
     }
 
     #[test]

@@ -36,6 +36,13 @@ pub use persistence::{
 };
 
 pub const FILE_ALPN: &[u8] = b"miocube/file/1";
+/// Largest exact read/write accepted by the platform storage adapter.
+/// Raw streams are byte streams; this does not change framed record limits.
+pub const STORAGE_CHUNK_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    64 * 1024
+} else {
+    FILE_BODY_CHUNK_BYTES
+};
 pub const ACTIVE_TASKS: usize = 4;
 pub const TASK_HISTORY: usize = 64;
 pub const MAX_TREE_ENTRIES: u64 = 65_536;
@@ -177,8 +184,21 @@ pub fn saved_names(
     limit: usize,
     units: NameUnits,
 ) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(name.to_owned()).chain(
-        (2..=u64::MAX).map_while(move |sequence| collision_name(name, sequence, limit, units)),
+    saved_names_from(name, limit, units, 1)
+}
+
+/// Skip only a prefix known occupied in the current directory generation.
+/// Invalidate that knowledge on deletion or external change; still reserve
+/// each candidate exclusively. Sequence 1 denotes the original basename.
+pub fn saved_names_from(
+    name: &str,
+    limit: usize,
+    units: NameUnits,
+    first: u64,
+) -> impl Iterator<Item = String> + '_ {
+    (first <= 1).then(|| name.to_owned()).into_iter().chain(
+        (first.max(2)..=u64::MAX)
+            .map_while(move |sequence| collision_name(name, sequence, limit, units)),
     )
 }
 
@@ -272,6 +292,7 @@ pub enum ReceiveCleanup {
     #[default]
     Untracked,
     Clearing,
+    Publishing,
     Cleared,
 }
 
@@ -504,7 +525,7 @@ impl FileRequest {
             Self::FollowUp(FileFollowUp::Resume { offer }) => {
                 let access = facts.and_then(|cleanup| match cleanup {
                     ReceiveCleanup::Cleared => Err(FileError::RestartRequired),
-                    ReceiveCleanup::Clearing => Err(FileError::Busy),
+                    ReceiveCleanup::Clearing | ReceiveCleanup::Publishing => Err(FileError::Busy),
                     ReceiveCleanup::Untracked => Ok(()),
                 });
                 (offer, ReceiveMode::Retained, access)
@@ -513,7 +534,9 @@ impl FileRequest {
                 let outcome = match facts {
                     Err(_) => ReceiveResult::Unknown,
                     Ok(ReceiveCleanup::Cleared) => ReceiveResult::RestartRequired,
-                    Ok(ReceiveCleanup::Clearing) => ReceiveResult::Pending,
+                    Ok(ReceiveCleanup::Clearing | ReceiveCleanup::Publishing) => {
+                        ReceiveResult::Pending
+                    }
                     Ok(ReceiveCleanup::Untracked) => tasks.receive_result(offer, peer, guest_grant),
                 };
                 let _ = stream.write_control(&outcome).await;
@@ -584,7 +607,7 @@ pub async fn source_hash(source: &mut impl FileSource, size: u64) -> Result<Sha2
     let mut hash = Sha256::new();
     let mut offset = 0;
     loop {
-        let length = (size - offset).min(FILE_BODY_CHUNK_BYTES as u64) as usize;
+        let length = (size - offset).min(STORAGE_CHUNK_BYTES as u64) as usize;
         let bytes = source.read_at(offset, length).await?;
         if bytes.len() != length {
             return Err(FileError::SourceFailed);
@@ -655,6 +678,11 @@ pub fn update_tree_digest(hash: &mut Sha256, entry: &TreeEntry) {
 }
 
 pub trait FileSink {
+    /// Namespace publication is irreversible. Only the original journal
+    /// intent can settle this task if durability or receipt persistence fails.
+    fn publication_committed(&self) -> bool {
+        false
+    }
     fn begin_entry(&mut self, _entry: &TreeEntry) -> Result<(), FileError> {
         Err(FileError::UnsupportedDirectory)
     }
@@ -713,7 +741,7 @@ pub struct PartialFile<S> {
 }
 
 struct DurableReceive {
-    stored: Option<(u64, u64)>,
+    stored: Option<ReceiveCheckpoint>,
     last_write: Instant,
     verified_on_open: bool,
 }
@@ -815,9 +843,9 @@ impl<S: FileSink> PartialFile<S> {
         // The first chunk of each file is recoverable immediately. After
         // that, coalesce durable writes while the same file makes progress.
         if !force
-            && saved.stored.is_some_and(|(offset, file_offset)| {
-                file_offset > 0
-                    && self.offset - offset < 1024 * 1024
+            && saved.stored.as_ref().is_some_and(|previous| {
+                previous.file_offset() > 0
+                    && self.offset - previous.offset < 1024 * 1024
                     && saved.last_write.elapsed() < Duration::from_secs(1)
             })
         {
@@ -825,9 +853,8 @@ impl<S: FileSink> PartialFile<S> {
         }
         let checkpoint = self.checkpoint_record(tasks)?;
         self.sink.persist(&checkpoint).await?;
-        let position = (self.offset, self.sink_offset());
         let saved = self.durable.as_mut().expect("durable partial");
-        saved.stored = Some(position);
+        saved.stored = Some(checkpoint);
         saved.last_write = Instant::now();
         Ok(())
     }
@@ -1280,11 +1307,22 @@ pub async fn transfer_file(
     source: &mut impl FileSource,
     progress: &mut impl UploadObserver,
 ) -> Result<FileReceipt, SendError> {
-    let mut offset = match stream
+    let reply = stream
         .read_control::<Reply>()
         .await
-        .map_err(SendError::wire)?
-    {
+        .map_err(SendError::wire)?;
+    transfer_after_preparation(stream, offer, source, progress, reply).await
+}
+
+/// Continue after FileStream::read_preparation on a negotiated resume.
+pub async fn transfer_after_preparation(
+    stream: &mut FileStream,
+    offer: &FileOffer,
+    source: &mut impl FileSource,
+    progress: &mut impl UploadObserver,
+    reply: Reply,
+) -> Result<FileReceipt, SendError> {
+    let mut offset = match reply {
         Reply::Ready { offset } if offset <= offer.size => offset,
         Reply::Failed { reason } => {
             let _ = stream.finish();
@@ -1299,7 +1337,7 @@ pub async fn transfer_file(
     let resumed = offset;
     progress.ready(offset).await?;
     let chunk_limit = match stream.body_mode() {
-        BodyMode::RawStream => FILE_BODY_CHUNK_BYTES,
+        BodyMode::RawStream => STORAGE_CHUNK_BYTES,
         BodyMode::Framed => CHUNK_BYTES,
     };
     while offset < offer.size {
@@ -1456,7 +1494,6 @@ pub async fn run_receive<S: FileSink>(
             Err(reason) => result = Err(reason),
         }
     }
-    let published = result.is_ok() && partial.receipt.is_some();
     if let Ok(receipt) = &result
         && partial.durable.is_some()
     {
@@ -1466,7 +1503,25 @@ pub async fn run_receive<S: FileSink>(
         };
         if let Err(reason) = persisted {
             tracing::warn!(?reason, "file receipt persistence failed after publication");
+            if partial.sink.publication_committed() {
+                partial.receipt = None;
+                result = Err(reason);
+            }
         }
+    }
+    if result.is_err() && partial.sink.publication_committed() {
+        // Do not send a terminal failure or replace Publishing with a
+        // checkpoint for a staging name that no longer belongs to us.
+        tasks.update(&id, |status| {
+            status.state = FileState::Paused;
+            status.error = Some(FileError::SaveFailed);
+            status.local_path = None;
+        });
+        connection.abort(
+            stop_code(FileError::Interrupted),
+            b"file publication pending",
+        );
+        return Err(FileError::Paused);
     }
     let pause = result == Err(FileError::Interrupted)
         && (cancel.is_cancelled()
@@ -1496,9 +1551,7 @@ pub async fn run_receive<S: FileSink>(
         }
         result = Err(FileError::SaveFailed);
     }
-    if let Err(reason) = result
-        && !published
-    {
+    if let Err(reason) = result {
         if reason == FileError::Cancelled {
             tasks.update(&id, |status| status.state = FileState::Cancelling);
         }
@@ -1566,6 +1619,11 @@ pub async fn discard_partial<S: FileSink>(
     tasks: &FileTasks,
     reason: FileError,
 ) {
+    // A concurrent cancellation can have retained a reference while the
+    // receive owner was publishing. It cannot turn a pending intent into Failed.
+    if partial.receipt.is_none() && partial.sink.publication_committed() {
+        return;
+    }
     let id = partial.offer.id.clone();
     let result = if let Some(receipt) = &partial.receipt {
         Ok(receipt.clone())
@@ -1682,8 +1740,12 @@ async fn save_file<S: FileSink>(
     let saved_name = if let Some(tasks) = tasks
         && partial.durable.is_some()
     {
-        partial.persist_progress(Some(tasks), true).await?;
         let checkpoint = partial.checkpoint_record(tasks)?;
+        // Only coalesce the last progress fence, never the initial intent,
+        // interruption, tree transitions, publication or durable receipt.
+        if partial.durable.as_ref().and_then(|d| d.stored.as_ref()) != Some(&checkpoint) {
+            partial.persist_progress(Some(tasks), true).await?;
+        }
         partial.sink.save_checkpoint(&checkpoint).await?
     } else {
         partial.sink.save().await?
@@ -1713,8 +1775,8 @@ async fn receive_plain<S: FileSink>(
     match stream.body_mode() {
         BodyMode::RawStream => {
             while partial.offset < partial.offer.size {
-                let remaining = (partial.offer.size - partial.offset)
-                    .min(FILE_BODY_CHUNK_BYTES as u64) as usize;
+                let remaining =
+                    (partial.offer.size - partial.offset).min(STORAGE_CHUNK_BYTES as u64) as usize;
                 let bytes = stream.read_body_chunk(remaining).await.map_err(wire)?;
                 if bytes.is_empty() {
                     return Err(FileError::Interrupted);
@@ -1793,7 +1855,7 @@ async fn receive_tree<S: FileSink>(
         .await
         .map_err(wire)?;
     let chunk_limit = match stream.body_mode() {
-        BodyMode::RawStream => FILE_BODY_CHUNK_BYTES,
+        BodyMode::RawStream => STORAGE_CHUNK_BYTES,
         BodyMode::Framed => CHUNK_BYTES,
     };
     while partial.next_entry <= count {
@@ -2121,8 +2183,34 @@ pub enum TestReply {
 }
 
 #[derive(Default)]
+struct TaskSignals {
+    changes: tokio::sync::watch::Sender<u64>,
+    receipts: tokio::sync::watch::Sender<u64>,
+}
+
+impl TaskSignals {
+    fn publish(&self) {
+        self.changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
+    fn settled(&self, status: &FileTaskStatus) {
+        self.publish();
+        if status.direction == "receive"
+            && !status.directory
+            && status.state == FileState::Complete
+            && status.receipt.is_some()
+        {
+            self.receipts
+                .send_modify(|value| *value = value.wrapping_add(1));
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct FileTasks(
     Mutex<VecDeque<Entry>>,
+    TaskSignals,
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     Mutex<Option<(String, TestReply)>>,
@@ -2195,6 +2283,7 @@ impl ReceiveReservation<'_> {
                         entry.status.state = previous;
                     }
                     entry.receive_owner = false;
+                    self.tasks.1.publish();
                     self.released = true;
                     return Err(Reply::Failed { reason });
                 }
@@ -2203,6 +2292,7 @@ impl ReceiveReservation<'_> {
                 entry.status.state = FileState::Preparing;
                 entry.touched = Instant::now();
                 self.preparation_started = true;
+                self.tasks.1.publish();
                 drop(entries);
                 return Ok(self);
             }
@@ -2255,6 +2345,7 @@ impl Drop for ReceiveReservation<'_> {
             return;
         };
         entry.receive_owner = false;
+        self.tasks.1.publish();
         // These states have not handed a retained partial to the resume path.
         // Platform preparation errors call fail only after storage cleanup.
         if !self.preparation_started
@@ -2293,6 +2384,7 @@ impl TaskRemoval<'_> {
             .lock()
             .unwrap()
             .retain(|entry| entry.status.id != self.id);
+        self.tasks.1.publish();
     }
 }
 
@@ -2307,11 +2399,88 @@ impl Drop for TaskRemoval<'_> {
             .find(|entry| entry.status.id == self.id)
         {
             entry.removing = false;
+            self.tasks.1.publish();
         }
     }
 }
 
 impl FileTasks {
+    /// Capture before the initial snapshot; wait for changes using that revision.
+    /// This observes task mutations, not independent path telemetry.
+    pub fn revision(&self) -> u64 {
+        *self.1.changes.borrow()
+    }
+
+    pub async fn changed_since(&self, revision: u64) -> u64 {
+        let mut changes = self.1.changes.subscribe();
+        let value = changes
+            .wait_for(|&v| v != revision)
+            .await
+            .expect("live task owner");
+        *value
+    }
+
+    pub fn receipt_revision(&self) -> u64 {
+        *self.1.receipts.borrow()
+    }
+
+    pub async fn receipt_changed_since(&self, revision: u64) -> u64 {
+        let mut changes = self.1.receipts.subscribe();
+        let value = changes
+            .wait_for(|&v| v != revision)
+            .await
+            .expect("live task owner");
+        *value
+    }
+
+    pub fn received_files(&self) -> Vec<FileTaskStatus> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.status.direction == "receive"
+                    && !e.status.directory
+                    && e.status.state == FileState::Complete
+                    && e.status.receipt.is_some()
+            })
+            .map(|e| e.status.clone())
+            .collect()
+    }
+
+    /// Active identities and grant bindings without path/status projection.
+    pub fn active_tasks(&self) -> Vec<(String, String, String, Option<Hash>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.status.state.active())
+            .map(|e| {
+                (
+                    e.status.id.clone(),
+                    e.status.direction.clone(),
+                    e.status.peer.clone(),
+                    e.guest_grant,
+                )
+            })
+            .collect()
+    }
+
+    /// Excludes paused durable items. Recheck expired(id) before cleanup.
+    pub fn interrupted_deadlines(&self) -> Vec<(String, Instant)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                !e.receive_owner
+                    && e.status.direction == "receive"
+                    && e.status.state == FileState::Interrupted
+            })
+            .map(|e| (e.status.id.clone(), e.touched + Duration::from_secs(60)))
+            .collect()
+    }
+
     pub fn begin_removal(
         &self,
         id: &str,
@@ -2360,6 +2529,7 @@ impl FileTasks {
             return Err(FileError::Busy);
         }
         entry.removing = true;
+        self.1.publish();
         Ok(TaskRemoval {
             tasks: self,
             id: id.to_owned(),
@@ -2421,6 +2591,7 @@ impl FileTasks {
             .find(|entry| entry.status.id == id)
         {
             entry.guest_grant = grant;
+            self.1.publish();
         }
     }
 
@@ -2504,6 +2675,7 @@ impl FileTasks {
             {
                 entry.retained_send = true;
                 entry.status.can_check_saved = durable && commit_possible;
+                self.1.publish();
             }
             let checkpoint = durable
                 .then(|| self.send_checkpoint(offer, commit_possible))
@@ -2583,19 +2755,20 @@ impl FileTasks {
         let entry = entries.back_mut().expect("restored task");
         entry.retained_send = matches!(record, TaskRecord::Send { .. });
         entry.guest_grant = identity.guest_grant;
+        self.1.settled(&entry.status);
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn drop_next_reply(&self, name: String, reply: TestReply) {
-        *self.1.lock().unwrap() = Some((name, reply));
+        *self.2.lock().unwrap() = Some((name, reply));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg(feature = "nat-lab-test-hooks")]
     fn take_dropped_reply(&self, offer: &FileOffer, at: TestReply) -> Option<TestReply> {
-        let mut fault = self.1.lock().unwrap();
+        let mut fault = self.2.lock().unwrap();
         let applies = fault.as_ref().is_some_and(|(name, reply)| {
             offer.name == *name
                 && (*reply == at || (*reply == TestReply::HoldSaved && at == TestReply::Saved))
@@ -2609,7 +2782,7 @@ impl FileTasks {
 
     #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
     pub fn test_cut_after(&self, name: String, after: u64, permanent: bool) {
-        *self.2.lock().unwrap() = Some(TransferCut {
+        *self.3.lock().unwrap() = Some(TransferCut {
             name,
             after,
             permanent,
@@ -2618,7 +2791,7 @@ impl FileTasks {
 
     #[cfg(all(feature = "nat-lab-test-hooks", not(target_arch = "wasm32")))]
     fn take_transfer_cut(&self, id: &str, bytes: u64) -> Option<bool> {
-        let mut cut = self.2.lock().unwrap();
+        let mut cut = self.3.lock().unwrap();
         if cut.as_ref().is_some_and(|c| {
             bytes >= c.after && self.status_for(id).is_some_and(|s| s.name == c.name)
         }) {
@@ -2628,9 +2801,23 @@ impl FileTasks {
         }
     }
 
+    /// Wait without holding a group lock. Recheck cancellation and call
+    /// begin under the group lock: another owner may have won this slot.
+    pub async fn wait_for_slot(&self, id: &str) {
+        loop {
+            let revision = self.revision();
+            if Self::insertion_slot(&self.0.lock().unwrap(), id).is_ok() {
+                return;
+            }
+            self.changed_since(revision).await;
+        }
+    }
+
     pub fn begin(&self, status: FileTaskStatus) -> Result<CancellationToken, FileError> {
         let mut entries = self.0.lock().unwrap();
-        Self::insert(&mut entries, status, None, None, false)
+        let cancel = Self::insert(&mut entries, status, None, None, false)?;
+        self.1.publish();
+        Ok(cancel)
     }
 
     pub async fn check_saved_before_resume<T, Open>(
@@ -2685,7 +2872,33 @@ impl FileTasks {
         entry.status.state = FileState::Preparing;
         entry.status.error = None;
         entry.touched = Instant::now();
+        self.1.publish();
         Ok(entry.cancel.clone())
+    }
+
+    fn insertion_slot(entries: &VecDeque<Entry>, id: &str) -> Result<Option<usize>, FileError> {
+        if entries.iter().any(|entry| entry.status.id == id)
+            || entries
+                .iter()
+                .filter(|entry| entry.status.state.active())
+                .count()
+                >= ACTIVE_TASKS
+        {
+            return Err(FileError::Busy);
+        }
+        if entries.len() < TASK_HISTORY {
+            return Ok(None);
+        }
+        entries
+            .iter()
+            .position(|entry| {
+                entry.status.state.terminal()
+                    && !entry.receive_owner
+                    && !entry.removing
+                    && !entry.retained_send
+            })
+            .map(Some)
+            .ok_or(FileError::Busy)
     }
 
     fn insert(
@@ -2695,25 +2908,7 @@ impl FileTasks {
         approval: Option<Arc<Approval>>,
         receive_owner: bool,
     ) -> Result<CancellationToken, FileError> {
-        if entries.iter().any(|entry| entry.status.id == status.id)
-            || entries
-                .iter()
-                .filter(|entry| entry.status.state.active())
-                .count()
-                >= ACTIVE_TASKS
-        {
-            return Err(FileError::Busy);
-        }
-        if entries.len() == TASK_HISTORY {
-            let index = entries
-                .iter()
-                .position(|entry| {
-                    entry.status.state.terminal()
-                        && !entry.receive_owner
-                        && !entry.removing
-                        && !entry.retained_send
-                })
-                .ok_or(FileError::Busy)?;
+        if let Some(index) = Self::insertion_slot(entries, &status.id)? {
             entries.remove(index);
         }
         let cancel = CancellationToken::new();
@@ -2827,6 +3022,7 @@ impl FileTasks {
             }
             entry.offer = Some(offer.clone());
             entry.receive_owner = true;
+            self.1.publish();
             entry.touched = n0_future::time::Instant::now();
             if !fresh && previous == FileState::Complete {
                 return Ok(ReceiveReservation {
@@ -2941,6 +3137,7 @@ impl FileTasks {
             .find(|entry| entry.status.id == id)
         {
             update(&mut entry.status);
+            self.1.publish();
             entry.touched = n0_future::time::Instant::now();
         }
     }
@@ -2961,6 +3158,7 @@ impl FileTasks {
             .iter_mut()
             .find(|entry| entry.status.id == id)
         {
+            self.1.publish();
             if connection.is_none()
                 && let Some(previous) = &entry.connection
             {
@@ -3025,6 +3223,7 @@ impl FileTasks {
         let mut entries = self.0.lock().unwrap();
         let entry = entries.iter_mut().find(|entry| entry.status.id == id)?;
         Self::finish_entry(entry, result);
+        self.1.settled(&entry.status);
         Some(collect(&entry.status))
     }
 
@@ -3087,6 +3286,7 @@ impl FileTasks {
         if let Some(entry) = entry {
             entry.status.local_path = local_path.map(Path::to_owned);
             Self::finish_entry(entry, result);
+            self.1.settled(&entry.status);
         }
     }
 
@@ -3106,6 +3306,7 @@ impl FileTasks {
             FileState::Failed
         };
         entry.status.error = Some(reason);
+        self.1.publish();
         entry.connection = None;
         entry.touched = n0_future::time::Instant::now();
     }
@@ -3155,6 +3356,7 @@ impl FileTasks {
             // Cancellation is a request. The platform owner publishes the
             // terminal state only after its I/O and partial cleanup finish.
             entry.status.state = FileState::Cancelling;
+            self.1.publish();
             return Ok(action);
         }
         Ok(FileStop::Unchanged)
@@ -3182,9 +3384,9 @@ impl FileTasks {
     }
 
     pub fn stop_all(&self, receives_only: bool, reason: FileError) {
-        for status in self.status() {
-            if !receives_only || status.direction == "receive" {
-                let _ = self.stop(&status.id, reason);
+        for (id, direction, _, _) in self.active_tasks() {
+            if !receives_only || direction == "receive" {
+                let _ = self.stop(&id, reason);
             }
         }
     }
@@ -3411,6 +3613,127 @@ mod storage_tests {
             size: 0,
             sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn storage_hash_reads_exact_bounded_slices() {
+        struct Source(Vec<u8>);
+        impl FileSource for Source {
+            fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+                assert!(length <= STORAGE_CHUNK_BYTES);
+                Box::pin(async move { Ok(self.0[offset as usize..][..length].to_vec()) })
+            }
+        }
+        impl FileSink for Source {
+            fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
+                assert_eq!(offset, self.0.len() as u64);
+                assert!(bytes.len() <= 65536);
+                self.0.extend(bytes);
+                Box::pin(async { Ok(()) })
+            }
+            fn save(&mut self) -> FileFuture<'_, String> {
+                Box::pin(async { Ok("received.txt".into()) })
+            }
+            fn discard(&mut self) -> FileFuture<'_, ()> {
+                panic!("unexpected cleanup")
+            }
+        }
+        for size in [65535usize, 65536, 65537, 262144, 2097155] {
+            let mut source = Source((0..size).map(|i| (i % 251) as u8).collect());
+            let expected = hex::encode(Sha256::digest(&source.0));
+            assert_eq!(
+                source_digest(&mut source, size as u64).await.unwrap(),
+                expected
+            );
+            let mut offer = offer();
+            offer.size = size as u64;
+            offer.sha256 = expected;
+            for start in [0, size.min(65536)] {
+                let prefix = source.0[..start].to_vec();
+                let mut partial = PartialFile::new(offer.clone(), "peer".into(), Source(prefix));
+                partial.hash.update(&partial.sink.0);
+                partial.offset = start as u64;
+                let (mut send, mut upload, mut replies) = DataStream::local(131072);
+                let (mut receive, mut response, mut input) = DataStream::local(131072);
+                let peer = async {
+                    let incoming: FileOffer = receive.read_control().await.unwrap();
+                    assert_eq!(incoming, offer);
+                    receive_file(&mut receive, &mut partial, |_, _| {})
+                        .await
+                        .unwrap()
+                };
+                let (sent, saved, up, down) = tokio::join!(
+                    send_file(&mut send, &offer, &mut source, |_, resumed| assert_eq!(
+                        resumed,
+                        start as u64
+                    )),
+                    peer,
+                    tokio::io::copy(&mut upload, &mut input),
+                    tokio::io::copy(&mut response, &mut replies),
+                );
+                up.unwrap();
+                down.unwrap();
+                assert_eq!(sent.unwrap(), saved);
+                assert_eq!(partial.sink.0, source.0);
+            }
+        }
+    }
+
+    #[test]
+    fn known_occupied_suffixes_keep_the_same_truncation_and_order() {
+        let names = saved_names("document.txt", 12, NameUnits::Bytes);
+        let resumed = saved_names_from("document.txt", 12, NameUnits::Bytes, 201);
+        assert!(names.skip(200).take(4).eq(resumed.take(4)));
+    }
+
+    #[tokio::test]
+    async fn slot_wait_wakes_at_completion_without_claiming_a_permit() {
+        let tasks = FileTasks::default();
+        for id in 0..ACTIVE_TASKS {
+            tasks
+                .begin(FileTaskStatus::new(
+                    id.to_string(),
+                    "send",
+                    "peer".into(),
+                    "file".into(),
+                    1,
+                ))
+                .unwrap();
+        }
+        let mut wait = Box::pin(tasks.wait_for_slot("next"));
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        tasks.finish("0", &Err(FileError::Cancelled));
+        assert!(futures_util::poll!(wait.as_mut()).is_ready());
+        assert_eq!(tasks.active_tasks().len(), ACTIVE_TASKS - 1);
+    }
+
+    #[tokio::test]
+    async fn revisions_distinguish_progress_expiry_and_received_files() {
+        let tasks = FileTasks::default();
+        let offer = offer();
+        let start = tasks.revision();
+        let receipts = tasks.receipt_revision();
+        begin(&tasks, &offer);
+        let opened = tasks.changed_since(start).await;
+        assert_eq!(tasks.active_tasks()[0].0, offer.id);
+        tasks.update(&offer.id, |s| s.state = FileState::Interrupted);
+        let interrupted = tasks.changed_since(opened).await;
+        assert_eq!(tasks.interrupted_deadlines()[0].0, offer.id);
+        assert_eq!(tasks.receipt_revision(), receipts);
+        tasks.finish(
+            &offer.id,
+            &Ok(FileReceipt {
+                id: offer.id.clone(),
+                saved_name: offer.name,
+                size: 0,
+                sha256: offer.sha256,
+            }),
+        );
+        assert_ne!(tasks.changed_since(interrupted).await, interrupted);
+        assert_ne!(tasks.receipt_changed_since(receipts).await, receipts);
+        assert!(tasks.active_tasks().is_empty());
+        assert!(tasks.interrupted_deadlines().is_empty());
+        assert_eq!(tasks.received_files()[0].id, offer.id);
     }
 
     #[test]
@@ -3860,7 +4183,53 @@ mod storage_tests {
     }
 
     #[tokio::test]
-    async fn receipt_journal_failure_keeps_the_published_result() {
+    async fn final_progress_skips_only_an_identical_durable_fence() {
+        use tokio::io::AsyncWriteExt;
+        #[derive(Default)]
+        struct Sink(Vec<u64>);
+        impl FileSink for Sink {
+            fn write(&mut self, _: u64, _: Vec<u8>) -> FileFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn persist<'a>(&'a mut self, checkpoint: &'a ReceiveCheckpoint) -> FileFuture<'a, ()> {
+                self.0.push(checkpoint.offset);
+                Box::pin(async { Ok(()) })
+            }
+            fn save(&mut self) -> FileFuture<'_, String> {
+                Box::pin(async { Ok("received.txt".into()) })
+            }
+            fn discard(&mut self) -> FileFuture<'_, ()> {
+                panic!("unexpected cleanup")
+            }
+        }
+        for count in 0..=2usize {
+            let mut offer = offer();
+            offer.size = count as u64;
+            offer.sha256 = hex::encode(Sha256::digest(vec![42; count]));
+            let tasks = FileTasks::default();
+            begin(&tasks, &offer);
+            let mut partial = PartialFile::durable(offer, "peer".into(), Sink::default());
+            partial.persist_progress(Some(&tasks), true).await.unwrap();
+            let (stream, _out, mut tx) = DataStream::local(4096);
+            for _ in 0..count {
+                tx.write_all(&[0, 0, 0, 1, 42]).await.unwrap();
+            }
+            tx.write_all(&[0; 4]).await.unwrap();
+            let receipt = save_file(
+                &mut FileStream::from_data(stream),
+                &mut partial,
+                Some(&tasks),
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(receipt.size, count as u64);
+            assert_eq!(partial.sink.0, (0..=count as u64).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_journal_failure_defers_only_recoverable_publications() {
         use tokio::io::AsyncReadExt;
         #[derive(Clone)]
         struct LocalTransport;
@@ -3876,8 +4245,13 @@ mod storage_tests {
                 std::future::pending().await
             }
         }
-        struct Published;
+        struct Published {
+            journaled: bool,
+        }
         impl FileSink for Published {
+            fn publication_committed(&self) -> bool {
+                self.journaled
+            }
             fn write(&mut self, _: u64, _: Vec<u8>) -> FileFuture<'_, ()> {
                 Box::pin(async { Ok(()) })
             }
@@ -3896,28 +4270,43 @@ mod storage_tests {
             }
         }
         let offer = offer();
-        let tasks = FileTasks::default();
-        begin(&tasks, &offer);
         let receipt = FileReceipt {
             id: offer.id.clone(),
             size: offer.size,
             sha256: offer.sha256.clone(),
             saved_name: offer.name.clone(),
         };
-        let mut partial = PartialFile::durable(offer, "peer".into(), Published);
-        partial.receipt = Some(receipt.clone());
-        let (stream, mut reply, _incoming) = DataStream::local(4096);
-        let mut stream = FileStream::from_data(stream);
-        let result = run_receive(&mut stream, &mut partial, &tasks, &LocalTransport, false).await;
-        assert_eq!(result, Ok(receipt.clone()));
-        assert_eq!(partial.receipt, Some(receipt.clone()));
-        let mut length = [0; 4];
-        reply.read_exact(&mut length).await.unwrap();
-        let mut encoded = vec![0; u32::from_be_bytes(length) as usize];
-        reply.read_exact(&mut encoded).await.unwrap();
-        assert!(
-            matches!(serde_json::from_slice::<Reply>(&encoded).unwrap(), Reply::Saved { receipt: saved } if saved == receipt)
-        );
+        for journaled in [true, false] {
+            let tasks = FileTasks::default();
+            begin(&tasks, &offer);
+            let mut partial =
+                PartialFile::durable(offer.clone(), "peer".into(), Published { journaled });
+            partial.receipt = Some(receipt.clone());
+            let (stream, mut reply, _incoming) = DataStream::local(4096);
+            let mut stream = FileStream::from_data(stream);
+            let result =
+                run_receive(&mut stream, &mut partial, &tasks, &LocalTransport, false).await;
+            if journaled {
+                assert_eq!(result, Err(FileError::Paused));
+                assert!(partial.receipt.is_none());
+                discard_partial(&mut partial, &tasks, FileError::Cancelled).await;
+                let status = tasks.status_for(&offer.id).unwrap();
+                assert_eq!(status.state, FileState::Paused);
+                assert!(status.receipt.is_none());
+                drop(stream);
+                assert_eq!(reply.read(&mut [0]).await.unwrap(), 0);
+                continue;
+            }
+            assert_eq!(result, Ok(receipt.clone()));
+            assert_eq!(partial.receipt, Some(receipt.clone()));
+            let mut length = [0; 4];
+            reply.read_exact(&mut length).await.unwrap();
+            let mut encoded = vec![0; u32::from_be_bytes(length) as usize];
+            reply.read_exact(&mut encoded).await.unwrap();
+            assert!(
+                matches!(serde_json::from_slice::<Reply>(&encoded).unwrap(), Reply::Saved { receipt: saved } if saved == receipt)
+            );
+        }
     }
 
     fn begin(tasks: &FileTasks, offer: &FileOffer) {

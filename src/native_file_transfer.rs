@@ -45,7 +45,15 @@ pub(crate) struct CompanionShareTree(tree::TreeSource);
 
 impl CompanionShareTree {
     pub fn scan(root: std::fs::File, path: &Path) -> io::Result<Self> {
-        tree::TreeSource::scan_cancellable(root, path, &AtomicBool::new(false)).map(Self)
+        Self::scan_cancellable(root, path, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn scan_cancellable(
+        root: std::fs::File,
+        path: &Path,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Self> {
+        tree::TreeSource::scan_cancellable(root, path, cancelled).map(Self)
     }
 
     pub fn describe(&self) -> (u64, u64) {
@@ -85,7 +93,7 @@ impl CompanionShareTree {
                 "share entry path mismatch",
             ));
         }
-        let source = self.0.open_file(index).map_err(io::Error::other)?;
+        let source = self.0.open_file(index).await.map_err(io::Error::other)?;
         if offset > source.size {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -374,6 +382,13 @@ async fn reopen_prefix(file: File, offset: u64, prefix: &str) -> Result<(File, S
     Ok((source.file, hash))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Staged,
+    Unconfirmed,
+    Durable,
+}
+
 struct NativeSink {
     file: Option<File>,
     cursor: Option<u64>,
@@ -383,6 +398,7 @@ struct NativeSink {
     basename: String,
     max_name: usize,
     saved: Option<PathBuf>,
+    publication: Publication,
     retained: bool,
 }
 impl NativeSink {
@@ -390,45 +406,76 @@ impl NativeSink {
         if !native_basename(&offer.name) {
             return Err(FileError::SaveFailed);
         }
-        let temporary = directory.join(format!(".miocube-{:032x}.partial", rand::random::<u128>()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(windows)]
-        options.read(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options
-            .open(&temporary)
-            .await
-            .map_err(|_| FileError::SaveFailed)?;
-        let identity = match file_identity(&file) {
-            Ok(identity) => identity,
-            Err(_) => {
-                drop(file.into_std().await);
-                let _ = std::fs::remove_file(&temporary);
+        let directory = directory.to_owned();
+        let basename = offer.name.clone();
+        tokio::task::spawn_blocking(move || {
+            let temporary =
+                directory.join(format!(".miocube-{:032x}.partial", rand::random::<u128>()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(windows)]
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options
+                .open(&temporary)
+                .map_err(|_| FileError::SaveFailed)?;
+            let identity = match file_identity(&file) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(FileError::SaveFailed);
+                }
+            };
+            let max_name = native_name_limit(&file);
+            let mut sink = Self {
+                file: Some(File::from_std(file)),
+                cursor: None,
+                identity,
+                directory,
+                temporary: Some(temporary),
+                basename,
+                max_name: 0,
+                saved: None,
+                publication: Publication::Staged,
+                retained: false,
+            };
+            sink.max_name = max_name.map_err(|_| FileError::SaveFailed)?;
+            if NATIVE_NAME_UNITS.len(&sink.basename) > sink.max_name {
                 return Err(FileError::SaveFailed);
             }
-        };
-        let max_name = native_name_limit(&file);
-        let mut sink = Self {
-            file: Some(file),
-            cursor: None,
-            identity,
-            directory: directory.to_owned(),
-            temporary: Some(temporary),
-            basename: offer.name.clone(),
-            max_name: 0,
-            saved: None,
-            retained: false,
-        };
-        match max_name {
-            Ok(limit) if NATIVE_NAME_UNITS.len(&offer.name) <= limit => sink.max_name = limit,
-            _ => {
-                sink.abort().await?;
-                return Err(FileError::SaveFailed);
+            Ok(sink)
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)?
+    }
+
+    async fn open_owned(
+        path: PathBuf,
+        identity: FileIdentity,
+        writable: bool,
+    ) -> Result<(File, usize), FileError> {
+        tokio::task::spawn_blocking(move || {
+            if path_identity(&path).map_err(|_| FileError::SaveFailed)? != Some(identity) {
+                return Err(FileError::UnknownTask);
             }
-        }
-        Ok(sink)
+            let file = std::fs::File::options()
+                .read(true)
+                .write(writable)
+                .open(&path)
+                .map_err(|_| FileError::SaveFailed)?;
+            if file_identity(&file).map_err(|_| FileError::SaveFailed)? != identity {
+                return Err(FileError::UnknownTask);
+            }
+            let limit = native_name_limit(&file).map_err(|_| FileError::SaveFailed)?;
+            Ok((File::from_std(file), limit))
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)?
     }
 
     async fn reopen(
@@ -436,21 +483,9 @@ impl NativeSink {
         identity: FileIdentity,
         checkpoint: &ReceiveCheckpoint,
     ) -> Result<(Self, Sha256), FileError> {
-        if path_identity(&path).map_err(|_| FileError::SaveFailed)? != Some(identity) {
-            return Err(FileError::UnknownTask);
-        }
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .await
-            .map_err(|_| FileError::SaveFailed)?;
-        if file_identity(&file).map_err(|_| FileError::SaveFailed)? != identity {
-            return Err(FileError::UnknownTask);
-        }
+        let (file, max_name) = Self::open_owned(path.clone(), identity, true).await?;
         let (file, hash) = reopen_prefix(file, checkpoint.offset, &checkpoint.prefix).await?;
         let directory = path.parent().ok_or(FileError::SaveFailed)?.to_owned();
-        let max_name = native_name_limit(&file).map_err(|_| FileError::SaveFailed)?;
         Ok((
             Self {
                 file: Some(file),
@@ -461,6 +496,7 @@ impl NativeSink {
                 basename: checkpoint.identity.offer.name.clone(),
                 max_name,
                 saved: None,
+                publication: Publication::Staged,
                 retained: true,
             },
             hash,
@@ -476,9 +512,12 @@ impl NativeSink {
             .await
             .map_err(|_| FileError::SaveFailed)?
             .len();
-        if path_identity(path).map_err(|_| FileError::SaveFailed)? != Some(self.identity)
-            || length < offset
-        {
+        let named = path.clone();
+        let identity = tokio::task::spawn_blocking(move || path_identity(&named))
+            .await
+            .map_err(|_| FileError::SaveFailed)?
+            .map_err(|_| FileError::SaveFailed)?;
+        if identity != Some(self.identity) || length < offset {
             return Err(FileError::UnknownTask);
         }
         if length > offset {
@@ -488,7 +527,10 @@ impl NativeSink {
         }
         file.sync_all().await.map_err(|_| FileError::SaveFailed)?;
         if !self.retained {
-            crate::native_files::sync_directory(&self.directory)
+            let directory = self.directory.clone();
+            tokio::task::spawn_blocking(move || crate::native_files::sync_directory(&directory))
+                .await
+                .map_err(|_| FileError::SaveFailed)?
                 .map_err(|_| FileError::SaveFailed)?;
         }
         Ok(journal::Location::File {
@@ -514,6 +556,9 @@ impl NativeSink {
     }
 
     async fn abort(&mut self) -> Result<(), FileError> {
+        if self.publication != Publication::Staged {
+            return Err(FileError::SaveFailed);
+        }
         if let Some(file) = self.file.take() {
             // Join a cancelled Tokio filesystem operation before closing its
             // Windows handle and deleting the private partial.
@@ -534,25 +579,39 @@ impl NativeSink {
         &mut self,
         before: impl FnMut(&Path) -> Result<(), FileError> + Send,
     ) -> Result<String, FileError> {
-        // Keep ownership through cancellable flushes. Publication below is
-        // synchronous and uses the same held file identity throughout.
+        let size = self.close_for_publish(false).await?;
+        self.publish(size, before)
+    }
+
+    async fn close_for_publish(&mut self, durable: bool) -> Result<u64, FileError> {
         let file = self.file.as_mut().ok_or(FileError::SaveFailed)?;
         file.flush().await.map_err(|_| FileError::SaveFailed)?;
-        file.sync_all().await.map_err(|_| FileError::SaveFailed)?;
+        if !durable {
+            file.sync_all().await.map_err(|_| FileError::SaveFailed)?;
+        }
+        let size = file
+            .metadata()
+            .await
+            .map_err(|_| FileError::SaveFailed)?
+            .len();
         drop(self.file.take());
-        self.publish(before)
+        Ok(size)
     }
 
     fn publish(
         &mut self,
+        size: u64,
         mut before: impl FnMut(&Path) -> Result<(), FileError>,
     ) -> Result<String, FileError> {
+        let location = self.location()?;
         let temporary = self.temporary.as_ref().ok_or(FileError::SaveFailed)?;
         if path_identity(temporary).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
             return Err(FileError::SaveFailed);
         }
         let mut published = None;
-        for name in file_transfer::saved_names(&self.basename, self.max_name, NATIVE_NAME_UNITS) {
+        for name in publication_names(&self.basename, self.max_name, NATIVE_NAME_UNITS, || {
+            tree_fs::open_root(&self.directory, true)
+        }) {
             let destination = self.directory.join(&name);
             match std::fs::symlink_metadata(&destination) {
                 Ok(_) => continue,
@@ -562,6 +621,7 @@ impl NativeSink {
             before(&destination)?;
             match crate::native_files::publish_file(temporary, &destination) {
                 Ok(()) => {
+                    self.publication = Publication::Unconfirmed;
                     #[cfg(feature = "nat-lab-test-hooks")]
                     journal::commit_fence("published", &name);
                     published = Some((name, destination));
@@ -572,22 +632,9 @@ impl NativeSink {
             }
         }
         let (name, destination) = published.ok_or(FileError::SaveFailed)?;
-        if path_identity(&destination).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
-            return Err(FileError::SaveFailed);
-        }
-        // Windows and Android moved the owned path; Linux retained its link.
-        #[cfg(any(windows, target_os = "android"))]
-        {
-            self.temporary = None;
-        }
-        if self
-            .remove_partial()
-            .and_then(|()| crate::native_files::sync_directory(&self.directory))
-            .is_err()
-        {
-            let _ = std::fs::remove_file(&destination);
-            return Err(FileError::SaveFailed);
-        }
+        self.temporary = None;
+        journal::confirm_publication(&location, &destination, size)?;
+        self.publication = Publication::Durable;
         self.saved = Some(destination);
         Ok(name)
     }
@@ -597,6 +644,36 @@ impl NativeSink {
 const NATIVE_NAME_UNITS: NameUnits = NameUnits::Utf16;
 #[cfg(not(windows))]
 const NATIVE_NAME_UNITS: NameUnits = NameUnits::Bytes;
+
+/// A fresh bounded directory snapshot is cheaper than a long sequence of
+/// failed opens. Never retain it across publications. Every hit outside the
+/// proven prefix still goes through the normal exclusive publication path.
+pub(crate) fn publication_names<'a>(
+    name: &'a str,
+    limit: usize,
+    units: NameUnits,
+    directory: impl FnOnce() -> io::Result<std::fs::File> + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    const PROBES: usize = 16;
+    file_transfer::saved_names(name, limit, units)
+        .take(PROBES)
+        .chain(
+            std::iter::once_with(move || {
+                let start = PROBES as u64 + 1;
+                let skip = directory()
+                    .and_then(|dir| tree_fs::names_bounded(&dir, 4096))
+                    .map(|names| {
+                        let names: BTreeSet<_> = names.into_iter().collect();
+                        file_transfer::saved_names_from(name, limit, units, start)
+                            .take_while(|candidate| names.contains(candidate))
+                            .count() as u64
+                    })
+                    .unwrap_or_default();
+                file_transfer::saved_names_from(name, limit, units, start + skip)
+            })
+            .flatten(),
+        )
+}
 
 fn native_basename(name: &str) -> bool {
     #[cfg(windows)]
@@ -637,7 +714,7 @@ fn native_name_limit(file: &impl std::os::fd::AsFd) -> io::Result<usize> {
 
 #[cfg(windows)]
 fn native_name_limit(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<usize> {
-    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use std::ptr::null_mut;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
     let mut limit = 0;
     // The file handle is live, and only the component limit is requested.
@@ -694,7 +771,12 @@ impl FileSink for NativeSink {
             let file = self.file.as_mut().ok_or(FileError::SaveFailed)?;
             file.flush().await.map_err(|_| FileError::SaveFailed)?;
             let path = self.temporary.as_ref().ok_or(FileError::UnknownTask)?;
-            if path_identity(path).map_err(|_| FileError::SaveFailed)? != Some(self.identity)
+            let name = path.clone();
+            let named = tokio::task::spawn_blocking(move || path_identity(&name))
+                .await
+                .map_err(|_| FileError::SaveFailed)?
+                .map_err(|_| FileError::SaveFailed)?;
+            if named != Some(self.identity)
                 || file
                     .metadata()
                     .await
@@ -710,13 +792,7 @@ impl FileSink for NativeSink {
     fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
         Box::pin(async move {
             let path = self.temporary.as_ref().ok_or(FileError::UnknownTask)?;
-            if path_identity(path).map_err(|_| FileError::SaveFailed)? != Some(self.identity) {
-                return Err(FileError::UnknownTask);
-            }
-            let file = File::open(path).await.map_err(|_| FileError::SaveFailed)?;
-            if file_identity(&file).map_err(|_| FileError::SaveFailed)? != self.identity {
-                return Err(FileError::UnknownTask);
-            }
+            let (file, _) = Self::open_owned(path.clone(), self.identity, false).await?;
             verify_prefix(file, offset, prefix).await
         })
     }
@@ -736,7 +812,7 @@ impl FileSink for NativeSink {
 impl Drop for NativeSink {
     fn drop(&mut self) {
         self.file.take();
-        if !self.retained {
+        if !self.retained && self.publication == Publication::Staged {
             let _ = self.remove_partial();
         }
     }
@@ -745,6 +821,10 @@ impl Drop for NativeSink {
 enum ReceiveAdapter {
     File(NativeSink),
     Directory(TreeSink),
+    // The first mandatory checkpoint joins this operation before any body
+    // write. Keep ownership here if the receive future loses a cancel race.
+    Starting(tokio::task::JoinHandle<(TreeSink, Result<(), FileError>)>),
+    Moving,
     External(ReceiveBody),
     Companion {
         sink: ReceiveBody,
@@ -754,6 +834,8 @@ enum ReceiveAdapter {
     },
 }
 struct ReceiveSink {
+    pending_manifest: Option<file_transfer::TreeEntry>,
+    publication: Option<tokio::task::JoinHandle<(ReceiveAdapter, Result<String, FileError>)>>,
     task: String,
     journal: journal::Journal,
     adapter: ReceiveAdapter,
@@ -764,8 +846,34 @@ struct ReceiveSink {
     )>,
 }
 impl ReceiveSink {
+    // A lost network wait must never detach a rename from its owner.
+    async fn join_publication(&mut self) -> Result<Option<String>, FileError> {
+        let Some(job) = &mut self.publication else {
+            return Ok(None);
+        };
+        let completed = job.await;
+        self.publication = None;
+        let (adapter, result) = completed.map_err(|_| FileError::SaveFailed)?;
+        self.adapter = adapter;
+        result.map(Some)
+    }
+
+    async fn finish_start(&mut self) -> Result<(), FileError> {
+        if let ReceiveAdapter::Starting(job) = &mut self.adapter {
+            let result = job.await;
+            self.adapter = ReceiveAdapter::Moving;
+            let (sink, status) = result.map_err(|_| FileError::SaveFailed)?;
+            self.adapter = ReceiveAdapter::Directory(sink);
+            status?;
+        }
+        Ok(())
+    }
+
     fn sink(&mut self) -> &mut (dyn FileSink + Send) {
         match &mut self.adapter {
+            ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => {
+                unreachable!("tree entry fence not joined")
+            }
             ReceiveAdapter::File(s) => s,
             ReceiveAdapter::Directory(s) => s,
             ReceiveAdapter::External(s) | ReceiveAdapter::Companion { sink: s, .. } => s.as_mut(),
@@ -773,11 +881,36 @@ impl ReceiveSink {
     }
 }
 impl FileSink for ReceiveSink {
-    fn begin_entry(&mut self, entry: &file_transfer::TreeEntry) -> Result<(), FileError> {
-        if matches!(self.adapter, ReceiveAdapter::Companion { .. }) {
-            self.journal.tree(&self.task).write(entry, None)?;
+    fn publication_committed(&self) -> bool {
+        if self.publication.is_some() {
+            return true;
         }
-        self.sink().begin_entry(entry)
+        match &self.adapter {
+            ReceiveAdapter::File(sink) => sink.publication != Publication::Staged,
+            ReceiveAdapter::Directory(sink) => sink.publication != Publication::Staged,
+            _ => false,
+        }
+    }
+
+    fn begin_entry(&mut self, entry: &file_transfer::TreeEntry) -> Result<(), FileError> {
+        if matches!(self.adapter, ReceiveAdapter::Directory(_)) {
+            let ReceiveAdapter::Directory(mut sink) =
+                std::mem::replace(&mut self.adapter, ReceiveAdapter::Moving)
+            else {
+                unreachable!()
+            };
+            let entry = entry.clone();
+            self.adapter = ReceiveAdapter::Starting(tokio::task::spawn_blocking(move || {
+                let result = sink.begin_entry(&entry);
+                (sink, result)
+            }));
+            return Ok(());
+        }
+        self.sink().begin_entry(entry)?;
+        if matches!(self.adapter, ReceiveAdapter::Companion { .. }) {
+            self.pending_manifest = Some(entry.clone());
+        }
+        Ok(())
     }
     fn finish_entry(&mut self) -> FileFuture<'_, ()> {
         self.sink().finish_entry()
@@ -789,12 +922,26 @@ impl FileSink for ReceiveSink {
         self.sink().checkpoint(offset)
     }
     fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
-        self.sink().resume(offset, prefix)
+        Box::pin(async move {
+            self.finish_start().await?;
+            self.sink().resume(offset, prefix).await
+        })
     }
     fn persist<'a>(&'a mut self, checkpoint: &'a ReceiveCheckpoint) -> FileFuture<'a, ()> {
         Box::pin(async move {
+            self.finish_start().await?;
+            if let Some(entry) = self.pending_manifest.clone() {
+                let task = self.task.clone();
+                self.journal
+                    .ordered(move |journal| journal.tree(&task).write(&entry, None))
+                    .await?;
+                self.pending_manifest = None;
+            }
             let offset = checkpoint.file_offset();
             let location = match &mut self.adapter {
+                ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => {
+                    return Err(FileError::SaveFailed);
+                }
                 ReceiveAdapter::File(sink) => sink.durable_checkpoint(offset).await?,
                 ReceiveAdapter::Directory(sink) => sink.durable_checkpoint(offset).await?,
                 ReceiveAdapter::External(sink) => return sink.persist(checkpoint).await,
@@ -807,11 +954,16 @@ impl FileSink for ReceiveSink {
                     }
                 }
             };
-            self.journal.write(journal::Record::Receive {
-                checkpoint: checkpoint.clone(),
-                location,
-            })?;
+            self.journal
+                .commit(journal::Record::Receive {
+                    checkpoint: checkpoint.clone(),
+                    location,
+                })
+                .await?;
             match &mut self.adapter {
+                ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => {
+                    return Err(FileError::SaveFailed);
+                }
                 ReceiveAdapter::File(sink) => sink.retained = true,
                 ReceiveAdapter::Directory(sink) => sink.retain(),
                 ReceiveAdapter::Companion { .. } => (),
@@ -833,11 +985,13 @@ impl FileSink for ReceiveSink {
             }
             let location =
                 journal::StoredPath(self.local_path().ok_or(FileError::SaveFailed)?.to_owned());
-            self.journal.write(journal::Record::Saved {
-                identity: checkpoint.identity.clone(),
-                receipt: receipt.clone(),
-                location,
-            })
+            self.journal
+                .commit(journal::Record::Saved {
+                    identity: checkpoint.identity.clone(),
+                    receipt: receipt.clone(),
+                    location,
+                })
+                .await
         })
     }
     fn save_checkpoint<'a>(
@@ -845,33 +999,86 @@ impl FileSink for ReceiveSink {
         checkpoint: &'a ReceiveCheckpoint,
     ) -> FileFuture<'a, String> {
         Box::pin(async move {
-            let journal = &self.journal;
-            match &mut self.adapter {
-                ReceiveAdapter::File(sink) => {
-                    let location = sink.location()?;
-                    sink.save_with(|destination| {
-                        journal.before_publish(checkpoint, location.clone(), destination)
-                    })
-                    .await
+            let size = match &mut self.adapter {
+                ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => {
+                    return Err(FileError::SaveFailed);
                 }
-                ReceiveAdapter::Directory(sink) => {
-                    let location = sink.location()?;
-                    sink.publish(|destination| {
-                        journal.before_publish(checkpoint, location.clone(), destination)
-                    })
-                }
+                ReceiveAdapter::File(sink) => sink.close_for_publish(true).await?,
+                ReceiveAdapter::Directory(_) => 0,
                 ReceiveAdapter::External(sink) | ReceiveAdapter::Companion { sink, .. } => {
-                    sink.save_checkpoint(checkpoint).await
+                    return sink.save_checkpoint(checkpoint).await;
                 }
+            };
+            if checkpoint.identity.offer.tree_entries.is_none() && size != checkpoint.offset {
+                return Err(FileError::IntegrityMismatch);
+            }
+            let journal = self.journal.clone();
+            let checkpoint = checkpoint.clone();
+            let cancel = self
+                .active
+                .as_ref()
+                .map(|(token, _, _)| token.child_token())
+                .unwrap_or_default();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            let mut adapter = std::mem::replace(&mut self.adapter, ReceiveAdapter::Moving);
+            self.publication = Some(tokio::task::spawn_blocking(move || {
+                let location = match &adapter {
+                    ReceiveAdapter::File(sink) => sink.location(),
+                    ReceiveAdapter::Directory(sink) => sink.location(),
+                    _ => unreachable!("only local storage publishes here"),
+                };
+                let before = |destination: &Path| {
+                    if cancel.is_cancelled() {
+                        return Err(FileError::Interrupted);
+                    }
+                    journal.before_publish(&checkpoint, location.clone()?, destination)?;
+                    if cancel.is_cancelled() {
+                        return Err(FileError::Interrupted);
+                    }
+                    Ok(())
+                };
+                let result = match &mut adapter {
+                    ReceiveAdapter::File(sink) => sink.publish(size, before),
+                    ReceiveAdapter::Directory(sink) => sink.publish(before),
+                    _ => unreachable!("only local storage publishes here"),
+                };
+                (adapter, result)
+            }));
+            self.join_publication().await?.ok_or(FileError::SaveFailed)
+        })
+    }
+
+    fn saved_during_close(&mut self) -> FileFuture<'_, Option<String>> {
+        Box::pin(async move {
+            match self.join_publication().await {
+                Err(FileError::Interrupted) => {
+                    // A close won before rename. Restore the owned handle so
+                    // the forced pause checkpoint can retain this prefix.
+                    if let ReceiveAdapter::File(sink) = &mut self.adapter {
+                        let path = sink.temporary.as_ref().ok_or(FileError::SaveFailed)?;
+                        let (file, _) =
+                            NativeSink::open_owned(path.clone(), sink.identity, true).await?;
+                        sink.cursor = None;
+                        sink.file = Some(file);
+                    }
+                    Ok(None)
+                }
+                result => result,
             }
         })
     }
+
     fn save(&mut self) -> FileFuture<'_, String> {
         self.sink().save()
     }
     fn discard(&mut self) -> FileFuture<'_, ()> {
         Box::pin(async move {
+            // Join even a failed create: cleanup still needs its acquired identities.
+            let _ = self.finish_start().await;
             match &mut self.adapter {
+                ReceiveAdapter::Moving | ReceiveAdapter::Starting(_) => {
+                    return Err(FileError::SaveFailed);
+                }
                 ReceiveAdapter::External(sink) => return sink.discard().await,
                 ReceiveAdapter::Companion {
                     sink,
@@ -893,28 +1100,64 @@ impl FileSink for ReceiveSink {
                         );
                         return Err(FileError::Interrupted);
                     }
-                    if let Some((checkpoint, directory)) =
-                        self.journal.begin_companion_cleanup(&self.task)?
+                    if let Some((checkpoint, directory)) = self
+                        .journal
+                        .ordered({
+                            let task = self.task.clone();
+                            move |journal| journal.begin_companion_cleanup(&task)
+                        })
+                        .await?
                     {
                         backend
                             .cleanup_partial_at(&self.task, &directory)
                             .await
                             .map_err(|error| storage_error(error, FileError::SaveFailed))?;
-                        return self.journal.write(journal::Record::Cleared {
-                            identity: checkpoint.identity,
-                            staging: None,
-                        });
+                        return self
+                            .journal
+                            .commit(journal::Record::Cleared {
+                                identity: checkpoint.identity,
+                                staging: None,
+                            })
+                            .await;
                     }
                     return sink.discard().await;
                 }
                 _ => {}
             }
-            self.sink().discard().await?;
-            self.journal.remove(&self.task)
+            if self.publication_committed() {
+                return Err(FileError::SaveFailed);
+            }
+            match &mut self.adapter {
+                ReceiveAdapter::File(sink) => {
+                    if let Some(file) = sink.file.take() {
+                        drop(file.into_std().await);
+                    }
+                }
+                ReceiveAdapter::Directory(sink) => sink.close_current().await,
+                _ => return Err(FileError::SaveFailed),
+            }
+            let mut adapter = std::mem::replace(&mut self.adapter, ReceiveAdapter::Moving);
+            let task = self.task.clone();
+            let (adapter, result) = self
+                .journal
+                .ordered(move |journal| {
+                    let cleanup = match &mut adapter {
+                        ReceiveAdapter::File(sink) => {
+                            sink.remove_partial().map_err(|_| FileError::SaveFailed)
+                        }
+                        ReceiveAdapter::Directory(sink) => sink.cleanup(),
+                        _ => unreachable!(),
+                    };
+                    Ok((adapter, cleanup.and_then(|_| journal.remove(&task))))
+                })
+                .await?;
+            self.adapter = adapter;
+            result
         })
     }
     fn local_path(&self) -> Option<&Path> {
         match &self.adapter {
+            ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => None,
             ReceiveAdapter::File(s) => s.local_path(),
             ReceiveAdapter::Directory(s) => s.local_path(),
             ReceiveAdapter::External(s) | ReceiveAdapter::Companion { sink: s, .. } => {
@@ -924,6 +1167,7 @@ impl FileSink for ReceiveSink {
     }
     fn partial_path(&self) -> Option<PathBuf> {
         match &self.adapter {
+            ReceiveAdapter::Starting(_) | ReceiveAdapter::Moving => None,
             ReceiveAdapter::File(s) => s.partial_path(),
             ReceiveAdapter::Directory(s) => s.partial_path(),
             ReceiveAdapter::External(s) | ReceiveAdapter::Companion { sink: s, .. } => {
@@ -1070,7 +1314,30 @@ enum DragEntryKey {
 
 #[cfg(any(windows, test))]
 impl InteractiveDragSource {
+    /// Reject an impossible descriptor before opening any root. The wire
+    /// always needs at least the UTF-8 basename and a 32-byte task ID.
+    pub(crate) fn preflight(paths: &[PathBuf], budget: usize) -> io::Result<()> {
+        if paths.is_empty() || paths.len() > budget / 33 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut remaining = budget;
+        for path in paths {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            tree_fs::component(name)?;
+            remaining = remaining
+                .checked_sub(32 + name.len())
+                .ok_or(io::ErrorKind::InvalidInput)?;
+        }
+        Ok(())
+    }
+
     pub fn select(path: &Path, cancel: &CancellationToken) -> io::Result<(DragFile, Self)> {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1246,7 +1513,12 @@ pub(crate) async fn open_drag_destination(
     offer: &FileOffer,
 ) -> Result<ReceiveBody, FileError> {
     if offer.tree_entries.is_some() {
-        Ok(Box::new(TreeSink::new(directory, &offer.name)?))
+        let directory = directory.to_owned();
+        let name = offer.name.clone();
+        let sink = tokio::task::spawn_blocking(move || TreeSink::new(&directory, &name))
+            .await
+            .map_err(|_| FileError::SaveFailed)??;
+        Ok(Box::new(sink))
     } else {
         Ok(Box::new(NativeSink::new(directory, offer).await?))
     }
@@ -1300,6 +1572,27 @@ impl<S: FileSource + Send> FileUpload for Outgoing<S> {
 }
 
 type OwnedSource = Outgoing<Box<dyn FileSource + Send>>;
+
+struct SealedReader(Arc<Mutex<crate::spool_file::SpoolFile>>);
+
+impl FileSource for SealedReader {
+    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+        let spool = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut bytes = vec![0; length];
+                spool
+                    .lock()
+                    .unwrap()
+                    .read_exact_at(offset, &mut bytes)
+                    .map_err(|_| FileError::SourceFailed)?;
+                Ok(bytes)
+            })
+            .await
+            .map_err(|_| FileError::SourceFailed)?
+        })
+    }
+}
 
 enum SendSource<S = NativeSource> {
     Local {
@@ -1573,12 +1866,14 @@ fn owned_source(source: Outgoing<impl FileSource + Send + 'static>) -> OwnedSour
 pub(crate) struct NativeFiles {
     gate: crate::admission_gate::AdmissionGate,
     local_invitation: Option<Hash>,
-    access: Mutex<Option<crate::service_policy::ServiceAccess>>,
+    access: Mutex<Option<Arc<crate::service_policy::ServiceAccess>>>,
     directory: Mutex<Option<ReceiveDirectory>>,
     external_backend: Mutex<Option<Arc<dyn ExternalFileTransferBackend>>>,
     clipboard_reads: Mutex<CancellationToken>,
     destinations: Mutex<BTreeMap<String, Arc<SelectedDestination>>>,
     partials: tokio::sync::Mutex<BTreeMap<String, Partial>>,
+    paused_probes: Mutex<BTreeMap<String, (tokio::time::Instant, u8)>>,
+    access_changed: tokio::sync::Notify,
     preparing: Mutex<usize>,
     preparing_done: tokio::sync::Notify,
     pub tasks: FileTasks,
@@ -1678,7 +1973,7 @@ impl NativeFiles {
         let journal = journal::Journal::open_with_mode(profile, metadata_only)?;
         let tasks = FileTasks::default();
         let mut paused_sends = BTreeMap::new();
-        for record in journal.records() {
+        for record in journal.restorable() {
             let (path, source_required) = match &record {
                 journal::Record::Send {
                     checkpoint, source, ..
@@ -1735,6 +2030,8 @@ impl NativeFiles {
             clipboard_reads: Mutex::new(CancellationToken::new()),
             destinations: Default::default(),
             partials: Default::default(),
+            paused_probes: Default::default(),
+            access_changed: Default::default(),
             preparing: Default::default(),
             preparing_done: Default::default(),
             tasks,
@@ -1751,6 +2048,13 @@ impl NativeFiles {
         })
     }
     pub(crate) fn update_access(self: &Arc<Self>, access: crate::service_policy::ServiceAccess) {
+        self.update_shared_access(Arc::new(access));
+    }
+
+    pub(crate) fn update_shared_access(
+        self: &Arc<Self>,
+        access: Arc<crate::service_policy::ServiceAccess>,
+    ) {
         {
             let mut slot = self.access.lock().unwrap();
             let incoming_version = (access.auth.headers().len(), access.ledger.records().len());
@@ -1767,6 +2071,8 @@ impl NativeFiles {
             *slot = Some(access);
         }
         self.enforce_access();
+        self.paused_probes.lock().unwrap().clear();
+        self.access_changed.notify_one();
     }
     fn member_pair(&self, peer: &str) -> bool {
         peer.parse().ok().is_some_and(|peer| {
@@ -1843,15 +2149,11 @@ impl NativeFiles {
                 Self::abort_receiver(connection, FileError::AccessRevoked);
             }
         }
-        for task in self.tasks.status() {
-            if task.state.active()
-                && (!self.permits(&task.peer, task.direction == "receive")
-                    || self
-                        .tasks
-                        .guest_grant(&task.id)
-                        .is_some_and(|grant| !self.permits_guest_files(&task.peer, grant)))
+        for (id, direction, peer, grant) in self.tasks.active_tasks() {
+            if !self.permits(&peer, direction == "receive")
+                || grant.is_some_and(|grant| !self.permits_guest_files(&peer, grant))
             {
-                let _ = self.stop_task(&task.id, FileError::AccessRevoked);
+                let _ = self.stop_task(&id, FileError::AccessRevoked);
             }
         }
     }
@@ -1884,14 +2186,20 @@ impl NativeFiles {
                 .await
                 .map_err(|error| storage_error(error, FileError::SaveFailed))?
         } else {
-            let directory = setting.resolve()?;
+            let folder = setting.clone();
+            let directory = tokio::task::spawn_blocking(move || folder.resolve())
+                .await
+                .map_err(|_| FileError::SaveFailed)??;
             tokio::fs::create_dir_all(&directory)
                 .await
                 .map_err(|_| FileError::SaveFailed)?;
             let directory = tokio::fs::canonicalize(&directory)
                 .await
                 .map_err(|_| FileError::SaveFailed)?;
-            if !directory.is_dir() {
+            if !tokio::fs::metadata(&directory)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            {
                 return Err(FileError::SaveFailed);
             }
             directory
@@ -2107,26 +2415,39 @@ impl NativeFiles {
                 }
             }
             if let Some(backend) = self.external_backend() {
-                if let Some((checkpoint, directory)) = self.journal.begin_companion_cleanup(id)? {
+                if let Some((checkpoint, directory)) = self
+                    .journal
+                    .ordered({
+                        let task = id.to_owned();
+                        move |journal| journal.begin_companion_cleanup(&task)
+                    })
+                    .await?
+                {
                     backend
                         .cleanup_partial_at(id, &directory)
                         .await
                         .map_err(|error| storage_error(error, FileError::SaveFailed))?;
-                    self.journal.write(journal::Record::Cleared {
-                        identity: checkpoint.identity,
-                        staging: None,
-                    })?;
+                    self.journal
+                        .commit(journal::Record::Cleared {
+                            identity: checkpoint.identity,
+                            staging: None,
+                        })
+                        .await?;
                 } else {
-                    self.journal.begin_legacy_cleanup(id)?;
+                    self.journal
+                        .ordered({
+                            let task = id.to_owned();
+                            move |journal| journal.begin_legacy_cleanup(&task)
+                        })
+                        .await?;
                     self.recover_legacy_intent(&*backend, id).await?;
                 }
                 return Ok(());
             }
-            let journal = self.journal.clone();
             let task = id.to_owned();
-            tokio::task::spawn_blocking(move || journal.clear_partial(&task))
+            self.journal
+                .ordered(move |journal| journal.clear_partial(&task))
                 .await
-                .map_err(|_| FileError::SaveFailed)?
         }
         .await;
         if let Err(reason) = outcome {
@@ -2148,7 +2469,14 @@ impl NativeFiles {
         backend: &dyn ExternalFileTransferBackend,
         id: &str,
     ) -> Result<(), FileError> {
-        let Some((record, entries)) = self.journal.legacy_recovery_data(id)? else {
+        let Some((record, entries)) = self
+            .journal
+            .ordered({
+                let task = id.to_owned();
+                move |journal| journal.legacy_recovery_data(&task)
+            })
+            .await?
+        else {
             return Ok(());
         };
         let wire = serde_json::to_value(&record).map_err(|_| FileError::SaveFailed)?;
@@ -2163,10 +2491,12 @@ impl NativeFiles {
                 ..
             } = record
             {
-                self.journal.write(journal::Record::Receive {
-                    checkpoint,
-                    location,
-                })?;
+                self.journal
+                    .commit(journal::Record::Receive {
+                        checkpoint,
+                        location,
+                    })
+                    .await?;
             }
             return Err(FileError::Paused);
         }
@@ -2177,11 +2507,13 @@ impl NativeFiles {
                 destination,
                 ..
             } => {
-                self.journal.write(journal::Record::Saved {
-                    identity: checkpoint.identity,
-                    receipt: receipt.clone(),
-                    location: destination.clone(),
-                })?;
+                self.journal
+                    .commit(journal::Record::Saved {
+                        identity: checkpoint.identity,
+                        receipt: receipt.clone(),
+                        location: destination.clone(),
+                    })
+                    .await?;
                 self.tasks.update(id, |status| {
                     status.bytes = receipt.size;
                     status.state = file_transfer::FileState::Complete;
@@ -2192,10 +2524,12 @@ impl NativeFiles {
                 Ok(())
             }
             journal::Record::Cleared { identity, .. } => {
-                self.journal.write(journal::Record::Cleared {
-                    identity,
-                    staging: None,
-                })
+                self.journal
+                    .commit(journal::Record::Cleared {
+                        identity,
+                        staging: None,
+                    })
+                    .await
             }
             _ => Err(FileError::UnknownTask),
         }
@@ -2230,6 +2564,50 @@ impl NativeFiles {
         }
     }
 
+    async fn recover_native_receipt(
+        &self,
+        offer: &FileOffer,
+        peer: &str,
+        guest_grant: Option<Hash>,
+    ) -> Result<(), FileError> {
+        let id = &offer.id;
+        let Some(journal::Record::Publishing {
+            checkpoint,
+            location,
+            receipt,
+            destination,
+        }) = self.journal.publishing(id)
+        else {
+            return Ok(());
+        };
+        let original = &checkpoint.identity;
+        if original.offer != *offer || original.peer != peer || original.guest_grant != guest_grant
+        {
+            return Ok(());
+        }
+        let _reservation = self.tasks.begin_receive_removal(id, Some(original))?;
+        let target = destination.0.clone();
+        let size = receipt.size;
+        self.journal
+            .ordered(move |_| journal::confirm_publication(&location, &target, size))
+            .await?;
+        self.journal
+            .commit(journal::Record::Saved {
+                identity: checkpoint.identity,
+                receipt: receipt.clone(),
+                location: destination.clone(),
+            })
+            .await?;
+        self.tasks.update(id, |status| {
+            status.bytes = receipt.size;
+            status.state = file_transfer::FileState::Complete;
+            status.error = None;
+            status.local_path = Some(destination.0);
+            status.receipt = Some(receipt);
+        });
+        Ok(())
+    }
+
     async fn recover_companion_receipt(
         &self,
         offer: &FileOffer,
@@ -2261,11 +2639,13 @@ impl NativeFiles {
                 .and_then(|name| name.to_str())
                 .ok_or(FileError::SaveFailed)?;
             let receipt = checkpoint.receipt(name.to_owned());
-            self.journal.write(journal::Record::Saved {
-                identity: checkpoint.identity,
-                receipt: receipt.clone(),
-                location: journal::StoredPath(path.clone()),
-            })?;
+            self.journal
+                .commit(journal::Record::Saved {
+                    identity: checkpoint.identity,
+                    receipt: receipt.clone(),
+                    location: journal::StoredPath(path.clone()),
+                })
+                .await?;
             self.partials.lock().await.remove(id);
             self.tasks.update(id, |status| {
                 status.bytes = receipt.size;
@@ -2287,34 +2667,66 @@ impl NativeFiles {
         }
     }
 
-    fn forget_cleared(&self, original: &file_transfer::TaskIdentity) {
+    async fn forget_cleared(&self, original: &file_transfer::TaskIdentity) {
         let state = self
             .journal
             .cleanup(&original.offer, &original.peer, original.guest_grant);
         if matches!(state, file_transfer::ReceiveCleanup::Cleared) {
-            let _ = self.journal.forget_cleared(&original.offer.id);
+            let id = original.offer.id.clone();
+            let _ = self
+                .journal
+                .ordered(move |journal| journal.forget_cleared(&id))
+                .await;
         }
     }
 
     pub(crate) async fn reconcile_receives(self: &Arc<Self>, resources: &Arc<ResourceEndpoint>) {
         use futures_util::{StreamExt, stream};
-        let tasks = self
-            .tasks
-            .paused_receives()
-            .into_iter()
-            .map(|task| (task, false))
-            .chain(
-                self.journal
-                    .cleared_tasks()
-                    .into_iter()
-                    .map(|task| (task, true)),
-            );
+        let mut paused = self.tasks.paused_receives();
+        {
+            let now = tokio::time::Instant::now();
+            let mut retries = self.paused_probes.lock().unwrap();
+            retries.retain(|id, _| paused.iter().any(|task| task.offer.id == *id));
+            paused.retain(|task| {
+                let (at, attempts) = retries.entry(task.offer.id.clone()).or_insert((now, 0));
+                if *at > now {
+                    return false;
+                }
+                *at = now + Duration::from_secs(10 << (*attempts).min(4));
+                *attempts = attempts.saturating_add(1);
+                true
+            });
+        }
+        let tasks = paused.into_iter().map(|task| (task, false)).chain(
+            self.journal
+                .cleared_tasks()
+                .into_iter()
+                .map(|task| (task, true)),
+        );
         stream::iter(tasks)
             .for_each_concurrent(ACTIVE_TASKS, |(original, cleared)| async move {
+                let task = &original.offer.id;
+                if !cleared
+                    && self.external_backend().is_none()
+                    && self.journal.publishing(task).is_some()
+                {
+                    // A publication owes local durability, not sender retention.
+                    // Never schedule it for partial cleanup.
+                    if let Err(error) = self
+                        .recover_native_receipt(
+                            &original.offer,
+                            &original.peer,
+                            original.guest_grant,
+                        )
+                        .await
+                    {
+                        tracing::debug!(task, ?error, "file publication reconciliation deferred");
+                    }
+                    return;
+                }
                 let Ok(target) = original.peer.parse() else {
                     return;
                 };
-                let task = &original.offer.id;
                 let released =
                     file_transfer::sender_released(&original, Duration::from_secs(8), |deadline| {
                         self.open_file_for(
@@ -2329,7 +2741,7 @@ impl NativeFiles {
                     || self.retained_receive_access(&original.peer, original.guest_grant),
                     released,
                     (!cleared).then_some(self.clear_receive(task, Some(&original))),
-                    async { self.forget_cleared(&original) },
+                    self.forget_cleared(&original),
                 )
                 .await;
             })
@@ -2362,16 +2774,60 @@ impl NativeFiles {
         Ok(action != file_transfer::FileStop::Unchanged)
     }
 
+    pub(crate) async fn wait_for_partial_expiry(&self) {
+        loop {
+            let revision = self.tasks.revision();
+            let partials = self.partials.lock().await;
+            let next = self
+                .tasks
+                .interrupted_deadlines()
+                .into_iter()
+                .filter(|(id, _)| partials.contains_key(id))
+                .map(|(_, at)| at)
+                .min();
+            drop(partials);
+            if let Some(at) = next {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(at) => return,
+                    _ = self.tasks.changed_since(revision) => {}
+                }
+            } else {
+                self.tasks.changed_since(revision).await;
+            }
+        }
+    }
+
+    pub(crate) async fn wait_for_reconciliation(&self) {
+        loop {
+            let revision = self.tasks.revision();
+            let paused = self.tasks.paused_receives();
+            let next = {
+                let retries = self.paused_probes.lock().unwrap();
+                paused
+                    .iter()
+                    .map(|task| {
+                        retries
+                            .get(&task.offer.id)
+                            .map(|&(at, _)| at)
+                            .unwrap_or_else(tokio::time::Instant::now)
+                    })
+                    .min()
+            };
+            tokio::select! {
+                _ = self.access_changed.notified() => {}
+                _ = self.journal.wait_for_probe() => return,
+                _ = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => return,
+                _ = self.tasks.changed_since(revision) => {}
+            }
+        }
+    }
+
     pub(crate) async fn expire_partials(&self) {
-        let expired: Vec<_> = self
-            .partials
-            .lock()
-            .await
-            .keys()
-            .filter(|id| self.tasks.expired(id))
-            .cloned()
-            .collect();
-        for id in expired {
+        let now = n0_future::time::Instant::now();
+        for (id, deadline) in self.tasks.interrupted_deadlines() {
+            if deadline > now {
+                continue;
+            }
             let partial = self.partials.lock().await.get(&id).cloned();
             if let Some(partial) = partial {
                 let mut partial = partial.lock().await;
@@ -2460,6 +2916,49 @@ impl NativeFiles {
             files: self.clone(),
             target,
         })
+    }
+
+    /// Only private, sealed staging can bypass source_digest. Reselection
+    /// for resume continues to verify the entire candidate.
+    pub(crate) fn start_sealed_file(
+        self: &Arc<Self>,
+        resources: Arc<ResourceEndpoint>,
+        address: EndpointAddr,
+        name: String,
+        upload: crate::spool_file::SealedUpload,
+    ) -> Result<String, FileError> {
+        let (size, digest) = upload.metadata();
+        let task = Self::send_task(&address.id.to_string(), name, size);
+        let offer = FileOffer {
+            selected_destination: false,
+            tree_entries: None,
+            id: task.id.clone(),
+            name: task.name.clone(),
+            size,
+            sha256: digest.to_owned(),
+        };
+        offer.validate()?;
+        let cancel = self.begin_send(&task)?;
+        let source = SealedReader(Arc::new(Mutex::new(upload.into_reader())));
+        let retained = RetainedSend {
+            original: journal::Source {
+                address,
+                path: None,
+                blake3: None,
+            },
+            offer,
+            source: Some(PreparedSource::Local(Outgoing::File(Box::new(source)))),
+            commit_possible: false,
+        };
+        let service = self.clone();
+        let id = task.id.clone();
+        self.track_job(tokio::spawn(async move {
+            let result = service
+                .send_prepared(resources, retained, cancel, false)
+                .await;
+            service.tasks.finish(&task.id, &result);
+        }));
+        Ok(id)
     }
 
     pub fn start_file(
@@ -2617,8 +3116,8 @@ impl NativeFiles {
         let journal = journal::Sending {
             journal: &self.journal,
             source: &retained.original,
-            durable: AtomicBool::new(resume),
-            commit_possible: AtomicBool::new(retained.commit_possible),
+            durable: Arc::new(AtomicBool::new(resume)),
+            commit_possible: Arc::new(AtomicBool::new(retained.commit_possible)),
         };
         let result = {
             let work = file_transfer::run_send(
@@ -2641,7 +3140,12 @@ impl NativeFiles {
                 Some(&journal),
             );
             tokio::select! { biased;
-                _ = cancel.cancelled() => Err(self.tasks.send_stop_reason(&id, journal.commit_possible.load(Ordering::Acquire))),
+                _ = cancel.cancelled() => {
+                    // A cancelled waiter may have already dispatched the ready
+                    // or finishing fence. Observe its result before settlement.
+                    self.journal.ordered(|_| Ok(())).await?;
+                    Err(self.tasks.send_stop_reason(&id, journal.commit_possible.load(Ordering::Acquire)))
+                },
                 result = work => result,
             }
         };
@@ -2671,14 +3175,16 @@ impl NativeFiles {
         {
             file_transfer::AfterSend::Keep(checkpoint) => {
                 if let Some(checkpoint) = checkpoint {
-                    self.journal.write(journal::Record::Send {
-                        checkpoint,
-                        source: retained.original.clone(),
-                    })?;
+                    self.journal
+                        .commit(journal::Record::Send {
+                            checkpoint,
+                            source: retained.original.clone(),
+                        })
+                        .await?;
                 }
                 self.paused_sends.lock().unwrap().insert(id, retained);
             }
-            file_transfer::AfterSend::Remove => self.journal.remove(&id)?,
+            file_transfer::AfterSend::Remove => self.journal.remove_async(&id).await?,
             file_transfer::AfterSend::Done => {}
         }
         result
@@ -2955,7 +3461,7 @@ impl NativeFiles {
                     service.tasks.update(&id, |task| task.error = Some(reason));
                     Err(FileError::Paused)
                 }
-                Err(reason) => service.journal.remove(&id).and(Err(reason)),
+                Err(reason) => service.journal.remove_async(&id).await.and(Err(reason)),
             };
             if let Some(status) = service
                 .tasks
@@ -3037,73 +3543,84 @@ impl NativeFiles {
         ),
         FileError,
     > {
-        let peer = address.id.to_string();
-        self.authorize_file_contact(&peer, purpose)?;
-        let (flow, stream, guest_grant) = if self.member_pair(&peer) {
-            scope.require(None)?;
-            let contact = resources
-                .dial_service(address.clone(), MemberService::FileChannel)
-                .await
-                .map_err(file_contact_error)?;
-            let initial = contact
-                .channel(MemberService::FileChannel, None)
-                .await
-                .map_err(file_contact_error)?;
-            let owner = self.clone();
-            let (flow, stream) = channel::open(
-                initial,
-                self.channel_budget.clone(),
-                deadline,
-                purpose,
-                move |at, previous| {
-                    let resources = resources.clone();
-                    let address = address.clone();
-                    let owner = owner.clone();
-                    let peer = peer.clone();
-                    async move {
-                        owner
-                            .authorize_file_contact(&peer, purpose)
-                            .map_err(|_| FileError::AccessRevoked)?;
-                        resources
-                            .reconnect_channel(address, MemberService::FileChannel, at, &previous)
-                            .await
+        tokio::time::timeout_at(deadline, async {
+            let peer = address.id.to_string();
+            self.authorize_file_contact(&peer, purpose)?;
+            let (flow, stream, guest_grant) = if self.member_pair(&peer) {
+                scope.require(None)?;
+                let contact = resources
+                    .dial_service(address.clone(), MemberService::FileChannel)
+                    .await
+                    .map_err(file_contact_error)?;
+                let initial = contact
+                    .channel(MemberService::FileChannel, None)
+                    .await
+                    .map_err(file_contact_error)?;
+                let owner = self.clone();
+                let (flow, stream) = channel::open(
+                    initial,
+                    self.channel_budget.clone(),
+                    deadline,
+                    purpose,
+                    move |at, previous| {
+                        let resources = resources.clone();
+                        let address = address.clone();
+                        let owner = owner.clone();
+                        let peer = peer.clone();
+                        async move {
+                            owner
+                                .authorize_file_contact(&peer, purpose)
+                                .map_err(|_| FileError::AccessRevoked)?;
+                            resources
+                                .reconnect_channel(
+                                    address,
+                                    MemberService::FileChannel,
+                                    at,
+                                    &previous,
+                                )
+                                .await
+                        }
+                    },
+                )
+                .await?;
+                (flow, stream, None)
+            } else {
+                // The resource owner coalesces establishment. Stream credit and
+                // guest admission are independent per caller under its own budget.
+                let connection = self
+                    .dials
+                    .connect(&resources, address, MemberService::Files)
+                    .await
+                    .map_err(file_contact_error)?;
+                let mut stream = connection.stream(true).await.map_err(|error| {
+                    connection
+                        .peer_error()
+                        .unwrap_or_else(|| file_transfer::wire(error))
+                })?;
+                let guest_grant = file_transfer::open_guest_files(
+                    &mut stream,
+                    self.local_invitation,
+                    scope,
+                    |grant| self.permits_guest_files(&peer, grant),
+                )
+                .await?;
+                (
+                    FileFlow::Scoped(connection),
+                    file_transfer::FileStream::from_data(stream),
+                    Some(guest_grant),
+                )
+            };
+            Ok((
+                SendStream::new(flow, guest_grant, |flow| {
+                    if let FileFlow::Scoped(connection) = flow {
+                        connection.end(b"file send ended");
                     }
-                },
-            )
-            .await?;
-            (flow, stream, None)
-        } else {
-            let connection = self
-                .dials
-                .connect(&resources, address, MemberService::Files)
-                .await
-                .map_err(file_contact_error)?;
-            let mut stream = connection.stream(true).await.map_err(|error| {
-                connection
-                    .peer_error()
-                    .unwrap_or_else(|| file_transfer::wire(error))
-            })?;
-            let guest_grant = file_transfer::open_guest_files(
-                &mut stream,
-                self.local_invitation,
-                scope,
-                |grant| self.permits_guest_files(&peer, grant),
-            )
-            .await?;
-            (
-                FileFlow::Scoped(connection),
-                file_transfer::FileStream::from_data(stream),
-                Some(guest_grant),
-            )
-        };
-        Ok((
-            SendStream::new(flow, guest_grant, |flow| {
-                if let FileFlow::Scoped(connection) = flow {
-                    connection.end(b"file send ended");
-                }
-            }),
-            stream,
-        ))
+                }),
+                stream,
+            ))
+        })
+        .await
+        .map_err(|_| FileError::Interrupted)?
     }
 
     async fn prepare(
@@ -3125,6 +3642,7 @@ impl NativeFiles {
             return Err(FileError::Rejected);
         }
         let generation = self.generation.load(Ordering::Acquire);
+        self.paused_probes.lock().unwrap().remove(&offer.id);
         self.enforce_access();
         self.expire_partials().await;
         let mut partials = self.partials.lock().await;
@@ -3163,14 +3681,7 @@ impl NativeFiles {
                     let last =
                         checkpoint.next_entry - u64::from(checkpoint.current_offset.is_none());
                     let entries = if offer.tree_entries.is_some() {
-                        (1..=last)
-                            .map(|id| {
-                                manifest
-                                    .read(id)?
-                                    .map(|record| record.entry)
-                                    .ok_or(FileError::SaveFailed)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
+                        manifest.entries(last, cancel).await?
                     } else {
                         Vec::new()
                     };
@@ -3227,6 +3738,8 @@ impl NativeFiles {
                 };
             }
             let sink = ReceiveSink {
+                pending_manifest: None,
+                publication: None,
                 task: offer.id.clone(),
                 journal: self.journal.clone(),
                 adapter,
@@ -3299,17 +3812,21 @@ impl NativeFiles {
                 backend,
             }
         } else {
-            let dir = self
+            let setting = self
                 .directory
                 .lock()
                 .unwrap()
                 .clone()
-                .ok_or(FileError::ServiceDisabled)?
-                .resolve()?;
+                .ok_or(FileError::ServiceDisabled)?;
+            let dir = tokio::task::spawn_blocking(move || setting.resolve())
+                .await
+                .map_err(|_| FileError::SaveFailed)??;
             self.prepare_local_sink(&dir, offer).await?
         };
         let external = matches!(&adapter, ReceiveAdapter::External(_));
         let mut sink = ReceiveSink {
+            pending_manifest: None,
+            publication: None,
             task: offer.id.clone(),
             journal: self.journal.clone(),
             adapter,
@@ -3379,9 +3896,12 @@ impl NativeFiles {
         offer: &FileOffer,
     ) -> Result<ReceiveAdapter, FileError> {
         Ok(if offer.tree_entries.is_some() {
-            ReceiveAdapter::Directory(
-                TreeSink::new(dir, &offer.name)?.with_manifest(self.journal.tree(&offer.id)),
-            )
+            let directory = dir.to_owned();
+            let name = offer.name.clone();
+            let sink = tokio::task::spawn_blocking(move || TreeSink::new(&directory, &name))
+                .await
+                .map_err(|_| FileError::SaveFailed)??;
+            ReceiveAdapter::Directory(sink.with_manifest(self.journal.tree(&offer.id)))
         } else {
             ReceiveAdapter::File(NativeSink::new(dir, offer).await?)
         })
@@ -3532,9 +4052,19 @@ impl NativeFiles {
                     }
                 },
                 |offer| async move {
-                    let _ = self
-                        .recover_companion_receipt(offer, peer, guest_grant)
-                        .await;
+                    if self.external_backend().is_none() {
+                        if self
+                            .recover_native_receipt(offer, peer, guest_grant)
+                            .await
+                            .is_err()
+                        {
+                            return file_transfer::ReceiveCleanup::Publishing;
+                        }
+                    } else {
+                        let _ = self
+                            .recover_companion_receipt(offer, peer, guest_grant)
+                            .await;
+                    }
                     self.journal.cleanup(offer, peer, guest_grant)
                 },
             )
@@ -3567,6 +4097,8 @@ impl NativeFiles {
             wait_for_sender(&connection).await;
             return;
         };
+        // Never let reciprocal CheckSender probes wake each other.
+        self.journal.retry_peer(&peer);
         let Some(request) = self
             .answer_receive_request(&request, &mut stream, &peer, guest_grant)
             .await
@@ -3676,6 +4208,16 @@ impl NativeFiles {
             request.retained_only(),
         )
         .await;
+        // Non-interruption stops do not call saved_during_close. Drain any
+        // pending owner before releasing the reservation or allowing cleanup.
+        let draining = partial.sink.publication.is_some();
+        if draining {
+            let _ = partial.sink.join_publication().await;
+            if !partial.sink.publication_committed() {
+                let reason = self.tasks.stop_reason(&id);
+                file_transfer::discard_partial(&mut *partial, &self.tasks, reason).await;
+            }
+        }
         partial.sink.active = None;
         let managed = matches!(partial.sink.adapter, ReceiveAdapter::Companion { .. });
         if result.is_err()
@@ -3695,11 +4237,15 @@ impl NativeFiles {
             });
         }
         self.mark_companion_cleanup_pending(&id);
-        if result.is_err()
-            && (managed || !matches!(result, Err(FileError::Interrupted | FileError::Paused)))
+        if draining
+            || (managed && partial.receipt.is_some())
+            || result.is_err()
+                && (managed
+                    || partial.sink.publication_committed()
+                    || !matches!(result, Err(FileError::Interrupted | FileError::Paused)))
         {
-            // Reopen a managed partial from the last durable offset, even if
-            // another Conn #4 has already replaced the interrupted attachment.
+            // A published name must be reconciled via its journal, never
+            // reopened for writes. Managed partials also outlive Conn #4.
             self.partials.lock().await.remove(&id);
         }
         drop(partial);
@@ -4170,6 +4716,88 @@ mod storage_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn published_file_and_tree_survive_sync_failure_without_a_second_name() {
+        use crate::native_files::faults::Fault;
+        for tree in [false, true] {
+            let profile = tempfile::tempdir().unwrap();
+            let user = tempfile::tempdir().unwrap();
+            let id = "00000000000000000000000000000001";
+            let mut checkpoint = checkpoint(id, "saved", if tree { b"" } else { b"body" });
+            let journal = journal::Journal::open(profile.path()).unwrap();
+            let adapter = if tree {
+                checkpoint.identity.offer.tree_entries = Some(0);
+                ReceiveAdapter::Directory(TreeSink::new(user.path(), "saved").unwrap())
+            } else {
+                let mut file = NativeSink::new(user.path(), &checkpoint.identity.offer)
+                    .await
+                    .unwrap();
+                file.write(0, b"body".to_vec()).await.unwrap();
+                ReceiveAdapter::File(file)
+            };
+            let mut sink = ReceiveSink {
+                pending_manifest: None,
+                publication: None,
+                task: id.into(),
+                journal,
+                adapter,
+                active: None,
+            };
+            sink.persist(&checkpoint).await.unwrap();
+            let fault = Fault::DirectorySync.inject(user.path());
+            assert_eq!(
+                sink.save_checkpoint(&checkpoint).await,
+                Err(FileError::SaveFailed)
+            );
+            assert!(sink.publication_committed());
+            assert!(sink.local_path().is_none());
+            assert_eq!(sink.discard().await, Err(FileError::SaveFailed));
+            assert!(sink.journal.clear_partial(id).is_err());
+            assert!(sink.journal.publishing(id).is_some());
+            drop(sink);
+            let open = || {
+                NativeFiles::open(
+                    test_gate(),
+                    ChannelContext::new(Default::default()).unwrap(),
+                    profile.path(),
+                    None,
+                )
+                .unwrap()
+            };
+            let files = open();
+            let task = &checkpoint.identity;
+            let recover = || files.recover_native_receipt(&task.offer, &task.peer, None);
+            assert_eq!(recover().await, Err(FileError::SaveFailed));
+            assert!(files.tasks.status_for(id).unwrap().receipt.is_none());
+            let saved = user.path().join("saved");
+            if tree {
+                assert!(saved.is_dir());
+            } else {
+                assert_eq!(std::fs::read(&saved).unwrap(), b"body");
+            }
+            drop(fault);
+            let displaced = user.path().join("moved");
+            std::fs::rename(&saved, &displaced).unwrap();
+            std::fs::write(&saved, b"else").unwrap();
+            assert_eq!(recover().await, Err(FileError::SaveFailed));
+            assert_eq!(std::fs::read(&saved).unwrap(), b"else");
+            assert!(open().journal.publishing(id).is_some());
+            std::fs::remove_file(&saved).unwrap();
+            std::fs::rename(displaced, &saved).unwrap();
+            recover().await.unwrap();
+            assert_eq!(
+                files.tasks.status_for(id).unwrap().receipt,
+                Some(checkpoint.receipt("saved".into()))
+            );
+            assert_eq!(
+                open().tasks.status_for(id).unwrap().local_path.as_deref(),
+                Some(saved.as_path())
+            );
+            assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 1);
+        }
+    }
+
     #[test]
     fn abandon_removes_an_unconfirmed_sender_checkpoint_across_reopen() {
         let profile = tempfile::tempdir().unwrap();
@@ -4270,6 +4898,37 @@ mod storage_tests {
         assert_eq!(std::fs::read(&saved).unwrap(), b"saved");
         assert_eq!(std::fs::read(&discard).unwrap(), b"discard");
         assert_eq!(files.journal.legacy_intents().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cleared_receives_back_off_until_peer_contact_and_survive_reopen() {
+        let profile = tempfile::tempdir().unwrap();
+        let id = "00000000000000000000000000000001";
+        let identity = checkpoint(id, "saved.txt", b"saved").identity;
+        let open = || journal::Journal::open(profile.path()).unwrap();
+        let journal = open();
+        journal
+            .commit(journal::Record::Cleared {
+                identity: identity.clone(),
+                staging: None,
+            })
+            .await
+            .unwrap();
+        assert!(journal.restorable().is_empty());
+        assert_eq!(journal.cleared_tasks().len(), 1);
+        assert!(journal.cleared_tasks().is_empty());
+        journal.retry_peer("another peer");
+        assert!(journal.cleared_tasks().is_empty());
+        journal.retry_peer(&identity.peer);
+        assert_eq!(journal.cleared_tasks().len(), 1);
+        drop(journal);
+        let journal = open();
+        assert_eq!(journal.cleared_tasks().len(), 1);
+        journal
+            .ordered(move |journal| journal.forget_cleared(id))
+            .await
+            .unwrap();
+        assert!(open().cleared_tasks().is_empty());
     }
 
     #[tokio::test]
@@ -4505,6 +5164,24 @@ mod storage_tests {
                 assert_eq!(std::fs::read(&detached).unwrap(), original);
             }
         }
+    }
+
+    #[test]
+    fn bounded_collision_scan_rechecks_new_gaps_and_keeps_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        for name in file_transfer::saved_names("demo.pdf", 255, NATIVE_NAME_UNITS).take(100) {
+            std::fs::write(root.path().join(name), []).unwrap();
+        }
+        let next = || {
+            publication_names("demo.pdf", 255, NATIVE_NAME_UNITS, || {
+                tree_fs::open_root(root.path(), false)
+            })
+            .nth(16)
+            .unwrap()
+        };
+        assert_eq!(next(), "demo (101).pdf");
+        std::fs::remove_file(root.path().join("demo (51).pdf")).unwrap();
+        assert_eq!(next(), "demo (51).pdf");
     }
 
     #[test]

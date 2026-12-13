@@ -286,6 +286,27 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_contents(create_private_file(path)?, bytes)
 }
 
+/// One ordered disk lane per durability domain. Admission precedes dispatch;
+/// dropping the waiter cannot release the lane under an in-flight rename.
+/// Callers own the generation check and live-state publication inside the job.
+#[derive(Default)]
+pub(crate) struct PrivateFileOwner(std::sync::Arc<tokio::sync::Mutex<()>>);
+
+impl PrivateFileOwner {
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let guard = self.0.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            job()
+        })
+        .await
+        .map_err(io::Error::other)
+    }
+}
+
 /// Same-directory no-overwrite creation of a fully flushed private file.
 /// A directory sync error can leave the complete target visible.
 pub(crate) fn write_private_new_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -320,6 +341,7 @@ pub(crate) fn replace_private_contents(path: &Path, bytes: &[u8]) -> io::Result<
 /// Replacement and directory sync are deliberately separate decisions.
 pub(crate) struct PrivateReplacement {
     temporary: PathBuf,
+    renamed: bool,
     target: PathBuf,
 }
 
@@ -330,6 +352,7 @@ impl PrivateReplacement {
         let file = create_private_file(&temporary)?;
         let staged = Self {
             temporary,
+            renamed: false,
             target: path.to_owned(),
         };
         // Drop the file before MoveFileExW on Windows.
@@ -337,8 +360,10 @@ impl PrivateReplacement {
         Ok(staged)
     }
 
-    pub(crate) fn replace(self) -> io::Result<()> {
-        replace_file(&self.temporary, &self.target)
+    pub(crate) fn replace(mut self) -> io::Result<()> {
+        replace_file(&self.temporary, &self.target)?;
+        self.renamed = true;
+        Ok(())
     }
 
     /// Publish without overwriting. The caller still owes a directory sync.
@@ -351,7 +376,9 @@ impl PrivateReplacement {
 
 impl Drop for PrivateReplacement {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temporary);
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.temporary);
+        }
     }
 }
 

@@ -1,5 +1,8 @@
 //! Android owns VPN consent and interface construction; Rust owns detached packet fds.
 
+#[path = "unix_packet.rs"]
+mod unix_packet;
+
 use std::{
     future::poll_fn,
     io,
@@ -27,6 +30,7 @@ use super::{
     TunAddressConfig, TunApplied, TunConfig, TunDesired, TunDriver, TunError, TunIdentity,
     TunRoute, TunRouteIntent, bump_roaming, closed, register_fd,
 };
+use crate::native_client::AndroidLinkSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AndroidTunSpec {
@@ -44,10 +48,17 @@ pub struct AndroidTunLease {
     pub fd: OwnedFd,
 }
 
-/// One NetworkCallback snapshot, excluding MioCube's own VPN.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AndroidNetworkInventory {
+/// The capture stamp also dates explicit invalidations (snapshot = None).
+pub struct AndroidObservation {
     pub wifi_epoch: u64,
+    pub sequence: u64,
+    pub snapshot: Option<AndroidNetworkInventory>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AndroidNetworkInventory {
+    pub interfaces: Vec<AndroidLinkSnapshot>,
+    pub identity: Option<(u64, String, u32)>,
     pub physical_subnets: Vec<ExitCandidate>,
     pub physical_prefixes: Vec<TunRoute>,
     pub overlay_prefixes: Vec<(String, IpAddr, u8)>,
@@ -55,7 +66,7 @@ pub struct AndroidNetworkInventory {
 }
 
 impl AndroidNetworkInventory {
-    fn validated(mut self) -> Self {
+    fn validated(mut self, wifi_epoch: u64) -> Self {
         use super::Ipv4Cidr;
         let private = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
             .map(|range| range.parse::<Ipv4Cidr>().unwrap());
@@ -74,21 +85,70 @@ impl AndroidNetworkInventory {
                 && prefix.contains_unicast_host(nic.local_ip)
                 && self.local_ips.contains(&IpAddr::V4(nic.local_ip))
                 && candidate.android.is_some_and(|id| {
-                    id.network_handle != 0 && (1..=self.wifi_epoch).contains(&id.network_generation)
+                    id.network_handle != 0 && (1..=wifi_epoch).contains(&id.network_generation)
                 })
         });
+        self.local_ips.sort_unstable();
+        self.local_ips.dedup();
+        self.physical_prefixes.sort_unstable();
+        self.physical_prefixes.dedup();
+        self.overlay_prefixes.sort_unstable();
+        self.overlay_prefixes.dedup();
+        self.physical_subnets.sort_by(|a, b| {
+            candidate_key(a)
+                .cmp(&candidate_key(b))
+                .then_with(|| a.physical.metric.cmp(&b.physical.metric))
+        });
+        self.physical_subnets.dedup();
+        for link in &mut self.interfaces {
+            link.addresses.sort_unstable();
+            link.addresses.dedup();
+        }
+        self.interfaces
+            .sort_by(|a, b| link_key(a).cmp(&link_key(b)));
         self
     }
+}
+
+fn candidate_key(entry: &ExitCandidate) -> (u64, u64, u32, &str, Ipv4Addr, super::Ipv4Cidr) {
+    let network = entry.android.expect("validated Wi-Fi candidate");
+    let nic = &entry.physical;
+    (
+        network.network_handle,
+        network.network_generation,
+        nic.interface_index,
+        &nic.interface_name,
+        nic.local_ip,
+        nic.cidr,
+    )
+}
+
+fn link_key(link: &AndroidLinkSnapshot) -> (&str, Option<u32>, bool, bool, &[(IpAddr, u8)]) {
+    (
+        &link.name,
+        link.index,
+        link.is_default,
+        link.overlay,
+        &link.addresses,
+    )
 }
 
 pub trait AndroidVpnHost: Send + Sync {
     /// Probe prerequisites without prompting for consent or creating an interface.
     fn check_support(&self) -> io::Result<()>;
+    /// Hosts with a staged startup override this and wake reconciliation on commit.
+    /// Membership and consent still belong to reconfigure_tun.
+    fn activation_ready(&self) -> bool {
+        true
+    }
     /// Establish a replacement with this package disallowed. Transfer the detached fd once.
     fn reconfigure_tun(&self, spec: &AndroidTunSpec) -> io::Result<AndroidTunLease>;
     /// Release service-side state. Safe before establishment and after onRevoke.
     fn close_tun(&self, lease_generation: u64) -> io::Result<()>;
-    fn network_inventory(&self) -> io::Result<AndroidNetworkInventory>;
+    fn network_inventory(&self) -> io::Result<AndroidObservation>;
+    /// Synchronous netwatch store only. Must not reenter the registry.
+    fn publish_interfaces(&self, links: Option<Vec<AndroidLinkSnapshot>>);
+    fn schedule_refresh(&self);
     /// Synchronously select the exact Network, protect the socket and recheck
     /// both lifetimes. The descriptor must not escape this call.
     fn bind_lan_socket(
@@ -104,6 +164,10 @@ struct Registry {
     host: Option<Arc<dyn AndroidVpnHost>>,
     active: Weak<Shared>,
     inventory: Option<AndroidNetworkInventory>,
+    verified: Vec<(u64, LanInterfaceBinding)>,
+    binding_revision: u64,
+    sampled_epoch: u64,
+    sequence: u64,
     wifi_epoch: u64,
     exits: Weak<super::super::NativeVirtualNetwork>,
 }
@@ -113,8 +177,22 @@ static ROAMING: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0
 
 pub fn register_android_vpn_host(host: Arc<dyn AndroidVpnHost>) {
     let mut registry = REGISTRY.lock().unwrap();
+    host.publish_interfaces(None);
     registry.host = Some(host);
     registry.inventory = None;
+    registry.invalidate_probes();
+    bump_roaming(&ROAMING);
+}
+
+pub fn unregister_android_vpn_host() {
+    let mut registry = REGISTRY.lock().unwrap();
+    if let Some(host) = registry.host.take() {
+        host.publish_interfaces(None);
+    }
+    registry.inventory = None;
+    registry.invalidate_probes();
+    drop(registry);
+    fence_exits();
     bump_roaming(&ROAMING);
 }
 
@@ -165,7 +243,13 @@ pub fn on_wifi_changed(handle: u64, epoch: u64) {
         if epoch < registry.wifi_epoch {
             return;
         }
+        if epoch > registry.wifi_epoch
+            && let Some(host) = &registry.host
+        {
+            host.publish_interfaces(None);
+        }
         registry.wifi_epoch = epoch;
+        registry.invalidate_probes();
         if let Some(snapshot) = &mut registry.inventory {
             snapshot.physical_subnets.retain(|entry| {
                 entry
@@ -183,6 +267,7 @@ pub(in crate::virtual_network) fn binding_failed(
     flow: &SnatFlowMeta,
     reason: &io::Error,
 ) {
+    REGISTRY.lock().unwrap().invalidate_probes();
     if let Some(owner) = exit_owner() {
         owner.android_binding_failed(pin, flow, reason);
     }
@@ -200,24 +285,84 @@ fn active_lease() -> Option<(Arc<Shared>, u64)> {
     Some((owner, generation))
 }
 
+// Lock order matches identity publication. The callback must be a single
+// nonblocking socket poll; no platform/JNI call or owner re-entry is allowed.
+pub(in crate::virtual_network) fn with_binding<T>(
+    pin: &LanInterfaceBinding,
+    dst: Option<Ipv4Addr>,
+    submit: impl FnOnce(u64) -> T,
+) -> Option<T> {
+    let registry = REGISTRY.lock().unwrap();
+    let owner = registry.active.upgrade()?;
+    if !Arc::ptr_eq(registry.host.as_ref()?, &owner.host) {
+        return None;
+    }
+    let network = pin.android?;
+    let key = (
+        network.network_handle,
+        network.network_generation,
+        pin.interface_index,
+        pin.interface_name.as_str(),
+        pin.local_ip,
+        pin.subnet,
+    );
+    let snapshot = registry.inventory.as_ref()?;
+    if dst.is_some_and(|ip| snapshot.local_ips.binary_search(&IpAddr::V4(ip)).is_ok())
+        || snapshot
+            .physical_subnets
+            .binary_search_by(|e| candidate_key(e).cmp(&key))
+            .is_err()
+    {
+        return None;
+    }
+    let state = owner.io.lock().unwrap();
+    if state.rebuilding || state.packet.is_none() {
+        return None;
+    }
+    Some(submit(state.generation?))
+}
+
 pub(in crate::virtual_network) fn current_binding(
     pin: &LanInterfaceBinding,
     dst: Option<Ipv4Addr>,
 ) -> bool {
-    active_lease().is_some()
-        && REGISTRY
-            .lock()
-            .unwrap()
-            .inventory
-            .as_ref()
-            .is_some_and(|snapshot| {
-                pin.android.is_some()
-                    && dst.is_none_or(|ip| !snapshot.local_ips.contains(&IpAddr::V4(ip)))
-                    && snapshot
-                        .physical_subnets
-                        .iter()
-                        .any(|entry| pin.matches(entry))
-            })
+    with_binding(pin, dst, |_| ()).is_some()
+}
+
+/// Reuse only successful capability probes, never a socket or a failed
+/// observation. Real flow creation still binds and protects every descriptor.
+pub(in crate::virtual_network) fn probe_once(
+    pin: &LanInterfaceBinding,
+    probe: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let lease = || {
+        with_binding(pin, None, |id| id).ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))
+    };
+    let generation = lease()?;
+    let revision = {
+        let registry = REGISTRY.lock().unwrap();
+        if registry
+            .verified
+            .iter()
+            .any(|(id, p)| *id == generation && p == pin)
+        {
+            return Ok(());
+        }
+        registry.binding_revision
+    };
+    probe()?;
+    if lease()? != generation {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    let mut registry = REGISTRY.lock().unwrap();
+    if revision != registry.binding_revision {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    registry
+        .verified
+        .retain(|(id, p)| *id == generation && p != pin);
+    registry.verified.push((generation, pin.clone()));
+    Ok(())
 }
 
 pub(in crate::virtual_network) fn bind_socket(
@@ -272,11 +417,10 @@ pub fn suspend_data_plane() {
     }
 }
 
-pub fn update_interface_identity(generation: u64, name: String, index: u32) {
+fn update_interface_identity(shared: &Shared, generation: u64, name: String, index: u32) {
     if name.is_empty() || index == 0 {
         return;
     }
-    let Some(shared) = active_owner() else { return };
     let mut state = shared.io.lock().unwrap();
     if state.generation != Some(generation) || *shared.shutdown.borrow() {
         return;
@@ -286,31 +430,92 @@ pub fn update_interface_identity(generation: u64, name: String, index: u32) {
         index,
         mtu: MIOCUBE_TUN_MTU,
     };
-    if state.identity.as_ref() != Some(&identity) {
-        state.identity = Some(identity);
-        bump_roaming(&ROAMING);
-    }
+    state.identity = Some(identity);
 }
 
-/// None invalidates the snapshot: the next inventory read queries the host.
-pub fn notify_android_network_changed(inventory: Option<AndroidNetworkInventory>) {
+/// Push and pull observations share the same commit point with Wi-Fi loss.
+/// No platform enumeration, exit fencing or endpoint work under the registry lock.
+pub fn publish_android_observation(observation: AndroidObservation) {
+    commit_observation(observation, None);
+}
+
+fn commit_observation(
+    observation: AndroidObservation,
+    query: Option<&Arc<dyn AndroidVpnHost>>,
+) -> bool {
+    let AndroidObservation {
+        wifi_epoch,
+        sequence,
+        snapshot,
+    } = observation;
+    let next = snapshot.map(|snapshot| snapshot.validated(wifi_epoch));
     let mut registry = REGISTRY.lock().unwrap();
-    if inventory
-        .as_ref()
-        .is_some_and(|s| s.wifi_epoch < registry.wifi_epoch)
+    let Some(host) = registry.host.clone() else {
+        return false;
+    };
+    if wifi_epoch < registry.wifi_epoch
+        || sequence <= registry.sequence
+        || query.is_some_and(|source| !Arc::ptr_eq(source, &host))
     {
-        return;
+        return false;
     }
-    if let Some(snapshot) = &inventory {
-        registry.wifi_epoch = snapshot.wifi_epoch;
+    let epoch_changed = registry.sampled_epoch != wifi_epoch;
+    let had_inventory = registry.inventory.is_some();
+    let (links_changed, routes_changed) = match (&registry.inventory, &next) {
+        (Some(old), Some(new)) if !epoch_changed => (
+            !old.interfaces
+                .iter()
+                .map(link_key)
+                .eq(new.interfaces.iter().map(link_key)),
+            old.identity != new.identity
+                || old.local_ips != new.local_ips
+                || old.physical_subnets != new.physical_subnets
+                || old.physical_prefixes != new.physical_prefixes
+                || old.overlay_prefixes != new.overlay_prefixes,
+        ),
+        (None, None) if !epoch_changed => (false, false),
+        _ => (true, true),
+    };
+    registry.wifi_epoch = wifi_epoch;
+    registry.sampled_epoch = wifi_epoch;
+    registry.sequence = sequence;
+    if !links_changed && !routes_changed {
+        return true;
     }
-    registry.inventory = inventory.map(AndroidNetworkInventory::validated);
+    if let Some((generation, name, index)) = next.as_ref().and_then(|s| s.identity.as_ref())
+        && let Some(shared) = registry.active.upgrade()
+    {
+        update_interface_identity(&shared, *generation, name.clone(), *index);
+    }
+    if links_changed {
+        host.publish_interfaces(next.as_ref().map(|s| s.interfaces.clone()));
+    }
+    registry.invalidate_probes();
+    registry.inventory = next;
     drop(registry);
-    fence_exits();
-    bump_roaming(&ROAMING);
+    // A cache fill must not cancel the very VN probe that requested it.
+    if routes_changed && (query.is_none() || had_inventory) {
+        fence_exits();
+        bump_roaming(&ROAMING);
+    }
+    if links_changed {
+        host.schedule_refresh();
+    }
+    true
 }
 
 impl Registry {
+    fn invalidate_probes(&mut self) {
+        self.verified.clear();
+        self.binding_revision = self.binding_revision.wrapping_add(1);
+    }
+
+    fn current_inventory(&self) -> Option<&AndroidNetworkInventory> {
+        self.inventory
+            .as_ref()
+            .filter(|_| self.sampled_epoch == self.wifi_epoch)
+    }
+
     fn host(&self) -> io::Result<Arc<dyn AndroidVpnHost>> {
         self.host.clone().ok_or_else(|| {
             io::Error::new(
@@ -327,50 +532,47 @@ pub(super) fn check_support() -> io::Result<()> {
 }
 
 fn network_inventory() -> io::Result<AndroidNetworkInventory> {
-    loop {
-        let (host, generation) = {
-            let registry = REGISTRY.lock().unwrap();
-            if let Some(snapshot) = registry
-                .inventory
-                .as_ref()
-                .filter(|s| s.wifi_epoch >= registry.wifi_epoch)
-            {
-                return Ok(snapshot.clone());
-            }
-            (registry.host()?, *ROAMING.borrow())
-        };
-        // Do not hold the registry lock across a platform call. A callback may
-        // supply a newer snapshot (or invalidate this query) before it returns.
-        let result = host.network_inventory();
-        let mut registry = REGISTRY.lock().unwrap();
-        if generation == *ROAMING.borrow() {
-            if let Some(snapshot) = registry
-                .inventory
-                .as_ref()
-                .filter(|s| s.wifi_epoch >= registry.wifi_epoch)
-            {
-                return Ok(snapshot.clone());
-            }
-            let snapshot = result?.validated();
-            if snapshot.wifi_epoch < registry.wifi_epoch {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Wi-Fi inventory superseded",
-                ));
-            }
-            registry.wifi_epoch = snapshot.wifi_epoch;
-            registry.inventory = Some(snapshot.clone());
-            return Ok(snapshot);
-        }
+    // Only blocking cache misses serialize. Pushes and loss fences never
+    // wait for an enumeration, and a waiting pull consumes their result.
+    static PULL: Mutex<()> = Mutex::new(());
+    if let Some(snapshot) = REGISTRY.lock().unwrap().current_inventory() {
+        return Ok(snapshot.clone());
     }
+    let _pull = PULL.lock().unwrap();
+    let host = {
+        let registry = REGISTRY.lock().unwrap();
+        if let Some(snapshot) = registry.current_inventory() {
+            return Ok(snapshot.clone());
+        }
+        registry.host()?
+    };
+    let observation = match host.network_inventory() {
+        Ok(observation) => observation,
+        Err(error) => {
+            return REGISTRY
+                .lock()
+                .unwrap()
+                .current_inventory()
+                .cloned()
+                .ok_or(error);
+        }
+    };
+    let accepted = commit_observation(observation, Some(&host));
+    let registry = REGISTRY.lock().unwrap();
+    registry.current_inventory().cloned().ok_or_else(|| {
+        if accepted {
+            io::Error::other("Android network inventory unavailable")
+        } else {
+            io::Error::new(io::ErrorKind::WouldBlock, "Wi-Fi inventory superseded")
+        }
+    })
 }
 
 pub(in crate::virtual_network) fn cached_inventory() -> io::Result<Vec<(String, IpAddr, u8)>> {
     REGISTRY
         .lock()
         .unwrap()
-        .inventory
-        .as_ref()
+        .current_inventory()
         .map(|snapshot| snapshot.overlay_prefixes.clone())
         .ok_or_else(|| io::Error::other("Android network inventory unavailable"))
 }
@@ -557,6 +759,7 @@ impl Shared {
             ));
         }
         validate_android_routes(&routes, Some(pool))?;
+        let activation_ready = self.host.activation_ready();
         let mut control = self.control.lock().unwrap();
         let mut spec = AndroidTunSpec {
             mtu: MIOCUBE_TUN_MTU,
@@ -576,6 +779,12 @@ impl Shared {
                 }
             } else if spec.addresses == TunAddressConfig::default()
                 && control.retiring_generation.is_none()
+            {
+                return Ok(state.applied());
+            }
+            if spec.addresses != TunAddressConfig::default()
+                && state.packet.is_none()
+                && !activation_ready
             {
                 return Ok(state.applied());
             }
@@ -729,16 +938,7 @@ impl TunDriver for AndroidTun {
     }
 
     fn read_packet<'a>(&'a self) -> BoxFuture<'a, io::Result<Vec<u8>>> {
-        Box::pin(self.packet_io(Interest::READABLE, |fd, buf| {
-            let n = rustix::io::read(fd, &mut *buf)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Android TUN returned EOF",
-                ));
-            }
-            Ok(buf[..n].to_vec())
-        }))
+        Box::pin(self.packet_io(Interest::READABLE, unix_packet::read))
     }
 
     fn write_packet<'a>(&'a self, packet: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
@@ -869,16 +1069,38 @@ mod tests {
         builds: AtomicU32,
         closes: AtomicU32,
         fail_close: AtomicBool,
+        preparing: AtomicBool,
         deny_lan: AtomicBool,
         lose_on_bind: AtomicBool,
         last_close: AtomicU64,
         peer: Mutex<Option<UnixStream>>,
         inventory: Mutex<AndroidNetworkInventory>,
+        links: Mutex<Vec<Option<Vec<String>>>>,
+        refreshes: AtomicU32,
         stale_revoke: AtomicU64,
         revoke_during_establish: AtomicBool,
     }
 
+    impl MockHost {
+        fn capture(&self, snapshot: Option<AndroidNetworkInventory>) -> AndroidObservation {
+            static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+            AndroidObservation {
+                sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                wifi_epoch: wifi_epoch(),
+                snapshot,
+            }
+        }
+
+        fn publish(&self, snapshot: Option<AndroidNetworkInventory>) {
+            publish_android_observation(self.capture(snapshot));
+        }
+    }
+
     impl AndroidVpnHost for MockHost {
+        fn activation_ready(&self) -> bool {
+            !self.preparing.load(Ordering::Acquire)
+        }
+
         fn check_support(&self) -> io::Result<()> {
             Ok(())
         }
@@ -902,6 +1124,7 @@ mod tests {
                 assert!(!reauthorization_required());
             }
             update_interface_identity(
+                &active_owner().unwrap(),
                 spec.lease_generation,
                 format!("android-test-{index}"),
                 index,
@@ -939,8 +1162,19 @@ mod tests {
             Ok(())
         }
 
-        fn network_inventory(&self) -> io::Result<AndroidNetworkInventory> {
-            Ok(self.inventory.lock().unwrap().clone())
+        fn network_inventory(&self) -> io::Result<AndroidObservation> {
+            Ok(self.capture(Some(self.inventory.lock().unwrap().clone())))
+        }
+
+        fn publish_interfaces(&self, links: Option<Vec<AndroidLinkSnapshot>>) {
+            self.links
+                .lock()
+                .unwrap()
+                .push(links.map(|links| links.into_iter().map(|link| link.name).collect()));
+        }
+
+        fn schedule_refresh(&self) {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1013,7 +1247,13 @@ mod tests {
         public.physical.cidr = "203.0.113.0/24".parse().unwrap();
         public.physical.local_ip = "203.0.113.1".parse().unwrap();
         let snapshot = AndroidNetworkInventory {
-            wifi_epoch: 7,
+            interfaces: vec![AndroidLinkSnapshot {
+                name: "wlan0".into(),
+                index: Some(15),
+                is_default: true,
+                overlay: false,
+                addresses: vec![(physical.local_ip.into(), 24)],
+            }],
             physical_subnets: vec![candidate.clone(), gateway, no_index, public.clone()],
             physical_prefixes: vec![TunRoute::V4(physical.cidr)],
             local_ips: vec![physical.local_ip.into(), public.physical.local_ip.into()],
@@ -1023,8 +1263,9 @@ mod tests {
         conflict
             .overlay_prefixes
             .push(("other".into(), physical.local_ip.into(), 25));
-        assert!(conflict.validated().physical_subnets.is_empty());
-        notify_android_network_changed(Some(snapshot.clone()));
+        on_wifi_changed(42, 7);
+        assert!(conflict.validated(7).physical_subnets.is_empty());
+        host.publish(Some(snapshot.clone()));
         let probed = super::super::probe_host_network_inventory().unwrap();
         assert_eq!(probed.physical_subnets, [candidate]);
         assert_eq!(
@@ -1046,10 +1287,71 @@ mod tests {
         host.deny_lan.store(true, Ordering::Relaxed);
         assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         host.deny_lan.store(false, Ordering::Relaxed);
+        // An identical DHCP observation keeps the existing pin usable.
+        let publications = host.links.lock().unwrap().len();
+        let refreshes = host.refreshes.load(Ordering::Relaxed);
+        let mut duplicate = snapshot.clone();
+        duplicate.local_ips.reverse();
+        let observation = host.capture(Some(duplicate));
+        let sequence = observation.sequence;
+        publish_android_observation(observation);
+        assert_eq!(REGISTRY.lock().unwrap().sequence, sequence);
+        assert_eq!(host.links.lock().unwrap().len(), publications);
+        assert_eq!(host.refreshes.load(Ordering::Relaxed), refreshes);
+        assert!(current_binding(&pin, None));
+        bind().unwrap();
+        let lease = active_generation();
+        let mut delayed = snapshot.clone();
+        delayed.identity = Some((lease, "stale".into(), 98));
+        let query = REGISTRY.lock().unwrap().host().unwrap();
+        let paused = host.capture(Some(delayed.clone()));
+        let paused_query = host.capture(Some(delayed));
+        let invalidation = host.capture(None);
         host.lose_on_bind.store(true, Ordering::Relaxed);
         assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::AddrNotAvailable);
-        notify_android_network_changed(Some(snapshot));
+        on_wifi_changed(42, 9);
+        let publications = host.links.lock().unwrap().len();
+        let refreshes = host.refreshes.load(Ordering::Relaxed);
+        publish_android_observation(paused);
+        assert!(!commit_observation(paused_query, Some(&query)));
+        publish_android_observation(invalidation);
+        assert_eq!(host.links.lock().unwrap().len(), publications);
+        assert_eq!(host.refreshes.load(Ordering::Relaxed), refreshes);
+        assert_eq!(tun.identity().index, 1);
         assert!(!current_binding(&pin, None));
+        assert!(cached_inventory().is_err());
+
+        let mut replacement = snapshot;
+        replacement.physical_subnets[0]
+            .android
+            .as_mut()
+            .unwrap()
+            .network_generation = 9;
+        replacement.identity = Some((lease, "fresh".into(), 99));
+        *host.inventory.lock().unwrap() = replacement;
+        let fresh = network_inventory().unwrap();
+        assert_eq!(
+            fresh.physical_subnets[0]
+                .android
+                .unwrap()
+                .network_generation,
+            9
+        );
+        assert_eq!(
+            host.links.lock().unwrap().last(),
+            Some(&Some(vec!["wlan0".to_owned()]))
+        );
+        assert_eq!(tun.identity().index, 99);
+        assert_eq!(host.refreshes.load(Ordering::Relaxed), refreshes + 1);
+        assert!(!current_binding(&pin, None));
+        let older = host.capture(None);
+        host.publish(Some(AndroidNetworkInventory::default()));
+        publish_android_observation(older);
+        assert!(cached_inventory().unwrap().is_empty());
+        assert_eq!(host.links.lock().unwrap().last(), Some(&Some(vec![])));
+        host.publish(None);
+        assert!(cached_inventory().is_err());
+        assert_eq!(host.links.lock().unwrap().last(), Some(&None));
         assert!(socket.local_addr().is_ok());
         tun.close().await.unwrap();
         REGISTRY.lock().unwrap().wifi_epoch = 0;
@@ -1077,13 +1379,13 @@ mod tests {
                 local_ips: vec!["192.168.1.2".parse().unwrap()],
                 ..Default::default()
             };
-            notify_android_network_changed(Some(snapshot.clone()));
+            host.publish(Some(snapshot.clone()));
             roaming.changed().await.unwrap();
             let inventory = tun.host_network_inventory().unwrap();
             assert_eq!(inventory.physical_prefixes, snapshot.physical_prefixes);
             assert_eq!(inventory.overlay_prefixes, snapshot.overlay_prefixes);
             assert_eq!(inventory.local_ips, snapshot.local_ips);
-            notify_android_network_changed(None);
+            host.publish(None);
             assert!(
                 tun.host_network_inventory()
                     .unwrap()
@@ -1096,6 +1398,11 @@ mod tests {
                 async move { tun.write_packet(b"first").await }
             })
             .await;
+            host.preparing.store(true, Ordering::Release);
+            assert!(!tun.apply_config(desired(1)).await.unwrap().active);
+            assert_eq!(host.builds.load(Ordering::Relaxed), 0);
+            assert!(tun.shared.io.lock().unwrap().generation.is_none());
+            host.preparing.store(false, Ordering::Release);
             let initial = tun.apply_config(desired(1)).await.unwrap();
             assert!(initial.active);
             assert_eq!(initial.identity.index, 1);
@@ -1131,8 +1438,12 @@ mod tests {
             on_vpn_revoked(old);
             assert!(tun.is_active() && !reauthorization_required());
             // A late identity update for the same lease must not rebuild it.
-            update_interface_identity(new, "resolved".into(), 42);
-            update_interface_identity(old, "obsolete".into(), 99);
+            for (generation, name, index) in [(new, "resolved", 42), (old, "obsolete", 99)] {
+                host.publish(Some(AndroidNetworkInventory {
+                    identity: Some((generation, name.into(), index)),
+                    ..Default::default()
+                }));
+            }
             let reused = tun.apply_config(next.clone()).await.unwrap();
             assert_eq!(reused.lease_generation, Some(new));
             assert_eq!(reused.identity.index, 42);
@@ -1285,7 +1596,7 @@ mod tests {
             let stop = vn.disable_if_android_lease_matches(old);
             tokio::pin!(stop);
             assert!(futures_util::poll!(&mut stop).is_pending());
-            notify_android_network_changed(Some(AndroidNetworkInventory {
+            host.publish(Some(AndroidNetworkInventory {
                 physical_prefixes: vec![TunRoute::V4(live.pool.ipv4_cidr.parse().unwrap())],
                 ..Default::default()
             }));

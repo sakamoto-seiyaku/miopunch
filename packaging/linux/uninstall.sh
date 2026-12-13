@@ -2,31 +2,117 @@
 set -eu
 case "${1:---user}" in
     --user) prefix=$HOME/.local; unit=miocube-user.service; scope=--user ;;
-    --system) [ "$(id -u)" = 0 ] || exit 1
+    --system)
+        [ "$(id -u)" = 0 ] || { echo "Use root for --system" >&2; exit 1; }
         prefix=/usr/local; unit=miocube.service; scope=--system ;;
     *) echo "usage: uninstall.sh [--user|--system]" >&2; exit 2 ;;
 esac
 state=$prefix/lib/miocube-tar
-[ -f "$state/manifest" ] || exit 0
-if command -v systemctl >/dev/null && systemctl "$scope" is-active --quiet "$unit"; then
-    echo "Stop $unit before uninstalling" >&2; exit 1
-fi
-while read -r inode crc size path; do
-    case "$path" in
+
+validate_path() {
+    case "$1" in
         *..*) exit 1 ;;
         bin/miocube|bin/MioCube-Onboarding|lib/miocube-tar/uninstall.sh|lib/systemd/system/"$unit"|share/systemd/user/"$unit"|share/applications/miocube.desktop|share/doc/miocube/*|share/icons/hicolor/*/apps/miocube*) ;;
-        *) echo "Unexpected manifest path: $path" >&2; exit 1 ;;
+        *) echo "Unexpected manifest path: $1" >&2; exit 1 ;;
     esac
-    dest=$prefix/$path
-    if [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(stat -c '%d:%i' "$dest")" = "$inode" ] &&
-        [ "$(cksum <"$dest")" = "$crc $size" ]; then
-        rm -- "$dest"
-    elif [ -e "$dest" ] || [ -L "$dest" ]; then
-        echo "Preserving replacement: $dest" >&2
+}
+
+# One private staging directory per destination, even across mount points.
+stage_dir() {
+    validate_path "$1"
+    dest=$prefix/$1
+    stage=${dest%/*}/.miocube-$token-${dest##*/}
+}
+
+remove_owned() {
+    while read -r inode crc size path; do
+        validate_path "$path"
+        dest=$prefix/$path
+        if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+            actual=$(stat -c '%d:%i' "$dest")
+            digest=$(cksum <"$dest")
+            if [ "$actual" = "$inode" ] && [ "$digest" = "$crc $size" ]; then
+                rm -- "$dest"
+                continue
+            fi
+        fi
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            echo "Preserving replacement: $dest" >&2
+        fi
+    done <"$1"
+}
+
+# Replay must also fence parents of already absent files: a prior attempt
+# may have stopped between unlink and syncfs. A complete journal covers
+# every staged path; before publication only the plan exists.
+sync_removals() {
+    records=$1
+    set --
+    devices=
+    {
+        if [ "$records" = "$state/plan" ]; then read -r token; fi
+        while IFS= read -r entry; do
+            if [ "$records" != "$state/plan" ]; then
+                entry=${entry#* * * }
+            fi
+            validate_path "$entry"
+            dir=$prefix/${entry%/*}
+            [ -d "$dir" ] || continue
+            device=$(stat -Lc '%d' -- "$dir")
+            case " $devices " in
+                *" $device "*) ;;
+                *) devices="$devices $device"; set -- "$@" "$dir" ;;
+            esac
+        done
+    } <"$records"
+    if [ "$#" -gt 0 ]; then sync -f -- "$@"; fi
+}
+
+recover() {
+    [ -d "$state" ] || return 0
+    if [ -f "$state/manifest" ] && [ "${1:-}" = --prepare ]; then
+        echo "Existing tar installation; uninstall it first" >&2
+        exit 1
     fi
-done <"$state/manifest"
-rm -f "$state/manifest"
-rmdir "$state" 2>/dev/null || :
+    if command -v systemctl >/dev/null && systemctl "$scope" is-active --quiet "$unit"; then
+        echo "Stop $unit before uninstalling" >&2; exit 1
+    fi
+    # Only a complete, synced journal can have published names. Keep it
+    # through every removal, so interruption during rollback is replayable.
+    pending=$state/plan
+    for journal in manifest publishing; do
+        if [ -f "$state/$journal" ]; then
+            pending=$state/$journal
+            remove_owned "$pending"
+        fi
+    done
+    if [ -f "$state/plan" ]; then
+        {
+            read -r token
+            case "$token" in ''|*[!0-9a-f-]*) exit 1 ;; esac
+            while IFS= read -r path; do
+                stage_dir "$path"
+                if [ -d "$stage" ] && [ ! -L "$stage" ]; then
+                    rm -f -- "$stage/item"
+                    rmdir -- "$stage"
+                fi
+            done
+        } <"$state/plan"
+    fi
+    if [ -f "$pending" ]; then sync_removals "$pending"; fi
+    rm -f "$state/list" "$state/next" "$state/plan" "$state/records" "$state/publishing" "$state/manifest"
+    sync -f "$state"
+    rmdir "$state" 2>/dev/null || echo "Preserving nonempty directory: $state" >&2
+}
+
+# Lock the stable parent, not the state directory that rollback retires.
+if [ "${2:-}" = --prepare ]; then mkdir -p "$prefix/lib"; fi
+[ -d "$prefix/lib" ] || exit 0
+exec 9<"$prefix/lib"
+flock -n 9 || { echo "Another tar transaction is running" >&2; exit 1; }
+[ ! -L "$state" ] || exit 1
+recover "${2:-}"
+if [ "${2:-}" = --prepare ]; then return 0; fi
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then systemctl "$scope" daemon-reload || :; fi
 if [ -d "$prefix/share/applications" ] && command -v update-desktop-database >/dev/null; then
     update-desktop-database -q "$prefix/share/applications" || :

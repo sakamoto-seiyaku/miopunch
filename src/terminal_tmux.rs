@@ -5,9 +5,10 @@ use crate::{
     terminal::{self, TerminalInput, TerminalProvider},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     process::Stdio,
     sync::{
-        Arc, Weak,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -140,9 +141,57 @@ async fn detach_budget<T>(
     .await?
 }
 
+pub(crate) struct ProvisionalWorkspace {
+    backend: Arc<Tmux>,
+    name: String,
+    submitted: bool,
+    acknowledged: bool,
+}
+
+impl ProvisionalWorkspace {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub async fn settle(mut self, acknowledged: bool) -> Result<(), ClientError> {
+        // Preserve the handoff even if this future is dropped while waiting
+        // behind another serialized tmux operation.
+        self.acknowledged = acknowledged;
+        let result = self.backend.settle_creation(&self.name, acknowledged).await;
+        self.name.clear();
+        result
+    }
+}
+
+impl Drop for ProvisionalWorkspace {
+    fn drop(&mut self) {
+        if !self.submitted {
+            // Before new-session there is only an in-memory slot to release.
+            self.backend.release_slot(&self.name);
+        } else if !self.name.is_empty() {
+            // Normally serve awaits settlement before releasing its operation.
+            // A dropped provider future must not abandon the same obligation.
+            let backend = self.backend.clone();
+            let name = std::mem::take(&mut self.name);
+            let acknowledged = self.acknowledged;
+            tokio::spawn(async move {
+                if let Err(error) = backend.settle_creation(&name, acknowledged).await {
+                    eprintln!("TERMINAL_CREATE_CLEANUP {error}");
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceOperations {
+    gates: BTreeMap<String, Weak<Mutex<()>>>,
+    provisional: BTreeSet<String>,
+}
+
 pub(crate) struct Tmux {
     pub configuration: TerminalProvider,
-    operations: Mutex<()>,
+    operations: StdMutex<WorkspaceOperations>,
     pub live_clients: AtomicUsize,
     pub cleanup_unknown: AtomicBool,
 }
@@ -151,7 +200,7 @@ impl Tmux {
     fn new(configuration: TerminalProvider) -> Self {
         Self {
             configuration,
-            operations: Mutex::new(()),
+            operations: StdMutex::default(),
             live_clients: AtomicUsize::new(0),
             cleanup_unknown: AtomicBool::new(false),
         }
@@ -379,7 +428,26 @@ test -x /bin/bash
         Ok(backend)
     }
 
-    async fn list_unlocked(&self, cancel: &CancellationToken) -> Result<Vec<String>, ClientError> {
+    // Only the same workspace must serialize startup, adoption and rollback.
+    // Weak entries keep arbitrary requests for absent names from accumulating.
+    fn workspace_gate(&self, workspace: &str) -> Arc<Mutex<()>> {
+        let mut operations = self.operations.lock().unwrap();
+        let gates = &mut operations.gates;
+        if let Some(gate) = gates.get(workspace).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(workspace.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
+    fn release_slot(&self, workspace: &str) {
+        let mut operations = self.operations.lock().unwrap();
+        operations.provisional.remove(workspace);
+    }
+
+    pub async fn list(&self, cancel: &CancellationToken) -> Result<Vec<String>, ClientError> {
         let mut command = self.tmux()?;
         command.args(["list-sessions", "-F", "#{session_name}"]);
         let (ok, out, err) = Self::output(command, cancel).await?;
@@ -407,16 +475,40 @@ test -x /bin/bash
         }
         Ok(names)
     }
-    pub async fn list(&self, cancel: &CancellationToken) -> Result<Vec<String>, ClientError> {
-        let _operation = self.operations.lock().await;
-        self.list_unlocked(cancel).await
-    }
-    pub async fn create(&self, cancel: &CancellationToken) -> Result<String, ClientError> {
-        let _operation = self.operations.lock().await;
-        if self.list_unlocked(cancel).await?.len() >= terminal::MAX_WORKSPACES {
+
+    pub async fn create(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<ProvisionalWorkspace, ClientError> {
+        let workspace = format!("mio-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let gate = self.workspace_gate(&workspace);
+        let operation = gate.lock().await;
+        // Reserve before listing. Each concurrent creator counts earlier
+        // reservations, even if they finish while list-sessions is running.
+        let mut occupied = {
+            let mut operations = self.operations.lock().unwrap();
+            if operations.provisional.len() >= terminal::MAX_WORKSPACES {
+                return Err("terminal workspace limit reached".into());
+            }
+            let earlier = operations.provisional.clone();
+            if !operations.provisional.insert(workspace.clone()) {
+                return Err("terminal workspace already reserved".into());
+            }
+            earlier
+        };
+        let mut pending = ProvisionalWorkspace {
+            backend: self.clone(),
+            name: workspace.clone(),
+            submitted: false,
+            acknowledged: false,
+        };
+        occupied.extend(self.list(cancel).await?);
+        if occupied.contains(&workspace) {
+            return Err("terminal workspace already exists".into());
+        }
+        if occupied.len() >= terminal::MAX_WORKSPACES {
             return Err("terminal workspace limit reached".into());
         }
-        let workspace = format!("mio-{}", hex::encode(rand::random::<[u8; 16]>()));
         let directory = format!("{}/{}", self.configuration.directory, workspace);
         let mut mkdir = self.command("/bin/mkdir")?;
         mkdir.args(["-m", "700", "--", &directory]);
@@ -435,18 +527,80 @@ test -x /bin/bash
             "--noprofile",
             "--norc",
         ]);
-        if !Self::output(command, cancel).await?.0 {
-            return Err("terminal workspace creation failed".into());
+        if cancel.is_cancelled() {
+            return Err("terminal operation cancelled".into());
         }
-        Ok(workspace)
+        pending.submitted = true;
+        // Once submitted, observe the bounded command independently of the
+        // request. Losing its stdout is not proof that no session was created.
+        let result = Self::output(command, &CancellationToken::new()).await;
+        drop(operation);
+        if matches!(result, Ok((true, _, _))) {
+            return Ok(pending);
+        }
+        pending.settle(false).await?;
+        result?;
+        Err("terminal workspace creation failed".into())
     }
+
+    async fn settle_creation(
+        &self,
+        workspace: &str,
+        acknowledged: bool,
+    ) -> Result<(), ClientError> {
+        let gate = self.workspace_gate(workspace);
+        let _operation = gate.lock().await;
+        let provisional = self
+            .operations
+            .lock()
+            .unwrap()
+            .provisional
+            .contains(workspace);
+        if !provisional {
+            // A successful attachment or explicit End already took ownership.
+            return Ok(());
+        }
+        if !acknowledged {
+            let cleanup = CancellationToken::new();
+            let result = async {
+                if self
+                    .list(&cleanup)
+                    .await?
+                    .iter()
+                    .any(|name| name == workspace)
+                {
+                    self.end_unlocked(workspace, &cleanup).await?;
+                }
+                Ok::<_, ClientError>(())
+            }
+            .await;
+            if let Err(error) = result {
+                self.cleanup_unknown.store(true, Ordering::Release);
+                return Err(format!("unresolved provisional terminal {workspace}: {error}").into());
+            }
+        }
+        self.release_slot(workspace);
+        Ok(())
+    }
+
     pub async fn end(
         &self,
         workspace: &str,
         cancel: &CancellationToken,
     ) -> Result<(), ClientError> {
         terminal::validate_workspace(workspace)?;
-        let _operation = self.operations.lock().await;
+        let gate = self.workspace_gate(workspace);
+        let _operation = gate.lock().await;
+        self.end_unlocked(workspace, cancel).await?;
+        self.release_slot(workspace);
+        Ok(())
+    }
+
+    async fn end_unlocked(
+        &self,
+        workspace: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), ClientError> {
         let mut command = self.tmux()?;
         // kill-session acknowledges destruction of the exact target. After the
         // last session, exit-empty can shut down the server before a second command.
@@ -465,12 +619,13 @@ test -x /bin/bash
     ) -> Result<ControlClient, ClientError> {
         terminal::validate_workspace(workspace)?;
         terminal::validate_size(columns, rows)?;
+        let gate = self.workspace_gate(workspace);
         let _operation = tokio::select! { biased;
             _ = cancel.cancelled() => return Err("terminal attachment cancelled".into()),
-            lock = self.operations.lock() => lock,
+            lock = gate.lock() => lock,
         };
         if !self
-            .list_unlocked(cancel)
+            .list(cancel)
             .await?
             .iter()
             .any(|name| name == workspace)
@@ -540,6 +695,7 @@ test -x /bin/bash
             let _ = client.close(cancel).await;
             return Err(primary);
         }
+        self.release_slot(workspace);
         Ok(client)
     }
 }
@@ -565,27 +721,15 @@ impl ControlClient {
     }
     fn encode(workspace: &str, input: &TerminalInput) -> Result<Vec<u8>, ClientError> {
         input.validate()?;
-        let command = match input {
-            TerminalInput::Bytes { data } if data.is_empty() => return Ok(Vec::new()),
-            TerminalInput::Bytes { data } => data
-                .chunks(INPUT_COMMAND_BYTES)
-                .map(|chunk| {
-                    format!(
-                        "send-keys -t {workspace}:0.0 -H {}\n",
-                        chunk
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                })
-                .collect::<String>(),
-            TerminalInput::Resize { columns, rows } => {
-                format!("resize-window -t {workspace}:0 -x {columns} -y {rows}\n")
+        match input {
+            TerminalInput::Bytes { data } => {
+                crate::native_terminal::encode_tmux_bytes(workspace, data, INPUT_COMMAND_BYTES)
             }
-            TerminalInput::Detach => "detach-client\n".into(),
-        };
-        Ok(command.into_bytes())
+            TerminalInput::Resize { columns, rows } => {
+                Ok(format!("resize-window -t {workspace}:0 -x {columns} -y {rows}\n").into_bytes())
+            }
+            TerminalInput::Detach => Ok(b"detach-client\n".to_vec()),
+        }
     }
     pub async fn write_input(
         pipe: &mut ChildStdin,

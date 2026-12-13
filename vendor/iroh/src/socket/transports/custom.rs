@@ -32,6 +32,18 @@ pub trait CustomTransport: std::fmt::Debug + Send + Sync + 'static {
         self.bind()
     }
 
+    /// Bind under the endpoint's monitor. Subscribe to both interface_state()
+    /// and network_activity() for route-only changes. Standalone callers can
+    /// continue to use bind_with_portmapper_config.
+    fn bind_with_network_monitor(
+        &self,
+        config: &crate::endpoint::PortmapperConfig,
+        policy: &crate::endpoint::RelayResourcePolicy,
+        _monitor: &netwatch::netmon::Monitor,
+    ) -> io::Result<Box<dyn CustomEndpoint>> {
+        self.bind_with_portmapper_config(config, policy)
+    }
+
     /// Auxiliary facility actually used by this carrier. Direct peer transports
     /// have no facility descriptor. Declared facilities are checked before bind
     /// and at every send; transport-address tokens never confer permission.
@@ -139,6 +151,10 @@ impl CustomSender for ResourceBoundSender {
         } else {
             qualification
         }
+    }
+
+    fn mapping_created(&self, addr: &CustomAddr, retire: Box<dyn FnOnce() + Send + Sync>) {
+        self.inner.mapping_created(addr, retire);
     }
 
     fn path_associated(&self, addr: &CustomAddr) {
@@ -305,6 +321,12 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// Connection-oriented carriers can gracefully close their underlying circuit
     /// while keeping the address dialable if needed later.
     fn path_abandoned(&self, _addr: &CustomAddr) {}
+
+    /// Called once per newly interned local or remote address. Only its
+    /// owning carrier should retain the callback, invoking it after the route
+    /// generation, all associated paths and outstanding sends have drained.
+    /// Dropping the callback keeps the legacy endpoint-lifetime mapping.
+    fn mapping_created(&self, _addr: &CustomAddr, _retire: Box<dyn FnOnce() + Send + Sync>) {}
 
     /// True if this sender can send to the given address.
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool;

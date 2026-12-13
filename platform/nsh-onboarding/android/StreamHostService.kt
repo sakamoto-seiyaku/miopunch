@@ -131,9 +131,14 @@ internal class Capture(private val service: StreamHostService, val request: Host
     private var display: VirtualDisplay? = null
     private var encoder: Encoder? = null
     private var plan = request.plan
-    private var logical = Geometry(0, 0, 0, 0)
+    private var revision = 0L
+    @Volatile private var logical = Geometry(0, 0, 0, 0)
     private var content: Pair<Int, Int>? = null
-    private var started = false
+    @Volatile private var started = false
+    private val decision = Any()
+    private var decided = false
+    private var candidate: ShizukuInputInjector? = null
+    private val binding = java.util.concurrent.CountDownLatch(if (request.control) 1 else 0)
     private var systemAudio: Playback? = null
     private var audible = false
     @Volatile private var injector: ShizukuInputInjector? = null
@@ -166,6 +171,7 @@ internal class Capture(private val service: StreamHostService, val request: Host
                 projection = source
                 source.registerCallback(callback, worker)
                 displays.registerDisplayListener(this, worker)
+                if (request.control) bindInput()
                 rebuild()
                 // On Android 14+ wait for the actual captured bounds before
                 // opting into display-wide input or playback.
@@ -182,15 +188,32 @@ internal class Capture(private val service: StreamHostService, val request: Host
             request.playback = false
             request.control = false
         }
-        if (request.control) {
-            injector = ShizukuInputInjector.open(service, id) { worker.post { disableInput() } }
-            injector?.resize(logical.width, logical.height)
+        synchronized(decision) {
+            if (!request.control) {
+                candidate?.close()
+                candidate = null
+                decided = true
+                binding.countDown()
+            }
         }
         checkAlive()
         if (ended.get()) return
         updateAudio()
         refresh()
-        drain()
+        keyframe()
+    }
+
+    private fun bindInput() {
+        Thread({
+            val helper = runCatching {
+                ShizukuInputInjector.open(service, id) { worker.post { disableInput() } }
+            }.getOrNull()
+            synchronized(decision) {
+                if (decided || ended.get() || !Bridge.nativeProjectionCurrent(id)) helper?.close()
+                else candidate = helper
+                binding.countDown()
+            }
+        }, "miocube-bind-input").start()
     }
 
     private fun geometry(): Geometry {
@@ -206,8 +229,13 @@ internal class Capture(private val service: StreamHostService, val request: Host
             if (actual != null && actual != (screen.width to screen.height)) {
                 // An OEM can still offer an app-only projection. Never send
                 // global input or playback audio into a partial sharing grant.
-                disableInput()
-                request.control = false
+                synchronized(decision) {
+                    request.control = false
+                    decided = true
+                    candidate?.close()
+                    candidate = null
+                    disableInput()
+                }
                 request.playback = false
                 updateAudio()
             }
@@ -237,7 +265,35 @@ internal class Capture(private val service: StreamHostService, val request: Host
         display?.surface = null
         encoder?.close()
         encoder = null
-        val next = Encoder.open(plan, logical)
+        val next = Encoder.open(id, revision, plan, logical, worker, object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
+
+            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) = guarded {
+                val video = encoder?.takeIf { it.codec === codec } ?: return@guarded
+                for (i in 0..2) format.getByteBuffer("csd-$i")?.let { video.submit(id, it, true, 0) }
+            }
+
+            override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                if (encoder?.codec === codec) stop("屏幕编码器已停止。")
+            }
+
+            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                guarded {
+                    val video = encoder?.takeIf { it.codec === codec } ?: return@guarded
+                    try {
+                        check(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0)
+                        val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                        if (info.size > 0 && (config || started)) {
+                            check(Bridge.nativeProjectionCurrent(id))
+                            val data = checkNotNull(codec.getOutputBuffer(index))
+                            video.submit(id, data, config, (info.presentationTimeUs - origin).coerceAtLeast(0))
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(index, false)
+                    }
+                }
+            }
+        })
         encoder = next
         val old = display
         if (old == null) {
@@ -248,45 +304,46 @@ internal class Capture(private val service: StreamHostService, val request: Host
             old.resize(next.width, next.height, logical.dpi)
             old.surface = next.surface
         }
-        check(Bridge.nativeProjectionGeometry(id, plan.codec, next.width, next.height, next.fps,
-            logical.rotation, next.codec.name))
+        reportApplied(next, next.codec.name)
         injector?.resize(logical.width, logical.height)
     }
 
-    private fun drain() {
-        guarded {
-            val video = checkNotNull(encoder)
-            val busy = video.drain { buffer, key, time ->
-                if (!ended.get()) {
-                    val ok = Bridge.nativeProjectionVideo(id, (time - origin).coerceAtLeast(0), key,
-                        buffer, buffer.remaining())
-                    if (!ok) video.sync()
-                }
-            }
-            worker.postDelayed({ drain() }, if (busy) 0L else 4L)
-        }
+    private fun reportApplied(video: Encoder, newEncoder: String?) {
+        check(Bridge.nativeProjectionApplied(id, revision, plan.codec, video.width, video.height,
+            video.fps, logical.rotation, video.kbps, newEncoder))
     }
 
     fun keyframe() {
-        worker.post { guarded { encoder?.sync() } }
-    }
-
-    fun update(next: HostPlan) {
         worker.post {
             guarded {
-                val old = plan
-                plan = next
-                if (next.copy(bitrate = old.bitrate, audio = old.audio) != old) rebuild()
-                else if (old.bitrate != next.bitrate) {
-                    runCatching { encoder?.bitrate(next.bitrate) }.onFailure { rebuild() }
-                }
-                if (old.audio != next.audio) updateAudio()
+                val current = encoder ?: return@guarded
+                current.sync()
+                // Some codecs limit the number of static repeats. Reattach
+                // the one virtual display if the sync request produced no IDR.
+                worker.postDelayed({
+                    guarded { if (encoder === current && current.needsKey) rebuild() }
+                }, 550)
             }
+        }
+    }
+
+    fun update(command: Long, next: HostPlan): Boolean = !ended.get() && worker.post {
+        guarded {
+            if (command <= revision) return@guarded
+            revision = command
+            val old = plan
+            plan = next
+            applyHostPlan(old, next,
+                applyRate = { checkNotNull(encoder).applyRate(id, command, next) },
+                acknowledge = { reportApplied(checkNotNull(encoder), null) },
+                rebuild = ::rebuild,
+                updateAudio = ::updateAudio,
+            )
         }
     }
 
     private fun updateAudio() {
-        if (!plan.audio || !request.playback) {
+        if (!started || !plan.audio || !request.opus || !request.playback) {
             systemAudio?.close()
             systemAudio = null
             sound(false)
@@ -321,20 +378,51 @@ internal class Capture(private val service: StreamHostService, val request: Host
     }
 
     private fun disableInput() {
-        val previous = injector ?: return
-        injector = null
+        val previous = synchronized(decision) {
+            candidate?.close()
+            candidate = null
+            decided = true
+            val old = injector ?: return
+            injector = null
+            old
+        }
         previous.close()
         Bridge.nativeProjectionInputLost(id)
         refresh()
     }
 
-    fun canControl() = !ended.get() && injector?.authorizedNow() == true
+    // The handshake may spend at most 120 ms waiting for the optional
+    // helper after first capture. A late result can never upgrade watch-only.
+    fun canControl(): Boolean {
+        val timely = binding.await(120, java.util.concurrent.TimeUnit.MILLISECONDS)
+        synchronized(decision) {
+            if (decided) return !ended.get() && injector != null
+            decided = true
+            val helper = candidate ?: return false
+            candidate = null
+            if (!started || !timely || !helper.live() || ended.get() || !request.control ||
+                !service.unlocked() || !Bridge.nativeProjectionCurrent(id)) {
+                helper.close()
+                return false
+            }
+            helper.resize(logical.width, logical.height)
+            injector = helper
+            worker.post { if (!ended.get()) refresh() }
+            return true
+        }
+    }
     fun input(json: String) = !ended.get() && injector?.send(json) == true
 
     fun stop(reason: String) {
         if (!ended.compareAndSet(false, true)) return
         Bridge.nativeProjectionStopped(id, reason)
-        injector?.close()
+        synchronized(decision) {
+            decided = true
+            candidate?.close()
+            candidate = null
+            binding.countDown()
+            injector?.close()
+        }
         worker.postAtFrontOfQueue {
             worker.removeCallbacksAndMessages(null)
             runCatching { displays.unregisterDisplayListener(this) }
@@ -351,6 +439,17 @@ internal class Capture(private val service: StreamHostService, val request: Host
     }
 }
 
+// Only a changed capture source or an encoder that cannot apply the rate
+// needs a replacement surface. Audio has its own lifecycle.
+private inline fun applyHostPlan(
+    old: HostPlan, next: HostPlan, applyRate: () -> Boolean, acknowledge: () -> Unit,
+    rebuild: () -> Unit, updateAudio: () -> Unit,
+) {
+    val sameSource = next.constant == old.constant && next.codec == old.codec && next.width == old.width && next.height == old.height
+    if (sameSource && applyRate()) acknowledge() else rebuild()
+    if (old.audio != next.audio) updateAudio()
+}
+
 private data class Geometry(val width: Int, val height: Int, val dpi: Int, val rotation: Int)
 
 private fun mime(codec: Int) = if (codec == 2) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -365,11 +464,31 @@ private fun encoders(codec: Int): List<MediaCodecInfo> = MediaCodecList(MediaCod
                 info.getCapabilitiesForType(mime(codec)).colorFormats }.getOrDefault(false)
     }.sortedBy { if (it.name.startsWith("c2.qti.") || it.name.startsWith("c2.exynos.")) 0 else 1 }
 
+private data class Rate(val fps: Int, val kbps: Int)
+
+private fun MediaCodecInfo.VideoCapabilities.budget(
+    id: Long, revision: Long, plan: HostPlan, width: Int, height: Int,
+): Rate? {
+    val maxFps = listOf(120, 60, 30).firstOrNull {
+        it <= plan.fps && areSizeAndRateSupported(width, height, it.toDouble())
+    } ?: return null
+    val minKbps = ((bitrateRange.lower.toLong() + 999) / 1000).toInt()
+    val maxKbps = bitrateRange.upper / 1000
+    // HostPlan.bitrate is the negotiated cap in kbps (zero means Auto).
+    if (plan.bitrate != 0 && minKbps > plan.bitrate) return null
+    val packed = Bridge.nativeProjectionBudget(id, revision, width, height, maxFps, minKbps, maxKbps)
+    if (packed == 0L) return null
+    val rate = Rate((packed ushr 32).toInt(), packed.toInt())
+    return rate.takeIf { areSizeAndRateSupported(width, height, it.fps.toDouble()) }
+}
+
 private class Encoder(
-    val codec: MediaCodec, val surface: Surface, val width: Int, val height: Int, val fps: Int, hevc: Boolean,
+    val codec: MediaCodec, val surface: Surface, val width: Int, val height: Int, val fps: Int, private val hevc: Boolean,
+    private val caps: MediaCodecInfo.VideoCapabilities, var kbps: Int,
 ) {
     companion object {
-        fun open(plan: HostPlan, screen: Geometry): Encoder {
+        fun open(id: Long, revision: Long, plan: HostPlan, screen: Geometry,
+                 handler: Handler, callback: MediaCodec.Callback): Encoder {
             val portrait = screen.height > screen.width
             val maxW = if (portrait) plan.height else plan.width
             val maxH = if (portrait) plan.width else plan.height
@@ -380,28 +499,30 @@ private class Encoder(
                 for (factor in listOf(1.0, 0.75, 0.5)) {
                     val w = (screen.width * scale * factor).toInt().let { it - it % maxOf(2, caps.widthAlignment) }
                     val h = (screen.height * scale * factor).toInt().let { it - it % maxOf(2, caps.heightAlignment) }
-                    val fps = listOf(120, 60, 30).firstOrNull {
-                        it <= plan.fps && caps.areSizeAndRateSupported(w, h, it.toDouble())
-                    } ?: continue
+                    val rate = caps.budget(id, revision, plan, w, h) ?: continue
+                    val fps = rate.fps
                     var codec: MediaCodec? = null
                     var surface: Surface? = null
                     try {
                         val format = MediaFormat.createVideoFormat(mime, w, h).apply {
                             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                            setInteger(MediaFormat.KEY_BIT_RATE, caps.bitrateRange.clamp(plan.bitrate))
+                            setInteger(MediaFormat.KEY_BIT_RATE, rate.kbps * 1000)
                             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fps)
+                            // Retain a slow repeat so sync requests work on static content.
+                            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER,
+                                if (plan.constant) 1_000_000L / fps else 250_000L)
                             if (Build.VERSION.SDK_INT >= 29) {
                                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                             }
                         }
                         codec = MediaCodec.createByCodecName(info.name)
+                        codec.setCallback(callback, handler)
                         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         surface = codec.createInputSurface()
                         codec.start()
-                        return Encoder(codec, surface, w, h, fps, plan.codec == 2)
+                        return Encoder(codec, surface, w, h, fps, plan.codec == 2, caps, rate.kbps)
                     } catch (e: Exception) {
                         runCatching { surface?.release() }
                         runCatching { codec?.release() }
@@ -413,41 +534,41 @@ private class Encoder(
         }
     }
 
-    private val info = MediaCodec.BufferInfo()
-    private val units = AnnexB(hevc)
-    private var needsKey = true
+    var needsKey = true
+        private set
 
-    fun bitrate(value: Int) = codec.setParameters(Bundle().apply {
-        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, value)
-    })
+    fun applyRate(id: Long, revision: Long, plan: HostPlan): Boolean {
+        val rate = caps.budget(id, revision, plan, width, height) ?: return false
+        if (rate.fps != fps) return false
+        if (rate.kbps == kbps) return true
+        return try {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, rate.kbps * 1000)
+            })
+            kbps = rate.kbps
+            true
+        } catch (_: RuntimeException) {
+            false // This encoder needs a new surface for the requested rate.
+        }
+    }
 
     fun sync() {
         needsKey = true
         codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
     }
 
-    fun drain(send: (ByteBuffer, Boolean, Long) -> Unit): Boolean {
-        val index = codec.dequeueOutputBuffer(info, 0)
-        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-            val format = codec.outputFormat
-            for (i in 0..2) format.getByteBuffer("csd-$i")?.let { units.read(it, true) }
+    fun submit(id: Long, bytes: ByteBuffer, config: Boolean, pts: Long) {
+        val view = bytes.slice()
+        require(view.remaining() in 1..4 * 1024 * 1024)
+        val direct = if (view.isDirect) view else ByteBuffer.allocateDirect(view.remaining()).apply {
+            put(view)
+            flip()
         }
-        if (index < 0) return false
-        try {
-            check((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0)
-            if (info.size > 0) {
-                val data = checkNotNull(codec.getOutputBuffer(index))
-                val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-                val buffer = units.read(data, config)
-                if (buffer != null && (!needsKey || units.idr)) {
-                    needsKey = false
-                    send(buffer, units.idr, info.presentationTimeUs)
-                }
-            }
-        } finally {
-            codec.releaseOutputBuffer(index, false)
+        val flags = (if (config) 1 else 0) or (if (hevc) 2 else 0) or (if (needsKey) 4 else 0)
+        when (Bridge.nativeProjectionVideo(id, pts, flags, direct, direct.remaining())) {
+            -1 -> sync()
+            2 -> needsKey = false
         }
-        return true
     }
 
     fun close() {
@@ -457,79 +578,19 @@ private class Encoder(
     }
 }
 
-// Preserve complete access units. Normalize 3/4-byte start codes and 4-byte
-// length fields, and retain parameter sets separately across output buffers.
-private class AnnexB(private val hevc: Boolean) {
-    private val types = if (hevc) listOf(32, 33, 34) else listOf(7, 8)
-    private val headers = mutableMapOf<Int, ByteArray>()
-    private var output = ByteBuffer.allocateDirect(65536)
-    var idr = false
-        private set
-
-    private fun prefix(data: ByteBuffer, i: Int): Int {
-        if (i + 2 >= data.limit() || data[i].toInt() != 0 || data[i + 1].toInt() != 0) return 0
-        if (data[i + 2].toInt() == 1) return 3
-        return if (i + 3 < data.limit() && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) 4 else 0
-    }
-
-    fun read(buffer: ByteBuffer, config: Boolean): ByteBuffer? {
-        val data = buffer.slice()
-        val limit = data.remaining()
-        require(limit in 1..4 * 1024 * 1024)
-        val startCodes = prefix(data, 0) != 0
-        val body = mutableListOf<ByteBuffer>()
-        var i = 0
-        idr = false
-        while (i < limit) {
-            val start: Int
-            val end: Int
-            if (startCodes) {
-                start = i + prefix(data, i)
-                i = start
-                while (i < limit && prefix(data, i) == 0) i++
-                end = i
-            } else {
-                val n = if (limit - i >= 4) data.getInt(i) else -1
-                if (config && i == 0 && n !in 1..(limit - 4)) {
-                    start = 0
-                    end = limit
-                } else {
-                    require(n in 1..(limit - i - 4))
-                    start = i + 4
-                    end = start + n
-                }
-                i = end
-            }
-            if (start >= end) continue
-            val nal = data.duplicate().apply { position(start); limit(end) }
-            val type = if (hevc) (data[start].toInt() ushr 1) and 63 else data[start].toInt() and 31
-            if (type in types) headers[type] = ByteArray(end - start).also { nal.get(it) }
-            else {
-                if (if (hevc) type == 19 || type == 20 else type == 5) idr = true
-                body.add(nal)
-            }
-        }
-        if (body.isEmpty() || (config && !idr) || (idr && headers.size != types.size)) return null
-        val size = body.sumOf { 4 + it.remaining() } + if (idr) headers.values.sumOf { 4 + it.size } else 0
-        require(size <= 4 * 1024 * 1024)
-        if (output.capacity() < size) output = ByteBuffer.allocateDirect(size)
-        output.clear()
-        if (idr) types.forEach { output.putInt(1).put(headers.getValue(it)) }
-        body.forEach { output.putInt(1).put(it) }
-        output.flip()
-        return output
-    }
-}
-
-// API 29+: playback capture only, no microphone fallback. The audio thread owns
-// both devices; non-blocking reads keep shutdown independent of playback.
+// Playback only. stop() interrupts a blocking AudioRecord read on shutdown.
 private class Playback(
     private val projection: MediaProjection, private val sessionId: Long, private val origin: Long,
     private val report: (Playback, Boolean) -> Unit,
 ) : Thread("miocube-playback") {
     private val closed = AtomicBoolean()
 
-    fun close() { closed.set(true) }
+    @Volatile private var source: AudioRecord? = null
+
+    fun close() {
+        closed.set(true)
+        runCatching { source?.stop() }
+    }
 
     override fun run() {
         var record: AudioRecord? = null
@@ -556,10 +617,12 @@ private class Playback(
             codec.start()
             record.startRecording()
             check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            this.source = record
             pump(record, codec)
         } catch (failure: Exception) {
             Log.w(TAG, "System playback unavailable", failure)
         } finally {
+            this.source = null
             runCatching { record?.stop() }
             runCatching { record?.release() }
             runCatching { codec?.stop() }
@@ -571,38 +634,84 @@ private class Playback(
     private fun pump(record: AudioRecord, codec: MediaCodec) {
         val pcm = ByteArray(3840) // 20 ms, stereo PCM16
         val info = MediaCodec.BufferInfo()
-        var used = 0
         var sequence = 0
         var pts = (System.nanoTime() / 1000 - origin).coerceAtLeast(0)
-        while (!closed.get()) {
-            if (used < pcm.size) {
-                val n = record.read(pcm, used, pcm.size - used, AudioRecord.READ_NON_BLOCKING)
-                check(n >= 0)
-                used += n
-            }
-            if (used == pcm.size) {
-                val slot = codec.dequeueInputBuffer(1000)
-                if (slot >= 0) {
-                    checkNotNull(codec.getInputBuffer(slot)).put(pcm)
-                    codec.queueInputBuffer(slot, 0, used, pts, 0)
-                    pts += 20_000
-                    used = 0
+        var silent = 0
+        var nextMarker = 0L
+        var lastSent = -1L
+        fun drain() {
+            while (!closed.get()) {
+                val index = codec.dequeueOutputBuffer(info, 0)
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+                if (index < 0) return
+                try {
+                    check(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0)
+                    val time = info.presentationTimeUs.coerceAtLeast(0)
+                    if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
+                        time > lastSent && !closed.get()) {
+                        val data = checkNotNull(codec.getOutputBuffer(index)).slice()
+                        check(data.isDirect && data.remaining() in 1..4096)
+                        if (sequence == 0) report(this, true)
+                        Bridge.nativeProjectionAudio(sessionId, sequence++, time, data, data.remaining())
+                        lastSent = time
+                    }
+                } finally {
+                    codec.releaseOutputBuffer(index, false)
                 }
-            }
-            val index = codec.dequeueOutputBuffer(info, 2000)
-            if (index < 0) continue
-            try {
-                check(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0)
-                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && !closed.get()) {
-                    val data = checkNotNull(codec.getOutputBuffer(index)).slice()
-                    check(data.isDirect && data.remaining() in 1..4096)
-                    if (sequence == 0) report(this, true)
-                    Bridge.nativeProjectionAudio(sessionId, sequence++, info.presentationTimeUs.coerceAtLeast(0),
-                        data, data.remaining())
-                }
-            } finally {
-                codec.releaseOutputBuffer(index, false)
             }
         }
+        while (!closed.get()) {
+            var used = 0
+            while (used < pcm.size && !closed.get()) {
+                val n = record.read(pcm, used, pcm.size - used, AudioRecord.READ_BLOCKING)
+                if (closed.get()) return
+                check(n > 0)
+                used += n
+            }
+            if (closed.get()) return
+            silent = if (pcm.all { it == 0.toByte() }) min(25, silent + 1) else 0
+            if (silent >= 25) {
+                if (pts >= nextMarker) {
+                    drain()
+                    if (!closed.get() && pts > lastSent) {
+                        if (sequence == 0) report(this, true)
+                        Bridge.nativeProjectionAudio(sessionId, sequence++, pts, null, 0)
+                        lastSent = pts
+                        nextMarker = (if (nextMarker == 0L) pts else nextMarker) + 250_000L
+                    }
+                }
+            } else {
+                nextMarker = 0L
+                var slot = codec.dequeueInputBuffer(20_000)
+                while (slot < 0 && !closed.get()) {
+                    drain()
+                    slot = codec.dequeueInputBuffer(20_000)
+                }
+                if (closed.get()) return
+                checkNotNull(codec.getInputBuffer(slot)).put(pcm)
+                codec.queueInputBuffer(slot, 0, used, pts, 0)
+                drain()
+            }
+            pts += 20_000
+        }
+    }
+}
+
+private object ProjectionUpdateTest {
+    @JvmStatic fun main(args: Array<String>) {
+        val plan = HostPlan(1, 1920, 1080, 60, 0, true)
+        val actions = mutableListOf<String>()
+        fun change(next: HostPlan, accepted: Boolean): List<String> {
+            actions.clear()
+            applyHostPlan(plan, next, { actions.add("rate"); accepted },
+                { actions.add("ack") }, { actions.add("surface") }, { actions.add("audio") })
+            return actions
+        }
+        check(change(plan, true) == listOf("rate", "ack"))
+        check(change(plan.copy(bitrate = 10_000), true) == listOf("rate", "ack"))
+        check(change(plan, false) == listOf("rate", "surface"))
+        check(change(plan.copy(width = 1280, height = 720), true) == listOf("surface"))
+        check(change(plan.copy(constant = true), true) == listOf("surface"))
+        check(change(plan.copy(audio = false), true) == listOf("rate", "ack", "audio"))
     }
 }

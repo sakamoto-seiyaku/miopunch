@@ -585,3 +585,58 @@ async fn owned_terminal_attachment_and_workspace_limits_have_no_extra_effect() {
     let cleanup = pair.close().await;
     finish(product, cleanup);
 }
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_create_delivery_reclaims_only_unadopted_workspaces() {
+    let mut pair = Pair::start("handoff").await.unwrap();
+    let product = async {
+        let list = || {
+            pair.consumer()
+                .request_terminal(pair.provider().address(), TerminalRequest::List)
+        };
+        let retained = pair.create().await?;
+        pair.settle_provider().await?;
+        let before = list().await?;
+        for _ in 0..miocube_native::terminal::MAX_WORKSPACES {
+            pair.provider().test_lose_terminal_create_reply();
+            if pair.create().await.is_ok() {
+                return Err("lost reply returned success".into());
+            }
+            pair.settle_provider().await?;
+            if list().await? != before {
+                return Err("unclaimed workspace consumed a slot".into());
+            }
+        }
+        for adopt in [false, true] {
+            let received = pair.consumer().test_hold_terminal_create_ack();
+            let mut create = Box::pin(pair.create());
+            let workspace = tokio::select! {
+                name = received => name?,
+                _ = &mut create => return Err("create finished before acknowledgement".into()),
+            };
+            if adopt {
+                let id = pair.attach(&workspace).await?;
+                drop(create);
+                pair.consumer().detach_terminal(&id).await?;
+                pair.settle_provider().await?;
+                let again = pair.attach(&workspace).await?;
+                pair.consumer().detach_terminal(&again).await?;
+                pair.end(&workspace).await?;
+            } else {
+                // Keep the stream open past the provider's ACK deadline.
+                pair.settle_provider().await?;
+                drop(create);
+            }
+            pair.settle_provider().await?;
+            if list().await? != before {
+                return Err("lost acknowledgement changed retained workspaces".into());
+            }
+        }
+        pair.end(&retained).await?;
+        Ok::<_, ClientError>(())
+    }
+    .await;
+    let cleanup = pair.close().await;
+    finish(product, cleanup);
+}

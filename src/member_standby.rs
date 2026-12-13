@@ -20,12 +20,22 @@ impl MemberStandby {
         Self {
             tasks: JoinSet::new(),
             pending: HashMap::new(),
-            next: resources.member_fusion.as_ref().map(|_| Instant::now()),
+            next: resources
+                .member_fusion
+                .as_ref()
+                .filter(|_| resources.maintenance_policy().standby_member_limit != Some(0))
+                .map(|_| Instant::now()),
         }
     }
 
     pub(crate) fn next_due(&self) -> Option<Instant> {
         self.next
+    }
+
+    pub(crate) fn eligibility_changed(&mut self) {
+        if let Some(next) = &mut self.next {
+            *next = Instant::now();
+        }
     }
 
     pub(crate) fn defer_until(&mut self, at: Instant) {

@@ -37,7 +37,7 @@ pub(crate) async fn write_media_frame(out: &mut DataWriter, frame: &Frame) -> io
 
 #[cfg(test)]
 pub(crate) async fn read_media_frame(input: &mut DataReader) -> io::Result<Option<Frame>> {
-    let mut header = [0u8; 21];
+    let mut header = [0u8; MEDIA_FRAME_HEADER_BYTES];
     if !input.read_raw_or_eof(&mut header).await? {
         return Ok(None);
     }
@@ -340,6 +340,14 @@ mod tests {
             tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
                 .await
                 .unwrap();
+            assert_eq!(
+                wire.len(),
+                MEDIA_HEADER_BYTES + MEDIA_FRAME_HEADER_BYTES + frame.data.len()
+            );
+            assert_eq!(
+                &wire[MEDIA_HEADER_BYTES..][..MEDIA_FRAME_HEADER_BYTES],
+                &frame.encode_header().unwrap()
+            );
             tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
                 .await
                 .unwrap();
@@ -355,7 +363,7 @@ mod tests {
         // Oversized frame rejected
         let (client, _server_read, mut server_write) = DataStream::local(256);
         let (_, mut reader) = client.split();
-        let mut bad = [0u8; 21];
+        let mut bad = [0u8; MEDIA_FRAME_HEADER_BYTES];
         bad[..4].copy_from_slice(&((MAX_MEDIA_FRAME_BYTES + 1) as u32).to_be_bytes());
         tokio::io::AsyncWriteExt::write_all(&mut server_write, &bad)
             .await
@@ -368,7 +376,7 @@ mod tests {
         // Truncated frame rejected
         let (client, _server_read, mut server_write) = DataStream::local(256);
         let (_, mut reader) = client.split();
-        let mut truncated = [0u8; 21];
+        let mut truncated = [0u8; MEDIA_FRAME_HEADER_BYTES];
         truncated[..4].copy_from_slice(&4u32.to_be_bytes());
         tokio::io::AsyncWriteExt::write_all(&mut server_write, &truncated)
             .await

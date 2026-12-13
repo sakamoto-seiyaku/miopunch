@@ -7,9 +7,12 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(test)]
 use bytes::Bytes;
 use iroh_base::{EndpointId, RelayUrl};
+#[cfg(test)]
 use iroh_relay::protos::relay::Datagrams;
+use iroh_relay::protos::relay::PreparedDatagrams;
 use n0_future::{
     ready,
     task::{self, AbortOnDropHandle},
@@ -101,12 +104,24 @@ impl RelayTransport {
         actor::test_relay_send_isolation(healthy_url, tls_config).await
     }
 
-    pub(super) fn poll_recv(
+    #[cfg(test)]
+    fn poll_recv(
         &mut self,
         cx: &mut Context,
         bufs: &mut [io::IoSliceMut<'_>],
         metas: &mut [noq_udp::RecvMeta],
         recv_infos: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_recv_owned(cx, bufs, metas, recv_infos, &mut [])
+    }
+
+    pub(super) fn poll_recv_owned(
+        &mut self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        metas: &mut [noq_udp::RecvMeta],
+        recv_infos: &mut [RecvInfo],
+        owned: &mut [Option<bytes::BytesMut>],
     ) -> Poll<io::Result<usize>> {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
         assert_eq!(
@@ -123,6 +138,7 @@ impl RelayTransport {
             let recv_info = &mut recv_infos[num_msgs];
             let dm = match self.poll_recv_queue(cx) {
                 Poll::Ready(Some(recv)) => recv,
+                Poll::Ready(None) if num_msgs > 0 => break,
                 Poll::Ready(None) => {
                     error!("relay_recv_channel closed");
                     return Poll::Ready(Err(io::Error::new(
@@ -197,7 +213,6 @@ impl RelayTransport {
                 continue;
             }
 
-            buf_out[..dm.datagrams.contents.len()].copy_from_slice(&dm.datagrams.contents);
             meta_out.len = dm.datagrams.contents.len();
             meta_out.stride = dm
                 .datagrams
@@ -205,6 +220,17 @@ impl RelayTransport {
                 .map_or(dm.datagrams.contents.len(), |s| u16::from(s) as usize);
             meta_out.ecn = None;
             meta_out.dst_ip = None;
+
+            let contents = dm.datagrams.contents;
+            if let Some(slot) = owned.get_mut(num_msgs) {
+                // Shared or split allocations cannot be handed to the decryptor.
+                match contents.try_into_mut() {
+                    Ok(bytes) => *slot = Some(bytes),
+                    Err(bytes) => buf_out[..meta_out.len].copy_from_slice(&bytes),
+                }
+            } else {
+                buf_out[..meta_out.len].copy_from_slice(&contents);
+            }
 
             *recv_info = RecvInfo::from_addr((dm.url, dm.src).into());
             num_msgs += 1;
@@ -368,17 +394,25 @@ impl RelaySender {
     /// Wait for this exact relay to report a connection failure.
     #[cfg(not(wasm_browser))]
     pub(super) async fn wait_unavailable(&self, url: RelayUrl, endpoint: EndpointId) {
-        let Some(actor) = self.actor.get_ref() else { return };
+        let Some(actor) = self.actor.get_ref() else {
+            return;
+        };
         let (reply, response) = oneshot::channel();
-        if actor.send(RelayActorMessage::ResolveSendRoute {
-            url,
-            remote_endpoint: endpoint,
-            exact: None,
-            reply,
-        }).await.is_err() {
+        if actor
+            .send(RelayActorMessage::ResolveSendRoute {
+                url,
+                remote_endpoint: endpoint,
+                exact: None,
+                reply,
+            })
+            .await
+            .is_err()
+        {
             return;
         }
-        let Ok(Some(route)) = response.await else { return };
+        let Ok(Some(route)) = response.await else {
+            return;
+        };
         let mut unavailable = route.unavailable;
         if *unavailable.borrow_and_update() {
             return;
@@ -477,14 +511,15 @@ impl RelaySender {
                         let item = RelaySendItem {
                             url: dest_url.clone(),
                             remote_endpoint: dest_endpoint,
-                            datagrams: datagrams_from_transmit(transmit),
+                            queued_at: n0_future::time::Instant::now(),
+                            frame: datagrams_from_transmit(dest_endpoint, transmit),
                             exact,
                         };
                         actor::trace_datagrams(
                             "relay-queued",
                             &dest_url,
                             dest_endpoint,
-                            &item.datagrams,
+                            item.frame.datagrams(),
                         );
                         let result = sender.send_item(item).map_err(|_| closed_send_queue());
                         // The peer's presence on a substituted relay can change
@@ -509,19 +544,20 @@ fn closed_send_queue() -> io::Error {
 }
 
 /// Translate a UDP transmit to the `Datagrams` type for sending over the relay.
-fn datagrams_from_transmit(transmit: &Transmit<'_>) -> Datagrams {
-    Datagrams {
-        ecn: transmit.ecn.map(|ecn| match ecn {
+fn datagrams_from_transmit(dst: EndpointId, transmit: &Transmit<'_>) -> PreparedDatagrams {
+    PreparedDatagrams::new(
+        dst,
+        transmit.ecn.map(|ecn| match ecn {
             noq_udp::EcnCodepoint::Ect0 => noq_proto::EcnCodepoint::Ect0,
             noq_udp::EcnCodepoint::Ect1 => noq_proto::EcnCodepoint::Ect1,
             noq_udp::EcnCodepoint::Ce => noq_proto::EcnCodepoint::Ce,
         }),
-        segment_size: transmit
+        transmit
             .segment_size
             .map(|ss| ss as u16)
             .and_then(NonZeroU16::new),
-        contents: Bytes::copy_from_slice(transmit.contents),
-    }
+        transmit.contents,
+    )
 }
 
 #[cfg(test)]
@@ -628,6 +664,41 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[tokio::test]
+    async fn unique_relay_payload_moves_to_noq_without_touching_scratch() {
+        let (mut transport, sender) = test_relay_transport();
+        let contents = Bytes::from(vec![7; 12]);
+        let ptr = contents.as_ptr();
+        sender
+            .try_send(RelayRecvDatagram {
+                url: staging::default_na_east_relay().url,
+                src: SecretKey::from_bytes(&[8; 32]).public(),
+                datagrams: Datagrams {
+                    contents,
+                    segment_size: None,
+                    ecn: None,
+                },
+            })
+            .unwrap();
+        let mut scratch = [0; 16];
+        let mut meta = [noq_udp::RecvMeta::default()];
+        let mut owned = [None];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            transport.poll_recv_owned(
+                &mut cx,
+                &mut [io::IoSliceMut::new(&mut scratch)],
+                &mut meta,
+                &mut [RecvInfo::default()],
+                &mut owned
+            ),
+            Poll::Ready(Ok(1))
+        ));
+        assert_eq!(owned[0].as_ref().unwrap().as_ptr(), ptr);
+        assert_eq!((meta[0].len, meta[0].stride), (12, 12));
+        assert_eq!(scratch, [0; 16]);
     }
 
     #[tokio::test]
@@ -835,7 +906,11 @@ mod tests {
                     };
                     assert_eq!(url, b);
                     reply
-                        .send(Some(RelaySendRoute { url, queue, unavailable }))
+                        .send(Some(RelaySendRoute {
+                            url,
+                            queue,
+                            unavailable,
+                        }))
                         .unwrap();
                 },
             )
@@ -844,7 +919,14 @@ mod tests {
         .expect("cancelling route A blocked route B");
         sent.unwrap();
         assert_eq!(
-            receiver.recv().await.unwrap().datagrams.contents.as_ref(),
+            receiver
+                .recv()
+                .await
+                .unwrap()
+                .frame
+                .datagrams()
+                .contents
+                .as_ref(),
             b"route-b"
         );
     }

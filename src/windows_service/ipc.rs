@@ -258,6 +258,14 @@ pub enum ControlMessage {
         settings: StreamSettings,
         host_mute_enabled: bool,
     },
+    /// For agents supporting ordered capture startup. The first candidate
+    /// matches settings.codec; only initial_codecs are eligible for fallback.
+    StreamStartOffer {
+        stream_id: u64,
+        settings: StreamSettings,
+        host_mute_enabled: bool,
+        candidates: Vec<Codec>,
+    },
     /// Service -> Agent: stop an active desktop stream session and release held stream inputs.
     StreamStop {
         stream_id: u64,
@@ -306,6 +314,21 @@ pub enum ControlMessage {
         path_id: Option<u32>,
         backlog_resets: u64,
     },
+    /// Latest-value telemetry for paired agents. Counters start at zero on
+    /// each path generation (including A -> B -> A); sample_ms is monotonic
+    /// elapsed time from stream start, never a wall clock or a receiver time.
+    /// Replace queued observations, do not add their cumulative totals.
+    StreamObservation {
+        stream_id: u64,
+        path_generation: u64,
+        sample_ms: u64,
+        rtt_ms: Option<u64>,
+        packet_loss_total: u64,
+        delivered_total: u64,
+        route: Option<MemberPathKind>,
+        path_id: Option<u32>,
+        backlog_resets: u64,
+    },
     /// Agent -> Service: host display topology changed mid-stream.
     StreamDisplaysChanged {
         stream_id: u64,
@@ -340,6 +363,12 @@ pub enum ControlMessage {
     StreamInputRelease {
         stream_id: u64,
         #[serde(default)]
+        input_generation: u64,
+    },
+    /// Service -> Agent (P0): release older input, then commit this capture.
+    StreamInputCommit {
+        stream_id: u64,
+        reconfigure_epoch: u64,
         input_generation: u64,
     },
     /// Agent -> Service: current interactive desktop snapshot for DesktopInput host adapter.
@@ -610,7 +639,26 @@ impl LocalApiServer {
     }
 }
 
+pub(super) enum OwnedFrame {
+    Control(ControlMessage),
+    Binary(miocube_types::host_ipc::frame::BinaryPayload<Zeroizing<Vec<u8>>>),
+}
+
 impl FrameReader {
+    /// Retain the checked, wiping frame owner across bounded chunk queues.
+    pub(super) async fn read_owned_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<OwnedFrame, IpcError> {
+        let (kind, bytes) = self
+            .read_zeroizing_frame_with_limit(reader, MAX_FRAME_BYTES)
+            .await?;
+        match kind {
+            FrameKind::ControlJson => Ok(OwnedFrame::Control(serde_json::from_slice(&bytes)?)),
+            FrameKind::BinaryPayload => Ok(OwnedFrame::Binary(BinaryFrame::decode_owned(bytes)?)),
+        }
+    }
+
     /// Reads a typed [`IpcFrame`] enforcing `max_frame_bytes` before reserving
     /// payload capacity.
     pub async fn read_frame_with_limit<R>(
@@ -685,6 +733,37 @@ where
 {
     let encoded = encode_json(msg)?;
     write_raw_frame(writer, FrameKind::ControlJson, &encoded).await
+}
+
+/// Emit a binary record from borrowed parts under one deadline. Pack small
+/// protocol headers (video fragments and collaboration chunks) into the MCIP
+/// prefix. The writer must retire the pipe on cancellation or write failure.
+pub async fn write_binary_parts_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: BinaryChannelKind,
+    metadata: &[u8],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(), IpcError> {
+    use tokio::io::AsyncWriteExt;
+
+    let size = metadata.len().saturating_add(body.len()).saturating_add(1);
+    let header = local_frame::encode_frame_header(FrameKind::BinaryPayload, size)?;
+    let mut prefix = [0; FRAME_HEADER_BYTES + 1 + 64];
+    prefix[..FRAME_HEADER_BYTES].copy_from_slice(&header);
+    prefix[FRAME_HEADER_BYTES] = channel as u8;
+    let start = FRAME_HEADER_BYTES + 1;
+    let inline = metadata.len().min(prefix.len() - start);
+    prefix[start..start + inline].copy_from_slice(&metadata[..inline]);
+    tokio::time::timeout(timeout, async {
+        writer.write_all(&prefix[..start + inline]).await?;
+        writer.write_all(&metadata[inline..]).await?;
+        writer.write_all(body).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| IpcError::Timeout("IPC frame write"))??;
+    Ok(())
 }
 
 /// Convenience helper writing any [`IpcFrame`] with a bounded write deadline.
@@ -1479,19 +1558,19 @@ fn check_server_pid(expected_pid: u32, server_pid: u32) -> Result<(), IpcError> 
 }
 
 #[cfg(any(windows, test))]
-async fn connect_verified_service_pipe_with<P, S>(
-    mut query_status: impl FnMut() -> (S, Option<u32>),
+async fn connect_verified_service_pipe_with<P, S, F: Future<Output = (S, Option<u32>)>>(
+    mut query_status: impl FnMut() -> F,
     open: impl Future<Output = io::Result<P>>,
     server_pid: impl FnOnce(&P) -> Result<u32, IpcError>,
 ) -> Result<(P, u32), ServicePipeConnectError<S>> {
     use ServicePipeConnectError::{Changed, NotRunning, Pipe};
 
-    let (status, running_pid) = query_status();
+    let (status, running_pid) = query_status().await;
     let expected_pid = running_pid.ok_or(NotRunning(status))?;
     let pipe = open.await.map_err(|err| Pipe(IpcError::Io(err)))?;
     let kernel_pid = server_pid(&pipe).map_err(Pipe)?;
     check_server_pid(expected_pid, kernel_pid).map_err(Pipe)?;
-    let (status, running_pid) = query_status();
+    let (status, running_pid) = query_status().await;
     if running_pid != Some(expected_pid) {
         return Err(Changed {
             expected_pid,
@@ -1512,8 +1591,17 @@ pub(super) async fn connect_verified_service_pipe(
     use std::os::windows::io::AsRawHandle;
 
     connect_verified_service_pipe_with(
-        || {
-            let status = query_service_process_status(service_name);
+        || async {
+            // A timed-out caller cannot release a still-running SCM job's permit.
+            static QUERIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let permit = QUERIES.acquire().await.expect("static SCM semaphore");
+            let name = service_name.to_owned();
+            let status = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                query_service_process_status(&name)
+            })
+            .await
+            .unwrap_or(ServiceProcessStatus::Indeterminate);
             (status, status.service_pid())
         },
         connect_named_pipe_with_retry(pipe_name, timeout),
@@ -2069,6 +2157,55 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn split_writes_match_contiguous_binary_records() {
+        let body = vec![0x51; 64 * 1024];
+        for len in [17, 41, 65] {
+            let metadata = vec![0x37; len];
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            let channel = BinaryChannelKind::VideoFrame;
+            write_binary_parts_with_timeout(&mut actual, channel, &metadata, &body, WRITE_TIMEOUT)
+                .await
+                .unwrap();
+            let mut payload = metadata;
+            payload.extend_from_slice(&body);
+            write_binary_frame(&mut expected, channel, &payload)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn ordered_codec_offer_and_path_observation_survive_ipc() {
+        for message in [
+            ControlMessage::StreamStartOffer {
+                stream_id: 9,
+                settings: StreamSettings::with_codec(Codec::Hevc),
+                host_mute_enabled: true,
+                candidates: vec![Codec::Hevc, Codec::H264],
+            },
+            ControlMessage::StreamObservation {
+                stream_id: 9,
+                path_generation: 3,
+                sample_ms: 750,
+                rtt_ms: Some(12),
+                packet_loss_total: 21,
+                delivered_total: 125,
+                route: Some(MemberPathKind::Direct),
+                path_id: Some(4),
+                backlog_resets: 1,
+            },
+        ] {
+            let bytes = serde_json::to_vec(&message).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ControlMessage>(&bytes).unwrap(),
+                message
+            );
+        }
+    }
+
     mod service_pipe {
         use std::{cell::RefCell, rc::Rc};
 
@@ -2087,7 +2224,7 @@ mod tests {
                 || {
                     calls.borrow_mut().push("scm");
                     let pid = statuses.next().unwrap();
-                    (pid, pid)
+                    std::future::ready((pid, pid))
                 },
                 async {
                     calls.borrow_mut().push("open");

@@ -12,7 +12,7 @@ use crate::member_service::MemberService;
 use crate::service_policy::{Service, now};
 use iroh::endpoint::{MemberConnection, MemberStream, RecvStream};
 use js_sys::{Function, Uint8Array};
-use n0_future::time::{sleep, timeout};
+use n0_future::time::{Instant, sleep, timeout};
 use p2panda_core::VerifyingKey;
 use serde::Deserialize;
 use serde_json::json;
@@ -23,6 +23,11 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen(module = "/src/audio_worklet.js")]
+extern "C" {
+    fn pcm_module_url() -> String;
+}
+
 const OPEN: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(6);
 
@@ -31,6 +36,8 @@ struct Capabilities {
     codecs: Vec<Codec>,
     opus_48k_stereo: bool,
     inputs: InputCapabilities,
+    #[serde(default)]
+    typed_media: bool,
 }
 
 fn authorize(gate: &BrowserGate, id: iroh::EndpointId) -> Result<(), JsValue> {
@@ -71,9 +78,13 @@ struct Session {
     member: MemberConnection,
     hello: ClientHello,
     callback: Function,
+    typed_media: bool,
+    presentation: Cell<wire::ViewerPresentation>,
+    subscribed: Cell<bool>,
     ready: watch::Sender<Option<ServerReady>>,
     input: RefCell<Input>,
-    video: Cell<u64>,
+    video: RefCell<Option<wire::VideoEpoch>>,
+    bootstrap: watch::Sender<Option<Instant>>,
     audio: Cell<u64>,
     outgoing: mpsc::Sender<ViewerControl>,
     closing: CancellationToken,
@@ -92,7 +103,35 @@ pub struct BrowserDesktopStream {
 }
 
 #[wasm_bindgen]
+pub struct DesktopOpening(CancellationToken);
+
+#[wasm_bindgen]
+impl DesktopOpening {
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+#[wasm_bindgen]
 impl BrowserNetwork {
+    pub fn desktop_opening(&self) -> DesktopOpening {
+        DesktopOpening(self.incoming.cancellation().child_token())
+    }
+
+    pub async fn open_desktop_stream_cancellable(
+        &self,
+        opening: &DesktopOpening,
+        target: String,
+        capabilities: String,
+        callback: Function,
+    ) -> Result<BrowserDesktopStream, JsValue> {
+        tokio::select! {
+            biased;
+            _ = opening.0.cancelled() => Err(error("desktop opening cancelled")),
+            result = self.open_desktop_stream(target, capabilities, callback) => result,
+        }
+    }
+
     /// Events carry JSON metadata (decimal u64s) and a separate Uint8Array.
     /// The returned owner never holds a borrow of BrowserNetwork.
     pub async fn open_desktop_stream(
@@ -101,8 +140,23 @@ impl BrowserNetwork {
         capabilities: String,
         callback: Function,
     ) -> Result<BrowserDesktopStream, JsValue> {
+        let shutdown = self.incoming.cancellation();
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Err(error("disconnected")),
+            result = self.dial_desktop(target, capabilities, callback) => result,
+        }
+    }
+}
+
+impl BrowserNetwork {
+    async fn dial_desktop(
+        &self,
+        target: String,
+        capabilities: String,
+        callback: Function,
+    ) -> Result<BrowserDesktopStream, JsValue> {
         let caps: Capabilities = serde_json::from_str(&capabilities).map_err(error)?;
-        let codec = *caps.codecs.first().ok_or_else(|| error("NoCommonVideo"))?;
         let peer = target.parse().map_err(error)?;
         self.check_store().await?;
         authorize(&self.gate, peer)?;
@@ -118,13 +172,44 @@ impl BrowserNetwork {
 
         let mut changes = self.gate.subscribe();
         authorize(&self.gate, peer)?;
+        let gate = self.gate.clone();
+        let shutdown = self.incoming.cancellation();
+        let disconnected = async move {
+            let revoked = async {
+                while changes.changed().await.is_ok() && authorize(&gate, peer).is_ok() {}
+            };
+            tokio::select! {
+                _ = shutdown.cancelled() => error("disconnected"),
+                _ = revoked => error("desktop access revoked"),
+            }
+        };
+        Session::open(
+            member,
+            caps,
+            callback,
+            || authorize(&self.gate, peer),
+            disconnected,
+        )
+        .await
+    }
+}
+
+impl Session {
+    async fn open(
+        member: MemberConnection,
+        caps: Capabilities,
+        callback: Function,
+        reauthorize: impl FnOnce() -> Result<(), JsValue>,
+        disconnected: impl Future<Output = JsValue> + 'static,
+    ) -> Result<BrowserDesktopStream, JsValue> {
+        let codec = *caps.codecs.first().ok_or_else(|| error("NoCommonVideo"))?;
         let hello = ClientHello {
             version: wire::PROTOCOL_VERSION,
             session_id: rand::random::<u64>().max(1),
             codecs: caps.codecs,
             strict_codec: false,
             settings: StreamSettings {
-                audio_enabled: caps.opus_48k_stereo,
+                audio_enabled: caps.opus_48k_stereo && !caps.typed_media,
                 ..StreamSettings::with_codec(codec)
             },
             inputs: caps.inputs,
@@ -138,11 +223,18 @@ impl BrowserNetwork {
         let (outgoing, queue) = mpsc::channel(128);
         let session = Rc::new(Session {
             member,
+            typed_media: caps.typed_media,
+            presentation: Cell::new(wire::ViewerPresentation {
+                cursor_visibility_only: caps.typed_media,
+                video_paused: false,
+            }),
+            subscribed: Cell::new(hello.settings.audio_enabled),
             hello,
             callback,
             ready: watch::channel(None).0,
             input: RefCell::default(),
-            video: Cell::new(0),
+            video: RefCell::default(),
+            bootstrap: watch::channel(None).0,
             audio: Cell::new(0),
             outgoing,
             closing: CancellationToken::new(),
@@ -155,16 +247,25 @@ impl BrowserNetwork {
             *slot = Rc::downgrade(&session);
             Ok(())
         })?;
+        // A track may already hold an Rc while waiting for HostReady.
+        // Retire the slot even in that case if the dial future is dropped.
+        let opening = session.closing.clone().drop_guard();
         let guard = session.stopped.clone().drop_guard();
-        let (reader, writer, lease, ready) = timeout(OPEN, async {
+        let mut disconnected = Box::pin(disconnected);
+        let handshake = timeout(OPEN, async {
             let stream = MemberService::DesktopStream
                 .open(&session.member)
                 .await
                 .map_err(error)?;
             let (send, recv, lease) = stream.into_parts();
             let (mut writer, mut reader) = DataStream::from_parts(send, recv).split();
+            let mut offer = json!(session.hello);
+            if session.typed_media {
+                // Optional hint only: v3 hosts may ignore unknown hello fields.
+                offer["viewer_presentation"] = json!(session.presentation.get());
+            }
             writer
-                .write_control_limited(&session.hello, wire::HELLO_BYTES)
+                .write_control_limited(&offer, wire::HELLO_BYTES)
                 .await
                 .map_err(error)?;
             let response = reader
@@ -177,31 +278,35 @@ impl BrowserNetwork {
             };
             session.hello.validate_ready(&ready).map_err(error)?;
             Ok((reader, writer, lease, ready))
-        })
-        .await
-        .map_err(|_| error("desktop handshake timed out"))??;
-        authorize(&self.gate, peer)?;
+        });
+        let (reader, writer, lease, ready) = tokio::select! {
+            biased;
+            reason = &mut disconnected => return Err(reason),
+            result = handshake => result.map_err(|_| error("desktop handshake timed out"))??,
+        };
+        reauthorize()?;
         session.emit(json!({"type":"ready", "ready":ready}), &[])?;
-        session.ready.send_replace(Some(ready));
-        let gate = self.gate.clone();
-        let shutdown = self.incoming.cancellation();
+        session.announce(ready);
+        opening.disarm();
         let owner = BrowserDesktopStream {
             session: session.clone(),
         };
         wasm_bindgen_futures::spawn_local(async move {
             let _lease = lease;
             let _guard = guard;
-            let revoked = async {
-                while changes.changed().await.is_ok() && authorize(&gate, peer).is_ok() {}
-            };
             let result = tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => Err(error("disconnected")),
-                _ = revoked => Err(error("desktop access revoked")),
+                reason = disconnected => Err(reason),
                 _ = session.stopped.cancelled() => Err(error("desktop queue overflow")),
+                _ = async {
+                    session.closing.cancelled().await;
+                    sleep(Duration::from_millis(300)).await;
+                } => Ok(()),
+                _ = session.bootstrap_expired() => Err(error("desktop video recovery timed out")),
                 result = session.read(reader) => result,
                 result = session.write(writer, queue) => result,
             };
+            session.input.replace(Input::default());
             session.closing.cancel();
             session.stopped.cancel();
             let _ = session.emit(
@@ -214,6 +319,76 @@ impl BrowserNetwork {
 }
 
 impl Session {
+    fn await_bootstrap(&self) {
+        if self.presentation.get().video_paused {
+            return;
+        }
+        self.bootstrap.send_if_modified(|deadline| {
+            if deadline.is_some() {
+                return false;
+            }
+            *deadline = Some(Instant::now() + IDLE);
+            true
+        });
+    }
+
+    async fn bootstrap_expired(&self) {
+        let mut deadlines = self.bootstrap.subscribe();
+        loop {
+            let deadline = *deadlines.borrow_and_update();
+            if let Some(at) = deadline {
+                if timeout(
+                    at.saturating_duration_since(Instant::now()),
+                    deadlines.changed(),
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            } else {
+                let _ = deadlines.changed().await;
+            }
+        }
+    }
+
+    fn announce(&self, ready: ServerReady) {
+        self.video
+            .replace(Some(wire::VideoEpoch::announced(MediaHeader {
+                session_id: ready.session_id,
+                media_epoch: ready.media_epoch,
+                codec: ready.codec,
+                width: ready.width,
+                height: ready.height,
+            })));
+        self.await_bootstrap();
+        self.input.replace(Input::default());
+        self.ready.send_replace(Some(ready));
+    }
+
+    fn retire(&self, epoch: u64) -> Result<(), JsValue> {
+        if self.closing.is_cancelled() || !self.video.borrow_mut().as_mut().unwrap().retire(epoch) {
+            return Ok(());
+        }
+        self.await_bootstrap();
+        let grant = self.input.borrow().grant;
+        // The release follows all prior reliable barriers on the same writer.
+        self.input(ViewerEvent::ReleaseInput, true)?;
+        if !self.presentation.get().video_paused {
+            self.send(ViewerControl::RequestKeyframe {
+                media_epoch: epoch,
+                reason: KeyframeReason::SequenceGap,
+            })?;
+        }
+        if let Some(stamp) = grant {
+            self.emit(
+                json!(HostControl::<serde_json::Value>::Released { stamp }),
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
     fn emit(&self, meta: serde_json::Value, bytes: &[u8]) -> Result<(), JsValue> {
         self.callback.call2(
             &JsValue::UNDEFINED,
@@ -239,19 +414,19 @@ impl Session {
         mut writer: DataWriter,
         mut queue: mpsc::Receiver<ViewerControl>,
     ) -> Result<(), JsValue> {
+        // Release must reference the last barrier actually written, even when
+        // retirement discards queued presses for the failed reader.
+        let mut last_reliable: Option<(InputStamp, u64)> = None;
         let pulse = sleep(Duration::from_millis(300));
         tokio::pin!(pulse);
         loop {
-            let control = tokio::select! {
+            let mut control = tokio::select! {
                 biased;
                 _ = self.closing.cancelled() => {
-                    let _ = timeout(Duration::from_millis(300), async {
-                        while let Ok(control) = queue.try_recv() {
-                            writer.write_control(&control).await?;
-                        }
-                        writer.finish()
-                    }).await;
-                    return Ok(());
+                    match queue.try_recv() {
+                        Ok(control) => control,
+                        Err(_) => return writer.finish().map_err(error),
+                    }
                 }
                 _ = &mut pulse => {
                     pulse.set(sleep(Duration::from_millis(300)));
@@ -262,6 +437,35 @@ impl Session {
                 }
                 Some(control) = queue.recv() => control,
             };
+            {
+                let video = self.video.borrow();
+                let video = video.as_ref().unwrap();
+                match &mut control {
+                    ViewerControl::Input(packet) if packet.event == ViewerEvent::ReleaseInput => {
+                        packet.barrier = last_reliable
+                            .filter(|(stamp, _)| *stamp == packet.stamp)
+                            .map_or(0, |(_, seq)| seq);
+                        last_reliable = None;
+                    }
+                    ViewerControl::Input(packet) => {
+                        if !video.allows_input(packet.stamp.media_epoch) {
+                            continue;
+                        }
+                        last_reliable = Some((packet.stamp, packet.seq));
+                    }
+                    ViewerControl::Presented { media_epoch, .. }
+                        if !video.allows_input(*media_epoch) =>
+                    {
+                        continue;
+                    }
+                    ViewerControl::RequestKeyframe { media_epoch, .. }
+                        if *media_epoch != video.epoch() =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             timeout(
                 Duration::from_secs(1),
                 writer.write_control_limited(&control, wire::VIEWER_CONTROL_BYTES),
@@ -303,8 +507,7 @@ impl Session {
                     ready.codec = *codec;
                     ready.width = *width;
                     ready.height = *height;
-                    self.input.replace(Input::default());
-                    self.ready.send_replace(Some(ready));
+                    self.announce(ready);
                 }
                 HostControl::AudioReset { audio_epoch, .. } => {
                     if !self.hello.opus_48k_stereo || *audio_epoch <= ready.audio_epoch {
@@ -315,11 +518,21 @@ impl Session {
                 }
                 HostControl::InputGranted { stamp, caps } => {
                     if !stamp.valid()
-                        || stamp.media_epoch != ready.media_epoch
+                        || stamp.media_epoch > ready.media_epoch
                         || stamp.session_id != ready.session_id
                         || caps.intersection(ready.inputs) != *caps
                     {
                         return Err(error("invalid desktop input grant"));
+                    }
+                    if self.input.borrow().grant.is_some()
+                        || !self
+                            .video
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .allows_input(stamp.media_epoch)
+                    {
+                        continue;
                     }
                     self.input.replace(Input {
                         grant: Some(*stamp),
@@ -328,9 +541,30 @@ impl Session {
                     });
                 }
                 HostControl::Released { stamp } => {
+                    if stamp.media_epoch != ready.media_epoch
+                        || !self
+                            .video
+                            .borrow()
+                            .as_ref()
+                            .unwrap()
+                            .live(stamp.media_epoch)
+                    {
+                        continue;
+                    }
                     if self.input.borrow().grant == Some(*stamp) {
                         self.input.replace(Input::default());
                     }
+                }
+                HostControl::CursorUpdate {
+                    visible,
+                    clear_shape,
+                    ..
+                } if self.typed_media => {
+                    self.emit(
+                        json!({"type":"cursor_update","visible":visible,"clear_shape":clear_shape}),
+                        &[],
+                    )?;
+                    continue;
                 }
                 HostControl::Error { issue, .. } => return Err(error(format!("{issue:?}"))),
                 HostControl::KeepAlive => continue,
@@ -372,25 +606,27 @@ impl Session {
             barrier: input.barrier,
             event,
         };
-        let datagram = !reliable
-            && self.ready.borrow().as_ref().is_some_and(|r| r.datagrams)
-            && matches!(packet.event, ViewerEvent::Pointer { .. });
+        let datagram = (!reliable && self.ready.borrow().as_ref().is_some_and(|r| r.datagrams))
+            .then(|| packet.encode_datagram())
+            .flatten()
+            .filter(|bytes| {
+                self.member
+                    .connection()
+                    .max_datagram_size()
+                    .is_some_and(|max| bytes.len() <= max)
+            });
         input
             .chain
-            .accept(stamp, caps, &packet, !datagram)
+            .accept(stamp, caps, &packet, datagram.is_none())
             .map_err(error)?;
         input.seq = seq;
-        if datagram
-            && let Some(bytes) = packet.encode_datagram()
-            && self.member.connection().send_datagram(bytes.into()).is_ok()
-        {
-            if let ViewerEvent::Pointer { x, y } = packet.event {
-                input.pointer = Some((x, y));
+        if let Some(bytes) = datagram {
+            if self.member.connection().send_datagram(bytes.into()).is_ok() {
+                if let ViewerEvent::Pointer { x, y } = packet.event {
+                    input.pointer = Some((x, y));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if datagram {
-            // Reissue the position on the reliable lane with a fresh sequence.
             drop(input);
             return self.input(packet.event, true);
         }
@@ -406,6 +642,85 @@ impl Session {
 
 #[wasm_bindgen]
 impl BrowserDesktopStream {
+    pub fn audio_worklet_url(&self) -> String {
+        pcm_module_url()
+    }
+
+    pub fn set_video_paused(&self, paused: bool) -> Result<(), JsValue> {
+        let session = &self.session;
+        let mut state = session.presentation.get();
+        if state.video_paused == paused {
+            return Ok(());
+        }
+        let next = wire::ViewerPresentation {
+            video_paused: paused,
+            ..state
+        };
+        let restore = state.replace(next);
+        session.presentation.set(state);
+        if restore {
+            // Also recover a track that ended during a hidden interval.
+            let epoch = session.ready.borrow().as_ref().unwrap().media_epoch;
+            session.video.borrow_mut().as_mut().unwrap().retire(epoch);
+            session.await_bootstrap();
+            session.send(ViewerControl::RequestKeyframe {
+                media_epoch: epoch,
+                reason: KeyframeReason::Explicit,
+            })?;
+        } else {
+            session.bootstrap.send_replace(None);
+            session.input(ViewerEvent::ReleaseInput, true)?;
+        }
+        Ok(())
+    }
+
+    pub fn pointer(&self, x: u16, y: u16) -> Result<(), JsValue> {
+        self.session.input(ViewerEvent::Pointer { x, y }, false)
+    }
+
+    pub fn relative_pointer(&self, dx: i32, dy: i32) -> Result<(), JsValue> {
+        self.session
+            .input(ViewerEvent::RelativePointer { dx, dy }, true)
+    }
+
+    pub fn finger_moves(
+        &self,
+        gesture_id: u64,
+        sample_us: u64,
+        points: &[u16],
+    ) -> Result<(), JsValue> {
+        let Some(stamp) = self.session.input.borrow().grant else {
+            return Ok(());
+        };
+        if points.is_empty()
+            || points.len() > 4 * usize::from(wire::MAX_CONTACTS)
+            || points.len() % 4 != 0
+        {
+            return Err(error("invalid desktop contacts"));
+        }
+        let mut contacts = Vec::with_capacity(points.len() / 4);
+        for point in points.chunks_exact(4) {
+            contacts.push(wire::TouchContact {
+                pointer_id: point[0].try_into().map_err(error)?,
+                x: point[1],
+                y: point[2],
+                pressure: Some(point[3]),
+                phase: wire::TouchPhase::Move,
+                tool: wire::TouchTool::Finger,
+            });
+        }
+        self.session.input(
+            ViewerEvent::TouchFrame(wire::TouchFrame {
+                geometry_generation: stamp.geometry_generation,
+                gesture_id,
+                sample_us,
+                seq: 0,
+                contacts,
+            }),
+            false,
+        )
+    }
+
     pub fn send_input(&self, event: &str) -> Result<(), JsValue> {
         if event.len() > wire::HELLO_BYTES {
             return Err(error("oversized desktop input"));
@@ -415,7 +730,19 @@ impl BrowserDesktopStream {
     }
 
     pub fn presented(&self, media_epoch: u64, sequence: u64) -> Result<(), JsValue> {
-        if self.session.ready.borrow().as_ref().unwrap().media_epoch == media_epoch {
+        if self.session.presentation.get().video_paused
+            || self.session.input.borrow().grant.is_some()
+        {
+            return Ok(());
+        }
+        if self
+            .session
+            .video
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .present(media_epoch, sequence)
+        {
             self.session.send(ViewerControl::Presented {
                 media_epoch,
                 sequence,
@@ -438,7 +765,12 @@ impl BrowserDesktopStream {
             && codec.is_none_or(|c| self.session.hello.codecs.contains(&c))
             && (*audio_enabled != Some(true) || self.session.hello.opus_48k_stereo)
         {
-            return self.session.send(control);
+            let audio = *audio_enabled;
+            self.session.send(control)?;
+            if let Some(enabled) = audio {
+                self.session.subscribed.set(enabled);
+            }
+            return Ok(());
         }
         Err(error("unsupported desktop settings"))
     }
@@ -460,6 +792,9 @@ impl Drop for BrowserDesktopStream {
 impl Session {
     fn keyframe(&self, reason: KeyframeReason) -> Result<(), JsValue> {
         let media_epoch = self.ready.borrow().as_ref().unwrap().media_epoch;
+        if !self.video.borrow().as_ref().unwrap().live(media_epoch) {
+            return Ok(());
+        }
         self.send(ViewerControl::RequestKeyframe {
             media_epoch,
             reason,
@@ -477,45 +812,86 @@ async fn video_frames(
     reader: &mut RecvStream,
     header: MediaHeader,
 ) -> Result<(), JsValue> {
+    let mut data = Vec::new();
+    let mut scratch = Uint8Array::new_with_length(0);
     let mut raw = [0; wire::MEDIA_FRAME_HEADER_BYTES];
-    let mut offset = 0;
-    if header.media_epoch > 1 {
-        exact(reader, &mut raw[..1]).await?;
-        // Untagged replacements start with the high byte of a bounded u32 length.
-        match u32::from(raw[0]) {
-            wire::MEDIA_RESET_BACKLOG | wire::MEDIA_RESET_KEYFRAME | wire::MEDIA_RESET_SETTINGS => {
-            }
-            0 => offset = 1,
-            _ => return Err(error("invalid media reset")),
-        }
-    }
-    let mut next = None;
     loop {
-        exact(reader, &mut raw[offset..]).await?;
-        offset = 0;
+        exact(reader, &mut raw).await?;
         let (sequence, capture_us, random_access, length) =
             Frame::decode_header(&raw).map_err(error)?;
-        if next.is_some_and(|expected| expected != sequence) {
-            return Err(error("desktop frame sequence gap"));
-        }
+        data.resize(length, 0);
         let mut frame = Frame {
             sequence,
             capture_us,
             random_access,
-            data: vec![0; length],
+            data,
         };
         exact(reader, &mut frame.data).await?;
-        if next.is_none() {
-            wire::validate_first(header.codec, &frame).map_err(error)?;
+        if !session
+            .video
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .live(header.media_epoch)
+        {
+            return Ok(());
         }
-        next = sequence.checked_add(1);
-        session.emit(
-            json!({"type":"video", "media_epoch":header.media_epoch.to_string(),
-                "sequence":sequence.to_string(), "capture_us":capture_us.to_string(),
-                "random_access":random_access}),
-            &frame.data,
-        )?;
+        session
+            .video
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .accept(&frame)
+            .map_err(error)?;
+        if session.bootstrap.borrow().is_some() {
+            session.bootstrap.send_replace(None);
+        }
+        data = frame.data;
+        if session.presentation.get().video_paused {
+            continue;
+        }
+        if session.typed_media {
+            let view = media_bytes(&mut scratch, &data);
+            let credit = session.callback.call6(
+                &JsValue::UNDEFINED,
+                &"video".into(),
+                &view,
+                &header.media_epoch.into(),
+                &sequence.into(),
+                &capture_us.into(),
+                &random_access.into(),
+            )?;
+            if credit.is_instance_of::<js_sys::Promise>() {
+                timeout(
+                    Duration::from_secs(9),
+                    wasm_bindgen_futures::JsFuture::from(
+                        credit.unchecked_into::<js_sys::Promise>(),
+                    ),
+                )
+                .await
+                .map_err(|_| error("desktop decoder stalled"))??;
+            }
+        } else {
+            session.emit(
+                json!({"type":"video", "media_epoch":header.media_epoch.to_string(),
+                    "sequence":sequence.to_string(), "capture_us":capture_us.to_string(),
+                    "random_access":random_access}),
+                &data,
+            )?;
+        }
     }
+}
+
+// The synchronous callback consumes this view before the next read.
+// Keep the rest of WASM memory inaccessible even to a retaining callback.
+fn media_bytes(scratch: &mut Uint8Array, bytes: &[u8]) -> Uint8Array {
+    let len = bytes.len() as u32;
+    if scratch.length() < len {
+        *scratch = Uint8Array::new_with_length(len.next_power_of_two());
+    }
+    let view = scratch.subarray(0, len);
+    view.copy_from(bytes);
+    view
 }
 
 async fn audio_frames(
@@ -523,23 +899,42 @@ async fn audio_frames(
     reader: &mut RecvStream,
     epoch: u64,
 ) -> Result<(), JsValue> {
+    let mut payload = Vec::new();
+    let mut scratch = Uint8Array::new_with_length(0);
     let mut raw = [0; wire::AUDIO_FRAME_HEADER_BYTES];
     loop {
         exact(reader, &mut raw).await?;
         let (seq, timestamp_us, flags, length) = AudioFrame::decode_header(&raw).map_err(error)?;
+        payload.resize(length, 0);
         let mut frame = AudioFrame {
             seq,
             timestamp_us,
             flags,
-            payload: vec![0; length],
+            payload,
         };
         exact(reader, &mut frame.payload).await?;
-        session.emit(
-            json!({"type":"audio", "audio_epoch":epoch.to_string(), "seq":seq,
-                "timestamp_us":timestamp_us.to_string(), "silence":frame.is_silence_heartbeat(),
-                "discontinuity":frame.is_discontinuity()}),
-            &frame.payload,
-        )?;
+        if session.subscribed.get() {
+            if session.typed_media {
+                session.callback.call7(
+                    &JsValue::UNDEFINED,
+                    &"audio".into(),
+                    &media_bytes(&mut scratch, &frame.payload),
+                    &epoch.into(),
+                    &seq.into(),
+                    &timestamp_us.into(),
+                    &frame.is_silence_heartbeat().into(),
+                    &frame.is_discontinuity().into(),
+                )?;
+            } else {
+                session.emit(
+                    json!({"type":"audio", "audio_epoch":epoch.to_string(), "seq":seq,
+                        "timestamp_us":timestamp_us.to_string(), "silence":frame.is_silence_heartbeat(),
+                        "discontinuity":frame.is_discontinuity()}),
+                    &frame.payload,
+                )?;
+            }
+        }
+        payload = frame.payload;
     }
 }
 
@@ -593,20 +988,16 @@ pub(super) async fn receive(
             if current(ready) != epoch {
                 return None;
             }
-            let last = if let Some(header) = video {
-                if (header.codec, header.width, header.height)
-                    != (ready.codec, ready.width, ready.height)
-                {
+            if let Some(header) = video {
+                if !session.video.borrow_mut().as_mut()?.attach(header).ok()? {
                     return None;
                 }
-                &session.video
             } else {
-                &session.audio
-            };
-            if epoch <= last.get() {
-                return None;
+                if epoch <= session.audio.get() {
+                    return None;
+                }
+                session.audio.set(epoch);
             }
-            last.set(epoch);
         }
         Some((epoch, video, updates))
     };
@@ -629,9 +1020,9 @@ pub(super) async fn receive(
     let frames = async {
         if let Some(header) = video {
             if video_frames(&session, reader, header).await.is_err()
-                && session.ready.borrow().as_ref().unwrap().media_epoch == epoch
+                && session.retire(epoch).is_err()
             {
-                let _ = session.keyframe(KeyframeReason::SequenceGap);
+                session.stopped.cancel();
             }
         } else {
             let _ = audio_frames(&session, reader, epoch).await;
@@ -642,5 +1033,298 @@ pub(super) async fn receive(
         _ = session.stopped.cancelled() => {}
         _ = superseded => {}
         _ = frames => {}
+    }
+}
+
+// Pair two ephemeral, mutually pinned members. The harness controls the host
+// wire, never the viewer's grant, reader state or clock.
+#[cfg(all(target_arch = "wasm32", feature = "miocube-test-hooks"))]
+mod fixture {
+    use super::*;
+    use iroh::{
+        Endpoint, EndpointAddr, RelayMode,
+        endpoint::{
+            ControlConfirmation, ControlConnection, EndpointAdmission, MemberFusionAdmission,
+            MemberFusionEndpoint, MemberStreamLease, PortmapperConfig, RelayResourcePolicy,
+            RelayResourceUse, RestrictedEndpoint, presets,
+        },
+    };
+    use iroh_base::{RelayUrl, SecretKey};
+    use std::io;
+
+    #[derive(Debug, Clone)]
+    struct Peer(iroh::EndpointId);
+
+    impl EndpointAdmission for Peer {
+        fn is_current(&self, _: &ControlConnection) -> bool {
+            false
+        }
+    }
+
+    impl MemberFusionAdmission for Peer {
+        async fn authorize(&self, c: &ControlConnection) -> io::Result<ControlConfirmation> {
+            if c.remote_id() != self.0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(ControlConfirmation::new(async { Ok(()) }))
+        }
+        fn is_current(&self, c: &ControlConnection) -> bool {
+            c.remote_id() == self.0
+        }
+    }
+
+    async fn bind(
+        key: SecretKey,
+        peer: Peer,
+        relay: RelayUrl,
+    ) -> Result<(RestrictedEndpoint, MemberFusionEndpoint), JsValue> {
+        let allowed = relay.clone();
+        let endpoints =
+            crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
+                .secret_key(key)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .relay_mode(RelayMode::custom([relay]))
+                .relay_resource_policy(RelayResourcePolicy::new(move |url, usage| {
+                    matches!(usage, RelayResourceUse::DataRelay) && url == &allowed
+                }))
+                .restricted_application(peer.clone())
+                .bind_with_member_fusion(FUSED_MEMBER_ALPN, peer, Duration::from_secs(60))
+                .await
+                .map_err(error)?;
+        endpoints.0.online().await;
+        Ok(endpoints)
+    }
+
+    async fn incoming(member: &MemberConnection) -> io::Result<(MemberService, MemberStream)> {
+        let stream = member.incoming_bi().await?.accept_unclassified().await?;
+        MemberService::classify(stream).await
+    }
+
+    #[wasm_bindgen]
+    pub struct DesktopStreamPeer {
+        _endpoints: [(RestrictedEndpoint, MemberFusionEndpoint); 2],
+        _lease: MemberStreamLease,
+        handle: Option<BrowserDesktopStream>,
+        host: MemberConnection,
+        control: DataWriter,
+        tracks: Vec<MemberStream>,
+        file_tx: MemberStream,
+        file_rx: MemberStream,
+    }
+
+    #[wasm_bindgen]
+    impl DesktopStreamPeer {
+        pub async fn open(
+            relay: String,
+            events: Function,
+            controls: Function,
+        ) -> Result<DesktopStreamPeer, JsValue> {
+            timeout(
+                Duration::from_secs(30),
+                Self::pair(relay.parse().map_err(error)?, events, controls),
+            )
+            .await
+            .map_err(|_| error("desktop fixture connection timeout"))?
+        }
+
+        pub fn viewer(&mut self) -> BrowserDesktopStream {
+            self.handle.take().unwrap()
+        }
+
+        pub async fn send(&mut self, message: String) -> Result<(), JsValue> {
+            let control: HostControl = serde_json::from_str(&message).map_err(error)?;
+            self.control.write_control(&control).await.map_err(error)
+        }
+
+        pub async fn track(&mut self, audio: bool, data: Vec<u8>) -> Result<usize, JsValue> {
+            let kind = if audio {
+                MemberService::DesktopStreamAudio
+            } else {
+                MemberService::DesktopStreamMedia
+            };
+            let mut stream = kind.open(&self.host).await.map_err(error)?;
+            stream.streams().0.write_all(&data).await.map_err(error)?;
+            self.tracks.push(stream);
+            Ok(self.tracks.len() - 1)
+        }
+
+        pub async fn append(&mut self, track: usize, data: Vec<u8>) -> Result<(), JsValue> {
+            self.tracks[track]
+                .streams()
+                .0
+                .write_all(&data)
+                .await
+                .map_err(error)
+        }
+
+        pub fn finish(&mut self, track: usize) -> Result<(), JsValue> {
+            self.tracks[track].streams().0.finish().map_err(error)
+        }
+
+        pub async fn file_chunk(&mut self, data: Vec<u8>) -> Result<Vec<u8>, JsValue> {
+            self.file_tx
+                .streams()
+                .0
+                .write_all(&data)
+                .await
+                .map_err(error)?;
+            let mut bytes = vec![0; data.len()];
+            exact(self.file_rx.streams().1, &mut bytes).await?;
+            Ok(bytes)
+        }
+    }
+
+    impl DesktopStreamPeer {
+        async fn pair(
+            relay: RelayUrl,
+            events: Function,
+            controls: Function,
+        ) -> Result<Self, JsValue> {
+            let a = SecretKey::generate();
+            let b = SecretKey::generate();
+            let (client, server) = tokio::try_join!(
+                bind(a.clone(), Peer(b.public()), relay.clone()),
+                bind(b, Peer(a.public()), relay.clone())
+            )?;
+            let address = EndpointAddr::new(server.1.id()).with_relay_url(relay);
+            let accept = async {
+                let offer = server
+                    .0
+                    .accept()
+                    .await
+                    .ok_or_else(|| error("fixture stopped"))?;
+                offer.accept().map_err(error)?.await.map_err(error)?;
+                server
+                    .1
+                    .accept()
+                    .await
+                    .ok_or_else(|| error("member stopped"))?
+                    .map_err(error)
+            };
+            let (viewer, host) = tokio::try_join!(
+                async { client.1.connect(address).await.map_err(error) },
+                accept
+            )?;
+            let caps = || Capabilities {
+                codecs: vec![Codec::Hevc],
+                inputs: InputCapabilities::WINDOWS,
+                typed_media: false,
+                opus_48k_stereo: true,
+            };
+            // Withhold HostReady until we know the first attempt was
+            // cancelled. Reopen immediately on this same encrypted member.
+            let stop = CancellationToken::new();
+            let cancel = stop.clone();
+            let stalled = Session::open(
+                viewer.clone(),
+                caps(),
+                events.clone(),
+                || Ok(()),
+                async move {
+                    stop.cancelled().await;
+                    error("fixture cancelled")
+                },
+            );
+            let withheld = async {
+                let (kind, stream) = incoming(&host).await.map_err(error)?;
+                assert_eq!(kind, MemberService::DesktopStream);
+                let (send, recv, lease) = stream.into_parts();
+                let (writer, mut reader) = DataStream::from_parts(send, recv).split();
+                let _: ClientHello = reader
+                    .read_control_limited(wire::HELLO_BYTES)
+                    .await
+                    .map_err(error)?;
+                cancel.cancel();
+                Ok::<_, JsValue>((writer, lease))
+            };
+            let (result, held) = tokio::join!(stalled, withheld);
+            let held = held?;
+            assert_eq!(
+                result.err().and_then(|e| e.as_string()).as_deref(),
+                Some("fixture cancelled")
+            );
+            drop(held);
+            let handshake = async {
+                let (kind, stream) = incoming(&host).await.map_err(error)?;
+                assert_eq!(kind, MemberService::DesktopStream);
+                let (send, recv, lease) = stream.into_parts();
+                let (mut writer, mut reader) = DataStream::from_parts(send, recv).split();
+                let hello: ClientHello = reader
+                    .read_control_limited(wire::HELLO_BYTES)
+                    .await
+                    .map_err(error)?;
+                hello.validate().map_err(error)?;
+                let ready = ServerReady {
+                    version: wire::PROTOCOL_VERSION,
+                    session_id: hello.session_id,
+                    media_epoch: 1,
+                    geometry_generation: 1,
+                    rotation: wire::Rotation::R0,
+                    video_capture: wire::VideoCaptureKind::Dxgi,
+                    audio_capture: wire::AudioCaptureKind::WindowsLoopback,
+                    inputs: hello.inputs,
+                    datagrams: false,
+                    codec: Codec::Hevc,
+                    width: 1280,
+                    height: 720,
+                    encoder_name: None,
+                    displays: vec![],
+                    active_display_id: None,
+                    mode_notice: None,
+                    audio_state: wire::AudioHostState::ProcessLoopback,
+                    audio_epoch: 1,
+                    host_muted: false,
+                };
+                writer
+                    .write_control(&HostHandshake::Ready(ready))
+                    .await
+                    .map_err(error)?;
+                Ok::<_, JsValue>((writer, reader, lease))
+            };
+            let (handle, (control, mut reader, lease)) = tokio::try_join!(
+                Session::open(
+                    viewer.clone(),
+                    caps(),
+                    events,
+                    || Ok(()),
+                    std::future::pending()
+                ),
+                handshake
+            )?;
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Ok(message) = reader.read_control::<ViewerControl>().await {
+                    if controls
+                        .call1(
+                            &JsValue::UNDEFINED,
+                            &JsValue::from_str(&json!(message).to_string()),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let file_tx = MemberService::Files.open(&viewer).await.map_err(error)?;
+            let (kind, file_rx) = incoming(&host).await.map_err(error)?;
+            assert_eq!(kind, MemberService::Files);
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Ok((kind, stream)) = incoming(&viewer).await {
+                    let member = viewer.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        receive(&member, kind, stream).await
+                    });
+                }
+            });
+            Ok(Self {
+                _endpoints: [client, server],
+                _lease: lease,
+                handle: Some(handle),
+                host,
+                control,
+                tracks: vec![],
+                file_tx,
+                file_rx,
+            })
+        }
     }
 }

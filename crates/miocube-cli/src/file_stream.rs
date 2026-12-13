@@ -6,47 +6,71 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use miocube_core::file_transfer::{
-    FileFuture, FileOffer, FileSource, MAX_BASENAME, SendError, is_basename, source_digest,
+use miocube_core::file_transfer::{FileOffer, MAX_BASENAME, SendError, is_basename};
+use miocube_native::local_api::LocalApiFileDigest;
+use miocube_types::host_ipc::{
+    LOCAL_API_MAX_FILE_BYTES, LocalApiEvent, LocalApiStreamSpec, LocalApiUploadOutcome,
+    RecoveryPassphrase, StreamOpenMeta, local_api_file_fits,
 };
-use miocube_types::{
-    files::{FileError, FileReceipt},
-    host_ipc::{
-        LocalApiEvent, LocalApiStreamSpec, LocalApiUploadOutcome, RecoveryPassphrase,
-        StreamOpenMeta,
-    },
-};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite};
 use zeroize::Zeroizing;
 
 use crate::{
     output::{CliError, Output, Result, UploadReport, UploadResult},
-    transport::{StreamFrame, StreamReader, open_stream},
+    transport::{StreamFrame, open_stream},
     tty::read_passphrase_masked,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const BATCH_FRAMES: usize = 16;
+const BATCH_BYTES: usize = CHUNK_BYTES * BATCH_FRAMES;
 
-pub(crate) struct SeekSource<T>(pub T);
-
-impl<T: AsyncRead + AsyncSeek + Send + Unpin> FileSource for SeekSource<T> {
-    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
-        Box::pin(async move {
-            self.0
-                .seek(SeekFrom::Start(offset))
-                .await
-                .map_err(|_| FileError::SourceFailed)?;
-            let mut bytes = vec![0; length];
-            self.0
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|_| FileError::SourceFailed)?;
-            Ok(bytes)
-        })
-    }
+// Compare observations of opened handles, never a path stat followed by open.
+#[derive(Eq, PartialEq)]
+struct Version {
+    object: (u64, u64),
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    created: std::time::SystemTime,
 }
 
-fn open_regular(path: &Path) -> Result<(File, u64)> {
+fn version(file: &File, meta: &fs::Metadata) -> io::Result<Version> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(unix)]
+    let object = {
+        let _ = file;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let object = {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the source handle stays open and info is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+        (u64::from(info.dwVolumeSerialNumber), index)
+    };
+    Ok(Version {
+        object,
+        size: meta.len(),
+        modified: meta.modified()?,
+        #[cfg(unix)]
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        #[cfg(windows)]
+        created: meta.created()?,
+    })
+}
+
+fn open_regular(path: &Path) -> Result<(File, fs::Metadata)> {
     let context = || format!("read {}", path.display());
     let mut options = OpenOptions::new();
     options.read(true);
@@ -91,11 +115,12 @@ fn open_regular(path: &Path) -> Result<(File, u64)> {
             path.display()
         )));
     }
-    Ok((file, metadata.len()))
+    Ok((file, metadata))
 }
 
 pub(crate) fn read_secret_file(path: &Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let (file, size) = open_regular(path)?;
+    let (file, metadata) = open_regular(path)?;
+    let size = metadata.len();
     if size > max_bytes as u64 {
         return Err(CliError::usage(format!(
             "{} exceeds the {max_bytes}-byte limit",
@@ -416,15 +441,71 @@ pub(crate) enum UploadTarget<'a> {
     Task(&'a str),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Destination<'a> {
+    Peer(miocube_types::NodeId),
+    Task(&'a str),
+}
+
+pub(super) struct Selection<'a> {
+    path: &'a Path,
+    version: Version,
+    pin: Option<File>,
+}
+
+impl<'a> Selection<'a> {
+    pub(super) fn check(
+        path: &'a Path,
+        target: UploadTarget<'_>,
+        pins: &mut usize,
+    ) -> Result<Self> {
+        let upload = Upload::open(path, target)?;
+        // Some filesystems provide times but no stable file index. Keep the
+        // original handle in that case; never compare two unknown identities.
+        let pin = if upload.version.object.1 == 0 {
+            if *pins >= 8 {
+                return Err(CliError::failed(format!(
+                    "cannot safely reopen {}; send fewer files at once",
+                    path.display()
+                )));
+            }
+            *pins += 1;
+            Some(upload.file)
+        } else {
+            None
+        };
+        Ok(Self {
+            path,
+            version: upload.version,
+            pin,
+        })
+    }
+
+    pub(super) fn reopen(self, target: UploadTarget<'_>) -> Result<Upload<'a>> {
+        let upload = Upload::from_selection(self.path, target, self.pin)?;
+        if upload.version != self.version {
+            return Err(CliError::failed(format!(
+                "{} changed after selection",
+                self.path.display()
+            )));
+        }
+        Ok(upload)
+    }
+}
+
 pub(crate) struct Upload<'a> {
-    target: UploadTarget<'a>,
     name: Cow<'a, str>,
     size: u64,
-    file: SeekSource<tokio::fs::File>,
+    file: File,
+    version: Version,
 }
 
 impl<'a> Upload<'a> {
-    pub fn open(path: &'a Path, target: UploadTarget<'a>) -> Result<Self> {
+    pub fn open(path: &'a Path, target: UploadTarget<'_>) -> Result<Self> {
+        Self::from_selection(path, target, None)
+    }
+
+    fn from_selection(path: &'a Path, target: UploadTarget<'_>, pin: Option<File>) -> Result<Self> {
         let name = match target {
             UploadTarget::Peer(_) => path
                 .file_name()
@@ -435,36 +516,63 @@ impl<'a> Upload<'a> {
             // Only used for local read errors; the original task owns the name.
             UploadTarget::Task(_) => path.to_string_lossy(),
         };
-        let (file, size) = open_regular(path)?;
+        let (file, metadata) = match pin {
+            Some(file) => {
+                let metadata = file.metadata()?;
+                (file, metadata)
+            }
+            None => open_regular(path)?,
+        };
+        let size = metadata.len();
+        if !local_api_file_fits(size) {
+            return Err(CliError::usage(format!(
+                "{} exceeds the {LOCAL_API_MAX_FILE_BYTES}-byte upload limit",
+                path.display()
+            )));
+        }
+        let version = version(&file, &metadata)
+            .map_err(|error| CliError::io(error, format!("identify {}", path.display())))?;
         Ok(Self {
-            target,
             name,
             size,
-            file: SeekSource(tokio::fs::File::from_std(file)),
+            file,
+            version,
         })
     }
 
     pub async fn send(
-        mut self,
+        self,
+        target: Destination<'_>,
         connection: impl AsyncRead + AsyncWrite + Unpin,
         output: &mut Output<'_>,
         report: &mut UploadReport<'_>,
     ) -> Result<()> {
-        let (spec, declared_digest) = match self.target {
-            UploadTarget::Peer(peer) => {
-                let sha256_hex = source_digest(&mut self.file, self.size)
-                    .await
-                    .map_err(|error| CliError::failed(format!("hash {}: {error}", self.name)))?;
-                self.file.0.seek(SeekFrom::Start(0)).await?;
+        let mut file = tokio::fs::File::from_std(self.file);
+        let (spec, declared_digest) = match target {
+            Destination::Peer(peer) => {
+                let mut digest = LocalApiFileDigest::default();
+                let mut remaining = self.size;
+                let mut buffer =
+                    Zeroizing::new(vec![0; self.size.min(BATCH_BYTES as u64) as usize]);
+                while remaining > 0 {
+                    let len = remaining.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..len])
+                        .await
+                        .map_err(|error| CliError::io(error, format!("hash {}", self.name)))?;
+                    digest.update(&buffer[..len]);
+                    remaining -= len as u64;
+                }
+                let sha256_hex = digest.finish();
+                file.seek(SeekFrom::Start(0)).await?;
                 let spec = LocalApiStreamSpec::FileSend {
-                    peer: peer.to_owned(),
+                    peer: peer.to_string(),
                     relative_name: self.name.to_string(),
                     total_bytes: self.size,
                     sha256_hex: sha256_hex.clone(),
                 };
                 (spec, Some(sha256_hex))
             }
-            UploadTarget::Task(task_id) => (
+            Destination::Task(task_id) => (
                 LocalApiStreamSpec::FileResume {
                     task_id: task_id.to_owned(),
                     total_bytes: self.size,
@@ -486,15 +594,15 @@ impl<'a> Upload<'a> {
         }
         let upload = async {
             let mut remaining = self.size;
-            let mut buffer = vec![0; CHUNK_BYTES];
+            let mut buffer = Zeroizing::new(vec![0; self.size.min(BATCH_BYTES as u64) as usize]);
             while remaining != 0 {
-                let length = remaining.min(CHUNK_BYTES as u64) as usize;
-                self.file
-                    .0
-                    .read_exact(&mut buffer[..length])
+                let length = remaining.min(BATCH_BYTES as u64) as usize;
+                file.read_exact(&mut buffer[..length])
                     .await
                     .map_err(|error| CliError::io(error, format!("read {}", self.name)))?;
-                writer.bytes(&buffer[..length]).await?;
+                for chunk in buffer[..length].chunks(CHUNK_BYTES) {
+                    writer.bytes(chunk).await?;
+                }
                 remaining -= length as u64;
             }
             Ok::<(), CliError>(())
@@ -505,7 +613,7 @@ impl<'a> Upload<'a> {
                     StreamFrame::Event(LocalApiEvent::FileUploadStarted { task_id, .. }) => {
                         if task_id.is_empty()
                             || report.task_id.is_some()
-                            || matches!(self.target, UploadTarget::Task(id) if id != task_id)
+                            || matches!(target, Destination::Task(id) if id != task_id)
                         {
                             return Err(CliError::failed("invalid upload task identity"));
                         }
@@ -588,108 +696,55 @@ pub(crate) async fn receive(
     }
 
     let destination = directory.join(&receipt.saved_name);
-    let (pending, file) = AtomicOutput::create(&destination)?;
-    let mut source = DownloadSource {
-        reader,
-        file: tokio::fs::File::from_std(file),
-        receipt: &receipt,
-        received: 0,
-        buffered: Vec::new(),
-        consumed: 0,
-        failure: None,
-    };
-    let digest = source_digest(&mut source, receipt.size)
-        .await
-        .map_err(|error| {
-            source
-                .failure
-                .take()
-                .unwrap_or_else(|| CliError::failed(format!("hash received file: {error}")))
-        })?;
-    source.confirm_close().await?;
-    if digest != receipt.sha256 {
+    let (pending, mut file) = AtomicOutput::create(&destination)?;
+    let mut batch = Vec::with_capacity(BATCH_FRAMES);
+    let mut buffered = 0;
+    let mut reader = reader;
+    let mut digest = LocalApiFileDigest::default();
+    let mut remaining = receipt.size;
+    loop {
+        match reader.next().await? {
+            StreamFrame::Data(frame) => {
+                let bytes = frame.payload();
+                if bytes.is_empty() || bytes.len() as u64 > remaining {
+                    return Err(CliError::failed(
+                        "received more data than the receipt declared",
+                    ));
+                }
+                digest.update(bytes);
+                remaining -= bytes.len() as u64;
+                buffered += bytes.len();
+                batch.push(frame);
+                if batch.len() == BATCH_FRAMES || buffered >= BATCH_BYTES || remaining == 0 {
+                    buffered = 0;
+                    // Move the wiping frame owners, not a second contiguous copy.
+                    (file, batch) = tokio::task::spawn_blocking(move || {
+                        for frame in batch.drain(..) {
+                            file.write_all(frame.payload())?;
+                        }
+                        Ok::<_, io::Error>((file, batch))
+                    })
+                    .await
+                    .map_err(|_| CliError::failed("download writer stopped"))??;
+                }
+            }
+            StreamFrame::Event(_) => {}
+            StreamFrame::Closed { .. } if remaining == 0 => break,
+            StreamFrame::Closed { .. } => {
+                return Err(CliError::failed(format!(
+                    "file stream ended with {remaining} bytes missing"
+                )));
+            }
+        }
+    }
+    if digest.finish() != receipt.sha256 {
         return Err(CliError::failed(
             "received file does not match the receipt SHA-256",
         ));
     }
-    source.file.flush().await?;
-    source.file.sync_all().await?;
-    drop(source);
+    tokio::fs::File::from_std(file).sync_all().await?;
     pending.publish()?;
     Ok((destination, receipt.size))
-}
-
-// Adapt the incoming frames to the core's incremental SHA-256 reader. Each
-// chunk is written as it is consumed; verification never reopens the staging file.
-struct DownloadSource<'a, R> {
-    reader: StreamReader<R>,
-    file: tokio::fs::File,
-    receipt: &'a FileReceipt,
-    received: u64,
-    buffered: Vec<u8>,
-    consumed: usize,
-    failure: Option<CliError>,
-}
-
-impl<R: AsyncRead + Send + Unpin> FileSource for DownloadSource<'_, R> {
-    fn read_at(&mut self, _offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
-        Box::pin(async move {
-            self.read_chunk(length).await.map_err(|error| {
-                self.failure = Some(error);
-                FileError::SourceFailed
-            })
-        })
-    }
-}
-
-impl<R: AsyncRead + Unpin> DownloadSource<'_, R> {
-    async fn read_chunk(&mut self, length: usize) -> Result<Vec<u8>> {
-        let mut chunk = Vec::with_capacity(length);
-        while chunk.len() < length {
-            if self.consumed == self.buffered.len() {
-                match self.reader.next().await? {
-                    StreamFrame::Data(bytes) => {
-                        self.received = self
-                            .received
-                            .checked_add(bytes.len() as u64)
-                            .filter(|&received| received <= self.receipt.size)
-                            .ok_or_else(|| {
-                                CliError::failed("received more data than the receipt declared")
-                            })?;
-                        self.buffered = bytes;
-                        self.consumed = 0;
-                    }
-                    StreamFrame::Event(_) => continue,
-                    StreamFrame::Closed { .. } => {
-                        return Err(CliError::failed(format!(
-                            "file stream ended with {} bytes missing",
-                            self.receipt.size - self.received
-                        )));
-                    }
-                }
-            }
-            let count = (length - chunk.len()).min(self.buffered.len() - self.consumed);
-            chunk.extend_from_slice(&self.buffered[self.consumed..self.consumed + count]);
-            self.consumed += count;
-        }
-        self.file.write_all(&chunk).await?;
-        Ok(chunk)
-    }
-
-    async fn confirm_close(&mut self) -> Result<()> {
-        loop {
-            match self.reader.next().await? {
-                StreamFrame::Closed { .. } if self.received == self.receipt.size => return Ok(()),
-                StreamFrame::Closed { .. } => {
-                    return Err(CliError::failed("file stream was truncated"));
-                }
-                StreamFrame::Event(_) => {}
-                StreamFrame::Data(_) => {
-                    return Err(CliError::failed("unexpected data after the receipt length"));
-                }
-            }
-        }
-    }
 }
 
 pub(crate) async fn passphrase(

@@ -99,6 +99,19 @@ pub(crate) struct MappedAddrs {
 }
 
 impl MappedAddrs {
+    pub(super) fn intern_custom(&self, address: &CustomAddr) -> CustomMappedAddr {
+        let (mapped, created) = self.custom_addrs.intern(address);
+        if created && let Some(senders) = &self.custom_route_senders {
+            // Call out only after releasing the map lock. Non-owning senders
+            // discard the callback without affecting the mapping.
+            for sender in senders {
+                let retire = self.custom_addrs.retirement(address.clone(), mapped);
+                sender.mapping_created(address, Box::new(retire));
+            }
+        }
+        mapped
+    }
+
     #[cfg(not(wasm_browser))]
     pub(crate) fn custom_network_path_is_current(
         &self,
@@ -197,6 +210,13 @@ impl MappedAddrs {
             &remote,
             &self.custom_addrs,
         );
+        if matches!(local, LocalTransportAddr::Custom(None))
+            && four_tuple
+                .local_ip()
+                .is_some_and(|ip| CustomMappedAddr::try_from(ip).is_ok())
+        {
+            return None;
+        }
         Some(transports::PathBinding::new(
             transports::FourTuple::new(remote, local),
             four_tuple.local_socket_id(),
@@ -214,13 +234,10 @@ impl MappedAddrs {
                 None,
             ),
             transports::FourTuple::Custom { remote, local } => {
-                let remote = self.custom_addrs.get(remote).private_socket_addr();
-                let local = local.as_ref().map(|custom_addr| {
-                    self.custom_addrs
-                        .get(custom_addr)
-                        .private_socket_addr()
-                        .ip()
-                });
+                let remote = self.intern_custom(remote).private_socket_addr();
+                let local = local
+                    .as_ref()
+                    .map(|custom_addr| self.intern_custom(custom_addr).private_socket_addr().ip());
                 (remote, local)
             }
         };

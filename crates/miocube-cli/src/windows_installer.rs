@@ -71,41 +71,20 @@ fn execute(action: Action, data: Option<PathBuf>, failure: &mut i32) -> Result<i
 }
 
 #[cfg(any(windows, test))]
-fn identity_record(name: &str) -> bool {
-    matches!(
-        name,
-        "node.host-lock"
-            | "service-config.json"
-            | "localapi-operator.json"
-            | "desktop-stream-display-restore.json"
-            | "audio_mute_restore.json"
-            | "desktop-input.json"
-            | "node.key"
-            | "management.sqlite"
-            | "management.sqlite-wal"
-            | "management.sqlite-shm"
-            | "management.sqlite-journal"
-            | "network.anchor"
-            | "genesis.credential"
-            | "admission.secret"
-            | "admission.material"
-            | "join.invitation"
-            | "credential.custody"
-            | "credential.custody-check"
-            | "client.invitation"
-            | "client.file-receive-folder"
-            | "device.operations"
-            | "services.records"
-            | "services.guest-invitation"
-            | "client.recovery-save"
-            | "recovery.binding"
-            | "resources.json"
-            | "maintenance.contacts.json"
-            | "device-names.json"
-            | "member.contacts.json"
-            | "serve.json"
-            | "receive-dir.json"
-    )
+fn identity_record(name: &str, profile: bool, node: bool) -> bool {
+    use miocube_native::{native_network::NodeFileKind, windows_service::config::WINTUN_OWNER};
+    (profile
+        && matches!(
+            name,
+            "node.host-lock"
+                | "service-config.json"
+                | "localapi-operator.json"
+                | "desktop-stream-display-restore.json"
+                | "audio_mute_restore.json"
+                | "receive-dir.json"
+                | WINTUN_OWNER
+        ))
+        || (node && NodeFileKind::classify(name).is_some_and(NodeFileKind::purge))
 }
 
 #[cfg(any(windows, test))]
@@ -141,7 +120,7 @@ fn apply_steps(
     use Step::*;
     for step in [Stage, Stop, Switch, Register, Health, Integrate, Commit] {
         let next = phase.next(step)?;
-        perform(step, next)?;
+        perform(step, next).map_err(|e| Error::other(format!("{step:?}: {e}")))?;
         *phase = next;
     }
     Ok(())
@@ -192,7 +171,6 @@ mod machine {
         },
     };
 
-    const JOURNAL: &str = "transaction.json";
     const RECOVERY: &str = "recover.exe";
     const OLD: &str = "previous";
     const NEW: &str = "staged";
@@ -267,6 +245,7 @@ mod machine {
     fn save(path: &Path, value: &impl Serialize) -> Result<()> {
         let temp = path.with_extension("tmp");
         if temp.try_exists()? {
+            drop(read_transaction_file(&temp)?);
             fs::remove_file(&temp)?;
         }
         let mut out = create_transaction_file(&temp)?;
@@ -278,9 +257,20 @@ mod machine {
 
     fn copy(from: &Path, to: &Path) -> Result<()> {
         reject_link(from)?;
-        fs::create_dir_all(to.parent().unwrap())?;
+        // Even a partially copied release must pass ACL verification after
+        // a crash, before Set-ProgramAcl grants ordinary users read access.
+        let mut missing = Vec::new();
+        for dir in to.ancestors().skip(1) {
+            if dir.try_exists()? {
+                break;
+            }
+            missing.push(dir);
+        }
+        for dir in missing.into_iter().rev() {
+            create_transaction_directory(dir)?;
+        }
         let mut source = File::open(from)?;
-        let mut dest = File::create_new(to)?;
+        let mut dest = create_transaction_file(to)?;
         std::io::copy(&mut source, &mut dest)?;
         dest.sync_all()
     }
@@ -332,6 +322,7 @@ function Set-ProgramAcl($p) {
 "#;
 
     struct Paths {
+        store: TransactionStore,
         target: PathBuf,
         data: PathBuf,
         work: PathBuf,
@@ -339,18 +330,19 @@ function Set-ProgramAcl($p) {
     }
 
     impl Paths {
-        fn new(target: PathBuf, data: PathBuf) -> Result<Self> {
+        fn new(store: TransactionStore, id: &str, target: PathBuf, data: PathBuf) -> Result<Self> {
             check_target(&target)?;
             ensure(
                 data == folder(CSIDL_COMMON_APPDATA)?.join("MioCube"),
                 "unexpected identity directory",
             )?;
-            let work = folder(CSIDL_PROGRAM_FILES)?.join("MioCube.install");
+            let work = store.work(id)?;
             let link = folder(CSIDL_COMMON_PROGRAMS)?.join("MioCube.lnk");
             for path in [&data, &work, &link] {
                 check_path(path)?;
             }
             Ok(Self {
+                store,
                 target,
                 data,
                 work,
@@ -628,13 +620,13 @@ if ($null -eq $v.arp) {
 
         fn sc(&self, verb: &str, extra: &[&str]) -> Result<()> {
             let system = folder(CSIDL_SYSTEM)?;
-            let status = Command::new(system.join("sc.exe"))
+            let output = Command::new(system.join("sc.exe"))
                 .current_dir(system)
                 .args([verb, DEFAULT_SERVICE_NAME])
                 .args(extra)
                 .creation_flags(CREATE_NO_WINDOW)
-                .status()?;
-            ensure(status.success(), &format!("sc {verb} failed: {status}"))
+                .output()?;
+            command_result(&format!("sc {verb}"), output)
         }
 
         fn stop(&self) -> Result<()> {
@@ -676,8 +668,8 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                 .current_dir(&self.target)
                 .args([flag, "--data-dir"])
                 .arg(&self.data)
-                .status()?;
-            ensure(result.success(), &format!("{flag} failed: {result}"))?;
+                .output()?;
+            command_result(flag, result)?;
             if flag == "--uninstall-service" {
                 wait_for_service(true)?;
             }
@@ -740,6 +732,18 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         }
     }
 
+    fn command_result(command: &str, output: std::process::Output) -> Result<()> {
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(Error::other(format!(
+            "{command} failed ({}): {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim(),
+        )))
+    }
+
     fn online(cli: &Path, expected: Option<Option<&str>>) -> Result<Option<String>> {
         let start = Instant::now();
         loop {
@@ -767,13 +771,17 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
     }
 
     #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Journal {
+        id: String,
+        incoming: Option<ReleaseManifest>,
+        node_root: Option<NodeRoot>,
         phase: Phase,
         target: PathBuf,
         data: PathBuf,
         before: State,
         after: Option<State>,
-        previous: Option<ReleaseManifest>,
+        previous: Option<InstalledRelease>,
         inventory: Vec<ReleaseFile>,
         node: Option<String>,
         uninstall: bool,
@@ -782,11 +790,93 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
     }
 
     impl Journal {
+        fn validate(&self) -> Result<()> {
+            let managed = matches!(self.previous, Some(InstalledRelease::Managed(_)));
+            ensure(
+                self.uninstall == self.incoming.is_none()
+                    && (!self.uninstall || managed)
+                    && (!self.purge || self.uninstall)
+                    && (self.node_root.is_none() || self.purge)
+                    && (!self.empty_target || self.previous.is_none())
+                    && (!matches!(self.previous, Some(InstalledRelease::PreNsis))
+                        || (self.before.service.is_some() && self.before.arp.is_null())),
+                "inconsistent transaction ownership",
+            )?;
+            if let Some(release) = &self.incoming {
+                release.validate()?;
+            }
+            if let Some(previous) = &self.previous {
+                previous.validate_snapshot(&self.inventory)?;
+            } else {
+                ensure(self.inventory.is_empty(), "unexpected backup inventory")?;
+            }
+            match &self.after {
+                None => ensure(
+                    matches!(self.phase, Phase::Staging | Phase::Cleaning),
+                    "missing desired machine state",
+                ),
+                Some(after) => ensure(
+                    self.phase != Phase::Staging
+                        && self.uninstall == after.service.is_none()
+                        && self.uninstall == after.arp.is_null(),
+                    "invalid desired machine state",
+                ),
+            }
+        }
+
+        // Check the whole tree before touching any of it. Missing files are
+        // normal during staging and cleanup, but unknown entries never are.
+        fn check_work(&self, work: &Path) -> Result<()> {
+            if !work.try_exists()? {
+                return ensure(
+                    matches!(self.phase, Phase::Staging | Phase::Cleaning),
+                    "missing installer work directory",
+                );
+            }
+            let _pin = pin_transaction_directory(work)?;
+            for entry in fs::read_dir(work)? {
+                let entry = entry?;
+                let path = entry.path();
+                let meta = reject_link(&path)?;
+                match entry.file_name().to_str() {
+                    Some(RECOVERY | "registration.json" | "registration.tmp") if meta.is_file() => {
+                        ()
+                    }
+                    Some(NEW | "discard") if meta.is_dir() => {
+                        self.incoming
+                            .as_ref()
+                            .ok_or_else(|| Error::other("unexpected staged release"))?
+                            .check_partial(&path)?;
+                    }
+                    Some(OLD) if meta.is_dir() && self.phase != Phase::Staging => {
+                        if let Some(previous) = &self.previous {
+                            previous.check_partial(&path, &self.inventory)?;
+                        } else {
+                            ensure(
+                                self.empty_target && fs::read_dir(&path)?.next().is_none(),
+                                "unexpected backup directory",
+                            )?;
+                        }
+                    }
+                    _ => {
+                        return Err(Error::other(format!(
+                            "unknown installer work object: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         fn checkpoint(&mut self, paths: &Paths, phase: Phase) -> Result<()> {
             let previous = self.phase;
             self.phase = phase;
-            if let Err(error) = save(&paths.work.join(JOURNAL), self) {
+            if let Err(error) = paths.store.checkpoint(self) {
                 self.phase = previous;
+                if previous == Phase::Staging {
+                    self.after = None;
+                }
                 return Err(error);
             }
             Ok(())
@@ -803,9 +893,15 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             apply_steps(&mut phase, |step, next| {
                 match step {
                     Step::Stage => {
+                        create_transaction_directory(&paths.work)?;
                         paths.arm()?;
+                        self.node = if self.before.service.as_ref().is_some_and(|s| s.running) {
+                            online(&std::env::current_exe()?, None)?
+                        } else {
+                            offline_node_id(&self.data)?
+                        };
                         if let Some((source, release)) = payload {
-                            fs::create_dir(&staged)?;
+                            create_transaction_directory(&staged)?;
                             for file in &release.files {
                                 copy(&source.join(&file.path), &staged.join(&file.path))?;
                             }
@@ -818,8 +914,8 @@ Set-ProgramAcl $stage
 Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-ProgramAcl $_.FullName }
 "#)?;
                         }
-                        self.after = Some(paths.desired(&self.before, payload.map(|(_, r)| r))?);
                         paths.validate_acl()?;
+                        self.after = Some(paths.desired(&self.before, payload.map(|(_, r)| r))?);
                     }
                     Step::Stop => {
                         paths.stop()?;
@@ -828,6 +924,9 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                             "identity changed before file switch",
                         )?;
                         self.verify_backup(paths)?;
+                        if self.uninstall && self.purge {
+                            self.node_root = machine_node_root(&self.data)?;
+                        }
                     }
                     Step::Switch => {
                         if self.uninstall {
@@ -893,6 +992,23 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 old.try_exists()?,
                 paths.target.try_exists()?,
             )?;
+            if matches!(files, FileRollback::RestoreBackup { .. })
+                && let Some(previous) = &self.previous
+            {
+                ensure(
+                    previous.inventory(&old)? == self.inventory,
+                    "damaged installer backup",
+                )?;
+            }
+            if matches!(
+                files,
+                FileRollback::RemoveNew | FileRollback::RestoreBackup { discard_new: true }
+            ) {
+                self.incoming
+                    .as_ref()
+                    .ok_or_else(|| Error::other("unexpected replacement directory"))?
+                    .check_partial(&paths.target)?;
+            }
             let current = paths.state()?;
             if files == FileRollback::KeepOriginal && current == self.before {
                 self.verify_backup(paths)?;
@@ -923,12 +1039,13 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         fn verify_backup(&self, paths: &Paths) -> Result<()> {
             if let Some(manifest) = &self.previous {
                 ensure(
-                    manifest.inventory(&paths.target, true)? == self.inventory,
+                    manifest.inventory(&paths.target)? == self.inventory,
                     "incomplete restoration",
                 )?;
             } else {
                 ensure(
-                    paths.target.try_exists()? == self.empty_target,
+                    paths.target.try_exists()? == self.empty_target
+                        && (!self.empty_target || fs::read_dir(&paths.target)?.next().is_none()),
                     "unexpected program directory",
                 )?;
             }
@@ -936,6 +1053,8 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         }
 
         fn finish(&mut self, paths: &Paths) -> Result<i32> {
+            self.validate()?;
+            self.check_work(&paths.work)?;
             match self.phase.recovery() {
                 Step::Restore => {
                     if let Err(error) = self.rollback(paths) {
@@ -947,44 +1066,147 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 Step::Cleanup => (),
                 _ => unreachable!(),
             }
-            let mut reboot = false;
-            for name in [OLD, NEW, "discard"] {
-                let tree = paths.work.join(name);
-                if tree.try_exists()? {
-                    reboot |= remove_program_tree(&tree)?;
-                }
-            }
-            if self
-                .phase
-                .may_purge(self.uninstall, self.purge, self.previous.is_some())
-                && paths.data.try_exists()?
+            if self.phase.may_purge(
+                self.uninstall,
+                self.purge,
+                matches!(self.previous, Some(InstalledRelease::Managed(_))),
+            ) && paths.data.try_exists()?
             {
                 ensure(
                     paths.state()?.service.is_none(),
                     "service reappeared during purge",
                 )?;
-                purge_identity(&paths.data)?;
+                purge_identity(&paths.data, self.node_root)
+                    .map_err(|e| Error::other(format!("purge identity: {e}")))?;
             }
-            paths.disarm()?;
-            for name in [
-                "registration.json",
-                "registration.tmp",
-                "transaction.tmp",
-                RECOVERY,
-            ] {
-                let file = paths.work.join(name);
-                if file.try_exists()? {
-                    reboot |= delete_or_delay(&file)?;
+            // Never repeat rollback or a completed purge while retiring the
+            // helper. This checkpoint also covers a crash after task removal.
+            if self.phase != Phase::Cleaning {
+                self.checkpoint(paths, self.phase.next(Step::Cleanup)?)?;
+            }
+            if paths.work.try_exists()? {
+                paths
+                    .disarm()
+                    .map_err(|e| Error::other(format!("remove recovery task: {e}")))?;
+            }
+            paths.store.retire(self)
+        }
+    }
+
+    /// The machine mutex spans discovery through retirement. Only the small
+    /// journal directory is renamed. The helper (possibly running) and every
+    /// reboot deletion stay in a unique, never republished sibling tree.
+    struct TransactionStore {
+        live: PathBuf,
+        bootstrap: PathBuf,
+    }
+
+    impl TransactionStore {
+        fn new(base: &Path) -> Self {
+            Self {
+                live: base.join("MioCube.install"),
+                bootstrap: base.join("MioCube.install.new"),
+            }
+        }
+
+        fn work(&self, id: &str) -> Result<PathBuf> {
+            ensure(
+                id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid installer transaction id",
+            )?;
+            Ok(self.live.with_file_name(format!("MioCube.install-{id}")))
+        }
+
+        fn begin(&self, journal: &Journal) -> Result<()> {
+            journal.validate()?;
+            ensure(
+                journal.phase == Phase::Staging && !self.work(&journal.id)?.try_exists()?,
+                "invalid new transaction",
+            )?;
+            create_transaction_directory(&self.bootstrap)?;
+            save(&self.bootstrap.join(JOURNAL), journal)?;
+            publish(&self.bootstrap, &self.live, false)
+        }
+
+        fn checkpoint(&self, journal: &Journal) -> Result<()> {
+            save(&self.live.join(JOURNAL), journal)
+        }
+
+        fn discover(&self) -> Result<Option<Journal>> {
+            check_path(&self.live)?;
+            check_path(&self.bootstrap)?;
+            let live = journal_layout(&self.live)?;
+            let bootstrap = journal_layout(&self.bootstrap)?;
+            ensure(
+                live == JournalLayout::Absent || bootstrap == JournalLayout::Absent,
+                "conflicting installer transactions",
+            )?;
+            // The live directory is only ever published and retired by
+            // rename. A missing live journal is damage, not a bootstrap.
+            ensure(
+                matches!(live, JournalLayout::Absent | JournalLayout::Published),
+                "missing published installer journal",
+            )?;
+            let (root, layout) = if live == JournalLayout::Absent {
+                (&self.bootstrap, bootstrap)
+            } else {
+                (&self.live, live)
+            };
+            if layout == JournalLayout::Absent {
+                return Ok(None);
+            }
+            let pin = pin_transaction_directory(root)?;
+            let published = layout == JournalLayout::Published;
+            let temporary = root.join(JOURNAL_TEMP);
+            let interrupted = temporary.try_exists()?;
+            if interrupted {
+                drop(read_transaction_file(&temporary)?);
+            }
+            if published {
+                let j: Journal =
+                    serde_json::from_reader(read_transaction_file(&root.join(JOURNAL))?)?;
+                j.validate()?;
+                let work = self.work(&j.id)?;
+                if root == &self.live {
+                    j.check_work(&work)?;
+                    return Ok(Some(j));
                 }
+                ensure(
+                    j.phase == Phase::Cleaning
+                        || (j.phase == Phase::Staging && !work.try_exists()?),
+                    "inconsistent bootstrap journal",
+                )?;
             }
-            fs::remove_file(paths.work.join(JOURNAL))?;
-            if reboot {
-                // Paths in pending rename operations must remain stable.
-                delete_or_delay(&paths.work)?;
-                return Ok(3010);
+            // Only empty directories and an interrupted first write can be
+            // discarded without decoding a journal. No work tree is inferred.
+            if interrupted {
+                fs::remove_file(temporary)?;
             }
-            fs::remove_dir(&paths.work)?;
-            Ok(0)
+            if published {
+                fs::remove_file(root.join(JOURNAL))?;
+            }
+            drop(pin);
+            fs::remove_dir(root)?;
+            Ok(None)
+        }
+
+        fn retire(&self, journal: &Journal) -> Result<i32> {
+            ensure(
+                journal.phase == Phase::Cleaning,
+                "transaction is not ready for retirement",
+            )?;
+            let work = self.work(&journal.id)?;
+            let mut reboot = false;
+            if work.try_exists()? {
+                journal.check_work(&work)?;
+                reboot = remove_program_tree(&work)
+                    .map_err(|e| Error::other(format!("remove transaction files: {e}")))?;
+            }
+            // Retire the public name *with* its durable cleanup journal.
+            // A crash on either side is recognizable on the next invocation.
+            publish(&self.live, &self.bootstrap, false)?;
+            self.discover()?;
+            Ok(if reboot { 3010 } else { 0 })
         }
     }
 
@@ -1021,21 +1243,30 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
 
     /// Only known records are ours. In particular neither "received" nor an
     /// arbitrary path named by a transfer record is ever a deletion target.
-    fn purge_identity(data: &Path) -> Result<()> {
+    fn purge_identity(data: &Path, node_root: Option<NodeRoot>) -> Result<()> {
         let guard = pin_machine_profile(data)?;
         for root in [data.join("node"), data.to_owned()] {
-            if !root.try_exists()? {
+            if (node_root != Some(NodeRoot::Nested) && root != data) || !root.try_exists()? {
                 continue;
             }
+            ensure(reject_link(&root)?.is_dir(), "invalid identity root")?;
             for entry in fs::read_dir(&root)? {
                 let path = entry?.path();
                 let name = path.file_name().unwrap().to_string_lossy();
-                if reject_link(&path)?.is_file() && identity_record(&name) {
+                if identity_record(
+                    &name,
+                    root == data,
+                    root != data || node_root == Some(NodeRoot::Flat),
+                ) && reject_link(&path)?.is_file()
+                {
                     fs::remove_file(path)?;
                 }
             }
+            if root == data && node_root != Some(NodeRoot::Flat) {
+                continue;
+            }
             let tasks = root.join("file-tasks-v1");
-            if tasks.try_exists()? {
+            if tasks.try_exists()? && reject_link(&tasks)?.is_dir() {
                 for entry in fs::read_dir(&tasks)? {
                     let path = entry?.path();
                     if reject_link(&path)?.is_file()
@@ -1081,28 +1312,45 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         Ok(())
     }
 
-    fn prior(paths: &Paths, uninstall: bool, purge: bool) -> Result<Journal> {
-        paths.validate_acl()?;
-        let before = paths.state()?;
+    fn prior(
+        paths: &Paths,
+        id: String,
+        incoming: Option<ReleaseManifest>,
+        purge: bool,
+    ) -> Result<Journal> {
+        let uninstall = incoming.is_none();
+        paths
+            .validate_acl()
+            .map_err(|e| Error::other(format!("verify program permissions: {e}")))?;
+        let before = paths
+            .state()
+            .map_err(|e| Error::other(format!("verify service and registry: {e}")))?;
         let exists = paths.target.try_exists()?;
         let empty_target = exists && fs::read_dir(&paths.target)?.next().is_none();
         let mut inventory = Vec::new();
         let previous = if exists && !empty_target {
-            let release = ReleaseManifest::read(&paths.target)?;
-            inventory = release.inventory(&paths.target, true)?;
-            if uninstall || before.service.is_some() {
+            // state() has already checked the exact service command, data
+            // directory, LocalSystem account and registry ownership.
+            let (release, files) = InstalledRelease::inspect(
+                &paths.target,
+                !uninstall && before.service.is_some() && before.arp.is_null(),
+            )?;
+            inventory = files;
+            if let InstalledRelease::Managed(manifest) = &release {
+                if uninstall || before.service.is_some() {
+                    ensure(
+                        manifest
+                            .files
+                            .iter()
+                            .any(|entry| entry.path == HOST && inventory.contains(entry)),
+                        "installed service host failed integrity check",
+                    )?;
+                }
                 ensure(
-                    release
-                        .files
-                        .iter()
-                        .any(|entry| entry.path == HOST && inventory.contains(entry)),
-                    "installed service host failed integrity check",
+                    before.arp.is_null() || before.arp["DisplayVersion"] == manifest.version,
+                    "installed version does not match registration",
                 )?;
             }
-            ensure(
-                before.arp.is_null() || before.arp["DisplayVersion"] == release.version,
-                "installed version does not match registration",
-            )?;
             Some(release)
         } else {
             ensure(
@@ -1116,6 +1364,9 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             None
         };
         Ok(Journal {
+            id,
+            incoming,
+            node_root: None,
             phase: Phase::Staging,
             target: paths.target.clone(),
             data: paths.data.clone(),
@@ -1137,30 +1388,50 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
     ) -> Result<i32> {
         ensure(cfg!(target_arch = "x86_64"), "x64 Windows required")?;
         let _lock = lock()?;
-        let work = folder(CSIDL_PROGRAM_FILES)?.join("MioCube.install");
-        check_path(&work)?;
-        let (target, payload, allow, purge, quiet) = match action {
-            Action::Recover => {
-                *failure = 4;
-                if !work.try_exists()? {
-                    return Ok(0);
-                }
-                check_path(&work.join(JOURNAL))?;
-                let mut journal: Journal = serde_json::from_slice(&fs::read(work.join(JOURNAL))?)?;
-                let paths = Paths::new(journal.target.clone(), journal.data.clone())?;
-                paths.validate_acl()?;
-                return journal.finish(&paths);
+        let store = TransactionStore::new(&folder(CSIDL_PROGRAM_FILES)?);
+        *failure = 4;
+        let mut reboot = false;
+        let pending = store
+            .discover()
+            .map_err(|e| Error::other(format!("discover installer transaction: {e}")))?;
+        if let Some(mut journal) = pending {
+            let recover = matches!(action, Action::Recover);
+            ensure(
+                recover || matches!(journal.phase, Phase::Staging | Phase::Cleaning),
+                "pending installer recovery; run internal-installer recover",
+            )?;
+            let paths = Paths::new(
+                store,
+                &journal.id,
+                journal.target.clone(),
+                journal.data.clone(),
+            )?;
+            paths.validate_acl()?;
+            let code = journal.finish(&paths)?;
+            if recover {
+                return Ok(code);
             }
+            reboot = code == 3010;
+            // Only interrupted preparation/cleanup can be retired inline.
+            // A requested apply/uninstall must still run before reporting success.
+        }
+        *failure = 2;
+        let (target, payload, allow, purge, quiet) = match action {
+            Action::Recover => return Ok(0),
             Action::Apply {
                 payload_dir,
                 install_dir,
                 allow_downgrade,
                 quiet,
             } => {
-                check_path(&payload_dir)?;
-                let release = ReleaseManifest::read(&payload_dir)?;
-                release.verify(&payload_dir, false)?;
-                let uninstaller = reject_link(&payload_dir.with_file_name(UNINSTALL))?;
+                check_path(&payload_dir).map_err(|e| Error::other(format!("payload path: {e}")))?;
+                let release = ReleaseManifest::read(&payload_dir)
+                    .map_err(|e| Error::other(format!("read payload manifest: {e}")))?;
+                release
+                    .verify(&payload_dir, false)
+                    .map_err(|e| Error::other(format!("verify payload: {e}")))?;
+                let uninstaller = reject_link(&payload_dir.with_file_name(UNINSTALL))
+                    .map_err(|e| Error::other(format!("inspect NSIS uninstaller: {e}")))?;
                 ensure(
                     uninstaller.is_file() && uninstaller.len() > 0,
                     "missing NSIS uninstaller",
@@ -1180,17 +1451,22 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             Action::VerifyManifest { .. } => unreachable!(),
         };
         let data = data.ok_or_else(|| Error::other("--data-dir is required"))?;
-        let paths = Paths::new(target, data)?;
-        if work.try_exists()? {
-            *failure = 4;
-            return Err(Error::other(
-                "pending installer recovery; run internal-installer recover",
-            ));
-        }
-        let mut journal = prior(&paths, payload.is_none(), purge)?;
+        let id = transaction_id();
+        let paths = Paths::new(
+            TransactionStore::new(&folder(CSIDL_PROGRAM_FILES)?),
+            &id,
+            target,
+            data,
+        )
+        .map_err(|e| Error::other(format!("check installer paths: {e}")))?;
+        let mut journal = prior(&paths, id, payload.as_ref().map(|(_, m)| m.clone()), purge)
+            .map_err(|e| Error::other(format!("inspect installed release: {e}")))?;
         if let Some((_, release)) = &payload {
             let mode = install_mode(
-                journal.previous.as_ref().map(|m| m.version.as_str()),
+                journal
+                    .previous
+                    .as_ref()
+                    .and_then(InstalledRelease::version),
                 &release.version,
                 paths.data.try_exists()?,
                 true,
@@ -1207,28 +1483,260 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 eprintln!("MioCube {:?}: {}", mode, release.version);
             }
         }
-        journal.node = if journal.before.service.as_ref().is_some_and(|s| s.running) {
-            online(&std::env::current_exe()?, None)?
-        } else {
-            offline_node_id(&paths.data)?
-        };
-        create_transaction_directory(&work)?;
-        if let Err(error) = journal.checkpoint(&paths, Phase::Staging) {
-            let _ = fs::remove_dir(&work);
-            return Err(error);
-        }
         *failure = 4;
+        paths
+            .store
+            .begin(&journal)
+            .map_err(|e| Error::other(format!("publish transaction: {e}")))?;
         let result = journal.apply(&paths, payload.as_ref().map(|(dir, m)| (dir.as_path(), m)));
         let committed = matches!(journal.phase, Phase::Verified | Phase::Committed);
         if let Err(error) = &result {
             eprintln!("MioCube {:?}: {error}", journal.phase);
         }
-        let code = journal.finish(&paths)?;
+        let code = journal
+            .finish(&paths)
+            .map_err(|e| Error::other(format!("finish {:?}: {e}", journal.phase)))?;
         if !committed {
             *failure = 1;
             result?;
         }
-        Ok(code)
+        Ok(if reboot { 3010 } else { code })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // The production descriptors require an elevated Windows token.
+        fn workspace() -> Result<PathBuf> {
+            let root = std::env::temp_dir().join(format!("miocube-test-{}", transaction_id()));
+            create_transaction_directory(&root)?;
+            Ok(root)
+        }
+
+        fn initial_journal(base: &Path) -> Journal {
+            let manifest = ReleaseManifest {
+                version: "1.0.0".into(),
+                arch: "x64".into(),
+                files: [
+                    HOST,
+                    CLI,
+                    "wintun.dll",
+                    "WINTUN-LICENSE.txt",
+                    "media-runtime/miocube_ffmpeg_bridge.dll",
+                    "media-runtime/avcodec-62.dll",
+                    "media-runtime/avutil-60.dll",
+                    "media-runtime/swscale-9.dll",
+                    "media-runtime/swresample-6.dll",
+                ]
+                .into_iter()
+                .map(|name| ReleaseFile {
+                    path: name.into(),
+                    size: 1,
+                    sha256: "ab".repeat(32),
+                })
+                .collect(),
+            };
+            Journal {
+                id: transaction_id(),
+                incoming: Some(manifest),
+                phase: Phase::Staging,
+                target: base.join("MioCube"),
+                data: base.join("state"),
+                before: State {
+                    service: None,
+                    path: String::new(),
+                    kind: "String".into(),
+                    arp: Value::Null,
+                    tray: None,
+                    sas: None,
+                    shortcut: false,
+                },
+                previous: None,
+                inventory: vec![],
+                after: None,
+                node: None,
+                node_root: None,
+                uninstall: false,
+                purge: false,
+                empty_target: false,
+            }
+        }
+
+        #[test]
+        fn protected_store_recovers_each_publication_and_retirement_gap() -> Result<()> {
+            let base = workspace()?;
+            let store = TransactionStore::new(&base);
+            let mut journal = initial_journal(&base);
+            create_transaction_directory(&store.bootstrap)?;
+            let foreign = store.bootstrap.join("notes.txt");
+            fs::write(&foreign, b"keep")?;
+            assert!(store.discover().is_err());
+            assert_eq!(fs::read(&foreign)?, b"keep");
+            fs::remove_file(foreign)?;
+            assert!(store.discover()?.is_none());
+            for boundary in 0..3 {
+                create_transaction_directory(&store.bootstrap)?;
+                match boundary {
+                    0 => (),
+                    1 => create_transaction_file(&store.bootstrap.join(JOURNAL_TEMP))?
+                        .write_all(b"{")?,
+                    _ => save(&store.bootstrap.join(JOURNAL), &journal)?,
+                }
+                assert!(TransactionStore::new(&base).discover()?.is_none());
+                assert!(store.discover()?.is_none());
+            }
+            store.begin(&journal)?;
+            // Interrupted checkpoint: the published phase wins over a torn temp.
+            create_transaction_file(&store.live.join(JOURNAL_TEMP))?.write_all(b"{")?;
+            let pending = store.discover()?.unwrap();
+            assert_eq!(pending.phase, Phase::Staging);
+            assert!(store.retire(&pending).is_err());
+            let work = store.work(&journal.id)?;
+            create_transaction_directory(&work)?;
+            drop(create_transaction_file(&work.join(RECOVERY))?);
+            // After task removal the durable decision is cleanup only.
+            journal.phase = Phase::Cleaning;
+            store.checkpoint(&journal)?;
+            let unknown = work.join("user.txt");
+            fs::write(&unknown, b"keep")?;
+            assert!(store.discover().is_err());
+            assert!(work.join(RECOVERY).exists());
+            assert_eq!(fs::read(&unknown)?, b"keep");
+            fs::remove_file(unknown)?;
+            let pending = TransactionStore::new(&base).discover()?.unwrap();
+            assert_eq!(pending.phase.recovery(), Step::Cleanup);
+            assert_eq!(store.retire(&pending)?, 0);
+            assert!(!work.exists());
+            for remove_last_journal in [false, true] {
+                let mut next = initial_journal(&base);
+                assert_ne!(work, store.work(&next.id)?);
+                store.begin(&next)?;
+                next.phase = Phase::Cleaning;
+                store.checkpoint(&next)?;
+                publish(&store.live, &store.bootstrap, false)?;
+                if remove_last_journal {
+                    fs::remove_file(store.bootstrap.join(JOURNAL))?;
+                }
+                assert!(store.discover()?.is_none());
+                assert!(store.discover()?.is_none());
+            }
+            // A missing or unreadable *live* journal is never a bootstrap.
+            store.begin(&initial_journal(&base))?;
+            let path = store.live.join(JOURNAL);
+            fs::write(&path, b"{")?;
+            assert!(store.discover().is_err());
+            assert!(path.exists());
+            fs::remove_file(path)?;
+            assert!(store.discover().is_err());
+            assert!(store.live.exists());
+            fs::remove_dir_all(base)
+        }
+
+        #[tokio::test]
+        async fn paused_profile_is_retained_until_explicit_commit_then_can_start_fresh()
+        -> Result<()> {
+            use miocube_native::{native_client::NativeClient, native_network::NativeNetwork};
+            use std::net::Ipv4Addr;
+
+            let base = workspace()?;
+            let data = base.join("profile");
+            let node = data.join("node");
+            let archive = base.join("backup.mio");
+            let guard = pin_machine_profile(&data)?;
+            let client = NativeClient::create(&node, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            client
+                .export_recovery_card_to(base.join("card"), Some("test-passphrase"))
+                .await
+                .unwrap();
+            client.acknowledge_recovery_saved().await.unwrap();
+            client
+                .prepare_node_replacement(&archive, "protected local backup passphrase")
+                .await
+                .unwrap();
+            drop(guard);
+            let original = offline_node_id(&data)?.unwrap();
+            let root = machine_node_root(&data)?;
+            assert_eq!(root, Some(NodeRoot::Nested));
+            assert!(!Phase::Committed.may_purge(true, false, true));
+            assert!(!Phase::Rollback.may_purge(true, true, true));
+            assert!(node.join("replacement.source").exists());
+            assert!(Phase::Committed.may_purge(true, true, true));
+            purge_identity(&data, root)?;
+            assert!(!node.exists());
+            assert!(archive.is_file());
+            assert!(base.join("card").is_file());
+            assert!(offline_node_id(&data)?.is_none());
+            let guard = pin_machine_profile(&data)?;
+            NativeNetwork::create(&node).await.unwrap().close().await;
+            drop(guard);
+            assert_ne!(offline_node_id(&data)?.unwrap(), original);
+            fs::remove_dir_all(base)
+        }
+
+        #[tokio::test]
+        async fn protected_purge_replays_without_reclassifying_profile_lookalikes() -> Result<()> {
+            use miocube_native::native_client::NativeClient;
+            use std::net::Ipv4Addr;
+
+            let base = workspace()?;
+            let data = base.join("profile");
+            let node = data.join("node");
+            let guard = pin_machine_profile(&data)?;
+            let client = NativeClient::create(&node, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            client
+                .export_recovery_card_to(base.join("card"), Some("test-passphrase"))
+                .await
+                .unwrap();
+            client.acknowledge_recovery_saved().await.unwrap();
+            let progress = client.begin_admission_rotation(None).await.unwrap();
+            client.close().await.unwrap();
+            let generation = format!("rotation.material.{:016x}", progress.generation);
+            assert!(node.join(&generation).is_file());
+            let received = data.join("received");
+            create_transaction_directory(&received)?;
+            let keep = [
+                received.join("node.key"),
+                data.join(&generation),
+                node.join("backup.zip"),
+                node.join("rotation.material.zzzzzzzzzzzzzzzz"),
+            ];
+            for path in &keep {
+                create_transaction_file(path)?.write_all(b"mine")?;
+            }
+            drop(guard);
+            let scope = machine_node_root(&data)?;
+            assert_eq!(scope, Some(NodeRoot::Nested));
+            assert!(offline_node_id(&data)?.is_some());
+            // Simulate interruption after deleting the key. Recovery must
+            // use the committed scope, not require a still-openable identity.
+            fs::remove_file(node.join("node.key"))?;
+            let markers = [
+                "replacement.retired",
+                "replacement.source",
+                "replacement.settings",
+                "replacement.package",
+                "replacement.restore",
+                "replacement.precodes-stopped",
+            ];
+            for marker in markers {
+                create_transaction_file(&node.join(marker))?.write_all(b"residue")?;
+            }
+            for _ in 0..2 {
+                purge_identity(&data, scope)?;
+                assert!(!node.join(&generation).exists());
+                assert!(markers.iter().all(|marker| !node.join(marker).exists()));
+                assert!(!node.join("node.key").exists());
+                for path in &keep {
+                    assert_eq!(fs::read(path)?, b"mine");
+                }
+            }
+            fs::remove_dir_all(base)
+        }
     }
 
     pub(super) fn launch(target: &Path) -> Result<i32> {
@@ -1341,15 +1849,32 @@ mod tests {
 
     #[test]
     fn purge_excludes_received_files_and_unmanaged_names() {
-        assert!(identity_record("node.key"));
-        assert!(identity_record("service-config.json"));
+        for name in [
+            "node.key",
+            "replacement.source",
+            "replacement.retired",
+            "replacement.restore",
+            "replacement.precodes-stopped",
+            "replacement.settings",
+            "replacement.package",
+            "rotation.material.0123456789abcdef",
+        ] {
+            assert!(identity_record(name, false, true));
+            assert!(identity_record(name, true, true));
+            assert!(!identity_record(name, true, false));
+        }
+        assert!(identity_record("service-config.json", true, false));
+        assert!(!identity_record("service-config.json", false, true));
         for name in [
             "received",
             "received/node.key",
             "my-data.txt",
             "backup.json",
+            "rotation.material.0123456789abcdeg",
+            "rotation.material.+123456789012345",
+            "replacement.source.bak",
         ] {
-            assert!(!identity_record(name));
+            assert!(!identity_record(name, true, true));
         }
     }
 
@@ -1384,7 +1909,10 @@ mod tests {
                     Ok(())
                 }
             });
-            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("{fault:?}: injected")
+            );
             assert_eq!(
                 phase.recovery(),
                 match fault {

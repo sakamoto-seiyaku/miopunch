@@ -38,8 +38,8 @@ async fn receipt_history(
         .store
         .applied_records()
         .await?
-        .iter()
-        .map(|r| (r.header().to_vec(), r.body().map(Vec::from)))
+        .into_iter()
+        .map(|record| record.into_parts())
         .collect::<Vec<_>>();
     if !records
         .iter()
@@ -50,32 +50,81 @@ async fn receipt_history(
     Ok(records)
 }
 
-fn load(node: &NativeNetwork) -> Result<OperationJournal, ClientError> {
-    let journal = match std::fs::read(node.directory.join(JOURNAL)) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OperationJournal::default(),
-        Err(e) => return Err(e.into()),
-    };
-    journal.verify(node.anchor)?;
-    Ok(journal)
+const MAX_EXPANDED: usize = 256 * 1024 * 1024;
+
+/// Compact UI data only. Never use cached status to authorize an operation.
+#[derive(Default)]
+pub(crate) struct OperationProjection {
+    views: Option<(Hash, Vec<Value>)>,
+    settled: Option<Hash>,
 }
+
+pub(crate) fn decode_journal(
+    anchor: crate::management_auth::NetworkAnchor,
+    bytes: &[u8],
+) -> Result<OperationJournal, ClientError> {
+    Ok(OperationJournal::from_storage_bytes(
+        anchor,
+        bytes,
+        MAX_EXPANDED,
+    )?)
+}
+
+pub(crate) fn encode_journal(
+    anchor: crate::management_auth::NetworkAnchor,
+    journal: &OperationJournal,
+) -> Result<Vec<u8>, ClientError> {
+    // Never publish a compact image that cannot be reopened by this reader.
+    let mut remaining = MAX_EXPANDED;
+    for record in journal.entries.iter().flat_map(|e| &e.receipt_history) {
+        remaining = remaining
+            .checked_sub(
+                std::mem::size_of_val(record)
+                    + record.0.len()
+                    + record.1.as_ref().map_or(0, Vec::len),
+            )
+            .ok_or("operation evidence exceeds expanded storage limit")?;
+    }
+    Ok(journal.storage_bytes(anchor)?)
+}
+
+pub(crate) fn load(node: &NativeNetwork) -> Result<OperationJournal, ClientError> {
+    match std::fs::read(node.directory.join(JOURNAL)) {
+        Ok(bytes) => decode_journal(node.anchor, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OperationJournal::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn save(node: &NativeNetwork, journal: &OperationJournal) -> Result<(), ClientError> {
-    journal.verify(node.anchor)?;
-    crate::native_files::write_private_atomic(
-        &node.directory.join(JOURNAL),
-        &serde_json::to_vec(journal)?,
-    )?;
+    let bytes = encode_journal(node.anchor, journal)?;
+    // Invalidate before rename, including an uncertain directory-sync reply.
+    *node.operations.lock().unwrap() = OperationProjection::default();
+    crate::native_files::write_private_atomic(&node.directory.join(JOURNAL), &bytes)?;
     node.store.changes.publish();
     Ok(())
 }
+
 pub(crate) fn operation_state(node: &NativeNetwork) -> Result<Value, ClientError> {
-    let auth = node.store.authorization();
+    let auth = node.store.authorization_arc();
     let local = node.node_key.verifying_key();
-    Ok(
-        json!({"operations":load(node)?.entries.iter().map(|entry| entry.view(local, &auth)).collect::<Vec<_>>(),
-        "holds_genesis":node.directory.join("genesis.credential").exists()}),
-    )
+    let mut cache = node.operations.lock().unwrap();
+    let revision = auth.revision();
+    if cache.views.as_ref().is_none_or(|(at, _)| *at != revision) {
+        let journal = load(node)?;
+        let views = journal
+            .entries
+            .iter()
+            .map(|entry| entry.view(local, &auth))
+            .collect();
+        cache.views = Some((revision, views));
+    }
+    Ok(json!({
+        "operations": &cache.views.as_ref().unwrap().1,
+        "holds_genesis": node.directory.join("genesis.credential").exists()
+    }))
 }
+
 async fn install(
     node: &mut NativeNetwork,
     services: &mut NativeServices,
@@ -466,9 +515,13 @@ async fn deliver_departure_in_scope(
         if !node.store.known_removed(local) {
             return Ok(());
         }
+        let auth = node.store.authorization_arc();
+        if node.operations.lock().unwrap().settled == Some(auth.revision()) {
+            return Ok(());
+        }
         let journal = load(&node)?;
-        let auth = node.store.authorization();
         let Some(entry) = journal.pending_departure(local, &auth) else {
+            node.operations.lock().unwrap().settled = Some(auth.revision());
             return Ok(());
         };
         let peers = auth

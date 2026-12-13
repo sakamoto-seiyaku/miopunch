@@ -14,7 +14,7 @@ use iroh::endpoint::{
 use iroh_base::{CustomAddr, TransportAddr};
 use n0_watcher::{Direct, Watchable, Watcher};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io,
     sync::{
@@ -57,7 +57,8 @@ struct Registry {
     addresses: Watchable<Vec<CustomAddr>>,
     retired: AtomicBool,
     receiver: AtomicWaker,
-    receive_cursor: AtomicUsize,
+    destinations: Mutex<BTreeMap<CustomAddr, Arc<Route>>>,
+    readable: Mutex<VecDeque<Arc<Route>>>,
     resource_allowed: AtomicBool,
     resource_revision: AtomicU64,
     #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
@@ -99,12 +100,17 @@ impl Registry {
         remote: &CustomAddr,
         matches: impl Fn(&Route) -> bool,
     ) -> Option<Arc<Route>> {
-        let routes: Vec<_> = self.routes.lock().unwrap().values().cloned().collect();
-        routes.into_iter().find(|route| {
-            let address_matches = route.remote.lock().unwrap().as_ref() == Some(remote);
-            address_matches && matches(route)
-        })
+        let route = self.destinations.lock().unwrap().get(remote).cloned()?;
+        matches(&route).then_some(route)
     }
+
+    fn schedule(&self, route: &Arc<Route>) {
+        let mut readable = self.readable.lock().unwrap();
+        if !route.retired.load(Ordering::Acquire) {
+            readable.push_back(route.clone());
+        }
+    }
+
     fn close(&self) {
         let routes: Vec<_> = {
             let routes = self.routes.lock().unwrap();
@@ -264,7 +270,19 @@ impl Route {
         if let Some(registry) = self.registry.upgrade() {
             // Withdraw this exact route and publish the new address set before
             // queue/driver retirement wakes. No registry lock spans refresh.
-            registry.routes.lock().unwrap().remove(&self.connection_id);
+            let mut routes = registry.routes.lock().unwrap();
+            routes.remove(&self.connection_id);
+            registry
+                .destinations
+                .lock()
+                .unwrap()
+                .retain(|_, route| !std::ptr::eq(route.as_ref(), self));
+            registry
+                .readable
+                .lock()
+                .unwrap()
+                .retain(|route| !std::ptr::eq(route.as_ref(), self));
+            drop(routes);
             registry.refresh();
         }
         self.tx.close();
@@ -300,7 +318,8 @@ impl RtcTransport {
             addresses: Watchable::new(Vec::new()),
             retired: AtomicBool::new(false),
             receiver: AtomicWaker::new(),
-            receive_cursor: AtomicUsize::new(0),
+            destinations: Mutex::default(),
+            readable: Mutex::default(),
             resource_allowed: AtomicBool::new(true),
             resource_revision: AtomicU64::new(0),
             #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
@@ -923,28 +942,19 @@ impl RtcRouteLease {
         {
             return Err(invalid("RTC lease retired"));
         }
-        for route in routes.values() {
-            if Arc::ptr_eq(route, &self.0) || route.retired.load(Ordering::Acquire) {
-                continue;
-            }
-            let address = route
-                .remote
-                .lock()
-                .map_err(|_| io::Error::other("RTC remote address lock poisoned"))?;
-            if address.as_ref() == Some(&remote) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "RTC peer route already bound",
-                ));
-            }
-        }
+        let mut destinations = registry.destinations.lock().unwrap();
         let mut address = self.0.remote.lock().unwrap();
-        if address.is_some() {
+        if address.is_some()
+            || destinations
+                .get(&remote)
+                .is_some_and(|route| !route.retired.load(Ordering::Acquire))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "RTC peer route already bound",
             ));
         }
+        destinations.insert(remote.clone(), self.0.clone());
         *address = Some(remote);
         Ok(())
     }
@@ -1283,12 +1293,13 @@ impl RtcDatagramIo {
             return Err(invalid("RTC receive association unavailable"));
         }
         let length = packet.len();
-        self.0.rx.try_push(packet).map_err(io::Error::other)?;
+        let first = self.0.rx.push_ready(packet).map_err(io::Error::other)?;
         self.0.received_packets.fetch_add(1, Ordering::Relaxed);
         self.0
             .received_bytes
             .fetch_add(length as u64, Ordering::Relaxed);
-        if let Some(registry) = self.0.registry.upgrade() {
+        if first && let Some(registry) = self.0.registry.upgrade() {
+            registry.schedule(&self.0);
             registry.receiver.wake();
         }
         Ok(())
@@ -1367,36 +1378,46 @@ impl CustomEndpoint for RtcTransport {
         infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
         self.0.receiver.register(cx.waker());
-        if buffers.is_empty() {
+        let capacity = buffers.len().min(metas.len()).min(infos.len());
+        if capacity == 0 {
             return Poll::Ready(Ok(0));
         }
-        let routes: Vec<_> = self.0.routes.lock().unwrap().values().cloned().collect();
-        let start = self.0.receive_cursor.load(Ordering::Relaxed) % routes.len().max(1);
-        for offset in 0..routes.len() {
-            let index = (start + offset) % routes.len();
-            let route = &routes[index];
+        let mut count = 0;
+        while count < capacity {
+            let route = self.0.readable.lock().unwrap().pop_front();
+            let Some(route) = route else { break };
+            // Qualification can retire this association. Never run it under
+            // an index lock, and check again after ownership of the packet.
             if !route.active() {
                 continue;
             }
-            if let Ok(Some(packet)) = route.rx.try_pop() {
-                if packet.len() > buffers[0].len() {
-                    route.close_with_reason("receive-buffer-too-small");
-                    continue;
-                }
-                buffers[0][..packet.len()].copy_from_slice(&packet);
-                metas[0].len = packet.len();
-                metas[0].stride = packet.len();
-                infos[0] = RecvInfo::new(
-                    route.remote.lock().unwrap().clone().unwrap(),
-                    Some(route.local.clone()),
-                );
-                self.0
-                    .receive_cursor
-                    .store((index + 1) % routes.len(), Ordering::Relaxed);
-                return Poll::Ready(Ok(1));
+            let Ok((Some(packet), more)) = route.rx.pop_ready() else {
+                continue;
+            };
+            if !route.active() {
+                continue;
             }
+            if packet.len() > buffers[count].len() {
+                route.close_with_reason("receive-buffer-too-small");
+                continue;
+            }
+            if more {
+                self.0.schedule(&route);
+            }
+            buffers[count][..packet.len()].copy_from_slice(&packet);
+            metas[count].len = packet.len();
+            metas[count].stride = packet.len();
+            infos[count] = RecvInfo::new(
+                route.remote.lock().unwrap().clone().unwrap(),
+                Some(route.local.clone()),
+            );
+            count += 1;
         }
-        Poll::Pending
+        if count == 0 {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(count))
+        }
     }
 }
 impl CustomSender for RtcTransport {
@@ -1489,6 +1510,44 @@ mod tests {
         transport.0.close();
         assert!(transport.0.retired.load(Ordering::Acquire));
         assert!(transport.0.routes.lock().unwrap().is_empty());
+        assert!(transport.0.destinations.lock().unwrap().is_empty());
+        assert!(transport.0.readable.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn ready_routes_rotate_per_packet_and_retirement_removes_both_indexes() {
+        let (client, server, a, b) = crate::data_stream::tests::quic_pair().await;
+        let mut transport = RtcTransport::new();
+        let first = transport.reserve(&a, || true).unwrap();
+        let second = transport.reserve(&b, || true).unwrap();
+        let remote = second.local_addr();
+        first.set_remote(remote.clone()).unwrap();
+        assert!(second.set_remote(remote.clone()).is_err());
+        second.set_remote(first.local_addr()).unwrap();
+        first.activate().unwrap();
+        second.activate().unwrap();
+        assert!(transport.is_valid_send_addr(&remote));
+        first.io().receive(vec![1]).unwrap();
+        first.io().receive(vec![2]).unwrap();
+        second.io().receive(vec![3]).unwrap();
+        let mut data = [[0u8; 1]; 3];
+        let mut bufs = data.each_mut().map(|b| io::IoSliceMut::new(b));
+        let mut metas = [noq_udp::RecvMeta::default(); 3];
+        let mut infos = vec![RecvInfo::default(); 3];
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            transport.poll_recv(&mut cx, &mut bufs, &mut metas, &mut infos),
+            Poll::Ready(Ok(3))
+        ));
+        assert_eq!(data, [[1], [3], [2]]);
+        first.io().receive(vec![4]).unwrap();
+        first.close();
+        assert!(!transport.is_valid_send_addr(&remote));
+        assert!(transport.0.readable.lock().unwrap().is_empty());
+        second.close();
+        tokio::join!(client.close(), server.close());
     }
 
     #[tokio::test]

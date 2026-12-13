@@ -1,6 +1,6 @@
 //! Devices home. The host owns view state, navigation and native picker/viewer entry points.
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use miocube_types::NodeId;
 use nsh_base::{ButtonElement, input};
@@ -72,10 +72,11 @@ pub fn devices_view(
 ) -> AnyElement {
     let devices = computed(move || {
         state.with(|snapshot| {
+            let index = CardIndex::new(snapshot);
             let mut rows: Vec<_> = snapshot
                 .devices
                 .iter()
-                .map(|device| device_card_state(snapshot, device))
+                .map(|device| Rc::new(index.card(snapshot, device)))
                 .collect();
             rows.sort_by_key(|row| !row.device.own);
             rows
@@ -510,61 +511,161 @@ struct DeviceCardState {
     can_send: bool,
 }
 
-fn device_card_state(snapshot: &Snapshot, device: &Device) -> DeviceCardState {
-    let (connection, online, tone) = device_connection(snapshot, device);
-    let id = device.id.parse::<NodeId>().ok();
-    let features = snapshot.host_features.as_ref();
-    let default_deny = if device.own {
-        features
-            .and_then(|features| features.local_acl.as_ref())
-            .is_some_and(|acl| {
-                !acl.services.is_empty()
-                    && !acl.services.iter().any(|row| {
-                        row.supported
-                            && row.enabled
-                            && row.peer_rules.values().any(|&allowed| allowed)
-                    })
-            })
-    } else {
-        id.is_some_and(|id| {
-            features
-                .and_then(|features| features.remote_acl.as_ref())
-                .is_some_and(|acl| {
-                    !acl.services
-                        .iter()
-                        .any(|row| row.provider == id && row.allowed)
-                })
-        })
-    };
-    let active_forwards = features
-        .and_then(|features| features.forward_rules.as_ref())
-        .map_or(0, |rules| {
-            rules
+#[derive(Default)]
+struct Access {
+    allowed: bool,
+    view: bool,
+    send: bool,
+}
+
+#[derive(Default)]
+struct CardIndex {
+    names: BTreeMap<String, usize>,
+    routes: BTreeMap<NodeId, String>,
+    access: BTreeMap<NodeId, Access>,
+    forwards: BTreeMap<NodeId, usize>,
+    addresses: BTreeMap<miocube_types::VerifyingKeyId, DeviceVirtualAddresses>,
+}
+
+impl CardIndex {
+    fn new(snapshot: &Snapshot) -> Self {
+        let mut index = Self::default();
+        for device in &snapshot.devices {
+            if let Some(name) = &device.display_name {
+                *index.names.entry(name.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            let labels = snapshot
+                .devices
                 .iter()
-                .filter(|rule| device.own || Some(rule.peer) == id)
-                .count()
+                .filter_map(|device| Some((device.id.parse().ok()?, index.peer_name(device))))
+                .collect();
+            index.routes = snapshot.links.card_routes(&labels);
+        }
+        if let Some(features) = &snapshot.host_features {
+            if let Some(acl) = &features.remote_acl {
+                for row in &acl.services {
+                    let access = index.access.entry(row.provider).or_default();
+                    access.allowed |= row.allowed;
+                    if row.allowed && row.supported == Some(true) && row.enabled == Some(true) {
+                        access.view |= row.service == AclService::DesktopStream;
+                        access.send |= row.service == AclService::Files;
+                    }
+                }
+            }
+            if let Some(rules) = &features.forward_rules {
+                for rule in rules {
+                    *index.forwards.entry(rule.peer).or_default() += 1;
+                }
+            }
+        }
+        if !snapshot.guest_mode
+            && network_available(snapshot)
+            && let Some(status) = &snapshot.virtual_network
+        {
+            for peer in &status.peers {
+                if peer.conflict_unresolved || peer.ipv4.is_some() || peer.ipv6.is_some() {
+                    index.addresses.insert(
+                        peer.peer,
+                        DeviceVirtualAddresses {
+                            ipv4: peer.ipv4.clone(),
+                            ipv6: peer.ipv6.clone(),
+                            conflict: peer.conflict_unresolved,
+                            stale: snapshot.virtual_network_stale,
+                        },
+                    );
+                }
+            }
+        }
+        index
+    }
+
+    fn peer_name(&self, device: &Device) -> String {
+        match &device.display_name {
+            None => format!("未命名设备 · {}", crate::short_id(&device.id)),
+            Some(name)
+                if self
+                    .names
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1 =>
+            {
+                format!("{name} · {}", crate::short_id(&device.id))
+            }
+            Some(name) => name.clone(),
+        }
+    }
+
+    fn card(&self, snapshot: &Snapshot, device: &Device) -> DeviceCardState {
+        let id = device.id.parse::<NodeId>().ok();
+        let route = id.and_then(|key| self.routes.get(&key));
+        let (connection, online, tone) = connection_with_route(snapshot, device, || {
+            route.cloned().unwrap_or_else(|| "当前无连接".into())
         });
-    DeviceCardState {
-        device: device.clone(),
-        label: if device.own && device.display_name.is_none() {
+        let access = id.and_then(|id| self.access.get(&id));
+        let available = !device.own && network_available(snapshot);
+        let features = snapshot.host_features.as_ref();
+        let default_deny = if device.own {
+            features
+                .and_then(|features| features.local_acl.as_ref())
+                .is_some_and(|acl| {
+                    !acl.services.is_empty()
+                        && !acl.services.iter().any(|row| {
+                            row.supported
+                                && row.enabled
+                                && row.peer_rules.values().any(|&allowed| allowed)
+                        })
+                })
+        } else {
+            id.is_some()
+                && features.and_then(|f| f.remote_acl.as_ref()).is_some()
+                && !access.is_some_and(|a| a.allowed)
+        };
+        let active_forwards = if device.own {
+            features
+                .and_then(|f| f.forward_rules.as_ref())
+                .map_or(0, Vec::len)
+        } else {
+            id.and_then(|id| self.forwards.get(&id).copied())
+                .unwrap_or_default()
+        };
+        let label = if device.own && device.display_name.is_none() {
             device_name(device)
         } else {
-            crate::peer_label(&snapshot.devices, &device.id)
-        },
-        current: device.own || online,
-        online,
-        connection,
-        virtual_addresses: device_virtual_addresses(snapshot, device),
-        tone,
-        default_deny,
-        active_forwards,
-        can_view: remote_action_available(snapshot, device, AclService::DesktopStream),
-        can_send: remote_action_available(snapshot, device, AclService::Files),
+            self.peer_name(device)
+        };
+        DeviceCardState {
+            device: device.clone(),
+            label,
+            current: device.own || online,
+            online,
+            connection,
+            virtual_addresses: if device.own {
+                device_virtual_addresses(snapshot, device)
+            } else {
+                virtual_network_key(&device.id)
+                    .ok()
+                    .and_then(|key| self.addresses.get(&key).cloned())
+            },
+            tone,
+            default_deny,
+            active_forwards,
+            can_view: available && access.is_some_and(|a| a.view),
+            can_send: available && access.is_some_and(|a| a.send),
+        }
     }
 }
 
+#[cfg(test)]
+fn device_card_state(snapshot: &Snapshot, device: &Device) -> DeviceCardState {
+    CardIndex::new(snapshot).card(snapshot, device)
+}
+
 fn device_card(
-    row: ReadSignal<DeviceCardState>,
+    row: ReadSignal<Rc<DeviceCardState>>,
     callbacks: &DevicesCallbacks,
     p: UiPalette,
 ) -> View {
@@ -576,7 +677,7 @@ fn device_card(
 }
 
 fn device_row(
-    row: ReadSignal<DeviceCardState>,
+    row: ReadSignal<Rc<DeviceCardState>>,
     index: ReadSignal<usize>,
     count: Memo<usize>,
     callbacks: &DevicesCallbacks,
@@ -597,33 +698,38 @@ fn device_row(
         .child(detail_link(row, callbacks, p))
 }
 
-fn card_identity(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
+fn card_identity(row: ReadSignal<Rc<DeviceCardState>>, p: UiPalette) -> View {
     let identity = view()
         .flex_col()
+        .flex_1()
         .min_w(px(0.0))
         .gap(px(2.0))
         .child(
+            text(move || row.with(|row| row.label.clone()))
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .w_full()
+                .min_w(px(0.0))
+                .truncate(),
+        )
+        .child(dynamic(move || {
+            row.with(|row| {
+                (!row.device.own && row.online)
+                    .then(|| badge(&row.connection, Tone::Green, p).max_w(relative(1.0)))
+            })
+        }))
+        .child(
             view()
                 .flex_row()
+                .min_w(px(0.0))
+                .w_full()
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    text(move || row.with(|row| row.label.clone()))
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate(),
-                )
                 .child(when(
                     move || row.with(|row| row.device.own),
                     move || badge("本机", Tone::Blue, p),
                 ))
-                .child(dynamic(move || {
-                    row.with(|row| {
-                        (!row.device.own && row.online)
-                            .then(|| badge(&row.connection, Tone::Green, p))
-                    })
-                }))
                 .child(when(
                     move || row.with(|row| row.default_deny),
                     move || badge("默认未共享", Tone::Neutral, p),
@@ -678,6 +784,7 @@ fn card_identity(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
     view()
         .flex_row()
         .items_center()
+        .max_w(relative(1.0))
         .min_w(px(0.0))
         .gap(px(10.0))
         .child(dynamic(move || {
@@ -687,7 +794,7 @@ fn card_identity(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
 }
 
 fn detail_link(
-    row: ReadSignal<DeviceCardState>,
+    row: ReadSignal<Rc<DeviceCardState>>,
     callbacks: &DevicesCallbacks,
     p: UiPalette,
 ) -> ButtonElement {
@@ -701,7 +808,7 @@ fn detail_link(
 }
 
 fn card_actions(
-    row: ReadSignal<DeviceCardState>,
+    row: ReadSignal<Rc<DeviceCardState>>,
     callbacks: &DevicesCallbacks,
     p: UiPalette,
 ) -> View {
@@ -913,6 +1020,21 @@ pub(super) fn device_connection(
     snapshot: &Snapshot,
     device: &Device,
 ) -> (String, bool, Option<Tone>) {
+    connection_with_route(snapshot, device, || {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        return snapshot
+            .links
+            .peer_route_label(&device.id, &snapshot.devices);
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        unreachable!()
+    })
+}
+
+fn connection_with_route(
+    snapshot: &Snapshot,
+    device: &Device,
+    route: impl FnOnce() -> String,
+) -> (String, bool, Option<Tone>) {
     if snapshot.network_paused {
         return ("联网已暂停".to_owned(), false, Some(Tone::Amber));
     }
@@ -924,9 +1046,7 @@ pub(super) fn device_connection(
     }
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     {
-        let route = snapshot
-            .links
-            .peer_route_label(&device.id, &snapshot.devices);
+        let route = route();
         let connected = route != "当前无连接";
         let tone = if !connected {
             None
@@ -939,6 +1059,7 @@ pub(super) fn device_connection(
     }
     #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
     {
+        let _ = route;
         ("链路状态未报告".to_owned(), false, None)
     }
 }
@@ -972,6 +1093,66 @@ pub(super) fn remote_action_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_peer_and_relay_badges_fit_the_identity_column() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, Points, Size, element};
+
+        #[component]
+        fn Header() -> impl IntoElement {
+            let peer = Device {
+                id: NodeId::from_bytes([7; 32]).to_string(),
+                display_name: None,
+                own: false,
+                administrator: false,
+            };
+            let mut row = device_card_state(&Snapshot::default(), &peer);
+            row.online = true;
+            row.current = true;
+            row.connection = "中继 · 238 ms".into();
+            row.default_deny = true;
+            view().flex_row().child(card_identity(
+                signal(Rc::new(row)).read_only(),
+                UiPalette::light(),
+            ))
+        }
+
+        for width in [176.0, 248.0] {
+            let mut core = Core::new(ApproxTextEngine, Size::new(Points(width), Points(300.0)));
+            core.set_content_culling(false);
+            core.mount_root(&element::Root::of::<Header>());
+            let mounted = core.commit().unwrap();
+            for label in ["中继 · 238 ms", "默认未共享"] {
+                let text_id = mounted
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap();
+                let badge = mounted
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == text_id => {
+                            Some(*parent)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                for id in [badge, text_id] {
+                    let bounds = core.measure(id).unwrap();
+                    assert!(bounds.frame.size.width.0 > 0.0);
+                    assert!(
+                        bounds.page.x.0 >= 0.0
+                            && bounds.page.x.0 + bounds.frame.size.width.0 <= width + 0.5,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn peer_card_shows_the_available_address_and_reports_conflict_independently() {
@@ -1055,6 +1236,29 @@ mod tests {
         assert!(card_addresses(&snapshot).stale);
         snapshot.guest_mode = true;
         assert!(device_virtual_addresses(&snapshot, &device).is_none());
+    }
+
+    #[test]
+    fn indexed_labels_preserve_duplicate_and_unnamed_peer_semantics() {
+        let mut snapshot = Snapshot::default();
+        for (i, name) in [Some("Laptop"), Some("LAPTOP"), Some("客厅"), None]
+            .into_iter()
+            .enumerate()
+        {
+            snapshot.devices.push(Device {
+                id: NodeId::from_bytes([i as u8; 32]).to_string(),
+                display_name: name.map(str::to_owned),
+                own: false,
+                administrator: false,
+            });
+        }
+        let index = CardIndex::new(&snapshot);
+        for device in &snapshot.devices {
+            assert_eq!(
+                index.card(&snapshot, device).label,
+                crate::peer_label(&snapshot.devices, &device.id)
+            );
+        }
     }
 
     #[test]

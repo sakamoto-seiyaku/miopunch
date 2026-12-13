@@ -5,6 +5,16 @@ use crate::client_invitation::{BootstrapContact, ClientInvitation};
 use crate::invitation_pairing::{PAIRING_ALPN, PairingInfo};
 use crate::management_auth::ManagementRecord;
 
+#[wasm_bindgen(module = "/src/storage.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = encryptRecovery)]
+    async fn encrypt_recovery(
+        seed: js_sys::Uint8Array,
+        genesis: js_sys::Uint8Array,
+        passphrase: String,
+    ) -> Result<String, JsValue>;
+}
+
 impl SavedNode {
     pub(super) fn create(&mut self) -> Result<(), JsValue> {
         if self.invitation.is_some() || !self.records.is_empty() {
@@ -160,6 +170,46 @@ impl BrowserNetwork {
     /// delivery must prove the private scanned capability on this exact TLS C.
     pub async fn pair(configuration: String) -> Result<BrowserNetwork, JsValue> {
         Self::start_onboarding(configuration, Startup::Pairing).await
+    }
+
+    /// The packaged page uses a single-use same-origin worker. Do not hold
+    /// the writer across Argon2; a concurrent edit invalidates the export.
+    pub async fn export_recovery_in_worker(&self, passphrase: String) -> Result<String, JsValue> {
+        let (saved, _) = self.gate.snapshot().await?;
+        let seed = saved.creator_seed.as_ref().ok_or_else(rejected)?;
+        let anchor = saved.invitation()?.anchor;
+        let text = encrypt_recovery(
+            js_sys::Uint8Array::from(seed.as_slice()),
+            js_sys::Uint8Array::from(anchor.genesis.as_bytes().as_slice()),
+            passphrase,
+        )
+        .await?;
+        self.gate
+            .update_saved(|current| {
+                if self.observation_stop.is_cancelled()
+                    || current.generation != saved.generation
+                    || current.key != saved.key
+                    || current.creator_seed != saved.creator_seed
+                    || current.invitation()?.anchor != anchor
+                {
+                    return Err(error("recovery credential changed"));
+                }
+                current.recovery_exported = true;
+                Ok(text)
+            })
+            .await
+    }
+
+    pub fn encrypt_recovery_material(
+        seed: &[u8],
+        genesis: &[u8],
+        passphrase: String,
+    ) -> Result<String, JsValue> {
+        let card = crate::recovery_card::RecoveryCard::new(
+            seed.try_into().map_err(error)?,
+            Hash::from_bytes(genesis.try_into().map_err(error)?),
+        );
+        card.export_encrypted(&passphrase).map_err(error)
     }
 
     /// Encrypted export does not confirm the user saved the recovery card.

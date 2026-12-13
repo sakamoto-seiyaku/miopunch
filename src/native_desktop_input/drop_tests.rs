@@ -7,6 +7,31 @@ use std::{
 };
 
 #[test]
+fn drag_budget_rejects_impossible_offers_before_open_and_allows_many_small_roots() {
+    let paths = vec![PathBuf::from("a".repeat(64)); 12_000];
+    assert!(drag_metadata_budget(&paths).is_err());
+    assert!(drag_metadata_budget(&paths[..65]).is_ok());
+    assert!(drag_metadata_budget(&[]).is_err());
+    let name = "small.txt";
+    let remaining = drag_metadata_budget(&[PathBuf::from(name)]).unwrap();
+    let mut minimal = DragSelection {
+        items: vec![DragFile {
+            id: "a".repeat(32),
+            name: name.into(),
+            size: 0,
+            tree_entries: Some(0),
+            preview: None,
+        }],
+    };
+    assert_eq!(
+        SELECTION_METADATA_LIMIT - remaining,
+        serde_json::to_vec(&minimal).unwrap().len()
+    );
+    minimal.items[0].tree_entries = None;
+    assert!(SELECTION_METADATA_LIMIT - remaining < serde_json::to_vec(&minimal).unwrap().len());
+}
+
+#[test]
 fn armed_drag_edge_tolerates_held_jitter_until_release_or_movement() {
     let armed = Point::new(-40, 50);
     assert!(should_clear_armed_edge(armed, armed, false));
@@ -666,7 +691,13 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
     assert!(approach.crossing(&saved).is_none());
     let arrangement = approach.project(&saved, b, vec![target]).unwrap();
     let start = Point::new(63, 7);
-    for (commit, resized) in [(false, false), (true, false), (true, true)] {
+    for (commit, resized, fast) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
         let host = Arc::new(RecordingHost::default());
         {
             let mut state = owner.state.lock().unwrap();
@@ -713,11 +744,14 @@ async fn prepared_handoff_waits_for_commit_and_uses_the_final_edge_point() -> Re
             recv.read_control::<Reply>().await?,
             Reply::Accepted {
                 monitors: Some(_),
+                prepared: true,
                 ..
             }
         ));
-        send.write_control(&Event::Begin { focus }).await?;
-        assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 7 }));
+        if !fast {
+            send.write_control(&Event::Begin { focus }).await?;
+            assert!(matches!(read(&mut recv).await?, Event::Ready { focus: 7 }));
+        }
         assert_eq!(host.cursor()?, start);
         assert!(
             !owner
@@ -962,7 +996,11 @@ async fn capture_merges_only_consecutive_motion_and_marks_discrete_overflow() {
     ] {
         assert!(queue.push(gesture(input)));
     }
-    let Capture::Event { generation, input: Input::Motion(first), .. } = queue.recv().await
+    let Capture::Event {
+        generation,
+        input: Input::Motion(first),
+        ..
+    } = queue.recv().await
     else {
         panic!("expected first motion");
     };
@@ -972,7 +1010,10 @@ async fn capture_merges_only_consecutive_motion_and_marks_discrete_overflow() {
         queue.recv().await,
         Capture::Event { input: Input::Motion(delta), .. } if delta == Point::new(7, 0)
     ));
-    assert_eq!(queue.drain_motion(3, Point::new(7, 0)), (Point::new(7, 0), 0));
+    assert_eq!(
+        queue.drain_motion(3, Point::new(7, 0)),
+        (Point::new(7, 0), 0)
+    );
 
     assert!(queue.push(gesture(Input::Motion(Point::new(1, 0)))));
     for _ in 0..255 {
@@ -1339,19 +1380,28 @@ async fn admitted_motion_stall_returns_control_but_movement_and_clamping_do_not(
     let receiver = pair.receiver.desktop_input_status();
     assert_eq!(sender.controlling, None);
     assert_eq!(receiver.controlled_by, None);
-    assert_eq!(sender.last_reason, Some(DesktopInputEndReason::MotionBlocked));
+    assert_eq!(
+        sender.last_reason,
+        Some(DesktopInputEndReason::MotionBlocked)
+    );
     assert_eq!(receiver.last_reason, sender.last_reason);
     assert_released(&pair.target);
     pair.close().await
 }
 
 #[tokio::test]
-async fn admitted_motion_uses_quic_datagrams_and_orders_reliable_click()
--> Result<(), ClientError> {
+async fn admitted_motion_uses_quic_datagrams_and_orders_reliable_click() -> Result<(), ClientError>
+{
     let pair = DesktopPair::new().await?;
     let runtime = pair.sender.runtime();
     let cancel = CancellationToken::new();
-    let PreparedFocus { mut send, mut recv, focus, datagrams, .. } = prepare_focus(
+    let PreparedFocus {
+        mut send,
+        mut recv,
+        focus,
+        datagrams,
+        ..
+    } = prepare_focus(
         &runtime.resources,
         pair.to,
         19,
@@ -1362,22 +1412,43 @@ async fn admitted_motion_uses_quic_datagrams_and_orders_reliable_click()
     )
     .await?;
     drop(runtime);
-    let Some(sender) = datagrams else { panic!("QUIC motion was not negotiated") };
+    let Some(sender) = datagrams else {
+        panic!("QUIC motion was not negotiated")
+    };
     let mut motion = MotionTx::new(Some(sender));
-    write(&mut send, &Event::Commit { focus, point: pair.approach.point }, &cancel).await?;
+    write(
+        &mut send,
+        &Event::Commit {
+            focus,
+            point: pair.approach.point,
+        },
+        &cancel,
+    )
+    .await?;
     until(|| pair.receiver.desktop_input_status().controlled_by == Some(pair.approach.desktop))
         .await;
     let landing = pair.target.cursor()?;
     let delta = Point::new(8, 2);
-    futures_util::FutureExt::now_or_never(motion.send_motion(&mut send, (focus, 0), delta, &cancel))
-        .expect("datagram send must not wait on a timer")?;
+    futures_util::FutureExt::now_or_never(motion.send_motion(
+        &mut send,
+        (focus, 0),
+        delta,
+        &cancel,
+    ))
+    .expect("datagram send must not wait on a timer")?;
     assert_eq!(motion.transport(), "datagram");
     // Nothing was written to the stream: the admitted receiver can only
     // observe this move through its member connection's DI demultiplexer.
     until(|| !pair.target.5.lock().unwrap().is_empty()).await;
-    assert_eq!(pair.target.5.lock().unwrap()[0], (delta, landing.translated(delta)));
+    assert_eq!(
+        pair.target.5.lock().unwrap()[0],
+        (delta, landing.translated(delta))
+    );
 
-    let button = Input::Button { button: Button::Left, down: true };
+    let button = Input::Button {
+        button: Button::Left,
+        down: true,
+    };
     let before_click = Point::new(3, -1);
     let grant = loop {
         if let Event::Grant { grant, .. } =
@@ -1386,8 +1457,12 @@ async fn admitted_motion_uses_quic_datagrams_and_orders_reliable_click()
             break grant;
         }
     };
-    motion.send_motion(&mut send, (focus, grant), before_click, &cancel).await?;
-    motion.discrete(&mut send, (focus, grant), button, &cancel).await?;
+    motion
+        .send_motion(&mut send, (focus, grant), before_click, &cancel)
+        .await?;
+    motion
+        .discrete(&mut send, (focus, grant), button, &cancel)
+        .await?;
     until(|| !pair.target.6.lock().unwrap().is_empty()).await;
     assert_eq!(
         pair.target.6.lock().unwrap()[0],
@@ -1399,9 +1474,18 @@ async fn admitted_motion_uses_quic_datagrams_and_orders_reliable_click()
         pair.target.0.lock().unwrap()[..],
         [
             button,
-            Input::Key { key: ESCAPE_KEY, down: true },
-            Input::Key { key: ESCAPE_KEY, down: false },
-            Input::Button { button: Button::Left, down: false },
+            Input::Key {
+                key: ESCAPE_KEY,
+                down: true
+            },
+            Input::Key {
+                key: ESCAPE_KEY,
+                down: false
+            },
+            Input::Button {
+                button: Button::Left,
+                down: false
+            },
         ]
     );
     pair.close().await
@@ -1465,6 +1549,7 @@ async fn admitted_duplicate_inbound_standby_replaces_the_old_stream() -> Result<
     let receiver = pair.receiver.runtime().desktop_input.clone();
     let request = Request::Standby {
         layout: pair.layout.version(),
+        quiet: false,
     };
     let mut first = connect(&resources, pair.to).await?;
     first.write_control(&request).await?;
@@ -1632,12 +1717,127 @@ async fn admitted_member_connection_loss_rebuilds_standby_without_focus() -> Res
     pair.close().await
 }
 
+fn hold_layout_sync(
+    owner: &NativeDesktopInput,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *owner.before_layout_sync.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        resume
+            .recv_timeout(Duration::from_secs(8))
+            .expect("layout sync not released");
+    }));
+    (waiting, release)
+}
+
+#[tokio::test]
+async fn slow_layout_sync_allows_force_release_and_serializes_newer_revision()
+-> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let owner = pair.receiver.runtime().desktop_input.clone();
+    let peer = pair.approach.desktop;
+    let lease = owner.reserve(peer, Direction::Incoming)?;
+    let (waiting, release) = hold_layout_sync(&owner);
+    let mut next = pair.layout.clone();
+    next.revision += 1;
+    let first = tokio::spawn({
+        let input = owner.clone();
+        let layout = next.clone();
+        async move { input.accept_layout(peer, layout).await }
+    });
+    waiting.await?;
+    assert!(!first.is_finished());
+    assert_eq!(owner.status().layout_version, Some(pair.layout.version()));
+    assert!(pair.receiver.force_release_desktop_input());
+    assert_eq!(
+        lease.stop.reason(),
+        Some(DesktopInputEndReason::ForceReleased)
+    );
+    drop(lease);
+    next.revision += 1;
+    let newer = owner.accept_layout(peer, next.clone());
+    tokio::pin!(newer);
+    assert!(futures_util::poll!(&mut newer).is_pending());
+    release.send(())?;
+    assert!(matches!(first.await??, Reply::Arranged));
+    assert!(matches!(newer.await?, Reply::Arranged));
+    let disk: Settings = serde_json::from_slice(&fs::read(&owner.path)?)?;
+    assert_eq!(disk.layout.unwrap().version(), next.version());
+    assert_eq!(owner.status().layout_version, Some(next.version()));
+    pair.close().await
+}
+
+#[tokio::test]
+async fn stalled_first_layout_delivery_does_not_delay_last_peer() -> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let invite = pair.sender.issue_precode(now() + 300, Some(1)).await?;
+    let third = NativeClient::join_with_resources(
+        pair.directory.path().join("third-desktop"),
+        &invite,
+        Ipv4Addr::LOCALHOST,
+        desktop_resources(&pair._relay),
+    )
+    .await?;
+    assert_eq!(
+        third.request_admission(&invite).await?,
+        crate::manual_admission::AdmissionStage::Complete
+    );
+    let other = VerifyingKey::from_bytes(third.address().id.as_bytes())?;
+    let third_host = third.runtime().desktop_input.clone();
+    third_host.attach_test_host(Arc::new(RecordingHost::default()));
+    pair.receiver.sync_services(pair.sender.address()).await?;
+    third.sync_services(pair.sender.address()).await?;
+    let laptop = pair.receiver.runtime().desktop_input.clone();
+    let (slow, fast, fast_peer) = if pair.to < other {
+        (laptop, third_host, other)
+    } else {
+        (third_host, laptop, pair.to)
+    };
+    let (waiting, release) = hold_layout_sync(&slow);
+    let mut placements = pair.layout.arrangement.placements().to_vec();
+    placements.push(Placement {
+        node: other,
+        offset: Point::new(200, 0),
+        monitors: pair.approach.monitors.clone(),
+    });
+    let runtime = pair.sender.runtime();
+    let owner = &runtime.desktop_input;
+    let version = owner
+        .save_arrangement(
+            &runtime.resources,
+            Some(pair.layout.version()),
+            Arrangement::new(placements)?,
+        )
+        .await?;
+    owner.tasks.lock().unwrap().push(tokio::spawn(
+        owner.clone().maintain_layout(Arc::downgrade(&runtime)),
+    ));
+    tokio::time::timeout(FOCUS_TIMEOUT, waiting).await??;
+    tokio::time::timeout(
+        FOCUS_TIMEOUT,
+        until(|| owner.state.lock().unwrap().layout_acks.contains(&fast_peer)),
+    )
+    .await?;
+    assert_eq!(fast.status().layout_version, Some(version));
+    assert_ne!(slow.status().layout_version, Some(version));
+    release.send(())?;
+    until(|| owner.status().layout_pending_peers == Some(0)).await;
+    drop(runtime);
+    third.close().await?;
+    pair.close().await
+}
+
 #[tokio::test]
 async fn saving_supersedes_a_connected_desktops_layout_with_an_offline_third_device()
 -> Result<(), ClientError> {
     let pair = DesktopPair::new().await?;
     let main = pair.approach.desktop;
     let laptop = pair.to;
+    let prior = pair.receiver.runtime().desktop_input.host_and_access()?.1;
     let invite = pair.sender.issue_precode(now() + 300, Some(1)).await?;
     let third = NativeClient::join_with_resources(
         pair.directory.path().join("offline-desktop"),
@@ -1657,6 +1857,16 @@ async fn saving_supersedes_a_connected_desktops_layout_with_an_offline_third_dev
     let main_runtime = pair.sender.runtime();
     let laptop_runtime = pair.receiver.runtime();
     let laptop_input = &laptop_runtime.desktop_input;
+    // Replay the membership view without the third peer while a monitor
+    // refresh is in flight. Its late completion cannot repopulate status.
+    let current = laptop_input.host_and_access()?.1;
+    laptop_input.remember_display(offline, &pair.approach.monitors);
+    assert!(laptop_input.status().display_sizes.contains_key(&offline));
+    laptop_input.enforce_shared_access(prior);
+    laptop_input.remember_display(offline, &pair.approach.monitors);
+    assert!(!laptop_input.status().display_sizes.contains_key(&offline));
+    laptop_input.enforce_shared_access(current.clone());
+    assert!(Arc::ptr_eq(&laptop_input.host_and_access()?.1, &current));
     let stale = SavedLayout {
         revision: 7,
         author: offline,
@@ -1672,17 +1882,20 @@ async fn saving_supersedes_a_connected_desktops_layout_with_an_offline_third_dev
         )?,
     };
     assert!(stale.arrangement.desktop(main).is_none());
-    {
-        let mut state = laptop_input.state.lock().unwrap();
-        assert!(state.access.as_ref().unwrap().member(offline));
-        laptop_input.save(
-            &mut state,
-            Settings {
-                enabled: true,
-                layout: Some(stale),
-            },
-        )?;
-    }
+    assert!(
+        laptop_input
+            .state
+            .lock()
+            .unwrap()
+            .access
+            .as_ref()
+            .unwrap()
+            .member(offline)
+    );
+    assert!(matches!(
+        laptop_input.accept_layout(offline, stale).await?,
+        Reply::Arranged
+    ));
 
     assert_eq!(pair.layout.revision, 1);
     assert!(matches!(
@@ -2349,7 +2562,12 @@ async fn standby_stream_non_standby_reply_clears_layout_ack_for_current_version(
             .clone()
             .expect("saved layout");
         let current_version = current_layout.version();
-        sender_owner.state.lock().unwrap().layout_acks.insert(pair.to);
+        sender_owner
+            .state
+            .lock()
+            .unwrap()
+            .layout_acks
+            .insert(pair.to);
 
         // Clearing an ack for a non-matching version or from a cancelled standby task
         // must leave current layout_acks intact.

@@ -35,7 +35,9 @@ mod base64_bytes {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(deserializer)?;
-        STANDARD.decode(text.as_bytes()).map_err(serde::de::Error::custom)
+        STANDARD
+            .decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -674,7 +676,10 @@ mod win {
             }
             let plane = expected_len(mask_stride(width) as u64, width, height, false)?;
             if cursor.and_mask.len() != plane
-                || cursor.xor_mask.as_ref().is_some_and(|xor| xor.len() != plane)
+                || cursor
+                    .xor_mask
+                    .as_ref()
+                    .is_some_and(|xor| xor.len() != plane)
             {
                 return Err(CursorError::DataLength {
                     expected: plane as u64,
@@ -929,10 +934,7 @@ mod tests {
     fn update_validation_covers_the_shape() {
         let ok = CursorUpdate::new(false, None);
         assert_eq!(ok.validate(), Ok(()));
-        let bad = CursorUpdate::new(
-            true,
-            Some(shape(CursorShapeKind::Color, 0, 0, 0, vec![])),
-        );
+        let bad = CursorUpdate::new(true, Some(shape(CursorShapeKind::Color, 0, 0, 0, vec![])));
         assert!(bad.validate().is_err());
     }
 
@@ -1105,7 +1107,8 @@ mod tests {
             r#"{"visible":true,"shape":{"format":"color","width":1,"height":1,"pitch":4,"hotspot_x":0,"hotspot_y":0,"bytes":"***"}}"#
         )
         .is_err());
-        let legacy: CursorUpdate = serde_json::from_str(r#"{"visible":false,"shape":null}"#).unwrap();
+        let legacy: CursorUpdate =
+            serde_json::from_str(r#"{"visible":false,"shape":null}"#).unwrap();
         assert!(!legacy.clear_shape);
     }
 

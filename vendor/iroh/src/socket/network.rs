@@ -135,15 +135,12 @@ impl Bindings {
         }
     }
 
-    pub(super) fn capture(&mut self, ip: IpAddr, state: &State) -> io::Result<ObservationValidity> {
-        self.capture_route(ip, None, state)
-    }
-
     pub(super) fn capture_route(
         &mut self,
         ip: IpAddr,
         destination: Option<std::net::SocketAddr>,
         state: &State,
+        changed: &tokio::sync::Notify,
     ) -> io::Result<ObservationValidity> {
         let current = binding(state, ip).ok_or(io::ErrorKind::AddrNotAvailable)?;
         let route_source = destination.map(route_source).transpose()?;
@@ -170,6 +167,9 @@ impl Bindings {
         {
             let mut value = epoch.lock().expect("binding epoch");
             *value = value.wrapping_add(1);
+            drop(value);
+            // A new capture can discover a route change before netmon.
+            changed.notify_waiters();
         }
         Ok(ObservationValidity {
             generation: epoch,

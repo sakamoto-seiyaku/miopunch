@@ -5,15 +5,20 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     io,
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
 };
 
 use super::{
     BindingChange, ClientError, Hash, HostOffers, Ipv4Cidr, LanTarget, VerifyingKey,
     VirtualNetworkError, VirtualNetworkPool, VnBinding, VnPolicySnapshot,
-    lan_forward::{FlowClock, LanForwarder, LanInterfaceBinding, LanReplyPacket, SnatFlowMeta},
+    lan_forward::{
+        FlowClock, LanForwarder, LanInterfaceBinding, LanReplyPacket, SnatFlowMeta, TcpDownstream,
+    },
     tun::ExitCandidate,
 };
+use miocube_core::virtual_network::packet::ValidatedPacket;
 use tokio::sync::mpsc;
 
 type ExitError = io::Error;
@@ -32,6 +37,17 @@ pub(super) struct ExitInventory {
     local_ips: BTreeSet<IpAddr>,
     #[cfg(target_os = "android")]
     unavailable: Vec<(LanInterfaceBinding, String)>,
+}
+
+impl From<super::tun::HostNetworkInventory> for ExitInventory {
+    fn from(snapshot: super::tun::HostNetworkInventory) -> Self {
+        Self {
+            interfaces: snapshot.physical_subnets,
+            local_ips: snapshot.local_ips.into_iter().collect(),
+            #[cfg(target_os = "android")]
+            unavailable: Vec::new(),
+        }
+    }
 }
 
 pub(super) struct CheckedExits {
@@ -108,12 +124,7 @@ impl SubnetExitProvider {
         }
         #[cfg(target_os = "android")]
         {
-            let snapshot = super::tun::android::inventory()?;
-            Ok(ExitInventory {
-                interfaces: snapshot.physical_subnets,
-                local_ips: snapshot.local_ips.into_iter().collect(),
-                unavailable: Vec::new(),
-            })
+            Ok(super::tun::android::inventory()?.into())
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
         Err(io::ErrorKind::Unsupported.into())
@@ -173,7 +184,18 @@ impl SubnetExitProvider {
         pins: &BTreeMap<String, LanInterfaceBinding>,
     ) -> io::Result<CheckedExits> {
         let inventory = self.probe_advertisable_exits()?;
+        self.probe_inventory(offers, pins, inventory)
+    }
+
+    pub(super) fn probe_inventory(
+        &self,
+        offers: &HostOffers,
+        pins: &BTreeMap<String, LanInterfaceBinding>,
+        inventory: ExitInventory,
+    ) -> io::Result<CheckedExits> {
         let mut usable = BTreeMap::new();
+        #[cfg(not(target_os = "android"))]
+        let mut tested = BTreeMap::new();
         let mut retry = false;
         // The UI needs capability even before the first offer. Probe once per
         // physical binding, not once per approved route on that binding.
@@ -182,7 +204,9 @@ impl SubnetExitProvider {
             let mut inventory = inventory;
             for entry in &inventory.interfaces {
                 let pin = LanInterfaceBinding::from(entry);
-                if let Err(error) = self.check_binding(&pin) {
+                if let Err(error) =
+                    super::tun::android::probe_once(&pin, || self.check_binding(&pin))
+                {
                     retry |= error.kind() != io::ErrorKind::NotConnected;
                     inventory.unavailable.push((pin, error.to_string()));
                 }
@@ -205,7 +229,15 @@ impl SubnetExitProvider {
                 continue;
             }
             #[cfg(not(target_os = "android"))]
-            if let Err(error) = self.check_binding(pin) {
+            if let Err(error) = tested
+                .entry((
+                    pin.interface_index,
+                    pin.interface_name.as_str(),
+                    pin.local_ip,
+                    pin.subnet,
+                ))
+                .or_insert_with(|| self.check_binding(pin))
+            {
                 tracing::warn!(%error, offer = %id, "pinned LAN exit unavailable");
                 retry = true;
                 continue;
@@ -270,11 +302,13 @@ impl ExitDelta {
 
 pub(super) struct SubnetExit {
     provider: SubnetExitProvider,
+    pool: VirtualNetworkPool,
     #[cfg(target_os = "android")]
     pub(super) failure: Option<String>,
     inventory: ExitInventory,
     leases: BTreeMap<Hash, ExitLease>,
     next_generation: u64,
+    retry_delay: Duration,
     // One forwarder enforces the aggregate node and member limits across offers.
     lan: LanForwarder,
 }
@@ -283,11 +317,13 @@ impl SubnetExit {
     pub(super) fn new(pool: VirtualNetworkPool, replies: mpsc::Sender<LanReplyPacket>) -> Self {
         Self {
             provider: SubnetExitProvider::platform(),
+            pool,
             #[cfg(target_os = "android")]
             failure: None,
             inventory: ExitInventory::default(),
             leases: BTreeMap::new(),
             next_generation: 0,
+            retry_delay: Duration::from_secs(1),
             lan: LanForwarder::new(
                 replies,
                 pool,
@@ -317,6 +353,23 @@ impl SubnetExit {
         self.lan.allow_loopback_lan = loopback;
     }
 
+    /// Install before publishing any exit lease. Existing flow workers own
+    /// their sink for their lifetime.
+    pub(super) fn set_tcp_downstream(&mut self, sink: Arc<dyn TcpDownstream>) {
+        self.lan.downstream = Some(sink);
+    }
+
+    /// Called once when arming a new exit retry, not on a coalesced wake.
+    pub(super) fn next_retry_delay(&mut self) -> Duration {
+        let delay = self.retry_delay;
+        self.retry_delay = (delay * 2).min(Duration::from_secs(30));
+        delay
+    }
+
+    pub(super) fn reset_retry_delay(&mut self) {
+        self.retry_delay = Duration::from_secs(1);
+    }
+
     pub(super) fn ensure_supported(&self) -> Result<(), ExitError> {
         self.provider.supported()
     }
@@ -336,6 +389,7 @@ impl SubnetExit {
         pool: VirtualNetworkPool,
         result: io::Result<CheckedExits>,
     ) -> ExitDelta {
+        self.pool = pool;
         self.lan.update_pool(pool);
         let mut delta = ExitDelta::default();
         let mut checked = match result {
@@ -354,6 +408,7 @@ impl SubnetExit {
             .usable
             .retain(|_, (_, pin)| pin.android.is_none() || !pin.subnet.overlaps(&pool.ipv4));
         delta.retry = checked.retry;
+
         if !self.leases.is_empty() {
             delta.new_local_ips = checked
                 .inventory
@@ -373,9 +428,7 @@ impl SubnetExit {
                 delta.retired.insert(id);
             }
         }
-        for &id in &delta.retired {
-            self.retire_offer(id);
-        }
+        self.retire_offers(&delta.retired);
         for (id, (approval, pin)) in checked.usable {
             if self.leases.contains_key(&id) {
                 continue;
@@ -392,7 +445,18 @@ impl SubnetExit {
             );
             delta.granted = true;
         }
+        if delta.granted || delta.requires_revocation() {
+            self.reset_retry_delay();
+        }
         delta
+    }
+
+    fn retire_offers(&mut self, retired: &BTreeSet<Hash>) {
+        if !retired.is_empty() {
+            self.leases.retain(|id, _| !retired.contains(id));
+            self.lan
+                .revoke_flows(|meta| retired.contains(&meta.offer_id));
+        }
     }
 
     pub(super) fn revoke(&mut self, scope: RevocationScope<'_>) -> RetiredFlows {
@@ -436,13 +500,12 @@ impl SubnetExit {
         if !changed {
             return 0;
         }
-        self.lan.reconcile_sessions(|meta| {
+        self.lan.reconcile_peer(peer, |meta| {
             let lease = self.leases.get(&meta.offer_id)?;
             let target = (meta.dst_ipv4, meta.proto, meta.dst_port);
-            if meta.peer == peer
-                && changes
-                    .change(VnBinding::Offer(meta.offer_id))
-                    .is_some_and(|change| change.denies_target(acl, target))
+            if changes
+                .change(VnBinding::Offer(meta.offer_id))
+                .is_some_and(|change| change.denies_target(acl, target))
             {
                 return None;
             }
@@ -465,9 +528,7 @@ impl SubnetExit {
                 delta.retired.insert(id);
             }
         }
-        for &id in &delta.retired {
-            self.retire_offer(id);
-        }
+        self.retire_offers(&delta.retired);
         delta
     }
 
@@ -508,6 +569,43 @@ impl SubnetExit {
             && !self.inventory.local_ips.contains(&IpAddr::V4(target.0))
     }
 
+    /// For original validated TCP/UDP packets, before translation or TTL
+    /// mutation. The caller has already authenticated the source VIP.
+    pub(super) fn forward_validated(
+        &mut self,
+        offer_id: Hash,
+        peer: VerifyingKey,
+        target: LanTarget,
+        member_v4: Ipv4Addr,
+        packet: &ValidatedPacket<'_>,
+    ) -> io::Result<()> {
+        let via6 = match packet.parsed().src {
+            IpAddr::V4(src) if src == member_v4 => None,
+            IpAddr::V6(src) => Some(src),
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let site = self
+            .leases
+            .get(&offer_id)
+            .ok_or(io::ErrorKind::PermissionDenied)?
+            .approval
+            .site_id;
+        let (dst, _) = packet
+            .socket_target(&self.pool, site)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if (dst, packet.parsed().proto, packet.parsed().dst_port) != target {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let meta = self.authorize(offer_id, peer, target, via6)?;
+        self.lan.handle_view(
+            meta,
+            packet,
+            member_v4,
+            &self.leases[&offer_id].pin,
+            &self.inventory.local_ips,
+        )
+    }
+
     pub(super) fn forward(
         &mut self,
         offer_id: Hash,
@@ -516,6 +614,22 @@ impl SubnetExit {
         via6_peer_src: Option<Ipv6Addr>,
         packet: &[u8],
     ) -> io::Result<()> {
+        let meta = self.authorize(offer_id, peer, target, via6_peer_src)?;
+        self.lan.handle_outbound_from_member(
+            meta,
+            packet,
+            &self.leases[&offer_id].pin,
+            &self.inventory.local_ips,
+        )
+    }
+
+    fn authorize(
+        &mut self,
+        offer_id: Hash,
+        peer: VerifyingKey,
+        target: LanTarget,
+        via6_peer_src: Option<Ipv6Addr>,
+    ) -> io::Result<SnatFlowMeta> {
         if !self.permits_target(offer_id, target) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -524,22 +638,17 @@ impl SubnetExit {
             self.next_generation += 1;
             self.next_generation
         });
-        self.lan.handle_outbound_from_member(
-            SnatFlowMeta {
-                peer,
-                route_id: lease.approval.route_id.clone(),
-                site_id: lease.approval.site_id,
-                via6_peer_src,
-                dst_ipv4: target.0,
-                proto: target.1,
-                dst_port: target.2,
-                offer_id,
-                session_generation: *generation,
-            },
-            packet,
-            &lease.pin,
-            &self.inventory.local_ips,
-        )
+        Ok(SnatFlowMeta {
+            peer,
+            route_id: lease.approval.route_id.clone(),
+            site_id: lease.approval.site_id,
+            via6_peer_src,
+            dst_ipv4: target.0,
+            proto: target.1,
+            dst_port: target.2,
+            offer_id,
+            session_generation: *generation,
+        })
     }
 
     pub(super) fn accepts_reply(&self, meta: &SnatFlowMeta) -> bool {
@@ -711,7 +820,6 @@ impl From<&ExitCandidate> for LanInterfaceBinding {
 mod tests {
     use super::super::tun::{AndroidExitBinding, PhysicalSubnetInfo};
     use super::*;
-    use std::net::Ipv4Addr;
 
     fn pool() -> VirtualNetworkPool {
         VirtualNetworkPool {
@@ -740,6 +848,16 @@ mod tests {
     }
 
     #[test]
+    fn retry_delay_saturates_and_resets_on_a_new_revision() {
+        let mut exit = SubnetExit::new(pool(), mpsc::channel(1).0);
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(exit.next_retry_delay(), Duration::from_secs(seconds));
+        }
+        exit.reset_retry_delay();
+        assert_eq!(exit.next_retry_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
     fn ambiguous_wifi_handles_on_the_same_interface_are_not_a_site() {
         let candidate = |network_handle| ExitCandidate {
             physical: lan(),
@@ -761,7 +879,6 @@ mod tests {
             VnProto,
             lan_forward::{ipv4_packet, udp_segment},
         };
-        use std::{sync::Arc, time::Duration};
         use tokio::{net::UdpSocket, time::timeout};
 
         let (tx, mut replies) = mpsc::channel(4);
@@ -795,6 +912,11 @@ mod tests {
         );
         reconcile(&mut exit, &offers);
         let old_generation = exit.leases[&id].generation;
+        let view = ValidatedPacket::parse(&packet, 1280).unwrap();
+        let vip = Ipv4Addr::new(100, 64, 0, 5);
+        let wrong = (dst, VnProto::Udp, Some(1));
+        assert!(exit.forward_validated(id, peer, wrong, vip, &view).is_err());
+        assert_eq!(exit.active_flow_count(), 0);
         let round_trip = async |exit: &mut SubnetExit, rx: &mut mpsc::Receiver<LanReplyPacket>| {
             send(exit).unwrap();
             timeout(Duration::from_secs(3), async {
@@ -810,6 +932,36 @@ mod tests {
             .unwrap()
         };
         let old = round_trip(&mut exit, &mut replies).await;
+        let peer6 = "fd12:3456:789a:1::5".parse().unwrap();
+        let alias =
+            miocube_core::virtual_network::ip_pool::encode_via6(&pool(), approved().site_id, dst);
+        let udp = udp_segment((12345, port), b"request");
+        let raw = miocube_core::virtual_network::packet::build_transport_reply(
+            IpAddr::V6(peer6),
+            IpAddr::V6(alias),
+            VnProto::Udp,
+            &udp[..8],
+            &udp[8..],
+        )
+        .unwrap();
+        let view = ValidatedPacket::parse(&raw, 1280).unwrap();
+        exit.forward_validated(id, peer, target, vip, &view)
+            .unwrap();
+        let mut buf = [0; 32];
+        let (size, from) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..size], b"request");
+        socket.send_to(b"response", from).await.unwrap();
+        let reply = timeout(Duration::from_secs(3), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let view = ValidatedPacket::parse(&reply.inner_ip_packet, 1280).unwrap();
+        assert_eq!(view.parsed().src, IpAddr::V6(alias));
+        assert_eq!(view.parsed().dst, IpAddr::V6(peer6));
+        assert_eq!(&view.transport()[8..], b"response");
         assert!(exit.accepts_reply(&old));
         interfaces.lock().unwrap()[0].physical.interface_name = "renamed".into();
         reconcile(&mut exit, &offers);

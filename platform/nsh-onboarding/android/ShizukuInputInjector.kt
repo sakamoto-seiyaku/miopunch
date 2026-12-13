@@ -19,7 +19,7 @@ private const val TAG = "MioCubeInput"
 private const val API = "moe.shizuku.server.IShizukuService"
 private const val CONNECTION = "moe.shizuku.server.IShizukuServiceConnection"
 private const val APP = "moe.shizuku.server.IShizukuApplication"
-private const val INPUT = "org.miocube.onboarding.IStreamInput.v1"
+private const val INPUT = "org.miocube.onboarding.IStreamInput.v2"
 private const val OPEN = 1
 private const val APPLY = 2
 private const val HEARTBEAT = 3
@@ -116,10 +116,100 @@ private object Shizuku {
         server = service
     }
 
+    @Volatile private var verified: IBinder? = null
+
     fun permitted(binder: IBinder?) = runCatching {
-        binder != null && binder == server && binder.pingBinder() && binder.call(API, 16) == 1 &&
-            binder.call(API, 3) >= 13
+        if (binder == null || binder != server || !binder.isBinderAlive || binder.call(API, 16) != 1) return false
+        if (verified != binder) {
+            if (binder.call(API, 3) < 13) return false
+            verified = binder
+        }
+        binder == server
     }.getOrDefault(false)
+}
+
+// Only absolute pointer and same-gesture move snapshots can replace a
+// predecessor. Relative samples, key/button edges and releases stay ordered.
+private data class Point(
+    val id: Int, val phase: String, val tool: String, val x: Int, val y: Int, val pressure: Int,
+)
+
+private data class Sample(
+    val time: Long, val kind: String, val x: Int = 0, val y: Int = 0,
+    val label: String = "", val points: List<Point> = emptyList(),
+) {
+    fun replaces(old: Sample): Boolean {
+        if (kind != old.kind) return false
+        if (kind == "pointer") return true
+        return kind == "touch_frame" && label == old.label && points.size == old.points.size &&
+            points.indices.all {
+                val a = points[it]
+                val b = old.points[it]
+                a.phase == "move" && b.phase == "move" && a.id == b.id && a.tool == b.tool
+            }
+    }
+
+    fun write(out: Parcel) {
+        out.writeLong(time)
+        out.writeString(kind)
+        out.writeInt(x)
+        out.writeInt(y)
+        out.writeString(if (kind == "text_commit") "" else label)
+        out.writeInt(points.size)
+        for (point in points) {
+            out.writeInt(point.id)
+            out.writeString(point.phase)
+            out.writeString(point.tool)
+            out.writeInt(point.x)
+            out.writeInt(point.y)
+            out.writeInt(point.pressure)
+        }
+    }
+
+    companion object {
+        fun read(input: Parcel): Sample {
+            val time = input.readLong()
+            val kind = checkNotNull(input.readString())
+            val x = input.readInt()
+            val y = input.readInt()
+            val label = checkNotNull(input.readString())
+            val count = input.readInt()
+            require(count in 0..10)
+            val points = List(count) {
+                Point(input.readInt(), checkNotNull(input.readString()), checkNotNull(input.readString()),
+                    input.readInt(), input.readInt(), input.readInt())
+            }
+            return Sample(time, kind, x, y, label, points)
+        }
+
+        fun parse(json: String): Sample {
+            val time = SystemClock.uptimeMillis()
+            val event = JSONObject(json)
+            val kind = event.getString("type")
+            if (kind == "release_input") return Sample(time, kind)
+            val data = event.getJSONObject("data")
+            fun down() = if (data.getBoolean("down")) 1 else 0
+            return when (kind) {
+                "pointer" -> Sample(time, kind, data.getInt("x"), data.getInt("y"))
+                "relative_pointer" -> Sample(time, kind, data.getInt("dx"), data.getInt("dy"))
+                "wheel" -> Sample(time, kind, data.getInt("delta_x"), data.getInt("delta_y"))
+                "button" -> Sample(time, kind, down(), label = data.getString("button"))
+                "key" -> Sample(time, kind, down(), data.getInt("usage"))
+                "text_commit" -> Sample(time, kind, label = data.getString("text"))
+                "touch_frame" -> {
+                    val contacts = data.getJSONArray("contacts")
+                    require(contacts.length() in 1..10)
+                    val gesture = data.getString("geometry_generation") + ":" + data.getString("gesture_id")
+                    Sample(time, kind, label = gesture, points = List(contacts.length()) {
+                        val p = contacts.getJSONObject(it)
+                        Point(p.getInt("pointer_id"), p.getString("phase"), p.getString("tool"),
+                            p.getInt("x"), p.getInt("y"), p.optInt("pressure", 65535))
+                    })
+                }
+                else -> error("Invalid input kind")
+            }
+        }
+    }
 }
 
 internal class ShizukuInputInjector private constructor(
@@ -152,7 +242,7 @@ internal class ShizukuInputInjector private constructor(
                 putParcelable("shizuku:user-service-arg-component", ComponentName(context, StreamInputService::class.java))
                 putString("shizuku:user-service-arg-process-name", "miocube_input")
                 putString("shizuku:user-service-arg-tag", "miocube.input.$id")
-                putInt("shizuku:user-service-arg-version-code", 1)
+                putInt("shizuku:user-service-arg-version-code", 2)
                 putBoolean("shizuku:user-service-arg-daemon", false)
             }
             val ready = CountDownLatch(1)
@@ -205,6 +295,8 @@ internal class ShizukuInputInjector private constructor(
         }
     }
 
+    fun live() = !closed.get() && server === Shizuku.server && server.isBinderAlive && helper.isBinderAlive
+
     fun authorizedNow() = !closed.get() && helper.isBinderAlive && Shizuku.permitted(server)
 
     private fun fail() {
@@ -214,7 +306,7 @@ internal class ShizukuInputInjector private constructor(
         }
     }
 
-    private fun post(action: () -> Unit): Boolean {
+    private fun post(batch: Batch? = null, action: () -> Unit): Boolean {
         if (closed.get()) return false
         if (queued.incrementAndGet() > 128) {
             fail()
@@ -224,6 +316,9 @@ internal class ShizukuInputInjector private constructor(
             queued.decrementAndGet()
             if (closed.get()) return@command
             try {
+                if (batch != null) synchronized(this) {
+                    if (tail === batch) tail = null
+                }
                 check(context.unlocked() && authorizedNow())
                 action()
             } catch (e: Exception) {
@@ -235,32 +330,53 @@ internal class ShizukuInputInjector private constructor(
 
     fun heartbeat() = post { check(helper.call(INPUT, HEARTBEAT) { writeLong(generation) } == 1) }
 
-    fun pauseInput() {
+    private class Batch(val bounds: Pair<Int, Int>, first: Sample) {
+        val samples = mutableListOf(first)
+    }
+    private var tail: Batch? = null
+
+    @Synchronized fun pauseInput() {
+        tail = null
         size = null
         post { check(helper.call(INPUT, RELEASE) { writeLong(generation) } == 1) }
     }
 
-    fun send(json: String): Boolean {
-        val received = SystemClock.uptimeMillis()
-        // A resize invalidates pending commands even on a 180-degree turn.
-        val bounds = size ?: return !closed.get()
-        val (w, h) = bounds
-        if (w <= 0 || h <= 0 || json.length > 8192) return false
-        return post {
-            if (size !== bounds) return@post
-            val event = JSONObject(json)
-            if (event.getString("type") == "text_commit") {
-                val text = event.getJSONObject("data").getString("text")
+    @Synchronized fun send(json: String): Boolean {
+        if (closed.get()) return false
+        val bounds = size ?: return true
+        if (json.length > 8192) return false
+        val sample = runCatching { Sample.parse(json) }.getOrElse { fail(); return false }
+        val barrier = sample.kind == "text_commit" || sample.kind == "release_input"
+        val batch = tail
+        if (!barrier && batch != null && batch.bounds === bounds) {
+            val list = batch.samples
+            if (sample.replaces(list.last())) {
+                list[list.lastIndex] = sample
+                return true
+            }
+            if (list.size < 8) {
+                list.add(sample)
+                return true
+            }
+        }
+        val next = Batch(bounds, sample)
+        tail = if (barrier) null else next
+        return post(next) {
+            if (size !== bounds || closed.get()) return@post
+            require(SystemClock.uptimeMillis() - next.samples.first().time in 0..1000L)
+            if (sample.kind == "text_commit") {
+                val text = sample.label
                 require(text.toByteArray().size in 1..1024 && !text.contains('\u0000'))
                 checkNotNull(context.getSystemService(ClipboardManager::class.java))
                     .setPrimaryClip(ClipData.newPlainText("MioCube", text))
             }
+            if (closed.get() || size !== bounds) return@post
             check(helper.call(INPUT, APPLY) {
                 writeLong(generation)
-                writeInt(w)
-                writeInt(h)
-                writeLong(received)
-                writeString(json)
+                writeInt(bounds.first)
+                writeInt(bounds.second)
+                writeInt(next.samples.size)
+                next.samples.forEach { it.write(this) }
             } == 1)
         }
     }
@@ -333,9 +449,15 @@ class StreamInputService(private val context: Context) : Binder() {
                         check(context.unlocked() && SystemClock.elapsedRealtime() - renewed <= 1000)
                         val w = data.readInt()
                         val h = data.readInt()
-                        val received = data.readLong()
-                        require(w in 1..32768 && h in 1..32768 && SystemClock.uptimeMillis() - received in 0..1000L)
-                        input.apply(JSONObject(checkNotNull(data.readString())), w, h, received)
+                        val count = data.readInt()
+                        require(w in 1..32768 && h in 1..32768 && count in 1..8)
+                        var previous = 0L
+                        repeat(count) {
+                            val sample = Sample.read(data)
+                            require(sample.time >= previous && SystemClock.uptimeMillis() - sample.time in 0..1000L)
+                            previous = sample.time
+                            input.apply(sample, w, h)
+                        }
                     }
                 }
             }
@@ -463,16 +585,14 @@ private class InputLedger {
         return value * ((extent - 1) / 65535f)
     }
 
-    private fun touch(data: JSONObject, w: Int, h: Int, now: Long) {
-        val snapshot = data.getJSONArray("contacts")
-        require(snapshot.length() in 1..10)
+    private fun touch(snapshot: List<Point>, w: Int, h: Int, now: Long) {
+        require(snapshot.size in 1..10)
         val points = mutableListOf<Contact>()
         var change = -1
         var phase = "move"
-        for (index in 0 until snapshot.length()) {
-            val point = snapshot.getJSONObject(index)
-            val id = point.getInt("pointer_id")
-            val state = point.getString("phase")
+        for ((index, point) in snapshot.withIndex()) {
+            val id = point.id
+            val state = point.phase
             if (state == "cancel") {
                 cancelTouch(now)
                 return
@@ -486,10 +606,10 @@ private class InputLedger {
                 phase = state
             }
             val local = old?.local ?: (0..9).first { free -> contacts.none { it.local == free } }
-            val tool = if (point.getString("tool") == "stylus") MotionEvent.TOOL_TYPE_STYLUS else MotionEvent.TOOL_TYPE_FINGER
+            val tool = if (point.tool == "stylus") MotionEvent.TOOL_TYPE_STYLUS else MotionEvent.TOOL_TYPE_FINGER
             require(old == null || old.tool == tool)
-            points += Contact(id, local, tool, pixel(point.getInt("x"), w), pixel(point.getInt("y"), h),
-                if (state == "up") 0f else point.optInt("pressure", 65535) / 65535f)
+            points += Contact(id, local, tool, pixel(point.x, w), pixel(point.y, h),
+                if (state == "up") 0f else point.pressure / 65535f)
         }
         require(points.size == contacts.size + (if (phase == "down") 1 else 0))
         val offset = change shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
@@ -511,33 +631,33 @@ private class InputLedger {
         contacts = emptyList()
     }
 
-    fun apply(event: JSONObject, w: Int, h: Int, now: Long) {
-        val type = event.getString("type")
+    fun apply(data: Sample, w: Int, h: Int) {
+        val type = data.kind
+        val now = data.time
         if (type == "release_input") return release()
-        val data = event.getJSONObject("data")
         when (type) {
             "pointer", "relative_pointer" -> {
                 if (type == "pointer") {
-                    x = pixel(data.getInt("x"), w)
-                    y = pixel(data.getInt("y"), h)
+                    x = pixel(data.x, w)
+                    y = pixel(data.y, h)
                 } else {
-                    x = (x + data.getInt("dx") / 65536f).coerceIn(0f, w - 1f)
-                    y = (y + data.getInt("dy") / 65536f).coerceIn(0f, h - 1f)
+                    x = (x + data.x / 65536f).coerceIn(0f, w - 1f)
+                    y = (y + data.y / 65536f).coerceIn(0f, h - 1f)
                 }
                 mouse(if (buttons == 0) MotionEvent.ACTION_HOVER_MOVE else MotionEvent.ACTION_MOVE, now)
             }
-            "button" -> button(when (data.getString("button")) {
+            "button" -> button(when (data.label) {
                 "left" -> MotionEvent.BUTTON_PRIMARY
                 "right" -> MotionEvent.BUTTON_SECONDARY
                 "middle" -> MotionEvent.BUTTON_TERTIARY
                 "x1" -> MotionEvent.BUTTON_BACK
                 "x2" -> MotionEvent.BUTTON_FORWARD
                 else -> error("Invalid button")
-            }, data.getBoolean("down"), now)
-            "wheel" -> mouse(MotionEvent.ACTION_SCROLL, now, h = data.getInt("delta_x") / 65536f,
-                v = data.getInt("delta_y") / 65536f)
-            "key" -> hid(data.getInt("usage"))?.let { key(it, data.getBoolean("down"), now) }
-            "touch_frame" -> touch(data, w, h, now)
+            }, data.x != 0, now)
+            "wheel" -> mouse(MotionEvent.ACTION_SCROLL, now, h = data.x / 65536f,
+                v = data.y / 65536f)
+            "key" -> hid(data.y)?.let { key(it, data.x != 0, now) }
+            "touch_frame" -> touch(data.points, w, h, now)
             "text_commit" -> {
                 key(KeyEvent.KEYCODE_PASTE, true, now)
                 key(KeyEvent.KEYCODE_PASTE, false, now)

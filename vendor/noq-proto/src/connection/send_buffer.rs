@@ -51,8 +51,13 @@ struct SendBufferData {
     offset: u64,
     /// Total size of [`Self::segments`] and [`Self::last_segment`]
     len: usize,
-    /// Buffered data segments
-    segments: VecDeque<Bytes>,
+    /// Sealed segments keyed by exclusive absolute end
+    segments: VecDeque<(u64, Bytes)>,
+    /// Index and absolute offset for the next sequential read. Index == len
+    /// designates the mutable tail, even when it is subsequently sealed.
+    cursor: (usize, u64),
+    #[cfg(any(test, feature = "bench"))]
+    visits: usize,
     /// Last segment, possibly empty
     last_segment: BytesMut,
 }
@@ -69,15 +74,25 @@ impl SendBufferData {
         self.offset..self.offset + self.len as u64
     }
 
+    fn seal_tail(&mut self, end: u64) {
+        if self.cursor == (self.segments.len(), end) {
+            self.cursor.0 += 1;
+        }
+        self.segments
+            .push_back((end, self.last_segment.split().freeze()));
+    }
+
     /// Append data to the end of the buffer
     fn append<'a>(&'a mut self, data: impl BytesOrSlice<'a>) {
+        let start = self.range().end;
         self.len += data.len();
         if data.len() > MAX_COMBINE {
             // use in place
             if !self.last_segment.is_empty() {
-                self.segments.push_back(self.last_segment.split().freeze());
+                self.seal_tail(start);
             }
-            self.segments.push_back(data.into_bytes());
+            self.segments
+                .push_back((self.range().end, data.into_bytes()));
         } else {
             // copy
             let rest = if self.last_segment.len() + data.len() > MAX_COMBINE
@@ -87,7 +102,7 @@ impl SendBufferData {
                 let capacity = MAX_COMBINE.saturating_sub(self.last_segment.len());
                 let (curr, rest) = data.as_ref().split_at(capacity);
                 self.last_segment.put_slice(curr);
-                self.segments.push_back(self.last_segment.split().freeze());
+                self.seal_tail(start + capacity as u64);
                 rest
             } else {
                 data.as_ref()
@@ -106,13 +121,14 @@ impl SendBufferData {
         self.offset += n as u64;
         while n > 0 {
             // segments is empty, which leaves only last_segment
-            let Some(front) = self.segments.front_mut() else {
+            let Some((_, front)) = self.segments.front_mut() else {
                 break;
             };
             if front.len() <= n {
                 // Remove the whole front segment
                 n -= front.len();
                 self.segments.pop_front();
+                self.cursor.0 = self.cursor.0.saturating_sub(1);
             } else {
                 // Advance within the front segment
                 front.advance(n);
@@ -121,6 +137,7 @@ impl SendBufferData {
         }
         // the rest has to be in the last segment
         self.last_segment.advance(n);
+        self.cursor.1 = self.cursor.1.max(self.offset);
         // shrink segments if we have a lot of unused capacity
         if self.segments.len() * 4 < self.segments.capacity() {
             self.segments.shrink_to_fit();
@@ -130,10 +147,11 @@ impl SendBufferData {
     /// Iterator over all segments in order
     ///
     /// Concatenates `segments` and `last_segment` so they can be handled uniformly
+    #[cfg(any(test, feature = "bench"))]
     fn segments_iter(&self) -> impl Iterator<Item = &[u8]> {
         self.segments
             .iter()
-            .map(|x| x.as_ref())
+            .map(|(_, x)| x.as_ref())
             .chain(core::iter::once(self.last_segment.as_ref()))
     }
 
@@ -165,31 +183,41 @@ impl SendBufferData {
         unreachable!("impossible if segments and range are consistent");
     }
 
-    fn get_into(&self, offsets: Range<u64>, buf: &mut impl BufMut) {
+    fn get_into(&mut self, offsets: Range<u64>, buf: &mut impl BufMut) {
         assert!(
             offsets.start >= self.range().start && offsets.end <= self.range().end,
             "Requested range is outside of buffered data"
         );
-        // translate to segment-relative offsets and usize
-        let offsets = Range {
-            start: (offsets.start - self.offset) as usize,
-            end: (offsets.end - self.offset) as usize,
+        let mut pos = offsets.start;
+        let mut index = if self.cursor.1 == pos {
+            self.cursor.0
+        } else {
+            self.segments.partition_point(|(end, _)| {
+                #[cfg(any(test, feature = "bench"))]
+                {
+                    self.visits += 1;
+                }
+                *end <= pos
+            })
         };
-        let mut segment_offset = 0;
-        for segment in self.segments_iter() {
-            // intersect segment range with requested range
-            let start = segment_offset.max(offsets.start);
-            let end = (segment_offset + segment.len()).min(offsets.end);
-            if start < end {
-                // slice range intersects with requested range
-                buf.put_slice(&segment[start - segment_offset..end - segment_offset]);
+        while pos < offsets.end {
+            #[cfg(any(test, feature = "bench"))]
+            {
+                self.visits += 1;
             }
-            segment_offset += segment.len();
-            if segment_offset >= offsets.end {
-                // we are beyond the requested range
-                break;
+            let (end, bytes): (u64, &[u8]) = match self.segments.get(index) {
+                Some((end, bytes)) => (*end, bytes),
+                None => (self.range().end, &self.last_segment),
+            };
+            let base = end - bytes.len() as u64;
+            let next = end.min(offsets.end);
+            buf.put_slice(&bytes[(pos - base) as usize..(next - base) as usize]);
+            if next == end && index < self.segments.len() {
+                index += 1;
             }
+            pos = next;
         }
+        self.cursor = (index, pos);
     }
 
     #[cfg(test)]
@@ -219,9 +247,8 @@ impl SendBuffer {
         *self = Self {
             data: SendBufferData {
                 offset,
-                len: 0,
-                segments: VecDeque::new(),
-                last_segment: BytesMut::new(),
+                cursor: (0, offset),
+                ..Default::default()
             },
             unsent: offset,
             acks: ArrayRangeSet::new(),
@@ -319,7 +346,7 @@ impl SendBuffer {
         self.data.get(offsets)
     }
 
-    pub(super) fn get_into(&self, offsets: Range<u64>, buf: &mut impl BufMut) {
+    pub(super) fn get_into(&mut self, offsets: Range<u64>, buf: &mut impl BufMut) {
         self.data.get_into(offsets, buf)
     }
 
@@ -343,7 +370,7 @@ impl SendBuffer {
     }
 
     /// Offset up to which all data has been acknowledged
-    fn fully_acked_offset(&self) -> u64 {
+    pub(super) fn fully_acked_offset(&self) -> u64 {
         self.data.range().start
     }
 
@@ -374,6 +401,44 @@ impl SendBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_cursor_survives_ack_gaps_partial_truncation_and_tail_flush() {
+        let mut buf = SendBuffer::new();
+        let size = MAX_COMBINE as u64;
+        let mut out = Vec::new();
+        for i in 0..1024 {
+            buf.write(Bytes::from(alloc::vec![i as u8; MAX_COMBINE]));
+        }
+        assert_eq!(buf.poll_transmit(buf.offset() as usize).0, 0..1024 * size);
+        for i in 0..1024 {
+            out.clear();
+            buf.get_into(i * size..(i + 1) * size, &mut out);
+            assert_eq!(out, [i as u8; MAX_COMBINE]);
+        }
+        assert_eq!(buf.data.visits, 1024);
+        buf.ack(size..2 * size + 7);
+        assert_eq!(buf.fully_acked_offset(), 0);
+        buf.ack(0..size);
+        assert_eq!(buf.fully_acked_offset(), 2 * size + 7);
+        out.clear();
+        buf.get_into(3 * size - 2..3 * size + 2, &mut out);
+        assert_eq!(out, [2, 2, 3, 3]);
+        assert!(buf.data.visits <= 1024 + 11 + 2);
+        buf.ack(2 * size..3 * size + 1);
+        buf.get_into(3 * size + 2..3 * size + 3, &mut out);
+        assert_eq!(out.last(), Some(&3));
+        let end = buf.offset();
+        buf.get_into(end - 1..end, &mut out);
+        buf.write(Bytes::from_static(b"tail"));
+        out.clear();
+        buf.get_into(end..end + 4, &mut out);
+        assert_eq!(out, b"tail");
+        buf.clear();
+        buf.write(Bytes::from_static(b"x"));
+        buf.get_into(end + 4..end + 5, &mut out);
+        assert_eq!(out, b"tailx");
+    }
 
     #[test]
     fn fragment_with_length() {
@@ -594,7 +659,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Requested range is outside of buffered data")]
     fn send_buffer_get_into_out_of_range() {
-        let data = SendBufferData::default();
+        let mut data = SendBufferData::default();
         let mut buf = Vec::new();
         data.get_into(0..1, &mut buf);
     }
@@ -744,9 +809,27 @@ pub mod send_buffer_benches {
         let mut tgt = Vec::with_capacity(PACKET_SIZE as usize);
         group.bench_function("get_into", |b| {
             b.iter(|| {
-                // Get from end (very slow - scans through all 1000 segments)
                 tgt.clear();
                 buf.get_into(BYTES - PACKET_SIZE..BYTES, core::hint::black_box(&mut tgt));
+            });
+        });
+        let mut flight = SendBuffer::new();
+        let size = super::MAX_COMBINE;
+        for _ in 0..1024 {
+            flight.write(Bytes::from(vec![0; size]));
+        }
+        group.bench_function("retained_flight", |b| {
+            b.iter(|| {
+                // Each sample begins a new sequential flight, not a seek
+                // back from the end of the preceding sample.
+                flight.data.cursor = (0, 0);
+                flight.data.visits = 0;
+                for start in (0..1024 * size).step_by(size) {
+                    tgt.clear();
+                    flight.get_into(start as u64..(start + size) as u64, &mut tgt);
+                    core::hint::black_box(&tgt);
+                }
+                assert_eq!(flight.data.visits, 1024);
             });
         });
     }

@@ -170,6 +170,32 @@ def frozen_cli(test, script, output, *args, failure="", error=None, preflight_er
     return report
 
 
+class RecoveryWorkerDeliveryTests(unittest.TestCase):
+    def test_worker_is_frozen_and_packaged_beside_host(self):
+        root = Path(self.enterContext(TemporaryDirectory(dir=ROOT / "scripts")))
+        self.enterContext(patch.object(builder, "ROOT", root))
+        self.enterContext(patch.object(builder, "input_paths", return_value=set()))
+        web = builder.NSH / "web"
+        worker = web / "miocube_recovery_worker.js"
+        shutil.copytree(ROOT / web, root / web)
+        write(root / web / "miocube_web_host.js",
+              b"new Worker(new URL('./miocube_recovery_worker.js', import.meta.url), {type:'module'});")
+        self.assertIn(worker.as_posix(), builder.web_inputs())
+        write(root / worker, b"import init from './pkg/miocube_browser.js';\n")
+        ui, sdk, player = root / "ui", root / "sdk", root / "player.js"
+        generate(ui, builder.UI_STEM)
+        generate(sdk, builder.WASM_STEM)
+        write(ui / "miocube_ui.js", b"function __wbg_get_imports() {}\nfunction __wbg_finalize_init() {}")
+        write(player, b"export function createPlayer() {}")
+        stamp = dict(bindgen=f"wasm-bindgen {builder.WASM_BINDGEN_VERSION}", profile="release",
+                     features=list(builder.DELIVERY_FEATURES), **builder.package_checksums(sdk))
+        site = root / "web-app"
+        release = builder.assemble_web_app(site, ui, player, sdk, stamp, "release")
+        self.assertEqual((site / worker.name).read_bytes(), (root / worker).read_bytes())
+        self.assertIn(worker.name, release["artifacts"])
+        self.assertEqual(release["mime"][worker.name], "text/javascript")
+
+
 class BrowserDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
@@ -207,8 +233,11 @@ class BrowserDeliveryTests(unittest.TestCase):
         files.pop("release.json")
         self.assertEqual(files, release["artifacts"])
         self.assertEqual(package_digest(files), release["version"])
-        self.assertEqual(set(files), {"index.html", "manifest.webmanifest", "miocube_web_host.js", "nsh.js",
-                                      *inventory(ui), *("pkg/" + name for name in stamp["artifacts"])})
+        expected = {"index.html", "manifest.webmanifest", "miocube_web_host.js", "nsh.js",
+                    *inventory(ui), *("pkg/" + name for name in stamp["artifacts"])}
+        if (self.root / source / "miocube_recovery_worker.js").is_file():
+            expected.add("miocube_recovery_worker.js")
+        self.assertEqual(set(files), expected)
         self.assertEqual(inventory(site / "pkg"), stamp["artifacts"])
         self.assertEqual(release["sdkSHA256"], stamp["packageSHA256"])
         self.assertEqual(release["mime"]["manifest.webmanifest"], "application/manifest+json")

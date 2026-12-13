@@ -4,7 +4,7 @@ use crate::applied_history::OriginalIndex;
 use crate::management_auth::{ManagementRecord, VerifiedOriginal};
 use crate::replica_snapshot::{
     ExchangeScope, MAX_BYTES, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds,
-    receive_snapshot,
+    receive_snapshot, receive_snapshot_resuming,
 };
 use iroh::endpoint::ControlExchange;
 
@@ -33,6 +33,25 @@ impl ReplicaStore for BrowserReplicaStore<'_> {
             return Ok(None);
         };
         applied_original(&self.auth, id, record).map(Some)
+    }
+
+    async fn applied_page(&self, ids: &[Hash]) -> Result<Vec<Option<ManagementRecord>>, JsValue> {
+        let mut bytes = 0usize;
+        let mut page = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some(record) = self.known.records.get(&id) else {
+                page.push(None);
+                continue;
+            };
+            bytes = bytes
+                .saturating_add(record.0.len())
+                .saturating_add(record.1.as_ref().map_or(0, Vec::len));
+            if bytes > MAX_BYTES {
+                return Err(rejected());
+            }
+            page.push(Some(applied_original(&self.auth, id, record)?));
+        }
+        Ok(page)
     }
 
     async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), JsValue> {
@@ -103,6 +122,18 @@ impl BrowserNetwork {
         Ok(self.gate.service_snapshot()?.control_state()?.to_string())
     }
     pub async fn sync_replica(&mut self, target: String) -> Result<String, JsValue> {
+        self.sync_replica_mode(target, false).await
+    }
+}
+
+impl BrowserNetwork {
+    /// Set resume only from an authenticated peer capability, never after a
+    /// timeout or merely because the local store contains applied records.
+    pub(super) async fn sync_replica_mode(
+        &mut self,
+        target: String,
+        resume: bool,
+    ) -> Result<String, JsValue> {
         let started = n0_future::time::Instant::now();
         let deadline = started + self.caller_budget;
         self.last_replica = None;
@@ -128,7 +159,7 @@ impl BrowserNetwork {
         let before = self.replica_session(&connection);
         let mut progress = ReplicaProgress::default();
         let result = self
-            .receive_replica(&connection, deadline, &mut progress)
+            .receive_replica(&connection, deadline, &mut progress, resume)
             .await;
         self.last_replica = Some(
             serde_json::json!({"before":before,"after":self.replica_session(&connection),
@@ -142,6 +173,10 @@ impl BrowserNetwork {
         connection.close(0u32.into(), b"replica completed");
         result
     }
+}
+
+#[wasm_bindgen]
+impl BrowserNetwork {
     /// The most recent actual original-M exchange, observed before close. No
     /// exporter, credentials or stored node material are exposed here.
     pub fn replica_diagnostics(&self) -> String {
@@ -242,6 +277,7 @@ impl BrowserNetwork {
         connection: &Connection,
         deadline: n0_future::time::Instant,
         progress: &mut ReplicaProgress,
+        resume: bool,
     ) -> Result<String, JsValue> {
         let result = n0_future::time::timeout(
             deadline.saturating_duration_since(n0_future::time::Instant::now()),
@@ -266,13 +302,18 @@ impl BrowserNetwork {
                     auth: self.saved.management_view()?.ok_or_else(rejected)?,
                     node: self,
                 };
-                let outcome = receive_snapshot(&exchange, &mut store, scope, progress)
-                    .await
-                    .map_err(|fault| match fault {
-                        ReplicaFault::Exchange(cause) => replica_exchange_error(cause),
-                        ReplicaFault::Invalid(cause) => error(cause),
-                        ReplicaFault::Store(cause) => cause,
-                    })?;
+                let outcome = if resume {
+                    let applied = store.auth.clone();
+                    receive_snapshot_resuming(&exchange, &mut store, scope, progress, &applied)
+                        .await
+                } else {
+                    receive_snapshot(&exchange, &mut store, scope, progress).await
+                }
+                .map_err(|fault| match fault {
+                    ReplicaFault::Exchange(cause) => replica_exchange_error(cause),
+                    ReplicaFault::Invalid(cause) => error(cause),
+                    ReplicaFault::Store(cause) => cause,
+                })?;
                 let names = |ids: &[Hash]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
                 Ok(serde_json::json!({
                     "source": outcome.source.to_string(),

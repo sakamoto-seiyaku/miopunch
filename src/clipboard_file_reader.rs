@@ -25,8 +25,11 @@ pub struct ClipboardFileReader {
     window_bytes: usize,
     /// Contiguous received chunks covering `[window_start .. window_start + window_bytes]`.
     window: VecDeque<Bytes>,
-    /// Lazily created temporary spool file; stays `None` unless a real backward seek
-    /// lands before `window_start` and triggers `prepare_rewind`.
+    /// Only a real backward Seek can opt a read into temporary storage.
+    rewound: bool,
+    /// Stage a skipped prefix without replacing the live window until verified EOF.
+    staged: Option<SpoolFile>,
+    /// Authoritative backing after an out-of-window rewind.
     spool: Option<SpoolFile>,
     /// Once an append fails, the current upstream stream has consumed a chunk
     /// we cannot serve. Do not reinterpret its remaining bytes as a fresh stream.
@@ -48,6 +51,8 @@ impl ClipboardFileReader {
             window_start: 0,
             window_bytes: 0,
             window: VecDeque::new(),
+            rewound: false,
+            staged: None,
             spool: None,
             spool_error: None,
         }
@@ -67,7 +72,7 @@ impl ClipboardFileReader {
 
     #[cfg(test)]
     fn has_spool(&self) -> bool {
-        self.spool.is_some()
+        self.spool.is_some() || self.staged.is_some()
     }
 
     fn needs_rewind(&self) -> bool {
@@ -81,8 +86,34 @@ impl ClipboardFileReader {
             SeekFrom::End(delta) => self.size.checked_add_signed(delta),
         }
         .ok_or(io::ErrorKind::InvalidInput)?;
-        self.position = target;
+        if target != self.position {
+            self.rewound = target < self.position;
+            self.position = target;
+        }
         Ok(self.position)
+    }
+
+    /// Called only on a real body read. A length probe or ordinary sequential
+    /// paste never creates a file. If staging is unavailable, keep streaming.
+    pub(crate) fn retain_skipped_prefix(&mut self, create: impl FnOnce() -> io::Result<SpoolFile>) {
+        if !self.rewound
+            || self.position <= self.received
+            || self.position < self.window_limit as u64
+            || self.position >= self.size
+            || self.window_start != 0
+            || self.size > crate::spool_file::MAX_SPOOL_BYTES
+            || self.spool.is_some()
+            || self.staged.is_some()
+        {
+            return;
+        }
+        let Ok(mut staged) = create() else { return };
+        for chunk in &self.window {
+            if staged.append(chunk).is_err() {
+                return;
+            }
+        }
+        self.staged = Some(staged);
     }
 
     fn prepare_rewind(&mut self, mut spool: SpoolFile) -> io::Result<()> {
@@ -98,7 +129,9 @@ impl ClipboardFileReader {
         self.window_start = 0;
         self.received = 0;
         self.verified = false;
+        self.rewound = false;
         self.spool_error = None;
+        drop(self.staged.take());
         drop(self.spool.take());
     }
 
@@ -118,9 +151,17 @@ impl ClipboardFileReader {
             return Err(io::Error::new(kind, "clipboard spool write failed"));
         }
         if self.needs_rewind() {
-            let (restarted, spool) = replay()?;
-            self.prepare_rewind(spool)?;
-            *source = restarted;
+            if self.verified && self.staged.is_some() {
+                self.spool = self.staged.take();
+                self.window.clear();
+                self.window_bytes = 0;
+                self.window_start = 0;
+            } else {
+                drop(self.staged.take());
+                let (restarted, spool) = replay()?;
+                self.prepare_rewind(spool)?;
+                *source = restarted;
+            }
         }
         let mut want = (self.size - self.position).min(output.len() as u64) as usize;
         if self.spool.is_none() {
@@ -144,6 +185,11 @@ impl ClipboardFileReader {
                             return Err(error);
                         }
                     } else {
+                        if let Some(staged) = &mut self.staged
+                            && staged.append(&chunk).is_err()
+                        {
+                            self.staged = None;
+                        }
                         self.window_bytes += chunk.len();
                         self.window.push_back(Bytes::from(chunk));
                         self.evict_consumed_window();
@@ -311,6 +357,44 @@ mod tests {
 
         assert_eq!(out, data);
         assert!(reader.verified());
+        assert!(!reader.has_spool());
+    }
+
+    #[test]
+    fn tail_first_rewind_reuses_one_verified_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reader = ClipboardFileReader::with_window(12, 4);
+        reader.retain_skipped_prefix(|| panic!("sequential read"));
+        reader.seek(SeekFrom::Start(10)).unwrap();
+        reader.retain_skipped_prefix(|| panic!("forward-only seek"));
+        reader.seek(SeekFrom::End(0)).unwrap();
+        reader.retain_skipped_prefix(|| panic!("length probe"));
+        reader.seek(SeekFrom::End(-2)).unwrap();
+        reader.retain_skipped_prefix(|| SpoolFile::create_in(dir.path()));
+        let mut chunks = b"abcdefghijkl".chunks(3);
+        let mut tail = [0; 2];
+        reader
+            .read(
+                &mut tail,
+                &mut (),
+                || panic!("unexpected replay"),
+                |_| Ok(chunks.next().map(|bytes| bytes.to_vec())),
+            )
+            .unwrap();
+        assert_eq!(&tail, b"kl");
+        assert!(reader.verified());
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = [0; 12];
+        reader
+            .read(
+                &mut all,
+                &mut (),
+                || panic!("verified prefix replayed"),
+                |_| panic!("second upstream read"),
+            )
+            .unwrap();
+        assert_eq!(&all, b"abcdefghijkl");
+        reader.discard();
         assert!(!reader.has_spool());
     }
 

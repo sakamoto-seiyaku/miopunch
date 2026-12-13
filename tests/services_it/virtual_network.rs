@@ -7,7 +7,7 @@ use miocube_core::virtual_network::{
     fragment::{ReassemblyError, ReassemblyTable, encode_datagrams},
     ip_pool::{Ipv4Cidr, Ipv6Cidr, VirtualNetworkPool, encode_via6},
     packet::{
-        IpVersion, TCP_ACK, TCP_FIN, TCP_SYN, VN_MTU, VnProto, ipv4_header_checksum,
+        IpVersion, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, VN_MTU, VnProto, ipv4_header_checksum,
         parse_unicast_l3_packet, transport_checksum_v4, transport_checksum_v6,
     },
 };
@@ -173,6 +173,13 @@ async fn with_owned_nodes(
                 assert_eq!(active["stage"], "GuestActive");
                 assert!(active["scope"]["expires"].as_u64().unwrap() > service_policy::now());
             }
+        }
+        #[cfg(windows)]
+        {
+            a.set_virtual_network_service_mode(true);
+            peer.as_ref()
+                .unwrap()
+                .set_virtual_network_service_mode(true);
         }
         test(&mut owner, &mut peer, dir.path()).await;
     }))
@@ -919,9 +926,9 @@ async fn desktop_preempts_pending_vn_without_replay_on_the_member_connection() {
         }
         .encode();
 
-        // A whole frame, then the first of four fragments. A missing fragment
-        // alone prevents delivery, so also count individual QUIC admissions.
-        for (old_payload, remaining) in [(300, 0), (1252, 3)] {
+        // Losing the first fragment must discard the whole unsent suffix.
+        // Count QUIC admissions, since reassembly alone would hide tail sends.
+        for old_payload in [300, 1252] {
             let sent = a.observe_test_vn_send(peer, 340).unwrap();
             let stats = a
                 .test_vn_preemption(peer, vec![input.to_vec(), pointer.to_vec()])
@@ -945,7 +952,7 @@ async fn desktop_preempts_pending_vn_without_replay_on_the_member_connection() {
                 ping_connection(a, b)
             );
             assert_eq!(during, connection);
-            assert_eq!(sent(), remaining);
+            assert_eq!(sent(), 0);
             let drained = stats();
             assert_eq!(drained.normal_queued_bytes, 0);
             assert_eq!(
@@ -960,7 +967,7 @@ async fn desktop_preempts_pending_vn_without_replay_on_the_member_connection() {
             let fresh = packet(&[0xbb; 1252]);
             deliver(&mesh.a_tun, &mesh.b_tun, &fresh).await;
             no_packet(&mesh.b_tun, "preempted VN packet replayed").await;
-            assert_eq!(sent(), remaining + 4);
+            assert_eq!(sent(), 4);
             let after = stats();
             assert_eq!(
                 (after.normal_queued_packets, after.normal_queued_bytes),
@@ -1273,6 +1280,41 @@ fn tcp4(
     ipv4(src, dst, 6, &segment)
 }
 
+#[test]
+fn reordered_download_gap_accepts_old_ack_but_not_future_ack_across_wrap() {
+    use miocube_core::virtual_network::acl_conntrack::L3Flow;
+    let src = SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 7), 41000);
+    let dst = SocketAddrV4::new(LAN, 443);
+    let now = Instant::now();
+    let m = u32::MAX - 49;
+    let b = u32::MAX - 599;
+    let syn = tcp4(src, dst, m - 1, 0, TCP_SYN, &[]);
+    let start = L3Flow::start(&parse_unicast_l3_packet(&syn).unwrap(), &syn, now).unwrap();
+    let observe = |flow: L3Flow, raw: Vec<u8>, returning, at| {
+        flow.observe(&parse_unicast_l3_packet(&raw).unwrap(), &raw, returning, at)
+    };
+    let syn_ack = tcp4(dst, src, b - 1, m, TCP_SYN | TCP_ACK, &[]);
+    let flow = observe(start, syn_ack, true, now).unwrap();
+    let flow = observe(flow, tcp4(src, dst, m, b, TCP_ACK, &[]), false, now).unwrap();
+    let flow = observe(flow, tcp4(src, dst, m, b, TCP_ACK, &[7; 100]), false, now).unwrap();
+    let first = |ack| tcp4(dst, src, b, ack, TCP_ACK, &[1; 1200]);
+    let second = tcp4(
+        dst,
+        src,
+        b.wrapping_add(1200),
+        m.wrapping_add(100),
+        TCP_ACK,
+        &[2; 1200],
+    );
+    let in_order = observe(flow, first(m), true, now).unwrap();
+    assert!(observe(in_order, second.clone(), true, now).is_some());
+    let gap = observe(flow, second, true, now).unwrap();
+    let later = now + Duration::from_secs(1);
+    assert!(observe(gap, first(m.wrapping_add(101)), true, later).is_none());
+    let filled = observe(gap, first(m), true, later).unwrap();
+    assert_eq!(filled.deadline(), gap.deadline());
+}
+
 impl<'a> TunTcp<'a> {
     async fn connect(
         tun: &'a InMemoryTunController,
@@ -1386,7 +1428,7 @@ impl<'a> TunTcp<'a> {
         assert!(reply.data.is_empty());
     }
 
-    async fn finish(mut self, lan: &mut TcpStream) {
+    async fn finish(mut self, lan: &mut TcpStream, before_ack: impl FnOnce()) {
         self.send(TCP_FIN | TCP_ACK, &[]);
         self.seq = self.seq.wrapping_add(1);
         let ack = self.receive().await;
@@ -1404,8 +1446,66 @@ impl<'a> TunTcp<'a> {
             (TCP_FIN | TCP_ACK, self.seq, self.ack)
         );
         self.ack = self.ack.wrapping_add(1);
+        before_ack();
         self.send(TCP_ACK, &[]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_final_ack_and_upload_abort_release_the_provider_socket() {
+    with_nodes(Admission::Member, async |a, b| {
+        let mesh = Mesh::start(a, b, true).await;
+        let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        mesh.l3_allow().await;
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+        flow.echo(&mut lan, b"before FIN").await;
+        let mut stats = None;
+        flow.finish(&mut lan, || {
+            // The final ACK commits at the consumer, then loses its send turn.
+            let pressure = a
+                .test_vn_preemption(b.address().id, vec![b"DI".to_vec()])
+                .unwrap();
+            stats = Some((pressure().normal_dropped_for_priority, pressure));
+        })
+        .await;
+        let (before, pressure) = stats.unwrap();
+        within(PACKET, "replacement ACK reaches the provider", async {
+            while pressure().normal_dropped_for_priority == before
+                || b.virtual_network_status().await.active_snat_flows != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(pressure().normal_dropped_for_priority, before + 1);
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
+        no_packet(&mesh.a_tun, "duplicate provider FIN").await;
+
+        let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+        flow.send(TCP_ACK | TCP_PSH, b"upload");
+        flow.seq = flow.seq.wrapping_add(6);
+        flow.send(TCP_RST | TCP_ACK, &[]);
+        let mut data = [0; 6];
+        within(
+            PACKET,
+            "upload at silent LAN socket",
+            lan.read_exact(&mut data),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&data, b"upload");
+        expect_lan_closed(&mut lan).await;
+        within(TEARDOWN, "release after reset", async {
+            while b.virtual_network_status().await.active_snat_flows != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1471,7 +1571,7 @@ async fn l3_subnet_three_gates_scoped_snat_4via6_and_roaming_overlap() {
 
         let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &tcp).await;
         flow.echo(&mut lan, b"hello-l3").await;
-        flow.finish(&mut lan).await;
+        flow.finish(&mut lan, || {}).await;
 
         // set_physical_subnets emits the driver's roaming notification itself.
         mesh.a_tun
@@ -1556,6 +1656,194 @@ async fn expect_lan_closed(lan: &mut TcpStream) {
         Err(error) if is_tcp_close(&error) => {}
         other => panic!("LAN socket remained usable: {other:?}"),
     }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn standalone_rejects_enable_before_persistence_and_retires_a_live_exit() {
+    with_nodes(Admission::Member, async |a, b| {
+        b.test_require_vn_service();
+        b.set_virtual_network_service_mode(false);
+        let host = install_tun(b, true).await;
+        b.test_fail_next_local_policy_replace().await;
+        let error = b.set_virtual_network_enabled(true).await.unwrap_err();
+        assert!(error.to_string().contains("service mode"), "{error}");
+        assert!(!b.virtual_network_status().await.enabled);
+
+        b.set_virtual_network_service_mode(true);
+        // The rejected attempt must not have reached local replacement.
+        let error = b.set_virtual_network_enabled(true).await.unwrap_err();
+        assert_eq!(error.to_string(), "policy replacement interrupted");
+        let mesh = Mesh::start_with_tuns(a, b, install_tun(a, false).await, host).await;
+        let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.l3_allow().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (mut flow, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &listener).await;
+        flow.echo(&mut lan, b"service").await;
+        let connection = ping_connection(a, b).await;
+
+        b.set_virtual_network_service_mode(false);
+        let status = b.virtual_network_status().await;
+        assert!(status.enabled && !status.supported && !status.running);
+        assert_eq!(status.active_snat_flows, 0);
+        assert!(!status.routes[0].offers[0].provider_online);
+        expect_lan_closed(&mut lan).await;
+        within(READY, "exit withdrawal on the live control stream", async {
+            while a.virtual_network_status().await.routes[0]
+                .active_provider
+                .is_some()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(ping_connection(a, b).await, connection);
+    })
+    .await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn subnet_rekey_suspends_surviving_tuples_until_confirmation_but_withdrawal_retires_them() {
+    with_nodes(Admission::Member, async |a, b| {
+        let (tun, pending) = install_write_gated_tun(a).await;
+        let mesh = Mesh::start_with_tuns(a, b, tun, install_tun(b, true).await).await;
+        let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.l3_allow().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        let connection = ping_connection(a, b).await;
+        let kept = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let denied = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (mut tcp, mut lan) = TunTcp::connect(&mesh.a_tun, vip.v4, &kept).await;
+        tcp.echo(&mut lan, b"keep").await;
+        tcp.keepalive(&[]).await;
+        let (mut other, mut closed) = TunTcp::connect(&mesh.a_tun, vip.v4, &denied).await;
+        other.echo(&mut closed, b"deny").await;
+
+        let udp = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        let ports = (24_053, udp.local_addr().unwrap().port());
+        let send = |payload: &[u8]| {
+            mesh.a_tun
+                .inject_outbound(udp4(vip.v4, LAN, ports, payload))
+                .unwrap()
+        };
+        let request = async |payload: &[u8]| {
+            send(payload);
+            let mut buf = [0; 128];
+            let (n, source) = within(PACKET, "original UDP socket", udp.recv_from(&mut buf))
+                .await
+                .unwrap();
+            assert_eq!(&buf[..n], payload);
+            source
+        };
+        a.advance_test_l3_time(Duration::ZERO);
+        let source = request(b"before edit").await;
+        pending.armed.store(true, Ordering::Release);
+        udp.send_to(b"queued old return", source).await.unwrap();
+        within(
+            PACKET,
+            "old return blocked at TUN write",
+            pending.reached.notified(),
+        )
+        .await;
+
+        let mut acl = [VirtualNetworkProto::Tcp, VirtualNetworkProto::Udp]
+            .into_iter()
+            .map(|proto| SubnetRuleDto {
+                selector: selector(Some(proto)),
+                sub_prefix: Some(LAN_PREFIX.into()),
+                ..l3_rule(mesh.b_id, mesh.a_id, ROUTE)
+            })
+            .collect::<Vec<_>>();
+        let port = denied.local_addr().unwrap().port();
+        acl.push(SubnetRuleDto {
+            selector: VirtualNetworkSelectorDto {
+                proto: Some(VirtualNetworkProto::Tcp),
+                port_start: Some(port),
+                port_end: Some(port),
+            },
+            effect: VirtualNetworkRuleEffect::Deny,
+            sub_prefix: Some(LAN_PREFIX.into()),
+            ..l3_rule(mesh.b_id, mesh.a_id, ROUTE)
+        });
+        for additive in [false, true] {
+            if additive {
+                acl.push(SubnetRuleDto {
+                    selector: selector(Some(VirtualNetworkProto::Icmp)),
+                    sub_prefix: Some(LAN_PREFIX.into()),
+                    ..l3_rule(mesh.b_id, mesh.a_id, ROUTE)
+                });
+            }
+            b.test_hold_vn_confirmations(true);
+            b.set_subnet_acl(mesh.b_id, acl.clone()).await.unwrap();
+            if !additive {
+                expect_lan_closed(&mut closed).await;
+            }
+            mesh.sync_provider_policy().await;
+            let status = a.virtual_network_status().await;
+            assert_eq!(status.active_conntrack_flows, 2);
+            assert_eq!(b.virtual_network_status().await.active_snat_flows, 2);
+            let route = status
+                .routes
+                .into_iter()
+                .find(|r| r.route_id == ROUTE)
+                .unwrap();
+            assert!(route.installed && route.active_provider.is_none());
+            if !additive {
+                pending.release.notify_one();
+            }
+            tcp.send(TCP_ACK | TCP_PSH, b"paused");
+            send(b"paused");
+            udp.send_to(b"unconfirmed return", source).await.unwrap();
+            tokio::join!(no_lan_udp(&udp, &mesh.a_tun, "suspended grant"), async {
+                assert!(timeout(QUIET, lan.read(&mut [0])).await.is_err());
+            });
+            b.test_hold_vn_confirmations(false);
+            mesh.await_provider(route).await;
+            tcp.echo(&mut lan, b"same stream").await;
+            tcp.keepalive(&[]).await;
+            assert_eq!(request(b"same tuple").await, source);
+            udp.send_to(b"new return", source).await.unwrap();
+            let reply = receive(&mesh.a_tun).await;
+            check_udp(
+                check_ipv4_reply(&reply, LAN, vip.v4, UDP),
+                ports.1,
+                ports.0,
+                b"new return",
+            );
+        }
+        // Pausing a grant must not refresh its tuples. Keep the provider
+        // lease healthy while only the consumer clock crosses UDP expiry.
+        a.advance_test_l3_time(Duration::from_secs(59));
+        b.test_hold_vn_confirmations(true);
+        within(READY, "confirmation pause before withdrawal", async {
+            while a.virtual_network_status().await.routes[0]
+                .active_provider
+                .is_some()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 2);
+        send(b"must not extend UDP");
+        udp.send_to(b"late return", source).await.unwrap();
+        no_lan_udp(&udp, &mesh.a_tun, "paused before expiry").await;
+        a.advance_test_l3_time(Duration::from_secs(1));
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 1);
+        b.withdraw_virtual_network_route(ROUTE.into())
+            .await
+            .unwrap();
+        expect_lan_closed(&mut lan).await;
+        expect_udp_released(source).await;
+        mesh.sync_provider_policy().await;
+        assert_eq!(a.virtual_network_status().await.active_conntrack_flows, 0);
+        assert_eq!(ping_connection(a, b).await, connection);
+    })
+    .await;
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1855,6 +2143,7 @@ async fn instant_revocation_tears_down_l1_and_l3_without_closing_shared_quic() {
 
 #[derive(Default)]
 struct PendingWrite {
+    pause_apply: AtomicBool,
     armed: AtomicBool,
     reached: Notify,
     release: Notify,
@@ -1910,7 +2199,13 @@ impl TunDriver for WriteGatedTun {
     }
 
     fn apply_config(&self, desired: TunDesired) -> BoxFuture<'_, io::Result<TunApplied>> {
-        self.tun.apply_config(desired)
+        Box::pin(async move {
+            if self.pending.pause_apply.swap(false, Ordering::AcqRel) {
+                self.pending.reached.notify_one();
+                self.pending.release.notified().await;
+            }
+            self.tun.apply_config(desired).await
+        })
     }
 
     fn is_active(&self) -> bool {
@@ -2965,13 +3260,11 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
         .await
         .unwrap();
         mesh.sync_provider_policy().await;
-        for (name, _) in offers {
-            let view = a
-                .accept_virtual_network_route(name.into(), SubnetAcceptMode::BareIpv4, None)
-                .await
-                .unwrap();
-            mesh.await_provider(view).await;
-        }
+        let west_view = a
+            .accept_virtual_network_route("west".into(), SubnetAcceptMode::BareIpv4, None)
+            .await
+            .unwrap();
+        mesh.await_provider(west_view).await;
 
         let lan = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
         let port = lan.local_addr().unwrap().port();
@@ -2983,6 +3276,26 @@ async fn revoking_one_offer_preserves_the_other_live_socket_l1_and_ping() {
             24_060,
             b"west",
         );
+        // Hold the additive OS apply. The original L3 tuple and an L1
+        // request must both cross the same interface before it completes.
+        pending.pause_apply.store(true, Ordering::Release);
+        let add = a.accept_virtual_network_route("east".into(), SubnetAcceptMode::BareIpv4, None);
+        let during_apply = async {
+            within(PACKET, "east apply started", pending.reached.notified()).await;
+            let l1 = udp4(vip.v4, provider_vip.v4, L1_PORTS, b"apply");
+            deliver(&mesh.a_tun, &mesh.b_tun, &l1).await;
+            let reply = udp_echo(&lan, &mesh.a_tun, west.clone(), b"west").await;
+            check_udp(
+                check_ipv4_reply(&reply, LAN, vip.v4, UDP),
+                port,
+                24_060,
+                b"west",
+            );
+            pending.release.notify_one();
+        };
+        let (east_view, ()) = tokio::join!(add, during_apply);
+        mesh.await_provider(east_view.unwrap()).await;
+
         let east = Ipv4Addr::new(198, 18, 0, 130);
         mesh.a_tun
             .inject_outbound(udp4(vip.v4, east, (24_061, port), b"east"))
@@ -3402,6 +3715,68 @@ async fn ipc_acceptance_echoes_applied_state_and_omitted_ula_survives_concurrent
             );
             assert_eq!(host.installed_routes().contains(&lan_route()), installed);
         }
+        let overlaps: Vec<_> = (0..16)
+            .map(|i| {
+                let ip = Ipv4Addr::new(198, 18, 0, i * 16 + 1);
+                PhysicalSubnetInfo {
+                    cidr: Ipv4Cidr::new(ip, 28).unwrap(),
+                    ..lan_subnet(ip)
+                }
+            })
+            .collect();
+        let mut expected: Vec<_> = overlaps.iter().map(|s| s.cidr.to_string()).collect();
+        expected.sort();
+        host.set_physical_subnets(overlaps).unwrap();
+        let query = within(READY, "compact overlap overview", async {
+            loop {
+                let replies = call(&server, Operator, vec![Req::SubnetRoutes]).await;
+                let [Resp::SubnetRoutes { routes }] = replies.as_slice() else {
+                    panic!("route listing: {replies:?}")
+                };
+                let route = &routes[0];
+                if let Some(blocker) = route
+                    .bare_ipv4_preflight
+                    .blockers()
+                    .iter()
+                    .find(|b| b.reason == SubnetRouteBlockReason::LocalOverlap)
+                    && let Some(detail) = &blocker.detail
+                {
+                    assert_eq!(detail.count, expected.len());
+                    assert!(
+                        blocker.conflicts.is_empty() && route.overlapping_local_subnets.is_empty()
+                    );
+                    break miocube_types::virtual_network::SubnetConflictQuery {
+                        revision: detail.revision,
+                        route_id: route.route_id.clone(),
+                        mode: SubnetAcceptMode::BareIpv4,
+                        reason: blocker.reason,
+                        offset: 0,
+                    };
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let replies = call(
+            &server,
+            Operator,
+            vec![
+                Req::VirtualNetworkStatus,
+                Req::SubnetConflicts { query },
+                Req::Ping { seq: 42 },
+            ],
+        )
+        .await;
+        let [
+            Resp::VirtualNetworkStatus { .. },
+            Resp::SubnetConflicts { page },
+            Resp::Pong { seq: 42 },
+        ] = replies.as_slice()
+        else {
+            panic!("status, detail and ping: {replies:?}")
+        };
+        assert_eq!(page.conflicts, expected);
+        assert!(page.next_offset.is_none());
         let pool = |v4: &str, v6: Option<&str>| Req::SetVirtualNetworkPool {
             ipv4_cidr: v4.into(),
             ula_prefix: v6.map(str::to_owned),

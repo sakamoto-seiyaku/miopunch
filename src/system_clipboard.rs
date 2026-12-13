@@ -426,7 +426,10 @@ impl PasteLease {
     }
 }
 
+type VisibilityCheck = tokio::sync::OnceCell<Result<(), ClipboardError>>;
+
 pub(crate) struct DelayedEntry {
+    visibility: Mutex<std::sync::Weak<VisibilityCheck>>,
     pub key: EntryRef,
     permit: Arc<PeerPermit>,
     deadline: Mutex<Instant>,
@@ -445,6 +448,7 @@ impl DelayedEntry {
             key,
             permit,
             source_cancel,
+            visibility: Mutex::default(),
             deadline: Mutex::new(deadline),
             paste: Mutex::new(None),
             retired,
@@ -525,7 +529,30 @@ impl DelayedEntry {
         })
     }
 
+    // Only overlap shares proof: a remote revoke need not have reached the
+    // local ledger yet. Never reuse a completed answer, even during a paste.
+    pub(crate) async fn check_visibility(
+        &self,
+        check: impl Future<Output = Result<(), ClipboardError>>,
+    ) -> Result<(), ClipboardError> {
+        self.apply_retained(|| Ok(()))?;
+        let flight = {
+            let mut slot = self.visibility.lock().unwrap();
+            match slot.upgrade() {
+                Some(active) if active.get().is_none() => active,
+                _ => {
+                    let active = Arc::new(VisibilityCheck::new());
+                    *slot = Arc::downgrade(&active);
+                    active
+                }
+            }
+        };
+        let result = *flight.get_or_init(|| check).await;
+        self.apply_retained(|| result)
+    }
+
     pub fn set_paste(&self, lease: PasteLease) {
+        *self.visibility.lock().unwrap() = std::sync::Weak::new();
         let mut paste = self.paste.lock().unwrap();
         if self.retired.is_cancelled() || lease.ended.is_cancelled() {
             lease.aborted.cancel();
@@ -1146,11 +1173,6 @@ mod android {
         text: String,
     }
 
-    struct Installation {
-        entry: Arc<DelayedEntry>,
-        baseline: Baseline,
-    }
-
     enum WriteEffect {
         Replaced,
         Deferred,
@@ -1164,7 +1186,7 @@ mod android {
         snapshot: Snapshot,
         baseline: Baseline,
         local_text: Option<String>,
-        installed: Option<Installation>,
+        installed: Option<Arc<DelayedEntry>>,
         pending: Option<PendingWrite>,
     }
 
@@ -1239,46 +1261,30 @@ mod android {
             self.local_text = text;
             self.pending = None;
             self.publish(snapshots, formats, owned);
-            self.installed.take().map(|installed| installed.entry)
+            self.installed.take()
         }
 
         fn is_installed(&self, entry: &Arc<DelayedEntry>) -> bool {
             self.installed
                 .as_ref()
-                .is_some_and(|installed| Arc::ptr_eq(&installed.entry, entry))
+                .is_some_and(|installed| Arc::ptr_eq(installed, entry))
         }
 
-        fn install(
+        fn install_text(
             &mut self,
             entry: Arc<DelayedEntry>,
             expected: HostRevision,
+            generation: u64,
+            text: String,
         ) -> Result<(), ClipboardError> {
             if expected != self.snapshot.revision {
                 return Err(ClipboardError::SnapshotChanged);
             }
-            self.installed = Some(Installation {
-                entry,
-                baseline: self.baseline.clone(),
-            });
-            self.pending = None;
-            Ok(())
-        }
-
-        fn queue_text(
-            &mut self,
-            entry: &Arc<DelayedEntry>,
-            generation: u64,
-            text: String,
-        ) -> Result<(), ClipboardError> {
-            let installed = self
-                .installed
-                .as_ref()
-                .filter(|installed| Arc::ptr_eq(&installed.entry, entry))
-                .ok_or(ClipboardError::Gone)?;
+            self.installed = Some(entry.clone());
             self.pending = Some(PendingWrite {
-                entry: entry.clone(),
+                entry,
                 generation,
-                baseline: installed.baseline.clone(),
+                baseline: self.baseline.clone(),
                 text,
             });
             Ok(())
@@ -1286,7 +1292,7 @@ mod android {
 
         fn forget_installation(&mut self) -> Option<Arc<DelayedEntry>> {
             self.pending = None;
-            self.installed.take().map(|installed| installed.entry)
+            self.installed.take()
         }
     }
 
@@ -1604,71 +1610,58 @@ mod android {
         ) -> ClipboardFuture<'_, ()> {
             Box::pin(async move {
                 entry.apply(|| {
-                    let mut state = self.state.lock().unwrap();
+                    let state = self.state.lock().unwrap();
                     if !self.session.is_current() {
                         return Err(ClipboardError::Stopped);
                     }
                     if !formats.contains(&Format::PlainUtf8) {
                         return Err(ClipboardError::Unsupported);
                     }
-                    state.install(entry.clone(), expected)
-                })?;
-                let requests = self.requests.clone();
-                let rendered = self.rendered.clone();
-                let state = self.state.clone();
-                let session = self.session.clone();
-                let write_ready = self.write_ready.clone();
-                tokio::spawn(async move {
-                    let fetch = async {
-                        let (reply, result) = oneshot::channel();
-                        requests
-                            .send(RenderRequest::Format {
-                                entry: entry.clone(),
-                                format: Format::PlainUtf8,
-                                retained: false,
-                                deadline: entry
-                                    .deadline()
-                                    .min(Instant::now() + clipboard::OPERATION_TIMEOUT),
-                                reply,
-                            })
-                            .await
-                            .map_err(|_| ClipboardError::Stopped)?;
-                        let text =
-                            String::from_utf8(result.await.map_err(|_| ClipboardError::Stopped)??)
-                                .map_err(|_| ClipboardError::Protocol)?;
-                        clipboard::validate_text(&text)?;
-                        entry.apply(|| {
-                            let mut state = state.lock().unwrap();
-                            if !session.is_current() {
-                                return Err(ClipboardError::Stopped);
-                            }
-                            state.queue_text(&entry, session.generation, text)
-                        })?;
-                        write_ready.notify_one();
-                        Ok(())
-                    };
-                    let result = tokio::select! {
-                        biased;
-                        _ = session.stop.cancelled() => return,
-                        _ = entry.cancel.cancelled() => Err(ClipboardError::Gone),
-                        result = fetch => result,
-                    };
-                    if let Err(error) = result {
-                        rendered(Err(error));
+                    if state.snapshot.revision != expected {
+                        return Err(ClipboardError::SnapshotChanged);
                     }
-                });
+                    Ok(())
+                })?;
+                // Until the body is usable, the candidate belongs only to this
+                // future. Cancellation cannot erase another pending write.
+                let fetch = async {
+                    let (reply, result) = oneshot::channel();
+                    self.requests
+                        .send(RenderRequest::Format {
+                            entry: entry.clone(),
+                            format: Format::PlainUtf8,
+                            retained: false,
+                            deadline: entry
+                                .deadline()
+                                .min(Instant::now() + clipboard::OPERATION_TIMEOUT),
+                            reply,
+                        })
+                        .await
+                        .map_err(|_| ClipboardError::Stopped)?;
+                    result.await.map_err(|_| ClipboardError::Stopped)?
+                };
+                let bytes = tokio::select! {
+                    biased;
+                    _ = self.session.stop.cancelled() => return Err(ClipboardError::Stopped),
+                    _ = entry.cancel.cancelled() => return Err(ClipboardError::Gone),
+                    result = fetch => result?,
+                };
+                let text = String::from_utf8(bytes).map_err(|_| ClipboardError::Protocol)?;
+                clipboard::validate_text(&text)?;
+                entry.apply(|| {
+                    let mut state = self.state.lock().unwrap();
+                    if !self.session.is_current() {
+                        return Err(ClipboardError::Stopped);
+                    }
+                    state.install_text(entry.clone(), expected, self.session.generation, text)
+                })?;
+                self.write_ready.notify_one();
                 Ok(())
             })
         }
 
         fn clear_retired(&self) {
-            let candidate = self
-                .state
-                .lock()
-                .unwrap()
-                .installed
-                .as_ref()
-                .map(|i| i.entry.clone());
+            let candidate = self.state.lock().unwrap().installed.clone();
             if let Some(entry) = candidate
                 && entry.apply(|| Ok(())).is_err()
             {
@@ -1935,11 +1928,73 @@ mod android {
                 ));
                 let mut state = self.state.lock().unwrap();
                 let expected = state.snapshot.revision;
-                state.install(entry.clone(), expected).unwrap();
                 state
-                    .queue_text(&entry, self.worker.0.generation, text.into())
+                    .install_text(entry, expected, self.worker.0.generation, text.into())
                     .unwrap();
             }
+        }
+
+        #[tokio::test]
+        async fn fetch_failure_and_cancellation_never_install_a_candidate() {
+            let fake = Fake::new();
+            fake.set_clip(copied("original", "local"));
+            let (requests, mut renders) = mpsc::channel(1);
+            let (host, _) = AndroidHost::prepare(fake, requests, Arc::new(|_| panic!())).unwrap();
+            host.session.activate();
+            host.session.refresh(
+                &host.state,
+                host.observations.lock().unwrap().as_ref().unwrap(),
+                &|_| panic!(),
+            );
+            let revision = host.observed().revision;
+            let permit = Arc::new(PeerPermit::companion_local());
+            let entry = Arc::new(DelayedEntry::new(
+                EntryRef {
+                    source: permit.peer,
+                    version: clipboard::EntryVersion {
+                        instance: 1,
+                        generation: 1,
+                    },
+                },
+                Instant::now() + clipboard::ENTRY_TTL,
+                permit,
+            ));
+            let install = || host.install_delayed(entry.clone(), revision, vec![Format::PlainUtf8]);
+            let mut first = install();
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let RenderRequest::Format { reply, .. } = renders.recv().await.unwrap() else {
+                panic!()
+            };
+            reply.send(Err(ClipboardError::Transport)).unwrap();
+            assert_eq!(first.await, Err(ClipboardError::Transport));
+            assert!(host.state.lock().unwrap().installed.is_none());
+            assert_eq!(
+                host.state.lock().unwrap().local_text.as_deref(),
+                Some("local")
+            );
+            let mut invalid = install();
+            assert!(futures_util::poll!(&mut invalid).is_pending());
+            let RenderRequest::Format { reply, .. } = renders.recv().await.unwrap() else {
+                panic!()
+            };
+            reply.send(Ok(vec![0xff])).unwrap();
+            assert_eq!(invalid.await, Err(ClipboardError::Protocol));
+            assert!(host.state.lock().unwrap().pending.is_none());
+            let mut retry = install();
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            let RenderRequest::Format { reply, .. } = renders.recv().await.unwrap() else {
+                panic!()
+            };
+            reply.send(Ok(b"remote".to_vec())).unwrap();
+            retry.await.unwrap();
+            let mut stopped = install();
+            assert!(futures_util::poll!(&mut stopped).is_pending());
+            host.stop_session();
+            assert_eq!(stopped.await, Err(ClipboardError::Stopped));
+            let state = host.state.lock().unwrap();
+            let pending = state.pending.as_ref().unwrap();
+            assert_eq!(pending.text, "remote");
+            assert_eq!(pending.baseline, Baseline::KnownItem("original".into()));
         }
 
         #[test]
@@ -2400,21 +2455,23 @@ impl LocalClipboardFileStream {
         let reader_cancel = reader_stop;
         let reader_task = tokio::task::spawn_blocking(move || {
             let mut pos = offset;
-            let mut buf = vec![0u8; LOCAL_CLIPBOARD_FILE_CHUNK_BYTES];
             while pos < size {
                 if reader_cancel.is_cancelled() {
                     return;
                 }
-                let want = (size - pos).min(buf.len() as u64) as usize;
-                match file.read_at(pos, &mut buf[..want]) {
+                let want = (size - pos).min(LOCAL_CLIPBOARD_FILE_CHUNK_BYTES as u64);
+                let mut buf = vec![0u8; want as usize];
+                match file.read_at(pos, &mut buf) {
                     Ok(0) => {
                         let _ = chunk_tx.blocking_send(Err(ClipboardError::SourceUnavailable));
                         return;
                     }
                     Ok(read) => {
                         pos += read as u64;
-                        let chunk = Bytes::copy_from_slice(&buf[..read]);
-                        if chunk_tx.blocking_send(Ok(Some(chunk))).is_err() {
+                        buf.truncate(read);
+                        if reader_cancel.is_cancelled()
+                            || chunk_tx.blocking_send(Ok(Some(Bytes::from(buf)))).is_err()
+                        {
                             return;
                         }
                     }
@@ -2505,6 +2562,51 @@ pub(crate) struct LocalClipboardHost {
 }
 
 impl LocalClipboardHost {
+    pub(crate) async fn start_async(
+        requests: mpsc::Sender<RenderRequest>,
+        wake: Arc<tokio::sync::Notify>,
+        rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+    ) -> Result<(Arc<dyn ClipboardHost>, watch::Receiver<Snapshot>), ClipboardError> {
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let _ = wake;
+            let (host, changes) =
+                RelayHost::start_async(requests, rendered)
+                    .await
+                    .map_err(|error| match error {
+                        ClipboardError::Unavailable => ClipboardError::Unsupported,
+                        other => other,
+                    })?;
+            Ok((Self::new(host), changes))
+        }
+        #[cfg(windows)]
+        {
+            // A stuck desktop handshake must neither occupy an executor nor
+            // hold runtime shutdown open. Limit abandoned starts to one.
+            static START: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let permit = START.try_acquire().map_err(|_| ClipboardError::Busy)?;
+            let runtime = tokio::runtime::Handle::current();
+            let (ready, startup) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("clipboard-start".into())
+                .spawn(move || {
+                    let _entered = runtime.enter();
+                    let host = Self::start(requests, wake, rendered);
+                    drop(permit);
+                    // Cancellation/timeout drops the receiver. A late host
+                    // then drops here, posting WM_CLOSE to its STA.
+                    let _ = ready.send(host);
+                })
+                .map_err(|_| ClipboardError::Unavailable)?;
+            tokio::time::timeout(Duration::from_secs(3), startup)
+                .await
+                .map_err(|_| ClipboardError::Unavailable)?
+                .map_err(|_| ClipboardError::Unavailable)?
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", not(test)))))]
+        Self::start(requests, wake, rendered)
+    }
+
     #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn new(inner: Arc<RelayHost>) -> Arc<Self> {
         Arc::new(Self { inner })
@@ -2657,6 +2759,32 @@ mod paste_clock_tests {
         lease.commit(id.into(), Some(PASTE_LEASE_TTL));
         entry.set_paste(lease.clone());
         (entry, lease)
+    }
+
+    #[tokio::test]
+    async fn only_overlapping_checks_share_visibility_proof() {
+        let (entry, _) = committed("selection");
+        let (tx, rx) = oneshot::channel();
+        let mut first = std::pin::pin!(entry.check_visibility(async { rx.await.unwrap() }));
+        let mut second = std::pin::pin!(entry.check_visibility(async { panic!("duplicate RPC") }));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        tx.send(Ok(())).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(
+            entry
+                .check_visibility(async { Err(ClipboardError::Denied) })
+                .await,
+            Err(ClipboardError::Denied)
+        );
+        entry.retire();
+        assert!(
+            entry
+                .check_visibility(async { panic!("retired") })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -10,8 +10,8 @@ use super::spaces::Retransmits;
 use crate::{
     Dir, FxHashMap, PathId, StreamId, VarInt,
     connection::streams::state::{
-        StreamRecv, check_member_control_send, get_or_insert_recv, get_or_insert_send,
-        mark_member_control_recv,
+        BI_CONTROL_SLOTS, StreamRecv, check_member_control_send, get_or_insert_recv,
+        get_or_insert_send, mark_member_control_recv,
     },
     frame, hash_map,
 };
@@ -51,10 +51,59 @@ impl<'a> Streams<'a> {
         self.open_with_reserve(dir, 0)
     }
 
-    /// Open an application stream while preserving explicitly enabled control credit.
+    /// Two slots select business admission. Maintenance leaves only the
+    /// final credit for pairing or original-path repair.
     #[doc(hidden)]
-    pub fn open_bi_with_control_reserve(&mut self) -> Option<StreamId> {
-        self.open_with_reserve(Dir::Bi, u64::from(self.state.bi_control_reserve))
+    pub fn open_bi_with_reserve(&mut self, reserve: u8) -> Option<StreamId> {
+        self.open_with_reserve(Dir::Bi, self.bi_reserve(u64::from(reserve)))
+    }
+
+    fn remaining_bi(&self) -> u64 {
+        let bi = Dir::Bi as usize;
+        self.state.max[bi].saturating_sub(self.state.next[bi])
+    }
+
+    /// MAX_STREAMS is cumulative. Only an idle sender can share the maintenance
+    /// slot with its first business; peer credit alone does not close a local half.
+    #[doc(hidden)]
+    pub fn idle_two_credit_window(&self) -> bool {
+        self.remaining_bi() == BI_CONTROL_SLOTS && self.state.local_bi_halves == 0
+    }
+
+    fn bi_reserve(&self, reserve: u64) -> u64 {
+        if !self.state.bi_control_reserve {
+            return 0;
+        }
+        if reserve != BI_CONTROL_SLOTS {
+            return reserve;
+        }
+        if self.idle_two_credit_window() {
+            return 1;
+        }
+        // While a paired carrier is live, its companion can still consume
+        // a credit in addition to the two shared control slots.
+        BI_CONTROL_SLOTS + u64::from(!self.state.paired_data.is_empty())
+    }
+
+    /// Keep the companion reservation across half-closes and delayed resets.
+    #[doc(hidden)]
+    pub fn open_paired_data(&mut self) -> Option<StreamId> {
+        let id = self.open_single_business()?;
+        self.state.paired_data.insert(id);
+        Some(id)
+    }
+
+    /// Check the business threshold and allocate under the same mutable borrow.
+    #[doc(hidden)]
+    pub fn open_single_business(&mut self) -> Option<StreamId> {
+        self.open_with_reserve(Dir::Bi, self.bi_reserve(BI_CONTROL_SLOTS))
+    }
+
+    /// Either the last paired half or the last local half can relax admission
+    /// after the peer has already returned credit.
+    #[doc(hidden)]
+    pub fn single_business_unblocked(&self) -> bool {
+        self.remaining_bi() > self.bi_reserve(BI_CONTROL_SLOTS)
     }
 
     fn open_with_reserve(&mut self, dir: Dir, reserve: u64) -> Option<StreamId> {
@@ -396,6 +445,17 @@ impl<'a> SendStream<'a> {
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         self.state.pending.push(self.id, stream, false);
         Ok(written)
+    }
+
+    /// Accepted end, contiguous transport ACK end and peer MAX_STREAM_DATA.
+    /// Credit is not an acknowledgment of application consumption.
+    /// Returns None for retired, reset or peer-stopped send halves.
+    pub fn delivery_progress(&self) -> Option<(u64, u64, u64)> {
+        match self.state.send.get(&self.id)? {
+            Some(s) if s.is_reset() || s.stop_reason.is_some() => None,
+            Some(s) => Some((s.offset(), s.pending.fully_acked_offset(), s.max_data)),
+            None => Some((0, 0, self.state.max_send_data(self.id).into())),
+        }
     }
 
     /// Check if this stream was stopped, get the reason if it was

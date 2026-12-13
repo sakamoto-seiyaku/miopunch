@@ -475,6 +475,8 @@ impl FamilyPlanning {
             time::sleep(Duration::from_millis(10)).await;
         };
         trace.step("return-probe");
+        self.permits_winner(winner)?;
+        probe.wait_acknowledged().await.map_err(io::Error::other)?;
         loop {
             self.permits_winner(winner)?;
             if probe.is_acknowledged().map_err(io::Error::other)?

@@ -251,11 +251,11 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
     let (control, conn1) = hub
         .connect_control_duplex(1001, 1, shutdown.clone())
         .await?;
-    let assert_idle_capability = |status: serde_json::Value, attached| {
-        assert_eq!(status["enabled"], false);
-        assert_eq!(status["capability"]["backend"], "windows-service-companion");
-        assert_eq!(status["capability"]["read"], attached);
-        assert_eq!(status["capability"]["write"], attached);
+    let assert_idle_capability = |status: miocube_types::clipboard::ClipboardStatus, attached| {
+        assert!(!status.enabled);
+        assert_eq!(status.capability.backend, "windows-service-companion");
+        assert_eq!(status.capability.read, attached);
+        assert_eq!(status.capability.write, attached);
     };
     assert_idle_capability(
         service_snapshot(&control)
@@ -321,9 +321,7 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
         .clipboard
         .unwrap()
         .clipboard_status;
-    assert_eq!(status["capability"]["backend"], "windows-service-companion");
-    assert_eq!(status["capability"]["read"], false);
-    assert_eq!(status["capability"]["write"], false);
+    assert_idle_capability(status, false);
     drop(client);
     control.disconnect();
     shutdown.cancel();
@@ -420,6 +418,8 @@ async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientEr
     let (control, conn1) = hub
         .connect_control_duplex(1001, 1, shutdown.clone())
         .await?;
+    let clipboard = service_snapshot(&control).await.clipboard.unwrap();
+    let clipboard_bytes = serde_json::to_vec(&clipboard)?;
     for allowed in [true, false, true] {
         let response = control
             .call(UserControlRequest::SetFilesAccess {
@@ -446,6 +446,10 @@ async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientEr
             Vec::new()
         };
         assert_eq!(snapshot.files.unwrap().allowed_peers, expected);
+        assert_eq!(
+            serde_json::to_vec(&snapshot.clipboard.unwrap())?,
+            clipboard_bytes
+        );
     }
 
     // The raw peer does not initiate a full exchange. The service worker must
@@ -920,6 +924,7 @@ struct MockCompanionClipboardBackend {
     revision: Mutex<HostRevision>,
     payloads: Mutex<HashMap<Format, Vec<u8>>>,
     file_roots: Mutex<Vec<PathBuf>>,
+    pause_pin: Mutex<Option<oneshot::Sender<CancellationToken>>>,
     installed: Mutex<Option<(u64, Vec<Format>, Arc<CompanionRemoteClipboardBridge>)>>,
     changes_tx: watch::Sender<Snapshot>,
 }
@@ -937,6 +942,7 @@ impl MockCompanionClipboardBackend {
                 revision: Mutex::new(HostRevision(0)),
                 payloads: Mutex::new(HashMap::new()),
                 file_roots: Mutex::new(Vec::new()),
+                pause_pin: Mutex::new(None),
                 installed: Mutex::new(None),
                 changes_tx,
             }),
@@ -1009,6 +1015,13 @@ impl CompanionClipboardBackend for MockCompanionClipboardBackend {
             let pinned = tokio::task::spawn_blocking(move || SelectionRoots::pin(roots))
                 .await
                 .map_err(|_| ClipboardError::SourceUnavailable)??;
+            let pause = self.pause_pin.lock().unwrap().take();
+            if let Some(started) = pause {
+                let dropped = CancellationToken::new();
+                let _guard = dropped.clone().drop_guard();
+                started.send(dropped).unwrap();
+                std::future::pending::<()>().await;
+            }
             Ok(Arc::new(MockDiskPinnedSelection {
                 roots: Arc::new(pinned),
             }) as Arc<dyn PinnedFileSelection>)
@@ -1442,7 +1455,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
     let (clip_host, mut changes_rx) = ServiceClipboardHost::new(
         hub.clone(),
         render_tx,
-        wake,
+        wake.clone(),
         Arc::new(move |res| {
             outcomes_cb.lock().unwrap().push(res.is_ok());
         }),
@@ -1522,10 +1535,33 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         .expect("chunked PNG read (>64 KiB)");
     assert_eq!(got_png, large_png);
 
+    // Cancel after root capture, before scan completion. More than two
+    // windows of replacements must not consume any of the eight pin slots.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..20 {
+            let (started, scan) = oneshot::channel();
+            *backend.pause_pin.lock().unwrap() = Some(started);
+            let dropped = {
+                let pin = clip_host.pin_file_selection(rev);
+                tokio::select! {
+                    result = pin => panic!("pin finished before cancellation: {:?}", result.err()),
+                    dropped = scan => dropped.unwrap(),
+                }
+            };
+            dropped.cancelled().await;
+        }
+    })
+    .await
+    .expect("cancel each provisional pin on the live attachment");
+    let mut adopted = Vec::new();
+    for _ in 0..7 {
+        adopted.push(clip_host.pin_file_selection(rev).await.unwrap());
+    }
     let pinned = clip_host
         .pin_file_selection(rev)
         .await
         .expect("pin local file selection");
+    drop(adopted);
     let manifest = pinned.manifest().await.expect("pinned manifest");
     assert_eq!(manifest.entries.len(), 1);
     assert_eq!(manifest.entries[0].size, local_file_bytes.len() as u64);
@@ -1544,20 +1580,26 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
     let vfile_size: usize = 6 * 1024 * 1024; // 6 MiB virtual file
     let vfile_bytes = Arc::new(deterministic_bytes(vfile_size, 0x55));
     let remote_manifest = FileSelectionManifest {
-        entries: vec![FileSelectionEntry {
-            path: "archive.bin".into(),
-            directory: false,
-            size: vfile_size as u64,
-        }],
+        entries: vec![
+            FileSelectionEntry {
+                path: "archive.bin".into(),
+                directory: false,
+                size: vfile_size as u64,
+            },
+            FileSelectionEntry {
+                path: "empty.bin".into(),
+                directory: false,
+                size: 0,
+            },
+        ],
     };
     let remote_manifest_wire = remote_manifest.to_wire().unwrap();
-    let file_verified = Arc::new(Notify::new());
+    let (provider_verified, mut file_verified) = tokio::sync::mpsc::unbounded_channel();
 
     // Spawn a simulated remote clipboard provider servicing `render_rx`.
     let provider_vfile = vfile_bytes.clone();
     let provider_text = remote_text.clone();
     let provider_png = remote_png.clone();
-    let provider_verified = file_verified.clone();
     let provider_cancel = cancel.clone();
     let render_provider = tokio::spawn(async move {
         loop {
@@ -1596,14 +1638,22 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                     chunks,
                     cancel: stream_cancel,
                     verified,
+                    index,
                     ..
                 } => {
-                    assert_eq!(expected_size, provider_vfile.len() as u64);
+                    assert_eq!(
+                        expected_size,
+                        if index == 0 {
+                            provider_vfile.len() as u64
+                        } else {
+                            0
+                        }
+                    );
                     let bytes = provider_vfile.clone();
                     let file_verified = provider_verified.clone();
                     tokio::spawn(async move {
                         let mut pos = 0usize;
-                        while pos < bytes.len() {
+                        while pos < expected_size as usize {
                             if stream_cancel.is_cancelled() {
                                 return;
                             }
@@ -1617,8 +1667,8 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                             }
                             pos = end;
                         }
-                        if chunks.send(FileChunk::Eof).await.is_ok() && verified.await.is_ok() {
-                            file_verified.notify_one();
+                        if chunks.send(FileChunk::Eof).await.is_ok() {
+                            let _ = file_verified.send((index, verified.await.is_ok()));
                         }
                     });
                 }
@@ -1643,6 +1693,9 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         vec![Format::PlainUtf8, Format::ImagePng, Format::FileSelection]
     );
 
+    tokio::time::timeout(Duration::from_secs(2), wake.notified())
+        .await
+        .expect("attachment refresh");
     // Inline text + chunked >64 KiB PNG render from Service -> Companion.
     let rendered_text = remote_bridge
         .render_format(entry_id, Format::PlainUtf8)
@@ -1671,11 +1724,51 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         sequential.extend(chunk);
     }
     assert_eq!(sequential, *vfile_bytes);
-    tokio::time::timeout(Duration::from_secs(2), file_verified.notified())
+    // A second file can finish while Explorer still owns the first verdict.
+    let mut empty = lease.open_file(1).await.unwrap();
+    assert!(empty.next_chunk().await.unwrap().is_none());
+    assert!(file_verified.try_recv().is_err());
+    empty.complete(Ok(()));
+    async fn next_verdict(rx: &mut mpsc::UnboundedReceiver<(u32, bool)>) -> Option<(u32, bool)> {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("provider verdict")
+    }
+    assert_eq!(next_verdict(&mut file_verified).await, Some((1, true)));
+    let stale = stream.stream_id();
+    stream.complete(Err(ClipboardError::Write));
+    assert_eq!(next_verdict(&mut file_verified).await, Some((0, false)));
+    let mut reopened = lease.open_file(0).await.unwrap();
+    while reopened.next_chunk().await.unwrap().is_some() {}
+    client
+        .conn()
+        .send_control(CollabControl::ClipboardVirtualFileResult {
+            lease_id: lease.lease_id(),
+            stream_id: stale,
+            result: Ok(()),
+        })
         .await
-        .expect("file provider receives the verified read receipt");
-    drop(stream);
+        .unwrap();
+    // A negative verdict after the stale positive makes correlation
+    // observable regardless of when the service processes its queue.
+    reopened.complete(Err(ClipboardError::Read));
+    assert_eq!(next_verdict(&mut file_verified).await, Some((0, false)));
+    let mut full = remote_bridge.open_virtual_file(&lease, 0, 0).await.unwrap();
+    assert_eq!(full.read_all().await.unwrap(), *vfile_bytes);
+    assert_eq!(next_verdict(&mut file_verified).await, Some((0, true)));
+    let mut direct = remote_bridge.open_virtual_file(&lease, 1, 0).await.unwrap();
+    assert_eq!(direct.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(next_verdict(&mut file_verified).await, Some((1, true)));
+    let mut abandoned = lease.open_file(1).await.unwrap();
+    assert!(abandoned.next_chunk().await.unwrap().is_none());
+    drop(abandoned);
+    assert_eq!(next_verdict(&mut file_verified).await, Some((1, false)));
     drop(lease);
+    use futures_util::FutureExt;
+    assert!(
+        wake.notified().now_or_never().is_none(),
+        "render traffic must not wake peer refresh"
+    );
     cancel.cancel();
     client.close("test_done").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

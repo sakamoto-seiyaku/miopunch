@@ -8,7 +8,10 @@ use std::{
     },
 };
 
-use futures_util::{StreamExt, stream::{BoxStream, FuturesUnordered}};
+use futures_util::{
+    StreamExt,
+    stream::{BoxStream, FuturesUnordered},
+};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{self, Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -330,8 +333,10 @@ impl Dial<'_> {
                 !recent_direct.is_empty() || !relays.is_empty() || !restricted.is_empty();
             let has_cold = !cold.is_empty();
             if !active.is_empty() {
-                let stages = 1 + u32::from(has_race || discovered.is_some())
-                    + u32::from(has_cold) + u32::from(combined);
+                let stages = 1
+                    + u32::from(has_race || discovered.is_some())
+                    + u32::from(has_cold)
+                    + u32::from(combined);
                 let end = split_deadline(self.deadline, stages);
                 match self.ordered(id, active, end, &progress).await {
                     Err(error) if !stops_dial(&error) => first = Some(error),
@@ -350,8 +355,14 @@ impl Dial<'_> {
                             self.contact(id, restricted, end, &progress, contact_budget)
                                 .await
                         } else if combined {
-                            self.relays_with_contact(id, relays, restricted, &progress, contact_budget)
-                                .await
+                            self.relays_with_contact(
+                                id,
+                                relays,
+                                restricted,
+                                &progress,
+                                contact_budget,
+                            )
+                            .await
                         } else {
                             let (clock, _) = watch::channel(None);
                             self.relays(id, relays, end, &progress, &clock, false).await
@@ -388,7 +399,9 @@ impl Dial<'_> {
                         primary.await
                     };
                     match result {
-                        Err(error) if !stops_dial(&error) => first = Some(prefer_error(first, error)),
+                        Err(error) if !stops_dial(&error) => {
+                            first = Some(prefer_error(first, error))
+                        }
                         result => return result,
                     }
                 }

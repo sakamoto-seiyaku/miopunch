@@ -240,6 +240,12 @@ pub trait MemberFusionAdmission: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Subscribe to every effective UDP membership or observer-permission change.
+    /// Return None unless both are covered; legacy policies are rechecked periodically.
+    fn udp_authorization_revision(&self, _connection: &Connection) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
     /// Decide whether the named carrier is currently eligible for member data.
     /// For IP, native relay, and online direct carriers this can run under the
     /// QUIC packet lock. The callback must not access a connection or block.
@@ -403,6 +409,10 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
         connection: &Connection,
     ) -> Option<super::nat_selector::LearningScope> {
         self.inner.udp_scope(connection)
+    }
+
+    fn member_udp_revision(&self, connection: &Connection) -> Option<watch::Receiver<u64>> {
+        self.inner.udp_authorization_revision(connection)
     }
 
     fn permits_member_data_path(&self, path: &TransportAddr) -> bool {
@@ -1610,6 +1620,17 @@ impl MemberConnection {
     pub fn connection(&self) -> &Connection {
         &self.0.connection
     }
+    /// Renew finite standby protection for five seconds on authorized VN data.
+    /// Never call for snapshots or maintenance. Does not grant send permission.
+    pub fn record_vn_activity(&self) {
+        self.0.activity.record_vn_activity();
+    }
+
+    /// Release VN protection immediately on withdrawal of data authorization.
+    pub fn clear_vn_activity(&self) {
+        self.0.activity.clear_vn_activity();
+    }
+
     /// Inspect the actual TCP reservation while the peer withholds its readiness reply.
     #[doc(hidden)]
     #[cfg(feature = "miocube-test-hooks")]
@@ -2000,7 +2021,7 @@ impl MemberConnection {
         priority: i32,
         defer_business: bool,
     ) -> io::Result<MemberStream> {
-        let (send, recv) = kind.open_bi(&self.0.connection).await?;
+        let (send, recv) = kind.open_bi(&self.0.connection, defer_business).await?;
         let opening = OpeningFence::new(&send);
         let mut stream =
             MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
@@ -2089,6 +2110,27 @@ impl IncomingMemberStream {
     }
 }
 
+// A stalled application cannot queue ordinary streams in front of a lease
+// renewal or the second half of a channel. Only this selector owns delivery.
+#[derive(Debug)]
+struct IncomingQueues {
+    ordinary: mpsc::Receiver<IncomingMemberStream>,
+    pairing: mpsc::Receiver<IncomingMemberStream>,
+    maintenance: mpsc::Receiver<IncomingMemberStream>,
+}
+
+impl IncomingQueues {
+    async fn recv(&mut self) -> Option<IncomingMemberStream> {
+        tokio::select! {
+            biased;
+            Some(stream) = self.maintenance.recv() => Some(stream),
+            Some(stream) = self.pairing.recv() => Some(stream),
+            Some(stream) = self.ordinary.recv() => Some(stream),
+            else => None,
+        }
+    }
+}
+
 fn watch_streams(
     connection: Connection,
     activity: Arc<Activity>,
@@ -2096,11 +2138,15 @@ fn watch_streams(
     paths: Option<Arc<PathCandidates>>,
     repair: Option<RepairExchange>,
     repair_budget: Duration,
-) -> mpsc::Receiver<IncomingMemberStream> {
-    const MAX_PENDING: usize = 100;
+) -> IncomingQueues {
+    // Include the control credit in the prefix budget, even with 99
+    // incomplete ordinary headers and a maintenance stream already pending.
+    const MAX_PENDING: usize = 101;
     const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(60);
     const STREAM_DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
-    let (outgoing, incoming) = mpsc::channel(MAX_PENDING);
+    let (outgoing, ordinary) = mpsc::channel(100);
+    let (controls, pairing) = mpsc::channel(32);
+    let (leases, maintenance) = mpsc::channel(2);
     tokio::spawn(async move {
         let mut pending = FuturesUnordered::new();
         loop {
@@ -2110,6 +2156,8 @@ fn watch_streams(
                 streams = connection.accept_bi(), if pending.len() < MAX_PENDING => {
                     let Ok((send, recv)) = streams else { break; };
                     let outgoing = outgoing.clone();
+                    let controls = controls.clone();
+                    let leases = leases.clone();
                     let activity = activity.clone();
                     let udp = udp.clone();
                     let paths = paths.clone();
@@ -2131,6 +2179,11 @@ fn watch_streams(
                             return;
                         };
                         if let Ok(known) = StreamKind::dispatched_kind(kind) {
+                            let outgoing = match known.admission() {
+                                stream::Admission::Ordinary => outgoing,
+                                stream::Admission::Maintenance => leases,
+                                stream::Admission::Pairing => controls,
+                            };
                             // A full application queue must not hold classifiers
                             // indefinitely while repair streams wait to be accepted.
                             if let Ok(Ok(permit)) =
@@ -2173,7 +2226,11 @@ fn watch_streams(
             }
         }
     });
-    incoming
+    IncomingQueues {
+        ordinary,
+        pairing,
+        maintenance,
+    }
 }
 
 #[derive(Debug)]
@@ -2185,6 +2242,6 @@ struct Live {
     repair: Option<watch::Sender<Vec<iroh_base::CustomAddr>>>,
     repair_exchange: Option<RepairExchange>,
     udp: Option<Arc<udp::Planning>>,
-    incoming: Option<tokio::sync::Mutex<mpsc::Receiver<IncomingMemberStream>>>,
+    incoming: Option<tokio::sync::Mutex<IncomingQueues>>,
     superseded: std::sync::atomic::AtomicBool,
 }

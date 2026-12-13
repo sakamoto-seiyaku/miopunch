@@ -30,6 +30,7 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | GetRemoteProviderPolicies
         | QueryRemoteProviderPolicies
         | VirtualNetworkStatus
+        | SubnetConflicts { .. }
         | VirtualNetworkAcl { .. } => ReadOnly,
 
         SuspendDesktopAppsForTrayExit
@@ -145,6 +146,46 @@ impl From<FileReceiveFolderDto> for FileReceiveFolder {
             FileReceiveFolderDto::SystemDownloads => Self::SystemDownloads,
             FileReceiveFolderDto::ChosenDirectory { path } => Self::ChosenDirectory(path),
         }
+    }
+}
+
+pub(super) fn clipboard_status_dto(
+    status: crate::clipboard::ClipboardStatus,
+) -> miocube_types::clipboard::ClipboardStatus {
+    use crate::clipboard::Format;
+    use miocube_types::clipboard as dto;
+
+    let capability = status.capability;
+    dto::ClipboardStatus {
+        capability: dto::ClipboardCapability {
+            backend: capability.backend,
+            read: capability.read,
+            write: capability.write,
+            reason: capability.reason,
+            formats: capability.formats,
+            max_text_bytes: capability.max_text_bytes,
+        },
+        enabled: status.enabled,
+        current_formats: status
+            .current_formats
+            .into_iter()
+            .map(|format| match format {
+                Format::PlainUtf8 => dto::Format::PlainUtf8,
+                Format::HtmlFragment => dto::Format::HtmlFragment,
+                Format::ImagePng => dto::Format::ImagePng,
+                Format::FileSelection => dto::Format::FileSelection,
+            })
+            .collect(),
+        announced: status.announced,
+        received: status.received,
+        installed: status.installed,
+        served: status.served,
+        body_bytes: status.body_bytes,
+        rendered: status.rendered,
+        failed: status.failed,
+        paste_rate_bytes_per_sec: status.paste_rate_bytes_per_sec,
+        paste_active: status.paste_active,
+        last_error: status.last_error,
     }
 }
 
@@ -758,6 +799,9 @@ pub(super) struct ViewerOpened {
 /// Captured when the companion queues the command, not when the pipe drains.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ViewerCommandEnvelope {
+    /// Carried only on ReleaseInput (hide) and explicit IDR (restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_paused: Option<bool>,
     pub geometry_generation: u64,
     #[serde(flatten)]
     pub request: UserViewerClientMessage,

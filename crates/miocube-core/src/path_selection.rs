@@ -6,9 +6,13 @@ use iroh::endpoint::transports::{ConnectionPathSelector, PathSelection, PathSele
 use n0_future::time::Instant;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, hash_map::RandomState},
+    hash::BuildHasher,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -93,7 +97,7 @@ impl PathSelectionPolicy {
         Ok(Arc::new(QualityPathSelector {
             policy: self.clone(),
             carriers,
-            member_memory: Mutex::new(MemberFusionMemory::default()),
+            member_memory: Default::default(),
         }))
     }
 }
@@ -233,7 +237,7 @@ impl PathScore {
 struct QualityPathSelector {
     policy: PathSelectionPolicy,
     carriers: CarrierClasses,
-    member_memory: Mutex<MemberFusionMemory>,
+    member_memory: ShardedMemory,
 }
 impl ConnectionPathSelector for QualityPathSelector {
     fn reevaluation_interval(&self) -> Option<Duration> {
@@ -304,7 +308,12 @@ impl ConnectionPathSelector for QualityPathSelector {
             candidates: &candidates,
         };
         let decision = if bindings.member {
-            let mut memory = self.member_memory.lock().unwrap_or_else(|e| e.into_inner());
+            self.member_memory.sweep_if_due(round.now);
+            let mut memory = self
+                .member_memory
+                .shard(round.identity.0)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             decide(&mut memory, round)
         } else {
             decide_ordinary(round, bindings.current_suspect)
@@ -387,9 +396,89 @@ const DEGRADATION_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const DEGRADATION_CLEAN_RESET_AFTER: Duration = Duration::from_secs(300);
 const CONNECTION_MEMORY_IDLE_PRUNE: Duration = Duration::from_secs(300);
 
+// Stable IDs can be aligned pointers; don't shard on their low bits.
+#[derive(Debug)]
+struct ShardedMemory {
+    hash: RandomState,
+    shards: [Mutex<MemberFusionMemory>; 16],
+    started: Instant,
+    sweep_tick: AtomicUsize,
+}
+
+impl Default for ShardedMemory {
+    fn default() -> Self {
+        Self {
+            hash: RandomState::new(),
+            shards: Default::default(),
+            started: Instant::now(),
+            sweep_tick: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ShardedMemory {
+    // Sweep even the shards that stopped receiving selections. Never wait
+    // for a busy scorer and never catch up missed ticks in a burst.
+    fn sweep_if_due(&self, now: Instant) {
+        let tick = (now.saturating_duration_since(self.started).as_secs() / 5) as usize;
+        let previous = self.sweep_tick.load(Ordering::Relaxed);
+        if previous >= tick
+            || self
+                .sweep_tick
+                .compare_exchange(previous, tick, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        for shard in &self.shards {
+            if let Ok(mut memory) = shard.try_lock() {
+                memory.prune(now);
+            }
+        }
+    }
+
+    fn shard(&self, id: usize) -> &Mutex<MemberFusionMemory> {
+        &self.shards[self.hash.hash_one(id) as usize % self.shards.len()]
+    }
+}
+
 #[derive(Debug, Default)]
 struct MemberFusionMemory {
     connections: HashMap<usize, ConnectionMemory>,
+    by_age: BTreeSet<(Instant, usize)>,
+}
+
+impl MemberFusionMemory {
+    fn prune(&mut self, now: Instant) {
+        for _ in 0..8 {
+            let Some(&(seen, oldest)) = self.by_age.first() else {
+                break;
+            };
+            if now.saturating_duration_since(seen) < CONNECTION_MEMORY_IDLE_PRUNE {
+                break;
+            }
+            self.by_age.pop_first();
+            self.connections.remove(&oldest);
+        }
+    }
+
+    fn touch(&mut self, id: usize, generation: u64, now: Instant) -> &mut ConnectionMemory {
+        // Exactly one index entry per connection. Never let a burst of missed
+        // close notifications turn a selector call into a whole-table sweep.
+        if let Some(previous) = self.connections.get(&id) {
+            self.by_age.remove(&(previous.last_seen, id));
+            if now.saturating_duration_since(previous.last_seen) >= CONNECTION_MEMORY_IDLE_PRUNE {
+                self.connections.remove(&id);
+            }
+        }
+        self.by_age.insert((now, id));
+        let conn = self
+            .connections
+            .entry(id)
+            .or_insert_with(|| ConnectionMemory::new(now, generation));
+        conn.last_seen = now;
+        conn
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -622,15 +711,7 @@ fn decide<'round>(
         return decision;
     }
     let &(conn_id, network_generation) = identity;
-    memory.connections.retain(|id, entry| {
-        *id == conn_id
-            || now.saturating_duration_since(entry.last_seen) < CONNECTION_MEMORY_IDLE_PRUNE
-    });
-    let conn = memory
-        .connections
-        .entry(conn_id)
-        .or_insert_with(|| ConnectionMemory::new(now, network_generation));
-    conn.last_seen = now;
+    let conn = memory.touch(conn_id, network_generation, now);
 
     // Detect real access-network or topology changes (network_change_generation bumped or a
     // brand-new direct PathId appeared) and immediately clear stale per-path degradation
@@ -1168,6 +1249,35 @@ fn decide<'round>(
 mod member_fusion_selector_tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn idle_pruning_is_bounded_and_refreshes_do_not_accumulate() {
+        let shards = ShardedMemory::default();
+        let mut memory = shards.shard(42).lock().unwrap();
+        let now = shards.started;
+        for id in 0..32 {
+            memory.touch(id, 1, now);
+        }
+        for _ in 0..100 {
+            memory.touch(0, 1, now + Duration::from_secs(1));
+        }
+        assert_eq!(memory.by_age.len(), 32);
+        let later = now + CONNECTION_MEMORY_IDLE_PRUNE;
+        memory.touch(31, 2, later);
+        assert_eq!(memory.connections[&31].network_generation, 2);
+        drop(memory);
+        for _ in 0..100 {
+            shards.sweep_if_due(later);
+        }
+        let mut memory = shards.shard(42).lock().unwrap();
+        assert_eq!(memory.connections.len(), 24);
+        for _ in 0..3 {
+            memory.prune(later);
+        }
+        assert_eq!(memory.connections.len(), 2);
+        assert_eq!(memory.by_age.len(), 2);
+        assert!(memory.connections.contains_key(&0));
+    }
 
     #[test]
     fn initial_ranking_is_transitive_for_overlapping_tolerance_windows() {

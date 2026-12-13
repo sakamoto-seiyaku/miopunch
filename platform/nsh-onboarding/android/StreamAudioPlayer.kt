@@ -21,6 +21,7 @@ internal class StreamAudioPlayer(
     context: Context,
     private val poll: (ByteBuffer, LongArray) -> Int,
     private val subscribe: (Boolean) -> Unit,
+    private val wake: () -> Unit,
     private val unavailable: () -> Unit
 ) {
     private val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -35,8 +36,8 @@ internal class StreamAudioPlayer(
     @Volatile var volume = 1f
     private val generation = AtomicInteger()
     private val devices = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { generation.incrementAndGet() }
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { generation.incrementAndGet() }
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { generation.incrementAndGet(); wake() }
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { generation.incrementAndGet(); wake() }
     }
     private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes)
@@ -82,6 +83,7 @@ internal class StreamAudioPlayer(
         if (closed) return
         closed = true
         listen(false)
+        wake()
         manager.unregisterAudioDeviceCallback(devices)
     }
 
@@ -165,7 +167,7 @@ internal class StreamAudioPlayer(
                 val output = track ?: continue
                 output.setVolume(volume.coerceIn(0f, 1f))
                 while (enabled && !closed && current == generation.get()) {
-                    val index = codec.dequeueOutputBuffer(info, 0)
+                    val index = codec.dequeueOutputBuffer(info, 4_000)
                     if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
                     if (index < 0) break
                     try {

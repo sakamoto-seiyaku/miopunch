@@ -4,6 +4,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -48,7 +49,7 @@ impl Connecting {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        conn_events: crate::endpoint::EventReceiver,
         sender: Pin<Box<dyn UdpSender>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
@@ -61,18 +62,19 @@ impl Connecting {
                 conn,
                 handle,
                 endpoint_events,
-                conn_events,
                 on_handshake_data_send,
                 on_connected_send,
                 sender,
                 runtime.clone(),
             )),
             shared: Shared::default(),
+            ingress: conn_events.ingress.clone(),
             driver_stopped,
         })));
 
         let driver = ConnectionDriver(
             conn.clone(),
+            conn_events,
             #[cfg(wasm_browser)]
             crate::runtime::DriverYield::default(),
         );
@@ -262,6 +264,8 @@ impl Future for ZeroRttAccepted {
 #[derive(Debug)]
 struct ConnectionDriver(
     ConnectionRef,
+    // Drop queued packet charges with the driver, even if handles survive.
+    crate::endpoint::EventReceiver,
     #[cfg(wasm_browser)] crate::runtime::DriverYield,
 );
 
@@ -271,7 +275,7 @@ impl Future for ConnectionDriver {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         #[cfg(wasm_browser)]
-        if this.1.poll(cx).is_pending() {
+        if this.2.poll(cx).is_pending() {
             return Poll::Pending;
         }
         let conn = &mut *this.0.lock_without_waking("poll");
@@ -280,7 +284,7 @@ impl Future for ConnectionDriver {
         let span = debug_span!("drive", id = conn.handle.0);
         let _guard = span.enter();
 
-        let mut budget_exhausted = match conn.process_conn_events(&this.0.shared, cx) {
+        let mut budget_exhausted = match conn.process_conn_events(&this.0.shared, &mut this.1, cx) {
             Ok(exhausted) => exhausted,
             Err(e) => {
                 conn.terminate(e, &this.0.shared);
@@ -316,7 +320,7 @@ impl Future for ConnectionDriver {
                 if budget_exhausted {
                     // Bound ready IO without adding a host timer to each
                     // elapsed QUIC pacing/protocol timeout.
-                    this.1.schedule(&*conn.runtime, cx);
+                    this.2.schedule(&*conn.runtime, cx);
                 } else {
                     cx.waker().wake_by_ref();
                 }
@@ -381,7 +385,7 @@ impl Connection {
     /// [`SendStream`]: crate::SendStream
     /// [`RecvStream`]: crate::RecvStream
     pub fn open_bi(&self) -> OpenBi<'_> {
-        OpenBi::new(&self.0, false)
+        OpenBi::new(&self.0, OpenMode::Unreserved)
     }
 
     /// Accept the next incoming uni-directional stream
@@ -742,7 +746,7 @@ impl Connection {
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram {
             conn: &self.0,
-            tag: None,
+            normal: None,
             data: Some(data),
             notify: self.0.shared.datagrams_unblocked.notified(),
         }
@@ -750,19 +754,62 @@ impl Connection {
 
     /// Queue a tagged normal-priority datagram, waiting for its class budget.
     pub fn send_normal_datagram_wait(&self, data: Bytes, tag: u64) -> SendDatagram<'_> {
+        self.send_normal_datagram_wait_bounded(data, tag, NonZeroUsize::MAX)
+    }
+
+    /// Wait for both the class budget and room under a frame ceiling.
+    pub fn send_normal_datagram_wait_bounded(
+        &self,
+        data: Bytes,
+        tag: u64,
+        max_pending: NonZeroUsize,
+    ) -> SendDatagram<'_> {
         SendDatagram {
-            tag: Some(tag),
+            normal: Some((tag, max_pending)),
             ..self.send_datagram_wait(data)
         }
     }
 
     /// Retract matching unpacketized normal datagrams and wake blocked senders.
     pub fn purge_datagrams_by_tag(&self, tag: u64) -> usize {
+        self.purge_datagrams_by_tags(&[tag])
+    }
+
+    /// Retract all still-queued normal fragments of these tags under one lock.
+    pub fn purge_datagrams_by_tags(&self, tags: &[u64]) -> usize {
+        let mut state = self.0.lock_and_wake("purge_datagrams_by_tags");
+        let removed = state.inner.datagrams().purge_datagrams_by_tags(tags);
+        if removed == 0 {
+            state.skip_waking();
+        }
+        removed
+    }
+
+    /// Pending ingress charge in bytes, packets shed, and peak dequeue age.
+    /// This snapshot does not take the connection lock.
+    pub fn ingress_stats(&self) -> (usize, usize, Duration) {
+        self.0.ingress.connection.stats()
+    }
+
+    /// FIFO head, frame count, charged bytes and wrapping packetized payload bytes.
+    pub fn normal_datagram_backlog(&self) -> (Option<u64>, usize, usize, u64) {
         self.0
-            .lock_and_wake("purge_datagrams_by_tag")
+            .lock_without_waking("normal_datagram_backlog")
             .inner
             .datagrams()
-            .purge_datagrams_by_tag(tag)
+            .normal_backlog()
+    }
+
+    /// Try high (None) or normal (tag, frame ceiling) without evicting or parking.
+    /// Returns the original payload only on pressure, and the normal FIFO head
+    /// sampled under the same lock. Retry pressure with the matching wait method.
+    pub fn try_send_datagram_non_evicting(
+        &self,
+        data: Bytes,
+        normal: Option<(u64, NonZeroUsize)>,
+    ) -> Result<(Option<Bytes>, Option<u64>), SendDatagramError> {
+        let mut state = self.0.lock_and_wake("try_send_datagram_non_evicting");
+        state.admit_datagram(data, normal)
     }
 
     /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`].
@@ -942,10 +989,10 @@ impl Connection {
 
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
     ///
-    /// No streams may be opened by the peer unless fewer than `count` are already open. Large
-    /// `count`s increase both minimum and worst-case memory consumption.
-    /// After `enable_bi_control_reserve`, a nonzero count excludes that one
-    /// reserved control stream; zero still disables new incoming streams.
+    /// With member control reservation, counts above two exclude both maintenance
+    /// and pairing. Counts one and two use compact windows of two and three
+    /// streams respectively. Zero stops replenishment; no reduction can revoke
+    /// previously advertised credit.
     pub fn set_max_concurrent_bi_streams(&self, count: VarInt) {
         let mut conn = self.0.lock_and_wake("set_max_concurrent_bi_streams");
         conn.inner.set_max_concurrent_streams(Dir::Bi, count);
@@ -1078,26 +1125,41 @@ impl Future for OpenUni<'_> {
     type Output = Result<SendStream, ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_open(ctx, this.conn, this.notify, Dir::Uni, false))?;
+        let (conn, id, is_0rtt) = ready!(poll_open(
+            ctx,
+            this.conn,
+            this.notify,
+            Dir::Uni,
+            OpenMode::Unreserved
+        ))?;
         Poll::Ready(Ok(SendStream::new(conn, id, is_0rtt)))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OpenMode {
+    Unreserved,
+    Ordinary,
+    SingleBusiness,
+    PairedData,
+    Maintenance,
 }
 
 pin_project! {
     /// Future produced by [`Connection::open_bi`]
     pub struct OpenBi<'a> {
         conn: &'a ConnectionRef,
-        control_reserve: bool,
+        mode: OpenMode,
         #[pin]
         notify: Notified<'a>,
     }
 }
 
 impl<'a> OpenBi<'a> {
-    pub(crate) fn new(conn: &'a ConnectionRef, control_reserve: bool) -> Self {
+    pub(crate) fn new(conn: &'a ConnectionRef, mode: OpenMode) -> Self {
         Self {
             conn,
-            control_reserve,
+            mode,
             notify: conn.shared.stream_budget_available[Dir::Bi as usize].notified(),
         }
     }
@@ -1107,13 +1169,8 @@ impl Future for OpenBi<'_> {
     type Output = Result<(SendStream, RecvStream), ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let (conn, id, is_0rtt) = ready!(poll_open(
-            ctx,
-            this.conn,
-            this.notify,
-            Dir::Bi,
-            *this.control_reserve
-        ))?;
+        let (conn, id, is_0rtt) =
+            ready!(poll_open(ctx, this.conn, this.notify, Dir::Bi, *this.mode))?;
 
         Poll::Ready(Ok((
             SendStream::new(conn.clone(), id, is_0rtt),
@@ -1127,21 +1184,29 @@ fn poll_open<'a>(
     conn: &'a ConnectionRef,
     mut notify: Pin<&mut Notified<'a>>,
     dir: Dir,
-    control_reserve: bool,
+    mode: OpenMode,
 ) -> Poll<Result<(ConnectionRef, StreamId, bool), ConnectionError>> {
     let mut state = conn.lock_without_waking("poll_open");
     if let Some(ref e) = state.error {
         return Poll::Ready(Err(e.clone()));
     }
-    let id = if control_reserve {
-        state.inner.streams().open_bi_with_control_reserve()
-    } else {
-        state.inner.streams().open(dir)
+    let mut streams = state.inner.streams();
+    let id = match mode {
+        OpenMode::Unreserved => streams.open(dir),
+        OpenMode::Ordinary | OpenMode::SingleBusiness => streams.open_single_business(),
+        OpenMode::PairedData => streams.open_paired_data(),
+        OpenMode::Maintenance => streams.open_bi_with_reserve(1),
     };
     if let Some(id) = id {
         let is_0rtt = state.inner.side().is_client() && state.inner.is_handshaking();
         drop(state); // Release the lock so clone can take it
         return Poll::Ready(Ok((conn.clone(), id, is_0rtt)));
+    }
+    if matches!(
+        mode,
+        OpenMode::Ordinary | OpenMode::SingleBusiness | OpenMode::PairedData
+    ) {
+        state.waiting_for_business_bi = true;
     }
     loop {
         match notify.as_mut().poll(ctx) {
@@ -1302,48 +1367,68 @@ pin_project! {
     /// Future produced by [`Connection::send_datagram_wait`]
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
-        tag: Option<u64>,
+        normal: Option<(u64, NonZeroUsize)>,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
     }
 }
 
-impl Future for SendDatagram<'_> {
-    type Output = Result<(), SendDatagramError>;
-    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        let mut state = this.conn.lock_and_wake("SendDatagram::poll");
-        if let Some(ref e) = state.error {
-            return Poll::Ready(Err(SendDatagramError::ConnectionLost(e.clone())));
+impl State {
+    fn admit_datagram(
+        &mut self,
+        data: Bytes,
+        normal: Option<(u64, NonZeroUsize)>,
+    ) -> Result<(Option<Bytes>, Option<u64>), SendDatagramError> {
+        if let Some(ref e) = self.error {
+            return Err(SendDatagramError::ConnectionLost(e.clone()));
         }
         use proto::SendDatagramError::*;
-        let data = this.data.take().unwrap();
-        let mut datagrams = state.inner.datagrams();
-        let result = match *this.tag {
-            Some(tag) => datagrams.send_normal(data, tag),
+        let mut datagrams = self.inner.datagrams();
+        let result = match normal {
+            Some((tag, limit)) => datagrams.send_normal_bounded(data, tag, limit),
             None => datagrams.send(data, false),
         };
+        let head = datagrams.normal_backlog().0;
         match result {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(e) => Poll::Ready(Err(match e {
-                Blocked(data) => {
-                    this.data.replace(data);
-                    loop {
-                        match this.notify.as_mut().poll(ctx) {
-                            Poll::Pending => return Poll::Pending,
-                            // Spurious wakeup, get a new future
-                            Poll::Ready(()) => this
-                                .notify
-                                .set(this.conn.shared.datagrams_unblocked.notified()),
-                        }
-                    }
-                }
-                UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
-                Disabled => SendDatagramError::Disabled,
-                TooLarge => SendDatagramError::TooLarge,
-            })),
+            Ok(()) => Ok((None, head)),
+            Err(Blocked(data)) => Ok((Some(data), head)),
+            Err(UnsupportedByPeer) => Err(SendDatagramError::UnsupportedByPeer),
+            Err(Disabled) => Err(SendDatagramError::Disabled),
+            Err(TooLarge) => Err(SendDatagramError::TooLarge),
         }
+    }
+}
+
+impl SendDatagram<'_> {
+    /// Poll admission and sample the oldest pending normal tag atomically.
+    /// With a single writer, retire only ledger entries before this FIFO head;
+    /// None means no normal fragments remain retractable.
+    pub fn poll_with_oldest(
+        self: Pin<&mut Self>,
+        ctx: &mut Context<'_>,
+    ) -> Poll<Result<Option<u64>, SendDatagramError>> {
+        let mut this = self.project();
+        let mut state = this.conn.lock_and_wake("SendDatagram::poll");
+        let (blocked, head) = state.admit_datagram(this.data.take().unwrap(), *this.normal)?;
+        let Some(data) = blocked else {
+            return Poll::Ready(Ok(head));
+        };
+        this.data.replace(data);
+        loop {
+            // The connection lock covers both admission and waiter registration.
+            ready!(this.notify.as_mut().poll(ctx));
+            this.notify
+                .set(this.conn.shared.datagrams_unblocked.notified());
+        }
+    }
+}
+
+impl Future for SendDatagram<'_> {
+    type Output = Result<(), SendDatagramError>;
+
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_with_oldest(ctx).map_ok(|_| ())
     }
 }
 
@@ -1491,6 +1576,7 @@ pub(crate) struct ConnectionInner {
     /// Kept private intentionally, use [`Self::lock_and_wake`].
     state: Mutex<State>,
     pub(crate) shared: Shared,
+    ingress: Arc<crate::endpoint::Ingress>,
     pub(crate) driver_stopped: watch::Receiver<()>,
 }
 
@@ -1502,6 +1588,7 @@ impl ConnectionInner {
     pub(crate) fn lock_and_wake(&self, purpose: &'static str) -> WakeGuard<'_> {
         WakeGuard {
             guard: self.state.lock(purpose),
+            shared: &self.shared,
             wake: true,
         }
     }
@@ -1513,6 +1600,7 @@ impl ConnectionInner {
     pub(crate) fn lock_without_waking(&self, purpose: &'static str) -> WakeGuard<'_> {
         WakeGuard {
             guard: self.state.lock(purpose),
+            shared: &self.shared,
             wake: false,
         }
     }
@@ -1524,6 +1612,7 @@ pub(crate) struct WakeGuard<'a> {
     #[deref]
     #[deref_mut]
     guard: MutexGuard<'a, State>,
+    shared: &'a Shared,
     wake: bool,
 }
 
@@ -1535,6 +1624,14 @@ impl WakeGuard<'_> {
 
 impl Drop for WakeGuard<'_> {
     fn drop(&mut self) {
+        // The last paired or local half can close after MAX_STREAMS, even
+        // in a read that emits no frames. Recheck the same admission rule.
+        if self.guard.waiting_for_business_bi
+            && self.guard.inner.streams().single_business_unblocked()
+        {
+            self.guard.waiting_for_business_bi = false;
+            self.shared.stream_budget_available[Dir::Bi as usize].notify_waiters();
+        }
         if self.wake {
             self.guard.wake();
         }
@@ -1588,6 +1685,7 @@ pub(crate) struct Shared {
 
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
+    waiting_for_business_bi: bool,
     driver: Option<Waker>,
     handle: ConnectionHandle,
     on_handshake_data: Option<oneshot::Sender<()>>,
@@ -1596,13 +1694,14 @@ pub(crate) struct State {
     handshake_confirmed: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
-    conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
-    pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
+    pub(crate) stopped: FxHashMap<StreamId, Vec<(u64, Waker)>>,
+    pub(crate) next_stop_waiter: u64,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
+    pub(crate) probe_waiters: Vec<crate::path::ProbeWaiter>,
     /// Tracks paths being opened
     pub(crate) open_path: FxHashMap<PathId, watch::Sender<Result<(), PathError>>>,
     /// Tracks reference counts for paths.
@@ -1636,7 +1735,6 @@ impl State {
         inner: proto::Connection,
         handle: ConnectionHandle,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
         sender: Pin<Box<dyn UdpSender>>,
@@ -1644,6 +1742,7 @@ impl State {
     ) -> Self {
         Self {
             inner,
+            waiting_for_business_bi: false,
             driver: None,
             handle,
             on_handshake_data: Some(on_handshake_data),
@@ -1652,11 +1751,12 @@ impl State {
             handshake_confirmed: false,
             timer: None,
             timer_deadline: None,
-            conn_events,
             endpoint_events,
             blocked_writers: FxHashMap::default(),
             blocked_readers: FxHashMap::default(),
             stopped: FxHashMap::default(),
+            next_stop_waiter: 0,
+            probe_waiters: Vec::new(),
             open_path: FxHashMap::default(),
             error: None,
             transmit: PathIo::new(sender),
@@ -1687,8 +1787,10 @@ impl State {
     fn process_conn_events(
         &mut self,
         shared: &Shared,
+        events_rx: &mut crate::endpoint::EventReceiver,
         cx: &mut Context<'_>,
     ) -> Result<bool, ConnectionError> {
+        let now = self.runtime.now();
         #[cfg(wasm_browser)]
         let mut events = 0;
         loop {
@@ -1699,7 +1801,7 @@ impl State {
                 }
                 events += 1;
             }
-            match self.conn_events.poll_recv(cx) {
+            match events_rx.poll_recv(cx, now) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
                     self.transmit.sender = sender;
                     self.inner.handle_network_change(None, self.runtime.now());
@@ -1780,6 +1882,9 @@ impl State {
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
+                    if dir == Dir::Bi {
+                        self.waiting_for_business_bi = false;
+                    }
                     shared.stream_budget_available[dir as usize].notify_waiters();
                 }
                 Stream(StreamEvent::Finished { id }) => wake_stream_notify(id, &mut self.stopped),
@@ -1849,6 +1954,7 @@ impl State {
                 }
             }
         }
+        crate::path::ProbeWaiter::resolve(&mut self.probe_waiters, &self.inner);
     }
 
     fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
@@ -1921,6 +2027,7 @@ impl State {
         }
         shared.handshake_confirmed.notify_waiters();
         wake_all_notify(&mut self.stopped);
+        self.probe_waiters.clear();
         shared.closed.notify_waiters();
         // Send to the registered on_closed futures.
         if !self.on_closed.is_empty() {
@@ -2013,16 +2120,20 @@ fn wake_all(wakers: &mut FxHashMap<StreamId, Waker>) {
     wakers.drain().for_each(|(_, waker)| waker.wake())
 }
 
-fn wake_stream_notify(stream_id: StreamId, wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
-    if let Some(notify) = wakers.remove(&stream_id) {
-        notify.notify_waiters()
+fn wake_stream_notify(stream_id: StreamId, wakers: &mut FxHashMap<StreamId, Vec<(u64, Waker)>>) {
+    if let Some(waiters) = wakers.remove(&stream_id) {
+        for (_, waker) in waiters {
+            waker.wake();
+        }
     }
 }
 
-fn wake_all_notify(wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
-    wakers
-        .drain()
-        .for_each(|(_, notify)| notify.notify_waiters())
+fn wake_all_notify(wakers: &mut FxHashMap<StreamId, Vec<(u64, Waker)>>) {
+    for (_, waiters) in wakers.drain() {
+        for (_, waker) in waiters {
+            waker.wake();
+        }
+    }
 }
 
 /// Errors that can arise when sending a datagram
@@ -2100,7 +2211,7 @@ mod tests {
             )
             .unwrap();
         let (endpoint_tx, mut endpoint_rx) = mpsc::unbounded_channel();
-        let (_conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let (_conn_tx, conn_rx) = crate::endpoint::event_channel(Arc::default());
         let (handshake_tx, _) = oneshot::channel();
         let (connected_tx, _) = oneshot::channel();
         let (driver_lifetime, driver_stopped) = watch::channel(());
@@ -2108,7 +2219,6 @@ mod tests {
             inner,
             handle,
             endpoint_tx,
-            conn_rx,
             handshake_tx,
             connected_tx,
             Box::pin(FailingSender),
@@ -2123,10 +2233,11 @@ mod tests {
             ConnectionInner {
                 state: Mutex::new(state),
                 shared: Shared::default(),
+                ingress: conn_rx.ingress.clone(),
                 driver_stopped,
             },
         ))));
-        let mut driver = ConnectionDriver(conn.0.clone());
+        let mut driver = ConnectionDriver(conn.0.clone(), conn_rx);
         let closed_wakes = Arc::new(WakeCount::default());
         let closed_waker = closed_wakes.clone().into();
         let mut close_cx = Context::from_waker(&closed_waker);

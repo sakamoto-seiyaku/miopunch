@@ -2,12 +2,12 @@
 
 use super::{apply_peer_rules, rpc};
 use crate::node::Action;
+use miocube_native::native_client::ClientError;
 use miocube_types::{
     VerifyingKeyId,
     host_ipc::{HostControl, UserControlRequest as Request, UserControlResponse as Response},
     virtual_network::{SubnetAcceptMode, VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
 };
-use miocube_native::native_client::ClientError;
 
 pub(super) async fn virtual_network_status(
     control: &dyn HostControl,
@@ -15,6 +15,21 @@ pub(super) async fn virtual_network_status(
     match rpc(control, Request::VirtualNetworkStatus).await? {
         Response::VirtualNetworkStatus { status } => Ok(status),
         _ => Err("后台服务未返回虚拟组网状态。".into()),
+    }
+}
+
+pub(super) async fn subnet_conflicts(
+    control: &dyn HostControl,
+    query: miocube_types::virtual_network::SubnetConflictQuery,
+) -> Result<crate::node::ConflictDetail, ClientError> {
+    let request = Request::SubnetConflicts {
+        query: query.clone(),
+    };
+    match rpc(control, request).await? {
+        Response::SubnetConflicts { page } if page.revision == query.revision => {
+            Ok((query, std::sync::Arc::new(page)))
+        }
+        _ => Err("路由已变化，请刷新虚拟组网状态。".into()),
     }
 }
 
@@ -46,6 +61,9 @@ pub(super) async fn perform_virtual_network(
         Action::ClaimVirtualIpConflict { .. } => {
             return Err("后台服务控制协议暂不支持重新申领虚拟地址。".into());
         }
+        #[cfg(target_os = "android")]
+        Action::AdvertiseSubnetRoute { .. } => return Err("Wi-Fi 网段必须在本机确认。".into()),
+        #[cfg(not(target_os = "android"))]
         Action::AdvertiseSubnetRoute {
             cidr,
             label,

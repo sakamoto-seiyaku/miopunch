@@ -115,59 +115,83 @@ async fn tcp(
         if !custom.contains(&direct.transport_id()) || direct.traversal().is_none() {
             return None;
         }
-        let binding = direct.bindings().into_iter().find(|binding| family.matches(*binding))?;
+        let binding = direct
+            .bindings()
+            .into_iter()
+            .find(|binding| family.matches(*binding))?;
         Some((direct, binding))
     });
     let format = ControlMessageFormat::Fixed { length: 1 };
-    exchange.send_message(format, &[u8::from(local.is_some())]).await?;
+    exchange
+        .send_message(format, &[u8::from(local.is_some())])
+        .await?;
     let (direct, configured) = match exchange.recv_message(format).await?.as_slice() {
         [1] => local.ok_or(io::ErrorKind::Unsupported)?,
         [0] => return Err(io::ErrorKind::Unsupported.into()),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
-    let deadline = control.caller_deadline().expect("restricted admission deadline").into();
+    let deadline = control
+        .caller_deadline()
+        .expect("restricted admission deadline")
+        .into();
     let building = &policy.member_fusion().expect("member fusion").building;
     let observers = direct.observers();
     let binding = if !observers.is_empty() {
         let (binding, destination) = super::physical::observer_binding(
-                &control.endpoint.inner,
-                family,
-                observers.into_iter().map(|url| (url, 3478)),
-                Some(configured),
-                deadline,
-            )
-            .await?;
-        Some((binding, control.endpoint.binding_route_generation(binding, destination)?))
+            &control.endpoint.inner,
+            family,
+            observers.into_iter().map(|url| (url, 3478)),
+            Some(configured),
+            deadline,
+        )
+        .await?;
+        Some((
+            binding,
+            control
+                .endpoint
+                .binding_route_generation(binding, destination)?,
+        ))
     } else {
         None
     };
-    let rendezvous = async { loop {
-        let mut changed = building.subscribe();
-        let permit = match &binding {
-            Some((binding, validity)) => {
-                let scope = control.endpoint.inner.punching_scope(*binding, true)?;
-                building
-                    .physical
-                    .try_acquire(scope, control.remote_id())
-                    .map(|permit| permit.with_binding(*binding, validity.clone()))
+    let rendezvous = async {
+        loop {
+            let mut changed = building.subscribe();
+            let permit = match &binding {
+                Some((binding, validity)) => {
+                    let scope = control.endpoint.inner.punching_scope(*binding, true)?;
+                    building
+                        .physical
+                        .try_acquire(scope, control.remote_id())
+                        .map(|permit| permit.with_binding(*binding, validity.clone()))
+                }
+                None => Some(super::physical::MemberPunching::untracked()),
+            };
+            let ready = permit.is_some();
+            exchange.send_message(format, &[u8::from(ready)]).await?;
+            let peer_ready = match exchange.recv_message(format).await?.as_slice() {
+                [1] => true,
+                [0] => false,
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            };
+            if peer_ready && let Some(physical) = permit {
+                break io::Result::Ok(physical);
             }
-            None => Some(super::physical::MemberPunching::untracked()),
-        };
-        let ready = permit.is_some();
-        exchange.send_message(format, &[u8::from(ready)]).await?;
-        let peer_ready = match exchange.recv_message(format).await?.as_slice() {
-            [1] => true,
-            [0] => false,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        };
-        if peer_ready && let Some(physical) = permit { break io::Result::Ok(physical); }
-        // Neither peer has sampled. Release the ready side while the busy
-        // side waits for its existing owner, then rendezvous before retrying.
-        drop(permit);
-        if !ready { changed.changed().await.map_err(|_| io::ErrorKind::NotConnected)?; }
-        exchange.send_message(format, &[1]).await?;
-        if exchange.recv_message(format).await? != [1] { return Err(io::ErrorKind::InvalidData.into()); }
-    }};
+            // Neither peer has sampled. Release the ready side while the busy
+            // side waits for its existing owner, then rendezvous before retrying.
+            drop(permit);
+            if !ready {
+                changed
+                    .changed()
+                    .await
+                    .map_err(|_| io::ErrorKind::NotConnected)?;
+            }
+            exchange.send_message(format, &[1]).await?;
+            if exchange.recv_message(format).await? != [1] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    };
     let physical = tokio::select! { biased;
         _ = async {
             if let Some((_, validity)) = &binding {
@@ -178,7 +202,9 @@ async fn tcp(
         } => return Err(io::ErrorKind::Interrupted.into()),
         result = rendezvous => result?,
     };
-    let prepared = direct.prepare_bootstrap(control, &exchange, physical).await?;
+    let prepared = direct
+        .prepare_bootstrap(control, &exchange, physical)
+        .await?;
     let remote = direct::verify_direct(control, prepared)
         .await?
         .commit(control, &exchange)

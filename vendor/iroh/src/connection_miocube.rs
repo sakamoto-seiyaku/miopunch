@@ -186,7 +186,19 @@ impl<T: ConnectionState> Connection<T> {
     }
 
     pub(in super::super) fn open_member_bi(&self) -> noq::OpenBi<'_> {
-        self.inner.open_bi_with_control_reserve()
+        self.inner.open_member_business()
+    }
+
+    pub(in super::super) fn open_member_data(&self, paired: bool) -> noq::OpenBi<'_> {
+        if paired {
+            self.inner.open_paired_data()
+        } else {
+            self.inner.open_single_business()
+        }
+    }
+
+    pub(in super::super) fn open_member_maintenance(&self) -> noq::OpenBi<'_> {
+        self.inner.open_member_maintenance()
     }
 
     #[cfg(not(wasm_browser))]

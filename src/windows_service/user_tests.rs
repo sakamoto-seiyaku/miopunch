@@ -154,12 +154,16 @@ impl UserControlBackend for MockControlBackend {
                             host_mute_enabled: self.agent_hub.host_mute_enabled(),
                             ..Default::default()
                         }),
-                        clipboard: Some(ServiceClipboardSnapshot {
-                            service_status: serde_json::json!({
-                                "enabled": self.clipboard_enabled.load(Ordering::Acquire)
-                            }),
-                            clipboard_status: serde_json::json!({}),
-                        }),
+                        clipboard: Some(ServiceClipboardSnapshot::new(
+                            {
+                                let mut status = crate::clipboard::ClipboardStatus::new(
+                                    super::collab_clipboard::companion_capability(true),
+                                );
+                                status.enabled = self.clipboard_enabled.load(Ordering::Acquire);
+                                super::user_protocol::clipboard_status_dto(status)
+                            },
+                            [],
+                        )),
                         last_error: None,
                     };
                     UserControlResponse::UiSnapshot {
@@ -1033,15 +1037,13 @@ async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
         other => panic!("unexpected response: {other:?}"),
     };
     assert!(snap2.files.as_ref().expect("files").receiving);
-    assert_eq!(
+    assert!(
         snap2
             .clipboard
             .as_ref()
             .expect("clipboard")
-            .service_status
-            .get("enabled")
-            .and_then(|v| v.as_bool()),
-        Some(true)
+            .clipboard_status
+            .enabled
     );
     let stream2 = snap2.desktop_stream.as_ref().expect("desktop_stream");
     assert!(stream2.enabled);
@@ -1664,6 +1666,15 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         }
     );
 
+    // Hide releases controls. Audio keeps its own lifecycle.
+    input.set_video_paused(true).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+            .await
+            .unwrap(),
+        Some(RecordedInputCall::Event(ViewerEvent::ReleaseInput))
+    );
+
     // 4. Opus audio frame + AudioHostState update.
     let opus_frame = AudioFrame::opus(9, 20_000, vec![0x11, 0x22, 0x33, 0x44]);
     harness
@@ -1706,6 +1717,19 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         }
     );
     assert!(audio.host_muted());
+
+    // Repeated visibility events must not request two IDRs.
+    input.set_video_paused(false).await.unwrap();
+    input.set_video_paused(false).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+            .await
+            .unwrap(),
+        Some(RecordedInputCall::RequestKeyframe {
+            media_epoch: 1,
+            reason: KeyframeReason::Explicit
+        })
+    );
 
     // 5. Route sampler update propagates to viewer.
     tokio::time::timeout(Duration::from_secs(3), route_rx.wait_for(|v| v.is_some()))

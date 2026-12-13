@@ -185,22 +185,30 @@ impl From<AgentVideoFrame> for VideoPacket {
 
 /// A writer emits one fragment at a time, checking control/audio priority
 /// between chunks without making a second copy of the complete frame.
-struct VideoFragments {
+pub(super) struct VideoFragments {
     wire: MediaWire,
-    packet: VideoPacket,
+    packet: Arc<VideoPacket>,
     next_index: usize,
 }
 
-impl Iterator for VideoFragments {
-    type Item = IpcFrame;
+impl VideoFragments {
+    fn take_one(&mut self) -> Option<Self> {
+        if self.next_index * VIDEO_FRAGMENT_BYTES >= self.packet.media.frame.data.len() {
+            return None;
+        }
+        let descriptor = Self {
+            wire: self.wire,
+            packet: self.packet.clone(),
+            next_index: self.next_index,
+        };
+        self.next_index += 1;
+        Some(descriptor)
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    pub(super) fn parts(&self) -> ([u8; VIDEO_HEADER_LEN], &[u8]) {
         let packet = &self.packet;
         let frame = &packet.media.frame;
         let count = frame.data.len().div_ceil(VIDEO_FRAGMENT_BYTES);
-        if self.next_index == count {
-            return None;
-        }
         let start = self.next_index * VIDEO_FRAGMENT_BYTES;
         let end = (start + VIDEO_FRAGMENT_BYTES).min(frame.data.len());
         let chunk = &frame.data[start..end];
@@ -211,25 +219,37 @@ impl Iterator for VideoFragments {
         if packet.reconfigured {
             flags |= VIDEO_FLAG_RECONFIGURED;
         }
+        let mut header = [0; VIDEO_HEADER_LEN];
+        header[..8].copy_from_slice(&self.wire.leading_id(packet.media.scope).to_le_bytes());
+        header[8..16].copy_from_slice(&frame.sequence.to_le_bytes());
+        header[16..24].copy_from_slice(&frame.capture_us.to_le_bytes());
+        header[24] = flags;
+        header[25..27].copy_from_slice(&(self.next_index as u16).to_le_bytes());
+        header[27..29].copy_from_slice(&(count as u16).to_le_bytes());
+        header[29..33].copy_from_slice(&(frame.data.len() as u32).to_le_bytes());
+        if self.wire == MediaWire::Agent {
+            header[33..].copy_from_slice(&packet.media.scope.epoch.to_le_bytes());
+        }
+        (header, chunk)
+    }
+
+    pub(super) fn encode(self) -> IpcFrame {
+        let (header, chunk) = self.parts();
         let mut payload = Vec::with_capacity(VIDEO_HEADER_LEN + chunk.len());
-        payload.extend_from_slice(&self.wire.leading_id(packet.media.scope).to_le_bytes());
-        payload.extend_from_slice(&frame.sequence.to_le_bytes());
-        payload.extend_from_slice(&frame.capture_us.to_le_bytes());
-        payload.push(flags);
-        payload.extend_from_slice(&(self.next_index as u16).to_le_bytes());
-        payload.extend_from_slice(&(count as u16).to_le_bytes());
-        payload.extend_from_slice(&(frame.data.len() as u32).to_le_bytes());
-        let reconfig_epoch = match self.wire {
-            MediaWire::Agent => packet.media.scope.epoch,
-            MediaWire::ViewerProxy => 0,
-        };
-        payload.extend_from_slice(&reconfig_epoch.to_le_bytes());
+        payload.extend_from_slice(&header);
         payload.extend_from_slice(chunk);
-        self.next_index += 1;
-        Some(IpcFrame::Binary(BinaryFrame {
+        IpcFrame::Binary(BinaryFrame {
             channel: BinaryChannelKind::VideoFrame,
             payload,
-        }))
+        })
+    }
+}
+
+#[cfg(test)]
+impl Iterator for VideoFragments {
+    type Item = IpcFrame;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.take_one().map(Self::encode)
     }
 }
 
@@ -238,7 +258,7 @@ pub fn encode_video_frame_fragments(msg: &AgentVideoFrame) -> Result<Vec<IpcFram
     validate_video_frame(&msg.frame, msg.reconfigured)?;
     Ok(VideoFragments {
         wire: MediaWire::Agent,
-        packet: msg.clone().into(),
+        packet: Arc::new(msg.clone().into()),
         next_index: 0,
     }
     .collect())
@@ -449,6 +469,8 @@ struct PartialVideo {
     sequence: u64,
     meta: VideoMetadata,
     first_arrival: Instant,
+    // Append the in-order prefix directly. Only holes need sparse storage.
+    data: Vec<u8>,
     chunks: Vec<Option<Vec<u8>>>,
     missing: usize,
 }
@@ -512,6 +534,7 @@ impl VideoAssemblies {
                         sequence: frag.sequence,
                         meta,
                         first_arrival: now,
+                        data: Vec::new(),
                         chunks: vec![None; count],
                         missing: count,
                     });
@@ -519,9 +542,15 @@ impl VideoAssemblies {
                 }
             };
             let part = &mut self.partial[i];
-            let slot = &mut part.chunks[usize::from(frag.frag_index)];
-            if let Some(previous) = slot {
-                if previous.as_slice() != frag.chunk {
+            let index = usize::from(frag.frag_index);
+            let start = index * VIDEO_FRAGMENT_BYTES;
+            let previous = if start < part.data.len() {
+                Some(&part.data[start..start + frag.chunk.len()])
+            } else {
+                part.chunks[index].as_deref()
+            };
+            if let Some(previous) = previous {
+                if previous != frag.chunk {
                     self.partial.remove(i);
                     return Err(IpcError::ProtocolViolation(
                         "conflicting duplicate video fragment".to_owned(),
@@ -529,17 +558,23 @@ impl VideoAssemblies {
                 }
                 return Ok(None);
             }
-            *slot = Some(frag.chunk.to_vec());
+            if start == part.data.len() {
+                part.data.extend_from_slice(frag.chunk);
+                for slot in &mut part.chunks[index + 1..] {
+                    let Some(chunk) = slot.take() else { break };
+                    part.data.extend_from_slice(&chunk);
+                }
+            } else {
+                part.chunks[index] = Some(frag.chunk.to_vec());
+            }
             part.missing -= 1;
             if part.missing != 0 {
                 return Ok(None);
             }
-            let part = self.partial.remove(i).expect("completed video assembly");
-            let mut data = Vec::with_capacity(meta.total_len);
-            for chunk in part.chunks {
-                data.extend_from_slice(&chunk.expect("all fragments received"));
-            }
-            data
+            self.partial
+                .remove(i)
+                .expect("completed video assembly")
+                .data
         };
         Ok(Some(VideoPacket {
             media: ScopedFrame {
@@ -576,6 +611,7 @@ async fn sweep_partial_video(video: Weak<Mutex<VideoAssemblies>>, mut deadline: 
 
 /// A reader belongs to exactly one live session. Only an ordered control
 /// barrier can change the epoch of either track.
+#[derive(Clone)]
 pub(super) struct MediaReceiver {
     wire: MediaWire,
     session: SessionScope,
@@ -610,6 +646,53 @@ impl MediaReceiver {
         self.epochs.audio_epoch.saturating_add(1)
     }
 
+    pub(super) fn same_video(&self, other: &Self) -> bool {
+        self.epochs.media_epoch == other.epochs.media_epoch
+            && Arc::ptr_eq(&self.video, &other.video)
+    }
+
+    pub(super) fn video_owned(
+        &mut self,
+        mut body: Vec<u8>,
+    ) -> Result<Option<VideoPacket>, IpcError> {
+        let frag = decode_video_fragment(&body)?;
+        let scope = self
+            .wire
+            .track_scope(self.session, frag.leading_id, frag.reconfig_epoch);
+        if scope.session != self.session || scope.epoch != self.epochs.media_epoch {
+            return Ok(None);
+        }
+        if frag.frag_count != 1 {
+            return self.assemble(scope, frag);
+        }
+        let mut video = self.video.lock().unwrap();
+        video.expire(Instant::now());
+        if let Some(i) = video
+            .partial
+            .iter()
+            .position(|part| part.scope == scope && part.sequence == frag.sequence)
+        {
+            video.partial.remove(i);
+            return Err(IpcError::ProtocolViolation(
+                "inconsistent metadata across video fragments".to_owned(),
+            ));
+        }
+        drop(video);
+        let mut frame = Frame {
+            sequence: frag.sequence,
+            capture_us: frag.capture_us,
+            random_access: frag.random_access,
+            data: Vec::new(),
+        };
+        let reconfigured = frag.reconfigured;
+        body.drain(..VIDEO_HEADER_LEN);
+        frame.data = body;
+        Ok(Some(VideoPacket {
+            media: ScopedFrame { scope, frame },
+            reconfigured,
+        }))
+    }
+
     pub fn video(&mut self, body: &[u8]) -> Result<Option<VideoPacket>, IpcError> {
         let frag = decode_video_fragment(body)?;
         let scope = self
@@ -618,6 +701,14 @@ impl MediaReceiver {
         if scope.session != self.session || scope.epoch != self.epochs.media_epoch {
             return Ok(None);
         }
+        self.assemble(scope, frag)
+    }
+
+    fn assemble(
+        &self,
+        scope: TrackScope,
+        frag: VideoFragment<'_>,
+    ) -> Result<Option<VideoPacket>, IpcError> {
         let mut video = self.video.lock().unwrap();
         let packet = video.push(scope, frag, Instant::now());
         if !video.sweep_running
@@ -703,7 +794,8 @@ struct AudioQueue {
     session: SessionScope,
     epoch: u64,
     capacity: usize,
-    frames: VecDeque<ScopedFrame<AudioFrame>>,
+    frames: VecDeque<(Instant, ScopedFrame<AudioFrame>)>,
+    discontinuity: bool,
 }
 
 impl AudioQueue {
@@ -712,6 +804,7 @@ impl AudioQueue {
             session,
             epoch,
             capacity: capacity.max(1),
+            discontinuity: false,
             frames: VecDeque::new(),
         }
     }
@@ -721,6 +814,7 @@ impl AudioQueue {
             return false;
         }
         self.epoch = epoch;
+        self.discontinuity = false;
         self.frames.clear();
         true
     }
@@ -734,8 +828,23 @@ impl AudioQueue {
         if full {
             self.frames.pop_front();
         }
-        self.frames.push_back(packet);
+        self.discontinuity |= full;
+        self.frames.push_back((Instant::now(), packet));
         full
+    }
+
+    fn pop_fresh(&mut self) -> Option<(Instant, ScopedFrame<AudioFrame>)> {
+        while let Some((at, mut packet)) = self.frames.pop_front() {
+            if at.elapsed() >= crate::desktop_stream::DEFAULT_AUDIO_BACKLOG_BUDGET {
+                self.discontinuity = true;
+                continue;
+            }
+            if std::mem::take(&mut self.discontinuity) {
+                packet.frame.flags |= AUDIO_FLAG_DISCONTINUITY;
+            }
+            return Some((at, packet));
+        }
+        None
     }
 }
 
@@ -811,6 +920,20 @@ impl VideoQueue {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+    }
+}
+
+pub(super) enum PendingMedia {
+    Video(VideoFragments),
+    Audio(IpcFrame),
+}
+
+impl PendingMedia {
+    pub(super) fn encode(self) -> MediaOut {
+        match self {
+            Self::Video(fragment) => MediaOut::Video(fragment.encode()),
+            Self::Audio(frame) => MediaOut::Audio(frame),
+        }
     }
 }
 
@@ -897,24 +1020,25 @@ impl MediaEgress {
     }
 
     pub fn pop(&mut self) -> Option<MediaOut> {
-        if let Some(packet) = self.audio.frames.pop_front() {
-            return Some(MediaOut::Audio(encode_audio_wire(
+        self.take_next().map(PendingMedia::encode)
+    }
+
+    pub(super) fn take_next(&mut self) -> Option<PendingMedia> {
+        if let Some((_, packet)) = self.audio.pop_fresh() {
+            return Some(PendingMedia::Audio(encode_audio_wire(
                 self.wire.leading_id(packet.scope),
                 &packet.frame,
             )));
         }
-        if let Some(frag) = self.fragments.as_mut().and_then(Iterator::next) {
-            return Some(MediaOut::Video(frag));
+        if let Some(frag) = self.fragments.as_mut().and_then(VideoFragments::take_one) {
+            return Some(PendingMedia::Video(frag));
         }
         self.fragments = self.video.pop().map(|packet| VideoFragments {
             wire: self.wire,
-            packet,
+            packet: Arc::new(packet),
             next_index: 0,
         });
-        self.fragments
-            .as_mut()
-            .and_then(Iterator::next)
-            .map(MediaOut::Video)
+        self.fragments.as_mut()?.take_one().map(PendingMedia::Video)
     }
 }
 
@@ -984,15 +1108,19 @@ impl<C> AudioInbox<C> {
     }
 
     pub async fn next(&self) -> Option<AudioIn<C>> {
+        self.next_timed().await.map(|(_, item)| item)
+    }
+
+    pub(super) async fn next_timed(&self) -> Option<(Instant, AudioIn<C>)> {
         loop {
             let notified = self.ready.notified();
             {
                 let mut state = self.state.lock().unwrap();
                 if let Some(control) = state.control.pop() {
-                    return Some(AudioIn::Control(control));
+                    return Some((Instant::now(), AudioIn::Control(control)));
                 }
-                if let Some(frame) = state.audio.frames.pop_front() {
-                    return Some(AudioIn::Frame(frame));
+                if let Some((at, frame)) = state.audio.pop_fresh() {
+                    return Some((at, AudioIn::Frame(frame)));
                 }
                 if state.closed {
                     return None;
@@ -1042,7 +1170,7 @@ mod tests {
     fn fragments(wire: MediaWire, packet: VideoPacket) -> Vec<Vec<u8>> {
         VideoFragments {
             wire,
-            packet,
+            packet: Arc::new(packet),
             next_index: 0,
         }
         .map(|wire| match wire {
@@ -1406,6 +1534,20 @@ mod tests {
             assert_eq!(&frame.payload[..8], &audio_id.to_le_bytes());
             assert_eq!(input.audio(&frame.payload).unwrap(), Some(voice));
         }
+    }
+
+    #[test]
+    fn expired_audio_marks_the_next_live_packet_even_if_the_queue_drains() {
+        let mut queue = AudioQueue::new(SESSION, 1, 8);
+        queue.push(audio(1, 1));
+        queue.frames.front_mut().unwrap().0 -= Duration::from_millis(200);
+        assert!(queue.pop_fresh().is_none());
+        queue.push(audio(1, 2));
+        let (_, packet) = queue.pop_fresh().unwrap();
+        assert_eq!(packet.frame.seq, 2);
+        assert!(packet.frame.is_discontinuity());
+        queue.push(audio(1, 3));
+        assert_eq!(queue.pop_fresh().unwrap().1, audio(1, 3));
     }
 
     #[tokio::test]

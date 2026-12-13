@@ -7,7 +7,7 @@ use crate::file_transfer::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -52,6 +52,16 @@ impl Location {
             return self.path().is_absolute();
         }
         self.is_native_staging()
+    }
+
+    fn owns_staging(&self) -> bool {
+        let expected = match self {
+            Self::File { identity, .. } | Self::Tree { identity, .. } => *identity,
+            Self::Companion { .. } => return false,
+        };
+        tree_fs::open_root(self.path(), false)
+            .and_then(|file| super::file_identity(&file))
+            .is_ok_and(|id| id == expected)
     }
 
     fn is_native_staging(&self) -> bool {
@@ -147,10 +157,35 @@ pub(super) struct SettlementProbe {
     pub source_opens: usize,
 }
 
+#[derive(Default)]
+struct Probes {
+    due: BTreeSet<(tokio::time::Instant, String, String, u8)>,
+    by_peer: BTreeMap<(String, String), (tokio::time::Instant, u8)>,
+}
+
+impl Probes {
+    fn schedule(&mut self, at: tokio::time::Instant, peer: String, id: String, attempts: u8) {
+        self.by_peer
+            .insert((peer.clone(), id.clone()), (at, attempts));
+        self.due.insert((at, peer, id, attempts));
+    }
+
+    fn remove(&mut self, peer: String, id: String) {
+        let key = (peer, id);
+        if let Some((at, attempts)) = self.by_peer.remove(&key) {
+            self.due.remove(&(at, key.0, key.1, attempts));
+        }
+    }
+}
+
 struct Store {
     #[cfg(feature = "nat-lab-test-hooks")]
     probe: Mutex<SettlementProbe>,
     directory: PathBuf,
+    owner: crate::native_files::PrivateFileOwner,
+    writer: Mutex<()>,
+    cleared: Mutex<Probes>,
+    probe_changed: tokio::sync::Notify,
     records: Mutex<BTreeMap<String, (SystemTime, Record)>>,
 }
 
@@ -238,27 +273,47 @@ impl Journal {
                     destination,
                 } = record
             {
-                if recover_publication(&location, &destination.0, receipt.size)?
-                    == PublicationEvidence::Published
-                {
-                    record = Record::Saved {
-                        identity: checkpoint.identity,
-                        receipt,
-                        location: destination,
-                    };
-                    crate::native_files::write_private_atomic(
-                        &path,
-                        &serde_json::to_vec(&record)?,
-                    )?;
-                    cleanup_terminal_manifest(&directory, &id);
-                } else {
-                    // The intent alone grants no saved receipt. A still-owned
-                    // staging object can be reopened only on explicit Resume.
-                    record = Record::Receive {
+                let evidence = recover_publication(&location, &destination.0, receipt.size);
+                record = match evidence {
+                    Ok(PublicationEvidence::Published) => {
+                        let saved = Record::Saved {
+                            identity: checkpoint.identity.clone(),
+                            receipt: receipt.clone(),
+                            location: destination.clone(),
+                        };
+                        match crate::native_files::write_private_atomic(
+                            &path,
+                            &serde_json::to_vec(&saved)?,
+                        ) {
+                            Ok(()) => {
+                                cleanup_terminal_manifest(&directory, &id);
+                                saved
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "file receipt recovery deferred");
+                                Record::Publishing {
+                                    checkpoint,
+                                    location,
+                                    receipt,
+                                    destination,
+                                }
+                            }
+                        }
+                    }
+                    Ok(PublicationEvidence::InsufficientEvidence) if location.owns_staging() => {
+                        // Only a still-owned staging object can resume.
+                        Record::Receive {
+                            checkpoint,
+                            location,
+                        }
+                    }
+                    _ => Record::Publishing {
                         checkpoint,
                         location,
-                    };
-                }
+                        receipt,
+                        destination,
+                    },
+                };
             }
             if !metadata_only
                 && let Record::Cleared {
@@ -284,7 +339,22 @@ impl Journal {
             }
             records.insert(id, (fs::metadata(&path)?.modified()?, record));
         }
+        let now = tokio::time::Instant::now();
+        let mut cleared = Probes::default();
+        for (_, record) in records.values() {
+            if let Record::Cleared {
+                identity,
+                staging: None,
+            } = record
+            {
+                cleared.schedule(now, identity.peer.clone(), identity.offer.id.clone(), 0);
+            }
+        }
         let journal = Self(Arc::new(Store {
+            owner: Default::default(),
+            writer: Default::default(),
+            cleared: Mutex::new(cleared),
+            probe_changed: Default::default(),
             directory,
             records: Mutex::new(records),
             #[cfg(feature = "nat-lab-test-hooks")]
@@ -298,14 +368,34 @@ impl Journal {
         Ok(journal)
     }
 
+    #[cfg(test)]
     pub fn records(&self) -> Vec<Record> {
+        self.sorted_records(true)
+    }
+
+    pub fn restorable(&self) -> Vec<Record> {
+        self.sorted_records(false)
+    }
+
+    fn sorted_records(&self, include_cleared: bool) -> Vec<Record> {
         let records = self.0.records.lock().unwrap();
-        let mut sorted: Vec<_> = records.values().collect();
+        let mut sorted: Vec<_> = records
+            .values()
+            .filter(|(_, record)| {
+                include_cleared || !matches!(record, Record::Cleared { staging: None, .. })
+            })
+            .collect();
         sorted.sort_unstable_by_key(|(modified, record)| (!record.evictable(), *modified));
         sorted
             .into_iter()
             .map(|(_, record)| record.clone())
             .collect()
+    }
+
+    pub fn publishing(&self, id: &str) -> Option<Record> {
+        let records = self.0.records.lock().unwrap();
+        let record = &records.get(id)?.1;
+        matches!(record, Record::Publishing { .. }).then(|| record.clone())
     }
 
     pub fn receive(&self, id: &str) -> Option<(ReceiveCheckpoint, Location)> {
@@ -347,24 +437,70 @@ impl Journal {
         }
     }
 
+    pub async fn wait_for_probe(&self) {
+        loop {
+            let at = self.0.cleared.lock().unwrap().due.first().map(|key| key.0);
+            let Some(at) = at else {
+                self.0.probe_changed.notified().await;
+                continue;
+            };
+            tokio::select! {
+                _ = self.0.probe_changed.notified() => {}
+                _ = tokio::time::sleep_until(at) => return,
+            }
+        }
+    }
+
+    pub fn retry_peer(&self, peer: &str) {
+        let mut probes = self.0.cleared.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        let keys: Vec<_> = probes
+            .by_peer
+            .range((peer.to_owned(), String::new())..)
+            .take_while(|((key, _), _)| key == peer)
+            .filter(|(_, (at, _))| *at > now)
+            .take(32)
+            .map(|((_, id), _)| id.clone())
+            .collect();
+        if !keys.is_empty() {
+            for id in keys {
+                probes.remove(peer.to_owned(), id.clone());
+                probes.schedule(now, peer.to_owned(), id, 0);
+            }
+            self.0.probe_changed.notify_one();
+        }
+    }
+
     pub fn cleared_tasks(&self) -> Vec<file_transfer::TaskIdentity> {
-        self.0
-            .records
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|(_, record)| match record {
+        use tokio::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut due = self.0.cleared.lock().unwrap();
+        let mut page = Vec::new();
+        for _ in 0..32 {
+            if due.due.first().is_none_or(|key| key.0 > now) {
+                break;
+            }
+            let (_, peer, id, attempts) = due.due.pop_first().unwrap();
+            due.by_peer.remove(&(peer.clone(), id.clone()));
+            if let Some((
+                _,
                 Record::Cleared {
                     identity,
                     staging: None,
-                } => Some(identity.clone()),
-                _ => None,
-            })
-            .collect()
+                },
+            )) = self.0.records.lock().unwrap().get(&id)
+                && identity.peer == peer
+            {
+                page.push(identity.clone());
+                let delay = Duration::from_secs(10 << attempts.min(5));
+                due.schedule(now + delay, peer, id, attempts.saturating_add(1));
+            }
+        }
+        page
     }
 
     pub fn legacy_intents(&self) -> Vec<String> {
-        self.records()
+        self.restorable()
             .into_iter()
             .filter_map(|record| match record {
                 Record::Publishing { checkpoint, .. } => Some(checkpoint.identity.offer.id),
@@ -430,8 +566,9 @@ impl Journal {
         } = &record
         {
             let manifest = self.tree(id);
+            let mut read = manifest.reader();
             for index in 1..=checkpoint.next_entry {
-                if let Some(entry) = manifest.read(index)? {
+                if let Some(entry) = read(index)? {
                     entries.push(serde_json::to_value(entry).map_err(|_| FileError::SaveFailed)?);
                 } else if index <= checkpoint.entries() {
                     return Err(FileError::SaveFailed);
@@ -458,7 +595,7 @@ impl Journal {
     }
 
     pub fn pending_companion_cleanup(&self) -> Vec<String> {
-        self.records()
+        self.restorable()
             .into_iter()
             .filter_map(|record| match record {
                 Record::Cleared {
@@ -553,8 +690,30 @@ impl Journal {
         })
     }
 
+    pub async fn ordered<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(Journal) -> Result<T, FileError> + Send + 'static,
+    ) -> Result<T, FileError> {
+        let journal = self.clone();
+        self.0
+            .owner
+            .run(move || job(journal))
+            .await
+            .map_err(|_| FileError::SaveFailed)?
+    }
+
+    pub async fn commit(&self, record: Record) -> Result<(), FileError> {
+        self.ordered(move |journal| journal.write(record)).await
+    }
+
+    pub async fn remove_async(&self, id: &str) -> Result<(), FileError> {
+        let id = id.to_owned();
+        self.ordered(move |journal| journal.remove(&id)).await
+    }
+
     pub fn write(&self, record: Record) -> Result<(), FileError> {
-        let mut records = self.0.records.lock().unwrap();
+        let _writer = self.0.writer.lock().unwrap();
+        let records = self.0.records.lock().unwrap();
         let id = record.identity().offer.id.clone();
         if !records.contains_key(&id)
             && records
@@ -569,8 +728,12 @@ impl Journal {
                 .min_by_key(|(_, (modified, _))| *modified)
                 .map(|(key, _)| key.clone())
                 .ok_or(FileError::Busy)?;
-            self.remove_file(&oldest, &records[&oldest].1)?;
-            records.remove(&oldest);
+            let old = records[&oldest].1.clone();
+            drop(records);
+            self.remove_file(&oldest, &old)?;
+            self.0.records.lock().unwrap().remove(&oldest);
+        } else {
+            drop(records);
         }
         let bytes = serde_json::to_vec(&record).map_err(|_| FileError::SaveFailed)?;
         let path = if matches!(record, Record::Sent(_)) {
@@ -584,7 +747,30 @@ impl Journal {
             record,
             Record::Saved { .. } | Record::Cleared { staging: None, .. }
         );
-        records.insert(id.clone(), (SystemTime::now(), record));
+        let probe = match &record {
+            Record::Cleared {
+                identity,
+                staging: None,
+            } => Some(identity.peer.clone()),
+            _ => None,
+        };
+        let old = self
+            .0
+            .records
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (SystemTime::now(), record));
+        if let Some(peer) = probe
+            && !matches!(old, Some((_, Record::Cleared { staging: None, .. })))
+        {
+            self.0.cleared.lock().unwrap().schedule(
+                tokio::time::Instant::now(),
+                peer,
+                id.clone(),
+                0,
+            );
+            self.0.probe_changed.notify_one();
+        }
         if discard_manifest {
             cleanup_terminal_manifest(&self.0.directory, &id);
         }
@@ -592,23 +778,40 @@ impl Journal {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), FileError> {
-        let mut records = self.0.records.lock().unwrap();
-        if records.contains_key(id) {
-            self.remove_file(id, &records[id].1)?;
-            records.remove(id);
+        let _writer = self.0.writer.lock().unwrap();
+        let record = self.0.records.lock().unwrap().get(id).cloned();
+        if let Some((_, record)) = record {
+            self.remove_file(id, &record)?;
+            self.0.records.lock().unwrap().remove(id);
+            if let Record::Cleared {
+                identity,
+                staging: None,
+            } = record
+            {
+                self.0
+                    .cleared
+                    .lock()
+                    .unwrap()
+                    .remove(identity.peer, id.to_owned());
+                self.0.probe_changed.notify_one();
+            }
         }
         remove_manifest(&self.0.directory, id).map_err(|_| FileError::SaveFailed)?;
         Ok(())
     }
 
     pub fn forget_cleared(&self, id: &str) -> Result<(), FileError> {
-        let mut records = self.0.records.lock().unwrap();
-        if matches!(
-            records.get(id),
-            Some((_, Record::Cleared { staging: None, .. }))
-        ) {
-            self.remove_file(id, &records[id].1)?;
-            records.remove(id);
+        let _writer = self.0.writer.lock().unwrap();
+        let record = self.0.records.lock().unwrap().get(id).cloned();
+        if let Some((_, record @ Record::Cleared { staging: None, .. })) = record {
+            self.remove_file(id, &record)?;
+            self.0.records.lock().unwrap().remove(id);
+            self.0
+                .cleared
+                .lock()
+                .unwrap()
+                .remove(record.identity().peer.clone(), id.to_owned());
+            self.0.probe_changed.notify_one();
         }
         Ok(())
     }
@@ -667,15 +870,14 @@ fn remove_staging(
     if matches!(location, Location::Companion { .. }) {
         return Err(FileError::ServiceDisabled);
     }
-    remove_staging_with(location, checkpoint, |index| {
-        TreeManifest(directory.join(format!("{}.tree", checkpoint.identity.offer.id))).read(index)
-    })
+    let manifest = TreeManifest(directory.join(format!("{}.tree", checkpoint.identity.offer.id)));
+    remove_staging_with(location, checkpoint, manifest.reader())
 }
 
 fn remove_staging_with(
     location: &Location,
     checkpoint: &ReceiveCheckpoint,
-    read_entry: impl Fn(u64) -> Result<Option<ManifestEntry>, FileError>,
+    read_entry: impl FnMut(u64) -> Result<Option<ManifestEntry>, FileError>,
 ) -> Result<(), FileError> {
     let path = location.path();
     let parent = path.parent().ok_or(FileError::SaveFailed)?;
@@ -711,7 +913,18 @@ enum PublicationEvidence {
     InsufficientEvidence,
 }
 
-/// Both callers have checked the journal paths. Only user-side recovery may
+pub(super) fn confirm_publication(
+    location: &Location,
+    destination: &Path,
+    size: u64,
+) -> Result<(), FileError> {
+    match recover_publication(location, destination, size) {
+        Ok(PublicationEvidence::Published) => Ok(()),
+        _ => Err(FileError::SaveFailed),
+    }
+}
+
+/// All callers have checked the journal paths. Only user-side recovery may
 /// inspect the destination or remove a surviving staging link.
 fn recover_publication(
     location: &Location,
@@ -760,6 +973,7 @@ fn recover_publication(
     if single_file {
         remove_old_staging_link(location.path(), expected)?;
     }
+    crate::native_files::sync_directory(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     Ok(Published)
 }
 
@@ -779,8 +993,7 @@ fn remove_old_staging_link(staging: &Path, expected: FileIdentity) -> io::Result
     // Windows removes by verified handle. Unix checks identity relative
     // to the held directory before unlinking the name, not atomically.
     match tree_fs::remove_owned(&dir, name, false, expected) {
-        Ok(true) => crate::native_files::sync_directory(parent),
-        Ok(false) => Ok(()),
+        Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -851,7 +1064,12 @@ fn remove_manifest(directory: &Path, id: &str) -> io::Result<()> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct TreeManifest(PathBuf);
+
+const SEGMENT_ENTRIES: u64 = 256;
+const MAX_SEGMENT_BYTES: u64 = SEGMENT_ENTRIES * 4096;
+type Segment = BTreeMap<u64, ManifestEntry>;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ManifestEntry {
@@ -860,14 +1078,103 @@ pub(super) struct ManifestEntry {
 }
 
 impl TreeManifest {
-    pub fn read(&self, index: u64) -> Result<Option<ManifestEntry>, FileError> {
+    fn segment(&self, index: u64) -> Result<(PathBuf, Segment), FileError> {
+        use io::Read;
+        let page = index.checked_sub(1).ok_or(FileError::SaveFailed)? / SEGMENT_ENTRIES;
+        let path = self.0.join(format!("{page}.segment"));
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((path, Segment::new()));
+            }
+            Err(_) => return Err(FileError::SaveFailed),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_SEGMENT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| FileError::SaveFailed)?;
+        if bytes.len() as u64 > MAX_SEGMENT_BYTES {
+            return Err(FileError::SaveFailed);
+        }
+        let records: Segment = serde_json::from_slice(&bytes).map_err(|_| FileError::SaveFailed)?;
+        if records.iter().any(|(&id, record)| {
+            id == 0 || id != record.entry.id || (id - 1) / SEGMENT_ENTRIES != page
+        }) {
+            return Err(FileError::SaveFailed);
+        }
+        Ok((path, records))
+    }
+
+    fn legacy(&self, index: u64) -> Result<Option<ManifestEntry>, FileError> {
         match fs::read(self.0.join(format!("{index}.json"))) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| FileError::SaveFailed),
+            Ok(bytes) => {
+                let entry: ManifestEntry =
+                    serde_json::from_slice(&bytes).map_err(|_| FileError::SaveFailed)?;
+                if entry.entry.id != index {
+                    return Err(FileError::SaveFailed);
+                }
+                Ok(Some(entry))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(FileError::SaveFailed),
         }
+    }
+
+    // Sequential cleanup consumes each segment once, including the optional
+    // pending identity just beyond the last durable checkpoint.
+    fn reader(&self) -> impl FnMut(u64) -> Result<Option<ManifestEntry>, FileError> + '_ {
+        let mut segment = Segment::new();
+        let mut current = None;
+        move |index| {
+            let page = index.checked_sub(1).ok_or(FileError::SaveFailed)? / SEGMENT_ENTRIES;
+            if current != Some(page) {
+                segment = self.segment(index)?.1;
+                current = Some(page);
+            }
+            match segment.remove(&index) {
+                Some(entry) => Ok(Some(entry)),
+                None => self.legacy(index),
+            }
+        }
+    }
+
+    pub fn read(&self, index: u64) -> Result<Option<ManifestEntry>, FileError> {
+        self.reader()(index)
+    }
+
+    pub async fn page(&self, first: u64, last: u64) -> Result<Vec<ManifestEntry>, FileError> {
+        let manifest = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_, mut page) = manifest.segment(first)?;
+            let end = last.min(first.div_ceil(SEGMENT_ENTRIES) * SEGMENT_ENTRIES);
+            (first..=end)
+                .map(|id| match page.remove(&id) {
+                    Some(record) => Ok(record),
+                    None => manifest.legacy(id)?.ok_or(FileError::UnknownTask),
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)?
+    }
+
+    pub async fn entries(
+        &self,
+        last: u64,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<TreeEntry>, FileError> {
+        if last > file_transfer::MAX_TREE_ENTRIES {
+            return Err(FileError::UnknownTask);
+        }
+        let mut entries = Vec::new();
+        while (entries.len() as u64) < last {
+            if cancel.is_cancelled() {
+                return Err(FileError::Interrupted);
+            }
+            let page = self.page(entries.len() as u64 + 1, last).await?;
+            entries.extend(page.into_iter().map(|record| record.entry));
+        }
+        Ok(entries)
     }
 
     pub fn write(
@@ -886,12 +1193,15 @@ impl TreeManifest {
             entry: entry.clone(),
             identity,
         };
-        let bytes = serde_json::to_vec(&entry).map_err(|_| FileError::SaveFailed)?;
-        crate::native_files::write_private_atomic(
-            &self.0.join(format!("{}.json", entry.entry.id)),
-            &bytes,
-        )
-        .map_err(|_| FileError::SaveFailed)
+        // Atomic page replacement keeps both the pre-create intent and the
+        // later identity fence independently recoverable after a crash.
+        let (path, mut records) = self.segment(entry.entry.id)?;
+        records.insert(entry.entry.id, entry);
+        let bytes = serde_json::to_vec(&records).map_err(|_| FileError::SaveFailed)?;
+        if bytes.len() as u64 > MAX_SEGMENT_BYTES {
+            return Err(FileError::SaveFailed);
+        }
+        crate::native_files::write_private_atomic(&path, &bytes).map_err(|_| FileError::SaveFailed)
     }
 }
 
@@ -925,7 +1235,7 @@ impl ReceiptJournal for Journal {
             if self.probe().fail == Some("persist receipt") {
                 return Err(FileError::SaveFailed);
             }
-            self.write(Record::Sent(sent.clone()))
+            self.commit(Record::Sent(sent.clone())).await
         })
     }
 
@@ -935,7 +1245,12 @@ impl ReceiptJournal for Journal {
             if self.probe().fail == Some("prune checkpoint") {
                 return Err(FileError::SaveFailed);
             }
-            self.unlink(&self.path(&sent.identity.offer.id))
+            let id = sent.identity.offer.id.clone();
+            self.ordered(move |journal| {
+                let _writer = journal.0.writer.lock().unwrap();
+                journal.unlink(&journal.path(&id))
+            })
+            .await
         })
     }
 
@@ -956,22 +1271,25 @@ impl ReceiptJournal for Journal {
 pub(super) struct Sending<'a> {
     pub journal: &'a Journal,
     pub source: &'a Source,
-    pub durable: AtomicBool,
-    pub commit_possible: AtomicBool,
+    pub durable: Arc<AtomicBool>,
+    pub commit_possible: Arc<AtomicBool>,
 }
 
 impl file_transfer::SendJournal for Sending<'_> {
     fn save(&self, checkpoint: SendCheckpoint) -> file_transfer::FileFuture<'_, ()> {
         Box::pin(async move {
             let commit_possible = checkpoint.commit_possible;
-            self.journal.write(Record::Send {
-                checkpoint,
-                source: self.source.clone(),
-            })?;
-            self.durable.store(true, Ordering::Release);
-            self.commit_possible
-                .store(commit_possible, Ordering::Release);
-            Ok(())
+            let source = self.source.clone();
+            let durable = self.durable.clone();
+            let possible = self.commit_possible.clone();
+            self.journal
+                .ordered(move |journal| {
+                    journal.write(Record::Send { checkpoint, source })?;
+                    durable.store(true, Ordering::Release);
+                    possible.store(commit_possible, Ordering::Release);
+                    Ok(())
+                })
+                .await
         })
     }
 }
@@ -984,6 +1302,31 @@ mod tests {
 
     const TASK: &str = "0123456789abcdef0123456789abcdef";
     const BODY: &[u8] = b"saved";
+
+    #[tokio::test]
+    async fn manifest_replays_segment_boundary_and_rejects_torn_page() {
+        let profile = tempfile::tempdir().unwrap();
+        let manifest = Journal::open(profile.path()).unwrap().tree(TASK);
+        for id in [1, 256, 257] {
+            let entry = TreeEntry {
+                id,
+                parent: 0,
+                name: id.to_string(),
+                kind: file_transfer::TreeKind::Directory,
+            };
+            manifest.write(&entry, None).unwrap();
+            manifest.write(&entry, Some(FileIdentity(1, id))).unwrap();
+        }
+        assert_eq!(fs::read_dir(&manifest.0).unwrap().count(), 2);
+        assert_eq!(
+            manifest.read(256).unwrap().unwrap().identity,
+            Some(FileIdentity(1, 256))
+        );
+        assert_eq!(manifest.page(257, 257).await.unwrap()[0].entry.id, 257);
+        fs::write(manifest.0.join("1.segment"), b"{").unwrap();
+        assert!(manifest.read(257).is_err());
+        assert!(manifest.read(1).unwrap().is_some());
+    }
 
     #[test]
     fn paused_sender_reopens_with_all_hints_but_only_for_its_checkpoint_peer() {

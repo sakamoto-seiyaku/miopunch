@@ -1,6 +1,8 @@
 //! Shared bounded LogSync snapshot and manifest used on native and browser.
 use crate::codec::{Codec, CodecError};
-use crate::management_auth::{AuthError, ManagementExtension, NetworkAnchor};
+use crate::management_auth::{
+    AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, history_seed, history_step,
+};
 use crate::management_record::{
     HistoryRecord, MAX_PAGE_BYTES, MAX_PAGE_RECORDS, ManagementRecord, history_page,
 };
@@ -81,6 +83,29 @@ pub trait ReplicaStore {
         &self,
         id: Hash,
     ) -> impl Future<Output = Result<Option<ManagementRecord>, Self::Error>>;
+
+    /// One slot per requested ID, in manifest order. Pending is not applied.
+    /// Bound materialization to MAX_BYTES. A short page signals rejection.
+    fn applied_page(
+        &self,
+        ids: &[Hash],
+    ) -> impl Future<Output = Result<Vec<Option<ManagementRecord>>, Self::Error>> {
+        async move {
+            let mut records = Vec::with_capacity(ids.len());
+            let mut budget = PageBudget::default();
+            for &id in ids {
+                let record = self.applied_record(id).await?;
+                if record
+                    .as_ref()
+                    .is_some_and(|r| !budget.charge(r.byte_len()))
+                {
+                    break;
+                }
+                records.push(record);
+            }
+            Ok(records)
+        }
+    }
 
     /// Commit one complete original, drain ready records and publish the view
     /// before returning.
@@ -413,12 +438,15 @@ async fn receive_page<S: ReplicaStore>(
     let mut budget = PageBudget::default();
     let mut known = Vec::new();
     let mut covered = BTreeSet::new();
-    for &id in &manifest.ids {
-        if let Some(record) = store
-            .applied_record(id)
-            .await
-            .map_err(ReplicaFault::Store)?
-        {
+    let applied = store
+        .applied_page(&manifest.ids)
+        .await
+        .map_err(ReplicaFault::Store)?;
+    if applied.len() != manifest.ids.len() {
+        return Err(ExchangeError::Rejected.into());
+    }
+    for (&id, record) in manifest.ids.iter().zip(applied) {
+        if let Some(record) = record {
             if !budget.charge(record.byte_len()) || Hash::digest(record.header()) != id {
                 return Err(ExchangeError::Rejected.into());
             }
@@ -475,15 +503,70 @@ pub async fn receive_snapshot<S: ReplicaStore>(
     scope: ExchangeScope<impl Fn() -> bool>,
     progress: &mut ReplicaProgress,
 ) -> Result<ReplicaOutcome, ReplicaFault<S::Error>> {
+    receive_from(exchange, store, scope, progress, None).await
+}
+
+/// Use only after negotiation on an admitted connection. The prefix must be
+/// the durable applied view, never retained pending originals. A provider
+/// with a different order starts at zero in the same exchange.
+pub async fn receive_snapshot_resuming<S: ReplicaStore>(
+    exchange: &ControlExchange,
+    store: &mut S,
+    scope: ExchangeScope<impl Fn() -> bool>,
+    progress: &mut ReplicaProgress,
+    applied: &ManagementAuth,
+) -> Result<ReplicaOutcome, ReplicaFault<S::Error>> {
+    receive_from(exchange, store, scope, progress, Some(applied)).await
+}
+
+async fn receive_from<S: ReplicaStore>(
+    exchange: &ControlExchange,
+    store: &mut S,
+    scope: ExchangeScope<impl Fn() -> bool>,
+    progress: &mut ReplicaProgress,
+    applied: Option<&ManagementAuth>,
+) -> Result<ReplicaOutcome, ReplicaFault<S::Error>> {
     *progress = ReplicaProgress::default();
     scope.check()?;
-    exchange
-        .send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
-        .await
-        .map_err(|_| ExchangeError::Transport)?;
     let mut ids = Vec::new();
-    let mut seen = BTreeSet::new();
-    loop {
+    let mut complete = false;
+    if let Some(auth) = applied {
+        if auth.anchor() != scope.anchor || auth.headers().is_empty() {
+            return Err(ExchangeError::Rejected.into());
+        }
+        let mut token = [0u8; 40];
+        token[..8].copy_from_slice(&(auth.headers().len() as u64).to_be_bytes());
+        token[8..].copy_from_slice(auth.revision().as_bytes());
+        exchange
+            .send_message(ControlMessageFormat::Fixed { length: 4 }, b"RPL2")
+            .await
+            .map_err(|_| ExchangeError::Transport)?;
+        scope.check()?;
+        exchange
+            .send_message(ControlMessageFormat::Fixed { length: 40 }, &token)
+            .await
+            .map_err(|_| ExchangeError::Transport)?;
+        let reply = exchange
+            .recv_message(ControlMessageFormat::Fixed { length: 1 })
+            .await
+            .map_err(|_| ExchangeError::Transport)?;
+        match reply.as_slice() {
+            [0] => {}
+            [1] | [2] => {
+                ids.extend(auth.headers().iter().map(|h| Hash::digest(h)));
+                progress.reused = ids.len();
+                complete = reply[0] == 2;
+            }
+            _ => return Err(ExchangeError::Rejected.into()),
+        }
+    } else {
+        exchange
+            .send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
+            .await
+            .map_err(|_| ExchangeError::Transport)?;
+    }
+    let mut seen: BTreeSet<_> = ids.iter().copied().collect();
+    while !complete {
         scope.check()?;
         let bytes = exchange
             .recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
@@ -497,7 +580,8 @@ pub async fn receive_snapshot<S: ReplicaStore>(
         let covered = receive_page(exchange, store, &scope, &manifest, progress).await?;
         progress.completed_pages += usize::from(covered);
         ids.extend(manifest.ids.into_iter().filter(|id| seen.insert(*id)));
-        if !manifest.more && covered {
+        complete = !manifest.more && covered;
+        if complete {
             break;
         }
         // Continuation only: do not wait for an ACK before the next manifest.
@@ -514,6 +598,7 @@ pub async fn receive_snapshot<S: ReplicaStore>(
 
     // A later predecessor can retire an earlier page's pending original.
     // Reconcile the entire scope against one final committed view.
+    scope.check()?;
     let retained = store.settle().await.map_err(ReplicaFault::Store)?;
     let outcome = retained.outcome(scope.source, ids, progress);
     let receipt = outcome.receipt();
@@ -533,6 +618,28 @@ pub async fn receive_snapshot<S: ReplicaStore>(
     Ok(outcome)
 }
 
+fn common_prefix(anchor: NetworkAnchor, records: &[ManagementRecord], token: &[u8]) -> usize {
+    let Some((count, digest)) = token.split_at_checked(8) else {
+        return 0;
+    };
+    let Ok(count) = usize::try_from(u64::from_be_bytes(count.try_into().unwrap())) else {
+        return 0;
+    };
+    let Some(prefix) = records.get(..count) else {
+        return 0;
+    };
+    let revision = prefix
+        .iter()
+        .fold(history_seed(anchor), |previous, record| {
+            history_step(previous, Hash::digest(record.header()))
+        });
+    if revision.as_bytes() == digest {
+        count
+    } else {
+        0
+    }
+}
+
 /// Serve a frozen, applied snapshot. The host owns the operation deadline
 /// and re-reads live admission wherever this exchange releases data.
 pub async fn send_snapshot(
@@ -545,10 +652,40 @@ pub async fn send_snapshot(
         .recv_message(ControlMessageFormat::Fixed { length: 4 })
         .await
         .map_err(|_| ExchangeError::Transport)?;
-    if request != b"REPL" {
-        return Err(ExchangeError::Rejected);
-    }
-    for page in Snapshot::pages(anchor, records) {
+    let start = match request.as_slice() {
+        b"REPL" => 0,
+        b"RPL2" if allowed() && !records.is_empty() => {
+            let token = exchange
+                .recv_message(ControlMessageFormat::Fixed { length: 40 })
+                .await
+                .map_err(|_| ExchangeError::Transport)?;
+            let count = common_prefix(anchor, records, &token);
+            if !allowed() {
+                return Err(ExchangeError::Rejected);
+            }
+            let reply = if count == 0 {
+                0
+            } else if count == records.len() {
+                2
+            } else {
+                1
+            };
+            exchange
+                .send_message(ControlMessageFormat::Fixed { length: 1 }, &[reply])
+                .await
+                .map_err(|_| ExchangeError::Transport)?;
+            if count == records.len() {
+                let receipt = read_receipt(exchange).await?;
+                if !receipt.records_saved || !allowed() {
+                    return Err(ExchangeError::Rejected);
+                }
+                send_receipt(exchange, receipt).await?;
+            }
+            count
+        }
+        _ => return Err(ExchangeError::Rejected),
+    };
+    for page in Snapshot::pages(anchor, &records[start..]) {
         if !allowed() {
             return Err(ExchangeError::Rejected);
         }
@@ -867,6 +1004,118 @@ mod direction_tests {
             genesis: Hash::digest(records[0].header()),
         };
         (anchor, records)
+    }
+
+    #[test]
+    fn retries_skip_only_a_confirmed_ordered_prefix() {
+        let (anchor, mut records) = signed_log(std::iter::repeat_n(0, 257));
+        let mut token = [0; 40];
+        let mut digest = history_seed(anchor);
+        for (i, record) in records.iter().enumerate() {
+            digest = history_step(digest, Hash::digest(record.header()));
+            let count = i + 1;
+            if count % 128 == 0 || count == records.len() {
+                token[..8].copy_from_slice(&(count as u64).to_be_bytes());
+                token[8..].copy_from_slice(digest.as_bytes());
+                assert_eq!(common_prefix(anchor, &records, &token), count);
+                assert_eq!(
+                    Snapshot::pages(anchor, &records[count..]).count(),
+                    3 - count.div_ceil(128)
+                );
+            }
+        }
+        records.swap(0, 1);
+        assert_eq!(common_prefix(anchor, &records, &token), 0);
+        assert_eq!(common_prefix(anchor, &records[..128], &token), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn resuming_fetches_only_the_missing_tail_then_settles_a_full_hit() {
+        use crate::control_protocol::AuthenticatedControl;
+        use crate::management_auth::fixtures;
+        struct Store(ManagementAuth);
+        impl ReplicaStore for Store {
+            type Error = AuthError;
+            async fn applied_record(&self, _: Hash) -> Result<Option<ManagementRecord>, AuthError> {
+                panic!("use a single page lookup")
+            }
+            async fn applied_page(
+                &self,
+                ids: &[Hash],
+            ) -> Result<Vec<Option<ManagementRecord>>, AuthError> {
+                assert_eq!(ids.len(), 1);
+                assert!(!self.0.contains_operation(ids[0]));
+                Ok(vec![None])
+            }
+            async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), AuthError> {
+                let record = original.into_record();
+                self.0.accept_record(record.header(), record.body())?;
+                Ok(())
+            }
+            async fn settle(&mut self) -> Result<RetainedIds, AuthError> {
+                Ok(RetainedIds {
+                    applied: self.0.headers().iter().map(Hash::digest).collect(),
+                    pending: BTreeSet::new(),
+                })
+            }
+        }
+        let (anchor, records) = fixtures::fixed_history();
+        let mut store = Store(fixtures::replay(anchor, &records[..records.len() - 1]));
+        let (client, server, outgoing, incoming) = crate::data_stream::tests::quic_pair().await;
+        for missing in [1, 0] {
+            let base = store.0.clone();
+            let mut progress = ReplicaProgress::default();
+            let exchange = outgoing.open_control_exchange().await.unwrap();
+            let scope = ExchangeScope {
+                source: outgoing.remote_id(),
+                anchor,
+                allowed: || true,
+            };
+            let receive =
+                receive_snapshot_resuming(&exchange, &mut store, scope, &mut progress, &base);
+            let send = async {
+                let peer = incoming.accept_control_exchange().await.unwrap();
+                send_snapshot(&peer, anchor, &records, || true)
+                    .await
+                    .unwrap();
+            };
+            let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(receive, send)
+            })
+            .await
+            .unwrap();
+            assert!(result.unwrap().complete());
+            assert_eq!(progress.received, missing);
+            assert_eq!(progress.reused, records.len() - missing);
+            assert_eq!(progress.completed_pages, missing);
+        }
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[tokio::test]
+    async fn page_lookup_preserves_missing_slots() {
+        struct Store(ManagementRecord);
+        impl ReplicaStore for Store {
+            type Error = ();
+            async fn applied_record(&self, id: Hash) -> Result<Option<ManagementRecord>, ()> {
+                Ok((Hash::digest(self.0.header()) == id).then(|| self.0.clone()))
+            }
+            async fn commit(&mut self, _: VerifiedOriginal) -> Result<(), ()> {
+                unreachable!()
+            }
+            async fn settle(&mut self) -> Result<RetainedIds, ()> {
+                unreachable!()
+            }
+        }
+        let (_, mut records) = signed_log([0, 1]);
+        let record = records.pop().unwrap();
+        let ids = [
+            Hash::digest(records[0].header()),
+            Hash::digest(record.header()),
+        ];
+        let page = Store(record.clone()).applied_page(&ids).await.unwrap();
+        assert_eq!(page, vec![None, Some(record)]);
     }
 
     #[test]

@@ -284,6 +284,10 @@ impl<'a> Output<'a> {
         ) {
             return Err(CliError::failed("unexpected credential payload"));
         }
+        if let LocalApiResponse::SubnetRoutes { routes } = response {
+            self.subnet_routes(routes)?;
+            return Ok(Exit::Ok);
+        }
         if self.json {
             // Serialize from the typed response, without copying secrets into a Value.
             write_json_line(self.stdout, response)?;
@@ -315,9 +319,17 @@ impl<'a> Output<'a> {
 
     pub fn subnet_routes(&mut self, routes: &[SubnetRouteViewDto]) -> Result<()> {
         if self.json {
+            #[derive(Serialize)]
+            struct Routes<'a> {
+                status: &'static str,
+                routes: &'a [SubnetRouteViewDto],
+            }
             write_json_line(
                 self.stdout,
-                &json!({"status": "subnet_routes", "routes": routes}),
+                &Routes {
+                    status: "subnet_routes",
+                    routes,
+                },
             )?;
         } else {
             render_subnet_routes(self.stdout, routes)?;
@@ -413,7 +425,7 @@ impl<'a> Output<'a> {
 }
 
 pub(crate) enum TerminalWrite {
-    Bytes(Vec<u8>),
+    Bytes(crate::transport::StreamData),
     Event(LocalApiEvent),
     Closed,
 }
@@ -450,7 +462,7 @@ impl TerminalOutput {
                             return Ok(());
                         }
                         match message {
-                            TerminalWrite::Bytes(bytes) => out.terminal_bytes(&bytes)?,
+                            TerminalWrite::Bytes(bytes) => out.terminal_bytes(bytes.payload())?,
                             TerminalWrite::Event(event) => out.event(&event)?,
                             TerminalWrite::Closed if json => {
                                 out.success(&json!({"event": "closed"}), "")?;
@@ -648,6 +660,16 @@ fn table<const N: usize>(
     rows: impl IntoIterator<Item = [String; N]>,
     empty: &str,
 ) -> io::Result<()> {
+    table_with_details(out, headings, rows, empty, |_, _| Ok(()))
+}
+
+fn table_with_details<const N: usize>(
+    out: &mut dyn Write,
+    headings: [&str; N],
+    rows: impl IntoIterator<Item = [String; N]>,
+    empty: &str,
+    details: impl Fn(&mut dyn Write, usize) -> io::Result<()>,
+) -> io::Result<()> {
     let rows: Vec<_> = rows
         .into_iter()
         .map(|row| {
@@ -666,8 +688,9 @@ fn table<const N: usize>(
             *width = (*width).max(cell.chars().count());
         }
     }
-    for row in
-        std::iter::once(headings).chain(rows.iter().map(|row| row.each_ref().map(String::as_str)))
+    for (number, row) in std::iter::once(headings)
+        .chain(rows.iter().map(|row| row.each_ref().map(String::as_str)))
+        .enumerate()
     {
         for (index, (cell, width)) in row.into_iter().zip(widths).enumerate() {
             if index + 1 == N {
@@ -675,6 +698,9 @@ fn table<const N: usize>(
             } else {
                 write!(out, "{cell:<width$}  ")?;
             }
+        }
+        if number != 0 {
+            details(out, number - 1)?;
         }
     }
     Ok(())
@@ -711,6 +737,10 @@ fn route_state(route: &SubnetRouteViewDto) -> &'static str {
     }
 }
 
+fn long_conflicts(blocker: &miocube_types::virtual_network::SubnetRouteBlockerDto) -> bool {
+    blocker.conflicts.len() > 4 || blocker.conflicts.iter().map(String::len).sum::<usize>() > 80
+}
+
 fn preflight_summary(candidate: &SubnetRoutePreflightDto) -> String {
     if candidate.is_available() {
         return "available".into();
@@ -720,7 +750,11 @@ fn preflight_summary(candidate: &SubnetRoutePreflightDto) -> String {
         .iter()
         .map(|blocker| {
             let reason = label(blocker.reason);
-            if blocker.conflicts.is_empty() {
+            if let Some(detail) = &blocker.detail {
+                format!("{reason} ({} conflicts)", detail.count)
+            } else if long_conflicts(blocker) {
+                format!("{reason} ({} conflicts)", blocker.conflicts.len())
+            } else if blocker.conflicts.is_empty() {
                 reason
             } else {
                 format!("{reason} ({})", blocker.conflicts.join(", "))
@@ -730,8 +764,35 @@ fn preflight_summary(candidate: &SubnetRoutePreflightDto) -> String {
         .join("; ")
 }
 
+fn route_details(out: &mut dyn Write, route: &SubnetRouteViewDto) -> io::Result<()> {
+    for (flag, view) in [
+        ("", &route.bare_ipv4_preflight),
+        (" --via6", &route.via6_preflight),
+    ] {
+        for blocker in view.blockers() {
+            let reason = label(blocker.reason);
+            if let Some(detail) = &blocker.detail {
+                writeln!(
+                    out,
+                    "  route conflicts {} --reason {reason}{flag} --revision {}",
+                    terminal_text(&route.route_id),
+                    detail.revision
+                )?;
+            } else if long_conflicts(blocker) {
+                let mode = if flag.is_empty() { "bare" } else { "via6" };
+                writeln!(
+                    out,
+                    "  {mode} {reason}: {}",
+                    terminal_text(&blocker.conflicts.join(", "))
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn render_subnet_routes(out: &mut dyn Write, routes: &[SubnetRouteViewDto]) -> io::Result<()> {
-    table(
+    table_with_details(
         out,
         [
             "ROUTE ID",
@@ -767,6 +828,7 @@ fn render_subnet_routes(out: &mut dyn Write, routes: &[SubnetRouteViewDto]) -> i
             ]
         }),
         "No subnet routes.",
+        |out, index| route_details(out, &routes[index]),
     )
 }
 
@@ -1200,6 +1262,16 @@ fn render_response(
         LocalApiResponse::VirtualNetworkStatus { status } => {
             render_virtual_network_status(out, status)
         }
+        LocalApiResponse::SubnetRoutes { routes } => render_subnet_routes(out, routes),
+        LocalApiResponse::SubnetConflicts { page } => {
+            for id in &page.conflicts {
+                writeln!(out, "  {}", terminal_text(id))?;
+            }
+            if let Some(offset) = page.next_offset {
+                writeln!(out, "Continue with --offset {offset}")?;
+            }
+            Ok(())
+        }
         LocalApiResponse::VirtualNetworkAcl { snapshot } => {
             render_virtual_network_acl(out, snapshot)
         }
@@ -1218,6 +1290,7 @@ fn render_response(
                 terminal_text(&preflight_summary(&route.bare_ipv4_preflight)),
                 terminal_text(&preflight_summary(&route.via6_preflight))
             )?;
+            route_details(out, route)?;
             if !route.local_accepted {
                 writeln!(out, "Local acceptance cancelled.")?;
             } else if route.accept_mode == Some(SubnetAcceptMode::BareIpv4)

@@ -23,13 +23,28 @@ NSH = ROOT / "platform/nsh-onboarding"
 CLI = "miocube"
 GUI = "MioCube-Onboarding"
 ARCH = {"x86_64": ("amd64", 62), "aarch64": ("arm64", 183)}
-SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
+# Source, installed SVG (if any), and raster sizes rendered from that source.
+GUI_ICONS = {
+    "assets/icons/light/master.svg": ("scalable/apps/miocube.svg", (48, 64, 128, 256, 512)),
+    "assets/icons/light/16.svg": (None, (16,)),
+    "assets/icons/light/24.svg": (None, (24, 32)),
+    "assets/icons/mono/mark-24.svg": ("symbolic/apps/miocube-symbolic.svg", ()),
+}
 
 
-def input_paths():
+def validate_icons(root):
+    missing = sorted(name for name in GUI_ICONS if not (root / name).is_file())
+    if missing:
+        raise ValueError("Missing GUI icons: " + ", ".join(missing))
+
+
+def input_paths(gui):
     paths = frozen_build.input_paths(ROOT) | {"scripts/build_nsh_linux.py", "LICENSE"}
-    for tree in (NSH, PACK, ROOT / "platform/linux", ROOT / "packaging/systemd",
-                 ROOT / "assets/icons", ROOT / "LICENSES"):
+    trees = [PACK, ROOT / "platform/linux", ROOT / "packaging/systemd", ROOT / "LICENSES"]
+    if gui:
+        trees.append(NSH)
+        paths.update(GUI_ICONS)
+    for tree in trees:
         for path in tree.rglob("*"):
             if path.is_file() and not {"target", ".git", "__pycache__"}.intersection(path.parts):
                 paths.add(path.relative_to(ROOT).as_posix())
@@ -60,19 +75,18 @@ def verify_elf(path, arch):
 
 
 def icons(prefix):
-    source = ROOT / "assets/icons"
     target = prefix / "share/icons/hicolor"
-    master = source / "light/master.svg"
-    install(master, target / "scalable/apps/miocube.svg")
-    install(source / "mono/mark-24.svg", target / "symbolic/apps/miocube-symbolic.svg")
-    for size in SIZES:
-        svg = source / "light/16.svg" if size == 16 else source / "light/24.svg" if size <= 32 else master
-        dest = target / f"{size}x{size}/apps/miocube.png"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["convert", "-background", "none", "-size", f"{size}x{size}", svg,
-                        "-resize", f"{size}x{size}!", "-strip", "-define",
-                        "png:exclude-chunk=date,time", f"PNG32:{dest}"], check=True)
-        dest.chmod(0o644)
+    for source, (vector, sizes) in GUI_ICONS.items():
+        svg = ROOT / source
+        if vector:
+            install(svg, target / vector)
+        for size in sizes:
+            dest = target / f"{size}x{size}/apps/miocube.png"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["convert", "-background", "none", "-size", f"{size}x{size}", svg,
+                            "-resize", f"{size}x{size}!", "-strip", "-define",
+                            "png:exclude-chunk=date,time", f"PNG32:{dest}"], check=True)
+            dest.chmod(0o644)
 
 
 def stage(prefix, binaries, arch):
@@ -195,7 +209,7 @@ def compile_graph(args, receipt, report, expected, pins):
     with cache.cache_lease(target) as before:
         report["diskBefore"] = before
         for name, options in graphs.items():
-            frozen_build.validate_inputs(ROOT, expected, input_paths())
+            frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
             output = receipt / name
             output.mkdir()
             phase = report["phases"][name] = {}
@@ -207,7 +221,7 @@ def compile_graph(args, receipt, report, expected, pins):
             else:
                 arguments = [*common, *options, "--bin", name]
             artifacts = frozen_build.run_cargo(ROOT, output, arguments, env, phase)
-            frozen_build.validate_inputs(ROOT, expected, input_paths())
+            frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
             if args.mode == "check":
                 continue
             if name == GUI:
@@ -247,6 +261,11 @@ def main():
     args = parser.parse_args()
     if args.arch not in ARCH or args.jobs < 1:
         parser.error("unsupported Linux architecture or job count")
+    if args.with_gui:
+        try:
+            validate_icons(ROOT)
+        except ValueError as error:
+            parser.error(str(error))
     if not args.package_from:
         if args.with_gui and (not shutil.which("pkg-config") or subprocess.run(
                 ["pkg-config", "--atleast-version=4.14", "gtk4"], check=False).returncode):
@@ -265,7 +284,7 @@ def main():
         report = {"arch": args.arch, "mode": "repackage" if args.package_from else args.mode,
                   "gui": args.with_gui, "exit": 1, "receipt": str(receipt)}
         try:
-            expected = {name: sha256(ROOT / name) for name in sorted(input_paths())}
+            expected = {name: sha256(ROOT / name) for name in sorted(input_paths(args.with_gui))}
             (receipt / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
             if args.mode != "check":
                 create_artifact_directory(pins, active)
@@ -276,7 +295,7 @@ def main():
             if args.mode != "check":
                 with tempfile.TemporaryDirectory(dir=receipt) as directory:
                     outputs = package(args, binaries, Path(directory), report)
-                    frozen_build.validate_inputs(ROOT, expected, input_paths())
+                    frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
                     report["packages"] = []
                     for path in outputs:
                         dest = pins / path.name

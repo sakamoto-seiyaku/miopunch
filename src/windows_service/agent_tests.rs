@@ -123,6 +123,7 @@ struct MockStreamState {
     events: AgentDesktopEvents,
     received_viewer_events: Arc<Mutex<Vec<ViewerEvent>>>,
     release_count: Arc<AtomicUsize>,
+    commits: Arc<Mutex<Vec<u64>>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -132,6 +133,7 @@ struct MockStreamHandle {
     watching_capture: Arc<AtomicBool>,
     received_viewer_events: Arc<Mutex<Vec<ViewerEvent>>>,
     release_count: Arc<AtomicUsize>,
+    commits: Arc<Mutex<Vec<u64>>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -141,7 +143,10 @@ impl AgentStreamHandle for MockStreamHandle {
         Ok(())
     }
 
-    fn release_inputs(&mut self) -> io::Result<()> {
+    fn release_inputs(&mut self, epoch: Option<u64>) -> io::Result<()> {
+        if let Some(epoch) = epoch {
+            self.commits.lock().unwrap().push(epoch);
+        }
         self.release_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -243,6 +248,7 @@ impl AgentBackend for MockAgentBackend {
         Box::pin(async move {
             let received_viewer_events = Arc::new(Mutex::new(Vec::new()));
             let release_count = Arc::new(AtomicUsize::new(0));
+            let commits = Arc::new(Mutex::new(Vec::new()));
             let stopped = Arc::new(AtomicBool::new(false));
             let events = AgentDesktopEvents::new(req.egress.clone());
 
@@ -264,6 +270,7 @@ impl AgentBackend for MockAgentBackend {
                 events,
                 received_viewer_events: Arc::clone(&received_viewer_events),
                 release_count: Arc::clone(&release_count),
+                commits: commits.clone(),
                 stopped: Arc::clone(&stopped),
             });
             *self.active_stream.lock().unwrap() = Some(state);
@@ -273,6 +280,7 @@ impl AgentBackend for MockAgentBackend {
                 watching_capture: Arc::default(),
                 received_viewer_events,
                 release_count,
+                commits,
                 stopped,
             }) as Box<dyn AgentStreamHandle>)
         })
@@ -988,7 +996,7 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
         .unwrap()
         .unwrap()
         .unwrap();
-    match item2 {
+    let commit_b = match item2 {
         HostStreamItem::Reconfigured {
             capture,
             first_frame,
@@ -1001,10 +1009,53 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
             );
             assert_eq!(first_frame, f2);
             assert_eq!(topology, Some(reconfig_topology.clone()));
-            assert!(on_epoch_switch.is_none());
+            on_epoch_switch.expect("priority target commit")
         }
         HostStreamItem::Frame(_) => panic!("expected Reconfigured, got Frame"),
-    }
+    };
+    // Delay Session 0's B callback until C has superseded its IDR.
+    assert!(stream.release_input());
+    wait_until(Duration::from_secs(2), || {
+        agent_stream.release_count.load(Ordering::Acquire) == 1
+    })
+    .await;
+    assert!(agent_stream.commits.lock().unwrap().is_empty());
+    assert!(agent_stream.events.send_stream_reconfigured(
+        stream.stream_id,
+        2,
+        VerifiedCapture::fixture(Codec::Hevc, 1920, 1080, None),
+        Some(sample_topology()),
+    ));
+    let f3 = Frame {
+        sequence: 3,
+        ..f2.clone()
+    };
+    assert!(
+        agent_stream
+            .events
+            .send_video_frame(stream.stream_id, &f3, true, 2)
+    );
+    let item3 = tokio::time::timeout(Duration::from_secs(2), stream.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let HostStreamItem::Reconfigured {
+        on_epoch_switch: Some(commit_c),
+        first_frame,
+        ..
+    } = item3
+    else {
+        panic!("missing C IDR callback");
+    };
+    assert_eq!(first_frame, f3);
+    commit_b();
+    commit_c();
+    wait_until(Duration::from_secs(2), || {
+        agent_stream.release_count.load(Ordering::Acquire) == 2
+    })
+    .await;
+    assert_eq!(*agent_stream.commits.lock().unwrap(), [2]);
 
     assert!(agent_stream.events.send_stream_audio_state(
         stream.stream_id,
@@ -1120,11 +1171,10 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
     })
     .await;
 
-    // Send P0 ReleaseInput after verifying gen-1 viewer events arrived (otherwise P0
-    // intentionally preempts P1 and the generation fence drops stale gen-1 inputs).
+    // The C commit already released generation 2; focus loss retires generation 3.
     assert!(stream.release_input());
     wait_until(Duration::from_secs(2), || {
-        agent_stream.release_count.load(Ordering::Acquire) == 1
+        agent_stream.release_count.load(Ordering::Acquire) == 3
     })
     .await;
 
@@ -2941,6 +2991,21 @@ async fn check_delayed_retirement(case: RetirementCase) {
         peer.send(ControlMessage::StreamStop { stream_id: 41 })
             .await;
     }
+    if case != RetirementCase::FailedReady {
+        peer.send(ControlMessage::Ping { seq: 988 }).await;
+        tokio::time::timeout(Duration::from_millis(400), async {
+            loop {
+                if matches!(
+                    peer.reader.read_frame(&mut peer.io).await.unwrap(),
+                    IpcFrame::Control(ControlMessage::Pong { seq: 988 })
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Stop must not block unrelated commands");
+    }
     peer.request_start(42).await;
     if case != RetirementCase::FailedReady {
         peer.expect_retiring(41).await;
@@ -3147,7 +3212,7 @@ async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_
             ))
         }
 
-        fn release_inputs(&mut self) -> io::Result<()> {
+        fn release_inputs(&mut self, _: Option<u64>) -> io::Result<()> {
             Ok(())
         }
 

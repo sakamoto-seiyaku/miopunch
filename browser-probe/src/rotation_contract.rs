@@ -2,9 +2,11 @@
 use miocube_core::{
     admission_proof::{AdmissionScope, AdmissionSecret},
     admission_rotation_wire::{
-        Proposal, SavedRotation, Signed, WireError, verify_completion, verify_proposal,
+        Proposal, SavedRotation, Signed, WireError, decode, encode, verify_completion,
+        verify_proposal,
     },
     management_auth::NetworkAnchor,
+    node_control_backup::{NativeRotationState, RetainedRotation, RetainedRotationMaterial},
 };
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,101 @@ struct StagedRound {
 }
 
 impl RotationState {
+    pub(crate) fn restore(
+        ledger: &NativeRotationState,
+        anchor: NetworkAnchor,
+        generation: u64,
+    ) -> Result<Option<Self>, WireError> {
+        ledger.verify_shape().map_err(|_| WireError::Rejected)?;
+        if generation > ledger.high_water {
+            return Err(WireError::Rejected);
+        }
+        let Some(row) = ledger.rotations.iter().max_by_key(|row| row.generation) else {
+            return Ok(None);
+        };
+        let (signed, completion) = portable_decision(row, anchor)?;
+        let proposal = verify_proposal(anchor, &signed)?;
+        if row.generation > generation {
+            return Err(WireError::Rejected);
+        }
+        let previous = ledger
+            .rotations
+            .iter()
+            .find(|prior| is_predecessor(&proposal, prior.generation))
+            .map(|prior| portable_decision(prior, anchor))
+            .transpose()?;
+        let mut state = Self::new(signed, previous);
+        state.completion = Some(completion);
+        state.last_discarded_generation =
+            (ledger.high_water > row.generation).then_some(ledger.high_water);
+        Ok(Some(state))
+    }
+}
+
+fn portable_decision(
+    row: &RetainedRotation,
+    anchor: NetworkAnchor,
+) -> Result<(Signed, Signed), WireError> {
+    let signed = decode(&row.proposal)?;
+    let proposal = verify_proposal(anchor, &signed)?;
+    let completion = decode(&row.completion)?;
+    if proposal.generation != row.generation {
+        return Err(WireError::Rejected);
+    }
+    let rotation = SavedRotation::new(signed, proposal, None)?;
+    verify_completion(&rotation, anchor.root, &completion)?;
+    Ok((rotation.signed, completion))
+}
+
+impl RotationState {
+    pub(crate) fn portable(
+        state: Option<&Self>,
+        mut ledger: NativeRotationState,
+        anchor: NetworkAnchor,
+        active: u64,
+        secret: Option<[u8; 32]>,
+    ) -> Result<NativeRotationState, WireError> {
+        ledger.high_water = ledger.high_water.max(active);
+        let Some(state) = state else {
+            return Ok(ledger);
+        };
+        let rotation = state.verify(anchor)?;
+        ledger.high_water = ledger.high_water.max(state.high_water(&rotation.proposal));
+        if rotation.proposal.generation == active && secret.is_none() {
+            return Ok(ledger);
+        }
+        let decisions = state
+            .predecessor
+            .iter()
+            .map(|(proposal, completion)| (proposal, completion))
+            .chain(
+                state
+                    .completion
+                    .iter()
+                    .map(|completion| (&state.proposal, completion)),
+            );
+        for (signed, completion) in decisions {
+            let generation = verify_proposal(anchor, signed)?.generation;
+            ledger.rotations.retain(|row| row.generation != generation);
+            ledger.rotations.push(RetainedRotation {
+                generation,
+                proposal: encode(signed)?,
+                completion: encode(completion)?,
+            });
+        }
+        if let Some(secret) = secret
+            && rotation.proposal.generation == active
+        {
+            // Portable verification checks the bytes against the signed fingerprint.
+            ledger.materials.retain(|row| row.generation != active);
+            ledger.materials.push(RetainedRotationMaterial {
+                generation: active,
+                bytes: secret.to_vec(),
+            });
+        }
+        Ok(ledger)
+    }
+
     pub(crate) fn new(proposal: Signed, predecessor: Option<(Signed, Signed)>) -> Self {
         Self {
             proposal,
@@ -128,15 +225,14 @@ impl RotationState {
         Ok(())
     }
 
+    fn high_water(&self, current: &Proposal) -> u64 {
+        current
+            .generation
+            .max(self.last_discarded_generation.unwrap_or(0))
+    }
+
     pub(crate) fn next_generation(&self, active: u64, current: &Proposal) -> Option<u64> {
-        next_generation(
-            active,
-            Some(
-                current
-                    .generation
-                    .max(self.last_discarded_generation.unwrap_or(0)),
-            ),
-        )
+        next_generation(active, Some(self.high_water(current)))
     }
 
     pub(crate) fn has_pending_generation(&self, current: &SavedRotation, generation: u64) -> bool {
@@ -354,17 +450,22 @@ mod tests {
         let root = SigningKey::from_bytes(&[9; 32]);
         let a = SigningKey::from_bytes(&[10; 32]);
         let b = SigningKey::from_bytes(&[11; 32]);
-        let anchor = NetworkAnchor {
-            root: root.verifying_key(),
-            genesis: Hash::from_bytes([3; 32]),
+        use miocube_core::{
+            management_auth::ManagementRecord,
+            node_backup::{
+                NodeBackup, PortableNode, PortableSettings, ReplacementPackage, SourceRuntime,
+            },
         };
+        let (anchor, create) = ManagementRecord::create(&root, b.verifying_key()).unwrap();
         let b_id = *b.verifying_key().as_bytes();
         let mut retained = vec![*a.verifying_key().as_bytes(), b_id];
         retained.sort();
-        let g = 2;
+        let g = 0;
         let first_secret = [6; 32];
         let first_scope = AdmissionScope::new(*anchor.root.as_bytes(), g + 1);
         let first = Proposal {
+            previous_generation: g,
+            generation: g + 1,
             network: *anchor.root.as_bytes(),
             genesis: *anchor.genesis.as_bytes(),
             initiator: *a.verifying_key().as_bytes(),
@@ -476,18 +577,130 @@ mod tests {
             .unwrap();
         assert_eq!((active, secret), (g + 1, first_secret));
         assert!(state.staged_credential(anchor, g + 2).is_err());
+        let export = |state: Option<&RotationState>, ledger, secret| {
+            RotationState::portable(state, ledger, anchor, active, secret).unwrap()
+        };
+        let empty =
+            RotationState::portable(None, NativeRotationState::default(), anchor, 0, None).unwrap();
+        assert_eq!(empty.high_water, 0);
+        assert!(RotationState::restore(&empty, anchor, 0).unwrap().is_none());
+        let suspended = export(Some(&state), NativeRotationState::default(), None);
+        assert!(suspended.rotations.is_empty());
+        assert_eq!(export(None, suspended, None).high_water, g + 2);
+        let transfer = |source, native_rotation| {
+            let backup = NodeBackup {
+                package: ReplacementPackage::new(b.verifying_key(), anchor),
+                node: PortableNode {
+                    key: *b.as_bytes(),
+                    network: anchor,
+                    records: vec![(create.header().to_vec(), None)],
+                    pending_records: Vec::new(),
+                    authorization: Some(anchor.genesis),
+                    generation: active,
+                    secret: Some(secret),
+                    device_naming: Default::default(),
+                    genesis_seed: None,
+                    recovery_exported: false,
+                    recovery_saved: false,
+                    complete_invitation: None,
+                    services: Vec::new(),
+                    guest: None,
+                    operations: Default::default(),
+                    custody: Default::default(),
+                    recovery: None,
+                    recoveries: Vec::new(),
+                    admission: Default::default(),
+                    native_rotation,
+                    settings: PortableSettings {
+                        source,
+                        native: None,
+                        browser: None,
+                        contact: Default::default(),
+                        path_selection: Default::default(),
+                        maintenance: serde_json::Value::Null,
+                    },
+                },
+            };
+            let passphrase = "browser rotation backup test";
+            let encrypted = backup.export_encrypted(passphrase).unwrap();
+            NodeBackup::import_encrypted(&encrypted, passphrase)
+                .unwrap()
+                .node
+                .native_rotation
+                .clone()
+        };
+        let native = transfer(
+            SourceRuntime::Browser,
+            export(Some(&state), NativeRotationState::default(), Some(secret)),
+        );
+        assert!(native.acknowledgements.is_empty());
+        native.verify_cryptographic(anchor).unwrap();
+        assert_eq!(native.high_water, g + 2);
+        assert_eq!(native.rotations.len(), 1);
+        assert_eq!(native.materials.len(), 1);
+        assert_eq!(native.materials[0].generation, active);
+        let native = transfer(SourceRuntime::Native, native);
+        let mut state = RotationState::restore(&native, anchor, active)
+            .unwrap()
+            .unwrap();
+        let returned = transfer(
+            SourceRuntime::Browser,
+            export(Some(&state), native, Some(secret)),
+        );
+        assert_eq!(returned.high_water, g + 2);
+        assert_eq!(returned.rotations.len(), 1);
+        assert!(returned.acknowledgements.is_empty());
+        assert_eq!(returned.materials.len(), 1);
+        assert_eq!(returned.materials[0].generation, active);
         let committed = state.verify(anchor).unwrap();
         let rebased = Proposal {
             id: [3; 16],
             previous_generation: active,
             generation: state.next_generation(active, &committed.proposal).unwrap(),
+            fingerprint: AdmissionSecret::from_saved(takeover_secret)
+                .fingerprint(&AdmissionScope::new(takeover.network, g + 3)),
             ..takeover
         };
         assert_eq!(rebased.generation, g + 3);
         state.replace(committed, sign(&rebased), &rebased).unwrap();
         assert!(reply(&state, active).unwrap().signed == signed_first);
+        state.staged = Some(takeover_secret);
+        let current = state.verify(anchor).unwrap();
+        let final_decision = Signed::sign(
+            COMMIT_DOMAIN,
+            &Completion {
+                proposal: current.proposal_hash,
+                retained: rebased.retained.clone(),
+                acknowledgements: vec![
+                    current.sign_ack(&a).unwrap(),
+                    current.sign_ack(&b).unwrap(),
+                ],
+            },
+            &root,
+        )
+        .unwrap();
+        let (generation, material) = state
+            .complete(anchor, active, &b_id, &current.signed, final_decision, None)
+            .unwrap()
+            .unwrap();
+        let gapped =
+            RotationState::portable(Some(&state), returned, anchor, generation, Some(material))
+                .unwrap();
+        gapped.verify_cryptographic(anchor).unwrap();
+        assert_eq!(gapped.high_water, 3);
+        assert_eq!(
+            gapped
+                .rotations
+                .iter()
+                .map(|r| r.generation)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        let reopened = RotationState::restore(&gapped, anchor, generation)
+            .unwrap()
+            .unwrap();
         assert!(
-            state
+            reopened
                 .predecessor
                 .is_some_and(|(proposal, _)| proposal == signed_first)
         );
@@ -503,5 +716,6 @@ mod tests {
         assert!(!is_predecessor(&latest, 7));
         assert_eq!(next_generation(8, Some(11)), Some(12));
         assert_eq!(next_generation(i64::MAX as u64, None), None);
+        assert_eq!(next_generation(1, Some(i64::MAX as u64)), None);
     }
 }

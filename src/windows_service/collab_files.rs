@@ -2,7 +2,7 @@
 //! Only the interactive companion opens user filesystem paths.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     future::Future,
     io::{self, Read, Seek, SeekFrom},
@@ -16,12 +16,14 @@ use std::{
     time::Duration,
 };
 
+use miocube_types::host_ipc::frame::BinaryPayload;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
 use tokio_util::sync::{CancellationToken, PollSemaphore, PollSender};
+use zeroize::Zeroizing;
 
 use crate::{
     file_transfer::{FileError, FileFuture, FileOffer, FileSink},
@@ -39,7 +41,7 @@ use super::{
     },
     ipc::{
         BinaryChannelKind, BinaryFrame, ControlMessage, FrameReader, IpcError, IpcFrame,
-        MAX_HELLO_FRAME_BYTES, ValidatedPipeClient, write_frame_with_timeout,
+        MAX_HELLO_FRAME_BYTES, OwnedFrame, ValidatedPipeClient, write_frame_with_timeout,
     },
     leases::{ConnectionId, ConnectionLeaseGuard},
     user_protocol::FileReceiveFolderDto,
@@ -70,6 +72,9 @@ const MAX_STREAMS: usize = 32;
 const STREAM_CLOSED: &str = "companion file stream closed";
 const PARTIAL_DIR: &str = ".miocube-partial";
 // Optional Conn #4 Hello metadata; older peers can ignore the marker.
+const TRIM_READ: &str = "file_trim_read_v1";
+const LIVE_CHECKPOINT: &str = "file_live_checkpoint_v1";
+const BATCH_RETURN: &str = "file_batch_return_v1";
 const RECEIVE_FOLDER_CHOSEN: &str = "files-receive-folder-chosen";
 
 #[derive(Clone, Default)]
@@ -155,8 +160,15 @@ fn chunk(
     }))
 }
 
+type Payload = BinaryPayload<Zeroizing<Vec<u8>>>;
+
+enum Inbound {
+    Data(Payload),
+    Sync(u64, oneshot::Sender<io::Result<()>>),
+}
+
 struct Incoming {
-    frames: mpsc::Sender<Vec<u8>>,
+    frames: mpsc::Sender<Inbound>,
     next: u64,
     end: u64,
     credits: u32,
@@ -179,6 +191,11 @@ struct FileLink {
     outbound: mpsc::Sender<IpcFrame>,
     cancel: CancellationToken,
     routes: Mutex<Routes>,
+    trim_read: AtomicBool,
+    live_checkpoint: AtomicBool,
+    batch_return: AtomicBool,
+    returns: Mutex<VecDeque<(String, u32, u64)>>,
+    capacity: tokio::sync::Notify,
     abort_slots: Arc<Semaphore>,
     runtime: tokio::runtime::Handle,
 }
@@ -191,6 +208,11 @@ impl FileLink {
                 outbound,
                 cancel: parent.child_token(),
                 routes: Mutex::default(),
+                trim_read: AtomicBool::new(false),
+                live_checkpoint: AtomicBool::new(false),
+                batch_return: AtomicBool::new(false),
+                returns: Default::default(),
+                capacity: Default::default(),
                 abort_slots: Arc::new(Semaphore::new(MAX_STREAMS)),
                 runtime: tokio::runtime::Handle::current(),
             }),
@@ -222,7 +244,11 @@ impl FileLink {
                 return Err(IpcError::NoInteractiveCompanion);
             }
             if routes.pending.len() >= COLLAB_MAX_INFLIGHT_RPCS {
-                return Err(io::Error::other("too many pending file data requests").into());
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "too many pending file data requests",
+                )
+                .into());
             }
             routes.pending.insert(id, tx);
         }
@@ -230,6 +256,7 @@ impl FileLink {
         impl Drop for Pending<'_> {
             fn drop(&mut self) {
                 self.0.routes.lock().unwrap().pending.remove(&self.1);
+                self.0.capacity.notify_one();
             }
         }
         let _pending = Pending(self, id);
@@ -277,13 +304,95 @@ impl FileLink {
         }
     }
 
+    fn queue_return(self: &Arc<Self>, share: String, index: u32, id: u64) {
+        let start = {
+            let mut queue = self.returns.lock().unwrap();
+            if queue.len() >= MAX_SHARE_RECORDS + COLLAB_MAX_INFLIGHT_RPCS {
+                drop(queue);
+                self.close();
+                return;
+            }
+            queue.push_back((share, index, id));
+            queue.len() == 1
+        };
+        if start {
+            let link = self.clone();
+            self.runtime.spawn(async move {
+                link.return_sources().await;
+            });
+        }
+    }
+
+    async fn return_sources(&self) {
+        let batch = self.batch_return.load(Ordering::Acquire);
+        loop {
+            let (id, count, message) = {
+                let queue = self.returns.lock().unwrap();
+                let (share, index, id) = queue.front().unwrap();
+                if batch {
+                    let indices: Vec<_> = queue
+                        .iter()
+                        .take(128)
+                        .take_while(|(key, _, _)| key == share)
+                        .map(|(_, index, _)| *index)
+                        .collect();
+                    (
+                        *id,
+                        indices.len(),
+                        FileDataControl::ReleaseShareEntries {
+                            share_id: share.clone(),
+                            indices,
+                        },
+                    )
+                } else {
+                    (
+                        *id,
+                        1,
+                        FileDataControl::ReleaseShareEntry {
+                            share_id: share.clone(),
+                            entry_index: *index,
+                        },
+                    )
+                }
+            };
+            // Only this worker waits for admission. Retain the queue head until
+            // acknowledged; a full RPC table must never lose a Drop return.
+            loop {
+                let available = self.capacity.notified();
+                if self.routes.lock().unwrap().pending.len() >= COLLAB_MAX_INFLIGHT_RPCS {
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return,
+                        _ = available => continue,
+                    }
+                }
+                match self.call(id, message.clone()).await {
+                    Ok(FileDataControl::ShareEntryReleased) => break,
+                    Err(IpcError::Timeout(_)) if batch => continue,
+                    Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                        continue;
+                    }
+                    _ => {
+                        self.close();
+                        return;
+                    }
+                }
+            }
+            let mut queue = self.returns.lock().unwrap();
+            queue.drain(..count);
+            if queue.is_empty() {
+                return;
+            }
+        }
+    }
+
     fn incoming(
         &self,
         id: u64,
         offset: u64,
         end: u64,
-    ) -> Result<mpsc::Receiver<Vec<u8>>, IpcError> {
-        let (frames, rx) = mpsc::channel(COLLAB_WINDOW_CHUNKS as usize);
+    ) -> Result<mpsc::Receiver<Inbound>, IpcError> {
+        // A single ordered barrier is not a data credit.
+        let (frames, rx) = mpsc::channel(COLLAB_WINDOW_CHUNKS as usize + 1);
         let mut routes = self.routes.lock().unwrap();
         self.check_new_stream(&routes, id)?;
         routes.incoming.insert(
@@ -395,8 +504,9 @@ impl FileLink {
         Ok(())
     }
 
-    fn accept_chunk(&self, frame: BinaryFrame, subkind: FileChunkSubkind) -> Result<(), IpcError> {
-        let (header, bytes) = CollabChunkHeader::decode(&frame.payload)?;
+    fn accept_chunk(&self, frame: Payload, subkind: FileChunkSubkind) -> Result<(), IpcError> {
+        let (header, frame) = CollabChunkHeader::decode_owned(frame)?;
+        let bytes = frame.payload();
         if frame.channel != BinaryChannelKind::FileChunk || header.subkind != subkind as u8 {
             return Err(protocol(
                 "unexpected binary channel or file chunk direction",
@@ -417,7 +527,7 @@ impl FileLink {
         }
         route.next += bytes.len() as u64;
         route.credits -= 1;
-        match route.frames.try_send(bytes.to_vec()) {
+        match route.frames.try_send(Inbound::Data(frame)) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 Err(protocol("file stream ingress overflow"))
@@ -473,13 +583,19 @@ async fn read_frames<R: AsyncRead + Unpin>(
         FileChunkSubkind::SendRead
     };
     loop {
-        match reader.read_frame(&mut io).await? {
-            IpcFrame::Binary(frame) => link.accept_chunk(frame, incoming)?,
-            IpcFrame::Control(ControlMessage::Shutdown { .. }) => return Ok(()),
-            IpcFrame::Control(ControlMessage::FileDataMessage {
+        let message = match reader.read_owned_frame(&mut io).await? {
+            OwnedFrame::Binary(frame) => {
+                link.accept_chunk(frame, incoming)?;
+                continue;
+            }
+            OwnedFrame::Control(message) => message,
+        };
+        match message {
+            ControlMessage::Shutdown { .. } => return Ok(()),
+            ControlMessage::FileDataMessage {
                 request_id,
                 message,
-            }) => match (request_id, message) {
+            } => match (request_id, message) {
                 (None, FileDataControl::Credit { stream_id, chunks }) => {
                     link.accept_credit(stream_id, chunks)?;
                 }
@@ -536,9 +652,9 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
 
 struct RemoteReader {
     life: StreamLifetime,
-    frames: mpsc::Receiver<Vec<u8>>,
+    frames: mpsc::Receiver<Inbound>,
     outbound: PollSender<IpcFrame>,
-    chunk: Option<(Vec<u8>, usize)>,
+    chunk: Option<(Payload, usize)>,
     remaining: u64,
     consumed: u32,
 }
@@ -568,10 +684,14 @@ impl AsyncRead for RemoteReader {
             this.consumed = 0;
         }
         if this.chunk.is_none() {
-            let chunk = ready!(this.frames.poll_recv(cx)).ok_or_else(incomplete)?;
+            let Inbound::Data(chunk) = ready!(this.frames.poll_recv(cx)).ok_or_else(incomplete)?
+            else {
+                return Poll::Ready(Err(invalid("unexpected receive barrier")));
+            };
             this.chunk = Some((chunk, 0));
         }
         let (chunk, at) = this.chunk.as_mut().unwrap();
+        let chunk = chunk.payload();
         let count = buffer.remaining().min(chunk.len() - *at);
         buffer.put_slice(&chunk[*at..*at + count]);
         *at += count;
@@ -989,14 +1109,7 @@ impl ServiceFileDataHub {
 
     pub(crate) fn release_share_entry(&self, share_id: String, entry_index: u32) {
         if let Ok(link) = self.link() {
-            let frame = FileDataControl::ReleaseShareEntry {
-                share_id,
-                entry_index,
-            };
-            let request_id = self.next_id();
-            link.runtime.clone().spawn(async move {
-                let _ = link.call(request_id, frame).await;
-            });
+            link.queue_return(share_id, entry_index, self.next_id());
         }
     }
 
@@ -1277,12 +1390,43 @@ impl ServiceFileDataHub {
         }
     }
 
+    /// Session 0 receives only an append capability, never a user path to open.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn stage_saved_into(
+        &self,
+        receipt: &crate::file_transfer::FileReceipt,
+        path: &Path,
+        dest: impl AsyncWrite + Unpin + Send,
+        cancel: CancellationToken,
+    ) -> Result<(), IpcError> {
+        self.copy_saved(receipt, path, async move { Ok(dest) }, cancel)
+            .await
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) async fn stage_saved_file(
         &self,
         receipt: &crate::file_transfer::FileReceipt,
         path: &Path,
         dest: &Path,
+        cancel: CancellationToken,
+    ) -> Result<(), IpcError> {
+        let open = async {
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(dest)
+                .await
+        };
+        self.copy_saved(receipt, path, open, cancel).await
+    }
+
+    #[cfg(any(windows, test))]
+    async fn copy_saved<W: AsyncWrite + Unpin + Send>(
+        &self,
+        receipt: &crate::file_transfer::FileReceipt,
+        path: &Path,
+        open: impl Future<Output = io::Result<W>> + Send,
         cancel: CancellationToken,
     ) -> Result<(), IpcError> {
         use sha2::{Digest, Sha256};
@@ -1300,15 +1444,10 @@ impl ServiceFileDataHub {
                 return Err(integrity("saved file length changed").into());
             }
             let mut reader = stream.reader;
-            // The caller owns this private destination and its cleanup.
-            let mut dest = tokio::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(dest)
-                .await?;
+            let mut dest = open.await?;
             let mut remaining = receipt.size;
             let mut digest = Sha256::new();
-            let mut buffer = vec![0; COLLAB_CHUNK_MAX_PAYLOAD];
+            let mut buffer = Zeroizing::new(vec![0; COLLAB_CHUNK_MAX_PAYLOAD]);
             while remaining != 0 {
                 let count = remaining.min(buffer.len() as u64) as usize;
                 reader.read_exact(&mut buffer[..count]).await?;
@@ -1449,6 +1588,18 @@ impl ServiceFileDataHub {
         );
         // Enqueue the acknowledgment before exposing the transport to RPC callers.
         link.send(hello).await?;
+        link.trim_read.store(
+            capabilities.iter().any(|cap| cap == TRIM_READ),
+            Ordering::Release,
+        );
+        link.live_checkpoint.store(
+            capabilities.iter().any(|cap| cap == LIVE_CHECKPOINT),
+            Ordering::Release,
+        );
+        link.batch_return.store(
+            capabilities.iter().any(|cap| cap == BATCH_RETURN),
+            Ordering::Release,
+        );
         self.install(id, client, capabilities, receive_dir, Some(link.clone()))?;
         struct Detach<'a>(&'a ServiceFileDataHub, ConnectionId);
         impl Drop for Detach<'_> {
@@ -1751,7 +1902,7 @@ impl CompanionReceiveSink {
                 if size == 0 {
                     self.open_writer(&path, size).await?;
                 }
-                self.sync_writer().await?;
+                self.sync_writer(true).await?;
                 self.hub
                     .verify_tree_file(&self.offer.id, &path, size, self.hash.finalize())
                     .await
@@ -1822,13 +1973,35 @@ impl CompanionReceiveSink {
         use sha2::Digest;
         let mut sha = sha2::Sha256::new();
         let mut blake = blake3::Hasher::new();
+        let mut lease = None;
         if bytes != 0 {
-            let mut reader = self
-                .hub
-                .read_partial(&self.offer.id, path, bytes)
-                .await
-                .map_err(backend_error)?;
-            let mut buffer = vec![0; COLLAB_CHUNK_MAX_PAYLOAD];
+            let mut reader = if truncate && self.attachment.trim_read.load(Ordering::Acquire) {
+                let relative_path = wire_path(path).map_err(backend_error)?;
+                let stream = self
+                    .hub
+                    .open_read(0, |stream_id| FileDataControl::OpenTrimRead {
+                        stream_id,
+                        task_id: self.offer.id.clone(),
+                        relative_path,
+                        prefix_bytes: bytes,
+                    })
+                    .await
+                    .map_err(backend_error)?;
+                lease = Some(StreamLifetime::new(
+                    self.attachment.clone(),
+                    stream.stream_id,
+                ));
+                if stream.total_bytes != bytes {
+                    return Err(integrity("trim read length mismatch"));
+                }
+                stream.reader
+            } else {
+                self.hub
+                    .read_partial(&self.offer.id, path, bytes)
+                    .await
+                    .map_err(backend_error)?
+            };
+            let mut buffer = Zeroizing::new(vec![0; COLLAB_CHUNK_MAX_PAYLOAD]);
             let mut remaining = bytes;
             while remaining != 0 {
                 let chunk = remaining.min(buffer.len() as u64) as usize;
@@ -1841,7 +2014,24 @@ impl CompanionReceiveSink {
         if hex::encode(sha.clone().finalize()) != prefix {
             return Err(integrity("durable receive prefix does not match journal"));
         }
-        if truncate {
+        if let Some(mut lease) = lease {
+            let request = FileDataControl::ConfirmTrim {
+                stream_id: lease.id,
+                task_id: self.offer.id.clone(),
+                relative_path: wire_path(path).map_err(backend_error)?,
+                bytes,
+                blake3_hex: blake.finalize().to_hex().to_string(),
+            };
+            match self
+                .attachment
+                .call(self.hub.next_id(), request)
+                .await
+                .map_err(backend_error)?
+            {
+                FileDataControl::ReceiveCheckpointed => lease.abort = false,
+                _ => return Err(integrity("expected a conditional trim acknowledgement")),
+            }
+        } else if truncate {
             // The read above checks the journal's prefix before discarding bytes
             // queued after its durable checkpoint. Only offset zero may have
             // no staging object yet.
@@ -1887,9 +2077,45 @@ impl CompanionReceiveSink {
         Ok(())
     }
 
-    async fn sync_writer(&mut self) -> Result<(), FileError> {
+    async fn sync_writer(&mut self, close: bool) -> Result<(), FileError> {
         self.require_attachment()?;
-        if let Some(mut stream) = self.stream.take() {
+        if let Some(stream) = &self.stream
+            && self.attachment.live_checkpoint.load(Ordering::Acquire)
+        {
+            let (path, size) = self.file()?;
+            if close && self.offset != size {
+                return Err(FileError::IntegrityMismatch);
+            }
+            let stream_id = stream.stream_id;
+            let request = FileDataControl::SyncReceive {
+                stream_id,
+                task_id: self.offer.id.clone(),
+                relative_path: wire_path(&path).map_err(receive_error)?,
+                offset: self.offset,
+                close,
+            };
+            match self
+                .attachment
+                .call(self.hub.next_id(), request)
+                .await
+                .map_err(receive_error)?
+            {
+                FileDataControl::ReceiveSynced {
+                    stream_id: id,
+                    offset,
+                } if id == stream_id && offset == self.offset => (),
+                _ => return Err(FileError::IntegrityMismatch),
+            }
+            if close {
+                let mut stream = self.stream.take().expect("live receive stream");
+                stream
+                    .writer
+                    .shutdown()
+                    .await
+                    .map_err(|_| FileError::Interrupted)?;
+                self.attachment.remove_stream(stream_id);
+            }
+        } else if let Some(mut stream) = self.stream.take() {
             let (path, size) = self.file()?;
             stream
                 .writer
@@ -1945,7 +2171,7 @@ impl FileSink for CompanionReceiveSink {
             if offset != self.offset {
                 return Err(FileError::IntegrityMismatch);
             }
-            self.sync_writer().await
+            self.sync_writer(false).await
         })
     }
 
@@ -1957,7 +2183,7 @@ impl FileSink for CompanionReceiveSink {
             if checkpoint.file_offset() != self.offset {
                 return Err(FileError::IntegrityMismatch);
             }
-            self.sync_writer().await
+            self.sync_writer(false).await
         })
     }
 
@@ -1974,7 +2200,22 @@ impl FileSink for CompanionReceiveSink {
             {
                 return Ok(());
             }
-            let (path, _) = self.file()?;
+            let (path, size) = self.file()?;
+            // A real resume is a discontinuity. Queue the close behind accepted
+            // data and before reopening the staging object for verification.
+            if let Some(mut stream) = self.stream.take() {
+                stream
+                    .writer
+                    .shutdown()
+                    .await
+                    .map_err(|_| FileError::Interrupted)?;
+                if offset == size {
+                    self.hub
+                        .checkpoint_receive(Some(stream.stream_id), &self.offer.id, &path, offset)
+                        .await
+                        .map_err(receive_error)?;
+                }
+            }
             let (_, hash) = self
                 .verify_prefix(&path, offset, prefix, true)
                 .await
@@ -2018,6 +2259,7 @@ impl FileSink for CompanionReceiveSink {
                 .and_then(|name| name.to_str())
                 .ok_or(FileError::SaveFailed)?
                 .to_owned();
+            self.tree_paths = Vec::new();
             self.saved = Some(saved);
             Ok(name)
         })
@@ -2089,7 +2331,13 @@ impl CompanionFileDataClient {
             .receive_folder()
             .inspect_err(|error| warn_storage_error("receive_dir", error))?;
         let receive_dir = receive_dir.as_deref().map(wire_path).transpose()?;
-        let mut capabilities = vec![CAP_FILE_TRANSFER_V1.into()];
+        let mut capabilities = vec![CAP_FILE_TRANSFER_V1.into(), BATCH_RETURN.into()];
+        if self.storage.exclusive_trim() {
+            capabilities.push(TRIM_READ.into());
+        }
+        if self.storage.durable_flush() {
+            capabilities.push(LIVE_CHECKPOINT.into());
+        }
         if chosen {
             capabilities.push(RECEIVE_FOLDER_CHOSEN.into());
         }
@@ -2141,6 +2389,22 @@ impl CompanionFileDataClient {
         paths: &[PathBuf],
     ) -> io::Result<()> {
         windows_share_sources().authorize(peer, paths)
+    }
+
+    /// The caller owns a fresh cancellation flag for each selection generation.
+    #[cfg(windows)]
+    pub async fn authorize_windows_companion_share_paths_async(
+        peer: String,
+        paths: Vec<PathBuf>,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        static SCANS: Semaphore = Semaphore::const_new(2);
+        let permit = SCANS.acquire().await.map_err(io::Error::other)?;
+        filesystem(move || {
+            let _permit = permit;
+            windows_share_sources().authorize_cancellable(&peer, &paths, cancelled)
+        })
+        .await
     }
 
     #[cfg(windows)]
@@ -2308,6 +2572,55 @@ enum ReadSource {
     Saved,
 }
 
+struct TrimRead {
+    task: String,
+    path: String,
+    bytes: u64,
+    version: tree_fs::FileVersion,
+    file: File,
+    digest: Arc<Mutex<(u64, blake3::Hasher)>>,
+}
+
+impl TrimRead {
+    fn confirm(self, expected: blake3::Hash, cancel: &CancellationToken) -> io::Result<()> {
+        let (count, hash) = &*self.digest.lock().unwrap();
+        storage_fs::partial_key(&self.file)?;
+        if *count != self.bytes
+            || hash.finalize() != expected
+            || tree_fs::FileVersion::from_handle(&self.file, &self.file.metadata()?)?
+                != self.version
+        {
+            return Err(integrity("staged prefix changed during readback"));
+        }
+        if cancel.is_cancelled() {
+            return Err(stream_closed());
+        }
+        self.file.set_len(self.bytes)?;
+        self.file.sync_all()
+    }
+}
+
+struct HashingReader {
+    file: tokio::fs::File,
+    digest: Arc<Mutex<(u64, blake3::Hasher)>>,
+}
+
+impl AsyncRead for HashingReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let start = buf.filled().len();
+        ready!(Pin::new(&mut self.file).poll_read(cx, buf))?;
+        let bytes = &buf.filled()[start..];
+        let mut digest = self.digest.lock().unwrap();
+        digest.0 += bytes.len() as u64;
+        digest.1.update(bytes);
+        Poll::Ready(Ok(()))
+    }
+}
+
 struct PartialReadJob {
     task: String,
     done: oneshot::Receiver<()>,
@@ -2323,9 +2636,11 @@ struct CompanionCommands {
     link: Arc<FileLink>,
     receives: HashMap<u64, ReceiveJob>,
     partial_reads: HashMap<u64, PartialReadJob>,
+    trims: HashMap<u64, TrimRead>,
     legacy: HashMap<String, LegacyRecovery>,
     shares: HashMap<String, usize>,
     jobs: JoinSet<()>,
+    verification: JoinSet<(String, Result<(), IpcError>)>,
 }
 
 impl CompanionCommands {
@@ -2335,49 +2650,157 @@ impl CompanionCommands {
             link,
             receives: HashMap::new(),
             partial_reads: HashMap::new(),
+            trims: HashMap::new(),
             legacy: HashMap::new(),
             shares: HashMap::new(),
             jobs: JoinSet::new(),
+            verification: JoinSet::new(),
+        }
+    }
+
+    // A long verification owns its task until its reply has entered the FIFO.
+    // Queued commands for other tasks may pass it, never commands for this task.
+    fn task_key<'a>(&'a self, message: &'a FileDataControl) -> Option<&'a str> {
+        use FileDataControl::*;
+        match message {
+            BindReceiveDirectory { task_id, .. }
+            | MakeTreeDirectory { task_id, .. }
+            | VerifyTreeFile { task_id, .. }
+            | PublishTree { task_id, .. }
+            | OpenTrimRead { task_id, .. }
+            | ConfirmTrim { task_id, .. }
+            | OpenPartialRead { task_id, .. }
+            | TrimPartial { task_id, .. }
+            | RecoverLegacyPage { task_id, .. }
+            | LookupPublished { task_id, .. }
+            | OpenSavedRead { task_id, .. }
+            | SyncReceive { task_id, .. }
+            | CheckpointReceive { task_id, .. }
+            | OpenReceiveStream { task_id, .. }
+            | CleanupPartial { task_id } => Some(task_id),
+            FinishStream { stream_id, .. } | AbortStream { stream_id, .. } => {
+                self.receives.get(stream_id).map(|job| job.task.as_str())
+            }
+            _ => None,
         }
     }
 
     async fn serve(&mut self, mut requests: mpsc::Receiver<Request>) -> Result<(), IpcError> {
+        use FileDataControl::*;
         let cancel = self.link.cancel.clone();
+        let permits = Arc::new(Semaphore::new(crate::file_transfer::ACTIVE_TASKS));
+        let mut finishing = HashMap::<u64, String>::new();
+        let mut busy = HashSet::<String>::new();
+        let mut waiting = VecDeque::<Request>::new();
         loop {
-            let (id, message) = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                result = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    if let Some(Err(error)) = result {
-                        return Err(io::Error::other(error).into());
-                    }
-                    continue;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let ready = waiting.iter().position(|(_, message)| match message {
+                FileDataControl::AbortStream { stream_id, .. }
+                | FileDataControl::FinishStream { stream_id, .. }
+                    if finishing.contains_key(stream_id) =>
+                {
+                    false
                 }
-                request = requests.recv() => match request {
-                    Some(request) => request,
-                    None => return Ok(()),
-                },
-            };
-            let result = self.handle(id, message).await;
-            if let (Some(id), Err(error)) = (id, result) {
-                let code = match error.kind() {
-                    io::ErrorKind::InvalidInput => "INVALID_INPUT",
-                    io::ErrorKind::PermissionDenied => "PERMISSION_DENIED",
-                    io::ErrorKind::NotFound => "NOT_FOUND",
-                    io::ErrorKind::InvalidData => "INVALID_DATA",
-                    _ => "FILE_IO_FAILED",
-                };
-                self.reply(
-                    id,
-                    FileDataControl::Error {
-                        request_id: id,
-                        code: code.into(),
-                        message: error.to_string(),
+                _ => self.task_key(message).is_none_or(|key| !busy.contains(key)),
+            });
+            let (id, message) = if let Some(index) = ready {
+                waiting.remove(index).unwrap()
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    Some(result) = self.verification.join_next(), if !self.verification.is_empty() => {
+                        let (key, result) = result.map_err(io::Error::other)?;
+                        busy.remove(&key);
+                        finishing.retain(|_, task| *task != key);
+                        result?;
+                        continue;
+                    }
+                    Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                        result.map_err(io::Error::other)?;
+                        continue;
+                    }
+                    request = requests.recv(), if waiting.len() < COLLAB_MAX_INFLIGHT_RPCS + MAX_STREAMS => match request {
+                        Some(request) => {
+                            waiting.push_back(request);
+                            continue;
+                        }
+                        None => return Ok(()),
                     },
-                )
-                .await?;
+                }
+            };
+            let long = match &message {
+                FinishStream { blake3_hex, .. } => required_blake3(blake3_hex.as_deref()).is_ok(),
+                VerifyTreeFile { .. }
+                | PublishTree { .. }
+                | TrimPartial { .. }
+                | RecoverLegacyPage { last: true, .. } => true,
+                _ => false,
+            };
+            if long && let Some(key) = self.task_key(&message).map(str::to_owned) {
+                if busy.len() >= COLLAB_MAX_INFLIGHT_RPCS {
+                    return Err(protocol("too many pending file verifications"));
+                }
+                let mut worker = Self::new(self.storage.clone(), self.link.clone());
+                if let FinishStream { stream_id, .. } = &message {
+                    finishing.insert(*stream_id, key.clone());
+                    worker
+                        .receives
+                        .insert(*stream_id, self.receives.remove(stream_id).unwrap());
+                }
+                if matches!(
+                    message,
+                    PublishTree { .. } | FinishStream { .. } | TrimPartial { .. }
+                ) {
+                    self.stop_partial_reads(&key).await;
+                }
+                if matches!(message, RecoverLegacyPage { .. })
+                    && let Some(pending) = self.legacy.remove(&key)
+                {
+                    worker.legacy.insert(key.clone(), pending);
+                }
+                busy.insert(key.clone());
+                let permits = permits.clone();
+                self.verification.spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = worker.link.cancel.clone().cancelled_owned() => Ok(()),
+                        result = async {
+                            let _permit = permits.acquire().await.map_err(io::Error::other)?;
+                            worker.execute(id, message).await
+                        } => result,
+                    };
+                    (key, result)
+                });
+            } else {
+                self.execute(id, message).await?;
             }
         }
+    }
+
+    async fn execute(&mut self, id: Option<u64>, message: FileDataControl) -> Result<(), IpcError> {
+        let result = self.handle(id, message).await;
+        if let (Some(id), Err(error)) = (id, result) {
+            let code = match error.kind() {
+                io::ErrorKind::InvalidInput => "INVALID_INPUT",
+                io::ErrorKind::PermissionDenied => "PERMISSION_DENIED",
+                io::ErrorKind::NotFound => "NOT_FOUND",
+                io::ErrorKind::InvalidData => "INVALID_DATA",
+                _ => "FILE_IO_FAILED",
+            };
+            self.reply(
+                id,
+                FileDataControl::Error {
+                    request_id: id,
+                    code: code.into(),
+                    message: error.to_string(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn reply(&self, id: u64, message: FileDataControl) -> io::Result<()> {
@@ -2397,6 +2820,7 @@ impl CompanionCommands {
         let Some(request_id) = request_id else {
             if let AbortStream { stream_id, .. } = message {
                 self.link.remove_stream(stream_id);
+                self.trims.remove(&stream_id);
                 if let Some(job) = self.receives.remove(&stream_id) {
                     // Drain prior chunks before accepting a resume of the same file.
                     let _ = job.result.await;
@@ -2501,12 +2925,11 @@ impl CompanionCommands {
                 start,
             } => {
                 self.require_share(&share_id)?;
-                let (size, tree_entries, entries) = self.storage.describe_share_entry(
-                    &share_id,
-                    entry_index,
-                    Path::new(&path),
-                    start,
-                )?;
+                let storage = self.storage.clone();
+                let (size, tree_entries, entries) = filesystem(move || {
+                    storage.describe_share_entry(&share_id, entry_index, Path::new(&path), start)
+                })
+                .await?;
                 ShareEntryDescription {
                     size,
                     tree_entries,
@@ -2517,14 +2940,15 @@ impl CompanionCommands {
                 share_id,
                 entry_index,
             } => {
-                self.require_share(&share_id)?;
-                if self.storage.release_share_entry(&share_id, entry_index)
-                    && let Some(entries) = self.shares.get_mut(&share_id)
-                {
-                    *entries -= 1;
-                    if *entries == 0 {
-                        self.shares.remove(&share_id);
-                    }
+                self.return_entry(&share_id, entry_index);
+                ShareEntryReleased
+            }
+            ReleaseShareEntries { share_id, indices } => {
+                if indices.is_empty() || indices.len() > 128 {
+                    return Err(invalid("invalid source return batch"));
+                }
+                for index in indices {
+                    self.return_entry(&share_id, index);
                 }
                 ShareEntryReleased
             }
@@ -2578,6 +3002,43 @@ impl CompanionCommands {
                     saved_path: wire_path(&saved).map_err(io::Error::other)?,
                 }
             }
+            SyncReceive {
+                stream_id,
+                task_id,
+                relative_path,
+                offset,
+                close,
+            } => {
+                let job = self
+                    .receives
+                    .get(&stream_id)
+                    .ok_or_else(|| invalid("unknown receive stream"))?;
+                if !self.storage.durable_flush()
+                    || job.task != task_id
+                    || job.path != Path::new(&relative_path)
+                {
+                    return Err(invalid("receive stream does not match barrier"));
+                }
+                let (done, ack) = oneshot::channel();
+                {
+                    let routes = self.link.routes.lock().unwrap();
+                    let route = routes.incoming.get(&stream_id).ok_or_else(stream_closed)?;
+                    if route.next != offset || (close && route.end != offset) {
+                        return Err(invalid("invalid receive barrier offset"));
+                    }
+                    route
+                        .frames
+                        .try_send(Inbound::Sync(offset, done))
+                        .map_err(|_| stream_closed())?;
+                }
+                ack.await.map_err(io::Error::other)??;
+                if close {
+                    self.link.remove_stream(stream_id);
+                    let job = self.receives.remove(&stream_id).unwrap();
+                    job.result.await.map_err(io::Error::other)??;
+                }
+                ReceiveSynced { stream_id, offset }
+            }
             CheckpointReceive {
                 stream_id,
                 task_id,
@@ -2599,6 +3060,82 @@ impl CompanionCommands {
                     .checkpoint_receive(&task_id, Path::new(&relative_path), offset)
                     .await
                     .inspect_err(|error| warn_storage_error("checkpoint_receive", error))?;
+                ReceiveCheckpointed
+            }
+            OpenTrimRead {
+                stream_id,
+                task_id,
+                relative_path,
+                prefix_bytes,
+            } => {
+                if !self.storage.exclusive_trim()
+                    || prefix_bytes == 0
+                    || self.trims.len() >= MAX_STREAMS
+                    || self.trims.contains_key(&stream_id)
+                {
+                    return Err(invalid("invalid trim read"));
+                }
+                let file = self
+                    .storage
+                    .open_trim(&task_id, Path::new(&relative_path))
+                    .await?;
+                let (file, reader, version) = filesystem(move || {
+                    let version = tree_fs::FileVersion::from_handle(&file, &file.metadata()?)?;
+                    if version.size < prefix_bytes {
+                        return Err(integrity("checkpoint exceeds staging length"));
+                    }
+                    let reader = file.try_clone()?;
+                    Ok((file, reader, version))
+                })
+                .await?;
+                let digest = Arc::new(Mutex::new((0, blake3::Hasher::new())));
+                let reader = HashingReader {
+                    file: tokio::fs::File::from_std(reader),
+                    digest: digest.clone(),
+                };
+                self.trims.insert(
+                    stream_id,
+                    TrimRead {
+                        task: task_id.clone(),
+                        path: relative_path,
+                        bytes: prefix_bytes,
+                        file,
+                        version,
+                        digest,
+                    },
+                );
+                let result = self
+                    .start_read(
+                        request_id,
+                        stream_id,
+                        ReadSource::Partial(task_id),
+                        Box::new(reader),
+                        0,
+                        prefix_bytes,
+                    )
+                    .await;
+                if result.is_err() {
+                    self.trims.remove(&stream_id);
+                }
+                return result;
+            }
+            ConfirmTrim {
+                stream_id,
+                task_id,
+                relative_path,
+                bytes,
+                blake3_hex,
+            } => {
+                let read = self
+                    .trims
+                    .remove(&stream_id)
+                    .ok_or_else(|| invalid("unknown trim read"))?;
+                if read.task != task_id || read.path != relative_path || read.bytes != bytes {
+                    return Err(invalid("trim read identity mismatch"));
+                }
+                let digest = required_blake3(Some(&blake3_hex))?;
+                let cancel = self.link.cancel.clone();
+                filesystem(move || read.confirm(digest, &cancel)).await?;
                 ReceiveCheckpointed
             }
             OpenPartialRead {
@@ -2792,7 +3329,7 @@ impl CompanionCommands {
                 let link = self.link.clone();
                 self.jobs.spawn(async move {
                     let result =
-                        receive_file(&link, stream_id, frames, writer, expected_bytes - offset)
+                        receive_file(&link, stream_id, frames, writer, offset, expected_bytes)
                             .await;
                     if let Err(error) = &result
                         && error.kind() != io::ErrorKind::UnexpectedEof
@@ -2847,6 +3384,17 @@ impl CompanionCommands {
             _ => return Err(invalid("unexpected companion file data request")),
         };
         self.reply(request_id, response).await
+    }
+
+    fn return_entry(&mut self, share: &str, index: u32) {
+        if let Some(remaining) = self.shares.get_mut(share)
+            && self.storage.release_share_entry(share, index)
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.shares.remove(share);
+            }
+        }
     }
 
     fn require_share(&self, id: &str) -> io::Result<()> {
@@ -2934,6 +3482,7 @@ impl CompanionCommands {
     }
 
     async fn stop_partial_reads(&mut self, task: &str) {
+        self.trims.retain(|_, read| read.task != task);
         self.prune_partial_reads();
         let streams: Vec<_> = self
             .partial_reads
@@ -2981,6 +3530,7 @@ impl CompanionCommands {
     }
 
     async fn drain(&mut self) {
+        while self.verification.join_next().await.is_some() {}
         while self.jobs.join_next().await.is_some() {}
     }
 }
@@ -3012,7 +3562,7 @@ async fn send_file(
             result = link.send(frame) => result,
         }
     };
-    let mut bytes = vec![0; COLLAB_CHUNK_MAX_PAYLOAD];
+    let mut bytes = Zeroizing::new(vec![0; COLLAB_CHUNK_MAX_PAYLOAD]);
     let last = loop {
         let permit = tokio::select! {
             biased;
@@ -3044,19 +3594,31 @@ async fn send_file(
 async fn receive_file(
     link: &FileLink,
     id: u64,
-    mut frames: mpsc::Receiver<Vec<u8>>,
+    mut frames: mpsc::Receiver<Inbound>,
     mut writer: FileDataWriter,
-    mut remaining: u64,
+    mut offset: u64,
+    end: u64,
 ) -> io::Result<()> {
     let transfer = async {
         let mut consumed = 0;
-        while remaining != 0 {
-            let bytes = frames.recv().await.ok_or_else(incomplete)?;
+        while let Some(frame) = frames.recv().await {
+            let payload = match frame {
+                Inbound::Data(payload) => payload,
+                Inbound::Sync(expected, done) => {
+                    if offset != expected {
+                        return Err(integrity("writer offset differs from barrier"));
+                    }
+                    writer.flush().await?;
+                    let _ = done.send(Ok(()));
+                    continue;
+                }
+            };
+            let bytes = payload.payload();
             writer
-                .write_all(&bytes)
+                .write_all(bytes)
                 .await
                 .inspect_err(|error| warn_storage_error("write_receive", error))?;
-            remaining -= bytes.len() as u64;
+            offset += bytes.len() as u64;
             consumed += 1;
             if consumed == COLLAB_REPLENISH_THRESHOLD {
                 if let Some(frame) = link.grant(id, consumed) {
@@ -3065,6 +3627,9 @@ async fn receive_file(
                 }
                 consumed = 0;
             }
+        }
+        if offset != end {
+            return Err(incomplete());
         }
         Ok(())
     }
@@ -3082,6 +3647,19 @@ async fn receive_file(
 /// and symlinks/reparse points without resolving outside the receive root.
 pub trait CompanionFileStorageBackend: Send + Sync + 'static {
     fn receive_dir(&self) -> io::Result<Option<PathBuf>>;
+
+    fn exclusive_trim(&self) -> bool {
+        false
+    }
+
+    fn open_trim<'a>(&'a self, _task: &'a str, _path: &'a Path) -> FileStorageCall<'a, File> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    }
+
+    /// Opt in only if flush verifies and syncs the live receiver.
+    fn durable_flush(&self) -> bool {
+        false
+    }
 
     /// Resolved path and whether the user explicitly chose it.
     fn receive_folder(&self) -> io::Result<(Option<PathBuf>, bool)> {
@@ -3233,7 +3811,7 @@ pub trait CompanionFileStorageBackend: Send + Sync + 'static {
 }
 
 use crate::{
-    file_transfer::{MAX_BASENAME, NameUnits, saved_names},
+    file_transfer::{MAX_BASENAME, NameUnits},
     native_file_transfer::tree_fs,
 };
 
@@ -3370,9 +3948,21 @@ struct SharedSource {
 
 type ApprovalKey = (String, Vec<PathBuf>);
 
+struct Approval {
+    issued: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    sources: Vec<Arc<SharedSource>>,
+}
+
+impl Approval {
+    fn valid(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.issued.elapsed() < SHARE_APPROVAL_LIFETIME
+    }
+}
+
 #[derive(Default)]
 struct SourcesState {
-    approvals: HashMap<ApprovalKey, (std::time::Instant, Vec<Arc<SharedSource>>)>,
+    approvals: HashMap<ApprovalKey, Approval>,
     submitted: HashMap<(String, u32), Arc<SharedSource>>,
 }
 
@@ -3392,15 +3982,29 @@ impl ShareSources {
     }
 
     fn authorize(&self, peer: &str, paths: &[PathBuf]) -> io::Result<()> {
+        self.authorize_cancellable(peer, paths, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn authorize_cancellable(
+        &self,
+        peer: &str,
+        paths: &[PathBuf],
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<()> {
         let key = Self::key(peer, paths)?;
         let mut sources = Vec::with_capacity(key.1.len());
         for path in &key.1 {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let file = open_absolute(path, false)?;
             let metadata = file.metadata()?;
             tree_fs::check_object(&metadata)?;
             let version = tree_fs::FileVersion::from_handle(&file, &metadata)?;
             let tree = if metadata.is_dir() {
-                Some(CompanionShareTree::scan(file, path)?)
+                Some(CompanionShareTree::scan_cancellable(
+                    file, path, &cancelled,
+                )?)
             } else {
                 None
             };
@@ -3411,28 +4015,34 @@ impl ShareSources {
             }));
         }
         let mut state = self.0.lock().unwrap();
-        state
-            .approvals
-            .retain(|_, (time, _)| time.elapsed() < SHARE_APPROVAL_LIFETIME);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        state.approvals.retain(|_, approval| approval.valid());
         if state.approvals.len() >= COLLAB_MAX_INFLIGHT_RPCS && !state.approvals.contains_key(&key)
         {
             return Err(io::Error::other(
                 "too many pending local file share approvals",
             ));
         }
-        state
-            .approvals
-            .insert(key, (std::time::Instant::now(), sources));
+        state.approvals.insert(
+            key,
+            Approval {
+                issued: std::time::Instant::now(),
+                cancelled,
+                sources,
+            },
+        );
         Ok(())
     }
 
     fn submit(&self, peer: &str, paths: &[PathBuf]) -> io::Result<String> {
         let key = Self::key(peer, paths)?;
         let mut state = self.0.lock().unwrap();
-        let (_, sources) = state
+        let Approval { sources, .. } = state
             .approvals
             .remove(&key)
-            .filter(|(time, _)| time.elapsed() < SHARE_APPROVAL_LIFETIME)
+            .filter(Approval::valid)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -3597,7 +4207,7 @@ fn write_publication_intent(task: &File, intent: &PublicationIntent) -> io::Resu
 struct PartialTask {
     root: PathBuf,
     tree: bool,
-    tree_objects: HashMap<PathBuf, Option<tree_fs::FileVersion>>,
+    tree_objects: Arc<HashMap<PathBuf, Option<tree_fs::FileVersion>>>,
     files: HashMap<PathBuf, PartialPlan>,
 }
 
@@ -3607,6 +4217,8 @@ pub struct LocalFsFileStorageBackend {
     receive_preference: Option<PathBuf>,
     #[cfg(test)]
     pause_receive_dir: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    pause_finish: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     partials: Mutex<HashMap<String, PartialTask>>,
     sources: Arc<ShareSources>,
 }
@@ -3626,6 +4238,8 @@ impl LocalFsFileStorageBackend {
             receive_preference: None,
             #[cfg(test)]
             pause_receive_dir: None,
+            #[cfg(test)]
+            pause_finish: None,
             partials: Mutex::default(),
             sources: Arc::default(),
         }
@@ -3670,6 +4284,32 @@ impl LocalFsFileStorageBackend {
 }
 
 impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
+    fn exclusive_trim(&self) -> bool {
+        cfg!(windows)
+    }
+
+    fn open_trim<'a>(&'a self, task: &'a str, path: &'a Path) -> FileStorageCall<'a, File> {
+        Box::pin(async move {
+            let root = self.task_root(task)?;
+            let tree = self.is_tree(task);
+            let task = task_component(task)?;
+            let path = path.to_owned();
+            filesystem(move || {
+                let root = open_absolute(&root, true)?;
+                let (parent, name) = partial_parent(&root, &task, &path, false, tree)?;
+                // Windows partial() excludes other writers and DELETE opens.
+                let file = storage_fs::partial(&parent, &name, false)?;
+                storage_fs::partial_key(&file)?;
+                Ok(file)
+            })
+            .await
+        })
+    }
+
+    fn durable_flush(&self) -> bool {
+        true
+    }
+
     fn receive_dir(&self) -> io::Result<Option<PathBuf>> {
         Ok(self.receive_dir.lock().unwrap().path.clone())
     }
@@ -3796,7 +4436,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
             .or_insert_with(|| PartialTask {
                 root: directory.clone(),
                 tree: tree.unwrap_or(false),
-                tree_objects: HashMap::new(),
+                tree_objects: Default::default(),
                 files: HashMap::new(),
             });
         if entry.root != directory || tree.is_some_and(|tree| tree != entry.tree) {
@@ -3815,9 +4455,9 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 let anchor = open_absolute(&root, true)?;
                 let tree = walk_dirs(&anchor, &[PARTIAL_DIR, &task_dir, "tree"], true)?;
                 let parts = relative_components(&relative)?;
-                let opened = walk_dirs(&tree, &parts, true)?;
+                let _opened = walk_dirs(&tree, &parts, true)?;
                 #[cfg(unix)]
-                opened.sync_all()?;
+                _opened.sync_all()?;
                 Ok(())
             })
             .await?;
@@ -3826,7 +4466,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 .get_mut(task)
                 .filter(|task| task.tree)
                 .ok_or_else(|| invalid("unknown receive tree"))?;
-            task.tree_objects.insert(path, None);
+            Arc::make_mut(&mut task.tree_objects).insert(path, None);
             Ok(())
         })
     }
@@ -3868,7 +4508,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 .get_mut(task)
                 .filter(|task| task.tree)
                 .ok_or_else(|| invalid("unknown receive tree"))?;
-            task.tree_objects.insert(path, Some(version));
+            Arc::make_mut(&mut task.tree_objects).insert(path, Some(version));
             Ok(())
         })
     }
@@ -3904,6 +4544,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 // NTFS needs the verification handle closed before the DELETE open.
                 drop(tree);
                 let saved = publish_at_first_free_name(
+                    Some(&anchor),
                     &name,
                     &cancel,
                     |candidate| storage_fs::destination_exists(&anchor, candidate),
@@ -3925,6 +4566,8 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 Ok(root.join(saved))
             })
             .await?;
+            // Only the small durable intent is needed to recover a lost reply.
+            self.partials.lock().unwrap().remove(task);
             Ok(saved)
         })
     }
@@ -4023,9 +4666,10 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
     ) -> FileStorageCall<'a, Option<PathBuf>> {
         Box::pin(async move {
             let root = self.task_root(task)?;
+            let id = task;
             let task = task_component(task)?;
             let name = name.to_owned();
-            filesystem(move || {
+            let found = filesystem(move || {
                 let anchor = open_absolute(&root, true)?;
                 let Some(intent) = read_publication_intent(&anchor, &task)? else {
                     return Ok(None);
@@ -4057,7 +4701,11 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                     Err(error) => Err(error),
                 }
             })
-            .await
+            .await?;
+            if found.is_some() {
+                self.partials.lock().unwrap().remove(id);
+            }
+            Ok(found)
         })
     }
 
@@ -4155,6 +4803,10 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                     }
                     file.seek(SeekFrom::Start(offset))?;
                     let sync = Arc::new(file.try_clone()?);
+                    #[cfg(unix)]
+                    if offset == 0 {
+                        parent.sync_all()?;
+                    }
                     Ok((file, sync, key))
                 }
             })
@@ -4166,7 +4818,7 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 .or_insert_with(|| PartialTask {
                     root,
                     tree: false,
-                    tree_objects: HashMap::new(),
+                    tree_objects: Default::default(),
                     files: HashMap::new(),
                 })
                 .files
@@ -4181,6 +4833,8 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 file: tokio::fs::File::from_std(file),
                 sync,
                 syncing: None,
+                offset,
+                dirty: true,
                 closed: false,
             });
             Ok((offset, writer))
@@ -4210,6 +4864,13 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                     .ok_or_else(|| invalid("unknown partial file"))?;
                 (partial.root.clone(), *plan)
             };
+            #[cfg(test)]
+            if task_id == "large"
+                && let Some((entered, resume)) = &self.pause_finish
+            {
+                entered.notify_one();
+                resume.notified().await;
+            }
             let cancel = CancellationToken::new();
             let _cancel_on_drop = cancel.clone().drop_guard();
             let saved = filesystem({
@@ -4217,8 +4878,12 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 move || publish_partial(&root, &task, &relative, plan, digest, &cancel)
             })
             .await?;
-            if let Some(task) = self.partials.lock().unwrap().get_mut(task_id) {
+            let mut partials = self.partials.lock().unwrap();
+            if let Some(task) = partials.get_mut(task_id) {
                 task.files.remove(&relative);
+                if task.files.is_empty() && !task.tree {
+                    partials.remove(task_id);
+                }
             }
             Ok(saved)
         })
@@ -4259,6 +4924,8 @@ struct DurableFile {
     file: tokio::fs::File,
     sync: Arc<File>,
     syncing: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    offset: u64,
+    dirty: bool,
     closed: bool,
 }
 
@@ -4270,27 +4937,37 @@ impl AsyncWrite for DurableFile {
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         let result = ready!(Pin::new(&mut this.file).poll_write(cx, bytes))?;
+        this.offset += result as u64;
+        this.dirty = true;
         Poll::Ready(Ok(result))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.file).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.closed {
+        if self.closed || !self.dirty {
             return Poll::Ready(Ok(()));
         }
         if self.syncing.is_none() {
             ready!(Pin::new(&mut self.file).poll_flush(cx))?;
             let sync = self.sync.clone();
-            self.syncing = Some(tokio::task::spawn_blocking(move || sync.sync_all()));
+            let offset = self.offset;
+            self.syncing = Some(tokio::task::spawn_blocking(move || {
+                if sync.metadata()?.len() != offset {
+                    return Err(integrity("receive checkpoint did not reach disk"));
+                }
+                sync.sync_all()
+            }));
         }
         let result =
             ready!(Pin::new(self.syncing.as_mut().unwrap()).poll(cx)).map_err(io::Error::other)?;
         self.syncing = None;
-        self.closed = result.is_ok();
+        self.dirty = result.is_err();
         Poll::Ready(result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        self.closed = true;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -4476,6 +5153,7 @@ fn publish_partial(
     let parent = destination_parent(&anchor, dirs, true)?;
     let staging = walk_dirs(&anchor, &[PARTIAL_DIR, task], false)?;
     let saved = publish_at_first_free_name(
+        Some(&parent),
         name,
         cancel,
         |candidate| storage_fs::destination_exists(&parent, candidate),
@@ -4500,6 +5178,7 @@ fn publish_partial(
 }
 
 fn publish_at_first_free_name(
+    directory: Option<&File>,
     name: &str,
     cancel: &CancellationToken,
     mut exists: impl FnMut(&str) -> io::Result<bool>,
@@ -4511,7 +5190,11 @@ fn publish_at_first_free_name(
     } else {
         NameUnits::Bytes
     };
-    for candidate in saved_names(name, MAX_BASENAME, units) {
+    for candidate in
+        crate::native_file_transfer::publication_names(name, MAX_BASENAME, units, || {
+            directory.ok_or_else(stream_closed)?.try_clone()
+        })
+    {
         if cancel.is_cancelled() {
             return Err(stream_closed());
         }
@@ -5112,6 +5795,167 @@ mod tests {
     }
 
     #[test]
+    fn conditional_trim_requires_an_unchanged_complete_read_and_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stage");
+        fs::write(&path, b"abc-tail").unwrap();
+        let read = |count| {
+            let file = File::options().read(true).write(true).open(&path).unwrap();
+            let version =
+                tree_fs::FileVersion::from_handle(&file, &file.metadata().unwrap()).unwrap();
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"abc");
+            TrimRead {
+                task: "task".into(),
+                path: "stage".into(),
+                bytes: 3,
+                version,
+                file,
+                digest: Arc::new(Mutex::new((count, hash))),
+            }
+        };
+        let expected = blake3::hash(b"abc");
+        let cancel = CancellationToken::new();
+        assert!(read(2).confirm(expected, &cancel).is_err());
+        assert!(read(3).confirm(blake3::hash(b"bad"), &cancel).is_err());
+        let modified = read(3);
+        modified.file.set_len(9).unwrap();
+        assert!(modified.confirm(expected, &cancel).is_err());
+        let stopped = cancel.child_token();
+        stopped.cancel();
+        assert!(read(3).confirm(expected, &stopped).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 9);
+        read(3).confirm(expected, &cancel).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn stalled_publication_does_not_block_another_live_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let mut storage = LocalFsFileStorageBackend::new(Some(dir.path().into()));
+        storage.pause_finish = Some((entered.clone(), resume.clone()));
+        let storage = Arc::new(storage);
+        let hub = Arc::new(ServiceFileDataHub::new());
+        let session = Session::start(&hub, &LeaseRegistry::new(), storage.clone()).await;
+        tokio::time::timeout(WAIT, async {
+            let mut large = hub
+                .open_receive_stream("large", Path::new("one"), 1, 0)
+                .await
+                .unwrap();
+            large.writer.write_all(b"a").await.unwrap();
+            large.writer.shutdown().await.unwrap();
+            let finish = tokio::spawn({
+                let hub = hub.clone();
+                async move {
+                    let hash = blake3::hash(b"a").to_hex().to_string();
+                    hub.finish_receive_stream(large.stream_id, Some(&hash))
+                        .await
+                        .unwrap()
+                }
+            });
+            entered.notified().await;
+            let mut small = hub
+                .open_receive_stream("small", Path::new("two"), 2, 0)
+                .await
+                .unwrap();
+            small.writer.write_all(b"b").await.unwrap();
+            let stream_id = small.stream_id;
+            let sync = |offset| FileDataControl::SyncReceive {
+                stream_id,
+                task_id: "small".into(),
+                relative_path: "two".into(),
+                offset,
+                close: false,
+            };
+            let link = hub.link().unwrap();
+            assert!(link.call(hub.next_id(), sync(2)).await.is_err());
+            assert_eq!(
+                link.call(hub.next_id(), sync(1)).await.unwrap(),
+                FileDataControl::ReceiveSynced {
+                    stream_id,
+                    offset: 1
+                }
+            );
+            small.writer.write_all(b"c").await.unwrap();
+            small.writer.shutdown().await.unwrap();
+            let digest = blake3::hash(b"bc").to_hex().to_string();
+            let saved = hub
+                .finish_receive_stream(stream_id, Some(&digest))
+                .await
+                .unwrap();
+            assert_eq!(fs::read(saved).unwrap(), b"bc");
+            assert!(!finish.is_finished());
+            resume.notify_one();
+            assert_eq!(fs::read(finish.await.unwrap()).unwrap(), b"a");
+            assert!(storage.partials.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_returns_wait_for_rpc_capacity_and_retire_only_unused_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry");
+        fs::write(&path, b"x").unwrap();
+        let storage = Arc::new(LocalFsFileStorageBackend::new(None));
+        let paths = vec![path; 128];
+        storage.authorize_share_paths(PEER, &paths).unwrap();
+        let hub = Arc::new(ServiceFileDataHub::new());
+        let session = Session::start(&hub, &LeaseRegistry::new(), storage.clone()).await;
+        let share = hub.submit_share(PEER, paths).await.unwrap();
+        let link = hub.link().unwrap();
+        let ids: Vec<_> = (0..COLLAB_MAX_INFLIGHT_RPCS)
+            .map(|_| hub.next_id())
+            .collect();
+        for &id in &ids {
+            link.routes
+                .lock()
+                .unwrap()
+                .pending
+                .insert(id, oneshot::channel().0);
+        }
+        for index in 4..128 {
+            hub.release_share_entry(share.clone(), index);
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(storage.sources.0.lock().unwrap().submitted.len(), 128);
+        for id in ids {
+            link.routes.lock().unwrap().pending.remove(&id);
+        }
+        link.capacity.notify_one();
+        tokio::time::timeout(WAIT, async {
+            while !link.returns.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(storage.sources.0.lock().unwrap().submitted.len(), 4);
+        for index in 0..4 {
+            assert!(storage.sources.entry(&share, index).is_ok());
+        }
+        session.stop().await;
+    }
+
+    #[test]
+    fn cancelled_approval_cannot_be_submitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"source").unwrap();
+        let sources = ShareSources::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        sources
+            .authorize_cancellable(PEER, std::slice::from_ref(&path), cancel.clone())
+            .unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(sources.submit(PEER, &[path]).is_err());
+    }
+
+    #[test]
     fn share_limit_counts_scoped_entries_and_releases_capacity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
@@ -5148,6 +5992,7 @@ mod tests {
         let mut probes = 0;
         let mut intents = Vec::new();
         let saved = publish_at_first_free_name(
+            None,
             "report.pdf",
             &CancellationToken::new(),
             |_| {
@@ -5175,6 +6020,7 @@ mod tests {
     fn cancellation_after_occupied_name_stops_before_next_probe() {
         let cancel = CancellationToken::new();
         let error = publish_at_first_free_name(
+            None,
             "report.pdf",
             &cancel,
             |candidate| {
@@ -5227,6 +6073,7 @@ mod tests {
         }
 
         let saved = storage.publish_tree(task, name, &cancel).await.unwrap();
+        assert!(storage.partials.lock().unwrap().is_empty());
         assert_eq!(saved, dir.path().join(name));
         for (path, bytes) in files {
             assert_eq!(fs::read(saved.join(path)).unwrap(), bytes);
@@ -5334,6 +6181,7 @@ mod tests {
             assert_eq!(sink.save().await.unwrap(), "tree (2)");
             assert_eq!(fs::read(dest.join("tree (2)/sub/data")).unwrap(), payload);
             assert!(dest.join("tree (2)/sub/empty").is_dir());
+            assert!(storage.partials.lock().unwrap().is_empty());
             assert_eq!(fs::read(dest.join("tree/keep")).unwrap(), b"keep");
         })
         .await
@@ -5403,6 +6251,11 @@ mod tests {
             backend.lookup_published(&offer, dir.path()).await.unwrap(),
             Some(saved.clone())
         );
+        let mut output = Vec::new();
+        hub.stage_saved_into(&receipt, &saved, &mut output, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(output, bytes);
         let spool = unrelated.path().join("private-spool");
         fs::write(&spool, []).unwrap();
         hub.stage_saved_file(&receipt, &saved, &spool, CancellationToken::new())

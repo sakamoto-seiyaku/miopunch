@@ -113,10 +113,11 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     external fun nativeKeyframe(handle: Long, epoch: Long, reason: Int)
     external fun nativeClose(handle: Long)
     external fun nativeError(handle: Long): String?
-    external fun nativeVideo(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
+    external fun nativeVideo(handle: Long, bytes: ByteBuffer?, meta: LongArray, waitMs: Long): Int
+    external fun nativeCursor(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
     private external fun nativeOffer(handle: Long, mask: Int)
     private external fun nativeCaps(handle: Long): Int
-    private external fun nativeControl(handle: Long, kind: Int, a: Int, b: Int)
+    external fun nativeControl(handle: Long, kind: Int, a: Int, b: Int)
     private external fun nativeText(handle: Long, text: String)
     private external fun nativeTouch(handle: Long, gesture: Long, sample: Long, contacts: IntArray)
     private external fun nativeAudio(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
@@ -232,7 +233,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
         if (caps.audio) {
             player = StreamAudioPlayer(this, { bytes, meta -> nativeAudio(id, bytes, meta) },
-                { control(AUDIO, if (it) 1 else 0) }, {
+                { control(AUDIO, if (it) 1 else 0) }, { control(14) }, {
                     audioFailed = true
                     notice("无法播放串流音频，已静音")
                     hud.refresh()
@@ -467,25 +468,33 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         return true
     }
 
+    private var pendingCursor: (() -> Unit)? = null
+
     private fun updateCursor(visible: Boolean, change: Boolean, bitmap: android.graphics.Bitmap?, x: Int, y: Int) {
         cursorVisible = visible
         if (change) {
-            cursor.text = if (bitmap == null) "↖" else ""
-            cursor.background = bitmap?.let { android.graphics.drawable.BitmapDrawable(resources, it) }
-            cursor.layoutParams = cursor.layoutParams.apply {
-                width = bitmap?.width ?: -2
-                height = bitmap?.height ?: -2
-            }
-            hotspotX = if (bitmap == null) 0 else x
-            hotspotY = if (bitmap == null) 0 else y
+            pendingCursor = { installCursor(bitmap, x, y) }
         }
         if (!visible) cursor.visibility = View.GONE else if (predicting) showCursor()
+    }
+
+    private fun installCursor(bitmap: android.graphics.Bitmap?, x: Int, y: Int) {
+        cursor.text = if (bitmap == null) "↖" else ""
+        cursor.background = bitmap?.let { android.graphics.drawable.BitmapDrawable(resources, it) }
+        cursor.layoutParams = cursor.layoutParams.apply {
+            width = bitmap?.width ?: -2
+            height = bitmap?.height ?: -2
+        }
+        hotspotX = if (bitmap == null) 0 else x
+        hotspotY = if (bitmap == null) 0 else y
     }
 
     private fun showCursor() {
         if (mode == StreamMode.NativeMultiTouch || !caps.windows || !canPoint()) return
         predicting = true
         if (!cursorVisible) return
+        pendingCursor?.invoke()
+        pendingCursor = null
         val u = when (rotation) { 90 -> 1 - cursorY; 180 -> 1 - cursorX; 270 -> cursorY; else -> cursorX }
         val v = when (rotation) { 90 -> cursorX; 180 -> 1 - cursorY; 270 -> 1 - cursorX; else -> cursorY }
         cursor.x = screen.x + ((u - 0.5) * screen.scaleX + 0.5).toFloat() * screen.width - hotspotX
@@ -939,8 +948,8 @@ private fun interface FramePresented {
 }
 
 /**
- * One worker owns the poll buffer and MediaCodec. JNI poll must return within a short, bounded
- * timeout, and close must wake an outstanding poll. Only the API's surface-render callback
+ * The input owner fences its output reader before flush or release. Surface changes, errors
+ * and close interrupt the native wait. Only the API's surface-render callback
  * can acknowledge a frame; on devices that omit callbacks, missing acknowledgements stay missing.
  */
 @Suppress("DEPRECATION")
@@ -969,7 +978,12 @@ private class StreamDecoder(
     private val pending = PendingFrames()
 
     private val worker = Thread(null, ::decode, "miocube-stream-decode", 4L * 1024 * 1024)
-    private val payload = ByteBuffer.allocateDirect(MAX_FRAME_BYTES)
+    private var outputReader: Thread? = null
+    @Volatile private var reading = false
+    @Volatile private var outputFailed = false
+    private var headers: List<ByteBuffer>? = null
+    private var needsRandomAccess = true
+    private var leasedInput = -1
     private val meta = LongArray(8)
     private val output = MediaCodec.BufferInfo()
     private val codecs by lazy(LazyThreadSafetyMode.NONE) { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
@@ -977,18 +991,17 @@ private class StreamDecoder(
     // Decoder-thread state. Other threads may only publish a Target or invalidate it.
     private var decodeTarget: Target? = null
     private var codec: MediaCodec? = null
-    private var inputBuffers: Array<out ByteBuffer?>? = null
     private var epoch = 0L
     private var formatCodec = 0
     private var rotation = 0
     private var width = 0
     private var height = 0
     private var lastPts = -1L
-    private var lastRequestAt = -KEYFRAME_INTERVAL_MS
-    private var lastRequestedEpoch = 0L
-    private var syncLostAt = 0L
 
-    fun start() = worker.start()
+    fun start() {
+        worker.start()
+        Thread(::cursorLoop, "miocube-cursor").start()
+    }
 
     fun setSurface(surface: Surface?, width: Int = 0, height: Int = 0) {
         synchronized(surfaceGate) {
@@ -998,6 +1011,7 @@ private class StreamDecoder(
             hasPresentedFrame = false
             surfaceGate.notifyAll()
         }
+        viewer.nativeControl(handle, 12, if (surface?.isValid == true && width > 0 && height > 0) 1 else 0, 0)
     }
 
     fun close() {
@@ -1026,7 +1040,10 @@ private class StreamDecoder(
 
     private fun decode() {
         try {
-            offer(codecOffer())
+            offer(codecOffer(startup = true))
+            Thread({
+                runCatching { codecOffer(startup = false) }
+            }, "miocube-video-profiles").start()
             pump()
         } catch (e: UnsupportedVideo) {
             Log.w(TAG, "Unsupported video format", e)
@@ -1054,27 +1071,18 @@ private class StreamDecoder(
         if (current !== decodeTarget) {
             disposeCodec()
             decodeTarget = current
-            syncLostAt = SystemClock.elapsedRealtime()
-            if (current != null && isCurrent(current)) requestKeyframe(REASON_EXPLICIT)
         }
         return current
     }
 
     private fun pump() {
         while (!closing) {
-            val beforePoll = refreshTarget()
-            if (beforePoll != null) {
-                try {
-                    drain(beforePoll)
-                } catch (_: IllegalStateException) {
-                    recover(beforePoll)
-                } catch (_: IllegalArgumentException) {
-                    recover(beforePoll)
-                }
+            val before = refreshTarget()
+            if (outputFailed) recover(before)
+            val wait = synchronized(surfaceGate) {
+                pending.waitMillis(SystemClock.elapsedRealtime(), hasPresentedFrame)
             }
-            if (closing) return
-            payload.clear()
-            val event = viewer.nativeVideo(handle, payload, meta)
+            val event = viewer.nativeVideo(handle, null, meta, wait)
             if (closing) return
             when (event) {
                 EVENT_CLOSED -> { end(null); return }
@@ -1087,17 +1095,11 @@ private class StreamDecoder(
             val current = refreshTarget()
             try {
                 when (event) {
-                    EVENT_TIMEOUT -> {
-                        if (current != null && isCurrent(current) && codec == null &&
-                            SystemClock.elapsedRealtime() - syncLostAt >= KEYFRAME_INTERVAL_MS
-                        ) {
-                            requestKeyframe(REASON_EXPLICIT)
-                        }
-                    }
-                    // Reuse the one direct buffer. Do not retain deltas or grow a second mailbox.
+                    // No speculative PLI: the native track owns bootstrap progress and timeout.
+                    EVENT_TIMEOUT -> Unit
                     EVENT_VIDEO -> if (current != null && isCurrent(current)) video(current)
+                        else viewer.nativeVideo(handle, null, meta, -1) // discard only this peek
                     EVENT_EPOCH_RESET -> beginEpoch()
-                    EVENT_CURSOR -> cursor()
                     else -> { end("远程桌面发出了无法识别的事件。"); return }
                 }
                 if (current != null && isCurrent(current)) checkOutputProgress(current)
@@ -1115,7 +1117,21 @@ private class StreamDecoder(
     }
 
     // Rust validated shape bounds, pitch and hotspot before publishing this latest-value slot.
-    private fun cursor() {
+    private class CursorImage(val bitmap: android.graphics.Bitmap?, val x: Int, val y: Int)
+    private val cursorGate = Any()
+    private var cursorPosted = false
+    private var latestVisible = false
+    private var latestImage: CursorImage? = null
+
+    private fun cursorLoop() {
+        val payload = ByteBuffer.allocateDirect(262144)
+        val meta = LongArray(8)
+        while (!closing && viewer.nativeCursor(handle, payload, meta) == EVENT_CURSOR) {
+            cursor(meta, payload)
+        }
+    }
+
+    private fun cursor(meta: LongArray, payload: ByteBuffer) {
         val visible = meta[0] != 0L
         val kind = meta[1].toInt()
         val x = meta[5].toInt()
@@ -1147,7 +1163,19 @@ private class StreamDecoder(
             }
             android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
         } else null
-        main.post { if (!closing) onCursor(visible, kind != 0, bitmap, x, y) }
+        synchronized(cursorGate) {
+            latestVisible = visible
+            if (kind != 0) latestImage = CursorImage(bitmap, x, y)
+            if (cursorPosted) return
+            cursorPosted = true
+        }
+        main.post {
+            val (show, image) = synchronized(cursorGate) {
+                cursorPosted = false
+                (latestVisible to latestImage).also { latestImage = null }
+            }
+            if (!closing) onCursor(show, image != null, image?.bitmap, image?.x ?: 0, image?.y ?: 0)
+        }
     }
 
     // The Rust mailbox publishes the initial format and every replacement before its frames.
@@ -1174,12 +1202,23 @@ private class StreamDecoder(
         formatCodec = codecId
         width = newWidth
         height = newHeight
-        resetDecoder()
+        val reusable = !changed && headers != null && hasPresentedFrame && !outputFailed
+        if (reusable) {
+            stopOutput()
+            synchronized(surfaceGate) {
+                pending.clear()
+                hasPresentedFrame = false
+                renderCodec = null
+            }
+            leasedInput = -1
+            needsRandomAccess = true
+            main.post { if (!closing) onSyncLost() }
+        } else resetDecoder()
         if (changed) main.post { if (!closing) onFormat(codecId, newWidth, newHeight, degrees) }
     }
 
     private fun video(current: Target) {
-        if (epoch == 0L || meta[0] != epoch) return
+        if (epoch == 0L || meta[0] != epoch) throw UnsupportedVideo()
         if (meta[4].toInt() != formatCodec || meta[5].toInt() != width || meta[6].toInt() != height) {
             throw UnsupportedVideo()
         }
@@ -1189,35 +1228,38 @@ private class StreamDecoder(
             return
         }
         val randomAccess = meta[3] and 1L != 0L
-        payload.limit(length.toInt())
-        payload.position(0)
-        if (codec == null) {
-            if (!randomAccess || !configure(current)) {
-                if (isCurrent(current)) requestKeyframe(REASON_DECODER_ERROR)
+        if (needsRandomAccess && !randomAccess) {
+            requestKeyframe(REASON_DECODER_ERROR)
+            return
+        }
+        // Only a bootstrap needs a separate view to inspect the in-band headers.
+        val bootstrap = if (needsRandomAccess) {
+            val bytes = ByteBuffer.allocateDirect(length.toInt())
+            if (viewer.nativeVideo(handle, bytes, meta, 0) != EVENT_VIDEO) return
+            if (!configure(current, bytes)) {
+                recover(current)
                 return
             }
-        }
+            bytes
+        } else null
         val active = codec ?: return
         if (!isCurrent(current)) return
-        val deadline = SystemClock.elapsedRealtime() + INPUT_WAIT_MS
-        var input = active.dequeueInputBuffer(0)
-        while (input < 0 && isCurrent(current) && SystemClock.elapsedRealtime() < deadline) {
-            drain(current)
-            if (!isCurrent(current)) return
-            input = active.dequeueInputBuffer(2_000)
-        }
-        if (!isCurrent(current)) return
+        if (leasedInput < 0) leasedInput = active.dequeueInputBuffer(INPUT_WAIT_MS * 1000)
+        val input = leasedInput
         if (input < 0) {
             recover(current)
             return
         }
-        val buffer = inputBuffers?.getOrNull(input)
-        if (buffer == null || buffer.capacity() < length.toInt()) {
+        val buffer = checkNotNull(active.getInputBuffer(input))
+        buffer.clear()
+        if (!buffer.isDirect || buffer.remaining() < length.toInt()) {
             recover(current)
             return
         }
-        buffer.clear()
-        buffer.put(payload)
+        if (bootstrap != null) buffer.put(bootstrap)
+        else if (viewer.nativeVideo(handle, buffer, meta, 0) != EVENT_VIDEO) return
+        leasedInput = -1
+        needsRandomAccess = false
 
         // Preserve the wire capture rhythm while making duplicate capture times unambiguous.
         val pts = maxOf(meta[2], lastPts + 1)
@@ -1229,9 +1271,10 @@ private class StreamDecoder(
             pending.queued(pts, epoch, meta[1], now)
         }
         active.queueInputBuffer(input, 0, length.toInt(), pts, if (randomAccess) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        synchronized(surfaceGate) { surfaceGate.notifyAll() }
     }
 
-    private fun configure(current: Target): Boolean {
+    private fun configure(current: Target, payload: ByteBuffer): Boolean {
         if (!isCurrent(current)) return false
         val mime = when (formatCodec) {
             CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
@@ -1242,6 +1285,24 @@ private class StreamDecoder(
         val format = MediaFormat.createVideoFormat(mime, width, height)
         // AV1 random access frames already contain the in-band sequence header OBU.
         if (formatCodec != CODEC_AV1 && !setAnnexBConfig(format, formatCodec, payload)) return false
+        val config = if (formatCodec == CODEC_AV1) null else
+            listOfNotNull(format.getByteBuffer("csd-0"), format.getByteBuffer("csd-1"))
+                .map { it.asReadOnlyBuffer() }
+        val existing = codec
+        if (existing != null && config != null && config == headers && !outputFailed) {
+            try {
+                existing.flush()
+                synchronized(surfaceGate) {
+                    if (!isCurrentLocked(current)) return false
+                    renderCodec = existing
+                }
+                startOutput(existing, current)
+                return true
+            } catch (_: IllegalStateException) {
+                // A vendor flush failure must not poison the replacement.
+            }
+        }
+        disposeCodec()
         format.setInteger(MediaFormat.KEY_ROTATION, rotation)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_FRAME_BYTES)
         for (info in codecs) {
@@ -1277,15 +1338,14 @@ private class StreamDecoder(
                 if (!isCurrent(current)) return false
                 active.start()
                 if (!isCurrent(current)) return false
-                // Synchronous codec mode gives us stable buffer views for this codec generation.
-                val buffers = active.inputBuffers
                 synchronized(surfaceGate) {
                     if (!isCurrentLocked(current)) return false
                     renderCodec = active
                     configuredGeneration = current.generation
                 }
-                inputBuffers = buffers
+                headers = config
                 codec = active
+                startOutput(active, current)
                 installed = true
                 Log.i(TAG, "decoder=${info.name} mime=$mime ${width}x$height")
                 return true
@@ -1303,27 +1363,41 @@ private class StreamDecoder(
         throw UnsupportedVideo()
     }
 
-    private fun drain(current: Target) {
-        val active = codec ?: return
-        repeat(16) {
-            if (!isCurrent(current)) return
-            when (val index = active.dequeueOutputBuffer(output, 0)) {
-                MediaCodec.INFO_TRY_AGAIN_LATER -> return
-                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
-                else -> if (index >= 0) {
-                    // Authorize output after dequeue, which can span surfaceDestroyed. An
-                    // already-authorized release can race teardown on its original Surface;
-                    // the UI must not wait for that call and the codec is never retargeted.
+    // Block on codec output independently of network input. When there are no
+    // submitted AUs, sleep until the producer queues one or retires this reader.
+    private fun startOutput(active: MediaCodec, current: Target) {
+        reading = true
+        outputFailed = false
+        outputReader = Thread({
+            try {
+                while (reading && isCurrent(current)) {
+                    synchronized(surfaceGate) {
+                        while (reading && isCurrentLocked(current) && !pending.hasQueued()) surfaceGate.wait()
+                    }
+                    if (!reading || !isCurrent(current)) break
+                    val index = active.dequeueOutputBuffer(output, 20_000)
+                    if (index < 0) continue
                     val render = output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
                         current.surface.isValid && synchronized(surfaceGate) {
-                            val allowed = isCurrentLocked(current) && configuredGeneration == current.generation
-                            if (allowed) pending.submitted(output.presentationTimeUs)
-                            allowed
+                            reading && isCurrentLocked(current) && renderCodec === active &&
+                                pending.submitted(output.presentationTimeUs)
                         }
                     active.releaseOutputBuffer(index, render)
                 }
+            } catch (_: RuntimeException) {
+                if (reading && isCurrent(current)) {
+                    outputFailed = true
+                    viewer.nativeControl(handle, 13, 0, 0)
+                }
             }
-        }
+        }, "miocube-video-output").also { it.start() }
+    }
+
+    private fun stopOutput() {
+        reading = false
+        synchronized(surfaceGate) { surfaceGate.notifyAll() }
+        outputReader?.join()
+        outputReader = null
     }
 
     private fun presented(current: Target, source: MediaCodec, pts: Long) {
@@ -1352,11 +1426,15 @@ private class StreamDecoder(
 
     private fun resetDecoder() {
         disposeCodec()
-        syncLostAt = SystemClock.elapsedRealtime()
         main.post { if (!closing) onSyncLost() }
     }
 
     private fun disposeCodec() {
+        stopOutput()
+        outputFailed = false
+        needsRandomAccess = true
+        headers = null
+        leasedInput = -1
         synchronized(surfaceGate) {
             hasPresentedFrame = false
             renderCodec = null
@@ -1365,8 +1443,6 @@ private class StreamDecoder(
         }
         val old = codec
         codec = null
-        inputBuffers = null
-        lastPts = -1
         if (old != null) releaseCodec(old, decodeTarget)
     }
 
@@ -1391,10 +1467,7 @@ private class StreamDecoder(
     }
 
     private fun requestKeyframe(reason: Int) {
-        val now = SystemClock.elapsedRealtime()
-        if (epoch == 0L || closing || (lastRequestedEpoch == epoch && now - lastRequestAt < KEYFRAME_INTERVAL_MS)) return
-        lastRequestedEpoch = epoch
-        lastRequestAt = now
+        if (epoch == 0L || closing) return
         viewer.nativeKeyframe(handle, epoch, reason)
     }
 
@@ -1412,14 +1485,16 @@ private class StreamDecoder(
 
     fun supports(codec: Int, height: Int, fps: Int) = Triple(codec, height, fps) in profiles
 
-    private fun codecOffer(): Int {
-        val supported = mutableSetOf<Triple<Int, Int, Int>>()
+    private fun codecOffer(startup: Boolean): Int {
+        val supported = profiles.toMutableSet()
         var audio = 0
         for (info in codecs) {
+            if (closing) return 0
             if (info.isEncoder) continue
             for (mime in info.supportedTypes) {
-                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
                 if (mime.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, true)) {
+                    if (!startup || audio != 0) continue
+                    val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
                     if (caps.audioCapabilities?.let {
                             it.maxInputChannelCount >= 2 && it.isSampleRateSupported(48000)
                         } == true) audio = 8
@@ -1432,8 +1507,10 @@ private class StreamDecoder(
                     else -> continue
                 }
                 if (!isHardware(info)) continue
+                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
                 val video = caps.videoCapabilities ?: continue
                 for (h in listOf(720, 1080, 1440, 2160)) for (rate in listOf(30, 60, 120)) {
+                    if (startup != (h <= 1080 && rate <= 60) || Triple(id, h, rate) in supported) continue
                     if (runCatching { video.areSizeAndRateSupported(h * 16 / 9, h, rate.toDouble()) }.getOrDefault(false)) {
                         supported.add(Triple(id, h, rate))
                     }
@@ -1472,8 +1549,6 @@ private class StreamDecoder(
         const val EVENT_ERROR = 6
         // JNI numeric IDs follow KeyframeReason declaration order; v3 serializes names.
         const val REASON_DECODER_ERROR = 1
-        const val REASON_EXPLICIT = 3
-        const val KEYFRAME_INTERVAL_MS = 450L
         const val INPUT_WAIT_MS = 32L
     }
 }
@@ -1498,13 +1573,29 @@ private class PendingFrames {
         next = (next + 1) % pts.size
     }
 
-    fun submitted(time: Long) {
+    fun hasQueued() = states.any { it == 1.toByte() }
+
+    fun waitMillis(now: Long, presented: Boolean): Long {
+        var wait = 86_400_000L
+        for (index in states.indices) {
+            val limit = when {
+                states[index] == 1.toByte() -> 351L
+                states[index] == 2.toByte() && !presented -> 901L
+                else -> continue
+            }
+            wait = minOf(wait, queuedAt[index] + limit - now)
+        }
+        return wait.coerceAtLeast(0)
+    }
+
+    fun submitted(time: Long): Boolean {
         for (index in pts.indices) {
             if (states[index] == 1.toByte() && pts[index] == time) {
                 states[index] = 2
-                return
+                return true
             }
         }
+        return false
     }
 
     fun renderedSlot(time: Long): Int {

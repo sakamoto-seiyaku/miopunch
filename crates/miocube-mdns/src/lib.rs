@@ -34,6 +34,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use iroh::{
@@ -426,6 +427,18 @@ impl MdnsAddressLookup {
             };
             configure_interfaces(&address_lookup, &initial);
 
+            // A multicast round covers every endpoint. Share the four fast
+            // intervals of new_interactive across a burst of local requests.
+            // A round on the previous network doesn't cover the new links.
+            let mut next_refresh = Instant::now();
+            let mut refresh = |network_changed: bool| {
+                let now = Instant::now();
+                if network_changed || now >= next_refresh {
+                    address_lookup.refresh();
+                    next_refresh = now + Duration::from_millis(4 * 700);
+                }
+            };
+
             let mut endpoint_addrs: HashMap<PublicKey, AddressLookupItem> = HashMap::default();
             let mut subscribers = Subscribers::new();
             let mut last_id = 0;
@@ -453,6 +466,7 @@ impl MdnsAddressLookup {
                             if let Some(data) = addrs_change.get() {
                                 publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
                             }
+                            refresh(true);
                         } else {
                             interfaces = None;
                         }
@@ -466,6 +480,7 @@ impl MdnsAddressLookup {
                         };
                         configure_interfaces(&address_lookup, &state);
                         publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
+                        refresh(true);
                         continue;
                     }
                 };
@@ -482,6 +497,7 @@ impl MdnsAddressLookup {
                 match msg {
                     Message::Discovery(DiscoveryUpdate::Reset) => {
                         reset_snapshots(&mut endpoint_addrs, &mut senders, &mut subscribers);
+                        refresh(false);
                     }
                     Message::Discovery(DiscoveryUpdate::Peer(
                         discovered_endpoint_id,
@@ -544,6 +560,7 @@ impl MdnsAddressLookup {
                         if sender.is_closed() {
                             continue;
                         }
+                        refresh(false);
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
@@ -583,7 +600,11 @@ impl MdnsAddressLookup {
                     }
                     Message::Subscribe(subscriber) => {
                         trace!("Mdns Message::Subscribe");
+                        if subscriber.is_closed() {
+                            continue;
+                        }
                         subscribers.push(subscriber);
+                        refresh(false);
                     }
                 }
             }

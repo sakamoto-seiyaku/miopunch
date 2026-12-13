@@ -61,7 +61,7 @@ use crate::{
     ui_kit::{self, ButtonVariant, Tone},
 };
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     current: Option<MemberLinksDto>,
     current_seq: u64,
@@ -71,6 +71,34 @@ pub(crate) struct Snapshot {
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     log: Option<LogAccess>,
     log_error: Option<DiagnosticError>,
+}
+
+// current_seq orders incoming observations; it isn't a displayed change.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        if self.throughput != other.throughput {
+            return false;
+        }
+        #[cfg(any(test, all(windows, feature = "host-runtime")))]
+        if self.log != other.log {
+            return false;
+        }
+        self.current == other.current
+            && self.pings == other.pings
+            && self.log_error == other.log_error
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordering_alone_does_not_invalidate_the_links_view() {
+    let a = Snapshot::default();
+    let b = Snapshot {
+        current_seq: 42,
+        ..a.clone()
+    };
+    assert!(a == b);
 }
 
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
@@ -532,14 +560,39 @@ impl Snapshot {
         else {
             return "当前无连接".to_owned();
         };
+        Self::route_label(link, |path| path_label(path, devices, false))
+    }
+
+    pub(super) fn card_routes(
+        &self,
+        labels: &BTreeMap<NodeId, String>,
+    ) -> BTreeMap<NodeId, String> {
+        let mut routes = BTreeMap::new();
+        if let Some(current) = &self.current {
+            for link in &current.peers {
+                let route = Self::route_label(link, |path| {
+                    if let Some(via) = path.relay_via
+                        && let Some(label) = labels.get(&via)
+                    {
+                        return format!("经 {label} 中继");
+                    }
+                    path_label(path, &[], false)
+                });
+                routes.insert(link.peer, route);
+            }
+        }
+        routes
+    }
+
+    fn route_label(
+        link: &MemberLinkDto,
+        label: impl FnOnce(&MemberLinkPathDto) -> String,
+    ) -> String {
         let Some(session) = &link.session else {
             return "当前无连接".to_owned();
         };
         let selected = session.paths.iter().find(|path| path.selected);
-        let route = selected.map_or_else(
-            || "未选中路径".to_owned(),
-            |path| path_label(path, devices, false),
-        );
+        let route = selected.map_or_else(|| "未选中路径".to_owned(), label);
         match selected.and_then(|path| path.rtt_us) {
             Some(us) => format!("{route} {}", format_rtt_us(us)),
             None => route,
@@ -587,11 +640,16 @@ pub(crate) struct ThroughputReporter {
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
 impl ThroughputReporter {
     pub(crate) fn sample(&self, sample: LinkThroughputSample) -> bool {
-        self.view
+        let current = self
+            .view
             .lock()
             .expect("onboarding view state")
             .links
-            .update_throughput(self.network, self.peer, self.run_id, sample)
+            .update_throughput(self.network, self.peer, self.run_id, sample);
+        if current {
+            node::view_updates().send_replace(());
+        }
+        current
     }
 }
 
@@ -720,6 +778,7 @@ impl Controller {
                         .links
                         .apply_ping_round(network, peer, run_id, result, seq, current)
                 };
+                node::view_updates().send_replace(());
                 if !keep_going {
                     return;
                 }
@@ -830,6 +889,8 @@ impl Controller {
                 Some(result) => state.links.finish_throughput(network, peer, run_id, result),
                 None => state.links.interrupt_throughput(peer, run_id),
             }
+            drop(state);
+            node::view_updates().send_replace(());
         });
         let task = ThroughputTask {
             run_id,

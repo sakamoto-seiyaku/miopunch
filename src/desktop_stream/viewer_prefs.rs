@@ -57,6 +57,7 @@ struct ViewerPrefsStoreInner {
 #[derive(Clone)]
 pub struct ViewerPrefsStore {
     inner: Arc<Mutex<ViewerPrefsStoreInner>>,
+    persistence: Arc<tokio::sync::Mutex<()>>,
     tx: watch::Sender<(u64, ViewerPrefs)>,
 }
 
@@ -65,6 +66,7 @@ impl ViewerPrefsStore {
         let prefs = ViewerPrefs::load(&data_dir);
         let (tx, _) = watch::channel((0, prefs));
         Self {
+            persistence: Arc::default(),
             inner: Arc::new(Mutex::new(ViewerPrefsStoreInner {
                 data_dir: Some(data_dir),
                 rev: 0,
@@ -78,6 +80,7 @@ impl ViewerPrefsStore {
         let initial = initial.normalized();
         let (tx, _) = watch::channel((0, initial));
         Self {
+            persistence: Arc::default(),
             inner: Arc::new(Mutex::new(ViewerPrefsStoreInner {
                 data_dir: None,
                 rev: 0,
@@ -87,16 +90,29 @@ impl ViewerPrefsStore {
         }
     }
 
+    // The watch value is the last durable revision. Readers never queue
+    // behind a file replacement on the writer mutex.
     pub fn current(&self) -> ViewerPrefs {
-        self.inner
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .prefs
+        self.tx.borrow().1
     }
 
     pub fn current_with_rev(&self) -> (u64, ViewerPrefs) {
-        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        (guard.rev, guard.prefs)
+        *self.tx.borrow()
+    }
+
+    pub async fn apply_patch_async(
+        &self,
+        patch: ViewerPrefsPatch,
+    ) -> io::Result<(u64, ViewerPrefs)> {
+        let store = self.clone();
+        let permit = self.persistence.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            // Retain order even if the submitting view closes during sync_all.
+            let _permit = permit;
+            store.apply_patch(patch)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub fn subscribe(&self) -> watch::Receiver<(u64, ViewerPrefs)> {

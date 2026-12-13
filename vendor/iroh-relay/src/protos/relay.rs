@@ -175,6 +175,8 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ClientToRelayMsg {
+    /// Outbound-only representation of an ordinary datagram frame.
+    Prepared(PreparedDatagrams),
     /// Request from the client to the server to reply to the
     /// other side with a [`RelayToClientMsg::Pong`] with the given payload.
     Ping([u8; 8]),
@@ -479,10 +481,60 @@ impl RelayToClientMsg {
     }
 }
 
+/// Immutable, prefix-ready client frame. Payload views share its allocation.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDatagrams {
+    #[debug(skip)]
+    wire: Bytes,
+    datagrams: Datagrams,
+}
+
+impl PreparedDatagrams {
+    /// Encode directly from borrowed payload after obtaining queue credit.
+    pub fn new(
+        dst: EndpointId,
+        ecn: Option<noq_proto::EcnCodepoint>,
+        segment_size: Option<NonZeroU16>,
+        contents: &[u8],
+    ) -> Self {
+        let header = ClientToRelayMsg::Datagrams {
+            dst_endpoint_id: dst,
+            datagrams: Datagrams {
+                ecn,
+                segment_size,
+                contents: Bytes::new(),
+            },
+        };
+        let offset = header.encoded_len();
+        let mut wire = header.write_to(BytesMut::with_capacity(offset + contents.len()));
+        wire.put_slice(contents);
+        let wire = wire.freeze();
+        let datagrams = Datagrams {
+            ecn,
+            segment_size,
+            contents: wire.slice(offset..),
+        };
+        Self { wire, datagrams }
+    }
+
+    /// Datagram metadata and payload without the relay header.
+    pub fn datagrams(&self) -> &Datagrams {
+        &self.datagrams
+    }
+}
+
 impl ClientToRelayMsg {
+    pub(crate) fn into_wire(self) -> Bytes {
+        match self {
+            Self::Prepared(frame) => frame.wire,
+            other => other.to_bytes().freeze(),
+        }
+    }
+
     pub(crate) fn typ(&self) -> FrameType {
         match self {
-            Self::Datagrams { datagrams, .. } => {
+            Self::Datagrams { datagrams, .. }
+            | Self::Prepared(PreparedDatagrams { datagrams, .. }) => {
                 if datagrams.segment_size.is_some() {
                     FrameType::ClientToRelayDatagramBatch
                 } else {
@@ -502,6 +554,10 @@ impl ClientToRelayMsg {
     ///
     /// Specifically meant for being put into a binary websocket message frame.
     pub(crate) fn write_to<O: BufMut>(&self, mut dst: O) -> O {
+        if let Self::Prepared(frame) = self {
+            dst.put_slice(&frame.wire);
+            return dst;
+        }
         dst = self.typ().write_to(dst);
         match self {
             Self::Datagrams {
@@ -511,6 +567,7 @@ impl ClientToRelayMsg {
                 dst.put(dst_endpoint_id.as_ref());
                 dst = datagrams.write_to(dst);
             }
+            Self::Prepared(_) => unreachable!(),
             Self::Ping(data) => {
                 dst.put(&data[..]);
             }
@@ -523,6 +580,7 @@ impl ClientToRelayMsg {
 
     pub(crate) fn encoded_len(&self) -> usize {
         let payload_len = match self {
+            Self::Prepared(frame) => return frame.wire.len(),
             Self::Ping(_) | Self::Pong(_) => 8,
             Self::Datagrams { datagrams, .. } => {
                 32 // endpoint id
@@ -955,6 +1013,22 @@ mod proptests {
     #[proptest]
     fn client_relay_frame_roundtrip(#[strategy(client_relay_frame())] frame: ClientToRelayMsg) {
         let encoded = frame.to_bytes().freeze();
+        if let ClientToRelayMsg::Datagrams {
+            dst_endpoint_id,
+            datagrams,
+        } = &frame
+        {
+            let prepared = PreparedDatagrams::new(
+                *dst_endpoint_id,
+                datagrams.ecn,
+                datagrams.segment_size,
+                &datagrams.contents,
+            );
+            prop_assert_eq!(prepared.datagrams(), datagrams);
+            let message = ClientToRelayMsg::Prepared(prepared);
+            prop_assert_eq!(message.encoded_len(), encoded.len());
+            prop_assert_eq!(message.into_wire(), encoded.clone());
+        }
         let decoded = ClientToRelayMsg::from_bytes(encoded, &KeyCache::test()).unwrap();
         prop_assert_eq!(frame, decoded);
     }

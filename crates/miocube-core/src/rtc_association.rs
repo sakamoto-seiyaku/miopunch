@@ -137,6 +137,11 @@ impl DatagramQueue {
         Ok(())
     }
     pub fn try_push(&self, message: Vec<u8>) -> Result<(), QueueError> {
+        self.push_ready(message).map(|_| ())
+    }
+
+    /// True exactly once per empty-to-readable transition.
+    pub(crate) fn push_ready(&self, message: Vec<u8>) -> Result<bool, QueueError> {
         let mut state = self.state.lock().unwrap();
         if state.retired {
             return Err(QueueError::Closed);
@@ -150,15 +155,20 @@ impl DatagramQueue {
         if state.bytes + message.len() > self.limit || state.messages.len() >= self.message_limit {
             return Err(QueueError::Full);
         }
+        let first = state.messages.is_empty();
         state.bytes += message.len();
         state.peak = state.peak.max(state.bytes);
         state.messages.push_back(message);
         state.peak_messages = state.peak_messages.max(state.messages.len());
         drop(state);
         self.reader.wake();
-        Ok(())
+        Ok(first)
     }
     pub fn try_pop(&self) -> Result<Option<Vec<u8>>, QueueError> {
+        self.pop_ready().map(|(message, _)| message)
+    }
+
+    pub(crate) fn pop_ready(&self) -> Result<(Option<Vec<u8>>, bool), QueueError> {
         let mut state = self.state.lock().unwrap();
         if state.retired {
             return Err(QueueError::Closed);
@@ -167,11 +177,12 @@ impl DatagramQueue {
         if let Some(message) = &message {
             state.bytes -= message.len();
         }
+        let more = !state.messages.is_empty();
         drop(state);
         if message.is_some() {
             self.writer.wake();
         }
-        Ok(message)
+        Ok((message, more))
     }
     pub fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, QueueError>> {
         self.reader.register(cx.waker());
@@ -231,6 +242,17 @@ impl DatagramQueue {
 #[cfg(test)]
 mod association_contract_tests {
     use crate::rtc_association::{DatagramQueue, QueueError};
+
+    #[test]
+    fn one_ready_ticket_per_nonempty_queue() {
+        let q = DatagramQueue::new(2400, 1200);
+        q.open().unwrap();
+        assert!(q.push_ready(vec![1]).unwrap());
+        assert!(!q.push_ready(vec![2]).unwrap());
+        assert_eq!(q.pop_ready().unwrap(), (Some(vec![1]), true));
+        assert_eq!(q.pop_ready().unwrap(), (Some(vec![2]), false));
+        assert!(q.push_ready(vec![3]).unwrap());
+    }
 
     #[test]
     fn full_queue_refuses_more_without_accepting_or_losing_messages() {

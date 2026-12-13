@@ -427,6 +427,11 @@ pub struct DropGuard {
 }
 
 impl DropGuard {
+    /// Request an immediate discovery round and restart the fast cadence.
+    pub fn refresh(&self) {
+        self.aref.send(Input::Refresh);
+    }
+
     /// Remove all local addresses and stop advertising.
     pub fn remove_all(&self) {
         self.aref

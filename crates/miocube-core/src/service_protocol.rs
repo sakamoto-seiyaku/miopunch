@@ -9,7 +9,7 @@ use crate::{
 };
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, sync::Arc};
 
 pub type ManagementRecords = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 #[derive(Serialize, Deserialize)]
@@ -237,7 +237,84 @@ struct SavedManagement {
     saved: bool,
 }
 
+/// A reply relative to the exact immutable management snapshot passed to
+/// read_delta. Only additions are in sync.bundle.management. Recheck the
+/// base and live admission under the host writer before installing anything.
+pub struct VerifiedMemberDelta {
+    pub sync: MemberSync,
+    pub auth: Arc<ManagementAuth>,
+    base: Arc<ManagementAuth>,
+}
+
+impl VerifiedMemberDelta {
+    pub fn matches_base(&self, current: &Arc<ManagementAuth>) -> bool {
+        Arc::ptr_eq(&self.base, current)
+    }
+}
+
+async fn verify_additions(
+    mut auth: Arc<ManagementAuth>,
+    page: ManagementRecords,
+) -> io::Result<(Arc<ManagementAuth>, ManagementRecords)> {
+    if page.is_empty() {
+        return Ok((auth, page));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static VERIFIERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = VERIFIERS.acquire().await.map_err(|_| rejected())?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            for (header, body) in &page {
+                if send.is_closed() {
+                    return;
+                }
+                if Arc::make_mut(&mut auth)
+                    .accept_record(header, body.as_deref())
+                    .is_err()
+                {
+                    let _ = send.send(Err(rejected()));
+                    return;
+                }
+            }
+            let _ = send.send(Ok((auth, page)));
+        });
+        receive.await.map_err(|_| rejected())?
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Arc::make_mut(&mut auth)
+            .replay_page(&page)
+            .map_err(|_| rejected())?;
+        Ok((auth, page))
+    }
+}
+
 impl MemberSync {
+    pub fn management(records: ManagementRecords) -> Self {
+        Self::new(
+            ServiceBundle {
+                management: records,
+                services: Vec::new(),
+            },
+            DeviceNames::default(),
+            MemberSyncMode::Management,
+        )
+    }
+
+    /// Opt-in preflight on an already authenticated, negotiated management
+    /// stream. Equal summaries only suppress transport of originals, never
+    /// authorization, expiry, pending receipts or corrective publication.
+    pub async fn management_matches(
+        stream: &mut DataStream,
+        auth: &ManagementAuth,
+    ) -> io::Result<bool> {
+        let revision = auth.revision();
+        stream.write_control(&revision).await?;
+        Ok(stream.read_control::<Hash>().await? == revision)
+    }
+
     pub fn new(bundle: ServiceBundle, device_names: DeviceNames, mode: MemberSyncMode) -> Self {
         let mut sync = Self {
             bundle,
@@ -431,18 +508,46 @@ impl MemberSync {
                 return write_bundle_bytes(&bytes, stream).await;
             }
         }
-        let mut remaining = self.bundle.management.as_slice();
-        while !remaining.is_empty() {
-            let mut limit = remaining.len().min(TARGET_RECORDS);
-            let count = loop {
-                let (count, bytes) =
-                    crate::management_record::raw_records_page(&remaining[..limit], 0)?;
-                if bytes.len() <= TARGET_BYTES || count == 1 {
-                    break count;
+        self.write_offers(stream, self.bundle.management.iter())
+            .await
+    }
+
+    /// Management-only, paged path after a negotiated revision miss. Borrow
+    /// the frozen history and copy only the originals the peer requests.
+    pub async fn write_management(
+        stream: &mut DataStream,
+        history: &crate::applied_history::AppliedHistory,
+    ) -> io::Result<()> {
+        Self::management(Vec::new())
+            .write_offers(stream, history.iter())
+            .await
+    }
+
+    async fn write_offers<'a>(
+        &self,
+        stream: &mut DataStream,
+        records: impl Iterator<Item = &'a (Vec<u8>, Option<Vec<u8>>)>,
+    ) -> io::Result<()> {
+        let mut remaining = records.peekable();
+        let mut page = Vec::with_capacity(POLICY_PAGE_RECORDS);
+        while remaining.peek().is_some() {
+            page.clear();
+            let mut size = 4;
+            while page.len() < POLICY_PAGE_RECORDS {
+                let Some(&record) = remaining.peek() else {
+                    break;
+                };
+                let next = size + 8 + record.0.len() + record.1.as_ref().map_or(0, Vec::len);
+                if next > 1024 * 1024 && !page.is_empty() {
+                    break;
                 }
-                limit = count.div_ceil(2);
-            };
-            let page = &remaining[..count];
+                if next > MAX_BUNDLE_BYTES {
+                    return Err(rejected());
+                }
+                size = next;
+                page.push(record);
+                remaining.next();
+            }
             let ids: Vec<_> = page
                 .iter()
                 .map(|(header, _)| Hash::digest(header))
@@ -456,18 +561,14 @@ impl MemberSync {
             )
             .await?;
             let needed: MissingManagement = read_bundle(stream).await?;
-            let missing: ManagementRecords = page
-                .iter()
-                .zip(&ids)
-                .filter(|(_, id)| needed.missing.contains(id))
-                .map(|(record, _)| record.clone())
-                .collect();
-            if needed.missing
-                != missing
-                    .iter()
-                    .map(|(header, _)| Hash::digest(header))
-                    .collect::<Vec<_>>()
-            {
+            let mut requested = needed.missing.iter().peekable();
+            let mut missing = Vec::new();
+            for (record, id) in page.iter().zip(&ids) {
+                if requested.next_if_eq(&id).is_some() {
+                    missing.push((**record).clone());
+                }
+            }
+            if requested.next().is_some() {
                 return Err(rejected());
             }
             write_bundle_bytes(
@@ -479,7 +580,6 @@ impl MemberSync {
             if !ack.saved {
                 return Err(rejected());
             }
-            remaining = &remaining[count..];
         }
         self.write_service_tail(stream).await
     }
@@ -517,7 +617,9 @@ impl MemberSync {
         stream: &mut DataStream,
         anchor: Option<NetworkAnchor>,
     ) -> io::Result<Self> {
-        Self::read_resuming_inner(stream, anchor, Vec::new(), None, |_| async { Ok(()) }).await
+        Self::read_resuming_inner(stream, anchor, Vec::new(), None, |_| async { Ok(()) })
+            .await
+            .map(|(sync, _)| sync)
     }
 
     /// The records and authority view come from one verified local snapshot.
@@ -532,21 +634,55 @@ impl MemberSync {
         F: FnMut(ManagementRecords) -> Fut,
         Fut: std::future::Future<Output = io::Result<()>>,
     {
-        Self::read_resuming_inner(stream, Some(anchor), local, Some(known), persist).await
+        Self::read_resuming_inner(stream, Some(anchor), local, Some(Arc::new(known)), persist)
+            .await
+            .map(|(sync, _)| sync)
+    }
+
+    /// Read against an immutable base without copying the originals. The
+    /// persistence callback still runs before each durable page ACK.
+    pub async fn read_delta<F, Fut>(
+        stream: &mut DataStream,
+        base: Arc<ManagementAuth>,
+        persist: F,
+    ) -> io::Result<VerifiedMemberDelta>
+    where
+        F: FnMut(ManagementRecords) -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        let (sync, auth) = Self::read_resuming_inner(
+            stream,
+            Some(base.anchor()),
+            Vec::new(),
+            Some(base.clone()),
+            persist,
+        )
+        .await?;
+        Ok(VerifiedMemberDelta {
+            sync,
+            auth: auth.ok_or_else(rejected)?,
+            base,
+        })
     }
 
     async fn read_resuming_inner<F, Fut>(
         stream: &mut DataStream,
         anchor: Option<NetworkAnchor>,
         local: ManagementRecords,
-        known: Option<ManagementAuth>,
+        known: Option<Arc<ManagementAuth>>,
         mut persist: F,
-    ) -> io::Result<Self>
+    ) -> io::Result<(Self, Option<Arc<ManagementAuth>>)>
     where
         F: FnMut(ManagementRecords) -> Fut,
         Fut: std::future::Future<Output = io::Result<()>>,
     {
-        let mut auth = known.or_else(|| anchor.map(ManagementAuth::new));
+        if known
+            .as_ref()
+            .is_some_and(|view| Some(view.anchor()) != anchor)
+        {
+            return Err(rejected());
+        }
+        let mut auth = known.or_else(|| anchor.map(ManagementAuth::new).map(Arc::new));
         let mut management = local;
         let mut wire = read_bundle(stream).await?;
         let mut resume_mode = None;
@@ -558,7 +694,7 @@ impl MemberSync {
             else {
                 break;
             };
-            let verified = auth.as_mut().ok_or_else(rejected)?;
+            let verified = auth.take().ok_or_else(rejected)?;
             if ids.is_empty()
                 || ids.len() > MAX_RECORDS
                 || ids
@@ -588,14 +724,15 @@ impl MemberSync {
             if page.len() != missing.len() {
                 return Err(rejected());
             }
-            for ((header, body), expected) in page.iter().zip(&missing) {
-                if Hash::digest(header) != *expected {
-                    return Err(rejected());
-                }
-                verified
-                    .accept_record(header, body.as_deref())
-                    .map_err(|_| rejected())?;
+            if page
+                .iter()
+                .zip(&missing)
+                .any(|((header, _), expected)| Hash::digest(header) != *expected)
+            {
+                return Err(rejected());
             }
+            let (verified, page) = verify_additions(verified, page).await?;
+            auth = Some(verified);
             if !page.is_empty() {
                 persist(page.clone()).await?;
             }
@@ -638,14 +775,13 @@ impl MemberSync {
                 if continues && !sync.bundle.services.is_empty() {
                     return Err(rejected());
                 }
-                if let Some(auth) = &mut auth {
+                if let Some(view) = auth.take() {
                     sync.bundle
                         .management
-                        .retain(|(header, _)| !auth.contains_operation(Hash::digest(header)));
-                    for (header, body) in &sync.bundle.management {
-                        auth.accept_record(header, body.as_deref())
-                            .map_err(|_| rejected())?;
-                    }
+                        .retain(|(header, _)| !view.contains_operation(Hash::digest(header)));
+                    let (verified, page) = verify_additions(view, sync.bundle.management).await?;
+                    auth = Some(verified);
+                    sync.bundle.management = page;
                 }
             }
             if services.len() + sync.bundle.services.len() > MAX_RECORDS {
@@ -684,7 +820,7 @@ impl MemberSync {
         sync.bundle.management = management;
         sync.bundle.services = services;
         sync.restrict(sync.mode());
-        Ok(sync)
+        Ok((sync, auth))
     }
 }
 
@@ -711,44 +847,75 @@ impl ServiceBundle {
         Ok(result.bundle)
     }
     pub fn reconcile(&self, anchor: NetworkAnchor, incoming: &Self) -> io::Result<ServiceMerge> {
-        ManagementAuth::replay_records(anchor, &incoming.management).map_err(|_| rejected())?;
-        let mut management = self.management.clone();
-        let existing: std::collections::BTreeSet<_> = management
-            .iter()
-            .map(|(header, _)| p2panda_core::Hash::digest(header))
-            .collect();
-        management.extend(
-            incoming
-                .management
-                .iter()
-                .filter(|(header, _)| !existing.contains(&p2panda_core::Hash::digest(header)))
-                .cloned(),
-        );
-        let auth = ManagementAuth::replay_records(anchor, &management).map_err(|_| rejected())?;
-        let current =
-            ServiceLedger::replay(anchor, &auth, &self.services).map_err(|_| rejected())?;
-        let (ledger, policy_error) = if incoming.services.len() > MAX_RECORDS {
-            (current, Some(rejected()))
-        } else {
-            let (ledger, error) = current.reconcile(anchor, &auth, &incoming.services);
-            (ledger, error.map(|_| rejected()))
-        };
+        let (bundle, _, ledger, policy_error) = self.reconcile_verified(anchor, incoming)?;
         Ok(ServiceMerge {
             bundle: Self {
-                management,
+                management: bundle,
                 services: ledger.records().to_vec(),
             },
             policy_error,
         })
     }
+
+    /// Return the verified projection directly. Management corrections are
+    /// independent of the optional service-stream rejection.
+    pub fn reconcile_verified(
+        &self,
+        anchor: NetworkAnchor,
+        incoming: &Self,
+    ) -> io::Result<(
+        ManagementRecords,
+        ManagementAuth,
+        ServiceLedger,
+        Option<io::Error>,
+    )> {
+        let remote =
+            ManagementAuth::replay_records(anchor, &incoming.management).map_err(|_| rejected())?;
+        let (management, auth) = if incoming.management.starts_with(&self.management) {
+            (incoming.management.clone(), remote)
+        } else {
+            let mut management = self.management.clone();
+            let existing: std::collections::BTreeSet<_> = management
+                .iter()
+                .map(|(header, _)| Hash::digest(header))
+                .collect();
+            management.extend(
+                incoming
+                    .management
+                    .iter()
+                    .filter(|(header, _)| !existing.contains(&Hash::digest(header)))
+                    .cloned(),
+            );
+            let auth =
+                ManagementAuth::replay_records(anchor, &management).map_err(|_| rejected())?;
+            (management, auth)
+        };
+        let current =
+            ServiceLedger::replay(anchor, &auth, &self.services).map_err(|_| rejected())?;
+        if incoming.services.len() > MAX_RECORDS {
+            return Ok((management, auth, current, Some(rejected())));
+        }
+        if incoming.services.is_empty() {
+            return Ok((management, auth, current, None));
+        }
+        let (ledger, error) = current.reconcile(anchor, &auth, &incoming.services);
+        Ok((management, auth, ledger, error.map(|_| rejected())))
+    }
+
     pub fn verify(&self, anchor: NetworkAnchor) -> io::Result<(ManagementAuth, ServiceLedger)> {
-        if self.services.len() > MAX_RECORDS {
+        Self::verify_parts(anchor, &self.management, &self.services)
+    }
+
+    pub(crate) fn verify_parts(
+        anchor: NetworkAnchor,
+        management: &ManagementRecords,
+        services: &[Vec<u8>],
+    ) -> io::Result<(ManagementAuth, ServiceLedger)> {
+        if services.len() > MAX_RECORDS {
             return Err(rejected());
         }
-        let auth =
-            ManagementAuth::replay_records(anchor, &self.management).map_err(|_| rejected())?;
-        let ledger =
-            ServiceLedger::replay(anchor, &auth, &self.services).map_err(|_| rejected())?;
+        let auth = ManagementAuth::replay_records(anchor, management).map_err(|_| rejected())?;
+        let ledger = ServiceLedger::replay(anchor, &auth, services).map_err(|_| rejected())?;
         Ok((auth, ledger))
     }
     pub async fn write(&self, stream: &mut DataStream) -> io::Result<()> {
@@ -958,6 +1125,111 @@ mod tests {
             genesis: create.hash(),
         };
         (root, anchor, vec![(create.encode(), None)])
+    }
+
+    #[tokio::test]
+    async fn borrowed_management_pages_send_only_the_missing_original() {
+        let (_, _, mut records) = signed_genesis();
+        let wanted = records[0].clone();
+        records.insert(0, (vec![1], Some(vec![2])));
+        let history = crate::applied_history::AppliedHistory::from(records);
+        let (mut stream, mut out, mut tx) = DataStream::local(65536);
+        for reply in [
+            serde_json::to_vec(&MissingManagement {
+                missing: vec![Hash::digest(&wanted.0)],
+            })
+            .unwrap(),
+            serde_json::to_vec(&SavedManagement { saved: true }).unwrap(),
+        ] {
+            tx.write_u32(reply.len() as u32).await.unwrap();
+            tx.write_all(&reply).await.unwrap();
+            tx.write_u32(0).await.unwrap();
+        }
+        MemberSync::write_management(&mut stream, &history)
+            .await
+            .unwrap();
+        let mut offer = vec![0; out.read_u32().await.unwrap() as usize];
+        out.read_exact(&mut offer).await.unwrap();
+        assert_eq!(out.read_u32().await.unwrap(), 0);
+        assert!(matches!(
+            serde_json::from_slice::<MemberSyncWire>(&offer).unwrap(),
+            MemberSyncWire::Offer {
+                management_only: true,
+                ..
+            }
+        ));
+        let mut body = vec![0; out.read_u32().await.unwrap() as usize];
+        out.read_exact(&mut body).await.unwrap();
+        assert_eq!(
+            crate::management_record::decode_raw_records(&body).unwrap(),
+            vec![wanted]
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_additions_are_isolated_and_management_summary_matches_only_the_same_base() {
+        let (_, anchor, records) = signed_genesis();
+        let base = Arc::new(ManagementAuth::new(anchor));
+        let (next, _) = verify_additions(base.clone(), records).await.unwrap();
+        assert!(base.headers().is_empty());
+        assert_ne!(next.revision(), base.revision());
+        assert!(
+            verify_additions(next.clone(), vec![(vec![0], None)])
+                .await
+                .is_err()
+        );
+        for remote in [&base, &next] {
+            let (mut stream, _out, mut tx) = DataStream::local(4096);
+            let bytes = serde_json::to_vec(&remote.revision()).unwrap();
+            tx.write_all(&(bytes.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            tx.write_all(&bytes).await.unwrap();
+            assert_eq!(
+                MemberSync::management_matches(&mut stream, &next)
+                    .await
+                    .unwrap(),
+                Arc::ptr_eq(remote, &next)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_delta_keeps_the_verified_base_without_receipt_replay() {
+        use tokio::io::AsyncWriteExt;
+        let (_, anchor, records) = signed_genesis();
+        let base = Arc::new(ManagementAuth::replay_records(anchor, &records).unwrap());
+        let sync = MemberSync::management(records);
+        let (mut stream, _, mut tx) = DataStream::local(65536);
+        let bytes = serde_json::to_vec(&sync).unwrap();
+        tx.write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        tx.write_all(&bytes).await.unwrap();
+        tx.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let delta = MemberSync::read_delta(&mut stream, base.clone(), |_| async {
+            panic!("unchanged history cannot require persistence")
+        })
+        .await
+        .unwrap();
+        assert!(delta.matches_base(&base));
+        assert!(Arc::ptr_eq(&delta.auth, &base));
+        assert!(delta.sync.bundle.management.is_empty());
+        assert!(!delta.matches_base(&Arc::new((*base).clone())));
+        let (_, projected, ledger, error) = sync
+            .bundle
+            .reconcile_verified(anchor, &sync.bundle)
+            .unwrap();
+        assert_eq!(base.revision(), projected.revision());
+        assert!(ledger.records().is_empty() && error.is_none());
+        let oversized = ServiceBundle {
+            management: sync.bundle.management.clone(),
+            services: vec![vec![]; MAX_RECORDS + 1],
+        };
+        let (_, projected, ledger, error) =
+            sync.bundle.reconcile_verified(anchor, &oversized).unwrap();
+        assert_eq!(base.revision(), projected.revision());
+        assert!(ledger.records().is_empty() && error.is_some());
     }
 
     #[tokio::test]

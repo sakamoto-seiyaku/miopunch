@@ -324,8 +324,8 @@ async fn save_pending(
     config: &ResourceConfig,
     alias: Option<&DeviceAlias>,
 ) -> Result<(), ClientError> {
-    let node = match NativeNetwork::join_from_pairing(path, invitation, key, config, alias).await {
-        Ok(node) => node,
+    match NativeNetwork::publish_pairing(path, invitation, key, config, alias).await {
+        Ok(()) => Ok(()),
         Err(NodeError::AlreadyExists) => {
             let node = NativeNetwork::open(path).await?;
             let matches = (|| -> Result<bool, ClientError> {
@@ -337,12 +337,10 @@ async fn save_pending(
             if !matches? {
                 return Err("pairing target contains different saved materials".into());
             }
-            return Ok(());
+            Ok(())
         }
-        Err(error) => return Err(error.into()),
-    };
-    node.close().await;
-    Ok(())
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]

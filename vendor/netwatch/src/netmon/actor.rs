@@ -55,6 +55,13 @@ pub(super) enum ActorMessage {
     NetworkChange(tokio::sync::oneshot::Sender<()>),
 }
 
+const DEBOUNCE: Duration = Duration::from_millis(250);
+const MAX_BATCH: Duration = Duration::from_secs(1);
+
+fn change_deadline(first: &mut Option<Instant>, now: Instant) -> Instant {
+    (now + DEBOUNCE).min(*first.get_or_insert(now) + MAX_BATCH)
+}
+
 impl Actor {
     pub(super) async fn new() -> Result<Self, os::Error> {
         let interface_state = State::new().await;
@@ -88,9 +95,7 @@ impl Actor {
     }
 
     pub(super) async fn run(mut self) {
-        const DEBOUNCE: Duration = Duration::from_millis(250);
-
-        let mut pending_change = false;
+        let mut first_change = None;
         let mut pending_time_jump = false;
         let debounce = time::sleep(DEBOUNCE);
         tokio::pin!(debounce);
@@ -98,41 +103,42 @@ impl Actor {
 
         loop {
             tokio::select! {
-                _ = &mut debounce, if pending_change || pending_time_jump => {
+                biased;
+                _ = &mut debounce, if first_change.is_some() => {
                     self.handle_potential_change(pending_time_jump).await;
-                    pending_change = false;
+                    first_change = None;
                     pending_time_jump = false;
                 }
                 _ = wall_time_interval.tick() => {
                     trace!("tick: wall_time_interval");
                     if self.check_wall_time_advance() {
                         pending_time_jump = true;
-                        debounce.as_mut().reset(Instant::now() + DEBOUNCE);
-                    }
-                }
-                event = self.mon_receiver.recv() => {
-                    match event {
-                        Some(NetworkMessage::Change) => {
-                            trace!("network activity detected");
-                            pending_change = true;
-                            debounce.as_mut().reset(Instant::now() + DEBOUNCE);
-                        }
-                        None => {
-                            debug!("shutting down, network monitor receiver gone");
-                            break;
-                        }
+                        debounce.as_mut().reset(change_deadline(&mut first_change, Instant::now()));
                     }
                 }
                 msg = self.actor_receiver.recv() => {
                     match msg {
                         Some(ActorMessage::NetworkChange(reply)) => {
                             trace!("external network activity detected");
-                            self.handle_potential_change(false).await;
-                            pending_change = false;
+                            self.handle_potential_change(pending_time_jump).await;
+                            pending_time_jump = false;
+                            first_change = None;
                             let _ = reply.send(());
                         }
                         None => {
                             debug!("shutting down, actor receiver gone");
+                            break;
+                        }
+                    }
+                }
+                event = self.mon_receiver.recv() => {
+                    match event {
+                        Some(NetworkMessage::Change) => {
+                            trace!("network activity detected");
+                            debounce.as_mut().reset(change_deadline(&mut first_change, Instant::now()));
+                        }
+                        None => {
+                            debug!("shutting down, network monitor receiver gone");
                             break;
                         }
                     }
@@ -174,4 +180,20 @@ impl Actor {
         self.wall_time = now;
         jumped
     }
+}
+
+#[test]
+fn continuous_change_has_a_bounded_batch_age() {
+    let start = Instant::now();
+    let mut first = None;
+    for i in 0..=5 {
+        let now = start + Duration::from_millis(i * 200);
+        assert_eq!(
+            change_deadline(&mut first, now),
+            (now + DEBOUNCE).min(start + MAX_BATCH)
+        );
+    }
+    first = None;
+    let next = start + MAX_BATCH;
+    assert_eq!(change_deadline(&mut first, next), next + DEBOUNCE);
 }

@@ -1,6 +1,7 @@
 //! MioCube's connection-local extensions, kept separate from upstream protocol machinery.
 
 use super::*;
+use core::ops::Bound::{Excluded, Unbounded};
 
 pub(crate) struct MiocubeConnFields {
     pub(super) application_data_permit: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
@@ -203,6 +204,7 @@ impl Connection {
                 && self.peer_supports_ack_frequency();
         }
 
+        let availability = self.scheduling_availability();
         // Validated, non-draining data paths return their own PATH_ACKs on the
         // receiving path by default (ADR 0026). Prioritize healthy paths with
         // pending own ACKs when multiple paths exist so busy paths cannot starve
@@ -215,9 +217,9 @@ impl Connection {
             while let Some(path_id) = next_ack_path {
                 next_ack_path = self.spaces[SpaceId::Data]
                     .number_spaces
-                    .keys()
-                    .find(|id| **id > path_id)
-                    .copied();
+                    .range((Excluded(path_id), Unbounded))
+                    .next()
+                    .map(|(&id, _)| id);
                 let has_own_ack = self.spaces[SpaceId::Data]
                     .path_space(path_id)
                     .is_some_and(|space| space.pending_acks.can_send());
@@ -235,7 +237,7 @@ impl Connection {
                     self.arm_ack_fallback_timer(now, path_id);
                     continue;
                 };
-                let info = self.scheduling_info(path_id);
+                let info = self.scheduling_info(path_id, availability);
                 if let Some(transmit) = self.poll_transmit_on_path(
                     now,
                     buf,
@@ -266,7 +268,7 @@ impl Connection {
                 return Some(transmit);
             }
 
-            let info = self.scheduling_info(path_id);
+            let info = self.scheduling_info(path_id, availability);
             if let Some(path_limit) = path_options(self.path_data(path_id).network_path) {
                 if let Some(transmit) = self.poll_transmit_on_path(
                     now,
@@ -296,7 +298,11 @@ impl Connection {
                 "nothing to send on path but buffer not empty"
             );
 
-            next_path_id = self.paths.keys().find(|i| **i > path_id).copied();
+            next_path_id = self
+                .paths
+                .range((Excluded(path_id), Unbounded))
+                .next()
+                .map(|(&id, _)| id);
         }
 
         // We didn't produce any application data packet
@@ -318,7 +324,11 @@ impl Connection {
                     }
                     return Some(transmit);
                 }
-                next_path_id = self.paths.keys().find(|i| **i > path_id).copied();
+                next_path_id = self
+                    .paths
+                    .range((Excluded(path_id), Unbounded))
+                    .next()
+                    .map(|(&id, _)| id);
             }
         }
 

@@ -1,4 +1,4 @@
-use crate::{sender::MdnsMsg, Peer, TxtData};
+use crate::{Peer, TxtData, sender::MdnsMsg};
 use acto::{ActoCell, ActoRef, ActoRuntime};
 use hickory_proto::{
     op::Message,

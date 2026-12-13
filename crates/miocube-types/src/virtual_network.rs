@@ -86,6 +86,81 @@ pub struct SubnetRouteBlockerDto {
     pub reason: SubnetRouteBlockReason,
     /// Physical or pool prefixes, or logical route IDs, according to the reason.
     pub conflicts: Vec<String>,
+    /// Present instead of inline conflicts for a paged overview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<SubnetConflictSummaryDto>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubnetConflictSummaryDto {
+    /// Identifies the ordered, caller-visible snapshot including physical
+    /// prefixes, local consent and policy. Not a grant to read that view.
+    pub revision: DigestId,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubnetConflictQuery {
+    pub revision: DigestId,
+    pub route_id: String,
+    pub mode: SubnetAcceptMode,
+    pub reason: SubnetRouteBlockReason,
+    pub offset: usize,
+}
+
+/// Maximum compact JSON size of the page, excluding the RPC envelope.
+pub const SUBNET_CONFLICT_PAGE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubnetConflictPage {
+    pub revision: DigestId,
+    pub conflicts: Vec<String>,
+    pub next_offset: Option<usize>,
+}
+
+impl SubnetConflictQuery {
+    /// Supply the matching route/mode/reason after access filtering, in
+    /// snapshot order. Never continue a cursor against a different revision.
+    pub fn page<'a>(
+        &self,
+        revision: DigestId,
+        mut conflicts: impl Iterator<Item = &'a str>,
+    ) -> Result<SubnetConflictPage, crate::host_ipc::LocalApiErrorCode> {
+        use crate::host_ipc::LocalApiErrorCode::{Conflict, InvalidArgument};
+
+        if self.revision != revision {
+            return Err(Conflict);
+        }
+        if self.offset != 0 && conflicts.nth(self.offset - 1).is_none() {
+            return Err(InvalidArgument);
+        }
+        let mut page = SubnetConflictPage {
+            revision,
+            conflicts: Vec::new(),
+            next_offset: None,
+        };
+        // Reserve the fixed object, hex digest and longest decimal cursor.
+        // Count actual escaped bytes; reuse a single scratch string buffer.
+        let mut remaining = SUBNET_CONFLICT_PAGE_BYTES - 160;
+        let mut encoded = Vec::new();
+        for value in conflicts {
+            encoded.clear();
+            if value.len() <= remaining {
+                serde_json::to_writer(&mut encoded, value).expect("string to Vec");
+            }
+            if encoded.is_empty() || encoded.len() + 1 > remaining {
+                if page.conflicts.is_empty() {
+                    return Err(InvalidArgument);
+                }
+                page.next_offset = Some(self.offset + page.conflicts.len());
+                break;
+            }
+            remaining -= encoded.len() + 1;
+            page.conflicts.push(value.to_owned());
+        }
+        Ok(page)
+    }
 }
 
 /// Feasibility in one host snapshot, independent of consent and installation.
@@ -111,7 +186,41 @@ impl SubnetRoutePreflightDto {
     }
 
     pub fn block(&mut self, reason: SubnetRouteBlockReason, conflicts: Vec<String>) {
-        let blocker = SubnetRouteBlockerDto { reason, conflicts };
+        self.push_blocker(SubnetRouteBlockerDto {
+            reason,
+            conflicts,
+            detail: None,
+        });
+    }
+
+    /// Construct a blocker from a group count without materializing its IDs.
+    pub fn block_summary(
+        &mut self,
+        reason: SubnetRouteBlockReason,
+        revision: DigestId,
+        count: usize,
+    ) {
+        self.push_blocker(SubnetRouteBlockerDto {
+            reason,
+            conflicts: Vec::new(),
+            detail: Some(SubnetConflictSummaryDto { revision, count }),
+        });
+    }
+
+    /// Project a full preflight without cloning its conflict lists.
+    pub fn overview(&self, revision: DigestId) -> Self {
+        let mut view = Self::Available;
+        for blocker in self.blockers() {
+            if blocker.conflicts.is_empty() {
+                view.push_blocker(blocker.clone());
+            } else {
+                view.block_summary(blocker.reason, revision, blocker.conflicts.len());
+            }
+        }
+        view
+    }
+
+    fn push_blocker(&mut self, blocker: SubnetRouteBlockerDto) {
         match self {
             Self::Available => {
                 *self = Self::Blocked {
@@ -246,6 +355,61 @@ mod tests {
     }
 
     #[test]
+    fn dense_overview_keeps_every_reason_without_repeating_ids() {
+        let revision = DigestId::from_bytes([5; 32]);
+        let mut full = SubnetRoutePreflightDto::Available;
+        full.block(SubnetRouteBlockReason::Disabled, vec![]);
+        let ids = (0..359).map(|id| format!("{id:064}")).collect();
+        full.block(SubnetRouteBlockReason::RemoteOverlap, ids);
+        let view = full.overview(revision);
+        let blockers = view.blockers();
+        assert_eq!(blockers[0].reason, SubnetRouteBlockReason::Disabled);
+        assert_eq!(blockers[1].reason, SubnetRouteBlockReason::RemoteOverlap);
+        assert!(blockers[1].conflicts.is_empty());
+        let detail = blockers[1].detail.as_ref().unwrap();
+        assert_eq!(detail.count, 359);
+        assert_eq!(detail.revision, revision);
+        assert_eq!(full.blockers()[1].conflicts.len(), 359);
+        round_trip(&view);
+        let encoded = serde_json::to_vec(&vec![view; 360]).unwrap();
+        assert!(encoded.len() < crate::host_ipc::frame::MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn conflict_pages_account_for_escaping_and_reject_stale_cursors() {
+        use crate::host_ipc::LocalApiErrorCode::{Conflict, InvalidArgument};
+
+        let revision = DigestId::from_bytes([7; 32]);
+        let mut query = SubnetConflictQuery {
+            revision,
+            route_id: "office".into(),
+            mode: SubnetAcceptMode::BareIpv4,
+            reason: SubnetRouteBlockReason::RemoteOverlap,
+            offset: 0,
+        };
+        let ids: Vec<_> = (0..3000).map(|n| format!("{n:060}\"\\\n")).collect();
+        let values = || ids.iter().map(String::as_str);
+        assert_eq!(
+            query.page(DigestId::from_bytes([8; 32]), values()),
+            Err(Conflict)
+        );
+        let mut all = Vec::new();
+        loop {
+            let page = query.page(revision, values()).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= SUBNET_CONFLICT_PAGE_BYTES);
+            assert!(!page.conflicts.is_empty());
+            all.extend(page.conflicts);
+            let Some(next) = page.next_offset else { break };
+            assert_eq!(next, all.len());
+            query.offset = next;
+        }
+        assert!(query.offset > 0);
+        assert_eq!(all, ids);
+        query.offset = usize::MAX;
+        assert_eq!(query.page(revision, values()), Err(InvalidArgument));
+    }
+
+    #[test]
     fn status_and_acl_round_trip_nested_dtos() {
         let provider = VerifyingKeyId::from_bytes([1; 32]);
         let peer = VerifyingKeyId::from_bytes([2; 32]);
@@ -325,6 +489,7 @@ mod tests {
                     blockers: vec![SubnetRouteBlockerDto {
                         reason: SubnetRouteBlockReason::LocalOverlap,
                         conflicts: vec!["fd12:3456:789a::/48".into()],
+                        detail: None,
                     }],
                 },
             }],

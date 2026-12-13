@@ -155,6 +155,7 @@ pub(super) struct RemoteStateActor {
     /// Shares the former 16-message bootstrap budget with the inbox. Pending
     /// carriers are driven by this actor rather than holding an async handler.
     bootstrap_sends: VecDeque<BootstrapSend>,
+    bootstrap_flight: usize,
     #[cfg(feature = "miocube-test-hooks")]
     force_path_id_retry: Option<PathIdRetry>,
     /// State of the actor and hooks into the rest of the remote endpoint.
@@ -268,6 +269,7 @@ impl RemoteStateActor {
             connections: FxHashMap::default(),
             member_activity: MemberActivity::default(),
             bootstrap_sends: VecDeque::new(),
+            bootstrap_flight: 0,
             #[cfg(feature = "miocube-test-hooks")]
             force_path_id_retry: None,
             state: State {
@@ -549,10 +551,12 @@ impl RemoteStateActor {
                     self.bootstrap_sends.push_back(BootstrapSend {
                         sender,
                         transmit,
+                        flight: self.bootstrap_flight,
                         cancelled: Box::pin(cancelled.cancelled_owned()),
                         deadline: Box::pin(time::sleep(DATAGRAM_SEND_TIMEOUT)),
                         pending_paths: Vec::new(),
                     });
+                    self.bootstrap_flight = self.bootstrap_flight.wrapping_add(1);
                 }
             }
             RemoteStateMessage::AddConnection(handle, restricted, tx) => {
@@ -950,9 +954,15 @@ fn withdraw_stale_qnt_candidates(
 // Bound pending Initial sends without spawning a task per datagram.
 const BOOTSTRAP_SEND_SLOTS: usize = 16;
 
+// A custom alias can allocate an entire TCP circuit for a single Initial.
+// Rotate large alias sets across flights instead of exhausting the endpoint's
+// circuits on one mapped contact. Selected paths and explicit dials bypass it.
+const CUSTOM_ALIASES_PER_FLIGHT: usize = 16;
+
 struct BootstrapSend {
     sender: Box<TransportsSender>,
     transmit: OwnedTransmit,
+    flight: usize,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
     deadline: Pin<Box<time::Sleep>>,
     // Identities only: the existing item still owns the single encoded payload.
@@ -996,7 +1006,25 @@ fn poll_bootstrap_sends(
         };
         let mut sent = false;
         let mut waiting = false;
+        let mut aliases = FxHashMap::<u64, (usize, usize)>::default();
+        if paths.len() > CUSTOM_ALIASES_PER_FLIGHT {
+            for (path, selected) in paths {
+                if !selected && let transports::FourTuple::Custom { remote, .. } = &path.address {
+                    aliases.entry(remote.id()).or_default().0 += 1;
+                }
+            }
+        }
         for (path, selected) in paths {
+            if !selected
+                && let transports::FourTuple::Custom { remote, .. } = &path.address
+                && let Some((count, index)) = aliases.get_mut(&remote.id())
+            {
+                let batch = *index / CUSTOM_ALIASES_PER_FLIGHT;
+                *index += 1;
+                if batch != work.flight % count.div_ceil(CUSTOM_ALIASES_PER_FLIGHT) {
+                    continue;
+                }
+            }
             match Pin::new(&mut *work.sender).poll_send(cx, path, &transmit) {
                 std::task::Poll::Pending => {
                     waiting = true;
@@ -1108,6 +1136,7 @@ struct ConnId(usize);
 #[derive(Debug)]
 struct ConnectionState {
     connection_id: usize,
+    observation_generation: usize,
     mapped_addrs: super::MappedAddrs,
     /// Weak handle to the connection.
     handle: WeakConnectionHandle,
@@ -1391,6 +1420,10 @@ pub trait ConnectionPathSelector: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Release selector history keyed by the first component of
+    /// QualifiedRound::identity. Never a reusable connection pointer.
+    fn connection_closed(&self, _observation_generation: usize) {}
+
     /// Enable connection-local ACK freshness, suspect detection and stream failover.
     fn uses_path_health(&self) -> bool {
         false
@@ -1579,6 +1612,7 @@ mod tests {
         let mut pending = VecDeque::from([BootstrapSend {
             sender: Box::new(sender),
             transmit,
+            flight: 0,
             cancelled: Box::pin(cancellation.cancelled_owned()),
             deadline: Box::pin(time::sleep(DATAGRAM_SEND_TIMEOUT)),
             pending_paths: Vec::new(),

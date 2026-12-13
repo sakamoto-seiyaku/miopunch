@@ -23,17 +23,17 @@
 use std::{collections::BTreeMap, error::Error, future::Future, path::PathBuf, pin::Pin};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
+    clipboard::ClipboardStatus,
     desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect},
     desktop_stream::{AudioHostState, Codec, EncoderLabel, StreamIssue},
     device::DeviceAction,
     links::{LinkThroughputMode, MemberPathKind},
     virtual_network::{
-        SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
-        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+        SubnetConflictPage, SubnetConflictQuery, SubnetRouteViewDto, VirtualNetworkAclSnapshotDto,
+        VirtualNetworkRuleEffect, VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
     },
 };
 
@@ -416,6 +416,10 @@ pub enum UserControlRequest {
     // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
     /// ReadOnly. Query the local virtual-network status.
     VirtualNetworkStatus,
+    /// ReadOnly; resolve only in the caller's current visible snapshot.
+    SubnetConflicts {
+        query: SubnetConflictQuery,
+    },
     /// ReadOnly. None selects the local provider.
     VirtualNetworkAcl {
         provider: Option<VerifyingKeyId>,
@@ -587,6 +591,9 @@ pub enum UserControlResponse {
         /// The wire field avoids colliding with the response enum's `status` tag.
         #[serde(rename = "network_status")]
         status: VirtualNetworkStatusDto,
+    },
+    SubnetConflicts {
+        page: SubnetConflictPage,
     },
     VirtualNetworkAcl {
         snapshot: VirtualNetworkAclSnapshotDto,
@@ -884,10 +891,33 @@ pub struct ServiceJoinRequestDto {
     pub id: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Only decisions for visible member devices, never declarations, guest
+/// records or other providers' policies. This projection grants no access.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ServiceClipboardSnapshot {
-    pub service_status: Value,
-    pub clipboard_status: Value,
+    pub clipboard_status: ClipboardStatus,
+    #[serde(default)]
+    pub allowed_peers: Vec<VerifyingKeyId>,
+}
+
+impl ServiceClipboardSnapshot {
+    /// The host supplies its effective capability (including detachment)
+    /// and the permitted subset of non-local members under the local rule.
+    pub fn new(
+        clipboard_status: ClipboardStatus,
+        allowed_peers: impl IntoIterator<Item = VerifyingKeyId>,
+    ) -> Self {
+        let capability = &clipboard_status.capability;
+        let allowed_peers = if capability.read && capability.write {
+            allowed_peers.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            clipboard_status,
+            allowed_peers,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -958,12 +988,40 @@ mod tests {
     use crate::files::FileReceipt;
 
     #[test]
+    fn clipboard_projection_excludes_inventory_and_detached_peers() {
+        let mut status: ClipboardStatus = serde_json::from_value(serde_json::json!({
+            "capability": {"backend":"test","read":true,"write":true,
+                "reason":null,"formats":[],"max_text_bytes":4096},
+            "enabled":true,"announced":0,"received":0,"installed":0,
+            "served":0,"body_bytes":0,"rendered":0,"failed":0
+        }))
+        .unwrap();
+        let peer = VerifyingKeyId::from_bytes([1; 32]);
+        let snapshot = ServiceClipboardSnapshot::new(status.clone(), [peer]);
+        let mut wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire.as_object().unwrap().len(), 2);
+        assert_eq!(wire["allowed_peers"], serde_json::json!([peer]));
+        wire["service_status"] = serde_json::json!({"guests":vec!["unrelated"; 600]});
+        let decoded: ServiceClipboardSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, snapshot);
+        status.capability.write = false;
+        status.enabled = false;
+        let detached = ServiceClipboardSnapshot::new(status, [peer]);
+        assert!(detached.allowed_peers.is_empty());
+        assert!(!detached.clipboard_status.enabled);
+    }
+
+    #[test]
     fn virtual_network_requests_match_across_control_transports() {
         let id = "01".repeat(32);
         let offer = "02".repeat(32);
         let selector = serde_json::json!({"proto": "udp", "port_start": 53, "port_end": 53});
         let requests = vec![
             serde_json::json!({"op": "virtual_network_status"}),
+            serde_json::json!({"op": "subnet_conflicts", "query": {
+                "revision": id, "route_id": "west", "mode": "bare_ipv4",
+                "reason": "remote_overlap", "offset": 4
+            }}),
             serde_json::json!({"op": "virtual_network_acl", "provider": null}),
             serde_json::json!({"op": "set_virtual_network_enabled", "enabled": true}),
             serde_json::json!({"op": "accept_subnet_route", "route_id": "r", "enabled": true, "via6": true}),
@@ -1016,6 +1074,9 @@ mod tests {
     fn virtual_network_responses_match_across_control_transports() {
         let id = "01".repeat(32);
         let responses = vec![
+            serde_json::json!({"status":"subnet_conflicts", "page": {
+                "revision": id, "conflicts": ["east"], "next_offset": null
+            }}),
             serde_json::json!({"status": "virtual_network_status", "network_status": {
                 "supported": false, "unsupported_reason": "unsupported", "enabled": false,
                 "running": false, "interface_name": null, "mtu": 1280,

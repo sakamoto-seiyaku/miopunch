@@ -182,6 +182,13 @@ pub(crate) trait DynEndpointAdmission: std::fmt::Debug + Send + Sync {
         None
     }
     #[cfg(not(wasm_browser))]
+    fn member_udp_revision(
+        &self,
+        _connection: &Connection,
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    #[cfg(not(wasm_browser))]
     fn permits_member_data_path(&self, _path: &TransportAddr) -> bool {
         false
     }
@@ -305,6 +312,13 @@ impl DynEndpointAdmission for CustomDataLimit {
         self.inner.member_udp_scope(connection)
     }
     #[cfg(not(wasm_browser))]
+    fn member_udp_revision(
+        &self,
+        connection: &Connection,
+    ) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.inner.member_udp_revision(connection)
+    }
+    #[cfg(not(wasm_browser))]
     fn permits_member_data_path(&self, path: &TransportAddr) -> bool {
         match path {
             TransportAddr::Custom(addr) if !self.allowed.contains(&addr.id()) => false,
@@ -387,6 +401,7 @@ impl RestrictedBuilder {
         Ok(RestrictedEndpoint {
             inner,
             admission_timeout: self.admission_timeout,
+            ip_bootstrap_not_before: None,
         })
     }
 
@@ -448,9 +463,18 @@ impl RestrictedBuilder {
 pub struct RestrictedEndpoint {
     pub(super) inner: Endpoint,
     admission_timeout: Duration,
+    ip_bootstrap_not_before: Option<Instant>,
 }
 
 impl RestrictedEndpoint {
+    /// Stagger explicit IP attempts on this dial's endpoint clone only.
+    /// All IP candidates share the same instant and caller cancellation.
+    #[doc(hidden)]
+    pub fn with_ip_bootstrap_not_before(mut self, start: Instant) -> Self {
+        self.ip_bootstrap_not_before = Some(start);
+        self
+    }
+
     /// Wait for this endpoint's existing contact registration to become online.
     pub async fn online(&self) {
         self.inner.online().await
@@ -800,10 +824,17 @@ impl RestrictedEndpoint {
             Instant::now() + self.admission_timeout,
         );
         let attempt = options.attempt.clone();
-        let inner = bounded(
-            &attempt,
-            self.inner.connect_with_opts(endpoint_addr, alpn, options),
-        )
+        let inner = bounded(&attempt, async {
+            if let Some(start) = self.ip_bootstrap_not_before
+                && matches!(options.bootstrap_route, Some(TransportAddr::Ip(_)))
+                && start > Instant::now()
+            {
+                time::sleep_until(start).await;
+            }
+            self.inner
+                .connect_with_opts(endpoint_addr, alpn, options)
+                .await
+        })
         .await?;
         Ok(RestrictedConnecting { inner })
     }
@@ -1150,6 +1181,8 @@ impl IntoFuture for ControlAccepting {
 pub struct ControlConnection {
     control: ControlHandle,
     initial_carrier: Option<TransportAddr>,
+    #[cfg(not(wasm_browser))]
+    ip_bootstrap: std::sync::OnceLock<Option<Arc<std::sync::atomic::AtomicBool>>>,
     close_on_drop: bool,
     #[cfg(not(wasm_browser))]
     incoming_member_attempt_id: Option<usize>,
@@ -1181,6 +1214,15 @@ impl ControlConnection {
     /// A missing original path is never inferred from the current selection.
     pub fn initial_carrier(&self) -> Option<&TransportAddr> {
         self.initial_carrier.as_ref()
+    }
+
+    /// Keep a registered protocol's original IP binding through qualification
+    /// and final permit checks. Protocols negotiating an upgrade must not pin it.
+    #[cfg(not(wasm_browser))]
+    #[doc(hidden)]
+    pub fn hold_ip_bootstrap_until_delivery(&self) {
+        self.ip_bootstrap
+            .get_or_init(|| self.connection.hold_member_ip_bootstrap());
     }
 
     /// Local diagnostic ID for the active inbound member setup, when present.
@@ -1782,29 +1824,23 @@ impl ControlHandle {
             let probe = path
                 .start_fresh_probe()
                 .map_err(|error| self.probe_failure(path_id, &remote, error))?;
-            loop {
-                match probe.is_acknowledged() {
-                    Ok(true) => {
-                        let permit = DataPathPermit {
-                            connection_id: self.stable_id(),
-                            path_id,
-                            remote,
-                            probe,
-                            allowed_data_custom_ids,
-                        };
-                        permit.check(self).await?;
-                        return Ok(permit);
-                    }
-                    Ok(false) => {}
-                    // The first inbound custom packet can supply the concrete local
-                    // binding after this path's initial probe was queued. Discard
-                    // that proof and qualify the current binding from scratch.
-                    Err(_) if matches!(remote, TransportAddr::Custom(_)) => break,
-                    Err(error) => {
-                        return Err(self.probe_failure(path_id, &remote, io::Error::other(error)));
-                    }
+            match probe.wait_acknowledged().await {
+                Ok(()) => {
+                    let permit = DataPathPermit {
+                        connection_id: self.stable_id(),
+                        path_id,
+                        remote,
+                        probe,
+                        allowed_data_custom_ids,
+                    };
+                    permit.check(self).await?;
+                    return Ok(permit);
                 }
-                time::sleep(Duration::from_millis(5)).await;
+                // The first inbound packet can supply a concrete local binding.
+                Err(_) if matches!(remote, TransportAddr::Custom(_)) => continue,
+                Err(error) => {
+                    return Err(self.probe_failure(path_id, &remote, io::Error::other(error)));
+                }
             }
         }
     }
@@ -2267,6 +2303,8 @@ pub(super) async fn finish_admission(
     };
     let result = async {
         let mut control = ControlConnection {
+            #[cfg(not(wasm_browser))]
+            ip_bootstrap: Default::default(),
             initial_carrier: connection
                 .paths()
                 .get(PathId::ZERO)
@@ -2410,6 +2448,10 @@ pub(super) async fn finish_admission(
         }
         if run_legacy_hook {
             policy.business_released(&connection);
+        }
+        #[cfg(not(wasm_browser))]
+        if let Some(Some(bootstrap)) = control.ip_bootstrap.get() {
+            bootstrap.store(true, std::sync::atomic::Ordering::Release);
         }
         control.close_on_drop = false;
         Ok(RegisteredConnection::Business(connection.clone()))

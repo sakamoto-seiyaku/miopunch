@@ -16,6 +16,7 @@ use ::windows::{
     core::Interface,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ffi::{OsString, c_void},
     os::windows::ffi::OsStringExt,
@@ -297,6 +298,7 @@ impl FormatIds {
             (self.html, Format::HtmlFragment),
             (self.rtf, Format::HtmlFragment),
             (self.png, Format::ImagePng),
+            // Windows can synthesize CF_DIB from this single bitmap slot.
             (DIB_V5, Format::ImagePng),
             (UNICODE_TEXT, Format::PlainUtf8),
         ]
@@ -306,10 +308,10 @@ impl FormatIds {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct RenderCache {
     html: Option<Arc<Vec<u8>>>,
-    image: Option<Arc<image::PngAndDib>>,
+    png: Option<Arc<Vec<u8>>>,
 }
 
 struct Installed {
@@ -644,7 +646,14 @@ impl Window {
     fn render(&self, window: Handle, id: u32) {
         let Some((entry, format, cache)) = self.installed.borrow().as_ref().and_then(|installed| {
             let format = installed.pending.iter().find(|(slot, _)| *slot == id)?.1;
-            Some((installed.entry.clone(), format, installed.cache.clone()))
+            // A fetch can pump another render. Only borrow this format's
+            // bytes, so an unrelated render cannot retain or restore a PNG.
+            let cache = match format {
+                Format::ImagePng => installed.cache.png.clone(),
+                Format::HtmlFragment => installed.cache.html.clone(),
+                _ => None,
+            };
+            Some((installed.entry.clone(), format, cache))
         }) else {
             return;
         };
@@ -655,18 +664,16 @@ impl Window {
                     && Arc::ptr_eq(&installed.entry, &entry)
                 {
                     installed.pending.retain(|(slot, _)| *slot != id);
-                    installed.cache.html = installed
+                    let pending = installed
                         .pending
                         .iter()
-                        .any(|(_, format)| *format == Format::HtmlFragment)
-                        .then(|| cache.html.clone())
-                        .flatten();
-                    installed.cache.image = installed
-                        .pending
-                        .iter()
-                        .any(|(_, format)| *format == Format::ImagePng)
-                        .then(|| cache.image.clone())
-                        .flatten();
+                        .any(|(_, remaining)| *remaining == format);
+                    let retained = if pending { cache.clone() } else { None };
+                    match format {
+                        Format::ImagePng => installed.cache.png = retained,
+                        Format::HtmlFragment => installed.cache.html = retained,
+                        _ => {}
+                    }
                 }
             }
             Err(
@@ -686,13 +693,10 @@ impl Window {
         entry: &Arc<DelayedEntry>,
         id: u32,
         format: Format,
-        mut cache: RenderCache,
-    ) -> Result<RenderCache, ClipboardError> {
+        mut cache: Option<Arc<Vec<u8>>>,
+    ) -> Result<Option<Arc<Vec<u8>>>, ClipboardError> {
         entry.apply(|| Ok(()))?;
-        if format == Format::ImagePng && cache.image.is_none() {
-            cache.image = Some(Arc::new(image::decode(self.fetch(entry, format)?)?));
-        }
-        let data = match format {
+        let bytes = match format {
             Format::PlainUtf8 => {
                 let body = self.fetch(entry, format)?;
                 let text = std::str::from_utf8(&body).map_err(|_| ClipboardError::Protocol)?;
@@ -700,35 +704,43 @@ impl Window {
                 for unit in text.encode_utf16().chain(std::iter::once(0)) {
                     bytes.extend_from_slice(&unit.to_le_bytes());
                 }
-                bytes
+                Cow::Owned(bytes)
             }
             Format::HtmlFragment => {
-                if cache.html.is_none() {
-                    cache.html = Some(Arc::new(self.fetch(entry, format)?));
+                if cache.is_none() {
+                    cache = Some(Arc::new(self.fetch(entry, format)?));
                 }
-                let body = cache.html.as_ref().unwrap();
+                let body = cache.as_ref().unwrap();
                 let fragment = HtmlFragment::from_wire(body)?;
-                if id == self.formats.rtf {
+                Cow::Owned(if id == self.formats.rtf {
                     html::encode_rtf(&fragment)?
                 } else {
                     html::encode(&fragment)
+                })
+            }
+            Format::ImagePng => {
+                if cache.is_none() {
+                    let png = self.fetch(entry, format)?;
+                    format.validate_body(&png)?;
+                    cache = Some(Arc::new(png));
+                }
+                let png = cache.as_ref().unwrap();
+                if matches!(id, DIB | DIB_V5) {
+                    Cow::Owned(image::png_to_dib(png)?)
+                } else {
+                    Cow::Borrowed(png.as_slice())
                 }
             }
-            Format::ImagePng => Vec::new(),
             Format::FileSelection => return Err(ClipboardError::Unsupported),
-        };
-        let bytes = match (&cache.image, format) {
-            (Some(image), Format::ImagePng) if id == DIB_V5 => &image.dib,
-            (Some(image), Format::ImagePng) => &image.png,
-            _ => &data,
         };
         // The requester already holds the clipboard during WM_RENDERFORMAT.
         entry.apply(|| {
             if unsafe { GetClipboardOwner() } != window {
                 return Err(ClipboardError::Gone);
             }
-            write_global(id, bytes)
+            write_global(id, &bytes)
         })?;
+        drop(bytes);
         Ok(cache)
     }
 

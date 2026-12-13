@@ -93,7 +93,7 @@ struct TreeSourceEntry {
 }
 
 pub(super) struct TreeSource {
-    root: StdFile,
+    root: Arc<StdFile>,
     entries: Vec<TreeSourceEntry>,
     size: u64,
 }
@@ -104,7 +104,7 @@ impl TreeSource {
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
         let mut tree = Self {
-            root,
+            root: Arc::new(root),
             entries: Vec::new(),
             size: 0,
         };
@@ -197,28 +197,51 @@ impl TreeSource {
         Ok(dir)
     }
 
-    pub(super) fn open_file(&self, index: usize) -> Result<NativeSource, FileError> {
+    pub(super) async fn open_file(&self, index: usize) -> Result<NativeSource, FileError> {
         let item = self.entries.get(index).ok_or(FileError::SourceFailed)?;
         let expected_version = item.version.ok_or(FileError::SourceFailed)?;
         let TreeKind::File { size, .. } = item.entry.kind else {
             return Err(FileError::SourceFailed);
         };
-        let parent = self
-            .open_directory(item.entry.parent)
-            .map_err(|_| FileError::SourceFailed)?;
-        let file =
-            fs::open_child(&parent, &item.entry.name).map_err(|_| FileError::SourceFailed)?;
-        let meta = file.metadata().map_err(|_| FileError::SourceFailed)?;
-        fs::check_object(&meta).map_err(|_| FileError::SourceFailed)?;
-        if meta.is_dir() {
-            return Err(FileError::SourceFailed);
+        let root = self.root.clone();
+        let name = item.entry.name.clone();
+        let mut chain = Vec::new();
+        let mut parent = item.entry.parent;
+        while parent != 0 {
+            let entry = &self.entries[parent as usize - 1];
+            chain.push((entry.entry.name.clone(), entry.identity));
+            parent = entry.entry.parent;
         }
-        let actual_version =
-            fs::FileVersion::from_handle(&file, &meta).map_err(|_| FileError::SourceFailed)?;
-        if actual_version != expected_version || meta.len() != size {
-            return Err(FileError::SourceFailed);
-        }
-        Ok(NativeSource::new(File::from_std(file), size))
+        static OPEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ACTIVE_TASKS);
+        let permit = OPEN.acquire().await.map_err(|_| FileError::SourceFailed)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut parent = root.try_clone().map_err(|_| FileError::SourceFailed)?;
+            for (component, expected) in chain.into_iter().rev() {
+                let child =
+                    fs::open_child(&parent, &component).map_err(|_| FileError::SourceFailed)?;
+                let metadata = child.metadata().map_err(|_| FileError::SourceFailed)?;
+                fs::check_object(&metadata).map_err(|_| FileError::SourceFailed)?;
+                if !metadata.is_dir() || file_identity(&child).ok() != Some(expected) {
+                    return Err(FileError::SourceFailed);
+                }
+                parent = child;
+            }
+            let file = fs::open_child(&parent, &name).map_err(|_| FileError::SourceFailed)?;
+            let meta = file.metadata().map_err(|_| FileError::SourceFailed)?;
+            fs::check_object(&meta).map_err(|_| FileError::SourceFailed)?;
+            if meta.is_dir() {
+                return Err(FileError::SourceFailed);
+            }
+            let actual_version =
+                fs::FileVersion::from_handle(&file, &meta).map_err(|_| FileError::SourceFailed)?;
+            if actual_version != expected_version || meta.len() != size {
+                return Err(FileError::SourceFailed);
+            }
+            Ok(NativeSource::new(File::from_std(file), size))
+        })
+        .await
+        .map_err(|_| FileError::SourceFailed)?
     }
 
     pub(super) fn manifest_page(&self, start: usize, limit: usize) -> Vec<TreeEntry> {
@@ -267,7 +290,7 @@ impl TreeSource {
         let mut digest = Sha256::new();
         for index in 0..self.entries.len() {
             if let TreeKind::File { size, .. } = self.entries[index].entry.kind {
-                let mut source = self.open_file(index)?;
+                let mut source = self.open_file(index).await?;
                 let hash = file_transfer::source_digest(&mut source, size).await?;
                 if let TreeKind::File { sha256, .. } = &mut self.entries[index].entry.kind {
                     *sha256 = hash;
@@ -326,7 +349,7 @@ impl TreeSource {
                 let entry = &self.entries[index].entry;
                 writer.write_control(entry).await.map_err(SendError::wire)?;
                 if let TreeKind::File { size, .. } = entry.kind {
-                    let mut source = self.open_file(index)?;
+                    let mut source = self.open_file(index).await?;
                     while offset < size {
                         let length = (size - offset).min(chunk_limit as u64) as usize;
                         let block = source.read_at(offset, length).await?;
@@ -372,6 +395,7 @@ impl TreeSource {
     }
 }
 
+#[derive(Clone)]
 struct CreatedEntry {
     parent: u64,
     name: String,
@@ -410,13 +434,14 @@ impl Staging {
     }
 }
 pub(super) struct TreeSink {
-    staging: Option<Staging>,
+    staging: Option<Arc<Staging>>,
     destination: PathBuf,
     max_name: usize,
     entries: Vec<CreatedEntry>,
     current: Option<File>,
     current_cursor: Option<u64>,
-    saved: bool,
+    synced: Option<u64>,
+    pub(super) publication: super::Publication,
     retained: bool,
     manifest: Option<journal::TreeManifest>,
     pending: Option<journal::ManifestEntry>,
@@ -439,17 +464,18 @@ impl TreeSink {
         let temp = format!(".miocube-{:032x}.partial", rand::random::<u128>());
         let root = fs::create_dir(&parent, &temp).map_err(storage_error)?;
         Ok(Self {
-            staging: Some(Staging {
+            staging: Some(Arc::new(Staging {
                 parent,
                 root,
                 name: temp,
-            }),
+            })),
             destination: directory.join(name),
             max_name,
             entries: Vec::new(),
             current: None,
             current_cursor: None,
-            saved: false,
+            synced: None,
+            publication: super::Publication::Staged,
             retained: false,
             manifest: None,
             pending: None,
@@ -467,43 +493,61 @@ impl TreeSink {
         manifest: journal::TreeManifest,
         checkpoint: &ReceiveCheckpoint,
     ) -> Result<(Self, Sha256, Vec<TreeEntry>), FileError> {
-        let directory = path.parent().ok_or(FileError::SaveFailed)?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(FileError::SaveFailed)?;
-        let parent = fs::open_root(directory, true).map_err(|_| FileError::UnknownTask)?;
-        let max_name = super::native_name_limit(&parent).map_err(storage_error)?;
-        let root = fs::open_staging(&parent, name).map_err(|_| FileError::UnknownTask)?;
-        if file_identity(&root).map_err(storage_error)? != identity {
-            return Err(FileError::UnknownTask);
-        }
-        let mut sink = Self {
-            staging: Some(Staging {
-                parent,
-                root,
-                name: name.into(),
-            }),
-            destination: directory.join(&checkpoint.identity.offer.name),
-            max_name,
-            entries: Vec::new(),
-            current: None,
-            current_cursor: None,
-            saved: false,
-            retained: true,
-            pending: if checkpoint.current_offset.is_none() {
-                manifest.read(checkpoint.next_entry)?
-            } else {
-                None
-            },
-            manifest: Some(manifest),
-        };
+        let checkpoint_owned = checkpoint.clone();
+        let mut sink = tokio::task::spawn_blocking(move || {
+            let checkpoint = &checkpoint_owned;
+            let directory = path.parent().ok_or(FileError::SaveFailed)?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(FileError::SaveFailed)?;
+            let parent = fs::open_root(directory, true).map_err(|_| FileError::UnknownTask)?;
+            let max_name = super::native_name_limit(&parent).map_err(storage_error)?;
+            let root = fs::open_staging(&parent, name).map_err(|_| FileError::UnknownTask)?;
+            if file_identity(&root).map_err(storage_error)? != identity {
+                return Err(FileError::UnknownTask);
+            }
+            Ok::<_, FileError>(Self {
+                staging: Some(Arc::new(Staging {
+                    parent,
+                    root,
+                    name: name.into(),
+                })),
+                destination: directory.join(&checkpoint.identity.offer.name),
+                max_name,
+                entries: Vec::new(),
+                current: None,
+                current_cursor: None,
+                synced: None,
+                publication: super::Publication::Staged,
+                retained: true,
+                pending: if checkpoint.current_offset.is_none() {
+                    manifest.read(checkpoint.next_entry)?
+                } else {
+                    None
+                },
+                manifest: Some(manifest),
+            })
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)??;
         let mut hash = Sha256::new();
         let mut entries = Vec::new();
         let mut bytes = 0u64;
-        let manifest = sink.manifest.as_ref().expect("retained tree manifest");
+        let manifest = sink
+            .manifest
+            .as_ref()
+            .expect("retained tree manifest")
+            .clone();
+        let mut page = Vec::new().into_iter();
         for index in 1..=checkpoint.entries() {
-            let record = manifest.read(index)?.ok_or(FileError::UnknownTask)?;
+            if page.len() == 0 {
+                page = manifest
+                    .page(index, checkpoint.entries())
+                    .await?
+                    .into_iter();
+            }
+            let record = page.next().ok_or(FileError::UnknownTask)?;
             let entry = record.entry;
             let identity = record.identity.ok_or(FileError::UnknownTask)?;
             if entry.id != index || entry.parent >= index {
@@ -515,18 +559,30 @@ impl TreeSink {
                 kind: entry.kind.clone(),
                 identity,
             };
-            let parent = sink.directory(entry.parent)?;
-            let owned = created.open_owned(&parent)?;
+            let (restored, created, owned, parent) = tokio::task::spawn_blocking(move || {
+                let parent = sink.directory(created.parent)?;
+                let owned = created.open_owned(&parent)?;
+                Ok::<_, FileError>((sink, created, owned, parent))
+            })
+            .await
+            .map_err(|_| FileError::SaveFailed)??;
+            sink = restored;
             let current = checkpoint
                 .current_offset
                 .filter(|_| index == checkpoint.entries());
             match (&entry.kind, current) {
                 (TreeKind::File { size, .. }, Some(offset)) if offset <= *size => {
-                    let file = fs::open_partial(&parent, &entry.name)
-                        .map_err(|_| FileError::UnknownTask)?;
-                    if file_identity(&file).map_err(storage_error)? != identity {
-                        return Err(FileError::UnknownTask);
-                    }
+                    let name = entry.name.clone();
+                    let file = tokio::task::spawn_blocking(move || {
+                        let file =
+                            fs::open_partial(&parent, &name).map_err(|_| FileError::UnknownTask)?;
+                        if file_identity(&file).map_err(storage_error)? != identity {
+                            return Err(FileError::UnknownTask);
+                        }
+                        Ok::<_, FileError>(file)
+                    })
+                    .await
+                    .map_err(|_| FileError::SaveFailed)??;
                     let recovered =
                         reopen_prefix(File::from_std(file), offset, &checkpoint.prefix).await?;
                     sink.current = Some(recovered.0);
@@ -563,7 +619,7 @@ impl TreeSink {
         path: &Path,
         identity: FileIdentity,
         checkpoint: &ReceiveCheckpoint,
-        read_entry: impl Fn(u64) -> Result<Option<journal::ManifestEntry>, FileError>,
+        mut read_entry: impl FnMut(u64) -> Result<Option<journal::ManifestEntry>, FileError>,
     ) -> Result<(), FileError> {
         let directory = path.parent().ok_or(FileError::SaveFailed)?;
         let name = path
@@ -586,17 +642,18 @@ impl TreeSink {
             return Ok(()); // The former staging name is occupied by a different object.
         }
         let mut sink = Self {
-            staging: Some(Staging {
+            staging: Some(Arc::new(Staging {
                 parent,
                 root,
                 name: name.into(),
-            }),
+            })),
             destination: directory.join(&checkpoint.identity.offer.name),
             max_name: 0,
             entries: Vec::new(),
             current: None,
             current_cursor: None,
-            saved: false,
+            synced: None,
+            publication: super::Publication::Staged,
             retained: true,
             manifest: None,
             pending: None,
@@ -662,8 +719,18 @@ impl TreeSink {
         &mut self,
         offset: u64,
     ) -> Result<journal::Location, FileError> {
-        let stage = self.staging.as_ref().ok_or(FileError::UnknownTask)?;
-        stage.check_name(&stage.name)?;
+        let stage = self.staging.clone().ok_or(FileError::UnknownTask)?;
+        let first = !self.retained;
+        let identity = tokio::task::spawn_blocking(move || {
+            stage.check_name(&stage.name)?;
+            if first {
+                #[cfg(not(windows))]
+                stage.parent.sync_all().map_err(storage_error)?;
+            }
+            file_identity(&stage.root).map_err(storage_error)
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)??;
         if let Some(file) = &mut self.current {
             file.flush().await.map_err(storage_error)?;
             let length = file.metadata().await.map_err(storage_error)?.len();
@@ -673,20 +740,15 @@ impl TreeSink {
             if length > offset {
                 file.set_len(offset).await.map_err(storage_error)?;
             }
-            file.sync_all().await.map_err(storage_error)?;
-        }
-        #[cfg(not(windows))]
-        {
-            if !self.retained {
-                stage.parent.sync_all().map_err(storage_error)?;
-            }
-            if let Some(entry) = self.entries.last() {
-                self.directory(entry.parent)?
-                    .sync_all()
-                    .map_err(storage_error)?;
+            if self.synced != Some(offset) || length != offset {
+                file.sync_all().await.map_err(storage_error)?;
+                self.synced = Some(offset);
             }
         }
-        self.location()
+        Ok(journal::Location::Tree {
+            path: journal::StoredPath(self.partial_path().ok_or(FileError::UnknownTask)?),
+            identity,
+        })
     }
 
     pub fn location(&self) -> Result<journal::Location, FileError> {
@@ -700,7 +762,7 @@ impl TreeSink {
     pub fn retain(&mut self) {
         self.retained = true;
     }
-    fn directory(&self, mut id: u64) -> Result<StdFile, FileError> {
+    fn directory_chain(&self, mut id: u64) -> Result<Vec<&CreatedEntry>, FileError> {
         let mut path = Vec::new();
         while id != 0 {
             let item = self
@@ -711,6 +773,10 @@ impl TreeSink {
             path.push(item);
             id = item.parent;
         }
+        Ok(path)
+    }
+
+    fn directory(&self, id: u64) -> Result<StdFile, FileError> {
         let mut dir = self
             .staging
             .as_ref()
@@ -718,12 +784,33 @@ impl TreeSink {
             .root
             .try_clone()
             .map_err(storage_error)?;
-        for entry in path.into_iter().rev() {
+        for entry in self.directory_chain(id)?.into_iter().rev() {
             dir = entry.open_owned(&dir)?;
         }
         Ok(dir)
     }
-    fn cleanup(&mut self) -> Result<(), FileError> {
+
+    async fn checked_stage(&self) -> Result<Arc<Staging>, FileError> {
+        let stage = self.staging.clone().ok_or(FileError::UnknownTask)?;
+        tokio::task::spawn_blocking(move || {
+            stage.check_name(&stage.name)?;
+            Ok(stage)
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)?
+    }
+
+    pub(super) async fn close_current(&mut self) {
+        if let Some(file) = self.current.take() {
+            self.current_cursor = None;
+            drop(file.into_std().await)
+        }
+    }
+
+    pub(super) fn cleanup(&mut self) -> Result<(), FileError> {
+        if self.publication != super::Publication::Staged {
+            return Err(FileError::SaveFailed);
+        }
         let Some(stage) = &self.staging else {
             return Ok(());
         };
@@ -751,6 +838,7 @@ impl TreeSink {
         &mut self,
         mut before: impl FnMut(&Path) -> Result<(), FileError>,
     ) -> Result<String, FileError> {
+        let location = self.location()?;
         let original = self
             .destination
             .file_name()
@@ -768,7 +856,9 @@ impl TreeSink {
             .map_err(|_| FileError::SaveFailed)?;
         let mut published = None;
         for candidate in
-            file_transfer::saved_names(&original, self.max_name, super::NATIVE_NAME_UNITS)
+            super::publication_names(&original, self.max_name, super::NATIVE_NAME_UNITS, || {
+                stage.parent.try_clone()
+            })
         {
             fs::component(&candidate).map_err(|_| FileError::InvalidFile)?;
             let destination = parent_dir.join(&candidate);
@@ -780,6 +870,7 @@ impl TreeSink {
             before(&destination)?;
             match fs::publish(&stage.parent, &stage.root, &stage.name, &candidate) {
                 Ok(()) => {
+                    self.publication = super::Publication::Unconfirmed;
                     #[cfg(feature = "nat-lab-test-hooks")]
                     journal::commit_fence("published", &candidate);
                     published = Some((candidate, destination));
@@ -798,12 +889,11 @@ impl TreeSink {
         }
         let (name, destination) = published.ok_or(FileError::SaveFailed)?;
         stage.check_name(&name).map_err(|_| FileError::SaveFailed)?;
-        #[cfg(not(windows))]
-        stage.parent.sync_all().map_err(storage_error)?;
+        journal::confirm_publication(&location, &destination, 0)?;
         self.destination = destination;
         self.staging = None;
         self.entries = Vec::new();
-        self.saved = true;
+        self.publication = super::Publication::Durable;
         Ok(name)
     }
 }
@@ -868,6 +958,9 @@ impl FileSink for TreeSink {
         });
         if let Some(manifest) = &self.manifest {
             manifest.write(entry, Some(identity))?;
+            // Directory contents change at creation, not on every data fence.
+            #[cfg(not(windows))]
+            parent.sync_all().map_err(storage_error)?;
         }
         if !directory {
             self.current = Some(File::from_std(opened));
@@ -884,6 +977,7 @@ impl FileSink for TreeSink {
                     .await
                     .map_err(storage_error)?;
             }
+            self.synced = None;
             if let Err(error) = file.write_all(&bytes).await {
                 self.current_cursor = None;
                 return Err(storage_error(error));
@@ -896,8 +990,11 @@ impl FileSink for TreeSink {
         Box::pin(async move {
             if let Some(file) = self.current.as_mut() {
                 file.flush().await.map_err(storage_error)?;
-                file.sync_all().await.map_err(storage_error)?;
+                if self.synced.is_none() {
+                    file.sync_all().await.map_err(storage_error)?;
+                }
             }
+            self.synced = None;
             self.current.take();
             self.current_cursor = None;
             Ok(())
@@ -905,8 +1002,7 @@ impl FileSink for TreeSink {
     }
     fn checkpoint(&mut self, offset: u64) -> FileFuture<'_, ()> {
         Box::pin(async move {
-            let stage = self.staging.as_ref().ok_or(FileError::UnknownTask)?;
-            stage.check_name(&stage.name)?;
+            self.checked_stage().await?;
             if let Some(file) = &mut self.current {
                 file.flush().await.map_err(storage_error)?;
                 if file.metadata().await.map_err(storage_error)?.len() != offset {
@@ -918,10 +1014,24 @@ impl FileSink for TreeSink {
     }
     fn resume<'a>(&'a mut self, offset: u64, prefix: &'a str) -> FileFuture<'a, ()> {
         Box::pin(async move {
-            let stage = self.staging.as_ref().ok_or(FileError::UnknownTask)?;
-            stage.check_name(&stage.name)?;
+            let stage = self.checked_stage().await?;
             for (index, entry) in self.entries.iter().enumerate() {
-                let file = entry.open_owned(&self.directory(entry.parent)?)?;
+                let chain: Vec<_> = self
+                    .directory_chain(entry.parent)?
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let root = stage.clone();
+                let leaf = entry.clone();
+                let file = tokio::task::spawn_blocking(move || {
+                    let mut parent = root.root.try_clone().map_err(storage_error)?;
+                    for child in chain.into_iter().rev() {
+                        parent = child.open_owned(&parent)?;
+                    }
+                    leaf.open_owned(&parent)
+                })
+                .await
+                .map_err(|_| FileError::SaveFailed)??;
                 if let TreeKind::File { size, sha256 } = &entry.kind {
                     let current = self.current.is_some() && index + 1 == self.entries.len();
                     let (length, digest) = if current {
@@ -939,7 +1049,7 @@ impl FileSink for TreeSink {
         Box::pin(async move { self.publish(|_| Ok(())) })
     }
     fn local_path(&self) -> Option<&Path> {
-        self.saved.then_some(&self.destination)
+        (self.publication == super::Publication::Durable).then_some(&self.destination)
     }
     fn partial_path(&self) -> Option<PathBuf> {
         self.staging
@@ -948,10 +1058,7 @@ impl FileSink for TreeSink {
     }
     fn discard(&mut self) -> FileFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(file) = self.current.take() {
-                self.current_cursor = None;
-                drop(file.into_std().await)
-            }
+            self.close_current().await;
             self.cleanup()
         })
     }

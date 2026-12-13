@@ -32,12 +32,50 @@ impl Datagrams<'_> {
 
     /// Enqueue a retractable normal-priority datagram without evicting older frames.
     pub fn send_normal(&mut self, data: Bytes, tag: u64) -> Result<(), SendDatagramError> {
-        self.send_inner(data, false, Some(tag))
+        self.send_inner(data, false, Some((tag, usize::MAX)))
+    }
+
+    /// As send_normal, with an additional frame ceiling for a paced writer.
+    /// Full queues return the original Bytes and arm DatagramsUnblocked.
+    pub fn send_normal_bounded(
+        &mut self,
+        data: Bytes,
+        tag: u64,
+        max_pending: core::num::NonZeroUsize,
+    ) -> Result<(), SendDatagramError> {
+        self.send_inner(data, false, Some((tag, max_pending.get())))
+    }
+
+    /// FIFO head tag, live frames, charged bytes and cumulative packetized
+    /// normal payload bytes (wrapping). Only the head is a retirement fence:
+    /// retire the strictly earlier prefix in admission order, not numeric order.
+    pub fn normal_backlog(&self) -> (Option<u64>, usize, usize, u64) {
+        let state = &self.conn.datagrams;
+        (
+            state.normal.front().map(|(tag, _)| *tag),
+            state.normal.len(),
+            state.normal_bytes,
+            state.normal_packetized,
+        )
     }
 
     /// Remove matching normal datagrams that have not yet been packetized.
     pub fn purge_datagrams_by_tag(&mut self, tag: u64) -> usize {
-        let n = self.conn.datagrams.purge_normal(|queued, _| queued == tag);
+        self.purge_datagrams_by_tags(&[tag])
+    }
+
+    /// Retract all fragments of selected tags in one pass, leaving high traffic alone.
+    pub fn purge_datagrams_by_tags(&mut self, tags: &[u64]) -> usize {
+        if tags.is_empty() || self.conn.datagrams.normal.is_empty() {
+            return 0;
+        }
+        let state = &mut self.conn.datagrams;
+        let n = if let [tag] = tags {
+            state.purge_normal(|queued, _| queued == *tag)
+        } else {
+            let selected: crate::FxHashSet<_> = tags.iter().copied().collect();
+            state.purge_normal(|queued, _| selected.contains(&queued))
+        };
         if n != 0 && core::mem::take(&mut self.conn.datagrams.send_blocked) {
             self.conn.events.push_back(super::Event::DatagramsUnblocked);
         }
@@ -48,19 +86,24 @@ impl Datagrams<'_> {
         &mut self,
         data: Bytes,
         drop: bool,
-        tag: Option<u64>,
+        tag: Option<(u64, usize)>,
     ) -> Result<(), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
         let max = self
-            .max_size()
+            .conn
+            .reconcile_datagram_budget()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
         if data.len() > Ord::min(max, send_buffer_size) {
             return Err(SendDatagramError::TooLarge);
         }
-        if let Some(tag) = tag {
+        if let Some((tag, max_pending)) = tag {
+            if self.conn.datagrams.normal.len() >= max_pending {
+                self.conn.datagrams.send_blocked = true;
+                return Err(SendDatagramError::Blocked(data));
+            }
             return self
                 .conn
                 .datagrams
@@ -109,7 +152,8 @@ impl Datagrams<'_> {
             return Err(SendDatagramError::Disabled);
         }
         let max = self
-            .max_size()
+            .conn
+            .reconcile_datagram_budget()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
         if datagrams
@@ -156,19 +200,7 @@ impl Datagrams<'_> {
     /// When multipath is enabled, this is calculated using the smallest MTU across all
     /// available paths.
     pub fn max_size(&self) -> Option<usize> {
-        // We use the conservative overhead bound for any packet number, reducing the budget by at
-        // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
-        // datagrams to suffer avoidable packet loss.
-        let max_size = self.conn.current_mtu() as usize
-            - self.conn.predict_1rtt_overhead_no_pn()
-            - Datagram::SIZE_BOUND;
-        let limit = self
-            .conn
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
-        Some(limit.min(max_size as u64) as usize)
+        self.conn.datagram_payload_budget()
     }
 
     /// Receive an unreliable, unordered datagram
@@ -195,9 +227,39 @@ impl Datagrams<'_> {
         self.conn
             .config
             .datagram_send_buffer_size
-            .saturating_sub(self.conn.datagrams.outgoing.payload_bytes)
+            .saturating_sub(self.conn.datagrams.outgoing.memory_used())
             .saturating_sub(self.conn.datagrams.normal_bytes)
             .saturating_sub(size_of::<Datagram>())
+    }
+}
+
+impl Connection {
+    fn datagram_payload_budget(&self) -> Option<usize> {
+        // We use the conservative overhead bound for any packet number, reducing the budget by at
+        // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
+        // datagrams to suffer avoidable packet loss.
+        let max_size =
+            self.current_mtu() as usize - self.predict_1rtt_overhead_no_pn() - Datagram::SIZE_BOUND;
+        let limit = self
+            .peer_params
+            .max_datagram_frame_size?
+            .into_inner()
+            .saturating_sub(Datagram::SIZE_BOUND as u64);
+        Some(limit.min(max_size as u64) as usize)
+    }
+
+    // Path membership, CID overhead and the peer limit can all change without
+    // loss detection. Scan only on a decrease, never against a packet's tail.
+    pub(super) fn reconcile_datagram_budget(&mut self) -> Option<usize> {
+        let budget = self.datagram_payload_budget()?;
+        let previous = core::mem::replace(&mut self.datagrams.payload_budget, budget);
+        if budget < previous
+            && self.datagrams.drop_oversized(budget)
+            && core::mem::take(&mut self.datagrams.send_blocked)
+        {
+            self.events.push_back(super::Event::DatagramsUnblocked);
+        }
+        Some(budget)
     }
 }
 
@@ -207,6 +269,8 @@ pub(super) struct DatagramState {
     pub(super) outgoing: DatagramBuffer,
     normal: VecDeque<(u64, Datagram)>,
     normal_bytes: usize,
+    normal_packetized: u64,
+    payload_budget: usize,
     high_burst: u8,
     pub(super) send_blocked: bool,
 }
@@ -298,7 +362,9 @@ impl DatagramState {
         }
         if self.normal_turn() {
             self.high_burst = 0;
-            self.pop_normal()
+            let frame = self.pop_normal()?;
+            self.normal_packetized = self.normal_packetized.wrapping_add(frame.data.len() as u64);
+            Some(frame)
         } else {
             self.high_burst = if self.normal.is_empty() {
                 0
@@ -337,10 +403,10 @@ impl DatagramState {
     ///
     /// Used to ensure that reductions in MTU don't get us stuck in a state where we have a datagram
     /// queued but can't send it.
-    pub(super) fn drop_oversized(&mut self, max_payload: usize) -> bool {
-        let mut dropped_any = self.purge_normal(|_, d| d.data.len() >= max_payload) != 0;
+    fn drop_oversized(&mut self, max_payload: usize) -> bool {
+        let mut dropped_any = self.purge_normal(|_, d| d.data.len() > max_payload) != 0;
         self.outgoing.queue.retain(|datagram| {
-            let result = datagram.data.len() < max_payload;
+            let result = datagram.data.len() <= max_payload;
             if !result {
                 trace!(
                     "dropping {} byte datagram violating {} byte limit",
@@ -433,6 +499,137 @@ impl DatagramBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn smaller_path_and_black_hole_reconcile_both_turns_before_packetization() {
+        use crate::{
+            ConnectionId, Event, INITIAL_MTU, PathAbandonReason, PathId, cid_queue::CidQueue,
+            connection::mtud::MtuDiscovery,
+        };
+        use alloc::{sync::Arc, vec};
+
+        for replacement in [true, false] {
+            for normal_first in [true, false] {
+                let (now, mut conn) = crate::tests::established_test_connection();
+                let original = PathId::ZERO;
+                conn.path_data_mut(original).mtud =
+                    MtuDiscovery::disabled(INITIAL_MTU, INITIAL_MTU);
+                let limit = conn.datagrams().max_size().unwrap();
+                conn.path_data_mut(original).mtud = MtuDiscovery::disabled(1450, INITIAL_MTU);
+                let old = conn.datagrams().max_size().unwrap();
+                assert!(old > limit + 1);
+
+                let lengths = [old, 2, limit + 1, limit - 1, limit];
+                let normal_cost =
+                    lengths.iter().sum::<usize>() + lengths.len() * size_of::<(u64, Datagram)>();
+                Arc::make_mut(&mut conn.config).datagram_send_buffer_size(normal_cost * 2);
+                for len in lengths {
+                    conn.datagrams()
+                        .send_normal(Bytes::from(vec![1; len]), 7)
+                        .unwrap();
+                    conn.datagrams()
+                        .send(Bytes::from(vec![2; len]), false)
+                        .unwrap();
+                }
+                assert!(matches!(
+                    conn.datagrams().send_normal(Bytes::new(), 8),
+                    Err(SendDatagramError::Blocked(_))
+                ));
+                conn.datagrams.high_burst = if normal_first { 8 } else { 0 };
+
+                let path = if replacement {
+                    let path = PathId::from(1u32);
+                    // A distinct path ID on the validated tuple starts with
+                    // fresh MTU state. Keep CID overhead identical.
+                    let addr = conn.path_data(original).network_path;
+                    let len = conn.remote_cids[&original].active().len();
+                    conn.remote_cids
+                        .insert(path, CidQueue::new(ConnectionId::new(&vec![42; len])));
+                    conn.create_path(path, addr, now, None);
+                    conn.abandon_path(now, original, PathAbandonReason::UnusableAfterNetworkChange);
+                    path
+                } else {
+                    let mtud = &mut conn.path_data_mut(original).mtud;
+                    for pn in [1, 3, 5, 7] {
+                        mtud.on_non_probe_lost(pn, 1450);
+                    }
+                    assert!(mtud.black_hole_detected(now));
+                    original
+                };
+
+                assert_eq!(conn.datagrams().max_size(), Some(limit));
+                let availability = conn.scheduling_availability();
+                let scheduling = conn.scheduling_info(path, availability);
+                assert!(scheduling.may_send_data);
+                for _ in 0..2 {
+                    assert!(conn.can_send_1rtt(path, 64, &scheduling).other);
+                }
+                assert_eq!(
+                    conn.events
+                        .iter()
+                        .filter(|e| matches!(e, Event::DatagramsUnblocked))
+                        .count(),
+                    1
+                );
+                let retained = 2 * (2 * limit + 1)
+                    + 3 * (size_of::<Datagram>() + size_of::<(u64, Datagram)>());
+                assert_eq!(
+                    conn.datagrams().send_buffer_space(),
+                    normal_cost * 2 - retained - size_of::<Datagram>()
+                );
+                let state = &mut conn.datagrams;
+                assert!(!state.send_blocked);
+                assert_eq!(state.outgoing.payload_bytes, 2 * limit + 1);
+                assert_eq!(
+                    state.normal_bytes,
+                    2 * limit + 1 + 3 * size_of::<(u64, Datagram)>()
+                );
+                let mut lanes = [vec![], vec![]];
+                assert_eq!(state.normal_turn(), normal_first);
+                while let Some(frame) = state.next_frame() {
+                    let space = frame.size(true);
+                    assert!(state.take_frame(space - 1).is_none());
+                    let data = state.take_frame(space).unwrap().data;
+                    lanes[usize::from(data[0] - 1)].push(data.len());
+                }
+                for lane in lanes {
+                    assert_eq!(lane, [2, limit - 1, limit]);
+                }
+                assert_eq!((state.normal_bytes, state.outgoing.payload_bytes), (0, 0));
+            }
+        }
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn bounded_fifo_tracks_partial_groups_and_bulk_recall() {
+        let (_, mut conn) = crate::tests::established_test_connection();
+        let data = Bytes::from_static(b"vn");
+        for tag in [7, 7, 9, 6, 6] {
+            conn.datagrams().send_normal(data.clone(), tag).unwrap();
+        }
+        conn.datagrams()
+            .send(Bytes::from_static(b"di"), false)
+            .unwrap();
+        let limit = core::num::NonZeroUsize::new(5).unwrap();
+        assert_eq!(
+            conn.datagrams()
+                .send_normal_bounded(data.clone(), 10, limit),
+            Err(SendDatagramError::Blocked(data.clone()))
+        );
+        assert_eq!(conn.datagrams().purge_datagrams_by_tags(&[1, 2]), 0);
+        assert!(conn.datagrams.send_blocked);
+        assert_eq!(conn.datagrams().purge_datagrams_by_tags(&[9, 6, 9]), 3);
+        assert!(!conn.datagrams.send_blocked);
+        assert_eq!(conn.datagrams.take_frame(64).unwrap().data.as_ref(), b"di");
+        let cost = data.len() + size_of::<(u64, Datagram)>();
+        assert_eq!(conn.datagrams().normal_backlog(), (Some(7), 2, cost * 2, 0));
+        assert_eq!(conn.datagrams.take_frame(64).unwrap().data, data);
+        assert_eq!(conn.datagrams().normal_backlog(), (Some(7), 1, cost, 2));
+        assert_eq!(conn.datagrams.take_frame(64).unwrap().data, data);
+        assert_eq!(conn.datagrams().normal_backlog(), (None, 0, 0, 4));
+    }
 
     #[test]
     fn vn_backlog_reserves_admission_and_gets_a_turn_after_eight_high_frames() {

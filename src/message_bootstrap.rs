@@ -195,16 +195,21 @@ pub(crate) async fn prepare_relay_control(
                 started_utc_ms,
             )
         };
+        use futures_util::StreamExt;
+        use n0_watcher::Watcher;
+        let mut paths_changed = connection.path_events();
+        let mut authorization = gate.path_qualification(connection).map(|p| p.updates());
+        let mut opened = false;
         let mut samples = [1, 2, 4, 6].into_iter().peekable();
         loop {
             check()?;
-            if connection.side().is_client() {
+            if connection.side().is_client() && !opened && fresh.is_none() {
                 if fresh.is_none() && opening.is_none() {
                     opening =
                         Some(log.phase("path-open", serde_json::json!({"routeKind":"relay"})));
                 }
                 match connection.open_control_relay_path(remote.clone()).await {
-                    Ok(()) => {}
+                    Ok(()) => opened = true,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) => return Err(error),
                 }
@@ -268,7 +273,29 @@ pub(crate) async fn prepare_relay_control(
                     "relay data validation timed out",
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            let sample_at = samples
+                .peek()
+                .map_or(deadline, |s| started + Duration::from_secs(*s));
+            tokio::select! {
+                _ = tokio::time::sleep_until(sample_at.min(deadline)) => {}
+                _ = connection.closed() => return Err(io::ErrorKind::NotConnected.into()),
+                event = paths_changed.next() => {
+                    if event.is_none() {
+                        return Err(io::ErrorKind::NotConnected.into());
+                    }
+                }
+                _ = async {
+                    if let Some(updates) = &mut authorization {
+                        let _ = updates.updated().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                result = async { fresh.as_ref().unwrap().1.wait_acknowledged().await },
+                    if fresh.is_some() => result.map_err(io::Error::other)?,
+                _ = tokio::time::sleep(Duration::from_millis(40)),
+                    if connection.side().is_client() && !opened && fresh.is_none() => {}
+            }
         }
     }
     .await;

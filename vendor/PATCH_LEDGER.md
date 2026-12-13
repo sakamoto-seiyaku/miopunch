@@ -91,6 +91,8 @@
   - **R9-W7**：`noq/src/miocube_ext.rs` 按连接分配进程内观测代次，防止策略记忆随 `stable_id` 地址复用而串代。仅供观测，不参与发包许可或 ACK 调度。回归：`observation_generation_follows_the_connection_not_the_handle`、`pending_binding_rechecks_permission_before_retry`。
   - **守护测试**：`noq --lib`（`src/tests.rs` 的 `stream_affinity_wakes_connection_driver`、`stream_affinity_pins_stream_to_path`）。
 
+- **M1-06 · 成员流准入**：iroh 的 `member_fusion/stream.rs`、`connection_miocube.rs` 经 noq `miocube_ext.rs`、`connection.rs` 在 noq-proto `streams/mod.rs` 原子分配双向流。普通流留两席、维护流留配对末席；仅两席且本端无存活双向流时允许首项业务，不扩大发布窗口。`member_fusion.rs` 分队交付。回归：`bidi_control_reserve_preserves_zero_and_dynamic_application_capacity`、`maintenance_and_pairing_progress_with_ordinary_admission_saturated`。
+- **M1-07 · DATAGRAM 换路**：noq-proto `connection/{mod.rs,datagrams.rs}` 在入队、黑洞降级与判断可发前共用含上界的载荷预算。预算收缩时两队只清除超限帧，返还容量并唤醒阻塞写者。回归：`smaller_path_and_black_hole_reconcile_both_turns_before_packetization`。
 - **可撤回的 VN DATAGRAM**：noq-proto 独立维护 High 与带 tag 的 Normal FIFO；Normal 最多占发送预算的一半，两队都有积压时最多连发 8 个 High。noq 和 iroh 透出 `send_normal_datagram_wait` 与 `purge_datagrams_by_tag`；撤回只影响本连接尚未组包的同 tag Normal 帧，同时释放容量并通知等待方。
 
 ### 4. `netwatch` (`0.20.3`)、`portmapper` (`0.20.3`)、`swarm-discovery` (`0.6.6`)
@@ -139,3 +141,75 @@
   address/prefix pairs, excluding its own VPN. State and its default interface
   are derived from the same snapshot. Linux, Windows and macOS retain their
   existing sources. No new dependencies.
+
+## Wave 1 · Lane 2 — transport handoff
+
+Paths below are relative to `vendor/`: **I** = `iroh/src`, **M** = `iroh/src/endpoint/member_fusion`, **A** = `iroh/src/socket/transports/relay/actor.rs`, **R** = `iroh-relay/src`, **S** = `swarm-discovery/src`. Lines refer to the Wave 1 working tree.
+
+| Finding | Status | Implementation, focused test or remaining owner |
+| --- | --- | --- |
+| R2P1-01 | PARTIAL_FOUNDATION_FOR_WAVE2 | `netwatch/src/udp.rs:26,102,271,1708`: Linux sender reuses netlink socket and scratch, verifies sequence and exclusion epoch. Live route/name lookup remains synchronous on Linux/Windows: no authoritative physical pin or safe positive cache. |
+| R2P1-02 | IMPLEMENTED | `netwatch/src/udp.rs:1419,1726`: single read guard, repair outside it, receive failure injected after readiness. |
+| R2P1-04 | IMPLEMENTED | `A:469,594,602,620,1142,1984`: staged FIFO head, 3 s packet age across reconnects, 60 s non-home idle measured from real demand. |
+| R2P1-05 | IMPLEMENTED | `I/socket/mapped_addrs.rs:345,365,402`, `I/socket/remote_map.rs:102,237`, `I/socket/miocube_ext.rs:901,2115`, `I/socket/transports_miocube.rs:552`: exact-generation two-way retirement, no source-less retry of retired mappings. Core MID1 sender implements the callback; map test cycles 10,000 keys. |
+| R3P1-03 | IMPLEMENTED | `R/server/clients.rs:49,65,164,249,340`, `R/server/client.rs:219,471`: weak bidirectional edges span duplicate promotion, unlink on last disconnect, recheck generation before notification. |
+| P1-05 | IMPLEMENTED | `I/socket/remote_map/remote_state/miocube_ext.rs:8,19,1251`: keep scoring; skip healthy member PING only with current ACK and exact return evidence. Idle window capped by heartbeat; active interval unchanged. |
+| P1-06 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/socket.rs:786`, `I/net_report.rs:304`, `I/net_report_qad.rs:26,137,224`: periodic explicit maps stagger extra stations 100 ms and stop per family after two fresh independent successes. Cold resampling retained: unchanged observer values lack a new observation timestamp; no HTTPS substitution. |
+| P1-12 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/connection.rs:1088,1113,1776`: atomic head and bulk recall; scheduler must trim its ledger under the revocation fence. |
+| P1-13 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/connection.rs:1088,1097,1776`: owned immediate try and concrete pressure wait. Wave 2 owns writer cancellation, burst and desktop payload transfer. |
+| P1-15 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/socket/transports_miocube.rs:78,275`, `I/socket/transports.rs:1377`: minimum over eligible senders, rechecked on submit. TCP must advertise its batch limit and enforce byte credit and write-time exclusions. |
+| P1-20 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/restricted.rs:1799`, `M/direct.rs:736,1425`, `M/session.rs:1144,1179,1378`, `M/udp/execute.rs:479`: await exact Noq proofs, path changes and original grace. Unstarted probes and stalled-session checks still have timer fallbacks; TCP readiness is external. |
+| P1-23 | IMPLEMENTED | `M/udp.rs:610,673,790,989,1442`, `I/socket/network.rs:138`: pace before resolving and after reservation, wake on binding loss, reject unneeded responder work; plan-only bypass retained. |
+| P2-07 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/connection.rs:1108,1113,1776`: live backlog and multi-tag purge; scheduler owns fragment-group retirement. |
+| R2P1-11 | PARTIAL_FOUNDATION_FOR_WAVE2 | `S/sender.rs:41,49,319`, `S/updater.rs:33`, `S/guardian.rs:83,150`, `S/lib.rs:431`: pinned timers, 4 fast rounds then 2τ plus jitter for quiet interactive swarms; below legacy 3τ expiry. Link changes refresh; lookup owner must call refresh on demand. |
+| R2P1-13 | IMPLEMENTED | `I/socket/transports/relay.rs:118,547,670`, `I/socket/transports.rs:1089`, `A:864`, `R/protos/relay.rs:486,1014`, `R/client/conn.rs:161`: one prefix-ready frame after credit; unique receive payloads move to Noq, shared payloads use scratch. |
+| R3P1-04 | NO_CHANGE_NEEDED | `p2panda-sync/src/protocols/log_sync.rs:97` is per-page and cannot attest durable application. REPL negotiation, anchor, digest, applied frontier, legacy fallback and final settlement belong in core replica_snapshot and the native caller. |
+| R3P1-06 | IMPLEMENTED | `A:87,724,1009,2010`, `R/server/client.rs:359,374,456`: alternating client I/O, eight-frame batches, rotating server read/packet/control. Reverse latency under load remains unmeasured. |
+| R3P1-07 | IMPLEMENTED | `A:111,469,2023,2792`: reset only after established uptime ≥15 s; attachment check interrupts backoff without clearing streak. |
+| R3P1-08 | IMPLEMENTED | `netwatch/src/netmon/actor.rs:61,97,186`: 250 ms quiet deadline, 1 s batch cap, immediate explicit refresh. |
+| R3P2-02 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/connection.rs:1097,1108,1776`: per-admission frame ceiling and drain counters. Scheduler must provide flow fairness, aggregate credit and latency/goodput validation. |
+| R3P2-03 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/member_fusion.rs:1625,1630`, `M/activity.rs:189,206,220`, `M/session.rs:1378`: 5 s renewable finite-standby lease; VN owner must record authorized data only and clear on withdrawal. |
+| P1-25 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/endpoint/member_fusion.rs:245`, `I/endpoint/restricted.rs:185,315`, `M/udp.rs:754,1409,1425`: watch binding and effective authority, check again at completion. Existing providers keep 10 ms fallback until they cover both membership and observer permissions. |
+| P1-26 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/socket/remote_map/remote_state.rs:1397`, `I/socket/remote_map/remote_state/connection_routing.rs:197`, `I/socket/remote_map/remote_state/miocube_ext.rs:2838`, `I/endpoint/connection.rs:1735`: cached observation identity and close callback. Core selector owns sharding, close removal and missed-close sweep. |
+| P1-30 | PARTIAL_FOUNDATION_FOR_WAVE2 | `M/udp.rs:226,238,1457`: weak slots retain live mutual exclusion; contact expiry belongs to src/resources.rs. |
+| R2P1-18 | PARTIAL_FOUNDATION_FOR_WAVE2 | `I/socket.rs:986`, `I/socket/transports.rs:261,1346`, `I/socket/transports/custom.rs:38`: endpoint supplies monitor before bind. TCP must retain both watchers and use the initial snapshot. |
+| R2P1-19 | DEFERRED_WITH_REASON | `p2panda-net/src/codec.rs:67,99` is outside Lane 2's whitelist. The codec and ControlExchange adapter must agree on payload-only framing. |
+| R2P1-20 | IMPLEMENTED | `portmapper/src/lib.rs:229,496,747,759,932,943`, `I/portmapper.rs:80`, `I/socket.rs:765`: jittered acquisition backoff capped at 240 s, per-service protocol and source/gateway/port reset, off-worker gateway snapshot; renewal bypasses cooldown. |
+| R3P1-09 | IMPLEMENTED | `M/activity.rs:20,175,395,467`, `M/session.rs:1378`: stable weak enrollment, constant-time enrolled check completion, unlink on activation/end and pressure-only pruning. |
+
+### Lane 2 public API additions
+
+```rust
+// iroh::endpoint::Connection<T: ConnectionState>
+pub fn try_send_datagram_non_evicting(&self, data: Bytes, normal: Option<(u64, std::num::NonZeroUsize)>) -> Result<(Option<Bytes>, Option<u64>), SendDatagramError>
+pub fn send_normal_datagram_wait_bounded(&self, data: Bytes, tag: u64, max_pending: std::num::NonZeroUsize) -> SendDatagram<'_>
+pub fn normal_datagram_backlog(&self) -> (Option<u64>, usize, usize, u64)
+pub fn purge_datagrams_by_tags(&self, tags: &[u64]) -> usize
+
+// Native iroh::endpoint::MemberConnection
+pub fn record_vn_activity(&self)
+pub fn clear_vn_activity(&self)
+// Native MemberFusionAdmission; default None, watch = tokio::sync::watch
+fn udp_authorization_revision(&self, _connection: &Connection) -> Option<watch::Receiver<u64>>
+
+// iroh::endpoint::transports::{CustomTransport, CustomSender, ConnectionPathSelector}, respectively
+fn bind_with_network_monitor(&self, config: &crate::endpoint::PortmapperConfig, policy: &crate::endpoint::RelayResourcePolicy, _monitor: &netwatch::netmon::Monitor) -> io::Result<Box<dyn CustomEndpoint>>
+fn mapping_created(&self, _addr: &CustomAddr, _retire: Box<dyn FnOnce() + Send + Sync>)
+fn connection_closed(&self, _observation_generation: usize)
+
+// iroh_relay::protos::relay
+pub struct PreparedDatagrams { /* private fields */ }
+pub fn new(dst: EndpointId, ecn: Option<noq_proto::EcnCodepoint>, segment_size: Option<NonZeroU16>, contents: &[u8]) -> Self
+pub fn datagrams(&self) -> &Datagrams
+// New outbound-only ClientToRelayMsg variant:
+Prepared(PreparedDatagrams)
+
+// portmapper::Client
+pub fn network_changed(&self)
+// swarm_discovery::DropGuard
+pub fn refresh(&self)
+```
+
+- Try with `None` for high or `Some((tag, limit))` for normal. First result field: `None` admitted; `Some(original)` blocked. Second: oldest pending normal tag under the same lock. Poll the Noq wait with `poll_with_oldest` for the corresponding admission watermark. Backlog = head, frames, charged bytes, wrapping packetized payload bytes. Retire only the prefix before the head in admission order; purge returns removed normal frames.
+- Monitor binding defaults to the previous portmapper-aware bind. Subscribe to `interface_state()` and `network_activity()`. Mapping and selector callbacks default to no-op. Only the owning carrier retains retirement until paths and sends drain. Close identity is `QualifiedRound::identity().0`, not `stable_id()`.
+- Verification: `rtk proxy rustfmt --edition 2024 --check` and `rtk git diff --check --` passed for Lane 2. Compilation, unit tests and performance measurements await the shared integration run.

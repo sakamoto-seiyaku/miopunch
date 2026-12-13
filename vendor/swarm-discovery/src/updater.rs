@@ -30,7 +30,7 @@ pub async fn updater(
     loop {
         let msg = tokio::select! {
             biased;
-            _ = &mut gc => {
+            _ = &mut gc, if !peers.is_empty() => {
                 gc.as_mut().reset(tokio::time::Instant::now() + gc_interval);
                 Input::GC
             }
@@ -41,6 +41,9 @@ pub async fn updater(
         };
         match msg {
             Input::Peers(msg) => {
+                if peers.is_empty() {
+                    gc.as_mut().reset(tokio::time::Instant::now() + gc_interval);
+                }
                 for (id, peer) in msg {
                     callback(&id, &peer);
                     if peers.insert(id, peer).is_none() {
@@ -61,6 +64,7 @@ pub async fn updater(
                 let frequency_per_peer = expected_frequency / peers.len() as f32;
                 // take per-peer cadence times three to account for jitter
                 let per_peer_grace_period = Duration::from_secs_f32(3.0 / frequency_per_peer);
+                let previous = peers.len();
                 peers.retain(|peer_id, peer| {
                     let age = now
                         .checked_duration_since(peer.last_seen)
@@ -79,8 +83,10 @@ pub async fn updater(
                     }
                     keep
                 });
-                for sub in &subscribers {
-                    sub.send(peers.len());
+                if peers.len() != previous {
+                    for sub in &subscribers {
+                        sub.send(peers.len());
+                    }
                 }
             }
             Input::SizeSubscription(sub) => {

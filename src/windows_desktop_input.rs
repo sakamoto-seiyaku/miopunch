@@ -12,7 +12,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc::{self, SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
@@ -21,6 +21,10 @@ use std::{
 
 use miocube_windows_media::desktop_switch::{DesktopKind, DesktopSwitchPolicy, InputDesktopBinder};
 
+use windows::Win32::UI::{
+    Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+    WindowsAndMessaging::{EVENT_SYSTEM_DESKTOPSWITCH, WINEVENT_OUTOFCONTEXT},
+};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -152,6 +156,7 @@ struct HookState {
 struct Router {
     enabled: bool,
     last_local_pointer: Option<Point>,
+    edge_candidate: bool,
     last_absolute: Option<(usize, bool, Point)>,
     route: Option<Route>,
     receiving: Option<Route>,
@@ -202,6 +207,7 @@ impl Router {
         self.drag_routed = false;
         self.drag_escaped = false;
         self.last_local_pointer = None;
+        self.edge_candidate = false;
         self.last_absolute = None;
         route
     }
@@ -514,14 +520,14 @@ impl WindowsInput {
         let supervisor_alive = Arc::new(AtomicBool::new(false));
 
         if !policy.allow_secure_desktops {
-            let (ready, started) = sync_channel(1);
+            let (ready, started) = sync_channel(0);
             let state = hook.clone();
             let thread = thread::Builder::new()
                 .name("miocube-desktop-input".into())
                 .spawn(move || {
                     run_hook_generation(state, policy, Some(ready));
                 })?;
-            return match started.recv() {
+            return match started.recv_timeout(Duration::from_secs(2)) {
                 Ok(Ok(())) => Ok(Self {
                     hook,
                     policy,
@@ -531,8 +537,13 @@ impl WindowsInput {
                     thread: Some(thread),
                 }),
                 error => {
-                    let _ = thread.join();
+                    hook.shutdown.store(true, Ordering::Release);
+                    hook.shutdown_event.signal();
+                    if thread.is_finished() {
+                        let _ = thread.join();
+                    }
                     Err(match error {
+                        Err(mpsc::RecvTimeoutError::Timeout) => io::ErrorKind::TimedOut.into(),
                         Ok(Err(error)) => error,
                         _ => io::Error::other("desktop input thread stopped during setup"),
                     })
@@ -979,6 +990,7 @@ struct HookRegistration {
     power: HPOWERNOTIFY,
     session_notifications: bool,
     desktop_poll_timer: bool,
+    desktop_change: HWINEVENTHOOK,
     class_registered: bool,
     class: Vec<u16>,
     _dpi: PhysicalPixels,
@@ -999,6 +1011,7 @@ impl HookRegistration {
             power: 0,
             session_notifications: false,
             desktop_poll_timer: false,
+            desktop_change: HWINEVENTHOOK::default(),
             class_registered: false,
             class: "MioCubeDesktopInput".encode_utf16().chain([0]).collect(),
             _dpi: PhysicalPixels::enter()?,
@@ -1056,17 +1069,63 @@ impl HookRegistration {
             return Err(io::Error::last_os_error());
         }
         if policy.allow_secure_desktops {
-            unsafe {
-                SetTimer(hooks.window, DESKTOP_POLL_TIMER, 250, None);
-            }
+            hooks.desktop_change = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    None,
+                    Some(desktop_changed),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            let fallback = if hooks.desktop_change.is_invalid() {
+                250
+            } else {
+                5000
+            };
+            checked(unsafe { SetTimer(hooks.window, DESKTOP_POLL_TIMER, fallback, None) } != 0)?;
             hooks.desktop_poll_timer = true;
         }
         Ok(hooks)
     }
 }
 
+// Out-of-context delivery runs on the registering message-pump thread.
+// Keep binding and the existing per-dispatch authorization independent.
+unsafe extern "system" fn desktop_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: windows::Win32::Foundation::HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    invalidate_topology();
+    let _ = catch_callback(|| {
+        CALLBACK.with(|slot| {
+            if let Some(state) = slot.get() {
+                let window = state.message_window.load(Ordering::Acquire) as HWND;
+                if !window.is_null() {
+                    unsafe {
+                        PostMessageW(window, WM_TIMER, DESKTOP_POLL_TIMER, 0);
+                    }
+                }
+            }
+        });
+    });
+}
+
 impl Drop for HookRegistration {
     fn drop(&mut self) {
+        invalidate_topology();
+        if !self.desktop_change.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.desktop_change);
+            }
+        }
         if !self.keyboard.is_null() {
             unsafe {
                 UnhookWindowsHookEx(self.keyboard);
@@ -1177,11 +1236,7 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
             {
                 // The OS pointer can reach the seam via relative or absolute
                 // input. Only a later OLE DragEnter identifies a held file.
-                let _ = state.events.push(Capture::Motion {
-                    cursor,
-                    delta: cursor.relative_to(previous),
-                    left_held,
-                });
+                state.local_motion(&mut router, cursor, cursor.relative_to(previous), left_held);
             }
             return false;
         }
@@ -1258,6 +1313,7 @@ impl HookState {
         }
         if press == Press::Button(Button::Left) && !down {
             router.drag_escaped = false;
+            router.edge_candidate = false;
             self.clear_drag_edge();
             if router.drag_routed {
                 router.drag_routed = false;
@@ -1297,11 +1353,33 @@ impl HookState {
         false
     }
 
+    fn local_motion(&self, router: &mut Router, cursor: Point, delta: Point, left_held: bool) {
+        let candidate = {
+            let monitors = self.monitors.lock().unwrap_or_else(|e| e.into_inner());
+            crate::desktop_input::leaving_edge(&monitors, cursor, delta).is_some_and(
+                |(edge, _, _)| {
+                    crate::desktop_input::leaving_edge(&monitors, cursor, edge.outward(2))
+                        .is_some_and(|(actual, _, _)| actual == edge)
+                },
+            )
+        };
+        // A held gesture can jitter within the edge radius before moving
+        // away. Keep forwarding its cancellation samples until button-up.
+        router.edge_candidate = left_held && (candidate || router.edge_candidate);
+        if candidate || router.edge_candidate {
+            let _ = self.events.push(Capture::Motion {
+                cursor,
+                delta,
+                left_held,
+            });
+        }
+    }
+
     fn motion(&self, delta: Point) {
         if delta == Point::default() {
             return;
         }
-        let router = self.router.lock().unwrap_or_else(|e| e.into_inner());
+        let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(route) = router.active() {
             self.send(route, Input::Motion(delta));
         } else if router.enabled
@@ -1312,19 +1390,18 @@ impl HookState {
             && router.remote_holds.is_empty()
             && let Ok(cursor) = cursor()
         {
-            let _ = self.events.push(Capture::Motion {
-                cursor,
-                delta,
-                left_held: !router.local_holds.is_empty(),
-            });
+            let left_held = !router.local_holds.is_empty();
+            self.local_motion(&mut router, cursor, delta, left_held);
         }
     }
 }
 
 fn refresh_displays(state: &HookState) {
-    let Ok(monitors) = monitor_rects() else {
+    let revision = invalidate_topology();
+    let monitors = monitor_rects().unwrap_or_default();
+    if revision != TOPOLOGY_REVISION.load(Ordering::Acquire) {
         return;
-    };
+    }
     let mut snapshot = state.monitors.lock().unwrap_or_else(|e| e.into_inner());
     if snapshot.as_ref() == monitors {
         return;
@@ -1337,6 +1414,7 @@ fn refresh_displays(state: &HookState) {
     }
     router.drag_routed = false;
     router.stop_incoming(End::DisplayChanged);
+    router.edge_candidate = false;
     router.last_local_pointer = None;
     router.last_absolute = None;
     state.clear_drag_edge();
@@ -1454,6 +1532,7 @@ fn raw_window_message(
     {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
+                invalidate_topology();
                 let is_lock = message == WM_WTSSESSION_CHANGE && wparam as u32 == WTS_SESSION_LOCK;
                 let reason = if message == WM_POWERBROADCAST {
                     End::Suspended
@@ -1478,6 +1557,7 @@ fn raw_window_message(
                 router.remote_holds.clear();
                 router.drag_routed = false;
                 router.drag_escaped = false;
+                router.edge_candidate = false;
                 router.last_local_pointer = None;
                 router.last_absolute = None;
                 state.clear_drag_edge();
@@ -1489,6 +1569,14 @@ fn raw_window_message(
         return Some(1);
     }
     if message == WM_INPUT {
+        if !CALLBACK.with(|slot| {
+            slot.get().is_some_and(|state| {
+                let router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+                router.enabled || router.active().is_some()
+            })
+        }) {
+            return None;
+        }
         let mut raw = RAWINPUT::default();
         let mut size = size_of::<RAWINPUT>() as u32;
         let read = unsafe {
@@ -1697,6 +1785,14 @@ fn mouse_buttons_down() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
         .iter()
         .any(|&key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+}
+
+static TOPOLOGY_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn invalidate_topology() -> u64 {
+    TOPOLOGY_REVISION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
 }
 
 pub(crate) fn monitor_rects() -> io::Result<Vec<Rect>> {

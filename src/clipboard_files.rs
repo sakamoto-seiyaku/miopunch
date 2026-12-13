@@ -9,9 +9,9 @@ use crate::{
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 /// Upper bound on directory handles held pinned by one clipboard selection.
@@ -231,7 +231,7 @@ pub(crate) struct ScannedSelection {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PinnedFile {
-    handle: Arc<Mutex<File>>,
+    handle: Arc<File>,
     version: tree_fs::FileVersion,
 }
 
@@ -243,10 +243,10 @@ impl PinnedFile {
     pub fn open_stream(self) -> Result<Self, ClipboardError> {
         #[cfg(windows)]
         let file = {
-            let handle = tree_fs::open_clipboard_reader(&self.handle.lock().unwrap())
+            let handle = tree_fs::open_clipboard_reader(&self.handle)
                 .map_err(|error| source_unavailable("open_stream", self.size(), error))?;
             Self {
-                handle: Arc::new(Mutex::new(handle)),
+                handle: Arc::new(handle),
                 version: self.version,
             }
         };
@@ -257,11 +257,11 @@ impl PinnedFile {
     }
 
     pub fn validate_version(&self) -> Result<(), ClipboardError> {
-        let handle = self.handle.lock().unwrap();
+        let handle = self.handle.as_ref();
         let metadata = handle
             .metadata()
             .map_err(|error| source_unavailable("validate_version", self.size(), error))?;
-        let version = tree_fs::FileVersion::from_handle(&handle, &metadata)
+        let version = tree_fs::FileVersion::from_handle(handle, &metadata)
             .map_err(|error| source_unavailable("validate_version", self.size(), error))?;
         if version != self.version {
             warn_file_failure!(
@@ -276,12 +276,12 @@ impl PinnedFile {
     }
 
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize, ClipboardError> {
-        // Cloned handles can share a cursor; each offset read is one operation.
-        let mut handle = self.handle.lock().unwrap();
-        handle
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| handle.read(buffer))
-            .map_err(|error| source_unavailable("read_at", self.size(), error))
+        // Never depend on a shared cursor, even for interleaved streams.
+        #[cfg(unix)]
+        let result = std::os::unix::fs::FileExt::read_at(&*self.handle, buffer, offset);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::FileExt::seek_read(&*self.handle, buffer, offset);
+        result.map_err(|error| source_unavailable("read_at", self.size(), error))
     }
 }
 
@@ -333,7 +333,7 @@ impl ScannedSelection {
             return Err(ClipboardError::SourceUnavailable);
         }
         Ok(PinnedFile {
-            handle: Arc::new(Mutex::new(handle)),
+            handle: Arc::new(handle),
             version: entry.version,
         })
     }
@@ -353,9 +353,8 @@ pub(crate) fn scan_selection(roots: &SelectionRoots) -> Result<ScannedSelection,
             return Err(ClipboardError::RepresentationTooLarge);
         }
         if let Some(expected_version) = root.file_version {
-            let (handle, meta) =
-                open_relative_file(&root.anchor, std::slice::from_ref(&root.name))
-                    .map_err(|_| ClipboardError::SourceUnavailable)?;
+            let (handle, meta) = open_relative_file(&root.anchor, std::slice::from_ref(&root.name))
+                .map_err(|_| ClipboardError::SourceUnavailable)?;
             let version = tree_fs::FileVersion::from_handle(&handle, &meta)
                 .map_err(|_| ClipboardError::SourceUnavailable)?;
             drop(handle);
@@ -500,6 +499,11 @@ mod tests {
         let mut head = [0; 3];
         assert_eq!(file.read_at(0, &mut head).unwrap(), head.len());
         assert_eq!(&head, b"bef");
+        let mut tail = [0; 3];
+        assert_eq!(file.clone().read_at(3, &mut tail).unwrap(), tail.len());
+        assert_eq!(&tail, b"ore");
+        assert_eq!(file.read_at(1, &mut head).unwrap(), head.len());
+        assert_eq!(&head, b"efo");
 
         #[cfg(windows)]
         {
@@ -579,7 +583,11 @@ mod tests {
         let flat_scanned = scan_selection(&flat_roots).unwrap();
         assert_eq!(flat_scanned.manifest().entries.len(), 120);
         let mut buf = [0u8; 16];
-        let n = flat_scanned.file(119).unwrap().read_at(0, &mut buf).unwrap();
+        let n = flat_scanned
+            .file(119)
+            .unwrap()
+            .read_at(0, &mut buf)
+            .unwrap();
         assert_eq!(&buf[..n], b"payload-119");
 
         // Selections spanning more than MAX_PINNED_ROOT_HANDLES distinct directories

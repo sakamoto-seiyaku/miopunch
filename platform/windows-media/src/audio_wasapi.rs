@@ -137,6 +137,22 @@ pub struct CapturedAudioPacket {
 }
 
 impl CapturedAudioPacket {
+    #[cfg(any(windows, test))]
+    fn fill(&mut self, sample_count: usize, bytes: Option<&[u8]>, capture_us: u64) {
+        self.pcm_f32.clear();
+        self.silent = bytes.is_none();
+        self.capture_us = capture_us;
+        if let Some(bytes) = bytes {
+            self.pcm_f32.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+            );
+        } else {
+            self.pcm_f32.resize(sample_count, 0.0);
+        }
+    }
+
     /// Number of stereo audio frames contained in this packet.
     pub fn frames(&self) -> usize {
         self.pcm_f32.len() / usize::from(AUDIO_CHANNELS)
@@ -1083,7 +1099,10 @@ mod win32 {
         /// Calls `GetBuffer` directly (avoiding any `GetNextPacketSize` vs `GetBuffer`
         /// race) and pairs every non-empty acquisition with an RAII `ReleaseBuffer`
         /// guard so buffer locks can never leak across early returns or panics.
-        fn try_read_packet(&mut self) -> AudioWasapiResult<Option<CapturedAudioPacket>> {
+        fn try_read_packet(
+            &mut self,
+            output: Option<&mut CapturedAudioPacket>,
+        ) -> AudioWasapiResult<bool> {
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut num_frames: u32 = 0;
             let mut flags: u32 = 0;
@@ -1103,36 +1122,24 @@ mod win32 {
             if num_frames == 0 {
                 // `AUDCLNT_S_BUFFER_EMPTY` is a success HRESULT (`>= 0`) with 0 frames;
                 // WASAPI specifies NOT calling `ReleaseBuffer` when no frames were acquired.
-                return Ok(None);
+                return Ok(false);
             }
 
             let guard = CaptureBufferGuard::new(&self.capture_client, num_frames);
-            let sample_count = (num_frames as usize) * usize::from(AUDIO_CHANNELS);
-            let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
-            let pcm_f32 = if silent {
-                // CRITICAL: Never dereference `data_ptr` when `AUDCLNT_BUFFERFLAGS_SILENT`
-                // is set — Windows does not guarantee valid initialized memory.
-                vec![0.0_f32; sample_count]
-            } else {
-                let byte_len = sample_count * size_of::<f32>();
-                // SAFETY: `GetBuffer` returned `num_frames` stereo f32 frames valid
-                // until `ReleaseBuffer(num_frames)` is called. Reading via bytes
-                // avoids any alignment assumption on `data_ptr`.
-                let bytes = unsafe { slice::from_raw_parts(data_ptr, byte_len) };
-                bytes
-                    .chunks_exact(4)
-                    .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                    .collect()
-            };
-
+            if let Some(output) = output {
+                let count = num_frames as usize * usize::from(AUDIO_CHANNELS);
+                let bytes =
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data_ptr.is_null() {
+                        // Silent buffers need not have initialized backing memory.
+                        None
+                    } else {
+                        // SAFETY: Stereo f32 bytes are valid until guard.release().
+                        Some(unsafe { slice::from_raw_parts(data_ptr, count * size_of::<f32>()) })
+                    };
+                output.fill(count, bytes, self.started_at.elapsed().as_micros() as u64);
+            }
             guard.release()?;
-
-            let capture_us = self.started_at.elapsed().as_micros() as u64;
-            Ok(Some(CapturedAudioPacket {
-                pcm_f32,
-                silent,
-                capture_us,
-            }))
+            Ok(true)
         }
 
         /// Waits up to `timeout` for the next captured audio packet.
@@ -1146,17 +1153,30 @@ mod win32 {
             &mut self,
             timeout: Duration,
         ) -> AudioWasapiResult<Option<CapturedAudioPacket>> {
+            let mut packet = CapturedAudioPacket {
+                pcm_f32: Vec::new(),
+                silent: false,
+                capture_us: 0,
+            };
+            Ok(self
+                .capture_next_into(timeout, &mut packet)?
+                .then_some(packet))
+        }
+
+        /// Overwrite a reusable packet on success. A timeout leaves it unchanged.
+        pub fn capture_next_into(
+            &mut self,
+            timeout: Duration,
+            packet: &mut CapturedAudioPacket,
+        ) -> AudioWasapiResult<bool> {
             let deadline = Instant::now() + timeout;
             loop {
-                if let Some(packet) = self.try_read_packet()? {
-                    return Ok(Some(packet));
+                if self.try_read_packet(Some(packet))? {
+                    return Ok(true);
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                if !self.sample_event.wait(remaining)? {
-                    return Ok(None);
+                if remaining.is_zero() || !self.sample_event.wait(remaining)? {
+                    return Ok(false);
                 }
             }
         }
@@ -1166,7 +1186,7 @@ mod win32 {
         /// stale pre-mute packets are not attributed to the muted window.
         pub fn drain_pending(&mut self) -> AudioWasapiResult<usize> {
             let mut drained = 0;
-            while self.try_read_packet()?.is_some() {
+            while self.try_read_packet(None)? {
                 drained += 1;
             }
             Ok(drained)
@@ -1289,28 +1309,41 @@ mod win32 {
         }
     }
 
-    /// Event-driven shared-mode Windows WASAPI audio player (48 kHz stereo f32).
-    ///
-    /// Automatically rebinds to the new default `eRender`/`eConsole` device on
-    /// `IMMNotificationClient::OnDefaultDeviceChanged` or
-    /// `AUDCLNT_E_DEVICE_INVALIDATED`.
-    pub struct WasapiAudioPlayer {
-        render_client: Option<IAudioRenderClient>,
-        audio_client: Option<IAudioClient>,
+    #[test]
+    fn default_device_change_wakes_once_without_an_open_stream() {
+        use windows::Win32::Media::Audio::eCapture;
+
+        let event = Arc::new(OwnedEvent::create(false, false).unwrap());
+        let changed = Arc::new(AtomicBool::new(false));
+        let notifier: IMMNotificationClient = DefaultRenderDeviceNotifier {
+            wake_event: event.clone(),
+            default_changed: changed.clone(),
+        }
+        .into();
+        for (flow, expected) in [(eCapture, false), (eRender, true)] {
+            // SAFETY: Local callback; a null id signifies no default device.
+            unsafe {
+                notifier
+                    .OnDefaultDeviceChanged(flow, eConsole, PCWSTR::null())
+                    .unwrap()
+            };
+            assert_eq!(changed.load(Ordering::Acquire), expected);
+            assert_eq!(event.wait(Duration::ZERO).unwrap(), expected);
+            assert!(!event.wait(Duration::ZERO).unwrap());
+        }
+    }
+
+    struct RenderChanges {
         notification_client: IMMNotificationClient,
         enumerator: IMMDeviceEnumerator,
         render_event: Arc<OwnedEvent>,
         default_changed: Arc<AtomicBool>,
-        buffer_frames: u32,
-        device_id: Option<String>,
-        // Dropped LAST so all COM objects are released before `CoUninitialize`.
+        // Release all interfaces before CoUninitialize.
         _com: ComMtaGuard,
     }
 
-    impl WasapiAudioPlayer {
-        /// Opens an event-driven shared-mode WASAPI render stream on the current
-        /// default `eRender`/`eConsole` output endpoint.
-        pub fn open() -> AudioWasapiResult<Self> {
+    impl RenderChanges {
+        fn register() -> AudioWasapiResult<Self> {
             let com = ComMtaGuard::init()?;
             let enumerator = create_device_enumerator()?;
             let render_event = Arc::new(OwnedEvent::create(false, false)?);
@@ -1330,16 +1363,53 @@ mod win32 {
                     )
                 })?;
 
-            let mut player = Self {
-                render_client: None,
-                audio_client: None,
+            Ok(Self {
                 notification_client,
                 enumerator,
                 render_event,
                 default_changed,
+                _com: com,
+            })
+        }
+
+        fn wait(&self, timeout: Duration) -> AudioWasapiResult<bool> {
+            self.render_event.wait(timeout)
+        }
+    }
+
+    impl Drop for RenderChanges {
+        fn drop(&mut self) {
+            // SAFETY: Unregister callback before dropping `enumerator` and `_com`.
+            let _ = unsafe {
+                self.enumerator
+                    .UnregisterEndpointNotificationCallback(&self.notification_client)
+            };
+        }
+    }
+
+    /// Event-driven shared-mode Windows WASAPI audio player (48 kHz stereo f32).
+    ///
+    /// Automatically rebinds to the new default `eRender`/`eConsole` device on
+    /// `IMMNotificationClient::OnDefaultDeviceChanged` or
+    /// `AUDCLNT_E_DEVICE_INVALIDATED`.
+    pub struct WasapiAudioPlayer {
+        render_client: Option<IAudioRenderClient>,
+        audio_client: Option<IAudioClient>,
+        changes: RenderChanges,
+        buffer_frames: u32,
+        device_id: Option<String>,
+    }
+
+    impl WasapiAudioPlayer {
+        /// Opens an event-driven shared-mode WASAPI render stream on the current
+        /// default `eRender`/`eConsole` output endpoint.
+        pub fn open() -> AudioWasapiResult<Self> {
+            let mut player = Self {
+                render_client: None,
+                audio_client: None,
+                changes: RenderChanges::register()?,
                 buffer_frames: 0,
                 device_id: None,
-                _com: com,
             };
             player.rebind()?;
             Ok(player)
@@ -1363,7 +1433,7 @@ mod win32 {
                 {
                     return Ok(0);
                 }
-                if self.default_changed.load(Ordering::Acquire)
+                if self.changes.default_changed.load(Ordering::Acquire)
                     || self.audio_client.is_none()
                     || self.render_client.is_none()
                 {
@@ -1410,7 +1480,7 @@ mod win32 {
                 else {
                     return Ok(0);
                 };
-                if !self.render_event.wait(remaining)?
+                if !self.changes.render_event.wait(remaining)?
                     || super::remaining_render_wait(started, timeout, Instant::now()).is_none()
                 {
                     return Ok(0);
@@ -1434,9 +1504,9 @@ mod win32 {
             // Atomically consume any prior change flag BEFORE querying the new
             // default device so a notification arriving mid-rebind sets it back
             // to `true` and is picked up on the very next `write_pcm`.
-            let _ = self.default_changed.swap(false, Ordering::AcqRel);
+            let _ = self.changes.default_changed.swap(false, Ordering::AcqRel);
 
-            let device = default_render_device(&self.enumerator)?;
+            let device = default_render_device(&self.changes.enumerator)?;
             let device_id = device_id_of(&device)?;
             let wfx = pcm_f32_48k_stereo_format();
 
@@ -1459,7 +1529,7 @@ mod win32 {
                     )
                     .map_err(|err| map_wasapi_error("IAudioClient::Initialize(render)", err))?;
                 audio_client
-                    .SetEventHandle(self.render_event.raw())
+                    .SetEventHandle(self.changes.render_event.raw())
                     .map_err(|err| map_wasapi_error("IAudioClient::SetEventHandle(render)", err))?;
                 let buffer_frames = audio_client
                     .GetBufferSize()
@@ -1516,7 +1586,7 @@ mod win32 {
             );
 
             while frames_written < total_frames {
-                if self.default_changed.load(Ordering::Acquire)
+                if self.changes.default_changed.load(Ordering::Acquire)
                     || self.audio_client.is_none()
                     || self.render_client.is_none()
                 {
@@ -1552,7 +1622,7 @@ mod win32 {
 
                 let available_frames = self.buffer_frames.saturating_sub(padding) as usize;
                 if available_frames == 0 {
-                    let signaled = self.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
+                    let signaled = self.changes.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
                     if signaled {
                         // Re-check padding after a signaled wake before counting
                         // it as a stall: normal playback wakes with freed space.
@@ -1562,9 +1632,7 @@ mod win32 {
                             unsafe { audio_client.GetCurrentPadding() }
                         };
                         match post_padding {
-                            Ok(post)
-                                if self.buffer_frames.saturating_sub(post) as usize > 0 =>
-                            {
+                            Ok(post) if self.buffer_frames.saturating_sub(post) as usize > 0 => {
                                 stall.record_progress();
                                 continue;
                             }
@@ -1661,11 +1729,6 @@ mod win32 {
             } else {
                 drop(self.render_client.take());
             }
-            // SAFETY: Unregister callback before dropping `enumerator` and `_com`.
-            let _ = unsafe {
-                self.enumerator
-                    .UnregisterEndpointNotificationCallback(&self.notification_client)
-            };
         }
     }
 
@@ -1675,6 +1738,15 @@ mod win32 {
     pub struct Win32MuteEndpoint;
 
     impl Win32MuteEndpoint {
+        /// Register before probing. Wait on this thread for a default render
+        /// change (true) or a control/reconciliation deadline (false). Dropping
+        /// the waiter unregisters it; no audio stream or endpoint is required.
+        pub fn watch_default_render_device()
+        -> AudioWasapiResult<impl FnMut(Duration) -> AudioWasapiResult<bool>> {
+            let changes = RenderChanges::register()?;
+            Ok(move |timeout| changes.wait(timeout))
+        }
+
         /// Returns the device ID of the current default `eRender`/`eConsole`
         /// output endpoint, or `Ok(None)` when no active output device exists.
         pub fn default_render_device_id() -> AudioWasapiResult<Option<String>> {
@@ -1787,6 +1859,24 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_reuses_storage_and_silence_replaces_previous_audio() {
+        let mut packet = CapturedAudioPacket {
+            pcm_f32: Vec::with_capacity(4),
+            silent: true,
+            capture_us: 0,
+        };
+        let ptr = packet.pcm_f32.as_ptr();
+        packet.fill(2, Some(&0.5_f32.to_ne_bytes().repeat(2)), 1);
+        assert_eq!(packet.pcm_f32, [0.5, 0.5]);
+        assert!(!packet.silent);
+        packet.fill(4, None, 2);
+        assert_eq!(packet.pcm_f32, [0.0; 4]);
+        assert!(packet.silent);
+        assert_eq!(packet.capture_us, 2);
+        assert_eq!(packet.pcm_f32.as_ptr(), ptr);
+    }
 
     #[test]
     fn render_wait_keeps_the_original_budget_across_empty_wakes() {

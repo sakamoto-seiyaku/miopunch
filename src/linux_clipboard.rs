@@ -10,10 +10,18 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    ffi::{CStr, c_int, c_ulong, c_void},
+    ffi::{CStr, OsString, c_int, c_ulong, c_void},
+    future::Future,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
     ptr,
-    sync::{Arc, mpsc as channel},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc as channel,
+    },
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +39,7 @@ const PRIVATE: &[&str] = &[
     "application/x-keepassxc",
     "application/x-kde-passwordmanagerhint",
 ];
+#[cfg(test)]
 const TICK: Duration = Duration::from_millis(8);
 const MAX_PENDING: usize = 16;
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
@@ -38,7 +47,8 @@ type Outcome = Arc<dyn Fn(Result<(), Error>) + Send + Sync>;
 
 trait Desktop {
     fn name(&self) -> &'static str;
-    fn pump(&mut self, relay: &mut Relay) -> Result<(), Error>;
+    fn pump(&mut self, relay: &mut Relay) -> Result<bool, Error>;
+    fn interests(&self, wait: &mut Wait);
     fn install(&mut self, relay: &mut Relay, entry: Arc<DelayedEntry>) -> Result<(), Error>;
     fn read(&mut self, relay: &Relay, request: SourceRead, reply: Reply<Vec<u8>>);
     fn release(&mut self);
@@ -52,11 +62,53 @@ fn open(kind: SessionKind) -> Result<Box<dyn Desktop>, &'static str> {
     }
 }
 
+#[derive(PartialEq)]
+struct DisplayKey {
+    kind: SessionKind,
+    session: [Option<OsString>; 6],
+    epoch: u64,
+}
+
+static DISPLAY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 pub fn capability() -> ClipboardCapability {
-    let kind = session_kind();
+    // All inventory callers share one probe. Never reuse it across a
+    // display/session change, a relay disconnect, or a failed start.
+    static CACHE: Mutex<Option<(DisplayKey, Instant, ClipboardCapability)>> = Mutex::new(None);
+    let key = DisplayKey {
+        kind: session_kind(),
+        session: [
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_SESSION_TYPE",
+            "XDG_SESSION_ID",
+        ]
+        .map(std::env::var_os),
+        epoch: DISPLAY_EPOCH.load(Ordering::Acquire),
+    };
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((saved, until, result)) = cache.as_ref()
+        && saved == &key
+        && Instant::now() < *until
+    {
+        return result.clone();
+    }
+    let result = probe(key.kind);
+    let retry = Duration::from_secs(if result.read { 30 } else { 5 });
+    *cache = Some((key, Instant::now() + retry, result.clone()));
+    result
+}
+
+fn probe(kind: SessionKind) -> ClipboardCapability {
     if kind == SessionKind::Headless {
         return ClipboardCapability::unavailable("linux", "linux_no_display");
     }
+    static PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = PROBE.try_acquire() else {
+        return ClipboardCapability::unavailable("linux", "desktop_probe_timeout");
+    };
     let (tx, rx) = channel::sync_channel(1);
     let worker = thread::Builder::new()
         .name("clipboard-probe".into())
@@ -66,6 +118,7 @@ pub fn capability() -> ClipboardCapability {
             } else {
                 open(kind).map(|d| d.name())
             };
+            drop(permit);
             let _ = tx.send(result);
         });
     if worker.is_err() {
@@ -78,16 +131,80 @@ pub fn capability() -> ClipboardCapability {
     }
 }
 
+#[derive(Default)]
+struct Wait {
+    fds: Vec<libc::pollfd>,
+    until: Option<Instant>,
+}
+
+impl Wait {
+    fn add(&mut self, fd: c_int, events: libc::c_short) {
+        self.fds.push(libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        });
+    }
+
+    fn deadline(&mut self, at: Instant) {
+        self.until = Some(self.until.map_or(at, |old| old.min(at)));
+    }
+
+    fn block(&mut self) -> Result<(), Error> {
+        loop {
+            let timeout = self.until.map_or(-1, |at| {
+                at.saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(c_int::MAX as u128) as c_int
+            });
+            // All descriptors belong to this thread and outlive the poll.
+            let n = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, timeout) };
+            if n >= 0 {
+                return Ok(());
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Err(Error::Stopped);
+            }
+        }
+    }
+}
+
+struct Signal(UnixStream);
+
+impl Signal {
+    fn notify(&self) {
+        // A full nonblocking socket already has an outstanding wake.
+        let _ = (&self.0).write_all(&[1]);
+    }
+
+    fn stop(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.notify();
+    }
+}
+
 enum Command {
     Read(SourceRead, Reply<Vec<u8>>),
     Install(Arc<DelayedEntry>, HostRevision, Reply<()>),
-    Stop,
 }
 
 pub(crate) struct RelayHost {
     commands: channel::SyncSender<Command>,
+    signal: Arc<Signal>,
     changes: watch::Receiver<Snapshot>,
     backend: &'static str,
+}
+
+impl Drop for RelayHost {
+    fn drop(&mut self) {
+        self.signal.stop();
+    }
 }
 
 impl RelayHost {
@@ -104,8 +221,47 @@ impl RelayHost {
         requests: mpsc::Sender<RenderRequest>,
         rendered: Outcome,
     ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), Error> {
-        let (commands, rx) = channel::sync_channel(MAX_PENDING);
         let (ready, startup) = channel::sync_channel(1);
+        Self::launch(kind, requests, rendered, move |host| {
+            ready.send(host).is_ok()
+        })?;
+        startup
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| Error::Unavailable)
+    }
+
+    pub(crate) async fn start_async(
+        requests: mpsc::Sender<RenderRequest>,
+        rendered: Outcome,
+    ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), Error> {
+        let (ready, startup) = oneshot::channel();
+        Self::launch(session_kind(), requests, rendered, move |host| {
+            ready.send(host).is_ok()
+        })?;
+        tokio::time::timeout(Duration::from_secs(3), startup)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)
+    }
+
+    fn launch(
+        kind: SessionKind,
+        requests: mpsc::Sender<RenderRequest>,
+        rendered: Outcome,
+        ready: impl FnOnce((Arc<Self>, watch::Receiver<Snapshot>)) -> bool + Send + 'static,
+    ) -> Result<(), Error> {
+        static OPEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = OPEN.try_acquire().map_err(|_| Error::Busy)?;
+        let (mut events, signal) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
+        events
+            .set_nonblocking(true)
+            .map_err(|_| Error::Unavailable)?;
+        signal
+            .set_nonblocking(true)
+            .map_err(|_| Error::Unavailable)?;
+        let signal = Arc::new(Signal(signal));
+        let waker = Waker::from(signal.clone());
+        let (commands, rx) = channel::sync_channel(MAX_PENDING);
         let (changes, snapshots) = watch::channel(Snapshot {
             revision: HostRevision(0),
             formats: vec![],
@@ -114,27 +270,41 @@ impl RelayHost {
         thread::Builder::new()
             .name("miocube-clipboard".into())
             .spawn(move || {
-                let Ok(mut desktop) = open(kind) else { return };
+                let Ok(mut desktop) = open(kind) else {
+                    DISPLAY_EPOCH.fetch_add(1, Ordering::Release);
+                    return;
+                };
                 let mut relay = Relay {
+                    waker,
                     changes,
                     requests,
                     rendered,
                     entry: None,
                 };
-                if ready.send(desktop.name()).is_err() {
+                let host = Arc::new(Self {
+                    commands,
+                    signal,
+                    changes: snapshots.clone(),
+                    backend: desktop.name(),
+                });
+                drop(permit);
+                // Closing the readiness receiver owns cancellation. A late
+                // desktop never enters the loop or publishes a snapshot.
+                if !ready((host, snapshots)) {
                     return;
                 }
                 loop {
-                    let cmd = rx.recv_timeout(TICK);
-                    if matches!(
-                        cmd,
-                        Err(channel::RecvTimeoutError::Disconnected) | Ok(Command::Stop)
-                    ) {
-                        break;
+                    // Drain before inspecting queues, so a racing send is
+                    // either observed below or remains readable at poll.
+                    match events.read(&mut [0; 256]) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break,
+                        _ => {}
                     }
-                    if desktop.pump(&mut relay).is_err() {
+                    let Ok(more) = desktop.pump(&mut relay) else {
                         break;
-                    }
+                    };
                     if relay
                         .entry
                         .as_ref()
@@ -142,8 +312,32 @@ impl RelayHost {
                     {
                         desktop.release();
                         relay.change(None, false);
+                        continue;
                     }
-                    match cmd {
+                    match rx.try_recv() {
+                        Err(channel::TryRecvError::Disconnected) => break,
+                        Err(channel::TryRecvError::Empty) if !more => {
+                            let mut wait = Wait::default();
+                            wait.add(events.as_raw_fd(), libc::POLLIN);
+                            // Keep the cancellation waiter registered for the
+                            // entire poll, including a superseded installation.
+                            let mut retired = relay.entry.as_ref().map(|entry| {
+                                wait.deadline(entry.deadline());
+                                Box::pin(entry.cancel.cancelled())
+                            });
+                            if let Some(retired) = &mut retired
+                                && retired
+                                    .as_mut()
+                                    .poll(&mut Context::from_waker(&relay.waker))
+                                    .is_ready()
+                            {
+                                continue;
+                            }
+                            desktop.interests(&mut wait);
+                            if wait.block().is_err() {
+                                break;
+                            }
+                        }
                         Ok(Command::Read(request, reply)) if !reply.is_closed() => {
                             if let Err(error) = relay.check(&request) {
                                 let _ = reply.send(Err(error));
@@ -162,23 +356,14 @@ impl RelayHost {
                         _ => {}
                     }
                 }
+                DISPLAY_EPOCH.fetch_add(1, Ordering::Release);
                 // Disconnecting our private display releases only our own sources.
                 if let Some(entry) = relay.entry.take() {
                     entry.detach();
                 }
             })
             .map_err(|_| Error::Unavailable)?;
-        let backend = startup
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| Error::Unavailable)?;
-        Ok((
-            Arc::new(Self {
-                commands,
-                changes: snapshots.clone(),
-                backend,
-            }),
-            snapshots,
-        ))
+        Ok(())
     }
 
     pub fn observed(&self) -> Snapshot {
@@ -212,6 +397,7 @@ impl RelayHost {
             channel::TrySendError::Full(_) => Error::Busy,
             channel::TrySendError::Disconnected(_) => Error::Stopped,
         })?;
+        self.signal.notify();
         tokio::time::timeout(OPERATION_TIMEOUT, rx)
             .await
             .map_err(|_| Error::Busy)?
@@ -233,14 +419,12 @@ impl RelayHost {
             .await
     }
     pub fn clear_retired(&self) {
-        // The worker rechecks authority on every tick, including between chunks.
+        self.signal.notify();
     }
     pub async fn close(&self) {
         let mut changes = self.changes.clone();
         let _ = tokio::time::timeout(OPERATION_TIMEOUT, async {
-            while let Err(channel::TrySendError::Full(_)) = self.commands.try_send(Command::Stop) {
-                tokio::time::sleep(TICK).await;
-            }
+            self.signal.stop();
             while changes.changed().await.is_ok() {}
         })
         .await;
@@ -248,6 +432,7 @@ impl RelayHost {
 }
 
 struct Relay {
+    waker: Waker,
     changes: watch::Sender<Snapshot>,
     requests: mpsc::Sender<RenderRequest>,
     rendered: Outcome,
@@ -295,6 +480,7 @@ impl Relay {
                 .map_err(|_| Error::Busy)
         })?;
         Ok(Render {
+            waker: self.waker.clone(),
             entry,
             deadline,
             result,
@@ -303,6 +489,7 @@ impl Relay {
 }
 
 struct Render {
+    waker: Waker,
     entry: Arc<DelayedEntry>,
     deadline: Instant,
     result: oneshot::Receiver<Result<Vec<u8>, Error>>,
@@ -313,13 +500,14 @@ impl Render {
         if Instant::now() >= self.deadline || self.entry.cancel.is_cancelled() {
             return Some(Err(Error::Gone));
         }
-        match self.result.try_recv() {
-            Ok(body) => Some(body.and_then(|bytes| {
+        let mut cx = Context::from_waker(&self.waker);
+        match std::pin::Pin::new(&mut self.result).poll(&mut cx) {
+            Poll::Ready(Ok(body)) => Some(body.and_then(|bytes| {
                 TEXT.validate_body(&bytes)?;
                 Ok(bytes)
             })),
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(_) => Some(Err(Error::Stopped)),
+            Poll::Pending => None,
+            Poll::Ready(Err(_)) => Some(Err(Error::Stopped)),
         }
     }
 }
@@ -348,6 +536,7 @@ mod x11 {
     }
 
     struct Api {
+        fd: unsafe extern "C" fn(Connection) -> c_int,
         next: unsafe extern "C" fn(Connection) -> *mut u32,
         error: unsafe extern "C" fn(Connection) -> c_int,
         flush: unsafe extern "C" fn(Connection) -> c_int,
@@ -523,6 +712,11 @@ mod x11 {
                 unsafe extern "C" fn(Display, c_int)
             );
             let api = Api {
+                fd: symbol!(
+                    c,
+                    c"xcb_get_file_descriptor",
+                    unsafe extern "C" fn(Connection) -> c_int
+                ),
                 next: symbol!(
                     c,
                     c"xcb_poll_for_event",
@@ -1084,10 +1278,25 @@ mod x11 {
         fn name(&self) -> &'static str {
             "x11-xfixes"
         }
-        fn pump(&mut self, relay: &mut Relay) -> Result<(), Error> {
+        fn interests(&self, wait: &mut Wait) {
+            wait.add(unsafe { (self.api.fd)(self.conn) }, libc::POLLIN);
+            for input in self.incoming.values() {
+                wait.deadline(input.deadline);
+            }
+            for output in self.outgoing.values() {
+                wait.deadline(output.deadline);
+            }
+            for (_, render) in &self.renders {
+                wait.deadline(render.deadline);
+            }
+        }
+
+        fn pump(&mut self, relay: &mut Relay) -> Result<bool, Error> {
+            let mut more = true;
             for _ in 0..256 {
                 let ptr = unsafe { (self.api.next)(self.conn) };
                 if ptr.is_null() {
+                    more = false;
                     break;
                 }
                 let e = unsafe { ptr.cast::<Event>().read() };
@@ -1127,6 +1336,7 @@ mod x11 {
                 self.unsubscribe(key.0);
                 (relay.rendered)(Err(Error::Gone));
             }
+            let rendering = self.renders.len();
             for (event, mut task) in std::mem::take(&mut self.renders) {
                 match task.poll() {
                     None => self.renders.push((event, task)),
@@ -1143,7 +1353,8 @@ mod x11 {
             unsafe {
                 (self.api.flush)(self.conn);
             }
-            Ok(())
+            // supply() can queue XCB events during its owner round trip.
+            Ok(more || self.renders.len() != rendering)
         }
 
         fn read(&mut self, _: &Relay, request: SourceRead, reply: Reply<Vec<u8>>) {
@@ -1190,6 +1401,7 @@ mod x11 {
             });
             let (requests, _) = mpsc::channel(1);
             let mut relay = Relay {
+                waker: Waker::noop().clone(),
                 changes,
                 requests,
                 rendered: Arc::new(|_| {}),
@@ -1425,7 +1637,10 @@ mod wayland {
                 if let Some(event) = self.next()? {
                     return Ok(event);
                 }
-                thread::sleep(TICK);
+                let mut wait = Wait::default();
+                wait.add(self.socket.as_raw_fd(), libc::POLLIN);
+                wait.deadline(deadline);
+                wait.block()?;
             }
             Err(Error::Unavailable)
         }
@@ -1771,9 +1986,25 @@ mod wayland {
                 }
             }
         }
-        fn pump(&mut self, relay: &mut Relay) -> Result<(), Error> {
+        fn interests(&self, wait: &mut Wait) {
+            wait.add(self.wire.socket.as_raw_fd(), libc::POLLIN);
+            for read in &self.reads {
+                wait.add(read.file.as_raw_fd(), libc::POLLIN);
+                wait.deadline(read.deadline);
+            }
+            for write in &self.writes {
+                if write.body.is_some() {
+                    wait.add(write.file.as_raw_fd(), libc::POLLOUT);
+                }
+                wait.deadline(write.render.deadline);
+            }
+        }
+
+        fn pump(&mut self, relay: &mut Relay) -> Result<bool, Error> {
+            let mut more = true;
             for _ in 0..256 {
                 let Some(event) = self.wire.next()? else {
+                    more = false;
                     break;
                 };
                 self.event(event, Some(relay))?;
@@ -1792,7 +2023,7 @@ mod wayland {
                     result => (relay.rendered)(result.map(|_| ())),
                 }
             }
-            Ok(())
+            Ok(more)
         }
     }
 
@@ -1861,6 +2092,23 @@ mod tests {
     }
 
     #[test]
+    fn render_completion_wakes_a_parked_desktop() {
+        let (mut events, signal) = UnixStream::pair().unwrap();
+        events.set_nonblocking(true).unwrap();
+        let (tx, result) = oneshot::channel();
+        let mut render = Render {
+            entry: entry(),
+            deadline: Instant::now() + OPERATION_TIMEOUT,
+            result,
+            waker: Waker::from(Arc::new(Signal(signal))),
+        };
+        assert_eq!(render.poll(), None);
+        tx.send(Ok(b"ready".to_vec())).unwrap();
+        assert_eq!(events.read(&mut [0]).unwrap(), 1);
+        assert_eq!(render.poll(), Some(Ok(b"ready".to_vec())));
+    }
+
+    #[test]
     fn headless_has_no_fake_host() {
         assert_eq!(open(SessionKind::Headless).err(), Some("linux_no_display"));
     }
@@ -1874,6 +2122,7 @@ mod tests {
         });
         let (requests, mut queue) = mpsc::channel(1);
         let mut relay = Relay {
+            waker: Waker::noop().clone(),
             changes,
             requests,
             rendered: Arc::new(|_| {}),

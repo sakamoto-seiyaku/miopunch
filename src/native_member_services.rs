@@ -3,7 +3,7 @@ pub(crate) mod datagram_scheduler;
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io,
     sync::{Arc, Mutex, Weak},
@@ -76,21 +76,7 @@ pub(crate) fn hand_off_datagrams(stable_id: usize, lease: DatagramLease) {
     let _ = DIAL_DATAGRAMS.try_with(|slot| slot.set(Some((stable_id, lease))));
 }
 
-struct VirtualNetworkPeer {
-    vn: Arc<crate::virtual_network::NativeVirtualNetwork>,
-    peer: EndpointId,
-    stable_id: usize,
-}
-
-impl Drop for VirtualNetworkPeer {
-    fn drop(&mut self) {
-        self.vn
-            .unregister_peer_connection(self.peer, self.stable_id);
-    }
-}
-
-/// Serialize connection setup for a single peer, including dedicated-ALPN
-/// fallback. Once a stream has opened it no longer holds the dial queue.
+/// Serialize acquisition only. Stream credit belongs to the individual caller.
 #[derive(Default)]
 pub(crate) struct PeerDials {
     dials: Mutex<BTreeMap<EndpointId, Weak<tokio::sync::Mutex<()>>>>,
@@ -142,14 +128,23 @@ impl PeerDials {
         target: EndpointAddr,
         service: MemberService,
     ) -> Result<ServiceTransport, ClientError> {
-        let dial = self.dial(target.id);
-        let _setup = dial
-            .mutex
-            .as_ref()
-            .expect("peer setup queue owner")
-            .lock()
-            .await;
-        resources.connect_service(target, service).await
+        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        tokio::time::timeout_at(deadline, async {
+            let contact = {
+                let dial = self.dial(target.id);
+                let _setup = dial
+                    .mutex
+                    .as_ref()
+                    .expect("peer setup queue owner")
+                    .lock()
+                    .await;
+                resources
+                    .dial_service_until(target, service, deadline)
+                    .await?
+            };
+            contact.open(service).await
+        })
+        .await?
     }
 }
 
@@ -173,10 +168,9 @@ impl ResourceEndpoint {
         target: EndpointAddr,
         service: MemberService,
     ) -> Result<ServiceTransport, ClientError> {
-        self.dial_service(target, service)
-            .await?
-            .open(service)
-            .await
+        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        let contact = self.dial_service_until(target, service, deadline).await?;
+        tokio::time::timeout_at(deadline, contact.open(service)).await?
     }
 
     /// Reuse the node-owned contact backoff through a business recovery round.
@@ -190,7 +184,10 @@ impl ResourceEndpoint {
         tokio::time::timeout_at(deadline, async {
             let mut previous = request.clone();
             loop {
-                let result = match self.dial_service(target.clone(), service).await {
+                let result = match self
+                    .dial_service_until(target.clone(), service, deadline)
+                    .await
+                {
                     Ok(contact) => {
                         let result = contact.channel(service, Some(&previous)).await;
                         if result.is_err() {
@@ -219,16 +216,20 @@ impl ResourceEndpoint {
         target: EndpointAddr,
         service: MemberService,
     ) -> Result<ServiceContact, ClientError> {
+        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        self.dial_service_until(target, service, deadline).await
+    }
+
+    async fn dial_service_until(
+        &self,
+        target: EndpointAddr,
+        service: MemberService,
+        deadline: Instant,
+    ) -> Result<ServiceContact, ClientError> {
         let (_, gate) = self
             .member_fusion
             .as_ref()
             .expect("native client member owner");
-        let alpn = if service == MemberService::Clipboard {
-            crate::clipboard::CLIPBOARD_ALPNS[0]
-        } else {
-            service.legacy_alpn()
-        };
-        let deadline = Instant::now() + crate::connection_budget::DEFAULT;
         tokio::time::timeout_at(deadline, async {
             if matches!(
                 service,
@@ -246,27 +247,52 @@ impl ResourceEndpoint {
                     })
                     .await;
             }
-            if !matches!(
+            dial_scoped_service(
+                gate,
+                target,
                 service,
-                MemberService::DesktopStreamMedia | MemberService::DesktopStreamAudio
-            ) && !gate.member_contact_allowed(target.id)
-                && gate.scoped_guest_contact_allowed(target.id, alpn)
-            {
-                return Ok(ServiceContact::Legacy(self.connect(target, alpn).await?));
-            }
-            match self.connect_member(target.clone(), deadline).await {
-                Ok(connection) => Ok(ServiceContact::Member(connection)),
-                // Browser nodes still advertise the dedicated application ALPNs.
-                Err(error)
-                    if error.kind() == io::ErrorKind::Unsupported
-                        && service == MemberService::Clipboard =>
-                {
+                |target| async move {
+                    Ok(ServiceContact::Member(
+                        self.connect_member(target, deadline).await?,
+                    ))
+                },
+                |target, alpn| async move {
                     Ok(ServiceContact::Legacy(self.connect(target, alpn).await?))
-                }
-                Err(error) => Err(error.into()),
-            }
+                },
+            )
+            .await
         })
         .await?
+    }
+}
+
+// Decide the route before dialing. A failed member dial cannot change the
+// peer's authorization scope, even when the fused ALPN is unsupported.
+async fn dial_scoped_service<T, M, G>(
+    gate: &crate::admission_gate::AdmissionGate,
+    target: EndpointAddr,
+    service: MemberService,
+    member: impl FnOnce(EndpointAddr) -> M,
+    guest: impl FnOnce(EndpointAddr, &'static [u8]) -> G,
+) -> Result<T, ClientError>
+where
+    M: Future<Output = Result<T, ClientError>>,
+    G: Future<Output = Result<T, ClientError>>,
+{
+    let alpn = if service == MemberService::Clipboard {
+        crate::clipboard::CLIPBOARD_ALPNS[0]
+    } else {
+        service.legacy_alpn()
+    };
+    if !matches!(
+        service,
+        MemberService::DesktopStreamMedia | MemberService::DesktopStreamAudio
+    ) && !gate.member_contact_allowed(target.id)
+        && gate.scoped_guest_contact_allowed(target.id, alpn)
+    {
+        guest(target, alpn).await
+    } else {
+        member(target).await
     }
 }
 
@@ -714,7 +740,6 @@ pub(crate) async fn receive(
     mut path_events: iroh::endpoint::PathEventStream,
     scheduler: DatagramScheduler,
 ) {
-    use crate::shared_member_relay::{ATTACH, FIND, OFFER, read_operation};
     let relay = &services.member_relay;
     let needs_relay = || !connection.has_qualified_direct() && !relay.forwards_on(&connection);
     let relay_paths =
@@ -737,158 +762,35 @@ pub(crate) async fn receive(
     let stable_id = connection.stable_id();
     let (desktop_datagrams, _) = broadcast::channel::<Bytes>(64);
     let lease = scheduler.lease();
-    services
+    let datagrams = read_member_datagrams(
+        &connection,
+        &desktop_datagrams,
+        |packet| services.desktop_stream.receive_datagram(peer, packet),
+        |packet| {
+            services
+                .virtual_network
+                .try_receive_datagram(peer, stable_id, packet)
+        },
+    );
+    let vn_control = services
         .virtual_network
-        .register_peer_connection(peer, &connection, scheduler);
-    let _vn_peer = VirtualNetworkPeer {
-        vn: services.virtual_network.clone(),
-        peer,
-        stable_id,
-    };
-    let datagrams = async {
-        while let Ok(packet) = connection.connection().read_datagram().await {
-            if packet.starts_with(&DESKTOP_INPUT_DATAGRAM) {
-                let _ = desktop_datagrams.send(packet);
-            } else if packet.starts_with(&DESKTOP_STREAM_DATAGRAM) {
-                services.desktop_stream.receive_datagram(peer, packet);
-            } else if packet.starts_with(&VIRTUAL_NETWORK_DATAGRAM) {
+        .member_control(&connection, scheduler);
+    let business = serve_incoming(
+        &connection,
+        &lease,
+        #[cfg(feature = "nat-lab-test-hooks")]
+        &services.terminal.pairing_fault,
+        |work| {
+            let services = services.clone();
+            let connection = connection.clone();
+            let desktop_datagrams = desktop_datagrams.clone();
+            async move {
                 services
-                    .virtual_network
-                    .try_receive_datagram(peer, stable_id, packet);
+                    .dispatch(&connection, work, &desktop_datagrams)
+                    .await;
             }
-        }
-    };
-    const VN_CONTROL: &[u8] = b"VNCTRL\x02";
-    const MAX_CONTROL_BYTES: usize = 256 * 1024;
-    let vn_control = async {
-        let mut changed = services.virtual_network.subscribe_vn_control();
-        let mut previously_advertised = false;
-        loop {
-            let Some(snapshot) = services.virtual_network.control_snapshot(peer, stable_id) else {
-                break;
-            };
-            // An empty maintenance exchange would consume the first-business
-            // handoff on an overflow connection, even with VN disabled.
-            let active = snapshot.advertises_handles();
-            if (active || previously_advertised)
-                && let Ok(body) = serde_json::to_vec(&snapshot)
-                && body.len() <= MAX_CONTROL_BYTES
-            {
-                let publish = async {
-                    let mut stream = connection.open_maintenance_bi().await?;
-                    let (send, _) = stream.streams();
-                    send.write_all(VN_CONTROL).await.map_err(io::Error::other)?;
-                    send.write_all(&body).await.map_err(io::Error::other)?;
-                    send.finish().map_err(io::Error::other)
-                };
-                tokio::select! {
-                    _ = connection.closed() => break,
-                    result = tokio::time::timeout(Duration::from_secs(2), publish) => {
-                        previously_advertised = active || (previously_advertised && !matches!(result, Ok(Ok(()))));
-                    }
-                }
-            }
-            tokio::select! {
-                _ = connection.closed() => break,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-                _ = changed.changed() => {},
-            }
-        }
-    };
-    let business = async {
-        let mut handlers = JoinSet::new();
-        let pairs = Arc::new(Pairings::new(&connection));
-        loop {
-            tokio::select! {
-                _ = connection.closed() => break,
-                _ = handlers.join_next(), if !handlers.is_empty() => {},
-                result = connection.incoming_bi(), if handlers.len() < 100 => {
-                    let Ok(incoming) = result else { break };
-                    let connection = connection.clone();
-                    let services = services.clone();
-                    let pairs = pairs.clone();
-                    let desktop_datagrams = desktop_datagrams.clone();
-                    let lease = lease.clone();
-                    handlers.spawn(async move {
-                        let budget = Duration::from_secs(60);
-                        let opening = tokio::time::Instant::now();
-                        let Ok(Ok(mut stream)) = tokio::time::timeout(budget, incoming.accept_unclassified()).await else { return };
-                        if stream.is_relay() {
-                            let relay = &services.member_relay;
-                            match read_operation(&mut stream).await {
-                                Ok(FIND) => { let _ = relay.find(&connection, stream).await; }
-                                Ok(ATTACH) => { let _ = relay.transport.attach(&connection, stream).await; }
-                                Ok(OFFER) if !connection.has_qualified_direct() => {
-                                    if let Ok(address) = relay.transport.receive_offer(&connection, stream).await {
-                                        connection.learn_member_relay_candidate(address);
-                                    }
-                                }
-                                _ => {}
-                            }
-                            return;
-                        }
-                        if !stream.is_business() && !stream.is_business_control() {
-                            let consume = async {
-                                let (_, recv) = stream.streams();
-                                let mut magic = [0; 7];
-                                recv.read_exact(&mut magic).await.ok()?;
-                                if magic != VN_CONTROL { return None; }
-                                let bytes = recv.read_to_end(MAX_CONTROL_BYTES).await.ok()?;
-                                let snapshot = serde_json::from_slice(&bytes).ok()?;
-                                services.virtual_network.receive_control(peer, stable_id, snapshot);
-                                Some(())
-                            };
-                            let _ = tokio::time::timeout(Duration::from_secs(2), consume).await;
-                            return;
-                        }
-                        let Ok(Ok((service, stream))) = tokio::time::timeout(
-                            budget.saturating_sub(opening.elapsed()), MemberService::classify(stream)
-                        ).await else { return };
-                        if let MemberService::Ping = service {
-                            let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
-                            return;
-                        }
-                        if let MemberService::LinkThroughput = service {
-                            services.link_probes.serve(&connection, &services.resources, stream).await;
-                            return;
-                        }
-                        let stream = if service.paired() {
-                            let Ok(Ok(Some((handle, channel)))) = tokio::time::timeout(
-                                budget.saturating_sub(opening.elapsed()),
-                                pairs.match_stream(service, stream,
-                                    #[cfg(feature = "nat-lab-test-hooks")]
-                                    &services.terminal.pairing_fault,
-                                )
-                            ).await else { return };
-                            ServiceTransport::paired(&connection, handle, Some(channel))
-                        } else {
-                            ServiceTransport::member(&connection, stream, lease)
-                        };
-                        match service {
-                            MemberService::FileChannel => services.files.receive(stream),
-                            MemberService::Files => {}, // Members must use paired file streams.
-                            MemberService::Terminal | MemberService::TerminalChannel => { let _ = services.terminal.receive(stream).await; }
-                            MemberService::TcpForward | MemberService::TcpChannel => { let _ = services.forwarding.receive(stream, crate::forwarding::Protocol::Tcp).await; }
-                            MemberService::UdpForward => { let _ = services.forwarding.receive(stream, crate::forwarding::Protocol::Udp).await; }
-                            MemberService::Web => { let _ = services.web.receive(stream).await; }
-                            MemberService::Clipboard => {
-                                let _ = services.clipboard.receive(stream).await;
-                            }
-                            MemberService::ClipboardFileChannel => {
-                                services.clipboard.receive_file_channel(stream);
-                            }
-                            MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
-                            MemberService::DesktopStream => services.desktop_stream.receive(stream, &services.resources).await,
-                            MemberService::DesktopStreamMedia => services.desktop_stream.receive_media(stream).await,
-                            MemberService::DesktopStreamAudio => services.desktop_stream.receive_audio(stream).await,
-                            MemberService::LinkThroughputChannel => services.link_probes.serve_channel(stream).await,
-                            MemberService::Ping | MemberService::LinkThroughput => unreachable!("handled before service stream dispatch"),
-                        }
-                    });
-                }
-            }
-        }
-    };
+        },
+    );
     // Connection closure wakes business before the remote actor publishes its
     // final path statistics. Let the existing event stream finish naturally.
     let clipboard = services.clipboard.member_connected(connection.remote_id());
@@ -900,6 +802,222 @@ pub(crate) async fn receive(
         datagrams,
         vn_control
     );
+}
+
+pub(crate) async fn read_member_datagrams(
+    connection: &MemberConnection,
+    desktop_input: &broadcast::Sender<Bytes>,
+    desktop_stream: impl Fn(Bytes),
+    virtual_network: impl Fn(Bytes),
+) {
+    let mut batch = std::array::from_fn::<_, 32, _>(|_| Bytes::new());
+    while let Ok(count) = connection
+        .connection()
+        .read_many_datagrams(&mut batch)
+        .await
+    {
+        for slot in &mut batch[..count] {
+            let packet = std::mem::take(slot);
+            if packet.starts_with(&DESKTOP_INPUT_DATAGRAM) {
+                let _ = desktop_input.send(packet);
+            } else if packet.starts_with(&DESKTOP_STREAM_DATAGRAM) {
+                desktop_stream(packet);
+            } else if packet.starts_with(&VIRTUAL_NETWORK_DATAGRAM) {
+                virtual_network(packet);
+            }
+        }
+        // Even a short batch can be refilled continuously by another worker.
+        tokio::task::yield_now().await;
+    }
+}
+
+enum MemberWork {
+    Maintenance(MemberStream),
+    Relay(MemberStream),
+    Ping(MemberStream),
+    Throughput(MemberStream),
+    Service(MemberService, ServiceTransport),
+}
+
+// Pair before consuming a long-lived handler. Both halves share the same
+// bounded opening stage, regardless of which half reaches us first.
+async fn classify_incoming(
+    incoming: iroh::endpoint::IncomingMemberStream,
+    connection: &MemberConnection,
+    lease: &DatagramLease,
+    pairs: &Pairings,
+    #[cfg(feature = "nat-lab-test-hooks")] fault: &crate::channel_stream::PairingFault,
+) -> Option<MemberWork> {
+    let stream = incoming.accept_unclassified().await.ok()?;
+    if stream.is_relay() {
+        return Some(MemberWork::Relay(stream));
+    }
+    if stream.is_maintenance() {
+        return Some(MemberWork::Maintenance(stream));
+    }
+    let (service, stream) = MemberService::classify(stream).await.ok()?;
+    let transport = match service {
+        MemberService::Ping => return Some(MemberWork::Ping(stream)),
+        MemberService::LinkThroughput => return Some(MemberWork::Throughput(stream)),
+        service if service.paired() => {
+            let (handle, channel) = pairs
+                .match_stream(
+                    service,
+                    stream,
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    fault,
+                )
+                .await
+                .ok()??;
+            ServiceTransport::paired(connection, handle, Some(channel))
+        }
+        _ => ServiceTransport::member(connection, stream, lease.clone()),
+    };
+    Some(MemberWork::Service(service, transport))
+}
+
+async fn serve_incoming<F: Future<Output = ()> + Send + 'static>(
+    connection: &MemberConnection,
+    lease: &DatagramLease,
+    #[cfg(feature = "nat-lab-test-hooks")] fault: &crate::channel_stream::PairingFault,
+    dispatch: impl Fn(MemberWork) -> F,
+) {
+    const MAX_HANDLERS: usize = 100;
+    const MAX_OPENING: usize = MAX_HANDLERS + 1;
+    const MAX_MAINTENANCE: usize = 2;
+    let pairs = Pairings::new(connection);
+    let mut opening = futures_util::stream::FuturesUnordered::new();
+    let mut handlers = JoinSet::new();
+    let mut ready = VecDeque::new();
+    let mut maintenance = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = connection.closed() => break,
+            _ = maintenance.join_next(), if !maintenance.is_empty() => {}
+            _ = handlers.join_next(), if !handlers.is_empty() => {
+                if let Some(work) = ready.pop_front() {
+                    handlers.spawn(dispatch(work));
+                }
+            }
+            result = opening.next(), if !opening.is_empty() => {
+                let Some(Ok(Some(work))) = result else { continue };
+                if matches!(work, MemberWork::Maintenance(_)) {
+                    if maintenance.len() < MAX_MAINTENANCE {
+                        maintenance.spawn(dispatch(work));
+                    }
+                } else if handlers.len() < MAX_HANDLERS {
+                    handlers.spawn(dispatch(work));
+                } else if ready.len() < MAX_HANDLERS {
+                    // A handler can outlive its stream. Keep the next business
+                    // (including a completed pair) without blocking maintenance.
+                    ready.push_back(work);
+                }
+            }
+            result = connection.incoming_bi(), if opening.len() < MAX_OPENING => {
+                let Ok(incoming) = result else { break };
+                opening.push(tokio::time::timeout(
+                    Duration::from_secs(60),
+                    classify_incoming(
+                        incoming, connection, lease, &pairs,
+                        #[cfg(feature = "nat-lab-test-hooks")]
+                        fault,
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+impl MemberServices {
+    async fn dispatch(
+        &self,
+        connection: &MemberConnection,
+        work: MemberWork,
+        desktop_datagrams: &broadcast::Sender<Bytes>,
+    ) {
+        use crate::shared_member_relay::{ATTACH, FIND, OFFER, read_operation};
+
+        match work {
+            MemberWork::Maintenance(stream) => {
+                self.virtual_network
+                    .consume_maintenance(connection, stream)
+                    .await;
+            }
+            MemberWork::Relay(mut stream) => {
+                let relay = &self.member_relay;
+                match read_operation(&mut stream).await {
+                    Ok(FIND) => {
+                        let _ = relay.find(connection, stream).await;
+                    }
+                    Ok(ATTACH) => {
+                        let _ = relay.transport.attach(connection, stream).await;
+                    }
+                    Ok(OFFER) if !connection.has_qualified_direct() => {
+                        if let Ok(address) = relay.transport.receive_offer(connection, stream).await
+                        {
+                            connection.learn_member_relay_candidate(address);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MemberWork::Ping(stream) => {
+                let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
+            }
+            MemberWork::Throughput(stream) => {
+                self.link_probes
+                    .serve(connection, &self.resources, stream)
+                    .await;
+            }
+            MemberWork::Service(service, stream) => match service {
+                MemberService::FileChannel => self.files.receive(stream),
+                MemberService::Files => {} // Members must use paired file streams.
+                MemberService::Terminal | MemberService::TerminalChannel => {
+                    let _ = self.terminal.receive(stream).await;
+                }
+                MemberService::TcpForward | MemberService::TcpChannel => {
+                    let _ = self
+                        .forwarding
+                        .receive(stream, crate::forwarding::Protocol::Tcp)
+                        .await;
+                }
+                MemberService::UdpForward => {
+                    let _ = self
+                        .forwarding
+                        .receive(stream, crate::forwarding::Protocol::Udp)
+                        .await;
+                }
+                MemberService::Web => {
+                    let _ = self.web.receive(stream).await;
+                }
+                MemberService::Clipboard => {
+                    let _ = self.clipboard.receive(stream).await;
+                }
+                MemberService::ClipboardFileChannel => {
+                    self.clipboard.receive_file_channel(stream);
+                }
+                MemberService::DesktopInput => {
+                    let _ = self.desktop_input.receive(stream, desktop_datagrams).await;
+                }
+                MemberService::DesktopStream => {
+                    self.desktop_stream.receive(stream, &self.resources).await
+                }
+                MemberService::DesktopStreamMedia => {
+                    self.desktop_stream.receive_media(stream).await
+                }
+                MemberService::DesktopStreamAudio => {
+                    self.desktop_stream.receive_audio(stream).await
+                }
+                MemberService::LinkThroughputChannel => {
+                    self.link_probes.serve_channel(stream).await
+                }
+                MemberService::Ping | MemberService::LinkThroughput => {
+                    unreachable!("handled before service stream dispatch")
+                }
+            },
+        }
+    }
 }
 
 pub(crate) fn path_status(connection: &MemberConnection) -> Value {
@@ -946,5 +1064,281 @@ impl crate::business_channel::ChannelTransport for ServiceTransport {
                 .map(classify_connection_error),
             Self::Member(stream) => transport_flow::member_end(&stream.connection),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use iroh::{
+        Endpoint, RelayMode, SecretKey, TransportAddr,
+        endpoint::{
+            ControlConfirmation, ControlConnection, MemberFusionAdmission, MemberFusionEndpoint,
+            presets,
+        },
+    };
+    use tokio::{sync::mpsc, time::timeout};
+
+    const IO: Duration = Duration::from_secs(5);
+
+    #[derive(Debug)]
+    struct Peer(EndpointId);
+
+    impl MemberFusionAdmission for Peer {
+        async fn authorize(
+            &self,
+            connection: &ControlConnection,
+        ) -> io::Result<ControlConfirmation> {
+            if !self.is_current(connection) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(ControlConfirmation::with_control(|_| {
+                Box::pin(async { Ok(()) })
+            }))
+        }
+
+        fn is_current(&self, connection: &ControlConnection) -> bool {
+            connection.remote_id() == self.0
+        }
+
+        fn permits_data_path(&self, path: &TransportAddr) -> bool {
+            path.is_ip()
+        }
+    }
+
+    pub(crate) async fn member_pair() -> (
+        MemberFusionEndpoint,
+        MemberFusionEndpoint,
+        MemberConnection,
+        MemberConnection,
+    ) {
+        let keys = [SecretKey::generate(), SecretKey::generate()];
+        let mut endpoints = Vec::new();
+        for side in 0..2 {
+            endpoints.push(
+                Endpoint::builder(presets::Minimal)
+                    .clear_ip_transports()
+                    .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .unwrap()
+                    .secret_key(keys[side].clone())
+                    .relay_mode(RelayMode::Disabled)
+                    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                    .member_fusion(
+                        crate::member_service::FUSED_MEMBER_ALPN,
+                        Peer(keys[1 - side].public()),
+                    )
+                    .admission_timeout(IO)
+                    .bind(Duration::from_secs(45))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let server = endpoints.pop().unwrap();
+        let client = endpoints.pop().unwrap();
+        // Exercise the upstream prefix queues on one side and direct
+        // acceptance on the other, as in a mixed member session.
+        server
+            .set_repair_exchange(|_, _, _, _, _| async { Err(io::ErrorKind::Unsupported.into()) });
+        let (outgoing, incoming) = timeout(IO, async {
+            tokio::join!(
+                client.connect(EndpointAddr::new(server.id()).with_addrs(server.addr().addrs)),
+                server.accept()
+            )
+        })
+        .await
+        .unwrap();
+        (
+            client,
+            server,
+            outgoing.unwrap(),
+            incoming.unwrap().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn buffered_datagrams_yield_after_one_batch_and_drain_on_close() {
+        let (_client, _server, tx, rx) = member_pair().await;
+        let (input, _) = broadcast::channel(1);
+        let before = rx.stats().frame_rx.datagram;
+        for _ in 0..65 {
+            tx.connection()
+                .send_datagram(Bytes::from_static(b"VN-data"))
+                .unwrap();
+        }
+        timeout(IO, async {
+            while rx.stats().frame_rx.datagram < before + 65 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        rx.connection().close(0u32.into(), b"drain buffered frames");
+        let received = Cell::new(0);
+        let reader = read_member_datagrams(
+            &rx,
+            &input,
+            |_| panic!("unexpected desktop frame"),
+            |bytes| {
+                assert_eq!(bytes.as_ref(), b"VN-data");
+                received.set(received.get() + 1);
+            },
+        );
+        tokio::pin!(reader);
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        assert_eq!(received.get(), 32);
+        timeout(IO, reader).await.unwrap();
+        assert_eq!(received.get(), 65);
+    }
+
+    pub(crate) async fn ping_server(connection: &MemberConnection) {
+        serve_incoming(
+            connection,
+            &DatagramLease::default(),
+            #[cfg(feature = "nat-lab-test-hooks")]
+            &Default::default(),
+            |work| async move {
+                let MemberWork::Ping(stream) = work else {
+                    panic!("expected ping")
+                };
+                crate::member_service::serve_ping(stream, IO).await.unwrap();
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_member_clipboard_does_not_redial_a_scoped_guest_alpn() {
+        use crate::admission_proof::{AdmissionScope, AdmissionSecret};
+        let local = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
+        let gate = crate::admission_gate::AdmissionGate::new(
+            local,
+            AdmissionScope::new([1; 32], 1),
+            Some(AdmissionSecret::generate()),
+        );
+        let clipboard = crate::clipboard::CLIPBOARD_ALPNS[0];
+        gate.update_authorization([*local.as_bytes(), *peer.as_bytes()], []);
+        gate.update_service_policy(
+            clipboard,
+            vec![(*peer.as_bytes(), u64::MAX)],
+            Default::default(),
+        );
+        let attempts = Cell::new(0);
+        let dial = || {
+            dial_scoped_service(
+                &gate,
+                EndpointAddr::new(peer),
+                MemberService::Clipboard,
+                |_| async { Err(io::Error::from(io::ErrorKind::Unsupported).into()) },
+                |_, alpn| {
+                    attempts.set(attempts.get() + 1);
+                    std::future::ready(Ok(alpn))
+                },
+            )
+        };
+        let error = dial().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(attempts.get(), 0);
+        gate.update_authorization([*local.as_bytes()], []);
+        assert_eq!(dial().await.unwrap(), clipboard);
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn maintenance_and_pairing_progress_with_ordinary_admission_saturated() {
+        let (client, server, tx, rx) = member_pair().await;
+        let (started, mut ready) = mpsc::unbounded_channel();
+        let lease = DatagramLease::default();
+        #[cfg(feature = "nat-lab-test-hooks")]
+        let fault = Default::default();
+        let serve = serve_incoming(
+            &rx,
+            &lease,
+            #[cfg(feature = "nat-lab-test-hooks")]
+            &fault,
+            |work| {
+                let started = started.clone();
+                async move {
+                    match work {
+                        MemberWork::Service(service, transport) => {
+                            // Two handlers outlive the stream; the other 98
+                            // retain both halves while maintenance arrives.
+                            let held = (!matches!(
+                                service,
+                                MemberService::Web | MemberService::TcpChannel
+                            ))
+                            .then_some(transport);
+                            started.send(service).unwrap();
+                            std::future::pending::<()>().await;
+                            drop(held);
+                        }
+                        MemberWork::Maintenance(mut stream) => {
+                            let (send, recv) = stream.streams();
+                            assert_eq!(recv.read_to_end(8).await.unwrap(), b"lease");
+                            send.write_all(b"ok").await.unwrap();
+                            send.finish().unwrap();
+                        }
+                        _ => panic!("unexpected member work"),
+                    }
+                }
+            },
+        );
+        let exercise = async {
+            let web = MemberService::Web.open(&tx).await.unwrap();
+            assert_eq!(ready.recv().await.unwrap(), MemberService::Web);
+            drop(web);
+            let mut held = Vec::new();
+            for service in [
+                MemberService::DesktopStream,
+                MemberService::DesktopStreamAudio,
+                MemberService::DesktopStreamMedia,
+            ]
+            .into_iter()
+            .chain(std::iter::repeat_n(MemberService::TcpForward, 95))
+            {
+                held.push(service.open(&tx).await.unwrap());
+                assert_eq!(ready.recv().await.unwrap(), service);
+            }
+            let mut data = tx.open_paired_data(0).await.unwrap();
+            let mut header = [0; 26];
+            header[0] = MemberService::TcpChannel as u8;
+            data.streams().0.write_all(&header).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), tx.open_bi())
+                    .await
+                    .is_err()
+            );
+            let mut renewal = tx.open_maintenance_bi().await.unwrap();
+            let mut control = tx.open_business_control().await.unwrap();
+            control.streams().0.write_all(&header).await.unwrap();
+            assert_eq!(ready.recv().await.unwrap(), MemberService::TcpChannel);
+            drop((control, data));
+            for turn in 0..3 {
+                if turn == 1 {
+                    // One more classified business is now waiting for a handler.
+                    held.push(MemberService::TcpForward.open(&tx).await.unwrap());
+                }
+                if turn != 0 {
+                    renewal = tx.open_maintenance_bi().await.unwrap();
+                }
+                let (send, recv) = renewal.streams();
+                send.write_all(b"lease").await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(8).await.unwrap(), b"ok");
+                assert!(ready.try_recv().is_err());
+            }
+            assert_eq!(
+                client.selected_connection(server.id()).unwrap().stable_id(),
+                tx.stable_id()
+            );
+        };
+        tokio::select! {
+            _ = serve => panic!("ingress retired before renewal"),
+            result = timeout(IO, exercise) => result.unwrap(),
+        }
+        tokio::join!(client.close(), server.close());
     }
 }

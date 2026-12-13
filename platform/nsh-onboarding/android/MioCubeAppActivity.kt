@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.longbridge.nsh.NshView
@@ -62,6 +63,17 @@ class MioCubeAppActivity : Activity() {
                 NativeAndroidBridge.initAppContext(this)
             } catch (failure: RuntimeException) {
                 return showFatalBridgeError(failure)
+            }
+            val app = applicationContext
+            fileCopies.execute {
+                try {
+                    AndroidFileBridge.reconcileSendStaging(app)
+                } catch (error: Exception) {
+                    Log.e("MioCube", "Send staging cleanup failed", error)
+                    runOnUiThread {
+                        Toast.makeText(app, "未能清理上次发送的暂存文件，请检查存储空间。", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
             NativeAndroidBridge.registerWorkbench(this)
             openWorkbench(

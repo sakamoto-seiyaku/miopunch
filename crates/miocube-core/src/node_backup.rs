@@ -99,7 +99,6 @@ pub struct PortableNode {
     pub recoveries: Vec<crate::management_recovery_wire::RecoveryProof>,
     #[serde(default)]
     pub admission: crate::node_control_backup::AdmissionLedger,
-    #[serde(default)]
     pub native_rotation: crate::node_control_backup::NativeRotationState,
     pub settings: PortableSettings,
 }
@@ -123,13 +122,14 @@ impl PortableNode {
         SigningKey::from_bytes(&self.key).verifying_key()
     }
     pub fn verify(&self) -> io::Result<()> {
-        let (auth, _) = ServiceBundle {
-            management: self.records.clone(),
-            services: self.services.clone(),
-        }
-        .verify(self.network)?;
+        let (auth, _) = ServiceBundle::verify_parts(self.network, &self.records, &self.services)?;
         if self.records.first().map(|(h, _)| Hash::digest(h)) != Some(self.network.genesis)
-            || self.generation > i64::MAX as u64
+            || self.generation > self.native_rotation.high_water
+            || self
+                .native_rotation
+                .rotations
+                .iter()
+                .any(|round| round.generation > self.generation)
             || self.recovery_saved && !self.recovery_exported
             || self
                 .genesis_seed
@@ -367,7 +367,10 @@ mod tests {
                         group_id: root.verifying_key(),
                         action: GroupAction::Create {
                             initial_members: vec![
-                                (GroupMember::Individual(root.verifying_key()), Access::manage()),
+                                (
+                                    GroupMember::Individual(root.verifying_key()),
+                                    Access::manage(),
+                                ),
                                 (
                                     GroupMember::Individual(member.verifying_key()),
                                     Access::manage(),
@@ -417,6 +420,7 @@ mod tests {
             iroh_base::EndpointId::from_bytes(member.verifying_key().as_bytes()).unwrap(),
         );
         let native_rotation = NativeRotationState {
+            high_water: 2,
             rotations: vec![RetainedRotation {
                 generation: 1,
                 proposal: encode(&signed_proposal).unwrap(),
@@ -487,6 +491,11 @@ mod tests {
         let restored = NodeBackup::import_encrypted(&encoded, passphrase).unwrap();
         assert_eq!(restored.package, backup.package);
         assert_eq!(restored.node.key, backup.node.key);
+        assert_eq!(restored.node.generation, 1);
+        assert_eq!(restored.node.native_rotation.high_water, 2);
+        let mut payload = serde_json::to_value(&restored.node).unwrap();
+        payload.as_object_mut().unwrap().remove("native_rotation");
+        assert!(serde_json::from_value::<PortableNode>(payload).is_err());
         let plain = Zeroizing::new(
             serde_json::to_string(&BackupPayload {
                 package: backup.package.clone(),

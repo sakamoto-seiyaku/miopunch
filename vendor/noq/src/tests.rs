@@ -840,18 +840,29 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
     let (client, server) = (client.unwrap(), server.unwrap());
     client.enable_bi_control_reserve();
     server.enable_bi_control_reserve();
-    server.enable_bi_control_reserve(); // Installation does not add another credit.
+    server.enable_bi_control_reserve(); // Reinstalling must not grow the window.
     let wait = Duration::from_millis(30);
     assert!(tokio::time::timeout(wait, client.open_bi()).await.is_err());
     assert!(
-        tokio::time::timeout(wait, client.open_bi_with_control_reserve())
+        tokio::time::timeout(wait, client.open_member_business())
             .await
             .is_err()
     );
 
+    assert!(
+        tokio::time::timeout(wait, client.open_member_maintenance())
+            .await
+            .is_err()
+    );
+    for open in [client.open_single_business(), client.open_paired_data()] {
+        assert!(tokio::time::timeout(wait, open).await.is_err());
+    }
+
+    // At count one the first business shares the maintenance slot, but
+    // never the last pairing credit.
     server.set_max_concurrent_bi_streams(1u32.into());
     let business = tokio::time::timeout(Duration::from_secs(2), async {
-        let (mut send, recv) = client.open_bi_with_control_reserve().await.unwrap();
+        let (mut send, recv) = client.open_member_business().await.unwrap();
         send.write_all(b"held").await.unwrap();
         let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
         peer_recv.read_exact(&mut [0; 4]).await.unwrap();
@@ -859,12 +870,33 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
     })
     .await
     .unwrap();
-    let mut next_business = std::pin::pin!(client.open_bi_with_control_reserve());
+    let mut next_business = std::pin::pin!(client.open_member_business());
     assert!(
         tokio::time::timeout(wait, &mut next_business)
             .await
             .is_err()
     );
+    assert!(
+        tokio::time::timeout(wait, client.open_member_maintenance())
+            .await
+            .is_err()
+    );
+    // Count two gives a window of three, one for each class. Growing the window
+    // must not let an already parked business take the maintenance credit.
+    server.set_max_concurrent_bi_streams(2u32.into());
+    let maintenance = tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut send, recv) = tokio::select! {
+            biased;
+            _ = &mut next_business => panic!("ordinary stream stole maintenance credit"),
+            result = client.open_member_maintenance() => result.unwrap(),
+        };
+        send.write_all(b"lease").await.unwrap();
+        let (peer_send, mut peer_recv) = server.accept_bi().await.unwrap();
+        peer_recv.read_exact(&mut [0; 5]).await.unwrap();
+        (send, recv, peer_send, peer_recv)
+    })
+    .await
+    .unwrap();
     for _ in 0..4 {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (mut send, recv) = client.open_bi().await.unwrap();
@@ -882,8 +914,13 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
         );
     }
 
+    assert!(
+        tokio::time::timeout(wait, client.open_member_maintenance())
+            .await
+            .is_err()
+    );
     server.set_max_concurrent_bi_streams(0u32.into());
-    drop(business);
+    drop((business, maintenance));
     // Already advertised QUIC credit cannot be withdrawn. Consume its final
     // control slot, then zero prevents further replenishment, as upstream does.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -906,7 +943,25 @@ async fn bidi_control_reserve_preserves_zero_and_dynamic_application_capacity() 
         .await
         .unwrap()
         .unwrap();
-    drop(resumed);
+    // The peer can return credit before we drain our final receive half.
+    // Releasing it must wake an ordinary open even without another MAX_STREAMS.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut send, mut recv) = resumed;
+        send.write_all(b"request").await.unwrap();
+        send.finish().unwrap();
+        let (mut reply, mut request) = server.accept_bi().await.unwrap();
+        assert_eq!(request.read_to_end(16).await.unwrap(), b"request");
+        reply.write_all(b"reply").await.unwrap();
+        reply.finish().unwrap();
+        assert_eq!(reply.stopped().await.unwrap(), None);
+        let mut pending = std::pin::pin!(client.open_member_business());
+        assert!(tokio::time::timeout(wait, &mut pending).await.is_err());
+        let (opened, response) = tokio::join!(&mut pending, recv.read_to_end(16));
+        assert_eq!(response.unwrap(), b"reply");
+        drop(opened.unwrap());
+    })
+    .await
+    .unwrap();
     client.close(0u32.into(), b"capacity test complete");
     endpoint.wait_idle().await;
 }
@@ -1101,6 +1156,153 @@ async fn stream_stopped() {
     let (client, conn) = tokio::join!(client, server);
     client.expect("timeout");
     drop(conn);
+}
+
+#[tokio::test]
+async fn immediate_and_waiting_admission_share_the_same_recall_fence() {
+    let endpoint = endpoint();
+    let (conn, peer) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+    // No yield to the driver until the first queue has been recalled.
+    let one = std::num::NonZeroUsize::MIN;
+    let data = Bytes::from_static(b"vn");
+    let high = Bytes::from_static(b"di");
+    assert_eq!(
+        conn.try_send_datagram_non_evicting(data.clone(), Some((8, one)))
+            .unwrap(),
+        (None, Some(8))
+    );
+    let (blocked, head) = conn
+        .try_send_datagram_non_evicting(data.clone(), Some((9, one)))
+        .unwrap();
+    assert_eq!(head, Some(8));
+    let blocked = blocked.unwrap();
+    assert_eq!(blocked.as_ptr(), data.as_ptr());
+    let mut wait = pin!(conn.send_normal_datagram_wait_bounded(blocked, 9, one));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll_with_oldest(&mut cx).is_pending());
+    assert_eq!(
+        conn.try_send_datagram_non_evicting(high.clone(), None)
+            .unwrap(),
+        (None, Some(8))
+    );
+    assert_eq!(conn.purge_datagrams_by_tags(&[7, 8]), 1);
+    assert!(matches!(
+        wait.as_mut().poll_with_oldest(&mut cx),
+        Poll::Ready(Ok(Some(9)))
+    ));
+    assert_eq!(conn.normal_datagram_backlog().1, 1);
+    assert_eq!(conn.purge_datagrams_by_tag(9), 1);
+    assert_eq!(conn.normal_datagram_backlog(), (None, 0, 0, 0));
+    let received = tokio::time::timeout(Duration::from_secs(2), peer.read_datagram())
+        .await
+        .unwrap();
+    assert_eq!(received.unwrap(), high);
+}
+
+#[tokio::test]
+async fn delivery_progress_distinguishes_paused_reader_from_incremental_credit() {
+    let mut config = TransportConfig::default();
+    config.stream_receive_window(1024u32.into());
+    let endpoint = endpoint_with_config(config);
+    let (conn, peer) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut send = conn.open_uni().await.unwrap();
+        let control = send.control();
+        let frame = [7; 3072];
+        assert_eq!(send.write(&frame).await.unwrap(), 1024);
+        let mut recv = peer.accept_uni().await.unwrap();
+        let (end, _, limit) = control.delivery_progress().unwrap();
+        assert_eq!((end, limit), (1024, 1024));
+        let write = send.write_all(&frame[1024..]);
+        let drain = async {
+            let mut chunk = [0; 256];
+            for _ in 0..12 {
+                recv.read_exact(&mut chunk).await.unwrap();
+                assert_eq!(chunk, [7; 256]);
+                tokio::task::yield_now().await;
+            }
+        };
+        let (result, ()) = tokio::join!(write, drain);
+        result.unwrap();
+        let (accepted, acked, credit) = control.delivery_progress().unwrap();
+        assert_eq!(accepted, 3072);
+        assert!(acked <= accepted && credit >= accepted);
+        send.reset(0u32.into()).unwrap();
+        assert!(control.delivery_progress().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_and_cancelled_drains_leave_no_waiters_on_live_connection() {
+    let endpoint = endpoint();
+    let (conn, peer) = tokio::try_join!(
+        endpoint
+            .connect(endpoint.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { endpoint.accept().await.unwrap().await }
+    )
+    .unwrap();
+    let mut send = conn.open_uni().await.unwrap();
+    let control = send.control();
+    let count = || conn.0.lock_without_waking("count").stopped.len();
+    let mut first = send.stopped();
+    let mut cancelled = control.stopped();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut first).poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut cancelled).poll(&mut cx).is_pending());
+    drop(cancelled);
+    assert_eq!(count(), 1);
+    drop(first);
+    assert_eq!(count(), 0);
+
+    let (accepted, acked, credit) = send.delivery_progress().unwrap();
+    assert_eq!((accepted, acked), (0, 0));
+    assert!(credit > 0);
+    send.set_affinity(StreamAffinity::Block).unwrap();
+    send.write_all(b"video").await.unwrap();
+    assert_eq!(control.delivery_progress(), Some((5, 0, credit)));
+    send.set_affinity(StreamAffinity::Any).unwrap();
+    let mut recv = peer.accept_uni().await.unwrap();
+    recv.read_exact(&mut [0; 5]).await.unwrap();
+    let probe = conn
+        .path(PathId::ZERO)
+        .unwrap()
+        .start_fresh_probe()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (a, b) = tokio::join!(probe.wait_acknowledged(), probe.wait_acknowledged());
+        a.unwrap();
+        b.unwrap();
+        probe.wait_acknowledged().await.unwrap();
+        assert_eq!(send.delivery_progress().unwrap().1, 5);
+        send.finish().unwrap();
+        let (a, b) = tokio::join!(send.stopped(), control.stopped());
+        assert_eq!(a.unwrap(), None);
+        assert_eq!(b.unwrap(), None);
+        assert_eq!(count(), 0);
+        assert_eq!(control.stopped().await.unwrap(), None);
+        assert_eq!(count(), 0);
+        assert!(control.delivery_progress().is_none());
+    })
+    .await
+    .unwrap();
+    assert!(conn.close_reason().is_none());
+    conn.close(0u32.into(), b"done");
+    assert!(probe.wait_acknowledged().await.is_err());
 }
 
 #[tokio::test]

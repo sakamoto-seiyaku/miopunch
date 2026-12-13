@@ -111,7 +111,7 @@ impl Ui {
                 )),
             Stage::Recovery => self.recovery(true, p),
             Stage::Starting => section("正在读取本地身份…", p),
-            Stage::AwaitingApproval => section("正在等待审批或接收入网材料", p)
+            Stage::AwaitingApproval => section("申请已送达，正在等待管理员审批", p)
                 .child(note(
                     "请让管理员核对设备 ID。重新打开页面可继续当前申请。",
                     p,
@@ -120,12 +120,17 @@ impl Ui {
                     self.state.with(|s| grouped_node_id(string(&s.web["id"])))
                 }))
                 .child(self.command("继续当前申请", "retry", Value::Null, p)),
-            Stage::Contacting => section("来宾邀请尚未兑换", p).child(self.command(
-                "继续兑换",
-                "redeem",
-                Value::Null,
+            Stage::Contacting if self.state.with(|s| s.guest_mode) => section(
+                "来宾邀请尚未兑换",
                 p,
-            )),
+            )
+            .child(self.command("继续兑换", "redeem", Value::Null, p)),
+            Stage::Contacting => section("尚未确认申请送达", p)
+                .child(note("请检查网络连接，重试将沿用原申请。", p))
+                .child(self.command("重试发送", "retry", Value::Null, p)),
+            Stage::Saving => section("正在完成加入", p)
+                .child(note("正在接收并保存入网材料。", p))
+                .child(self.command("继续接收", "retry", Value::Null, p)),
             Stage::Rejected => section("管理员已拒绝本次申请", p).child(self.command(
                 "重新申请",
                 "retryManual",
@@ -212,15 +217,18 @@ impl Ui {
     pub(super) fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
         // Keep typing, focus and scroll independent of transfer/terminal traffic.
         let model = computed(move || {
-            let mut s = self.state.get();
-            s.message.clear();
-            for key in ["files", "message", "forward", "replaced"] {
-                s.web[key] = Value::Null;
-            }
-            if s.web["terminal"].is_object() {
-                s.web["terminal"]["output"] = Value::Null;
-            }
-            s
+            self.state.with(|s| Snapshot {
+                scope: s.scope,
+                stage: s.stage.clone(),
+                administrator: s.administrator,
+                holds_genesis: s.holds_genesis,
+                guest_mode: s.guest_mode,
+                devices: s.devices.clone(),
+                requests: s.requests.clone(),
+                display_name: s.display_name.clone(),
+                web: s.web.clone(),
+                ..Default::default()
+            })
         });
         let title = match &route {
             Route::Network => "网络",
@@ -312,19 +320,23 @@ impl Ui {
     }
 
     fn transfers(self, p: UiPalette) -> View {
-        let files = computed(move || self.state.with(|s| s.web["files"].clone()));
+        let tasks = computed(move || self.state.with(|s| s.web_tasks.clone()));
+        let receiving = computed(move || {
+            self.state.with(|s| {
+                (
+                    s.web_receiving,
+                    s.web["services"]["services"][0]["capable"] == true,
+                )
+            })
+        });
         section("文件传输", p)
             .child(note(
                 "接收仅在本次打开期间启用。文件先存入本站私有存储，需另行下载到设备。",
                 p,
             ))
             .child(dynamic(move || {
-                let files = files.get();
-                let enabled = files["enabled"] == true;
-                let capable = self
-                    .state
-                    .with(|s| s.web["services"]["services"][0]["capable"] == true);
-                let mut tasks = stack().child(button_row().child(if capable {
+                let (enabled, capable) = receiving.get();
+                button_row().child(if capable {
                     self.command(
                         if enabled {
                             "停止接收"
@@ -337,85 +349,80 @@ impl Ui {
                     )
                 } else {
                     action_button("平台不支持文件存储", ButtonVariant::Ghost, false, || {}, p)
-                }));
-                for task in rows(&files["tasks"]) {
-                    let receive = task["direction"] == "receive";
-                    let status = string(&task["state"]);
-                    let id = &task["id"];
-                    let mut controls = button_row();
-                    let label = match status {
-                        "awaiting_approval" if receive => {
-                            controls = controls
-                                .child(self.command("接收", "accept", id.clone(), p))
-                                .child(self.command("拒绝", "reject", id.clone(), p));
-                            "等待接收"
-                        }
-                        "complete" if receive => {
-                            let name = &task["receipt"]["saved_name"];
-                            if name.is_string() {
-                                controls = controls.child(self.command(
-                                    "下载到设备",
-                                    "download",
-                                    name.clone(),
-                                    p,
-                                ));
-                            }
-                            "已存入本站"
-                        }
-                        "complete" => "已发送",
-                        "cancelled" => "已取消",
-                        "failed" | "not_sent" => "传输失败",
-                        "paused" | "interrupted" | "result_unconfirmed" => {
-                            if !receive && status == "paused" && task["error"] != "restart_required"
-                            {
-                                controls = controls.child(self.command(
-                                    "重选文件续传",
-                                    "resume",
-                                    id.clone(),
-                                    p,
-                                ));
-                            }
-                            "传输中断或结果待确认"
-                        }
-                        _ => {
-                            controls =
-                                controls.child(self.command("取消", "cancel", id.clone(), p));
-                            "传输中"
-                        }
-                    };
-                    if !receive
-                        && task["can_check_saved"] == true
-                        && matches!(status, "paused" | "result_unconfirmed")
-                    {
-                        controls = controls.child(self.command("核对结果", "check", id.clone(), p));
-                    }
-                    let reason = match string(&task["error"]) {
-                        "access_revoked" => Some("未授权或访问已撤销"),
-                        "service_disabled" => Some("对端未启用文件接收"),
-                        "integrity_mismatch" => Some("内容校验不匹配"),
-                        "restart_required" => Some("需要重新发送"),
-                        "save_failed" => Some("保存失败，请检查存储空间"),
-                        "rejected" => Some("接收方已拒绝"),
-                        _ => None,
-                    };
-                    tasks = tasks.child(
-                        stack()
-                            .child(text(format!("{} · {label}", string(&task["name"]))))
-                            .child(note(
-                                format!(
-                                    "{} · {} / {} 字节",
-                                    short_id(string(&task["peer"])),
-                                    task["bytes"],
-                                    task["size"]
-                                ),
-                                p,
-                            ))
-                            .child(reason.map(|line| note(line, p)))
-                            .child(controls),
-                    );
-                }
-                tasks
+                })
             }))
+            .child(each(
+                tasks,
+                |task| string(&task["id"]).to_owned(),
+                move |task, _| dynamic(move || task.with(|task| self.transfer_row(task, p))),
+            ))
+    }
+
+    fn transfer_row(self, task: &Value, p: UiPalette) -> View {
+        #[cfg(test)]
+        tests::ROW_BUILDS.with(|count| count.set(count.get() + 1));
+        let receive = task["direction"] == "receive";
+        let status = string(&task["state"]);
+        let id = &task["id"];
+        let mut controls = button_row();
+        let label = match status {
+            "awaiting_approval" if receive => {
+                controls = controls
+                    .child(self.command("接收", "accept", id.clone(), p))
+                    .child(self.command("拒绝", "reject", id.clone(), p));
+                "等待接收"
+            }
+            "complete" if receive => {
+                let name = &task["receipt"]["saved_name"];
+                if name.is_string() {
+                    controls =
+                        controls.child(self.command("下载到设备", "download", name.clone(), p));
+                }
+                "已存入本站"
+            }
+            "complete" => "已发送",
+            "cancelled" => "已取消",
+            "failed" | "not_sent" => "传输失败",
+            "paused" | "interrupted" | "result_unconfirmed" => {
+                if !receive && status == "paused" && task["error"] != "restart_required" {
+                    controls =
+                        controls.child(self.command("重选文件续传", "resume", id.clone(), p));
+                }
+                "传输中断或结果待确认"
+            }
+            _ => {
+                controls = controls.child(self.command("取消", "cancel", id.clone(), p));
+                "传输中"
+            }
+        };
+        if !receive
+            && task["can_check_saved"] == true
+            && matches!(status, "paused" | "result_unconfirmed")
+        {
+            controls = controls.child(self.command("核对结果", "check", id.clone(), p));
+        }
+        let reason = match string(&task["error"]) {
+            "access_revoked" => Some("未授权或访问已撤销"),
+            "service_disabled" => Some("对端未启用文件接收"),
+            "integrity_mismatch" => Some("内容校验不匹配"),
+            "restart_required" => Some("需要重新发送"),
+            "save_failed" => Some("保存失败，请检查存储空间"),
+            "rejected" => Some("接收方已拒绝"),
+            _ => None,
+        };
+        stack()
+            .child(text(format!("{} · {label}", string(&task["name"]))))
+            .child(note(
+                format!(
+                    "{} · {} / {} 字节",
+                    short_id(string(&task["peer"])),
+                    task["bytes"],
+                    task["size"]
+                ),
+                p,
+            ))
+            .child(reason.map(|line| note(line, p)))
+            .child(controls)
     }
 
     fn device(self, s: &Snapshot, id: &str, p: UiPalette) -> View {
@@ -528,8 +535,7 @@ impl Ui {
                 p,
             ))
             .child(scroll().h(px(240.0)).child(text(move || {
-                self.state
-                    .with(|s| string(&s.web["terminal"]["output"]).to_owned())
+                self.state.with(|s| s.terminal_output.to_string())
             })))
             .child(text_field("输入一行", "发送时自动回车", line, p))
             .child(
@@ -570,7 +576,7 @@ impl Ui {
             })))
             .child(text(move || {
                 self.state.with(|s| {
-                    let reply = &s.web["forward"];
+                    let reply = &s.web_forward;
                     if reply["peer"] == output_peer && reply["protocol"] == protocol {
                         string(&reply["text"]).to_owned()
                     } else {
@@ -836,6 +842,10 @@ fn unavailable(s: &Snapshot, id: &str, service: &str) -> Option<&'static str> {
         Some("对端平台不支持")
     } else if declaration["enabled"] == false {
         Some("对端未启用")
+    } else if service == "desktop_stream"
+        && (declaration["capable"] != true || declaration["enabled"] != true)
+    {
+        Some("尚未确认对端开启桌面共享，请同步服务权限")
     } else if s.web["offline"] == true {
         Some("浏览器离线")
     } else if !s.guest_mode && !allowed(rule, string(&s.web["id"])) {
@@ -846,5 +856,96 @@ fn unavailable(s: &Snapshot, id: &str, service: &str) -> Option<&'static str> {
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn terminal_only_frame_builds_no_transfer_rows() {
+        use nsh_core::{ApproxTextEngine, Core, Points, Size, time::Clock};
+        use std::{
+            sync::OnceLock,
+            time::{Duration, SystemTime},
+        };
+
+        #[component]
+        fn Panel() -> impl IntoElement {
+            static WORKER: OnceLock<Worker> = OnceLock::new();
+            let worker = WORKER.get_or_init(|| Worker {
+                sender: tokio::sync::mpsc::unbounded_channel().0,
+                state: Default::default(),
+            });
+            let ui = Ui::new(
+                worker,
+                Snapshot {
+                    web_tasks: (0..64)
+                        .map(|id| json!({"id":id.to_string(), "state":"paused"}).into())
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            element::set_interval(Duration::from_secs(1), move || {
+                let mut next = ui.state.get_untracked();
+                next.terminal_output = "new output".into();
+                ui.state.set(next);
+            });
+            view()
+                .child(text(move || {
+                    ui.state.with(|s| s.terminal_output.to_string())
+                }))
+                .child(ui.transfers(UiPalette::light()))
+        }
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(480.)));
+        core.set_content_culling(false);
+        ROW_BUILDS.with(|count| count.set(0));
+        core.mount_root(&element::Root::of::<Panel>());
+        core.commit().unwrap();
+        core.run_component_tasks();
+        assert_eq!(ROW_BUILDS.with(|count| count.replace(0)), 64);
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+        let update = core.commit().unwrap();
+        assert!(update.items.iter().any(|item| matches!(
+            item, nsh_core::MountItem::Text { text, .. } if text.text == "new output"
+        )));
+        assert_eq!(ROW_BUILDS.with(|count| count.get()), 0);
+    }
+
+    #[test]
+    fn watch_requires_an_active_declaration_for_this_peer_and_service() {
+        let mut snapshot = Snapshot {
+            web: json!({"id":"local", "services":{"policies":[{
+                "provider":"peer", "service":"desktop_stream", "rule":{"allowed":["local"]}
+            }]}})
+            .into(),
+            ..Snapshot::default()
+        };
+        for declarations in [
+            json!([]),
+            json!([{"provider":"other","service":"desktop_stream","capable":true,"enabled":true}]),
+            json!([{"provider":"peer","service":"files","capable":true,"enabled":true}]),
+            json!([{"provider":"peer","service":"desktop_stream","enabled":true}]),
+            json!([{"provider":"peer","service":"desktop_stream","capable":true,"enabled":false}]),
+            json!([{"provider":"peer","service":"desktop_stream","capable":false,"enabled":true}]),
+        ] {
+            std::sync::Arc::make_mut(&mut snapshot.web)["services"]["declarations"] = declarations;
+            assert!(unavailable(&snapshot, "peer", "desktop_stream").is_some());
+        }
+        std::sync::Arc::make_mut(&mut snapshot.web)["services"]["declarations"] = json!([{
+            "provider":"peer","service":"desktop_stream","capable":true,"enabled":true
+        }]);
+        assert_eq!(unavailable(&snapshot, "peer", "desktop_stream"), None);
+        std::sync::Arc::make_mut(&mut snapshot.web)["services"]["policies"] = json!([]);
+        assert!(unavailable(&snapshot, "peer", "desktop_stream").is_some());
     }
 }

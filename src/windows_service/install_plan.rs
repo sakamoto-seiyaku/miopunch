@@ -985,42 +985,32 @@ pub mod release {
         /// unrelated files. Walk the actual tree before opening nested paths.
         pub fn inventory(&self, root: &Path, installed: bool) -> Result<Vec<ReleaseFile>> {
             self.validate()?;
-            reject_link(root)?;
-            let mut files = Vec::new();
-            let mut pending = vec![root.to_owned()];
-            while let Some(dir) = pending.pop() {
-                for item in fs::read_dir(dir)? {
-                    let path = item?.path();
-                    let metadata = reject_link(&path)?;
-                    let name = path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if metadata.is_dir()
-                        && self
-                            .files
-                            .iter()
-                            .any(|e| e.path.starts_with(&format!("{name}/")))
-                    {
-                        pending.push(path);
-                    } else if metadata.is_file()
-                        && (name == MANIFEST
-                            || (installed && name == UNINSTALL)
-                            || self.files.iter().any(|e| e.path == name))
-                    {
-                        files.push(ReleaseFile {
-                            path: name,
-                            size: metadata.len(),
-                            sha256: digest(&path)?,
-                        });
-                    } else {
-                        return Err(Error::other(format!("unmanaged release object: {name}")));
-                    }
-                }
+            inventory_tree(root, |name, directory| {
+                self.owns(name, directory, installed)
+            })
+        }
+
+        fn owns(&self, name: &str, directory: bool, installed: bool) -> bool {
+            if directory {
+                self.files
+                    .iter()
+                    .any(|e| e.path.starts_with(&format!("{name}/")))
+            } else {
+                name == MANIFEST
+                    || (installed && name == UNINSTALL)
+                    || self.files.iter().any(|e| e.path == name)
             }
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-            Ok(files)
+        }
+
+        /// A staged or partially discarded release may be incomplete or
+        /// locked. Check every name without opening files for hashing.
+        pub fn check_partial(&self, root: &Path) -> Result<()> {
+            self.validate()?;
+            walk_tree(
+                root,
+                |name, directory| self.owns(name, directory, true),
+                |_, _| Ok(()),
+            )
         }
 
         pub fn verify(&self, root: &Path, installed: bool) -> Result<()> {
@@ -1035,6 +1025,155 @@ pub mod release {
                 return Err(Error::other("release inventory or SHA-256 mismatch"));
             }
             Ok(())
+        }
+    }
+
+    fn inventory_tree(
+        root: &Path,
+        allowed: impl Fn(&str, bool) -> bool,
+    ) -> Result<Vec<ReleaseFile>> {
+        let mut files = Vec::new();
+        walk_tree(root, allowed, |name, size| {
+            files.push(ReleaseFile {
+                sha256: digest(&root.join(&name))?,
+                path: name,
+                size,
+            });
+            Ok(())
+        })?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    fn walk_tree(
+        root: &Path,
+        allowed: impl Fn(&str, bool) -> bool,
+        mut file: impl FnMut(String, u64) -> Result<()>,
+    ) -> Result<()> {
+        reject_link(root)?;
+        let mut pending = vec![root.to_owned()];
+        while let Some(dir) = pending.pop() {
+            for item in fs::read_dir(dir)? {
+                let path = item?.path();
+                let metadata = reject_link(&path)?;
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if metadata.is_dir() && allowed(&name, true) {
+                    pending.push(path);
+                } else if metadata.is_file() && allowed(&name, false) {
+                    file(name, metadata.len())?;
+                } else {
+                    return Err(Error::other(format!("unmanaged release object: {name}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pre_nsis_file(name: &str, directory: bool) -> bool {
+        if directory {
+            name == "media-runtime"
+        } else {
+            ROOT_FILES.contains(&name)
+                || MEDIA.contains(&name)
+                || matches!(
+                    name,
+                    ".wintun-owner.json"
+                        | "media-runtime/FFmpeg-LICENSE.txt"
+                        | "media-runtime/MioCube-bridge-LICENSE-MIT.txt"
+                        | "media-runtime/ffmpeg-receipt.json"
+                )
+        }
+    }
+
+    /// Only a new apply with an independently verified SCM registration may
+    /// adopt a manifestless deployment. Never manufacture a version or manifest
+    /// for the backup: rollback must return precisely the original tree.
+    #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+    pub enum InstalledRelease {
+        Managed(ReleaseManifest),
+        PreNsis,
+    }
+
+    impl InstalledRelease {
+        pub fn inspect(root: &Path, allow_adoption: bool) -> Result<(Self, Vec<ReleaseFile>)> {
+            reject_link(root)?;
+            let previous = match reject_link(&root.join(MANIFEST)) {
+                Ok(_) => Self::Managed(ReleaseManifest::read(root)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && allow_adoption => Self::PreNsis,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(Error::other(
+                        "missing manifest and no verified pre-NSIS service",
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let files = previous.inventory(root)?;
+            Ok((previous, files))
+        }
+
+        pub fn validate_snapshot(&self, files: &[ReleaseFile]) -> Result<()> {
+            match self {
+                Self::Managed(manifest) => {
+                    manifest.validate()?;
+                    if !files.iter().any(|f| f.path == MANIFEST)
+                        || files.iter().any(|f| !manifest.owns(&f.path, false, true))
+                    {
+                        return Err(Error::other("invalid managed backup inventory"));
+                    }
+                }
+                Self::PreNsis => {
+                    if files.iter().any(|f| !pre_nsis_file(&f.path, false)) {
+                        return Err(Error::other("invalid pre-NSIS backup inventory"));
+                    }
+                    for required in [HOST, CLI, "wintun.dll"] {
+                        if !files.iter().any(|f| f.path == required && f.size > 0) {
+                            return Err(Error::other(format!(
+                                "incomplete pre-NSIS installation: {required}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub fn check_partial(&self, root: &Path, files: &[ReleaseFile]) -> Result<()> {
+            walk_tree(
+                root,
+                |name, directory| {
+                    if directory {
+                        match self {
+                            Self::Managed(manifest) => manifest.owns(name, true, true),
+                            Self::PreNsis => pre_nsis_file(name, true),
+                        }
+                    } else {
+                        files.iter().any(|f| f.path == name)
+                    }
+                },
+                |_, _| Ok(()),
+            )
+        }
+
+        pub fn version(&self) -> Option<&str> {
+            match self {
+                Self::Managed(manifest) => Some(&manifest.version),
+                Self::PreNsis => None,
+            }
+        }
+
+        pub fn inventory(&self, root: &Path) -> Result<Vec<ReleaseFile>> {
+            match self {
+                Self::Managed(manifest) => manifest.inventory(root, true),
+                Self::PreNsis => {
+                    let files = inventory_tree(root, pre_nsis_file)?;
+                    self.validate_snapshot(&files)?;
+                    Ok(files)
+                }
+            }
         }
     }
 
@@ -1097,6 +1236,7 @@ pub mod release {
         Committed,
         Rollback,
         RecoveryNeeded,
+        Cleaning,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1143,14 +1283,14 @@ pub mod release {
                 (Applying, Integrate) => Ok(Verified),
                 (Verified, Commit) => Ok(Committed),
                 (Applying | Rollback | RecoveryNeeded, Restore) => Ok(Rollback),
-                (Staging | Committed | Rollback, Cleanup) => Ok(self),
+                (Staging | Committed | Rollback | Cleaning, Cleanup) => Ok(Cleaning),
                 _ => Err(Error::other("invalid installer transition")),
             }
         }
 
         pub fn recovery(self) -> Step {
             match self {
-                Self::Staging | Self::Committed => Step::Cleanup,
+                Self::Staging | Self::Committed | Self::Cleaning => Step::Cleanup,
                 Self::Verified => Step::Commit,
                 Self::Applying | Self::Rollback | Self::RecoveryNeeded => Step::Restore,
             }
@@ -1159,6 +1299,65 @@ pub mod release {
         pub fn may_purge(self, uninstall: bool, requested: bool, owned: bool) -> bool {
             self == Self::Committed && uninstall && requested && owned
         }
+    }
+
+    /// The live namespace contains only the journal. Nothing in that reusable
+    /// directory may ever be scheduled for deletion at reboot.
+    pub const JOURNAL: &str = "transaction.json";
+    pub const JOURNAL_TEMP: &str = "transaction.tmp";
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub enum JournalLayout {
+        Absent,
+        Empty,
+        Temporary,
+        Published,
+    }
+
+    pub fn journal_layout(root: &Path) -> Result<JournalLayout> {
+        match reject_link(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(JournalLayout::Absent),
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(Error::other("invalid transaction directory"));
+            }
+            Ok(_) => (),
+        }
+        let mut layout = JournalLayout::Empty;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if !reject_link(&entry.path())?.is_file() {
+                return Err(Error::other("unexpected transaction directory entry"));
+            }
+            match entry.file_name().to_str() {
+                Some(JOURNAL) => layout = JournalLayout::Published,
+                Some(JOURNAL_TEMP) if layout != JournalLayout::Published => {
+                    layout = JournalLayout::Temporary
+                }
+                Some(JOURNAL_TEMP) => (),
+                _ => {
+                    return Err(Error::other(
+                        "unknown transaction object; retained for inspection",
+                    ));
+                }
+            }
+        }
+        Ok(layout)
+    }
+
+    #[cfg(windows)]
+    pub fn read_transaction_file(path: &Path) -> Result<fs::File> {
+        super::super::machine_data::read_transaction_file(path)
+    }
+
+    #[cfg(windows)]
+    pub fn pin_transaction_directory(path: &Path) -> Result<fs::File> {
+        super::super::machine_data::pin_transaction_directory(path)
+    }
+
+    #[cfg(windows)]
+    pub fn transaction_id() -> String {
+        format!("{:032x}", rand::random::<u128>())
     }
 
     #[cfg(windows)]
@@ -1179,7 +1378,29 @@ pub mod release {
     #[cfg(windows)]
     pub fn pin_machine_profile(data: &Path) -> Result<impl Drop> {
         let config = super::ServiceConfig::new(None, Some(data.into())).map_err(Error::other)?;
-        super::super::prepare_machine_data(&config).map_err(Error::other)
+        super::super::machine_data::pin_offline_profile(&config).map_err(Error::other)
+    }
+
+    /// Record this before committing an explicit uninstall. Re-probing after
+    /// a partial purge could mistake unrelated profile files for a flat node.
+    #[derive(Debug, Copy, Clone, Serialize, Deserialize, Eq, PartialEq)]
+    pub enum NodeRoot {
+        Flat,
+        Nested,
+    }
+
+    #[cfg(windows)]
+    pub fn machine_node_root(data: &Path) -> Result<Option<NodeRoot>> {
+        use crate::local_api::{NodeDirectory, resolve_node_directory};
+        if !data.try_exists()? {
+            return Ok(None);
+        }
+        let _guard = pin_machine_profile(data)?;
+        Ok(match resolve_node_directory(data)? {
+            NodeDirectory::Fresh { .. } => None,
+            NodeDirectory::Existing { node_dir } if node_dir == data => Some(NodeRoot::Flat),
+            NodeDirectory::Existing { .. } => Some(NodeRoot::Nested),
+        })
     }
 
     /// Return only the public ID. Never pass key material to the installer.
@@ -1197,6 +1418,15 @@ pub mod release {
         let NodeDirectory::Existing { node_dir } = resolve_node_directory(data)? else {
             return Ok(None);
         };
+        if node_dir
+            .join(crate::native_node_replacement::RETIRED)
+            .try_exists()?
+        {
+            // A verified retirement retains both retry markers, not a live key.
+            crate::native_node_replacement::replacement_paused(&node_dir)
+                .map_err(|e| Error::other(e.to_string()))?;
+            return Ok(None);
+        }
         if !node_dir.join("management.sqlite").is_file()
             || fs::metadata(node_dir.join("network.anchor"))?.len() != 64
         {
@@ -1257,6 +1487,14 @@ pub mod release {
                 assert!(!phase.may_purge(true, true, false));
                 assert!(!phase.may_purge(false, true, true));
             }
+            for phase in [Staging, Rollback, Committed, Cleaning] {
+                let retired = phase.next(Cleanup).unwrap();
+                assert_eq!(retired, Cleaning);
+                assert_eq!(retired.recovery(), Cleanup);
+                assert!(!retired.may_purge(true, true, true));
+                assert!(retired.next(Restore).is_err());
+            }
+            assert!(Applying.next(Cleanup).is_err());
             assert!(Staging.next(Commit).is_err());
             assert!(Committed.next(Restore).is_err());
         }
@@ -1295,9 +1533,56 @@ pub mod release {
         }
 
         #[test]
-        fn payload_covers_nested_media_and_detects_same_size_corruption() {
+        fn journal_layout_distinguishes_interrupted_writes_from_unknown_state() {
+            use JournalLayout::*;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("bootstrap");
+            assert_eq!(journal_layout(&root).unwrap(), Absent);
+            fs::create_dir(&root).unwrap();
+            assert_eq!(journal_layout(&root).unwrap(), Empty);
+            fs::write(root.join(JOURNAL_TEMP), b"{").unwrap();
+            assert_eq!(journal_layout(&root).unwrap(), Temporary);
+            fs::write(root.join(JOURNAL), b"published").unwrap();
+            assert_eq!(journal_layout(&root).unwrap(), Published);
+            fs::write(root.join("private"), b"keep").unwrap();
+            assert!(journal_layout(&root).is_err());
+            assert_eq!(fs::read(root.join("private")).unwrap(), b"keep");
+            fs::remove_file(root.join("private")).unwrap();
+            fs::remove_file(root.join(JOURNAL)).unwrap();
+            fs::create_dir(root.join(JOURNAL)).unwrap();
+            assert!(journal_layout(&root).is_err());
+        }
+
+        #[test]
+        fn adoption_requires_verified_service_complete_core_and_no_foreign_entries() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
+            for name in [HOST, CLI] {
+                fs::write(root.join(name), b"old").unwrap();
+            }
+            assert!(InstalledRelease::inspect(root, true).is_err());
+            fs::write(root.join("wintun.dll"), b"dll").unwrap();
+            assert!(InstalledRelease::inspect(root, false).is_err());
+            assert_eq!(
+                InstalledRelease::inspect(root, true).unwrap().0,
+                InstalledRelease::PreNsis
+            );
+            fs::create_dir(root.join("media-runtime")).unwrap();
+            for foreign in [
+                "notes.txt",
+                "media-runtime/photo.jpg",
+                "miocube-wintun.owner",
+                UNINSTALL,
+                MANIFEST,
+            ] {
+                fs::write(root.join(foreign), b"foreign").unwrap();
+                assert!(InstalledRelease::inspect(root, true).is_err(), "{foreign}");
+                assert_eq!(fs::read(root.join(foreign)).unwrap(), b"foreign");
+                fs::remove_file(root.join(foreign)).unwrap();
+            }
+        }
+
+        fn install_fixture(root: &Path) -> ReleaseManifest {
             fs::create_dir_all(root.join("media-runtime/licenses")).unwrap();
             let nested = "media-runtime/licenses/notice.txt";
             let mut manifest = ReleaseManifest {
@@ -1316,6 +1601,63 @@ pub mod release {
             }
             fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
             manifest.verify(root, false).unwrap();
+            manifest
+        }
+
+        #[test]
+        fn adoption_rolls_back_the_exact_manifestless_tree_and_managed_inventory_stays_strict() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("MioCube");
+            let backup = temp.path().join("previous");
+            fs::create_dir_all(root.join("media-runtime")).unwrap();
+            for name in ROOT_FILES
+                .into_iter()
+                .chain(MEDIA)
+                .chain([".wintun-owner.json", "media-runtime/ffmpeg-receipt.json"])
+            {
+                fs::write(root.join(name), b"old").unwrap();
+            }
+            let (old, inventory) = InstalledRelease::inspect(&root, true).unwrap();
+            assert_eq!(old, InstalledRelease::PreNsis);
+            old.validate_snapshot(&inventory).unwrap();
+            fs::rename(&root, &backup).unwrap();
+            let manifest = install_fixture(&root);
+            fs::write(root.join(UNINSTALL), b"uninstall").unwrap();
+            manifest.verify(&root, true).unwrap();
+            for adoption in [false, true] {
+                let (managed, snapshot) = InstalledRelease::inspect(&root, adoption).unwrap();
+                assert_eq!(managed, InstalledRelease::Managed(manifest.clone()));
+                managed.validate_snapshot(&snapshot).unwrap();
+                assert_eq!(
+                    install_mode(managed.version(), "1.0.0", true, true, false).unwrap(),
+                    InstallMode::RepairSameVersion
+                );
+                assert!(matches!(
+                    install_mode(managed.version(), "1.0.1", true, true, false).unwrap(),
+                    InstallMode::Upgrade { .. }
+                ));
+            }
+            fs::write(root.join("miocube-wintun.owner"), b"").unwrap();
+            assert!(InstalledRelease::inspect(&root, true).is_err());
+            fs::remove_file(root.join("miocube-wintun.owner")).unwrap();
+            assert_eq!(
+                file_rollback(true, backup.exists(), root.exists()).unwrap(),
+                FileRollback::RestoreBackup { discard_new: true }
+            );
+            assert_eq!(old.inventory(&backup).unwrap(), inventory);
+            fs::rename(&root, temp.path().join("discard")).unwrap();
+            fs::rename(&backup, &root).unwrap();
+            assert_eq!(old.inventory(&root).unwrap(), inventory);
+            assert!(!root.join(MANIFEST).exists());
+            assert_eq!(fs::read(root.join(".wintun-owner.json")).unwrap(), b"old");
+        }
+
+        #[test]
+        fn payload_covers_nested_media_and_detects_same_size_corruption() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let manifest = install_fixture(root);
+            let nested = "media-runtime/licenses/notice.txt";
             fs::write(root.join(nested), b"abd").unwrap();
             assert!(manifest.verify(root, false).is_err());
             fs::write(root.join(nested), b"abc").unwrap();

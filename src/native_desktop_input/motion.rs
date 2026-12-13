@@ -14,13 +14,25 @@ impl MotionDatagram {
     #[cfg(any(windows, test))]
     pub fn encode(self) -> [u8; DATAGRAM_BYTES] {
         let mut bytes = [0; DATAGRAM_BYTES];
+        self.write_into(&mut bytes);
+        bytes
+    }
+
+    #[cfg(any(windows, test))]
+    fn encode_owned(self) -> bytes::Bytes {
+        let mut bytes = bytes::BytesMut::zeroed(DATAGRAM_BYTES);
+        self.write_into(&mut bytes);
+        bytes.freeze()
+    }
+
+    #[cfg(any(windows, test))]
+    fn write_into(self, bytes: &mut [u8]) {
         bytes[..2].copy_from_slice(&DESKTOP_INPUT_DATAGRAM);
         bytes[2] = 1;
         bytes[4..12].copy_from_slice(&self.focus.to_be_bytes());
         bytes[12..16].copy_from_slice(&self.seq.to_be_bytes());
         bytes[16..20].copy_from_slice(&self.delta.x.to_be_bytes());
         bytes[20..24].copy_from_slice(&self.delta.y.to_be_bytes());
-        bytes
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -70,6 +82,8 @@ pub(super) struct MotionTx {
     epoch: u16,
     index: u16,
     sent: [i64; 2],
+    pub(super) checkpoint_at: Option<tokio::time::Instant>,
+    span_started: Option<tokio::time::Instant>,
     pub sequence: u64,
     pub perf: super::perf::Tx,
 }
@@ -82,6 +96,8 @@ impl MotionTx {
             epoch: 0,
             index: 0,
             sent: [0; 2],
+            checkpoint_at: None,
+            span_started: None,
             sequence: 1,
             perf: Default::default(),
         }
@@ -96,13 +112,20 @@ impl MotionTx {
             return Ok(false);
         };
         let seq = (u32::from(self.epoch) << 16) | u32::from(index);
-        if let Err(error) = sender.send(&MotionDatagram { focus, seq, delta }.encode()) {
+        if let Err(error) = sender.send_owned(MotionDatagram { focus, seq, delta }.encode_owned()) {
             self.datagrams = None;
             return Err(error);
         }
+        self.record(index, delta, tokio::time::Instant::now());
+        Ok(true)
+    }
+
+    fn record(&mut self, index: u16, delta: Point, now: tokio::time::Instant) {
         self.index = index;
         add(&mut self.sent, delta);
-        Ok(true)
+        let start = *self.span_started.get_or_insert(now);
+        self.checkpoint_at =
+            Some((now + Duration::from_millis(32)).min(start + Duration::from_millis(120)));
     }
 
     pub fn fence(&mut self, delta: Point) -> Option<MotionFence> {
@@ -251,6 +274,8 @@ impl MotionTx {
     fn advance(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
         self.index = 0;
+        self.span_started = None;
+        self.checkpoint_at = None;
         self.sent = [0; 2];
         if self.epoch == u16::MAX {
             self.datagrams = None;
@@ -401,6 +426,7 @@ mod tests {
         };
         let expected = *b"DI\x01\x00\x01\x02\x03\x04\x05\x06\x07\x08\x10\x20\x30\x40\xff\xff\xff\xec\x00\x00\x00\x48";
         assert_eq!(packet.encode(), expected);
+        assert_eq!(packet.encode_owned().as_ref(), &expected);
         assert_eq!(MotionDatagram::decode(&expected), Some(packet));
         assert_eq!(MotionDatagram::decode(&expected[..23]), None);
         for offset in [0, 1, 2, 3] {
@@ -417,10 +443,8 @@ mod tests {
         let mut rx = MotionRx::new(inbox);
         let mut perf = super::super::perf::Rx::new(true);
         let enqueue = |focus, seq, delta| {
-            send.send(bytes::Bytes::copy_from_slice(
-                &MotionDatagram { focus, seq, delta }.encode(),
-            ))
-            .unwrap();
+            send.send(MotionDatagram { focus, seq, delta }.encode_owned())
+                .unwrap();
         };
         enqueue(2, 9, Point::new(99, 99)); // another focus
         enqueue(1, 2, Point::new(5, 6));
@@ -443,6 +467,53 @@ mod tests {
         enqueue(1, 4, Point::new(99, 99)); // old epoch arrived after the click
         assert_eq!(rx.receive(1, &mut perf).await, Some(Point::new(12, 4)));
         assert_eq!(perf.dropped_stale_dgrams, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quiet_checkpoint_repairs_reordering_before_click() -> Result<(), ClientError> {
+        let (send, inbox) = tokio::sync::broadcast::channel(8);
+        let mut rx = MotionRx::new(inbox);
+        let mut tx = MotionTx::new(None);
+        let mut perf = super::super::perf::Rx::new(true);
+        assert!(tx.checkpoint_at.is_none());
+        let start = tokio::time::Instant::now();
+        for (index, dx) in [(1, 20), (2, 5), (3, 1)] {
+            tx.record(index, Point::new(dx, 0), start);
+        }
+        let enqueue = |seq, dx| {
+            send.send(
+                MotionDatagram {
+                    focus: 1,
+                    seq,
+                    delta: Point::new(dx, 0),
+                }
+                .encode_owned(),
+            )
+            .unwrap();
+        };
+        enqueue(2, 5);
+        enqueue(1, 20);
+        enqueue(3, 1);
+        assert_eq!(rx.receive(1, &mut perf).await, Some(Point::new(6, 0)));
+        assert_eq!(tx.checkpoint_at, Some(start + Duration::from_millis(32)));
+        tokio::time::sleep_until(tx.checkpoint_at.unwrap()).await;
+        let checkpoint = tx.fence(Point::default()).unwrap();
+        assert_eq!(rx.reconcile(checkpoint)?, Point::new(20, 0));
+        assert!(tx.checkpoint_at.is_none());
+        enqueue(1, 20);
+        assert_eq!(rx.receive(1, &mut perf).await, Some(Point::default()));
+        assert_eq!(
+            rx.reconcile(MotionFence {
+                next_epoch: 2,
+                total: [0; 2],
+                stream_only: false,
+            })?,
+            Point::default()
+        );
+        tx.record(1, Point::new(1, 0), start);
+        tx.record(2, Point::new(1, 0), start + Duration::from_millis(105));
+        assert_eq!(tx.checkpoint_at, Some(start + Duration::from_millis(120)));
         Ok(())
     }
 

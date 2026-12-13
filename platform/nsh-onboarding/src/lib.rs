@@ -56,7 +56,7 @@ use nsh_core::{
 };
 use onboarding_v3::QrCallbacks;
 use qrcodegen::{QrCode, QrCodeEcc};
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{path::PathBuf, rc::Rc};
 use ui_icons::{UiIcon, icon_view};
 use ui_kit::{ButtonVariant, UiPalette, action_button, inline_note, modal_backdrop_card};
 
@@ -115,6 +115,7 @@ const QR: QrCallbacks = QrCallbacks {
 #[derive(Clone, Copy)]
 pub(crate) struct Ui {
     worker: &'static Worker,
+    scope: node::NodeEpoch,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     owner: Owner,
     state: Signal<Snapshot>,
@@ -278,6 +279,7 @@ impl Ui {
     fn new(worker: &'static Worker, snapshot: Snapshot) -> Self {
         Self {
             worker,
+            scope: snapshot.scope,
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             owner: Owner::current(),
             confirm_entry: signal(confirms_entry(&snapshot.stage)),
@@ -315,7 +317,7 @@ impl Ui {
 
     fn send(&self, action: Action) {
         self.message.set(String::new());
-        if self.worker.sender.send(action).is_err() {
+        if self.worker.submit(self.scope, action).is_err() {
             self.message.set("后台节点未响应。".into());
         }
     }
@@ -324,6 +326,9 @@ impl Ui {
         if self.state.with_untracked(|current| current == &next) {
             return;
         }
+        let replaced = self
+            .state
+            .with_untracked(|current| current.scope != next.scope);
         let stage_changed = self
             .state
             .with_untracked(|current| current.stage != next.stage);
@@ -336,6 +341,10 @@ impl Ui {
         #[cfg(windows)]
         let next_selection = next.files.selection_id();
         element::batch(|| {
+            if replaced {
+                self.message.set(String::new());
+                self.close_overlay();
+            }
             if stage_changed && confirms_entry(&next.stage) {
                 self.confirm_entry.set(true);
             }
@@ -343,8 +352,9 @@ impl Ui {
                 self.navigate(Route::Devices);
                 self.delivered_join_link.set(None);
             }
+            let scope = next.scope;
             self.state.set(next);
-            self.route_deep_link();
+            Self { scope, ..self }.route_deep_link();
             #[cfg(windows)]
             {
                 if let Some(activation) = external_activation {
@@ -451,7 +461,8 @@ impl Ui {
             return;
         }
         self.pending_deep_link.set(Some(link));
-        self.route_deep_link();
+        let scope = self.state.with_untracked(|state| state.scope);
+        Self { scope, ..self }.route_deep_link();
     }
 
     fn route_deep_link(self) {
@@ -509,6 +520,20 @@ impl Ui {
             return false;
         }
         self.confirm_entry.get() || self.state.with(onboarding_v3::needs_onboarding)
+    }
+
+    fn scoped_screen(self) -> AnyElement {
+        // Remount only on owner replacement. All callbacks, including those
+        // returning from a file picker, capture the revision of this mount.
+        let scope = computed(move || self.state.with(|snapshot| snapshot.scope));
+        dynamic(move || {
+            Self {
+                scope: scope.get(),
+                ..self
+            }
+            .screen_region()
+        })
+        .into_element()
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
@@ -1065,6 +1090,7 @@ impl Ui {
     #[cfg(windows)]
     fn close_interface(self) {
         if self.close_to_tray.get_untracked() {
+            node::TRAY_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
             element::desktop::main_window().hide();
         } else if self
             .state
@@ -1199,12 +1225,33 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     #[cfg(not(feature = "host-runtime"))]
     let worker = worker();
     let ui = Ui::new(worker, Snapshot::default());
+    #[cfg(feature = "host-runtime")]
+    {
+        let panel = computed(move || {
+            (ui.route.get() == Route::Network && ui.network_tab.get() == NetworkTab::VirtualNetwork)
+                .then(|| {
+                    ui.state
+                        .with(|s| s.virtual_network_member().ok().map(|_| s.scope))
+                })
+                .flatten()
+        });
+        effect(move || {
+            let scope = panel.get();
+            node::VN_VISIBLE.store(scope.is_some(), std::sync::atomic::Ordering::Release);
+            if let Some(scope) = scope {
+                let _ = worker.submit(scope, Action::RefreshVirtualNetwork);
+            }
+        });
+        element::cleanup(|| {
+            node::VN_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
     #[cfg(target_os = "android")]
     ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
     ui_kit::apply_v3_theme(false);
     effect(move || ui.devices_home.width.set(element::window().width.0));
     #[cfg(all(windows, feature = "host-runtime"))]
-    if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
+    if let Err(error) = windows_share::start_receiver(ui.worker) {
         ui.message.set(error);
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
@@ -1219,6 +1266,7 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         let tray_state = computed(move || {
             ui.state.with(|state| {
                 (
+                    state.scope,
                     state.runtime_mode.background_service_controls(),
                     state.network_paused,
                     state.desktop_exit_blocker().is_none(),
@@ -1226,23 +1274,34 @@ pub fn App(_props: AppProps) -> impl IntoElement {
             })
         });
         effect(move || {
-            let (background_controls, paused, can_quit) = tray_state.get();
-            apply_tray_menu(ui, background_controls, paused, can_quit);
+            let (scope, background_controls, paused, can_quit) = tray_state.get();
+            apply_tray_menu(Ui { scope, ..ui }, background_controls, paused, can_quit);
         });
     }
-    element::set_interval(Duration::from_millis(300), move || {
+    let mut updates = node::view_updates().subscribe();
+    spawn(async move {
+        loop {
+            element::next_frame().await;
+            updates.borrow_and_update();
+            let next = ui.state.with_untracked(|current| {
+                let published = ui.worker.state.lock().expect("onboarding view state");
+                (current != &*published).then(|| published.clone())
+            });
+            if let Some(next) = next {
+                ui.apply_snapshot(next);
+            }
+            if updates.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    #[cfg(any(target_os = "android", all(target_os = "linux", feature = "linux-gui")))]
+    element::set_interval(std::time::Duration::from_millis(300), move || {
         #[cfg(all(target_os = "linux", feature = "linux-gui"))]
         if node::linux::exit_ready() {
             element::desktop::quit();
             return;
         }
-        let next = ui
-            .worker
-            .state
-            .lock()
-            .expect("onboarding view state")
-            .clone();
-        ui.apply_snapshot(next);
         #[cfg(target_os = "android")]
         if let Some(scanned) = android::take() {
             ui.load_link(&scanned);
@@ -1294,7 +1353,7 @@ pub fn App(_props: AppProps) -> impl IntoElement {
                     )
             },
         ))
-        .child(ui.screen_region())
+        .child(ui.scoped_screen())
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -1350,7 +1409,16 @@ fn keep_window_background(ui: Ui) {
     let mut attributes = WindowAttributes::default();
     attributes.close_on_press = Some(false);
     window.set(attributes);
-    window.on_close_press(move |_| ui.close_interface());
+    #[cfg(windows)]
+    window.on_focus_change(move |focused| {
+        if focused {
+            node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+        }
+    });
+    window.on_close_press(move |_| {
+        let scope = ui.state.with_untracked(|snapshot| snapshot.scope);
+        Ui { scope, ..ui }.close_interface()
+    });
     #[cfg(all(target_os = "linux", feature = "linux-gui"))]
     element::desktop::on_quit_request(node::linux::request_exit);
 }
@@ -1605,6 +1673,10 @@ mod recovery_document {
             #[cfg(feature = "host-runtime")]
             let origin = match file.origin {
                 super::node::RecoveryFileOrigin::Standalone(origin) => origin,
+                #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+                super::node::RecoveryFileOrigin::Uds(_) => {
+                    return Err("系统文档保存需要本机节点。".into());
+                }
                 #[cfg(any(not(target_os = "android"), test))]
                 super::node::RecoveryFileOrigin::Service { .. } => {
                     return Err("系统文档保存需要本机节点。".into());

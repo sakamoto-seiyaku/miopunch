@@ -4,22 +4,22 @@ use super::*;
 
 pub(super) struct PreparedNode {
     lease: Lease,
-    raw: JsValue,
+    raw: Option<String>,
+    baseline: Option<(AppliedHistory, String)>,
     saved: SavedNode,
     configuration: Configuration,
     pairing_receiver: bool,
-    reopening_application: Option<AdmissionAttempt>,
+    restoring_identity: bool,
 }
 
 impl PreparedNode {
-    pub(super) async fn load(
-        configuration: String,
-        startup: Startup,
-    ) -> Result<Self, JsValue> {
+    pub(super) async fn load(configuration: String, startup: Startup) -> Result<Self, JsValue> {
         let input: ConfigurationInput = serde_json::from_str(&configuration).map_err(error)?;
         let lease = Lease(acquire_node().await?.as_f64().ok_or_else(rejected)? as u32);
-        let raw = read_node(lease.0).await?;
-        let mut saved: SavedNode = if let Some(raw) = raw.as_string() {
+        let stored = read_node_parts(lease.0).await?;
+        let (mut saved, raw) = if stored.is_null() {
+            (SavedNode::fresh(SecretKey::generate().to_bytes()), None)
+        } else if let Some(raw) = stored.as_string() {
             #[derive(Deserialize)]
             struct ReplacementMarker {
                 #[serde(default)]
@@ -32,14 +32,17 @@ impl PreparedNode {
                     "source retired after node replacement; use a separate device identity",
                 ));
             }
-            let mut stored: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
-                error("browser materials corrupt; restore backup or explicitly clear and rejoin")
-            })?;
-            crate::config_contract::retire_saved_channel_fields(&mut stored);
-            let saved: SavedNode = serde_json::from_value(stored).map_err(|_| {
+            // SavedNode's resources decoder retires obsolete fields recursively.
+            let saved: SavedNode = serde_json::from_str(&raw).map_err(|_| {
                 error("browser materials corrupt; restore backup or explicitly clear and rejoin")
             })?;
             saved.check_snapshot_size(raw.len())?;
+            (saved, Some(raw))
+        } else {
+            let (saved, version) = hydrate_history(&stored)?;
+            (saved, Some(version))
+        };
+        if raw.is_some() {
             for node in
                 std::iter::once(&saved).chain(saved.migration.iter().map(|m| m.inactive.as_ref()))
             {
@@ -47,9 +50,11 @@ impl PreparedNode {
                     checkpoint.prepare().map_err(error)?;
                 }
             }
-            saved
+        }
+        let baseline = if raw.is_some() {
+            Some((saved.records.clone(), saved.metadata()?.0))
         } else {
-            SavedNode::fresh(SecretKey::generate().to_bytes())
+            None
         };
         saved.verify()?;
         saved.validate_rotation()?;
@@ -107,11 +112,13 @@ impl PreparedNode {
             configuration.resource_permissions = permissions.clone();
         }
         let pairing_receiver = matches!(startup, Startup::Pairing);
-        let reopening_application = if matches!(&startup, Startup::Existing) {
-            saved.admission_attempt()
-        } else {
-            None
-        };
+        // A verified, selected network is usable locally regardless of its
+        // admission history (including a creator awaiting card confirmation).
+        let restoring_identity = matches!(startup, Startup::Existing)
+            && raw.is_some()
+            && (saved.invitation.is_some()
+                || saved.rotation.is_some()
+                || saved.migration.is_some());
         match startup {
             Startup::Recovery(card, contact) => saved.prepare_device_recovery(card, contact)?,
             Startup::Restore(backup) => {
@@ -150,7 +157,10 @@ impl PreparedNode {
         if let Some(permissions) = input.resource_permissions {
             configuration.resource_permissions = permissions;
         }
-        configuration.resource_permissions.validate().map_err(error)?;
+        configuration
+            .resource_permissions
+            .validate()
+            .map_err(error)?;
         configuration.maintenance.validate().map_err(error)?;
         crate::business_channel::ChannelContext::new(configuration.business_channel.clone())
             .map_err(error)?;
@@ -161,10 +171,11 @@ impl PreparedNode {
         Ok(Self {
             lease,
             raw,
+            baseline,
             saved,
             configuration,
             pairing_receiver,
-            reopening_application,
+            restoring_identity,
         })
     }
 
@@ -174,8 +185,8 @@ impl PreparedNode {
     pub(super) fn pairing_receiver(&self) -> bool {
         self.pairing_receiver
     }
-    pub(super) fn reopening_application(&self) -> Option<AdmissionAttempt> {
-        self.reopening_application
+    pub(super) fn requires_contact(&self) -> bool {
+        !self.restoring_identity
     }
     pub(super) fn refresh_migration_resources(&mut self, configuration: &Configuration) {
         self.saved.refresh_migration_resources(configuration);
@@ -188,6 +199,7 @@ impl PreparedNode {
         let Self {
             lease,
             raw,
+            baseline,
             mut saved,
             ..
         } = self;
@@ -196,13 +208,19 @@ impl PreparedNode {
             saved = saved.declare_files(false)?;
             saved = saved.declare_clipboard(false, false)?;
         }
-        let committed = serde_json::to_string(&saved).map_err(error)?;
-        let previous = raw
-            .as_string()
-            .map_or(JsValue::NULL, |raw| JsValue::from_str(&raw));
-        if raw.as_string().as_deref() != Some(&committed) {
-            save_node(lease.0, previous, committed.clone()).await?;
+        if let (Some(version), Some((records, metadata))) = (&raw, baseline)
+            && records.same_version(&saved.records)
+            && saved.metadata()?.0 == metadata
+        {
+            if !check_node(lease.0, version).await? {
+                return Err(error("browser storage changed during startup"));
+            }
+            return Ok((saved, version.as_str().into(), lease));
         }
+        let committed = serde_json::to_string(&saved).map_err(error)?;
+        saved.check_snapshot_size(committed.len())?;
+        let previous = raw.as_deref().map_or(JsValue::NULL, JsValue::from_str);
+        save_node(lease.0, previous, committed.clone()).await?;
         Ok((saved, committed.into(), lease))
     }
 }

@@ -6,10 +6,11 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(feature = "replica-test-hooks")]
 use crate::admission_rotation_wire::{ACK_DOMAIN, Acknowledgement};
-use crate::control_protocol::AuthenticatedControl;
+use crate::control_protocol::{AuthenticatedControl, ControlOwner};
 use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
 use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
@@ -125,20 +126,58 @@ impl DerefMut for RotationAccess<'_> {
 
 impl ManagementStore {
     pub(crate) async fn ensure_admissions_open(&self) -> Result<(), StoreError> {
-        let pending: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM admission_rotations WHERE completion IS NULL")
-                .fetch_one(&self.pool)
-                .await?;
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admission_rotations WHERE completion IS NULL)
+                 OR EXISTS(SELECT 1 FROM admission_rotation_activation)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         if pending != 0 {
             return Err(StoreError::AdmissionPaused);
         }
         Ok(())
     }
 
+    async fn decided_rotation(&self) -> Result<Option<SavedRotation>, RotationError> {
+        let row = sqlx::query_as(
+            "SELECT r.generation, r.proposal, r.completion FROM admission_rotation_activation a
+             JOIN admission_rotations r ON r.generation=a.generation WHERE a.singleton=1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        row.map(|row| {
+            let rotation = self.decode_rotation(row)?;
+            rotation
+                .completion
+                .as_ref()
+                .ok_or(RotationError::Rejected)?;
+            Ok(rotation)
+        })
+        .transpose()
+    }
+
+    async fn activation_due(&self) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admission_rotation_activation)")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     async fn saved_rotation(&self) -> Result<Option<SavedRotation>, RotationError> {
+        Ok(self
+            .rotation_projection()
+            .await?
+            .map(|(rotation, _)| rotation))
+    }
+
+    async fn rotation_projection(
+        &self,
+    ) -> Result<Option<(SavedRotation, Option<Vec<[u8; 32]>>)>, RotationError> {
         let row = sqlx::query_as("SELECT generation, proposal, completion FROM admission_rotations ORDER BY generation DESC LIMIT 1")
             .fetch_optional(&self.pool).await.map_err(StoreError::from)?;
-        row.map(|row| self.decode_rotation(row)).transpose()
+        row.map(|row| self.decode_projection(row)).transpose()
     }
 
     async fn rotation_at(&self, generation: u64) -> Result<Option<SavedRotation>, RotationError> {
@@ -169,6 +208,13 @@ impl ManagementStore {
         &self,
         (generation, bytes, completion): (i64, Vec<u8>, Option<Vec<u8>>),
     ) -> Result<SavedRotation, RotationError> {
+        Ok(self.decode_projection((generation, bytes, completion))?.0)
+    }
+
+    fn decode_projection(
+        &self,
+        (generation, bytes, completion): (i64, Vec<u8>, Option<Vec<u8>>),
+    ) -> Result<(SavedRotation, Option<Vec<[u8; 32]>>), RotationError> {
         let signed = decode(&bytes)?;
         let proposal = verify_proposal(self.anchor(), &signed)?;
         if generation < 0 || generation as u64 != proposal.generation {
@@ -179,10 +225,13 @@ impl ManagementStore {
             proposal,
             completion.as_deref().map(decode).transpose()?,
         )?;
-        if let Some(signed) = &result.completion {
-            verify_completion(&result, self.anchor().root, signed)?;
-        }
-        Ok(result)
+        let retained = result
+            .completion
+            .as_ref()
+            .map(|signed| verify_completion(&result, self.anchor().root, signed))
+            .transpose()?
+            .map(|complete| complete.retained);
+        Ok((result, retained))
     }
 
     async fn predecessor_completion(
@@ -196,8 +245,8 @@ impl ManagementStore {
         }))
     }
 
-    async fn rotation_high_water(&self) -> Result<u64, RotationError> {
-        // The live table also covers legacy, imported, and pre-fence rounds.
+    pub(crate) async fn rotation_high_water(&self) -> Result<u64, RotationError> {
+        // Pending proposals may already exceed the last committed fence.
         let generation: i64 = sqlx::query_scalar(
             "SELECT max(coalesce((SELECT max(generation) FROM admission_rotations), 0),
                         coalesce((SELECT generation FROM admission_rotation_high_water), 0))",
@@ -214,6 +263,14 @@ impl ManagementStore {
     async fn save_rotation(&self, signed: &Signed) -> Result<(), RotationError> {
         let proposal = verify_proposal(self.anchor(), signed)?;
         let mut tx = self.pool.begin().await.map_err(StoreError::from)?;
+        let activating: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admission_rotation_activation)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(StoreError::from)?;
+        if activating {
+            return Err(StoreError::AdmissionPaused.into());
+        }
         let current = sqlx::query_as(
             "SELECT generation, proposal, completion FROM admission_rotations
              ORDER BY generation DESC LIMIT 1",
@@ -318,52 +375,55 @@ impl ManagementStore {
         signed: &Signed,
     ) -> Result<(), RotationError> {
         let member = verify_ack(signed, rotation)?;
-        self.save_verified_rotation_ack(rotation, &member, signed)
+        let receipt = (member, encode(signed)?);
+        self.save_verified_rotation_acks(rotation, std::iter::once(Ok(receipt)))
             .await
     }
 
-    async fn save_verified_rotation_ack(
+    async fn save_verified_rotation_acks(
         &self,
         rotation: &SavedRotation,
-        member: &[u8; 32],
-        signed: &Signed,
+        receipts: impl Iterator<Item = Result<([u8; 32], Vec<u8>), WireError>> + Send + 'static,
     ) -> Result<(), RotationError> {
-        let bytes = encode(signed)?;
-        // SQLite FULL commits before the caller can count this acknowledgement.
         let mut tx = self.pool.begin().await.map_err(StoreError::from)?;
         let proposal = encode(&rotation.signed)?;
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO admission_rotation_acks
+        let mut changed = false;
+        for receipt in receipts {
+            let (member, bytes) = receipt?;
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO admission_rotation_acks
              SELECT ?, ?, ? FROM admission_rotations
              WHERE generation=(SELECT max(generation) FROM admission_rotations)
                AND generation=? AND proposal=? AND completion IS NULL",
-        )
-        .bind(rotation.proposal.id.as_slice())
-        .bind(member.as_slice())
-        .bind(&bytes)
-        .bind(rotation.proposal.generation as i64)
-        .bind(&proposal)
-        .execute(&mut *tx)
-        .await
-        .map_err(StoreError::from)?;
-        let saved: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT acknowledgement FROM admission_rotation_acks WHERE rotation=? AND member=?
+            )
+            .bind(rotation.proposal.id.as_slice())
+            .bind(member.as_slice())
+            .bind(&bytes)
+            .bind(rotation.proposal.generation as i64)
+            .bind(&proposal)
+            .execute(&mut *tx)
+            .await
+            .map_err(StoreError::from)?;
+            let saved: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT acknowledgement FROM admission_rotation_acks WHERE rotation=? AND member=?
              AND EXISTS (SELECT 1 FROM admission_rotations
                  WHERE generation=(SELECT max(generation) FROM admission_rotations)
                    AND generation=? AND proposal=? AND completion IS NULL)",
-        )
-        .bind(rotation.proposal.id.as_slice())
-        .bind(member.as_slice())
-        .bind(rotation.proposal.generation as i64)
-        .bind(&proposal)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(StoreError::from)?;
-        if saved.as_deref() != Some(bytes.as_slice()) {
-            return Err(RotationError::Rejected);
+            )
+            .bind(rotation.proposal.id.as_slice())
+            .bind(member.as_slice())
+            .bind(rotation.proposal.generation as i64)
+            .bind(&proposal)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(StoreError::from)?;
+            if saved.as_deref() != Some(bytes.as_slice()) {
+                return Err(RotationError::Rejected);
+            }
+            changed |= inserted.rows_affected() != 0;
         }
         tx.commit().await.map_err(StoreError::from)?;
-        if inserted.rows_affected() != 0 {
+        if changed {
             self.changes.publish();
         }
         Ok(())
@@ -397,6 +457,12 @@ impl ManagementStore {
         if updated.rows_affected() != 1 {
             return Err(RotationError::Rejected);
         }
+        // A decision cannot become visible without its local activation fence.
+        sqlx::query("INSERT INTO admission_rotation_activation VALUES (1, ?)")
+            .bind(rotation.proposal.generation as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(StoreError::from)?;
         // Any still-uncommitted proposal is a sibling based on the old active
         // credential. Record the numeric fence even when a lower one won.
         sqlx::query(
@@ -422,6 +488,9 @@ impl ManagementStore {
                 .map_err(StoreError::from)?;
         }
         tx.commit().await.map_err(StoreError::from)?;
+        #[cfg(feature = "replica-test-hooks")]
+        self.observe(crate::management_store::RecordCheckpoint::RotationCommitSaved);
+        self.changes.publish();
         Ok(())
     }
 }
@@ -451,7 +520,23 @@ fn staged_material(
     Ok(secret)
 }
 
-fn save_staged(
+async fn save_staged(
+    store: &ManagementStore,
+    path: &Path,
+    proposal: &Proposal,
+    secret: &AdmissionSecret,
+) -> Result<(), RotationError> {
+    let path = path.to_owned();
+    let proposal = proposal.clone();
+    let secret = secret.clone();
+    store
+        .rotation_files
+        .run(move || stage_material(&path, &proposal, &secret))
+        .await
+        .map_err(NodeError::from)?
+}
+
+fn stage_material(
     path: &Path,
     proposal: &Proposal,
     secret: &AdmissionSecret,
@@ -467,11 +552,11 @@ fn save_staged(
         Ok(bytes) => {
             let bytes = Zeroizing::new(bytes);
             if bytes.as_slice() != secret.saved_bytes() {
-                atomic_private(path, &target, secret.saved_bytes())?;
+                return Ok(atomic_private(path, &target, secret.saved_bytes())?);
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            atomic_private(path, &target, secret.saved_bytes())?;
+            return Ok(atomic_private(path, &target, secret.saved_bytes())?);
         }
         Err(error) => return Err(NodeError::from(error).into()),
     }
@@ -497,16 +582,11 @@ fn atomic_private(directory: &Path, target: &Path, bytes: &[u8]) -> Result<(), N
 /// A durable completion makes discarded generation files unreferenced. Clear
 /// their bytes before unlinking, including when a crash interrupted cleanup.
 /// A generation above the high-water mark may be an uncommitted local start.
-async fn retire_rotation_material(
-    store: &ManagementStore,
+fn retire_rotation_material(
     path: &Path,
+    high_water: u64,
+    retained: &[i64],
 ) -> Result<(), RotationError> {
-    let high_water = store.rotation_high_water().await?;
-    let retained: Vec<i64> =
-        sqlx::query_scalar("SELECT generation FROM admission_rotations ORDER BY generation")
-            .fetch_all(&store.pool)
-            .await
-            .map_err(StoreError::from)?;
     let mut changed = false;
     for entry in fs::read_dir(path).map_err(NodeError::from)? {
         let entry = entry.map_err(NodeError::from)?;
@@ -540,45 +620,75 @@ async fn retire_rotation_material(
     Ok(())
 }
 
-/// A signed, committed completion makes either publication side recoverable.
-/// Reopening publishes/pins the staged secret before exposing an endpoint.
+/// Both startup and live retries prepare the same durable credential. The
+/// obligation remains until a node has also installed it in its live gate.
+async fn prepare_activation(
+    store: &mut ManagementStore,
+    path: &Path,
+    rotation: &SavedRotation,
+) -> Result<Option<(AdmissionScope, AdmissionSecret)>, RotationError> {
+    let generation = rotation.proposal.generation;
+    let pinned: Option<i64> =
+        sqlx::query_scalar("SELECT generation FROM management_admission WHERE singleton=1")
+            .fetch_optional(&store.pool)
+            .await
+            .map_err(StoreError::from)?;
+    if pinned.is_some_and(|active| active > generation as i64) {
+        return Ok(None);
+    }
+    let high_water = store.rotation_high_water().await?;
+    let retained: Vec<i64> =
+        sqlx::query_scalar("SELECT generation FROM admission_rotations ORDER BY generation")
+            .fetch_all(&store.pool)
+            .await
+            .map_err(StoreError::from)?;
+    let directory = path.to_owned();
+    let decision = SavedRotation::new(
+        rotation.signed.clone(),
+        rotation.proposal.clone(),
+        rotation.completion.clone(),
+    )?;
+    let secret = store
+        .rotation_files
+        .run(move || {
+            let path = directory.as_path();
+            let published = path.join("admission.material");
+            if published.is_file() {
+                let bytes = Zeroizing::new(fs::read(published).map_err(NodeError::from)?);
+                if bytes.len() != 40
+                    || u64::from_be_bytes(bytes[..8].try_into().unwrap()) > generation
+                {
+                    return Err(RotationError::Rejected);
+                }
+            }
+            let secret = staged_material(path, &decision)?;
+            retire_rotation_material(path, high_water, &retained)?;
+            publish_current_material(path, &decision, &secret)?;
+            Ok(secret)
+        })
+        .await
+        .map_err(NodeError::from)??;
+    #[cfg(feature = "replica-test-hooks")]
+    store.observe(crate::management_store::RecordCheckpoint::RotationMaterialPublished);
+    let scope = AdmissionScope::new(rotation.proposal.network, generation);
+    store.set_current_admission(&scope, &secret).await?;
+    #[cfg(feature = "replica-test-hooks")]
+    store.observe(crate::management_store::RecordCheckpoint::RotationCredentialPinned);
+    Ok(Some((scope, secret)))
+}
+
 pub(crate) async fn recover_rotation_material(
     store: &mut ManagementStore,
     path: &Path,
 ) -> Result<(), NodeError> {
     async {
-        let Some(rotation) = store.saved_rotation().await? else {
-            return Ok(());
-        };
-        if rotation.completion.is_some() {
-            retire_rotation_material(store, path).await?;
-            let active: Option<i64> =
-                sqlx::query_scalar("SELECT generation FROM management_admission WHERE singleton=1")
-                    .fetch_optional(&store.pool)
-                    .await
-                    .map_err(StoreError::from)?;
-            if active.is_some_and(|active| active > rotation.proposal.generation as i64) {
-                return Ok(());
-            }
-            let current_material = path.join("admission.material");
-            if current_material.exists() {
-                let bytes = Zeroizing::new(fs::read(current_material).map_err(NodeError::from)?);
-                if bytes.len() != 40 {
-                    return Err(RotationError::Rejected);
-                }
-                let published = u64::from_be_bytes(bytes[..8].try_into().unwrap());
-                if published > rotation.proposal.generation {
-                    return Ok(());
-                }
-            }
-            let secret = staged_material(path, &rotation)?;
-            publish_current_material(path, &rotation, &secret)?;
-            let scope =
-                AdmissionScope::new(rotation.proposal.network, rotation.proposal.generation);
-            store.set_current_admission(&scope, &secret).await?;
-        } else if path
-            .join(material_name(rotation.proposal.generation))
-            .exists()
+        if let Some(rotation) = store.decided_rotation().await? {
+            prepare_activation(store, path, &rotation).await?;
+        } else if let Some(rotation) = store.saved_rotation().await?
+            && rotation.completion.is_none()
+            && path
+                .join(material_name(rotation.proposal.generation))
+                .exists()
         {
             staged_material(path, &rotation)?;
         }
@@ -608,8 +718,9 @@ impl NativeNetwork {
         retained_members(&self.store.authorization(), self.anchor.root)
     }
 
-    pub(crate) async fn restore_rotation_gate(&self) -> Result<(), NodeError> {
+    pub(crate) async fn restore_rotation_gate(&mut self) -> Result<(), NodeError> {
         let result = async {
+            self.resume_rotation_activation().await?;
             if let Some(rotation) = self.store.saved_rotation().await? {
                 if rotation.completion.is_none()
                     && self
@@ -659,17 +770,35 @@ impl NativeNetwork {
     }
 
     pub async fn rotation_progress(&self) -> Result<Option<RotationProgress>, RotationError> {
-        let Some(rotation) = self.store.saved_rotation().await? else {
+        let Some((rotation, retained)) = self.store.rotation_projection().await? else {
             return Ok(None);
         };
-        Ok(Some(self.progress_of(&rotation).await?))
+        Ok(Some(self.projection_progress(&rotation, retained).await?))
+    }
+
+    async fn projection_progress(
+        &self,
+        rotation: &SavedRotation,
+        retained: Option<Vec<[u8; 32]>>,
+    ) -> Result<RotationProgress, RotationError> {
+        if let Some(retained) = retained {
+            let mut progress = rotation.progress(&retained, retained.iter().copied())?;
+            if self.store.activation_due().await? {
+                progress.stage = RotationStage::Distributing;
+            }
+            return Ok(progress);
+        }
+        self.progress_of(rotation).await
     }
 
     async fn progress_of(
         &self,
         rotation: &SavedRotation,
     ) -> Result<RotationProgress, RotationError> {
-        if let Some(progress) = rotation.completed_progress(self.anchor.root)? {
+        if let Some(mut progress) = rotation.completed_progress(self.anchor.root)? {
+            if self.store.activation_due().await? {
+                progress.stage = RotationStage::Distributing;
+            }
             return Ok(progress);
         }
         let acknowledged = self.store.rotation_acks(rotation).await?;
@@ -729,13 +858,13 @@ impl NativeNetwork {
         if !self.is_member(local) || self.secret.is_none() {
             return Err(RotationError::Rejected);
         }
+        self.resume_rotation_activation().await?;
         let existing = self.store.saved_rotation().await?;
         let retained = self.retained_members();
         match (&existing, expected) {
             (Some(current), Some(id))
                 if current.proposal.id == id && current.completion.is_some() =>
             {
-                self.activate_rotation(current).await?;
                 session.rotation = None;
                 return self.progress_of(current).await;
             }
@@ -766,8 +895,7 @@ impl NativeNetwork {
             (Some(current), None) if current.completion.is_none() => {
                 return Err(RotationError::Rejected);
             }
-            (Some(current), None) => self.activate_rotation(current).await?,
-            (None, None) => {}
+            (_, None) => {}
         }
         self.start_rotation(session, retained, author).await
     }
@@ -811,7 +939,7 @@ impl NativeNetwork {
         };
         let signed = Signed::sign(PROPOSAL_DOMAIN, &proposal, &author)?;
         verify_proposal(self.anchor, &signed)?;
-        save_staged(&self.directory, &proposal, &secret)?;
+        save_staged(&self.store, &self.directory, &proposal, &secret).await?;
         #[cfg(feature = "replica-test-hooks")]
         self.store
             .observe(crate::management_store::RecordCheckpoint::RotationInitialMaterialSaved);
@@ -858,9 +986,7 @@ impl NativeNetwork {
         {
             return Err(RotationError::Rejected);
         }
-        if let Some(current) = &existing {
-            self.activate_rotation(current).await?;
-        }
+        self.resume_rotation_activation().await?;
         self.manage(session, ManagementAction::RemoveMember(target))
             .await?;
         self.start_rotation(session, self.retained_members(), author)
@@ -919,7 +1045,24 @@ impl NativeNetwork {
         &mut self,
     ) -> Result<Option<(RotationProgress, BTreeMap<iroh::EndpointId, &'static [u8]>)>, RotationError>
     {
-        let Some(rotation) = self.store.saved_rotation().await? else {
+        Ok(self
+            .rotation_targets(false)
+            .await?
+            .map(|(_, progress, peers)| (progress, peers)))
+    }
+
+    pub(crate) async fn rotation_targets(
+        &mut self,
+        collect_forwarded: bool,
+    ) -> Result<
+        Option<(
+            [u8; 32],
+            RotationProgress,
+            BTreeMap<iroh::EndpointId, &'static [u8]>,
+        )>,
+        RotationError,
+    > {
+        let Some((rotation, retained)) = self.store.rotation_projection().await? else {
             return Ok(None);
         };
         let local = self.node_key.verifying_key();
@@ -927,12 +1070,12 @@ impl NativeNetwork {
             return Ok(None);
         }
         if rotation.completion.is_some() {
-            self.activate_rotation(&rotation).await?;
+            self.resume_rotation_activation().await?;
             if self.scope.secret_generation() != rotation.proposal.generation {
                 return Ok(None);
             }
         }
-        let progress = self.progress_of(&rotation).await?;
+        let progress = self.projection_progress(&rotation, retained).await?;
         let mut pending_peers = std::collections::BTreeSet::new();
         if progress.forwarding_pending(local) {
             let pending: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -960,39 +1103,71 @@ impl NativeNetwork {
                 }
             }
         }
-        let recipients = progress.recipients(
-            &rotation,
-            local,
-            |peer| self.is_member(peer),
-            |peer| pending_peers.contains(&peer),
-        )?;
-        Ok(Some((progress, recipients)))
+        let member = |peer| self.is_member(peer);
+        let pending = |peer| pending_peers.contains(&peer);
+        let recipients = if collect_forwarded {
+            // Legacy peers can relay another member's ACK only on delivery.
+            let mut all = progress.recipients(&rotation, local, member, pending)?;
+            let missing = progress.material_recipients(&rotation, local, member, pending)?;
+            all.retain(|peer, _| !missing.contains_key(peer));
+            all
+        } else {
+            progress.material_recipients(&rotation, local, member, pending)?
+        };
+        Ok(Some((rotation.proposal_hash, progress, recipients)))
     }
 
-    async fn activate_rotation(&mut self, rotation: &SavedRotation) -> Result<(), RotationError> {
-        if rotation.completion.is_none() {
+    pub(crate) async fn resume_rotation_activation(&mut self) -> Result<(), RotationError> {
+        let Some(rotation) = self.store.decided_rotation().await? else {
+            return Ok(());
+        };
+        let generation = rotation.proposal.generation;
+        if self.scope.secret_generation() < generation {
+            let (scope, secret) = prepare_activation(&mut self.store, &self.directory, &rotation)
+                .await?
+                .ok_or(RotationError::Rejected)?;
+            if !self.store.decided_rotation().await?.is_some_and(|live| {
+                live.proposal_hash == rotation.proposal_hash
+                    && live.completion == rotation.completion
+            }) || !self
+                .store
+                .current_admission_matches(&scope, &secret.fingerprint(&scope))
+                .await?
+            {
+                return Err(RotationError::Rejected);
+            }
+            self.gate.rotate_secret(scope.clone(), secret.clone());
+            self.scope = scope;
+            self.secret = Some(secret);
+            self.refresh_authorization();
+        }
+        // Reopening, or cancellation during the final DELETE, can leave the
+        // live gate already current. Never reinstall a suspended credential.
+        let secret = self.secret.as_ref().ok_or(RotationError::Rejected)?;
+        let fingerprint = secret.fingerprint(&self.scope);
+        if self.scope.secret_generation() == generation
+            && fingerprint != rotation.proposal.fingerprint
+            || !self
+                .store
+                .current_admission_matches(&self.scope, &fingerprint)
+                .await?
+        {
             return Err(RotationError::Rejected);
         }
-        // Rejoining can intentionally suspend material in the same generation.
-        // A historical completion cannot restore that credential.
-        if self.scope.secret_generation() >= rotation.proposal.generation {
-            return Ok(());
+        let published = Zeroizing::new(
+            fs::read(self.directory.join("admission.material")).map_err(NodeError::from)?,
+        );
+        if published.len() != 40
+            || published[..8] != self.scope.secret_generation().to_be_bytes()
+            || published[8..] != secret.saved_bytes()[..]
+        {
+            return Err(RotationError::Rejected);
         }
-        let secret = staged_material(&self.directory, rotation)?;
-        retire_rotation_material(&self.store, &self.directory).await?;
-        publish_current_material(&self.directory, rotation, &secret)?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::RotationMaterialPublished);
-        let scope = AdmissionScope::new(rotation.proposal.network, rotation.proposal.generation);
-        self.store.set_current_admission(&scope, &secret).await?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::RotationCredentialPinned);
-        self.gate.rotate_secret(scope.clone(), secret.clone());
-        self.scope = scope;
-        self.secret = Some(secret);
-        self.refresh_authorization();
+        sqlx::query("DELETE FROM admission_rotation_activation WHERE generation=?")
+            .bind(generation as i64)
+            .execute(&self.store.pool)
+            .await
+            .map_err(StoreError::from)?;
         self.store.changes.publish();
         Ok(())
     }
@@ -1050,16 +1225,8 @@ impl NativeNetwork {
                 .save_rotation_completion(&rotation, &decision, false)
                 .await?;
             session.rotation = None;
-            #[cfg(feature = "replica-test-hooks")]
-            self.store
-                .observe(crate::management_store::RecordCheckpoint::RotationCommitSaved);
         }
-        let saved = self
-            .store
-            .saved_rotation()
-            .await?
-            .ok_or(RotationError::Rejected)?;
-        self.activate_rotation(&saved).await?;
+        self.resume_rotation_activation().await?;
         self.rotation_progress()
             .await?
             .ok_or(RotationError::Rejected)
@@ -1119,6 +1286,9 @@ impl NativeNetwork {
                 .saved_rotation()
                 .await?
                 .ok_or(RotationError::Rejected)?;
+            if rotation.completion.is_some() {
+                state.resume_rotation_activation().await?;
+            }
             let saved = (rotation.proposal.id, rotation.stage());
             if expected.is_some_and(|expected| expected != saved) {
                 return Err(RotationError::Rejected);
@@ -1238,12 +1408,14 @@ impl NativeNetwork {
                 forwarded,
             )?;
             state.rotation_connection(connection)?;
-            for (member, signed) in receipts {
-                state
-                    .store
-                    .save_verified_rotation_ack(rotation, member.as_bytes(), &signed)
-                    .await?;
-            }
+            // Own the batch across SQL awaits and encode only one receipt at a time.
+            let receipts = receipts
+                .into_iter()
+                .map(|(member, signed)| Ok((*member.as_bytes(), encode(&signed)?)));
+            state
+                .store
+                .save_verified_rotation_acks(rotation, receipts)
+                .await?;
             #[cfg(feature = "replica-test-hooks")]
             state
                 .store
@@ -1289,16 +1461,19 @@ impl NativeNetwork {
         Ok(())
     }
 
-    async fn check_current_rotation(&self, expected: &SavedRotation) -> Result<(), RotationError> {
-        let current = self
-            .store
-            .saved_rotation()
-            .await?
-            .ok_or(RotationError::Rejected)?;
-        if current.proposal.id != expected.proposal.id || current.stage() != expected.stage() {
-            return Err(RotationError::Rejected);
+    fn check_current_rotation<'a>(
+        &'a self,
+        expected: &SavedRotation,
+    ) -> impl Future<Output = Result<(), RotationError>> + Send + use<'a> {
+        let expected = (expected.proposal_hash, expected.stage());
+        let saved = self.store.saved_rotation();
+        async move {
+            let current = saved.await?.ok_or(RotationError::Rejected)?;
+            if (current.proposal_hash, current.stage()) != expected {
+                return Err(RotationError::Rejected);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     pub(crate) async fn takeover_search(
@@ -1375,8 +1550,10 @@ impl NativeNetwork {
             deadline,
         };
         exchange.write_fixed(&query.header()).await?;
-        for proposal in proposals {
+        let mut remaining = proposals;
+        while let Some((proposal, rest)) = remaining.split_first() {
             exchange.write_fixed(proposal).await?;
+            remaining = rest;
         }
         let mut available = [0];
         exchange.read_fixed(&mut available).await?;
@@ -1440,20 +1617,18 @@ impl NativeNetwork {
         let mut count = [0];
         exchange.read_fixed(&mut count).await?;
         CompletionQuery::count(usize::from(count[0]))?;
-        let mut proposals = vec![[0; 32]; usize::from(count[0])];
-        for proposal in &mut proposals {
-            exchange.read_fixed(proposal).await?;
+        let mut proposals = Vec::with_capacity(usize::from(count[0]));
+        for _ in 0..count[0] {
+            let mut proposal = [0; 32];
+            exchange.read_fixed(&mut proposal).await?;
+            proposals.push(proposal);
         }
         let available = {
             let mut state = node.access(deadline).await?;
             state.store.apply_ready().await?;
             state.refresh_authorization();
             state.check_rotation_sender(connection, peer)?;
-            if let Some(current) = state.store.saved_rotation().await?
-                && current.completion.is_some()
-            {
-                state.activate_rotation(&current).await?;
-            }
+            state.resume_rotation_activation().await?;
             let active = state
                 .store
                 .rotation_at(state.scope.secret_generation())
@@ -1497,7 +1672,7 @@ impl NativeNetwork {
         &mut self,
         connection: &(impl AuthenticatedControl + ?Sized),
     ) -> Result<RotationProgress, RotationError> {
-        Self::receive_rotation_exchange(
+        Self::receive_rotation_with_mode(
             &mut RotationNode::Exclusive(self),
             connection,
             ReceiptMode::Normal,
@@ -1506,16 +1681,20 @@ impl NativeNetwork {
         .ok_or(RotationError::Waiting)
     }
 
-    pub(crate) async fn receive_current_rotation(
-        node: &Mutex<Self>,
-        connection: &(impl AuthenticatedControl + ?Sized),
+    pub(crate) fn receive_current_rotation(
+        node: &Arc<Mutex<Self>>,
+        connection: &ControlOwner,
+    ) -> impl Future<Output = Result<Option<RotationProgress>, RotationError>> + Send + 'static + use<>
+    {
+        Self::receive_rotation_exchange(Arc::clone(node), connection.clone())
+    }
+
+    async fn receive_rotation_exchange(
+        node: Arc<Mutex<Self>>,
+        connection: ControlOwner,
     ) -> Result<Option<RotationProgress>, RotationError> {
-        Self::receive_rotation_exchange(
-            &mut RotationNode::Shared(node),
-            connection,
-            ReceiptMode::Normal,
-        )
-        .await
+        let mut node = RotationNode::Shared(&node);
+        Self::receive_rotation_with_mode(&mut node, &connection, ReceiptMode::Normal).await
     }
 
     #[cfg(feature = "replica-test-hooks")]
@@ -1524,7 +1703,7 @@ impl NativeNetwork {
         connection: &(impl AuthenticatedControl + ?Sized),
         fault: RotationAckFault,
     ) -> Result<RotationProgress, RotationError> {
-        Self::receive_rotation_exchange(
+        Self::receive_rotation_with_mode(
             &mut RotationNode::Exclusive(self),
             connection,
             ReceiptMode::Fault(fault),
@@ -1533,7 +1712,7 @@ impl NativeNetwork {
         .ok_or(RotationError::Waiting)
     }
 
-    async fn receive_rotation_exchange(
+    async fn receive_rotation_with_mode(
         node: &mut RotationNode<'_>,
         connection: &(impl AuthenticatedControl + ?Sized),
         mode: ReceiptMode,
@@ -1778,7 +1957,9 @@ impl NativeNetwork {
                     .observe(crate::management_store::RecordCheckpoint::RotationSecretReceived);
                 let secret = AdmissionSecret::from_saved(*bytes);
                 let proposal = &rotation.proposal;
-                save_staged(&state.directory, proposal, &secret)?;
+                save_staged(&state.store, &state.directory, proposal, &secret).await?;
+                state.check_current_rotation(&rotation).await?;
+                state.check_rotation_sender(connection, peer)?;
                 state.stage_rotation_gate(&rotation).await?;
                 #[cfg(feature = "replica-test-hooks")]
                 state
@@ -1830,7 +2011,10 @@ impl NativeNetwork {
                     .rotation_acks(&rotation)
                     .await?
                     .into_iter()
-                    .filter(|(member, _)| retained.contains(member))
+                    .filter(|(member, _)| {
+                        retained.contains(member)
+                            && member != state.node_key.verifying_key().as_bytes()
+                    })
                     .map(|(_, ack)| ack)
                     .collect::<Vec<_>>();
                 #[cfg(feature = "replica-test-hooks")]
@@ -1914,7 +2098,7 @@ impl NativeNetwork {
 
     async fn accept_rotation_completion(
         &mut self,
-        mut rotation: SavedRotation,
+        rotation: SavedRotation,
         signed: Signed,
     ) -> Result<(), RotationError> {
         let local = self.node_key.verifying_key();
@@ -1931,11 +2115,7 @@ impl NativeNetwork {
         self.store
             .save_rotation_completion(&rotation, &signed, true)
             .await?;
-        #[cfg(feature = "replica-test-hooks")]
-        self.store
-            .observe(crate::management_store::RecordCheckpoint::RotationCommitSaved);
-        rotation.completion = Some(signed);
-        self.activate_rotation(&rotation).await
+        self.resume_rotation_activation().await
     }
 }
 
@@ -1953,7 +2133,6 @@ mod paged_rotation_tests {
     use p2panda_core::Header;
     use std::{
         net::Ipv4Addr,
-        sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -2061,7 +2240,7 @@ mod paged_rotation_tests {
         let mut serving = RotationNode::Exclusive(reachable);
         let (found, served) = tokio::join!(
             NativeNetwork::query_rotation_completion(&shared, &client, &proposals),
-            NativeNetwork::receive_rotation_exchange(&mut serving, &server, ReceiptMode::Normal)
+            NativeNetwork::receive_rotation_with_mode(&mut serving, &server, ReceiptMode::Normal)
         );
         assert!(!found.unwrap());
         assert!(served.unwrap().is_none());
@@ -2074,6 +2253,177 @@ mod paged_rotation_tests {
             .await
             .unwrap();
         (successor, next)
+    }
+
+    #[cfg(feature = "replica-test-hooks")]
+    #[tokio::test]
+    async fn interrupted_local_and_received_decisions_stay_fenced_until_active() {
+        use crate::management_store::RecordCheckpoint::{self, *};
+        use futures_util::FutureExt;
+        use std::panic::AssertUnwindSafe;
+
+        let interrupts: [fn(RecordCheckpoint); 3] = [
+            |event| assert_ne!(event, RotationCommitSaved),
+            |event| assert_ne!(event, RotationMaterialPublished),
+            |event| assert_ne!(event, RotationCredentialPinned),
+        ];
+        for interrupt in interrupts {
+            for reopen in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut admin = NativeNetwork::create(dir.path().join("admin"))
+                    .await
+                    .unwrap();
+                let mut member = admit(&mut admin, &dir.path().join("member")).await;
+                let mut session = admin.begin_management_session();
+                let credential = admin.saved_genesis_credential().unwrap();
+                let start = admin
+                    .begin_admission_rotation(&mut session, credential)
+                    .await
+                    .unwrap();
+                deliver(&mut admin, &mut member).await;
+                admin.store.set_checkpoint_observer(interrupt);
+                assert!(
+                    AssertUnwindSafe(admin.finish_admission_rotation(&mut session))
+                        .catch_unwind()
+                        .await
+                        .is_err()
+                );
+                let saved = admin.store.saved_rotation().await.unwrap().unwrap();
+                let decision = saved.completion.unwrap();
+                let proposal = member.store.saved_rotation().await.unwrap().unwrap();
+                member.store.set_checkpoint_observer(interrupt);
+                assert!(
+                    AssertUnwindSafe(member.accept_rotation_completion(proposal, decision.clone()))
+                        .catch_unwind()
+                        .await
+                        .is_err()
+                );
+                for mut node in [admin, member] {
+                    assert!(matches!(
+                        node.store.ensure_admissions_open().await,
+                        Err(StoreError::AdmissionPaused)
+                    ));
+                    assert_eq!(
+                        node.rotation_progress().await.unwrap().unwrap().stage,
+                        RotationStage::Distributing
+                    );
+                    assert_eq!(node.scope.secret_generation(), 0);
+                    if reopen {
+                        let path = node.directory.clone();
+                        node.close().await;
+                        node = NativeNetwork::open(path).await.unwrap();
+                    } else {
+                        node.store.set_checkpoint_observer(|_| {});
+                        node.resume_rotation_activation().await.unwrap();
+                    }
+                    node.store.ensure_admissions_open().await.unwrap();
+                    assert_eq!(
+                        node.rotation_progress().await.unwrap().unwrap().stage,
+                        RotationStage::Complete
+                    );
+                    assert_eq!(node.scope.secret_generation(), start.generation);
+                    let tag = node.secret.as_ref().unwrap().fingerprint(&node.scope);
+                    assert_eq!(tag, saved.proposal.fingerprint);
+                    assert!(
+                        node.store
+                            .current_admission_matches(&node.scope, &tag)
+                            .await
+                            .unwrap()
+                    );
+                    let bytes: Vec<u8> =
+                        sqlx::query_scalar("SELECT completion FROM admission_rotations")
+                            .fetch_one(&node.store.pool)
+                            .await
+                            .unwrap();
+                    assert_eq!(bytes, encode(&decision).unwrap());
+                    node.close().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recipient_retries_failed_publication_without_another_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut admin = NativeNetwork::create(dir.path().join("admin"))
+            .await
+            .unwrap();
+        let mut member = admit(&mut admin, &dir.path().join("member")).await;
+        let mut session = admin.begin_management_session();
+        let credential = admin.saved_genesis_credential().unwrap();
+        admin
+            .begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        deliver(&mut admin, &mut member).await;
+        let completed = admin.finish_admission_rotation(&mut session).await.unwrap();
+        let saved = admin.store.saved_rotation().await.unwrap().unwrap();
+        let decision = saved.completion.unwrap();
+        let proposal = member.store.saved_rotation().await.unwrap().unwrap();
+        let target = member.directory.join("admission.material");
+        let old = member.directory.join("prior");
+        fs::rename(&target, &old).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(
+            member
+                .accept_rotation_completion(proposal, decision.clone())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            member.store.ensure_admissions_open().await,
+            Err(StoreError::AdmissionPaused)
+        ));
+        assert_eq!(member.scope.secret_generation(), 0);
+        assert_eq!(
+            member.rotation_progress().await.unwrap().unwrap().stage,
+            RotationStage::Distributing
+        );
+        fs::remove_dir(&target).unwrap();
+        fs::rename(old, target).unwrap();
+        member.rotation_delivery_plan().await.unwrap();
+        member.store.ensure_admissions_open().await.unwrap();
+        assert_eq!(
+            member.rotation_progress().await.unwrap().unwrap(),
+            completed
+        );
+        assert_eq!(member.scope, admin.scope);
+        let retried = member.store.saved_rotation().await.unwrap().unwrap();
+        assert!(retried.completion.as_ref() == Some(&decision));
+        member.close().await;
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn historical_completion_never_reactivates_suspended_rejoin_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let mut node = NativeNetwork::create(&path).await.unwrap();
+        let invitation = node.manual_invitation().unwrap();
+        let mut session = node.begin_management_session();
+        let credential = node.saved_genesis_credential().unwrap();
+        node.begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        let complete = node.finish_admission_rotation(&mut session).await.unwrap();
+        let removal = ManagementAction::RemoveMember(node.status().node_id);
+        node.confirm_genesis_action(
+            &mut session,
+            node.saved_genesis_credential().unwrap(),
+            removal,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        node.manage(&mut session, removal).await.unwrap();
+        node.begin_rejoin(invitation).await.unwrap();
+        node.resume_rotation_activation().await.unwrap();
+        assert!(node.secret.is_none());
+        node.close().await;
+        let mut reopened = NativeNetwork::open(path).await.unwrap();
+        reopened.resume_rotation_activation().await.unwrap();
+        assert_eq!(reopened.scope.secret_generation(), complete.generation);
+        assert!(reopened.secret.is_none());
+        reopened.close().await;
     }
 
     #[tokio::test]
@@ -2169,6 +2519,69 @@ mod paged_rotation_tests {
         b_endpoint.close().await;
         c_endpoint.close().await;
 
+        // A portable replacement must inherit the allocation fence, not
+        // the discarded proposal, material or receipts.
+        use crate::native_client::NativeClient;
+        use crate::resources::{ResourceConfig, ResourceTable, ResourceUse};
+        let mut config = ResourceConfig::with_defaults(ResourceTable {
+            revision: 2,
+            resources: vec![],
+        });
+        config.replacement = Some(vec![]);
+        config.disabled_uses = [
+            ResourceUse::Observation,
+            ResourceUse::Lookup,
+            ResourceUse::Signaling,
+            ResourceUse::DataRelay,
+        ]
+        .into();
+        b.save_resource_configuration(&config).unwrap();
+        c.save_resource_configuration(&config).unwrap();
+        let source = NativeClient::start(b, Ipv4Addr::LOCALHOST).await.unwrap();
+        let capsule = directory.path().join("capsule");
+        let target = directory.path().join("restored");
+        let passphrase = "rotation replacement test";
+        source
+            .prepare_node_replacement(&capsule, passphrase)
+            .await
+            .unwrap();
+        let restored = NativeClient::restore_node_replacement_from(
+            &capsule,
+            &target,
+            Ipv4Addr::LOCALHOST,
+            passphrase,
+        )
+        .await
+        .unwrap();
+        let witness = NativeClient::start(c, Ipv4Addr::LOCALHOST).await.unwrap();
+        restored
+            .complete_node_replacement(witness.address())
+            .await
+            .unwrap();
+        witness.close().await.unwrap();
+        restored.close().await.unwrap();
+        let mut b = NativeNetwork::open(&target).await.unwrap();
+        assert_eq!(b.scope.secret_generation(), first.generation);
+        assert_eq!(
+            b.store.rotation_high_water().await.unwrap(),
+            takeover.generation
+        );
+        assert!(
+            b.store
+                .rotation_at(takeover.generation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!target.join(material_name(takeover.generation)).exists());
+        let abandoned: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admission_rotation_acks WHERE rotation=?")
+                .bind(takeover.id.as_slice())
+                .fetch_one(&b.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(abandoned, 0);
+
         // The abandoned G2 is not reused by B, and A can stage the new
         // proposal because it is based on the committed G1.
         let mut b_session = b.begin_management_session();
@@ -2181,7 +2594,6 @@ mod paged_rotation_tests {
         assert_eq!(saved.proposal.previous_generation, first.generation);
         deliver(&mut b, &mut a).await;
         assert_eq!(a.rotation_progress().await.unwrap().unwrap().id, rebased.id);
-        c.close().await;
         b.close().await;
         a.close().await;
     }

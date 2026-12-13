@@ -52,6 +52,33 @@ impl RotationProgress {
             && self.acknowledged.contains(&local)
     }
 
+    /// Use alongside independent receipt collection: an already staged peer
+    /// may still hold forwarded receipts for a different retained member.
+    pub fn material_recipients(
+        &self,
+        rotation: &SavedRotation,
+        local: VerifyingKey,
+        is_member: impl Fn(VerifyingKey) -> bool,
+        pending: impl Fn(VerifyingKey) -> bool,
+    ) -> Result<std::collections::BTreeMap<iroh_base::EndpointId, &'static [u8]>, WireError> {
+        if self.id != rotation.proposal.id
+            || self.generation != rotation.proposal.generation
+            || self.initiator.as_bytes() != &rotation.proposal.initiator
+            || self.stage != rotation.stage()
+        {
+            return Err(WireError::Rejected);
+        }
+        self.recipients(
+            rotation,
+            local,
+            |peer| {
+                (self.stage == RotationStage::Complete || !self.acknowledged.contains(&peer))
+                    && is_member(peer)
+            },
+            pending,
+        )
+    }
+
     pub fn recipients(
         &self,
         rotation: &SavedRotation,
@@ -238,9 +265,10 @@ impl SavedRotation {
         retained: &[[u8; 32]],
         acknowledged: impl IntoIterator<Item = [u8; 32]>,
     ) -> Result<RotationProgress, WireError> {
+        let mut seen = std::collections::BTreeSet::new();
         let acknowledged: Vec<_> = acknowledged
             .into_iter()
-            .filter(|peer| retained.binary_search(peer).is_ok())
+            .filter(|peer| retained.binary_search(peer).is_ok() && seen.insert(*peer))
             .collect();
         Ok(RotationProgress {
             id: self.proposal.id,
@@ -740,18 +768,24 @@ pub fn verify_delivery_acks(
     if forwarded.len() > MAX_MEMBERS {
         return Err(WireError::Rejected);
     }
-    std::iter::once(direct)
-        .chain(forwarded)
-        .enumerate()
-        .map(|(index, signed)| {
-            let member = verify_ack(&signed, rotation)?;
-            if (index == 0 && &member != peer.as_bytes()) || !retained.contains(&member) {
+    let mut verified = Vec::new();
+    let mut seen = std::collections::BTreeMap::new();
+    for (index, signed) in std::iter::once(direct).chain(forwarded).enumerate() {
+        let member = verify_ack(&signed, rotation)?;
+        if (index == 0 && &member != peer.as_bytes()) || !retained.contains(&member) {
+            return Err(WireError::Rejected);
+        }
+        let key = VerifyingKey::from_bytes(&member).map_err(|_| WireError::Rejected)?;
+        if let Some(&previous) = seen.get(&member) {
+            if verified[previous] != (key, signed) {
                 return Err(WireError::Rejected);
             }
-            let member = VerifyingKey::from_bytes(&member).map_err(|_| WireError::Rejected)?;
-            Ok((member, signed))
-        })
-        .collect()
+        } else {
+            seen.insert(member, verified.len());
+            verified.push((key, signed));
+        }
+    }
+    Ok(verified)
 }
 
 pub fn verify_completion(
@@ -879,6 +913,40 @@ mod tests {
     }
 
     #[test]
+    fn material_targets_only_unstaged_members_and_deduplicates_receipts() {
+        let root = SigningKey::generate();
+        let members = [
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        ];
+        let (round, _) = pending_round(&root, &members, 1);
+        let [local, peer, missing] = members.each_ref().map(SigningKey::verifying_key);
+        let retained = &round.proposal.retained;
+        let ack = round.sign_ack(&members[1]).unwrap();
+        let receipts =
+            verify_delivery_acks(&round, peer, retained, ack.clone(), vec![ack]).unwrap();
+        assert_eq!(receipts.len(), 1);
+        let progress = round
+            .progress(
+                retained,
+                [*local.as_bytes(), *peer.as_bytes(), *peer.as_bytes()],
+            )
+            .unwrap();
+        let peers = progress
+            .material_recipients(&round, local, |_| true, |_| false)
+            .unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers.keys().next().unwrap().as_bytes(), missing.as_bytes());
+        let (other, _) = pending_round(&root, &members, 2);
+        assert!(
+            progress
+                .material_recipients(&other, local, |_| true, |_| false)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn completion_waits_then_retries_only_the_original_decision() {
         let root = SigningKey::from_bytes(&[9; 32]);
         let members = [
@@ -921,6 +989,18 @@ mod tests {
         };
         assert!(first == retry);
         rotation.completion = Some(retry);
+        let progress = rotation
+            .completed_progress(root.verifying_key())
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.retained, progress.acknowledged);
+        assert_eq!(
+            progress
+                .material_recipients(&rotation, progress.initiator, |_| true, |_| false)
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(!consent.matches(&rotation));
         assert!(consent.decide(&rotation, retained, &receipts).is_err());
     }

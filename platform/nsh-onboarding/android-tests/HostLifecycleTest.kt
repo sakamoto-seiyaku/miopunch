@@ -62,7 +62,7 @@ private class ScriptedHost : HostPlatform {
         }
     }
 
-    override fun acquireWakeLock() = acquire("wake")
+    override fun trackWork(token: Long) = acquire("work-observer")
     override fun registerDefaultNetwork() = acquire("default")
     override fun registerNetwork(): () -> Unit {
         if (failSecond) throw SecurityException("second registration denied")
@@ -132,7 +132,7 @@ private fun failedSecondRegistration() = with(ScriptedHost()) {
     check(reply == "prepared")
     check(events == listOf(
         "mount", "auto-start", "foreground:1", "open:1",
-        "+wake:1", "+default:1", "-default:1", "-wake:1",
+        "+work-observer:1", "+default:1", "-default:1", "-work-observer:1",
     ))
     worker.runNext()
     check(reply.startsWith("failed:") && reply.contains("SecurityException"))
@@ -157,7 +157,7 @@ private fun failedSecondRegistration() = with(ScriptedHost()) {
     events.clear()
     releaseFailedService.run()
     check(events.isEmpty() && worker.isEmpty() && main.isEmpty())
-    check(reply == "running" && held == setOf("wake:2", "default:2", "network:2"))
+    check(reply == "running" && held == setOf("work-observer:2", "default:2", "network:2"))
     service.destroy()
     worker.runNext()
     check(held.isEmpty() && events.count { it == "stop:2:false" } == 1)
@@ -168,7 +168,7 @@ private fun rejectedCommitUnwindsEveryResource() = with(ScriptedHost()) {
     check(service.command(1, 1L, stop = false))
     worker.runNext()
     main.runNext()
-    check(events.takeLast(4) == listOf("commit:1", "-network:1", "-default:1", "-wake:1"))
+    check(events.takeLast(4) == listOf("commit:1", "-network:1", "-default:1", "-work-observer:1"))
     check(held.isEmpty())
     worker.runNext()
     main.runNext()
@@ -195,14 +195,14 @@ private fun lateCompletionAndDoubleStop() = with(ScriptedHost()) {
     worker.runNext()
     main.runNext()
     check(events == listOf(
-        "foreground:3", "open:3", "+wake:3", "+default:3", "+network:3",
+        "foreground:3", "open:3", "+work-observer:3", "+default:3", "+network:3",
         "refresh:3", "commit:3", "running:3", "vpn-ready:3",
     ))
     events.clear()
     late.run()
     check(service.command(5, 1L, stop = true)) // Delayed notification from the first host.
     check(events.isEmpty() && errors.isEmpty() && worker.isEmpty() && main.isEmpty())
-    check(held == setOf("wake:3", "default:3", "network:3"))
+    check(held == setOf("work-observer:3", "default:3", "network:3"))
     check(reply == "running" && service.watchingNetwork)
     createActivity()
     check(events == listOf("mount"))
@@ -217,7 +217,7 @@ private fun lateCompletionAndDoubleStop() = with(ScriptedHost()) {
     service.destroy()
     createActivity()
     check(events == listOf(
-        "-network:3", "-default:3", "-wake:3", "mount",
+        "-network:3", "-default:3", "-work-observer:3", "mount",
         "stop:4:true", "release-service:7", "complete-stop:4", "mount",
     ))
     check(worker.isEmpty() && main.isEmpty() && errors.isEmpty())
@@ -233,7 +233,22 @@ private fun missingIdentity() = with(ScriptedHost()) {
     check(events == listOf("mount", "foreground:1", "open:1", "release-service:1"))
 }
 
+private fun quietAndOverlappingWork() {
+    val work = WorkDeadlines()
+    check(!work.active)
+    check(work.change("send", true, 0) == 15_000L)
+    check(work.change("send", true, 100) == null)
+    check(work.change("copy", true, 1_000) == 15_000L)
+    check(work.change("send", true, 6_000) == 15_000L)
+    check(work.change("send", false, 7_000) == 9_000L)
+    check(work.change("copy", false, 8_000) == 0L)
+    check(!work.active)
+    work.change("stalled", true, 9_000)
+    check(work.change("stalled", false, 25_000) == null && !work.active)
+}
+
 fun main() {
+    quietAndOverlappingWork()
     failedSecondRegistration()
     rejectedCommitUnwindsEveryResource()
     lateCompletionAndDoubleStop()

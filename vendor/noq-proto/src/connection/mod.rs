@@ -133,7 +133,7 @@ pub use state::State;
 use state::StateType;
 
 /// Watermark for an authenticated probe on its original connection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FreshPathProbe {
     path: PathId,
     watermark: u64,
@@ -1142,6 +1142,29 @@ impl Connection {
         Some(transmit.into_parts().0)
     }
 
+    /// Poll-local only: the next transmit (and each new admission) rechecks
+    /// MTU, active CIDs, peer limits, path membership and application permits.
+    fn scheduling_availability(&mut self) -> SchedulingAvailability {
+        if self.datagrams.next_frame().is_some() {
+            self.reconcile_datagram_budget();
+        }
+        let mut available = SchedulingAvailability::default();
+        for (id, path) in &self.paths {
+            if path.data.validated
+                && self.remote_cids.contains_key(id)
+                && !self.abandoned_paths.contains(id)
+                && self.application_data_allowed(path.data.network_path)
+            {
+                available.validated = true;
+                if path.data.local_status() == PathStatus::Available {
+                    available.preferred = true;
+                    break;
+                }
+            }
+        }
+        available
+    }
+
     /// Computes the packet scheduling information for this path.
     ///
     /// While this information is only returned for a single path, it is important to know
@@ -1159,24 +1182,13 @@ impl Connection {
     /// so many other functions we have. But this is the only one to document this in its
     /// doc comment. Maybe that should change. Eventually we'll refactor things for this
     /// panic to go away.
-    fn scheduling_info(&self, path_id: PathId) -> PathSchedulingInfo {
-        // Such a space is preferred for SpaceKind::Data frames.
-        let have_validated_status_available_space = self.paths.iter().any(|(path_id, path)| {
-            self.remote_cids.contains_key(path_id)
-                && !self.abandoned_paths.contains(path_id)
-                && path.data.validated
-                && path.data.local_status() == PathStatus::Available
-                && self.application_data_allowed(path.data.network_path)
-        });
-
-        // Such a space is able to send SpaceKind::Data frames.
-        let have_validated_space = self.paths.iter().any(|(path_id, path)| {
-            self.remote_cids.contains_key(path_id)
-                && !self.abandoned_paths.contains(path_id)
-                && path.data.validated
-                && self.application_data_allowed(path.data.network_path)
-        });
-
+    fn scheduling_info(
+        &self,
+        path_id: PathId,
+        availability: SchedulingAvailability,
+    ) -> PathSchedulingInfo {
+        let have_validated_status_available_space = availability.preferred;
+        let have_validated_space = availability.validated;
         let is_handshaking = self.is_handshaking();
         let has_cids = self.remote_cids.contains_key(&path_id);
         let is_abandoned = self.abandoned_paths.contains(&path_id);
@@ -1835,6 +1847,7 @@ impl Connection {
                     now,
                     next_space_id,
                     max_packet_size,
+                    scheduling_info,
                     connection_close_pending,
                 )
             {
@@ -1971,17 +1984,17 @@ impl Connection {
         now: Instant,
         current_space_id: SpaceId,
         max_packet_size: usize,
+        scheduling_info: &PathSchedulingInfo,
         connection_close_pending: bool,
     ) -> bool {
         let mut space_id = current_space_id;
-        let scheduling_info = self.scheduling_info(PathId::ZERO);
         loop {
             let can_send = self.space_can_send(
                 now,
                 space_id,
                 PathId::ZERO,
                 max_packet_size,
-                &scheduling_info,
+                scheduling_info,
                 connection_close_pending,
             );
             if !can_send.is_empty() {
@@ -3414,14 +3427,16 @@ impl Connection {
         let min_time_threshold = self.config.time_threshold;
 
         let pn_space = self.spaces[space].for_path(path);
+        // Within one path/number space, packet numbers follow send time.
+        // Late ACKs can punch holes but never change the remaining order.
         let mut expired_genuine_loss = false;
-        pn_space.lost_packets.retain(|_pn, info| {
-            let keep = now.saturating_duration_since(info.time_sent) <= two_pto;
-            if !keep {
-                expired_genuine_loss = true;
+        while let Some(entry) = pn_space.lost_packets.first_entry() {
+            if now.saturating_duration_since(entry.get().time_sent) <= two_pto {
+                break;
             }
-            keep
-        });
+            entry.remove();
+            expired_genuine_loss = true;
+        }
         if expired_genuine_loss {
             // Packets that remained un-acknowledged past 2*PTO were genuinely dropped;
             // decay time_threshold back toward baseline so real-drop paths recover quickly.
@@ -3850,13 +3865,7 @@ impl Connection {
             let path = self.path_data_mut(path_id);
             if path.mtud.black_hole_detected(now) {
                 path.congestion.on_mtu_update(path.mtud.current_mtu());
-                if let Some(max_datagram_size) = self.datagrams().max_size()
-                    && self.datagrams.drop_oversized(max_datagram_size)
-                    && self.datagrams.send_blocked
-                {
-                    self.datagrams.send_blocked = false;
-                    self.events.push_back(Event::DatagramsUnblocked);
-                }
+                self.reconcile_datagram_budget();
                 self.path_stats.get_mut(path_id).black_holes_detected += 1;
             }
 
@@ -7073,6 +7082,24 @@ impl Connection {
             builder.write_frame(frame, stats);
         }
 
+        // A maximum-size DATAGRAM leaves no usable STREAM tail. Give
+        // STREAM the first turn after two such packets *on this path*.
+        // Leave the two DATAGRAM lanes and their burst accounting intact.
+        const DATAGRAM_RUN_LIMIT: u8 = 2;
+        let allow_stream = space_id == SpaceId::Data
+            && !scheduling_info.is_abandoned
+            && scheduling_info.may_send_stream_data;
+        let stream_first =
+            allow_stream && space.for_path(path_id).datagram_run >= DATAGRAM_RUN_LIMIT;
+        if stream_first {
+            self.streams.write_stream_frames(
+                builder,
+                stats,
+                path_id,
+                scheduling_info.may_send_data,
+            );
+        }
+
         // DATAGRAM
         let mut sent_datagrams = false;
         while !scheduling_info.is_abandoned
@@ -7136,16 +7163,28 @@ impl Connection {
         }
 
         // STREAM
-        if !scheduling_info.is_abandoned
-            && scheduling_info.may_send_stream_data
-            && space_id == SpaceId::Data
-        {
+        if allow_stream && !stream_first {
             self.streams.write_stream_frames(
                 builder,
                 stats,
                 path_id,
                 scheduling_info.may_send_data,
             );
+        }
+        if allow_stream {
+            let run = &mut space.for_path(path_id).datagram_run;
+            if !builder.sent_frames().stream_frames.is_empty() {
+                *run = 0;
+            } else if sent_datagrams {
+                if self
+                    .streams
+                    .can_send_stream_data(path_id, scheduling_info.may_send_data)
+                {
+                    *run = run.saturating_add(1);
+                } else {
+                    *run = 0;
+                }
+            }
         }
     }
 
@@ -7915,6 +7954,12 @@ enum PollPathSpaceStatus {
     },
 }
 
+#[derive(Default, Copy, Clone)]
+struct SchedulingAvailability {
+    validated: bool,
+    preferred: bool,
+}
+
 /// Information used to decide what frames to schedule into which packets.
 ///
 /// Primarily used by [`Connection::poll_transmit_on_path`] and the functions that help
@@ -8415,6 +8460,102 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn exact_fit_datagrams_yield_to_control_and_bulk_then_resume() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        conn.path_data_mut(PathId::ZERO).mtud =
+            mtud::MtuDiscovery::disabled(INITIAL_MTU, INITIAL_MTU);
+        let size = conn.datagrams().max_size().unwrap();
+        for tag in 0..4 {
+            conn.datagrams()
+                .send_normal(Bytes::from(alloc::vec![0; size]), tag)
+                .unwrap();
+        }
+        conn.enable_bi_control_reserve();
+        let lease = conn.streams().open(Dir::Bi).unwrap();
+        conn.mark_member_control(lease).unwrap();
+        conn.send_stream(lease).write(b"renew").unwrap();
+        let bulk = conn.streams().open(Dir::Bi).unwrap();
+        conn.send_stream(bulk).write(&[1; 4096]).unwrap();
+        let mut sent = Vec::new();
+        for i in 0..4 {
+            let time = now + Duration::from_millis(i);
+            conn.poll_transmit(time, NonZeroUsize::MIN, &mut Vec::new())
+                .unwrap();
+            let space = conn.spaces[SpaceId::Data].for_path(PathId::ZERO);
+            let frames = space
+                .sent_packets
+                .iter_range(0..space.next_packet_number)
+                .last()
+                .unwrap()
+                .1;
+            sent.push(
+                frames
+                    .stream_frames
+                    .iter()
+                    .map(|f| f.id)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert!(sent[0].is_empty() && sent[1].is_empty());
+        assert_eq!(sent[2].first(), Some(&lease));
+        assert!(sent[2].contains(&bulk));
+        assert!(sent[3].is_empty());
+        assert_eq!(conn.datagrams().normal_backlog().1, 1);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn scheduling_snapshot_never_grants_application_permission() {
+        let (_, mut conn) = crate::tests::established_test_connection();
+        let availability = conn.scheduling_availability();
+        assert!(availability.validated && availability.preferred);
+        conn.restrict_application_data_paths(|_| false);
+        assert!(
+            !conn
+                .scheduling_info(PathId::ZERO, availability)
+                .may_send_data
+        );
+        assert!(!conn.scheduling_availability().validated);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn loss_expiry_stops_at_cutoff_and_decays_once_per_prefix() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        let path = PathId::ZERO;
+        let pto = conn.path_data(path).rtt.pto_base();
+        let base = conn.config.time_threshold;
+        let space = conn.spaces[SpaceId::Data].for_path(path);
+        space.time_threshold = base + 0.25;
+        space.loss_episode_min_pn = Some(2);
+        space.loss_episode_recovery_pn = Some(6);
+        for pn in [1, 2, 4] {
+            space.lost_packets.insert(pn, LostPacket { time_sent: now });
+        }
+        let later = now + Duration::from_millis(1);
+        space
+            .lost_packets
+            .insert(5, LostPacket { time_sent: later });
+        conn.drain_lost_packets(now + 2 * pto, SpaceId::Data, path);
+        assert_eq!(
+            conn.spaces[SpaceId::Data].for_path(path).lost_packets.len(),
+            4
+        );
+        conn.drain_lost_packets(later + 2 * pto, SpaceId::Data, path);
+        let space = conn.spaces[SpaceId::Data].for_path(path);
+        assert_eq!(space.lost_packets.len(), 1);
+        assert_eq!(space.loss_episode_min_pn, Some(2));
+        assert_eq!(space.time_threshold, base + 0.1875);
+        conn.drain_lost_packets(later + 3 * pto, SpaceId::Data, path);
+        let space = conn.spaces[SpaceId::Data].for_path(path);
+        assert!(space.lost_packets.is_empty());
+        assert_eq!(space.loss_episode_min_pn, None);
+        assert_eq!(space.loss_episode_recovery_pn, None);
+        assert_eq!(space.time_threshold, base + 0.125);
+    }
 
     #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
     #[test]

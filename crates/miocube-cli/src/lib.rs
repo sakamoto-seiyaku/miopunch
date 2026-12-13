@@ -17,14 +17,14 @@ use clap::Parser;
 use miocube_core::virtual_network::ip_pool::Ipv4Cidr;
 use miocube_native::local_api::{read_recovery_card_file, verify_recovery_card};
 use miocube_types::{
-    DigestId, VerifyingKeyId,
     host_ipc::{
-        ArchiveOperation, ConfigEdit, LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent,
-        LocalApiRequest, LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
+        ArchiveOperation, ConfigEdit, LocalApiAdminAction, LocalApiEvent,
+        LocalApiOfferSelector as Offer, LocalApiPeerSelector as Peer, LocalApiRequest,
+        LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
     },
     virtual_network::{
-        PeerVirtualIpDto, SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
-        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+        SubnetAcceptMode, SubnetConflictQuery, VirtualNetworkProto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto,
     },
 };
 use serde_json::json;
@@ -35,9 +35,9 @@ use cli::{
     Acl, Admin, Backup, Command, Endpoint, FileCommand, ForwardAction, OfferSelection,
     RecoveryCard, Route, RouteMode, Rule, Serve, SetArgs, Switch, VirtualAclTarget,
 };
-use file_stream::{CredentialOutput, Upload, UploadTarget, passphrase, read_secret_file};
+use file_stream::{CredentialOutput, Selection, UploadTarget, passphrase, read_secret_file};
 use output::{CliError, Exit, Output, Result, UploadReport, UploadResult};
-use transport::{StreamFrame, call, open_stream};
+use transport::{Session, StreamFrame, call, open_stream};
 use tty::{Interrupt, interrupted};
 
 /// Runs the console command and returns its process exit code.
@@ -70,7 +70,23 @@ pub fn run_cli() -> i32 {
     let terminal = matches!(&cli.command, Command::Ssh { .. });
     let json = cli.json;
     let mut output = Output::new(json, &mut stdout, &mut stderr);
-    let result = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = match &cli.command {
+        #[cfg(unix)]
+        Command::Daemon { .. } => tokio::runtime::Builder::new_multi_thread(),
+        Command::Forward(args) if args.action.is_none() && !args.bg => {
+            tokio::runtime::Builder::new_multi_thread()
+        }
+        Command::Ssh { .. }
+        | Command::File(
+            FileCommand::Send { .. }
+            | FileCommand::Recv { .. }
+            | FileCommand::Resume {
+                source: Some(_), ..
+            },
+        ) => tokio::runtime::Builder::new_multi_thread(),
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    let result = builder
         .enable_all()
         .build()
         .map_err(|error| CliError::io(error, "start async runtime"))
@@ -95,6 +111,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
     let Cli {
         endpoint, command, ..
     } = cli;
+    let mut session = Session::new(&endpoint);
     let request = match command {
         Command::InternalInstaller(action) => {
             return Ok(windows_installer::run(action, endpoint.data_dir));
@@ -219,7 +236,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             } => {
                 let mut interrupt = Interrupt::new()?;
                 return send_files(
-                    &endpoint,
+                    session,
                     UploadTarget::Task(&task_id),
                     &[path],
                     out,
@@ -230,7 +247,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             FileCommand::Send { peer, paths } => {
                 let mut interrupt = Interrupt::new()?;
                 return send_files(
-                    &endpoint,
+                    session,
                     UploadTarget::Peer(&peer),
                     &paths,
                     out,
@@ -243,7 +260,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 let recv = async {
                     // FilesList supplies the task's direction and file kind.
                     // The stream's own receipt supplies the destination name and length.
-                    let response = rpc(&endpoint, Request::FilesList, out).await?;
+                    let response = rpc(&mut session, Request::FilesList, out).await?;
                     let LocalApiResponse::Files { tasks } = response else {
                         return Err(CliError::failed("daemon did not return file tasks"));
                     };
@@ -252,7 +269,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                         .find(|task| task.id == task_id && task.direction == "receive")
                         .ok_or_else(|| CliError::failed(format!("no receive task {task_id}")))?;
                     let (saved, bytes) =
-                        file_stream::receive(endpoint.connect().await?, task, &directory, out)
+                        file_stream::receive(session.stream().await?, task, &directory, out)
                             .await?;
                     out.success(&json!({"status":"ok", "task_id":task.id, "path":saved.to_string_lossy(), "bytes":bytes}),
                         format_args!("Saved {}", saved.display()))?;
@@ -279,28 +296,38 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 service,
                 allowed: matches!(rule, Rule::Allow),
             },
-            Acl::Vnet { provider } => {
-                let peers = vnet_peer_snapshot(&endpoint, out, provider.as_deref()).await?;
-                Request::VirtualNetworkAcl {
-                    provider: provider
-                        .as_deref()
-                        .map(|name| vnet_peer(name, &peers))
-                        .transpose()?,
-                }
-            }
-            Acl::VnetSet { target, rule } => {
-                acl_rule_request(target, &rule, false, &endpoint, out).await?
-            }
-            Acl::SubnetSet { target, rule } => {
-                acl_rule_request(target, &rule, true, &endpoint, out).await?
-            }
+            Acl::Vnet { provider } => match provider.as_deref().map(peer_selector) {
+                Some(provider @ Peer::Alias(_)) => Request::VirtualNetworkAclBy { provider },
+                Some(Peer::Key(key)) => Request::VirtualNetworkAcl {
+                    provider: Some(key),
+                },
+                None => Request::VirtualNetworkAcl { provider: None },
+            },
+            Acl::VnetSet { target, rule } => acl_rule_request(target, &rule, false)?,
+            Acl::SubnetSet { target, rule } => acl_rule_request(target, &rule, true)?,
         },
         Command::Route(action) => match action {
             Route::Status => Request::VirtualNetworkStatus,
-            Route::Ls => {
-                let status = virtual_network_status(&endpoint, out).await?;
-                return out.subnet_routes(&status.routes).map(|()| Exit::Ok as i32);
-            }
+            Route::Ls => Request::SubnetRoutes,
+            Route::Conflicts {
+                route_id,
+                revision,
+                reason,
+                via6,
+                offset,
+            } => Request::SubnetConflicts {
+                query: SubnetConflictQuery {
+                    revision,
+                    route_id,
+                    reason,
+                    mode: if via6 {
+                        SubnetAcceptMode::Via6
+                    } else {
+                        SubnetAcceptMode::BareIpv4
+                    },
+                    offset,
+                },
+            },
             Route::Advertise {
                 cidr,
                 site_route_id,
@@ -312,17 +339,26 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 backup_for_route_id: backup_for,
                 label,
             },
-            Route::Withdraw(selection) => Request::WithdrawSubnetRoute {
-                offer_id: route_offer_id(selection, &endpoint, out).await?,
+            Route::Withdraw(selection) => match offer_selection(selection)? {
+                (Offer::Exact(offer_id), None) => Request::WithdrawSubnetRoute { offer_id },
+                (offer, provider) => Request::WithdrawSubnetRouteBy { offer, provider },
             },
             Route::Approve {
                 selection,
                 route_id,
                 priority,
-            } => Request::ApproveSubnetRoute {
-                offer_id: route_offer_id(selection, &endpoint, out).await?,
-                approve_as_backup_for: route_id,
-                priority,
+            } => match offer_selection(selection)? {
+                (Offer::Exact(offer_id), None) => Request::ApproveSubnetRoute {
+                    offer_id,
+                    approve_as_backup_for: route_id,
+                    priority,
+                },
+                (offer, provider) => Request::ApproveSubnetRouteBy {
+                    offer,
+                    provider,
+                    approve_as_backup_for: route_id,
+                    priority,
+                },
             },
             Route::Revoke { offer_id } => Request::RevokeSubnetRoute { offer_id },
             Route::Accept {
@@ -456,7 +492,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
     };
 
     let mut interrupt = Interrupt::new()?;
-    let run = async { dispatch_request(&mut endpoint.connect().await?, request, out).await };
+    let run = async { dispatch_request(session.control().await?, request, out).await };
     tokio::select! {
         result = run => result.map(|exit| exit as i32),
         _ = interrupt.wait() => Err(interrupted()),
@@ -464,7 +500,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
 }
 
 async fn send_files(
-    endpoint: &Endpoint,
+    mut session: Session<'_>,
     target: UploadTarget<'_>,
     paths: &[PathBuf],
     out: &mut Output<'_>,
@@ -478,10 +514,11 @@ async fn send_files(
             result: UploadResult::NotAttempted,
         })
         .collect();
-    // Keep the validated handles open. No connection is made until all pass.
+    // Preflight every handle before discovery, then pin one verified source per send.
     let mut uploads = Vec::with_capacity(paths.len());
+    let mut pins = 0;
     for (path, report) in paths.iter().zip(&mut reports) {
-        match Upload::open(path, target) {
+        match Selection::check(path, target, &mut pins) {
             Ok(upload) => uploads.push(upload),
             Err(error) => {
                 let exit = report.fail(error);
@@ -490,6 +527,18 @@ async fn send_files(
         }
     }
 
+    let mut owner = None;
+    // FileSend checks current membership on every open. Only a non-ID
+    // selector needs discovery to pin the recipient across the selection.
+    let mut destination = match target {
+        UploadTarget::Task(id) => Some(file_stream::Destination::Task(id)),
+        UploadTarget::Peer(selector) => selector
+            .trim()
+            .to_ascii_lowercase()
+            .parse()
+            .ok()
+            .map(file_stream::Destination::Peer),
+    };
     tokio::pin!(interrupt);
     let mut exit = Exit::Ok;
     for (upload, report) in uploads.into_iter().zip(&mut reports) {
@@ -500,7 +549,38 @@ async fn send_files(
                 break;
             }
             result = async {
-                upload.send(endpoint.connect().await?, out, report).await
+                let upload = upload.reopen(target)?;
+                if paths.len() > 1 {
+                    let LocalApiResponse::Status { snapshot } =
+                        rpc(&mut session, LocalApiRequest::Status, out).await?
+                    else {
+                        return Err(CliError::failed("expected daemon status"));
+                    };
+                    let identity = snapshot.node_id.zip(snapshot.network_id)
+                        .ok_or_else(|| CliError::failed("missing daemon identity"))?;
+                    if *owner.get_or_insert(identity) != identity {
+                        return Err(CliError::failed("node or network changed during file selection"));
+                    }
+                }
+                let resolved = match destination {
+                    Some(destination) => destination,
+                    None => {
+                        let UploadTarget::Peer(selector) = target else {
+                            unreachable!("resume already has a task ID");
+                        };
+                        let LocalApiResponse::Peers { peers } =
+                            rpc(&mut session, LocalApiRequest::Peers, out).await?
+                        else {
+                            return Err(CliError::failed("expected daemon peers"));
+                        };
+                        let resolved = file_stream::Destination::Peer(
+                            miocube_native::peer_selection::resolve_peer(&peers, selector)?
+                        );
+                        destination = Some(resolved);
+                        resolved
+                    }
+                };
+                upload.send(resolved, session.stream().await?, out, report).await
             } => result,
         };
         if let Err(error) = result {
@@ -539,31 +619,11 @@ async fn dispatch_request(
 }
 
 async fn rpc(
-    endpoint: &Endpoint,
+    endpoint: &mut Session<'_>,
     request: LocalApiRequest,
     out: &mut Output<'_>,
 ) -> Result<LocalApiResponse> {
-    call(&mut endpoint.connect().await?, request, |event| {
-        out.event(event)
-    })
-    .await
-}
-
-async fn virtual_network_status(
-    endpoint: &Endpoint,
-    out: &mut Output<'_>,
-) -> Result<VirtualNetworkStatusDto> {
-    let mut interrupt = Interrupt::new()?;
-    let response = tokio::select! {
-        result = rpc(endpoint, LocalApiRequest::VirtualNetworkStatus, out) => result?,
-        _ = interrupt.wait() => return Err(interrupted()),
-    };
-    match response {
-        LocalApiResponse::VirtualNetworkStatus { status } => Ok(status),
-        _ => Err(CliError::failed(
-            "daemon did not return virtual network status",
-        )),
-    }
+    call(endpoint.control().await?, request, |event| out.event(event)).await
 }
 
 fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
@@ -599,94 +659,22 @@ fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
     Ok(LocalApiRequest::SetConfig(edit))
 }
 
-async fn route_offer_id(
-    selection: OfferSelection,
-    endpoint: &Endpoint,
-    out: &mut Output<'_>,
-) -> Result<DigestId> {
-    if let Some(hex) = selection.offer.strip_prefix("offer:") {
-        let id = hex
-            .parse()
-            .map_err(|_| CliError::usage("expected offer:<64 hex digits>"))?;
-        if selection.provider.is_none() {
-            return Ok(id);
-        }
-    }
-    let status = virtual_network_status(endpoint, out).await?;
-    select_route_offer(&selection, &status)
-}
-
-fn select_route_offer(
-    selection: &OfferSelection,
-    status: &VirtualNetworkStatusDto,
-) -> Result<DigestId> {
-    let provider = selection
-        .provider
-        .as_deref()
-        .map(|name| vnet_peer(name, &status.peers))
-        .transpose()?;
-    let exact = selection.offer.strip_prefix("offer:");
-    let digest: Option<DigestId> = exact.unwrap_or(&selection.offer).parse().ok();
-    let mut matched = None;
-    for route in &status.routes {
-        for offer in &route.offers {
-            if offer.approval == SubnetOfferApproval::Withdrawn
-                || provider.is_some_and(|id| offer.provider != id)
-            {
-                continue;
-            }
-            let logical = offer.route_id.as_deref().unwrap_or(&route.route_id);
-            if digest != Some(offer.offer_id) && !(exact.is_none() && logical == selection.offer) {
-                continue;
-            }
-            if matched.is_some_and(|id| id != offer.offer_id) {
-                return Err(CliError::remote(
-                    LocalApiErrorCode::AmbiguousPeer,
-                    "ambiguous route offers; use offer:<digest> or --provider <PEER>".into(),
-                ));
-            }
-            matched = Some(offer.offer_id);
-        }
-    }
-    matched.ok_or_else(|| {
-        CliError::remote(
-            LocalApiErrorCode::NotFound,
-            "no matching route offer; check the route ID and provider".into(),
-        )
-    })
-}
-
-async fn vnet_peer_snapshot<'a>(
-    endpoint: &Endpoint,
-    out: &mut Output<'_>,
-    names: impl IntoIterator<Item = &'a str>,
-) -> Result<Vec<PeerVirtualIpDto>> {
-    if names
-        .into_iter()
-        .any(|name| name.parse::<VerifyingKeyId>().is_err())
-    {
-        Ok(virtual_network_status(endpoint, out).await?.peers)
-    } else {
-        Ok(Vec::new())
+fn peer_selector(name: &str) -> Peer {
+    match name.parse() {
+        Ok(key) => Peer::Key(key),
+        Err(_) => Peer::Alias(name.to_owned()),
     }
 }
 
-fn vnet_peer(name: &str, peers: &[PeerVirtualIpDto]) -> Result<VerifyingKeyId> {
-    if let Ok(peer) = name.parse() {
-        return Ok(peer);
-    }
-    let mut matches = peers.iter().filter(|peer| peer.alias == name);
-    match (matches.next(), matches.next()) {
-        (Some(peer), None) => Ok(peer.peer),
-        (None, _) => Err(CliError::remote(
-            LocalApiErrorCode::NotFound,
-            format!("unknown virtual network peer {name:?}; use a signing-key ID"),
-        )),
-        _ => Err(CliError::remote(
-            LocalApiErrorCode::AmbiguousPeer,
-            format!("multiple virtual network peers match {name:?}; use a signing-key ID"),
-        )),
-    }
+fn offer_selection(selection: OfferSelection) -> Result<(Offer, Option<Peer>)> {
+    let offer = match selection.offer.strip_prefix("offer:") {
+        Some(hex) => Offer::Exact(
+            hex.parse()
+                .map_err(|_| CliError::usage("expected offer:<64 hex digits>"))?,
+        ),
+        None => Offer::Bare(selection.offer),
+    };
+    Ok((offer, selection.provider.as_deref().map(peer_selector)))
 }
 
 struct VirtualAclRule<'a> {
@@ -776,36 +764,44 @@ fn parse_virtual_acl_rule(spec: &str, subnet: bool) -> Result<VirtualAclRule<'_>
     })
 }
 
-async fn acl_rule_request(
-    target: VirtualAclTarget,
-    spec: &str,
-    subnet: bool,
-    endpoint: &Endpoint,
-    out: &mut Output<'_>,
-) -> Result<LocalApiRequest> {
+fn acl_rule_request(target: VirtualAclTarget, spec: &str, subnet: bool) -> Result<LocalApiRequest> {
     let rule = parse_virtual_acl_rule(spec, subnet)?;
-    let peers = vnet_peer_snapshot(
-        endpoint,
-        out,
-        target.provider.as_deref().into_iter().chain([rule.peer]),
-    )
-    .await?;
-    let provider = target
-        .provider
-        .as_deref()
-        .map(|name| vnet_peer(name, &peers))
-        .transpose()?;
-    let peer = vnet_peer(rule.peer, &peers)?;
+    let provider = target.provider.as_deref().map(peer_selector);
+    let peer = peer_selector(rule.peer);
     let effect = (!target.clear).then_some(rule.effect);
     let selector = rule.selector;
+    if let Peer::Key(peer) = &peer
+        && !matches!(provider, Some(Peer::Alias(_)))
+    {
+        let provider = match provider {
+            Some(Peer::Key(id)) => Some(id),
+            _ => None,
+        };
+        return Ok(match rule.subnet {
+            None => LocalApiRequest::SetVirtualIpRule {
+                provider,
+                peer: *peer,
+                selector,
+                effect,
+            },
+            Some((route_id, prefix)) => LocalApiRequest::SetSubnetRule {
+                provider,
+                route_id: route_id.into(),
+                peer: *peer,
+                sub_prefix: prefix.map(|prefix| prefix.to_string()),
+                selector,
+                effect,
+            },
+        });
+    }
     Ok(match rule.subnet {
-        None => LocalApiRequest::SetVirtualIpRule {
+        None => LocalApiRequest::SetVirtualIpRuleBy {
             provider,
             peer,
             selector,
             effect,
         },
-        Some((route_id, prefix)) => LocalApiRequest::SetSubnetRule {
+        Some((route_id, prefix)) => LocalApiRequest::SetSubnetRuleBy {
             provider,
             route_id: route_id.into(),
             peer,

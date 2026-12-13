@@ -22,8 +22,139 @@ fn finish_submission(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+mod wire {
+    pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
+    const MAX_PATHS: usize = 4096;
+    const TOO_LARGE: &str = "分享选集过大";
+    const INVALID: &str = "无效的分享选集";
+    pub(super) const PROBE: &[u8; 4] = b"MCP1";
+
+    pub(super) enum Message<P> {
+        Probe,
+        Selection {
+            owner: Option<[u8; 16]>,
+            paths: Vec<P>,
+        },
+    }
+
+    fn check_count(count: usize) -> Result<(), String> {
+        if !(1..=MAX_PATHS).contains(&count) {
+            return Err("分享选集数量不受支持".into());
+        }
+        Ok(())
+    }
+
+    // Magic, optional temporary owner generation, u32 count, then repeated
+    // (u32 code-unit count, UTF-16 units). All integers are little-endian.
+    pub(super) fn encode<I: Iterator<Item = u16>>(
+        paths: impl ExactSizeIterator<Item = I>,
+        owner: Option<[u8; 16]>,
+    ) -> Result<Vec<u8>, String> {
+        check_count(paths.len())?;
+        let mut bytes = Vec::new();
+        if let Some(owner) = owner {
+            bytes.extend_from_slice(b"MCT1");
+            bytes.extend_from_slice(&owner);
+        } else {
+            bytes.extend_from_slice(b"MCS1");
+        }
+        bytes.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+        for path in paths {
+            let start = bytes.len();
+            if start > FRAME_LIMIT - 4 {
+                return Err(TOO_LARGE.into());
+            }
+            bytes.extend_from_slice(&[0; 4]);
+            for unit in path {
+                if unit == 0 {
+                    return Err("文件路径含有空字符".into());
+                }
+                if bytes.len() > FRAME_LIMIT - 2 {
+                    return Err(TOO_LARGE.into());
+                }
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            let units = (bytes.len() - start - 4) / 2;
+            if units == 0 {
+                return Err(INVALID.into());
+            }
+            bytes[start..start + 4].copy_from_slice(&(units as u32).to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
+        let (head, rest) = input.split_first_chunk::<N>().ok_or(INVALID)?;
+        *input = rest;
+        Ok(*head)
+    }
+
+    pub(super) fn decode<P>(
+        mut input: &[u8],
+        mut path: impl FnMut(&[u16]) -> Result<P, String>,
+    ) -> Result<Message<P>, String> {
+        if input.len() > FRAME_LIMIT {
+            return Err(TOO_LARGE.into());
+        }
+        if input == PROBE {
+            return Ok(Message::Probe);
+        }
+        let owner = match &take::<4>(&mut input)? {
+            b"MCS1" => None,
+            b"MCT1" => Some(take::<16>(&mut input)?),
+            _ => return Err(INVALID.into()),
+        };
+        let count = u32::from_le_bytes(take(&mut input)?) as usize;
+        check_count(count)?;
+        let mut paths = Vec::with_capacity(count);
+        let mut units = Vec::new();
+        for _ in 0..count {
+            let len = u32::from_le_bytes(take(&mut input)?) as usize;
+            if len == 0 || len > input.len() / 2 {
+                return Err(INVALID.into());
+            }
+            let (raw, rest) = input.split_at(len * 2);
+            input = rest;
+            units.clear();
+            for pair in raw.chunks_exact(2) {
+                let unit = u16::from_le_bytes([pair[0], pair[1]]);
+                if unit == 0 {
+                    return Err("文件路径含有空字符".into());
+                }
+                units.push(unit);
+            }
+            paths.push(path(&units)?);
+        }
+        if !input.is_empty() {
+            return Err(INVALID.into());
+        }
+        Ok(Message::Selection { owner, paths })
+    }
+
+    pub(super) fn dispatch<P>(
+        message: Message<P>,
+        mut temporary_owner: impl FnMut() -> Result<[u8; 16], String>,
+        receive: impl FnOnce(Vec<P>, Option<[u8; 16]>) -> Result<(), String>,
+    ) -> Result<Option<[u8; 16]>, String> {
+        match message {
+            Message::Probe => temporary_owner().map(Some),
+            Message::Selection { owner, paths } => {
+                if let Some(expected) = owner
+                    && temporary_owner()? != expected
+                {
+                    return Err("分享接收方已更换，请重新分享".into());
+                }
+                receive(paths, owner)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::wire::{self, FRAME_LIMIT};
     use serde_json::{Value, json};
     use std::{
         ffi::OsString,
@@ -68,7 +199,6 @@ mod imp {
         core::{PCWSTR, PWSTR},
     };
 
-    const FRAME_LIMIT: usize = 1024 * 1024;
     const HANDOFF_WAIT: Duration = Duration::from_secs(60);
     const SERVER_READ_WAIT: Duration = Duration::from_secs(5);
     const SERVER_WRITE_WAIT: Duration = Duration::from_secs(5);
@@ -96,6 +226,13 @@ mod imp {
 
     pub struct Request {
         pub paths: Vec<PathBuf>,
+    }
+
+    /// Valid only for the owner generation that accepted the preflight.
+    pub struct TemporarySharePermit {
+        owner: [u8; 16],
+        profile: Option<String>,
+        started: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -204,6 +341,20 @@ mod imp {
             &mut self,
             mut receive: impl FnMut(Request) -> Result<(), String>,
         ) -> Result<(), String> {
+            self.serve_with_temporary_sources(
+                || Err("接收方不支持临时分享来源".into()),
+                |request, _| receive(request),
+            )
+        }
+
+        /// Query the actual owner; return Err unless it accepts temporary
+        /// sources. Its identifier must change across restarts and node
+        /// transitions. Recheck it when committing the queued selection.
+        pub fn serve_with_temporary_sources(
+            &mut self,
+            mut temporary_owner: impl FnMut() -> Result<[u8; 16], String>,
+            mut receive: impl FnMut(Request, Option<[u8; 16]>) -> Result<(), String>,
+        ) -> Result<(), String> {
             loop {
                 let handle = HANDLE(self.0.as_raw_handle());
                 if let Err(error) = connect_named_pipe(handle) {
@@ -219,14 +370,19 @@ mod imp {
                 }
                 let read_deadline = Instant::now() + SERVER_READ_WAIT;
                 let result = read_frame(handle, read_deadline)
-                    .and_then(decode_request)
-                    .and_then(&mut receive);
+                    .and_then(|bytes| wire::decode(&bytes, decode_path))
+                    .and_then(|message| {
+                        wire::dispatch(message, &mut temporary_owner, |paths, owner| {
+                            receive(Request { paths }, owner)
+                        })
+                    });
                 let response = match result {
-                    Ok(()) => json!({"accepted":true}),
+                    Ok(Some(owner)) => json!({"temporary_owner":owner}),
+                    Ok(None) => json!({"accepted":true}),
                     Err(e) => json!({"accepted":false,"error":e}),
                 };
                 let write_deadline = Instant::now() + SERVER_WRITE_WAIT;
-                if write_frame(handle, &response, write_deadline).is_ok() {
+                if write_frame(handle, response.to_string().as_bytes(), write_deadline).is_ok() {
                     // Wait briefly for the client to finish reading the ack and
                     // close its handle without blocking indefinitely like
                     // FlushFileBuffers would against a stalled peer.
@@ -256,15 +412,79 @@ mod imp {
         profile: Option<&str>,
         launch: Option<HostLaunch<'_>>,
     ) -> Result<(), String> {
+        submit_selection(request, profile, launch, None)
+    }
+
+    /// Probe before creating a temporary directory or reading any provider.
+    pub fn preflight_temporary_sources(
+        profile: Option<&str>,
+        launch: Option<HostLaunch<'_>>,
+    ) -> Result<TemporarySharePermit, String> {
+        let (mut response, started) = exchange(wire::PROBE, profile, launch)?;
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        let value = response
+            .get_mut("temporary_owner")
+            .ok_or("接收方不支持临时分享来源")?;
+        let owner = serde_json::from_value(value.take())
+            .map_err(|_| "接收方不支持临时分享来源".to_owned())?;
+        Ok(TemporarySharePermit {
+            owner,
+            profile: profile.map(str::to_owned),
+            started,
+        })
+    }
+
+    /// Submit the entire mixed selection and wait for the real handoff
+    /// acknowledgement before releasing its temporary files.
+    pub fn submit_temporary_for_profile(
+        request: &Request,
+        profile: Option<&str>,
+        launch: Option<HostLaunch<'_>>,
+        permit: TemporarySharePermit,
+    ) -> Result<(), String> {
+        if permit.profile.as_deref() != profile {
+            return Err("分享接收方已更换，请重新分享".into());
+        }
+        submit_selection(request, profile, launch, Some(permit))
+    }
+
+    fn submit_selection(
+        request: &Request,
+        profile: Option<&str>,
+        launch: Option<HostLaunch<'_>>,
+        permit: Option<TemporarySharePermit>,
+    ) -> Result<(), String> {
         if request.paths.is_empty() {
             return Err("没有可分享的文件".into());
         }
-        let paths: Vec<Vec<u16>> = request
-            .paths
-            .iter()
-            .map(|p| p.as_os_str().encode_wide().collect())
-            .collect();
-        let payload = json!({"paths":paths});
+        let payload = wire::encode(
+            request.paths.iter().map(|p| p.as_os_str().encode_wide()),
+            permit.as_ref().map(|p| p.owner),
+        )?;
+        let (response, started) = exchange(&payload, profile, launch)?;
+        super::finish_submission(
+            response["accepted"] == true,
+            response["error"].as_str(),
+            || {
+                if !started
+                    && !permit.is_some_and(|p| p.started)
+                    && let Some(host) = launch
+                {
+                    spawn_host(host, "无法显示 MioCube")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    fn exchange(
+        payload: &[u8],
+        profile: Option<&str>,
+        launch: Option<HostLaunch<'_>>,
+    ) -> Result<(Value, bool), String> {
         let sid = user_sid()?;
         let name = pipe_name_for(&sid, profile);
         let mut started = false;
@@ -300,44 +520,25 @@ mod imp {
             }
         };
         let handle = HANDLE(file.as_raw_handle());
-        write_frame(handle, &payload, deadline)?;
+        write_frame(handle, payload, deadline)?;
         let response = read_frame(handle, deadline)?;
-        super::finish_submission(
-            response["accepted"] == true,
-            response["error"].as_str(),
-            || {
-                if !started && let Some(host) = launch {
-                    // NSH's ordinary second-instance path restores a hidden window.
-                    // This launch deliberately skips WinRT share activation processing.
-                    spawn_host(host, "无法显示 MioCube")
-                } else {
-                    Ok(())
-                }
-            },
-        )
+        let response = serde_json::from_slice(&response).map_err(|e| e.to_string())?;
+        Ok((response, started))
     }
 
-    fn decode_request(value: Value) -> Result<Request, String> {
-        let encoded = value["paths"].as_array().ok_or("缺少分享选集")?;
-        if encoded.is_empty() || encoded.len() > 4096 {
-            return Err("分享选集数量不受支持".into());
+    fn decode_path(units: &[u16]) -> Result<PathBuf, String> {
+        let path = PathBuf::from(OsString::from_wide(units));
+        if !path.is_absolute() {
+            return Err("分享来源不是完整路径".into());
         }
-        let paths = encoded
-            .iter()
-            .map(|item| {
-                let units: Vec<u16> =
-                    serde_json::from_value(item.clone()).map_err(|e| e.to_string())?;
-                if units.contains(&0) {
-                    return Err("文件路径含有空字符".into());
-                }
-                let path = PathBuf::from(OsString::from_wide(&units));
-                if !path.is_absolute() {
-                    return Err("分享来源不是完整路径".into());
-                }
-                Ok(path)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Request { paths })
+        Ok(path)
+    }
+
+    #[test]
+    fn windows_selection_rejects_a_relative_path_in_a_mixed_batch() {
+        let paths = [r"C:\file", r"relative\file"];
+        let bytes = wire::encode(paths.iter().map(|p| p.encode_utf16()), None).unwrap();
+        assert!(wire::decode(&bytes, decode_path).is_err());
     }
 
     unsafe fn cancel_and_drain_overlapped(handle: HANDLE, overlapped: &OVERLAPPED) {
@@ -476,7 +677,7 @@ mod imp {
         let _ = read_exact_deadline(handle, &mut probe, deadline);
     }
 
-    fn read_frame(handle: HANDLE, deadline: Instant) -> Result<Value, String> {
+    fn read_frame(handle: HANDLE, deadline: Instant) -> Result<Vec<u8>, String> {
         let mut size = [0; 4];
         read_exact_deadline(handle, &mut size, deadline)?;
         let size = u32::from_le_bytes(size) as usize;
@@ -485,16 +686,15 @@ mod imp {
         }
         let mut bytes = vec![0; size];
         read_exact_deadline(handle, &mut bytes, deadline)?;
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        Ok(bytes)
     }
 
-    fn write_frame(handle: HANDLE, value: &Value, deadline: Instant) -> Result<(), String> {
-        let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        if data.len() > FRAME_LIMIT {
+    fn write_frame(handle: HANDLE, data: &[u8], deadline: Instant) -> Result<(), String> {
+        if data.is_empty() || data.len() > FRAME_LIMIT {
             return Err("分享选集过大".into());
         }
         write_all_deadline(handle, &(data.len() as u32).to_le_bytes(), deadline)?;
-        write_all_deadline(handle, &data, deadline)
+        write_all_deadline(handle, data, deadline)
     }
 }
 
@@ -503,7 +703,82 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_submission, pipe_name};
+    use super::{finish_submission, pipe_name, wire};
+
+    fn decode(bytes: &[u8]) -> Result<wire::Message<Vec<u16>>, String> {
+        wire::decode(bytes, |path| Ok(path.to_vec()))
+    }
+
+    #[test]
+    fn large_selection_and_unpaired_surrogates_round_trip() {
+        let paths: Vec<_> = (0..3000)
+            .map(|n| format!(r"C:\{}\{n:05}.txt", "d".repeat(105)))
+            .collect();
+        let bytes = wire::encode(paths.iter().map(|p| p.encode_utf16()), None).unwrap();
+        assert_eq!(bytes.len(), 720_008);
+        let wire::Message::Selection {
+            paths: decoded,
+            owner: None,
+        } = decode(&bytes).unwrap()
+        else {
+            panic!("expected persistent selection");
+        };
+        assert_eq!(decoded.len(), paths.len());
+        for (path, units) in paths.iter().zip(decoded) {
+            assert!(path.encode_utf16().eq(units));
+        }
+        let path = [67, 58, 92, 0xd800];
+        let bytes = wire::encode([path.into_iter()].into_iter(), None).unwrap();
+        let wire::Message::Selection { paths, .. } = decode(&bytes).unwrap() else {
+            panic!("expected raw UTF-16");
+        };
+        assert_eq!(paths[0], path);
+    }
+
+    #[test]
+    fn selection_is_bounded_and_strictly_consumed() {
+        let encode = |n| wire::encode(std::iter::once(std::iter::repeat_n(65, n)), None);
+        let limit = (wire::FRAME_LIMIT - 12) / 2;
+        assert_eq!(encode(limit).unwrap().len(), wire::FRAME_LIMIT);
+        assert!(encode(limit + 1).is_err());
+        assert!(wire::encode((0..4097).map(|_| std::iter::once(1)), None).is_err());
+        let valid = encode(1).unwrap();
+        for n in 0..valid.len() {
+            assert!(decode(&valid[..n]).is_err());
+        }
+        for (offset, value) in [(4, 0), (4, 4097), (8, u32::MAX), (8, 0)] {
+            let mut invalid = valid.clone();
+            invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(decode(&invalid).is_err());
+        }
+        let mut invalid = valid;
+        invalid[12] = 0;
+        assert!(decode(&invalid).is_err());
+        invalid[12] = 65;
+        invalid.push(0);
+        assert!(decode(&invalid).is_err());
+    }
+
+    #[test]
+    fn preflight_is_not_acceptance_and_a_changed_owner_cannot_receive() {
+        let probe = || decode(wire::PROBE).unwrap();
+        let denied = || Err("persistent only".to_owned());
+        assert!(wire::dispatch(probe(), denied, |_, _| panic!()).is_err());
+        let owner = || Ok([3; 16]);
+        let permit = wire::dispatch(probe(), owner, |_, _| panic!()).unwrap();
+        assert_eq!(permit, Some([3; 16]));
+        let bytes = wire::encode((0..2).map(|_| std::iter::once(65)), permit).unwrap();
+        let selection = || decode(&bytes).unwrap();
+        assert!(wire::dispatch(selection(), denied, |_, _| panic!()).is_err());
+        assert!(wire::dispatch(selection(), || Ok([4; 16]), |_, _| panic!()).is_err());
+        let result = wire::dispatch(selection(), owner, |paths, generation| {
+            assert_eq!(paths.len(), 2);
+            assert_eq!(generation, permit);
+            Err("not opened".into())
+        });
+        assert_eq!(result.unwrap_err(), "not opened");
+        assert_eq!(wire::dispatch(selection(), owner, |_, _| Ok(())), Ok(None));
+    }
 
     #[test]
     fn accepted_handoff_survives_window_restore_failure() {

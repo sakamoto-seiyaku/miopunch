@@ -126,7 +126,7 @@ where
                     }
                     Err(err) => {
                         if is_fatal_prepare_error(&err) || is_scope_invalid() {
-                            udp_slot = None;
+                            drop(udp_slot);
                             // Notify peer before returning so it does not stall
                             // waiting for our race choice on `sync`.
                             let _ = sync.send_choice(RACE_NONE).await;
@@ -152,7 +152,7 @@ where
                     }
                     Err(err) => {
                         if is_fatal_prepare_error(&err) || is_scope_invalid() {
-                            tcp_slot = None;
+                            drop(tcp_slot);
                             // Notify peer before returning so it does not stall
                             // waiting for our race choice on `sync`.
                             let _ = sync.send_choice(RACE_NONE).await;
@@ -229,7 +229,7 @@ where
                     }
                     Err(err) => {
                         udp_err = Some(err);
-                        local_winner = None;
+                        drop(local_winner);
                         let _ = sync.send_choice(RACE_NONE).await;
                         return Err(combine_prepare_errors(tcp_err, udp_err));
                     }
@@ -237,7 +237,7 @@ where
             } else {
                 // Local UDP already failed earlier; drop TCP winner and abort
                 // bilaterally so the peer does not proceed with UDP alone.
-                local_winner = None;
+                drop(local_winner);
                 let _ = sync.send_choice(RACE_NONE).await;
                 return Err(combine_prepare_errors(tcp_err, udp_err));
             }
@@ -288,12 +288,9 @@ trait DrainExchange: Send {
 trait DrainStreams: Sync {
     type Exchange: DrainExchange;
 
-    fn open_stream(
-        &self,
-    ) -> impl std::future::Future<Output = io::Result<Self::Exchange>> + Send;
-    fn accept_stream(
-        &self,
-    ) -> impl std::future::Future<Output = io::Result<Self::Exchange>> + Send;
+    fn open_stream(&self) -> impl std::future::Future<Output = io::Result<Self::Exchange>> + Send;
+    fn accept_stream(&self)
+    -> impl std::future::Future<Output = io::Result<Self::Exchange>> + Send;
 }
 
 impl DrainExchange for ControlExchange {
@@ -994,7 +991,10 @@ mod tests {
     struct MockSync {
         tx: tokio::sync::mpsc::UnboundedSender<u8>,
         rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<u8>>,
-        first_recv_gate: Option<(Arc<std::sync::atomic::AtomicUsize>, Arc<tokio::sync::Notify>)>,
+        first_recv_gate: Option<(
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<tokio::sync::Notify>,
+        )>,
     }
 
     impl MockSync {
@@ -1239,8 +1239,14 @@ mod tests {
         })
         .await
         .expect("simultaneous cross-win abort must not deadlock");
-        assert!(res_a.is_err(), "side A must not return TCP alone (split-brain)");
-        assert!(res_b.is_err(), "side B must not return UDP alone (split-brain)");
+        assert!(
+            res_a.is_err(),
+            "side A must not return TCP alone (split-brain)"
+        );
+        assert!(
+            res_b.is_err(),
+            "side B must not return UDP alone (split-brain)"
+        );
         assert!(
             tcp_dropped_a.load(Ordering::Acquire),
             "side A must drop its TCP winner on bilateral abort"
@@ -1291,7 +1297,9 @@ mod tests {
         let scope_flag = scope_invalid.clone();
 
         let side_a = race_concurrent_preparations(
-            async { Err::<&'static str, _>(io::Error::other("non-fatal error while scope invalid")) },
+            async {
+                Err::<&'static str, _>(io::Error::other("non-fatal error while scope invalid"))
+            },
             std::future::pending::<io::Result<&'static str>>(),
             &sync_a,
             move || scope_flag.load(Ordering::Acquire),
@@ -1352,13 +1360,10 @@ mod tests {
         }
 
         async fn recv_fixed(&self, len: usize) -> io::Result<Vec<u8>> {
-            let msg = self
-                .rx
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "mock exchange eof"))?;
+            let msg =
+                self.rx.lock().await.recv().await.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "mock exchange eof")
+                })?;
             if msg.len() != len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1391,12 +1396,9 @@ mod tests {
         }
 
         async fn accept_stream(&self) -> io::Result<Self::Exchange> {
-            self.to_accept
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no mock accept stream"))
+            self.to_accept.lock().await.recv().await.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "no mock accept stream")
+            })
         }
     }
 
@@ -1457,10 +1459,10 @@ mod tests {
 
         // 2. Reject invalid sentinel_id (<= base_id, wrong parity, or beyond MAX_RACE_DRAIN_STREAMS).
         for bad_sentinel in [
-            12u64,                                    // equal to base_id
-            8u64,                                     // less than base_id
-            17u64,                                    // wrong parity
-            12 + (MAX_RACE_DRAIN_STREAMS + 1) * 4,    // exceeds bound
+            12u64,                                 // equal to base_id
+            8u64,                                  // less than base_id
+            17u64,                                 // wrong parity
+            12 + (MAX_RACE_DRAIN_STREAMS + 1) * 4, // exceeds bound
         ] {
             let (sync_a, sync_b) = MockDrainExchange::pair(12);
             let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1468,7 +1470,10 @@ mod tests {
                 to_open: Mutex::new(std::collections::VecDeque::new()),
                 to_accept: tokio::sync::Mutex::new(rx),
             };
-            sync_a.send_fixed(&bad_sentinel.to_be_bytes()).await.unwrap();
+            sync_a
+                .send_fixed(&bad_sentinel.to_be_bytes())
+                .await
+                .unwrap();
             let err = drain_cancelled_udp_exchanges_with(false, &resp_ctrl, &sync_b, None)
                 .await
                 .expect_err("invalid sentinel must be rejected");

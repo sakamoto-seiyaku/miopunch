@@ -28,6 +28,7 @@ internal object AndroidClipboardBridge {
         val clipboard: ClipboardManager,
     ) : ClipboardManager.OnPrimaryClipChangedListener {
         var observedClip = false
+        var pending: JSONObject? = null
 
         override fun onPrimaryClipChanged() {
             requireMain()
@@ -36,7 +37,7 @@ internal object AndroidClipboardBridge {
             ) return
             // Account for changes before waking Rust. Reads and conditional writes
             // then use the same observation, even if several wakeups are merged.
-            snapshot(this, fromListener = true)
+            pending = snapshot(this, fromListener = true).takeIf { it.optString("state") == "relayable_text" }
             NativeAndroidBridge.nativeOnClipboardChanged(generation)
         }
     }
@@ -94,6 +95,7 @@ internal object AndroidClipboardBridge {
         requireMain()
         val current = registration ?: return
         if (current.activity !== activity || current.generation != generation) return
+        current.pending = null
         registration = null
         observed = observed?.copy(awaitingCallback = false)
         current.clipboard.removePrimaryClipChangedListener(current)
@@ -125,6 +127,7 @@ internal object AndroidClipboardBridge {
         if (!NativeAndroidBridge.canUseClipboard(generation)) return failed("inactive_session")
         val current = registration?.takeIf { it.activity === activity && it.generation == generation }
             ?: return failed("listener_unavailable")
+        current.pending = null
         val local = snapshot(current)
         if (NativeAndroidBridge.focusedActivity() !== activity) return deferred()
         if (!NativeAndroidBridge.canUseClipboard(generation)) return failed("inactive_session")
@@ -150,6 +153,7 @@ internal object AndroidClipboardBridge {
         val activity = NativeAndroidBridge.focusedActivity() ?: return false
         val clipboard = activity.getSystemService(ClipboardManager::class.java) ?: return false
         return try {
+            registration?.pending = null
             clipboard.setPrimaryClip(markedClip(text, UUID.randomUUID().toString(), secret = true))
             unobservedRemoteWrite = null
             true
@@ -178,6 +182,8 @@ internal object AndroidClipboardBridge {
             (Build.VERSION.SDK_INT >= 33 && extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
 
     private fun snapshot(current: Registration, fromListener: Boolean = false): JSONObject {
+        val pending = current.pending
+        current.pending = null
         val metadata: ClipDescription?
         val clip: ClipData?
         try {
@@ -216,13 +222,25 @@ internal object AndroidClipboardBridge {
         val plainText = if (clip != null && items.singleOrNull() == 8 &&
             mimeTypes == listOf(ClipDescription.MIMETYPE_TEXT_PLAIN)
         ) clip.getItemAt(0).text.toString() else null
-        val bytes = plainText?.toByteArray(Charsets.UTF_8)
+        // A callback can be queued behind a replacement. Re-read the live
+        // text and metadata; reuse the hash only for the exact observed item.
+        val last = observed
+        val classification = if (Build.VERSION.SDK_INT >= 31) description.classificationStatus else null
+        if (!fromListener && pending != null && last != null && plainText != null &&
+            last.itemId == pending.getString("item_id") && last.classification == classification &&
+            last.fingerprint.timestamp == description.timestamp &&
+            last.fingerprint.writeId == extras?.getString(WRITE_ID) &&
+            pending.getString("text") == plainText
+        ) return pending
+        val oversized = plainText != null && plainText.length > MAX_TEXT_BYTES
+        val bytes = plainText?.takeUnless { oversized }?.toByteArray(Charsets.UTF_8)
         val fingerprint = Fingerprint(
             description.timestamp, mimeTypes, localSecret, sensitive, remote,
             extras?.getString(WRITE_ID), items,
             bytes?.let { MessageDigest.getInstance("SHA-256").digest(it).toList() },
         )
-        val classification = if (Build.VERSION.SDK_INT >= 31) description.classificationStatus else null
+        // Never allow an un-hashed oversized value to match a conditional write.
+        if (oversized) observed = null
         val itemId = observe(fingerprint, classification, fromListener, current.observedClip)
         current.observedClip = true
         return when {

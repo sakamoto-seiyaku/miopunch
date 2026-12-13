@@ -88,14 +88,19 @@ pub enum ProbeError {
 enum Message {
     /// Attempt to get a mapping if the local port is set but there is no mapping.
     ProcureMapping,
+    NetworkChanged,
     /// Acknowledge after cancelling creation and attempting release of our mapping.
-    Deactivate { completed: oneshot::Sender<()> },
+    Deactivate {
+        completed: oneshot::Sender<()>,
+    },
     /// Request to update the local port.
     ///
     /// The resulting external address can be obtained subscribing using
     /// [`Client::watch_external_address`].
     /// A value of `None` will deactivate port mapping.
-    UpdateLocalPort { local_port: Option<NonZeroU16> },
+    UpdateLocalPort {
+        local_port: Option<NonZeroU16>,
+    },
     /// Request to probe the port mapping protocols.
     ///
     /// The requester should wait for the result at the [`oneshot::Receiver`] counterpart of the
@@ -217,6 +222,13 @@ impl Client {
         // requester can't really do anything with this error if returned, so we log it
         if let Err(e) = self.service_tx.try_send(Message::ProcureMapping) {
             trace!("Failed to request mapping {e}")
+        }
+    }
+
+    /// Invalidate failure history after a route or gateway generation change.
+    pub fn network_changed(&self) {
+        if let Err(error) = self.service_tx.try_send(Message::NetworkChanged) {
+            trace!("Failed to notify port mapper of network change {error}");
         }
     }
 
@@ -449,6 +461,8 @@ type ProbeResult = Result<ProbeOutput, ProbeError>;
 /// A port mapping client.
 #[derive(Debug)]
 pub struct Service {
+    retry: MappingRetry,
+    gateway_task: Option<AbortOnDropHandle<GatewaySnapshot>>,
     config: Config,
     /// Local port to map.
     local_port: Option<NonZeroU16>,
@@ -473,6 +487,32 @@ pub struct Service {
     metrics: Arc<Metrics>,
 }
 
+type GatewaySnapshot = (
+    Result<(Ipv4Addr, Ipv4Addr), ProbeError>,
+    Option<(Ipv4Addr, NonZeroU16)>,
+);
+
+#[derive(Debug, Default)]
+struct MappingRetry {
+    attachment: Option<(Ipv4Addr, Ipv4Addr)>,
+    failures: u32,
+    after: Option<Instant>,
+}
+
+impl MappingRetry {
+    fn failed(&mut self, now: Instant) {
+        // First retry fits one normal refresh, sustained failures saturate
+        // between two and four minutes. Never sleep in the service loop.
+        let upper = Duration::from_secs(15 << self.failures.min(4));
+        self.failures = self.failures.saturating_add(1);
+        self.after = Some(now + upper / 2 + upper.mul_f64(rand::random::<f64>() * 0.5));
+    }
+
+    fn cooling(&self, now: Instant) -> bool {
+        self.after.is_some_and(|after| now < after)
+    }
+}
+
 impl Service {
     fn new(
         config: Config,
@@ -489,6 +529,8 @@ impl Service {
             full_probe.last_probe = in_the_past;
         }
         let service = Service {
+            retry: MappingRetry::default(),
+            gateway_task: None,
             config,
             local_port: None,
             rx,
@@ -524,6 +566,24 @@ impl Service {
                         None => {
                             debug!("portmap service channel dropped. Likely shutting down.");
                             break;
+                        }
+                    }
+                }
+                result = util::MaybeFuture{ inner: self.gateway_task.as_mut() } => {
+                    self.gateway_task = None;
+                    match result {
+                        Ok((Ok((source, gateway)), external)) => {
+                            if self.retry.attachment != Some((source, gateway)) {
+                                self.retry = MappingRetry {
+                                    attachment: Some((source, gateway)),
+                                    ..Default::default()
+                                };
+                            }
+                            self.start_mapping(source, gateway, external);
+                        }
+                        error => {
+                            self.retry.failed(Instant::now());
+                            debug!(?error, "no gateway snapshot for mapping");
                         }
                     }
                 }
@@ -581,11 +641,13 @@ impl Service {
     ) {
         match result {
             Ok(Ok(mapping)) => {
+                self.retry = MappingRetry::default();
                 self.current_mapping.update(Some(mapping));
             }
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                self.retry.failed(Instant::now());
                 // A partial renewal may already have released its allocation.
                 // Conservatively withdraw and release any earlier owned lease.
                 self.invalidate_mapping().await;
@@ -593,6 +655,7 @@ impl Service {
             Err(e) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                self.retry.failed(Instant::now());
                 // A partial renewal may already have released its allocation.
                 // Conservatively withdraw and release any earlier owned lease.
                 self.invalidate_mapping().await;
@@ -603,6 +666,14 @@ impl Service {
     async fn handle_msg(&mut self, msg: Message) {
         match msg {
             Message::ProcureMapping => self.update_local_port(self.local_port).await,
+            Message::NetworkChanged => {
+                self.retry = MappingRetry::default();
+                // A pending renewal must keep its external address.
+                if self.current_mapping.external().is_none() {
+                    self.gateway_task = None;
+                }
+                self.update_local_port(self.local_port).await;
+            }
             Message::Deactivate { completed } => {
                 self.update_local_port(None).await;
                 let _ = completed.send(());
@@ -619,6 +690,10 @@ impl Service {
     async fn update_local_port(&mut self, local_port: Option<NonZeroU16>) {
         // ignore requests to update the local port in a way that does not produce a change
         if local_port != self.local_port {
+            self.retry = MappingRetry::default();
+            // Cancelling a blocking snapshot only discards its result; the
+            // worker never sends packets or owns a lease.
+            self.gateway_task = None;
             self.metrics.local_port_updates.inc();
             let old_port = std::mem::replace(&mut self.local_port, local_port);
 
@@ -672,17 +747,28 @@ impl Service {
     fn get_mapping(&mut self, external_addr: Option<(Ipv4Addr, NonZeroU16)>) {
         // Same-port requests share the in-progress acquisition or renewal. A
         // different port takes the cancellation and release path first.
-        if self.mapping_task.is_some() {
+        // Renewals and expirations carry their previous external address.
+        if self.mapping_task.is_some()
+            || self.gateway_task.is_some()
+            || (external_addr.is_none() && self.retry.cooling(Instant::now()))
+        {
             return;
         }
-        if let Some(local_port) = self.local_port {
+        if self.local_port.is_some() {
             self.metrics.mapping_attempts.inc();
+            self.gateway_task = Some(AbortOnDropHandle::new(tokio::task::spawn_blocking(
+                move || (ip_and_gateway(), external_addr),
+            )));
+        }
+    }
 
-            let (local_ip, gateway) = match ip_and_gateway() {
-                Ok(ip_and_gw) => ip_and_gw,
-                Err(e) => return debug!("can't get mapping: {e}"),
-            };
-
+    fn start_mapping(
+        &mut self,
+        local_ip: Ipv4Addr,
+        gateway: Ipv4Addr,
+        external_addr: Option<(Ipv4Addr, NonZeroU16)>,
+    ) {
+        if let Some(local_port) = self.local_port {
             let ProbeOutput { upnp, pcp, nat_pmp } = self.full_probe.output();
 
             debug!("getting a port mapping for {local_ip}:{local_port} -> {external_addr:?}");
@@ -841,6 +927,33 @@ fn ip_and_gateway() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_failures_have_bounded_jitter() {
+        let mut retry = MappingRetry::default();
+        let now = Instant::now();
+        for upper in [15, 30, 60, 120, 240, 240] {
+            retry.failed(now);
+            assert!(retry.cooling(now + Duration::from_secs(upper / 2 - 1)));
+            assert!(!retry.cooling(now + Duration::from_secs(upper)));
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_result_blocks_recurring_procure_only() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _) = Service::new(Config::default(), rx, Default::default());
+        service.local_port = NonZeroU16::new(4321);
+        service.retry.failed(Instant::now());
+        service.handle_msg(Message::ProcureMapping).await;
+        assert_eq!(service.metrics.mapping_attempts.get(), 0);
+        service.handle_msg(Message::NetworkChanged).await;
+        assert_eq!(service.metrics.mapping_attempts.get(), 1);
+        assert!(service.gateway_task.is_some());
+        service.update_local_port(None).await;
+        assert!(service.gateway_task.is_none());
+        assert!(!service.retry.cooling(Instant::now()));
+    }
 
     #[tokio::test]
     async fn repeated_procure_and_expiry_keep_the_pending_mapping_task() {

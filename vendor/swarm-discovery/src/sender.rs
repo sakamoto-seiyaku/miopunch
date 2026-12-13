@@ -1,17 +1,18 @@
 use crate::{
+    Discoverer, Peer,
     guardian::AdvertisementUpdate,
     socket::{Mode, Sockets},
-    updater, Discoverer, Peer,
+    updater,
 };
 use acto::{AcTokioRuntime, ActoCell, ActoInput, ActoRef};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query},
     rr::{
-        rdata::{self, TXT},
         DNSClass, Name, RData, Record, RecordType,
+        rdata::{self, TXT},
     },
 };
-use rand::{rng, RngExt};
+use rand::{RngExt, rng};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
@@ -29,9 +30,20 @@ pub enum MdnsMsg {
     QueryV4,
     QueryV6,
     Response(BTreeMap<String, Peer>),
-    Timeout(usize),
+    Refresh,
     SizeUpdate(usize),
     Update(AdvertisementUpdate),
+}
+
+// Keep the interactive cadence for startup and for populated swarms.
+// In a quiet swarm the two-interval cap stays below the three-interval
+// expiry of older listeners. Incoming questions still get normal responses.
+fn query_interval(tau: Duration, size: usize, quiet: usize) -> Duration {
+    if tau < Duration::from_secs(1) && size <= 1 && quiet >= 4 {
+        2 * tau
+    } else {
+        tau
+    }
 }
 
 pub async fn sender(
@@ -48,7 +60,8 @@ pub async fn sender(
     let query = make_query(&service_name);
     let mut response = make_response(&discoverer, &service_name);
 
-    let mut timeout_count = 0;
+    let mut quiet = 0usize;
+    let mut refresh = false;
 
     updater.send(updater::Input::SizeSubscription(
         ctx.me().contramap(MdnsMsg::SizeUpdate),
@@ -59,107 +72,99 @@ pub async fn sender(
     let mut has_responded = false;
 
     loop {
-        let me = ctx.me();
-        let timeout = tokio::spawn(async move {
-            // grow the interval from which the randomized part is draw
-            // with the swarm size to keep the number of duplicates low
-            let interval = tau * swarm_size as u32 / 10;
-            let millionth = rng().random_range(0..1_000_000);
-            let delay = tau + interval / 1_000_000 * millionth;
-            tracing::debug!(?delay, "waiting for query");
-            tokio::time::sleep(delay).await;
-            me.send(MdnsMsg::Timeout(timeout_count));
-        });
-
+        let interval = query_interval(tau, swarm_size, quiet);
+        let jitter = rng().random_range(0..1_000_000u32);
+        let delay = interval + tau * swarm_size as u32 / 10 / 1_000_000 * jitter;
+        let timeout = tokio::time::sleep(delay);
+        tokio::pin!(timeout);
         let mode = loop {
-            if let ActoInput::Message(msg) = ctx.recv().await {
-                match msg {
-                    MdnsMsg::QueryV4 => {
-                        timeout.abort();
-                        break Mode::V4;
-                    }
-                    MdnsMsg::QueryV6 => {
-                        timeout.abort();
-                        break Mode::V6;
-                    }
-                    MdnsMsg::Response(resp) => {
-                        updater.send(updater::Input::Peers(resp));
-                    }
-                    MdnsMsg::Timeout(count) if count == timeout_count => {
-                        sockets.send_msg(&query, Mode::Any).await;
-                        break Mode::Any;
-                    }
-                    MdnsMsg::Timeout(_) => {}
-                    MdnsMsg::SizeUpdate(size) => {
+            if refresh {
+                refresh = false;
+                quiet = 0;
+                sockets.send_msg(&query, Mode::Any).await;
+                break Mode::Any;
+            }
+            let msg = tokio::select! {
+                biased;
+                _ = &mut timeout => {
+                    sockets.send_msg(&query, Mode::Any).await;
+                    quiet = quiet.saturating_add(1);
+                    break Mode::Any;
+                }
+                msg = ctx.recv() => msg,
+            };
+            let ActoInput::Message(msg) = msg else { return };
+            match msg {
+                MdnsMsg::QueryV4 => break Mode::V4,
+                MdnsMsg::QueryV6 => break Mode::V6,
+                MdnsMsg::Response(resp) => {
+                    updater.send(updater::Input::Peers(resp));
+                }
+                MdnsMsg::SizeUpdate(size) => {
+                    if size != swarm_size {
+                        quiet = 0;
                         swarm_size = size;
                     }
-                    MdnsMsg::Update(msg) => {
-                        response = update_response(&mut discoverer, &service_name, msg);
-                    }
                 }
-            } else {
-                return;
+                MdnsMsg::Refresh => refresh = true,
+                MdnsMsg::Update(msg) => {
+                    response = update_response(&mut discoverer, &service_name, msg);
+                    // Coalesce a burst of address and TXT changes.
+                    quiet = 0;
+                    timeout
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + RESPONSE_DELAY);
+                }
             }
         };
 
-        timeout_count += 1;
-
-        let me = ctx.me();
         // for fairness: if we have sent and the swarm is large, delay some more
         if has_responded {
             extra_delay = RESPONSE_DELAY * (swarm_size as u32 / cutoff).min(10);
         } else {
             extra_delay = extra_delay.checked_sub(RESPONSE_DELAY).unwrap_or_default();
         }
-        let timeout = tokio::spawn(async move {
-            // grow the interval from which the randomized part is draw
-            // with the swarm size to keep the number of duplicates low
-            // goal is "cutoff within 100ms"
-            let interval = RESPONSE_DELAY * swarm_size as u32 / cutoff;
-            let millionth = rng().random_range(0..1_000_000);
-            let mut delay = interval / 1_000_000 * millionth;
-            delay += extra_delay;
-            tracing::debug!(?delay, "waiting to respond");
-            tokio::time::sleep(delay).await;
-            me.send(MdnsMsg::Timeout(timeout_count));
-        });
-
+        let interval = RESPONSE_DELAY * swarm_size as u32 / cutoff;
+        let delay = interval / 1_000_000 * rng().random_range(0..1_000_000u32) + extra_delay;
+        let timeout = tokio::time::sleep(delay);
+        tokio::pin!(timeout);
         let mut responders = BTreeSet::new();
         has_responded = false;
         loop {
-            if let ActoInput::Message(msg) = ctx.recv().await {
-                match msg {
-                    MdnsMsg::Response(resp) => {
-                        // A peer can answer on several interfaces. Count it once
-                        // for suppression, but still forward every observation.
-                        responders.extend(resp.keys().cloned());
-                        updater.send(updater::Input::Peers(resp));
-                        if responders.len() >= cutoff as usize {
-                            timeout.abort();
-                            break;
-                        }
+            let msg = tokio::select! {
+                biased;
+                _ = &mut timeout => {
+                    if let Some(response) = &response {
+                        sockets.send_msg(response, mode).await;
+                        has_responded = true;
                     }
-                    MdnsMsg::Timeout(count) if count == timeout_count => {
-                        if let Some(response) = &response {
-                            sockets.send_msg(response, mode).await;
-                            has_responded = true;
-                        }
+                    break;
+                }
+                msg = ctx.recv() => msg,
+            };
+            let ActoInput::Message(msg) = msg else { return };
+            match msg {
+                MdnsMsg::Response(resp) => {
+                    responders.extend(resp.keys().cloned());
+                    updater.send(updater::Input::Peers(resp));
+                    if responders.len() >= cutoff as usize {
                         break;
                     }
-                    MdnsMsg::SizeUpdate(size) => {
-                        swarm_size = size;
-                    }
-                    MdnsMsg::Update(msg) => {
-                        response = update_response(&mut discoverer, &service_name, msg);
-                    }
-                    MdnsMsg::QueryV4 => {}
-                    MdnsMsg::QueryV6 => {}
-                    MdnsMsg::Timeout(_) => {}
                 }
+                MdnsMsg::SizeUpdate(size) => {
+                    if swarm_size != size {
+                        swarm_size = size;
+                        quiet = 0;
+                    }
+                }
+                MdnsMsg::Update(msg) => {
+                    response = update_response(&mut discoverer, &service_name, msg);
+                    quiet = 0;
+                }
+                MdnsMsg::Refresh => refresh = true,
+                MdnsMsg::QueryV4 | MdnsMsg::QueryV6 => {}
             }
         }
-
-        timeout_count += 1;
     }
 }
 
@@ -311,6 +316,18 @@ mod tests {
     use std::net::SocketAddr;
 
     #[test]
+    fn quiet_cadence_stays_below_legacy_expiry() {
+        let tau = Duration::from_millis(700);
+        assert_eq!(query_interval(tau, 1, 0), tau);
+        assert_eq!(query_interval(tau, 1, 4), tau * 2);
+        assert_eq!(query_interval(tau, 2, 4), tau);
+        assert_eq!(
+            query_interval(Duration::from_secs(10), 0, 10),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
     fn browsable_response_preserves_swarm_wire_compatibility() {
         let service = Name::from_ascii("_test._udp.local.").unwrap();
         let instance = Name::from_ascii("peer._test._udp.local.").unwrap();
@@ -335,11 +352,13 @@ mod tests {
             .unwrap();
         assert_eq!(ptr.name, service);
         assert!(matches!(&ptr.data, RData::PTR(target) if target.0 == instance));
-        assert!(response
-            .answers
-            .iter()
-            .chain(&response.additionals)
-            .all(|record| record.ttl == 120));
+        assert!(
+            response
+                .answers
+                .iter()
+                .chain(&response.additionals)
+                .all(|record| record.ttl == 120)
+        );
 
         for legacy in [false, true] {
             if legacy {

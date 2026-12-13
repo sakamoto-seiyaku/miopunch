@@ -39,7 +39,9 @@ impl TransportsSender {
         url: RelayUrl,
         endpoint: EndpointId,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let matching: Vec<_> = self.relay.iter()
+        let matching: Vec<_> = self
+            .relay
+            .iter()
             .filter(|sender| sender.is_valid_send_addr(&url, &endpoint))
             .cloned()
             .collect();
@@ -47,9 +49,12 @@ impl TransportsSender {
             if matching.is_empty() {
                 std::future::pending::<()>().await;
             }
-            futures_util::future::join_all(matching.iter().map(|sender| {
-                sender.wait_unavailable(url.clone(), endpoint)
-            })).await;
+            futures_util::future::join_all(
+                matching
+                    .iter()
+                    .map(|sender| sender.wait_unavailable(url.clone(), endpoint)),
+            )
+            .await;
         }
     }
 
@@ -91,9 +96,10 @@ impl TransportsSender {
         match path {
             #[cfg(not(wasm_browser))]
             FourTuple::Ip { remote, local } => self.ip.max_transmit_segments_for(*local, *remote),
-            FourTuple::Custom { .. } => self
+            FourTuple::Custom { remote, .. } => self
                 .custom
                 .iter()
+                .filter(|(sender, _)| sender.is_valid_send_addr(remote))
                 .map(|(_, limit)| *limit)
                 .min()
                 .unwrap_or(NonZeroUsize::MIN),
@@ -266,8 +272,10 @@ impl TransportsSender {
             }
             FourTuple::Custom { remote, local } => {
                 let mut pending = false;
-                for (sender, _) in &self.custom {
-                    if sender.is_valid_send_addr(remote) {
+                for (sender, limit) in &self.custom {
+                    // Carrier eligibility can change after packetization.
+                    if transmit.datagram_count() <= limit.get() && sender.is_valid_send_addr(remote)
+                    {
                         match sender.poll_send(cx, remote, local.as_ref(), transmit) {
                             Poll::Pending => pending = true,
                             Poll::Ready(res) => {
@@ -323,7 +331,6 @@ impl TransportsSender {
             Poll::Ready(Ok(()))
         }
     }
-
 }
 
 impl Transport {
@@ -537,10 +544,22 @@ impl Sender {
                     .lookup(&custom_mapped_addr)
                 {
                     Some(addr) => {
-                        let local = noq_transmit
+                        let local = match noq_transmit
                             .src_ip
-                            .and_then(|ip_addr| CustomMappedAddr::try_from(ip_addr).ok())
-                            .and_then(|addr| self.sock.mapped_addrs.custom_addrs.lookup(&addr));
+                            .and_then(|ip| CustomMappedAddr::try_from(ip).ok())
+                        {
+                            Some(mapped) => {
+                                // A retired explicit binding must never become
+                                // a source-less send through a newer link.
+                                let Some(source) =
+                                    self.sock.mapped_addrs.custom_addrs.lookup(&mapped)
+                                else {
+                                    return Poll::Ready(Ok(()));
+                                };
+                                Some(source)
+                            }
+                            None => None,
+                        };
                         FourTuple::Custom {
                             remote: addr,
                             local,

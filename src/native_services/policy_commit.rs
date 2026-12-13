@@ -32,6 +32,9 @@ pub(super) struct PolicyImage {
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct LocalPolicy {
+    // Linux opt-in and its canonical path are local, never signed or sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_receiver: Option<Vec<u8>>,
     desktop_input: Option<bool>,
     virtual_network: Option<LocalSettings>,
 }
@@ -54,7 +57,7 @@ impl PolicyImage {
 
     fn encode(&self) -> Result<Vec<u8>, ClientError> {
         // Keep the signed-only form shared with import and offline ledger readers.
-        if self.local.desktop_input.is_none() && self.local.virtual_network.is_none() {
+        if self.local == LocalPolicy::default() {
             Ok(serde_json::to_vec(&self.records)?)
         } else {
             Ok(serde_json::to_vec(self)?)
@@ -63,6 +66,44 @@ impl PolicyImage {
 }
 
 impl NativeServices {
+    pub(crate) fn loaded_virtual_network_settings(&self) -> LocalSettings {
+        self.image.local.virtual_network.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn loaded_desktop_input_switch(&self) -> Option<bool> {
+        self.image.local.desktop_input
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn restore_linux_receiver(
+        &self,
+        node: &NativeNetwork,
+        files: &NativeFiles,
+    ) -> Result<(), ClientError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(bytes) = &self.image.local.linux_receiver else {
+            return Ok(());
+        };
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        let access = self.access_shared(node)?;
+        if self.guest.is_some()
+            || files.external_receive_enabled().is_some()
+            || !access.member(access.local)
+            || !access
+                .current_declaration(access.local, Service::Files)
+                .is_some_and(|d| d.capable && d.enabled)
+            || !path.is_absolute()
+            || tokio::fs::canonicalize(&path).await.as_ref().ok() != Some(&path)
+        {
+            return Ok(());
+        }
+        files
+            .enable(crate::native_file_transfer::ReceiveDirectory::Fixed(path))
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn require_verified_policy(&self) -> Result<(), ClientError> {
         if self.policy_unverified {
             return Err("unconfirmed policy replacement; reopen the node before editing".into());
@@ -84,30 +125,38 @@ impl NativeServices {
     }
 }
 
-/// The callback owns the host state fence until the decision. Dropping the
-/// edit releases that fence without changing the host.
-pub(crate) struct LocalPolicyEdit<'a> {
-    change: LocalChange,
-    apply: Box<dyn FnOnce() + 'a>,
+/// Desktop input takes its non-Send host guard only after staging. VN
+/// captures intent, never the packet guard, and reacquires it at install.
+pub(crate) enum LocalPolicyEdit<'a> {
+    DesktopInput(Box<dyn FnOnce() + 'a>),
+    VirtualNetwork(LocalSettings, Box<dyn FnOnce() + Send + 'a>),
 }
 
-enum LocalChange {
-    DesktopInput(bool),
-    VirtualNetwork(LocalSettings),
-}
+pub(super) type NetworkEdit<'a> = (LocalSettings, Box<dyn FnOnce() + Send + 'a>);
 
 impl<'a> LocalPolicyEdit<'a> {
-    pub(crate) fn desktop_input(enabled: bool, apply: impl FnOnce() + 'a) -> Self {
-        Self {
-            change: LocalChange::DesktopInput(enabled),
-            apply: Box::new(apply),
+    pub(crate) fn desktop_input(_enabled: bool, apply: impl FnOnce() + 'a) -> Self {
+        Self::DesktopInput(Box::new(apply))
+    }
+
+    pub(crate) fn virtual_network(
+        settings: LocalSettings,
+        apply: impl FnOnce() + Send + 'a,
+    ) -> Self {
+        Self::VirtualNetwork(settings, Box::new(apply))
+    }
+
+    pub(super) fn network(self) -> Result<NetworkEdit<'a>, ClientError> {
+        match self {
+            Self::VirtualNetwork(settings, apply) => Ok((settings, apply)),
+            Self::DesktopInput(_) => Err("expected virtual network settings".into()),
         }
     }
 
-    pub(crate) fn virtual_network(settings: LocalSettings, apply: impl FnOnce() + 'a) -> Self {
-        Self {
-            change: LocalChange::VirtualNetwork(settings),
-            apply: Box::new(apply),
+    fn installer(self) -> Box<dyn FnOnce() + 'a> {
+        match self {
+            Self::DesktopInput(apply) => apply,
+            Self::VirtualNetwork(_, apply) => apply,
         }
     }
 }
@@ -137,6 +186,8 @@ impl crate::native_client::NativeClient {
 pub(super) struct PolicyCommit {
     path: PathBuf,
     image: PolicyImage,
+    base: Arc<PolicyImage>,
+    storage: Arc<crate::native_files::PrivateFileOwner>,
     access: Option<ServiceAccess>,
     #[cfg(test)]
     fault: CommitFault,
@@ -153,17 +204,12 @@ impl PolicyCommit {
         access: Option<ServiceAccess>,
     ) -> Result<Self, ClientError> {
         services.require_verified_policy()?;
-        // The signed candidate already owns its originals. Copy them on
-        // the staging worker, not while holding the live projection.
-        let records = if access.is_some() {
-            Vec::new()
-        } else {
-            services.image.records.clone()
-        };
         Ok(Self {
             path: services.path.clone(),
+            base: services.image.clone(),
+            storage: services.storage.clone(),
             image: PolicyImage {
-                records,
+                records: Vec::new(),
                 local: services.image.local.clone(),
             },
             access,
@@ -172,18 +218,19 @@ impl PolicyCommit {
         })
     }
 
-    pub(super) fn save_locked(
+    pub(super) async fn save_locked(
         services: &mut NativeServices,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
         access: ServiceAccess,
     ) -> Result<(), ClientError> {
-        let staged = Self::prepare(services, Some(access))?.stage()?;
+        let staged = Self::prepare(services, Some(access))?.stage_async().await?;
         staged.publish(services, node, files, None, || ()).map(drop)
     }
 
     async fn stage_async(self) -> Result<StagedPolicy, ClientError> {
-        let staged = tokio::task::spawn_blocking(move || self.stage()).await??;
+        let storage = self.storage.clone();
+        let staged = storage.run(move || self.stage()).await??;
         #[cfg(test)]
         staged.pause_if_requested().await;
         Ok(staged)
@@ -196,6 +243,8 @@ impl PolicyCommit {
         }
         if let Some(access) = &self.access {
             self.image.records = access.ledger.records().to_vec();
+        } else {
+            self.image.records = self.base.records.clone();
         }
         let file = PrivateReplacement::stage(&self.path, &self.image.encode()?)?;
         Ok(StagedPolicy { commit: self, file })
@@ -228,6 +277,9 @@ impl StagedPolicy {
             return Err(io::Error::other("policy replacement interrupted").into());
         }
         let Self { commit, file } = self;
+        if !Arc::ptr_eq(&services.image, &commit.base) {
+            return Err("local policy changed during preparation".into());
+        }
         if services.path != commit.path {
             return Err("policy location changed during preparation".into());
         }
@@ -248,7 +300,7 @@ impl StagedPolicy {
             };
             match readback {
                 Ok(saved) if saved == commit.image => {}
-                Ok(saved) if saved == services.image => return Err(error.into()),
+                Ok(saved) if saved == *services.image => return Err(error.into()),
                 _ => {
                     // Neither revision could be established. Do not overwrite
                     // a possibly committed revocation with a stale candidate.
@@ -265,19 +317,26 @@ impl StagedPolicy {
         if matches!(commit.fault, CommitFault::BeforePublish) {
             panic!("interrupted after policy replacement");
         }
-        services.image = commit.image;
+        services.image = Arc::new(commit.image);
         // Release the host fence before enforcing access on the same host.
         if let Some(install_local) = install_local {
             install_local();
         }
         if let Some(access) = commit.access {
-            *services.access_projection.get_mut().unwrap() = None;
+            let access = Arc::new(access);
+            *services.access_projection.get_mut().unwrap() = Some(super::AccessProjection {
+                anchor: node.anchor,
+                local: access.local,
+                access: access.clone(),
+            });
             PolicyCommits::publish_access(services, node, files, access);
         }
         let result = after_access();
         Ok((
             result,
             DirectorySync {
+                storage: commit.storage,
+                files: files.clone(),
                 path: node.directory.clone(),
                 #[cfg(test)]
                 fail: matches!(commit.fault, CommitFault::DirectorySync),
@@ -289,6 +348,8 @@ impl StagedPolicy {
 // Rename already decided the revision. Flush after releasing both guards,
 // including on an early return; a durability warning cannot undo publication.
 struct DirectorySync {
+    storage: Arc<crate::native_files::PrivateFileOwner>,
+    files: Arc<NativeFiles>,
     path: PathBuf,
     #[cfg(test)]
     fail: bool,
@@ -296,16 +357,25 @@ struct DirectorySync {
 
 impl Drop for DirectorySync {
     fn drop(&mut self) {
-        let synced = crate::native_files::sync_directory(&self.path);
+        let path = self.path.clone();
         #[cfg(test)]
-        let synced = if self.fail {
-            Err(io::Error::other("directory sync failed"))
-        } else {
-            synced
-        };
-        if let Err(error) = synced {
-            tracing::warn!(%error, "policy committed; directory sync failed");
-        }
+        let fail = self.fail;
+        let storage = self.storage.clone();
+        self.files.track_job(tokio::spawn(async move {
+            let synced = storage
+                .run(move || crate::native_files::sync_directory(&path))
+                .await
+                .and_then(|result| result);
+            #[cfg(test)]
+            let synced = if fail {
+                Err(io::Error::other("directory sync failed"))
+            } else {
+                synced
+            };
+            if let Err(error) = synced {
+                tracing::warn!(%error, "policy committed; directory sync failed");
+            }
+        }));
     }
 }
 
@@ -354,9 +424,13 @@ impl<'a> PolicyWrite<'a> {
         mut self,
         next: Option<ServiceAccess>,
         input: Option<bool>,
+        receiver: Option<Option<Vec<u8>>>,
     ) -> Result<(Self, StagedPolicy), ClientError> {
         let base = self.access()?;
         let mut commit = PolicyCommit::prepare(&mut self.services, next)?;
+        if let Some(receiver) = receiver {
+            commit.image.local.linux_receiver = receiver;
+        }
         if let Some(enabled) = input {
             commit.image.local.desktop_input = Some(enabled);
         }
@@ -377,7 +451,7 @@ impl<'a> PolicyWrite<'a> {
             &mut self.services,
             &self.node,
             &self.policy.files,
-            local.map(|edit| edit.apply),
+            local.map(LocalPolicyEdit::installer),
             || (),
         )?;
         self.sync = Some(sync);
@@ -393,7 +467,7 @@ impl<'a> PolicyWrite<'a> {
         next: ServiceAccess,
         check: impl FnOnce(&Self) -> Result<(), ClientError>,
     ) -> Result<Self, ClientError> {
-        let (mut tx, staged) = self.stage(Some(next), None).await?;
+        let (mut tx, staged) = self.stage(Some(next), None, None).await?;
         check(&tx)?;
         tx.publish(staged, None)?;
         Ok(tx)
@@ -409,7 +483,7 @@ impl<'a> PolicyWrite<'a> {
         if enabled.is_none() && next.is_none() {
             return Ok(self);
         }
-        let (mut tx, staged) = self.stage(next, enabled).await?;
+        let (mut tx, staged) = self.stage(next, enabled, None).await?;
         if enabled.is_none() && input.capability() != capability {
             return Err("desktop input capability changed during preparation".into());
         }
@@ -421,19 +495,30 @@ impl<'a> PolicyWrite<'a> {
         Ok(tx)
     }
 
-    pub(super) fn save_fenced(
-        &mut self,
+    pub(super) async fn save_network(
+        mut self,
         next: Option<ServiceAccess>,
-        local: LocalPolicyEdit<'_>,
-    ) -> Result<(), ClientError> {
+        (settings, apply): NetworkEdit<'_>,
+        check: impl FnOnce(&Self) -> Result<(), ClientError>,
+    ) -> Result<Self, ClientError> {
+        let base = self.access()?;
         let mut commit = PolicyCommit::prepare(&mut self.services, next)?;
-        match &local.change {
-            LocalChange::DesktopInput(enabled) => commit.image.local.desktop_input = Some(*enabled),
-            LocalChange::VirtualNetwork(settings) => {
-                commit.image.local.virtual_network = Some(settings.clone());
-            }
-        }
-        self.publish(commit.stage()?, Some(local))
+        commit.image.local.virtual_network = Some(settings);
+        let policy = self.policy;
+        drop(self);
+        let staged = commit.stage_async().await?;
+        let mut tx = Self::lock(policy).await;
+        tx.require_current(&base)?;
+        check(&tx)?;
+        let ((), sync) = staged.publish(
+            &mut tx.services,
+            &tx.node,
+            &policy.files,
+            Some(apply),
+            || (),
+        )?;
+        tx.sync = Some(sync);
+        Ok(tx)
     }
 
     pub(super) async fn declare_files(self, edit: FileDeclaration) -> Result<Self, ClientError> {
@@ -496,12 +581,25 @@ impl<'a> PolicyWrite<'a> {
                 enabled,
             )?
         };
-        let (mut tx, staged) = match next {
-            Some(next) => {
-                let (tx, staged) = self.stage(Some(next), None).await?;
-                (tx, Some(staged))
+        let receiver = if cfg!(target_os = "linux") && external.is_none() {
+            match edit {
+                FileDeclaration::Enable(_) => Some(
+                    files
+                        .receive_directory()?
+                        .map(|path| path.as_os_str().as_encoded_bytes().to_vec()),
+                ),
+                FileDeclaration::Disable | FileDeclaration::Closed => Some(None),
+                _ => None,
             }
-            None => (self, None),
+        } else {
+            None
+        };
+        let receiver = receiver.filter(|value| value != &self.services.image.local.linux_receiver);
+        let (mut tx, staged) = if next.is_some() || receiver.is_some() {
+            let (tx, staged) = self.stage(next, None, receiver).await?;
+            (tx, Some(staged))
+        } else {
+            (self, None)
         };
         let current = policy.receive_generation.lock().unwrap();
         if *current != generation {
@@ -519,6 +617,27 @@ impl<'a> PolicyWrite<'a> {
 }
 
 impl PolicyCommits {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn move_linux_receiver(&self, path: PathBuf) -> Result<(), ClientError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _writer = self.writer.lock().await;
+        let tx = PolicyWrite::lock(self).await;
+        if !self.files.configured_enabled() || self.files.has_external_backend() {
+            return Ok(());
+        }
+        let generation = *self.receive_generation.lock().unwrap();
+        let receiver = path.as_os_str().as_bytes().to_vec();
+        let (mut tx, staged) = tx.stage(None, None, Some(Some(receiver))).await?;
+        let current = self.receive_generation.lock().unwrap();
+        if *current != generation || !self.files.configured_enabled() {
+            return Err("file receiver changed during folder selection".into());
+        }
+        tx.publish(staged, None)?;
+        self.files.set_receive_directory(path);
+        Ok(())
+    }
+
     /// The edit is pure: if membership or the ledger changed while flushing
     /// the candidate, derive it again rather than publishing a stale decision.
     pub(crate) async fn commit_desktop_stream<T, R>(

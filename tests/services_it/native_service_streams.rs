@@ -868,6 +868,20 @@ impl NativeStreamCut {
         );
     }
 
+    async fn wait_for_relay_backup(&self) {
+        timeout(IO, async {
+            while self.status().iter().any(|side| {
+                !side["paths"].as_array().unwrap().iter().any(|path| {
+                    path["remote"].get("Relay").is_some() && path["last_ack_age_ms"].is_u64()
+                })
+            }) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both originals have a validated relay backup");
+    }
+
     fn status(&self) -> [serde_json::Value; 2] {
         [&self.pair.consumer, &self.pair.provider]
             .map(|node| flow(node, Protocol::Tcp)["transport"].clone())
@@ -953,17 +967,7 @@ async fn direct_outage_keeps_the_live_native_forwarding_stream_on_relay() {
     let mut cut = NativeStreamCut::new().await;
     cut.relay_gate.release();
     cut.learn_contact(cut.relay_contact.clone()).await;
-    timeout(IO, async {
-        while cut.status().iter().any(|side| {
-            !side["paths"].as_array().unwrap().iter().any(|path| {
-                path["remote"].get("Relay").is_some() && path["last_ack_age_ms"].is_u64()
-            })
-        }) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both originals have a validated relay backup");
+    cut.wait_for_relay_backup().await;
     let relay_bytes = cut.relay.metrics().server.bytes_recv.get();
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
@@ -1218,6 +1222,9 @@ async fn membership_revocation_closes_the_original_during_native_failover() {
     let mut cut = NativeStreamCut::new().await;
     cut.relay_gate.release();
     cut.learn_contact(cut.relay_contact.clone()).await;
+    // The downstream gate also blocks the HTTP upgrade. Reusing the TCP
+    // connection for ping says nothing about either relay registration.
+    cut.wait_for_relay_backup().await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
     // Keep failover in flight. Relay ingress is evidence of a repair attempt,

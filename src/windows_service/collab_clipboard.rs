@@ -23,7 +23,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(windows, test))]
@@ -65,6 +65,9 @@ const COMPANION_FORMATS: &[Format] = &[
 // ClipboardClearRetired is a local cleanup hint. This extension names the
 // service entries that must first be retired in the companion.
 const RETIRE_ENTRIES: &str = "clipboard_retire_entries";
+// Cancellation uses the connection-local RPC ID, not an assumed selection ID
+// (older companions allocate selection IDs independently).
+const CANCEL_PIN: &str = "clipboard_cancel_pin";
 const ABORT_PASTE: &str = "clipboard_abort_paste";
 
 /// Copies secret text on the interactive Windows desktop without sharing it.
@@ -275,13 +278,36 @@ async fn send_payload_bytes(
 
 struct ServiceRemoteEntry {
     entry: Arc<DelayedEntry>,
-    manifest: Option<FileSelectionManifest>,
+    manifest: Arc<OnceCell<Arc<FileSelectionManifest>>>,
 }
 
+type FileVerdict = oneshot::Sender<Result<(), ClipboardError>>;
+
 struct ActiveServiceLease {
+    opens: HashMap<u64, Option<FileVerdict>>,
     entry_id: u64,
     entry: Arc<DelayedEntry>,
     lease: PasteLease,
+}
+
+// Reserve before spawning the open: a cancelled RPC may send its negative
+// verdict even while the manifest is still being fetched.
+struct ServiceFileOpen {
+    host: Arc<ServiceClipboardHost>,
+    bridge_id: u64,
+    lease_id: u64,
+    stream_id: u64,
+}
+
+impl Drop for ServiceFileOpen {
+    fn drop(&mut self) {
+        let mut state = self.host.state.lock().unwrap();
+        if state.attached_bridge_id == Some(self.bridge_id)
+            && let Some(lease) = state.active_leases.get_mut(&self.lease_id)
+        {
+            lease.opens.remove(&self.stream_id);
+        }
+    }
 }
 
 struct ServiceClipboardState {
@@ -517,7 +543,6 @@ impl ServiceClipboardHost {
         for (_, remote) in entries {
             remote.entry.retire();
         }
-        self.wake.notify_one();
         on_detach
     }
 
@@ -569,49 +594,84 @@ impl ServiceClipboardHost {
         });
     }
 
+    async fn render_format(
+        &self,
+        conn: &CollabConn,
+        entry: &Arc<DelayedEntry>,
+        format: Format,
+    ) -> Result<Vec<u8>, ClipboardError> {
+        let (reply, result) = oneshot::channel();
+        self.render_tx
+            .send(RenderRequest::Format {
+                entry: entry.clone(),
+                format,
+                retained: format == Format::FileSelection,
+                deadline: Instant::now() + OPERATION_TIMEOUT,
+                reply,
+            })
+            .await
+            .map_err(|_| ClipboardError::Stopped)?;
+        let retired = entry.retired();
+        tokio::select! {
+            biased;
+            _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
+            _ = retired.cancelled() => Err(ClipboardError::Gone),
+            reply = result => reply.unwrap_or(Err(ClipboardError::Gone)),
+        }
+    }
+
+    async fn check_selection(
+        &self,
+        conn: &CollabConn,
+        entry: &Arc<DelayedEntry>,
+    ) -> Result<(), ClipboardError> {
+        let (reply, result) = oneshot::channel();
+        self.render_tx
+            .send(RenderRequest::CheckSelection {
+                entry: entry.clone(),
+                reply,
+            })
+            .await
+            .map_err(|_| ClipboardError::Stopped)?;
+        tokio::select! {
+            biased;
+            _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
+            reply = result => reply.unwrap_or(Err(ClipboardError::Gone)),
+        }
+    }
+
+    // Only the initializer gets the original wire bytes. A metadata caller
+    // joining another fill must still prove visibility before re-encoding.
     async fn fetch_or_get_manifest(
         &self,
         conn: &CollabConn,
         entry_id: u64,
-        entry: Arc<DelayedEntry>,
-    ) -> Result<FileSelectionManifest, ClipboardError> {
+        entry: &Arc<DelayedEntry>,
+    ) -> Result<(Arc<FileSelectionManifest>, Option<Vec<u8>>), ClipboardError> {
         let bridge_id = conn.bridge_id();
-        if let Some(cached) = self
+        let cache = self
             .state
             .lock()
             .unwrap()
-            .entry_mut(bridge_id, entry_id, &entry)?
+            .entry_mut(bridge_id, entry_id, entry)?
             .manifest
-            .clone()
-        {
-            return Ok(cached);
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.render_tx
-            .send(RenderRequest::Format {
-                entry: entry.clone(),
-                format: Format::FileSelection,
-                retained: true,
-                deadline: Instant::now() + OPERATION_TIMEOUT,
-                reply: reply_tx,
+            .clone();
+        let mut wire = None;
+        let manifest = cache
+            .get_or_try_init(|| async {
+                let bytes = self
+                    .render_format(conn, entry, Format::FileSelection)
+                    .await?;
+                let decoded = FileSelectionManifest::from_wire(&bytes)?;
+                wire = Some(bytes);
+                Ok::<_, ClipboardError>(Arc::new(decoded))
             })
-            .await
-            .map_err(|_| ClipboardError::Stopped)?;
-        self.wake.notify_one();
-        let retired = entry.retired();
-        let wire = tokio::select! {
-            biased;
-            _ = conn.cancel_token().cancelled() => return Err(ClipboardError::Unavailable),
-            _ = retired.cancelled() => return Err(ClipboardError::Gone),
-            reply = reply_rx => reply.map_err(|_| ClipboardError::Gone)??,
-        };
-        let manifest = FileSelectionManifest::from_wire(&wire)?;
+            .await?;
         self.state
             .lock()
             .unwrap()
-            .entry_mut(bridge_id, entry_id, &entry)?
-            .manifest = Some(manifest.clone());
-        Ok(manifest)
+            .entry_mut(bridge_id, entry_id, entry)?;
+        Ok((manifest.clone(), wire))
     }
 }
 
@@ -721,11 +781,18 @@ impl ClipboardHost for ServiceClipboardHost {
         Box::pin(async move {
             let (bridge_id, conn, raw_revision) =
                 self.active_revision(revision, true, Some(Format::FileSelection))?;
+            let mut pending = PendingPin {
+                conn: &conn,
+                request: None,
+            };
             let reply = conn
                 .call(
-                    move |req_id| CollabControl::ClipboardPinFilesRequest {
-                        req_id,
-                        revision: raw_revision,
+                    |req_id| {
+                        pending.request = Some(req_id);
+                        CollabControl::ClipboardPinFilesRequest {
+                            req_id,
+                            revision: raw_revision,
+                        }
                     },
                     OPERATION_TIMEOUT,
                 )
@@ -741,6 +808,8 @@ impl ClipboardHost for ServiceClipboardHost {
                 selection_id,
                 manifest,
             });
+            // From here the returned selection owns cleanup, including validation failure.
+            pending.request = None;
             pinned.manifest.validate()?;
             self.active_revision(revision, true, Some(Format::FileSelection))?;
             Ok(pinned as Arc<dyn PinnedFileSelection>)
@@ -782,7 +851,7 @@ impl ClipboardHost for ServiceClipboardHost {
                     id,
                     ServiceRemoteEntry {
                         entry: entry.clone(),
-                        manifest: None,
+                        manifest: Arc::new(OnceCell::new()),
                     },
                 );
                 state.remote_entry_order.push_back(id);
@@ -891,9 +960,12 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
             }
             state.observe(revision, formats, owned);
         }
+        let ready = state.companion_revision.is_some();
         self.snapshot_tx.send_replace(state.observed.clone());
         drop(state);
-        self.wake.notify_one();
+        if ready {
+            self.wake.notify_one();
+        }
     }
 
     fn on_detach(&self, bridge_id: u64, _reason: &str) {
@@ -930,10 +1002,13 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 if state.attached_bridge_id != Some(bridge_id) {
                     return true;
                 }
+                let attached = state.companion_revision.is_none();
                 state.observe(*revision, formats.clone(), *owned);
                 self.snapshot_tx.send_replace(state.observed.clone());
                 drop(state);
-                self.wake.notify_one();
+                if attached {
+                    self.wake.notify_one();
+                }
                 true
             }
             CollabControl::ClipboardRenderOutcome { ok, error } => {
@@ -976,45 +1051,24 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 };
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if this
-                        .render_tx
-                        .send(RenderRequest::Format {
-                            entry: entry.clone(),
-                            format,
-                            retained: format == Format::FileSelection,
-                            deadline: Instant::now() + OPERATION_TIMEOUT,
-                            reply: reply_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        let _ = conn
-                            .send_control(CollabControl::ClipboardRenderFormatResponse {
-                                req_id,
-                                result: Err(ClipboardError::Stopped),
-                            })
-                            .await;
-                        return;
-                    }
-                    this.wake.notify_one();
-                    let rendered = tokio::select! {
-                        biased;
-                        _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
-                        res = reply_rx => res.unwrap_or(Err(ClipboardError::Gone)),
-                    };
                     let result = async {
-                        let bytes = rendered?;
-                        let manifest = (format == Format::FileSelection)
-                            .then(|| FileSelectionManifest::from_wire(&bytes))
-                            .transpose()?;
-                        {
-                            let mut state = this.state.lock().unwrap();
-                            let slot = state.entry_mut(bridge_id, entry_id, &entry)?;
-                            if manifest.is_some() {
-                                slot.manifest = manifest;
+                        let bytes = if format == Format::FileSelection {
+                            let (manifest, wire) =
+                                this.fetch_or_get_manifest(&conn, entry_id, &entry).await?;
+                            match wire {
+                                Some(bytes) => bytes,
+                                None => {
+                                    this.check_selection(&conn, &entry).await?;
+                                    manifest.to_wire()?
+                                }
                             }
-                        }
+                        } else {
+                            this.render_format(&conn, &entry, format).await?
+                        };
+                        this.state
+                            .lock()
+                            .unwrap()
+                            .entry_mut(bridge_id, entry_id, &entry)?;
                         send_payload_bytes(
                             &conn,
                             bytes,
@@ -1056,30 +1110,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 };
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if this
-                        .render_tx
-                        .send(RenderRequest::CheckSelection {
-                            entry: entry.clone(),
-                            reply: reply_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        let _ = conn
-                            .send_control(CollabControl::ClipboardCheckSelectionResponse {
-                                req_id,
-                                result: Err(ClipboardError::Stopped),
-                            })
-                            .await;
-                        return;
-                    }
-                    this.wake.notify_one();
-                    let result = tokio::select! {
-                        biased;
-                        _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
-                        res = reply_rx => res.unwrap_or(Err(ClipboardError::Gone)),
-                    };
+                    let result = this.check_selection(&conn, &entry).await;
                     let result = result.and_then(|()| {
                         this.state
                             .lock()
@@ -1142,7 +1173,6 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                             .await;
                         return;
                     }
-                    this.wake.notify_one();
                     let res = tokio::select! {
                         biased;
                         _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
@@ -1159,6 +1189,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                                 state.active_leases.insert(
                                     lease_id,
                                     ActiveServiceLease {
+                                        opens: HashMap::new(),
                                         entry_id,
                                         entry: entry.clone(),
                                         lease: lease.clone(),
@@ -1194,14 +1225,20 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 let offset = *offset;
                 let stream_id = *stream_id;
                 let conn = Arc::clone(conn);
+                let (verdict, mut consumer) = oneshot::channel();
                 let lease_info = {
-                    let state = self.state.lock().unwrap();
+                    let mut state = self.state.lock().unwrap();
                     if state.attached_bridge_id != Some(bridge_id) {
                         None
                     } else {
-                        state.active_leases.get(&lease_id).map(|active| {
-                            (active.entry_id, active.entry.clone(), active.lease.clone())
-                        })
+                        state
+                            .active_leases
+                            .get_mut(&lease_id)
+                            .filter(|active| !active.opens.contains_key(&stream_id))
+                            .map(|active| {
+                                active.opens.insert(stream_id, Some(verdict));
+                                (active.entry_id, active.entry.clone(), active.lease.clone())
+                            })
                     }
                 };
                 let Some((entry_id, entry, lease)) = lease_info else {
@@ -1213,13 +1250,20 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     );
                     return true;
                 };
-                let this = self.clone();
+                let open = ServiceFileOpen {
+                    host: self.clone(),
+                    bridge_id,
+                    lease_id,
+                    stream_id,
+                };
                 tokio::spawn(async move {
-                    let manifest = match this
-                        .fetch_or_get_manifest(&conn, entry_id, entry.clone())
-                        .await
-                    {
-                        Ok(manifest) => manifest,
+                    let this = &open.host;
+                    let manifest = match tokio::select! {
+                        biased;
+                        _ = &mut consumer => return,
+                        result = this.fetch_or_get_manifest(&conn, entry_id, &entry) => result,
+                    } {
+                        Ok((manifest, _)) => manifest,
                         Err(err) => {
                             let _ = conn
                                 .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
@@ -1279,20 +1323,20 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     };
                     let (chunks_tx, mut chunks_rx) = mpsc::channel::<FileChunk>(8);
                     let stream_cancel = conn.cancel_token().child_token();
-                    let (verified_tx, verified_rx) = oneshot::channel();
-                    if this
-                        .render_tx
-                        .send(RenderRequest::FileStream {
-                            access: access.clone(),
-                            index: file_index,
-                            expected_size: file_size,
-                            chunks: chunks_tx,
-                            cancel: stream_cancel.clone(),
-                            verified: verified_rx,
-                        })
-                        .await
-                        .is_err()
-                    {
+                    let (mut verified_tx, verified_rx) = oneshot::channel();
+                    let dispatch = this.render_tx.send(RenderRequest::FileStream {
+                        access: access.clone(),
+                        index: file_index,
+                        expected_size: file_size,
+                        chunks: chunks_tx,
+                        cancel: stream_cancel.clone(),
+                        verified: verified_rx,
+                    });
+                    if tokio::select! {
+                        biased;
+                        _ = &mut consumer => return,
+                        result = dispatch => result.is_err(),
+                    } {
                         let _ = outgoing.finish_err("clipboard relay stopped").await;
                         let _ = conn
                             .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
@@ -1302,83 +1346,115 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                             .await;
                         return;
                     }
-                    this.wake.notify_one();
-                    if conn
-                        .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
-                            req_id,
-                            result: Ok(file_size),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        stream_cancel.cancel();
-                        return;
-                    }
-                    let mut seen = 0u64;
-                    let mut sent_eof = false;
-                    let pump = async {
-                        while let Some(chunk) = chunks_rx.recv().await {
-                            match chunk {
-                                FileChunk::Data(data) => {
-                                    let chunk_start = seen;
-                                    let chunk_end = seen
-                                        .checked_add(data.len() as u64)
-                                        .filter(|end| *end <= file_size)
-                                        .ok_or_else(|| {
-                                            "clipboard file exceeds its declared size".to_owned()
-                                        })?;
-                                    seen = chunk_end;
-                                    if chunk_end <= offset {
-                                        continue;
+                    // StreamEnd lets the companion validate the wire. Only the
+                    // downstream reader can attest to consuming the bytes.
+                    let settle = async {
+                        if conn
+                            .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
+                                req_id,
+                                result: Ok(file_size),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        let mut seen = 0u64;
+                        let mut sent_eof = false;
+                        let pump = async {
+                            while let Some(chunk) = chunks_rx.recv().await {
+                                match chunk {
+                                    FileChunk::Data(data) => {
+                                        let chunk_start = seen;
+                                        let chunk_end = seen
+                                            .checked_add(data.len() as u64)
+                                            .filter(|end| *end <= file_size)
+                                            .ok_or_else(|| {
+                                                "clipboard file exceeds its declared size"
+                                                    .to_owned()
+                                            })?;
+                                        seen = chunk_end;
+                                        if chunk_end <= offset {
+                                            continue;
+                                        }
+                                        let slice_start =
+                                            offset.saturating_sub(chunk_start) as usize;
+                                        let mut pos = slice_start;
+                                        let mut wire_offset = chunk_start + slice_start as u64;
+                                        while pos < data.len() {
+                                            let end =
+                                                (pos + COLLAB_CHUNK_MAX_PAYLOAD).min(data.len());
+                                            outgoing
+                                                .send_chunk(wire_offset, &data[pos..end])
+                                                .await
+                                                .map_err(|e| e.to_string())?;
+                                            wire_offset += (end - pos) as u64;
+                                            pos = end;
+                                        }
                                     }
-                                    let slice_start = offset.saturating_sub(chunk_start) as usize;
-                                    let mut pos = slice_start;
-                                    let mut wire_offset = chunk_start + slice_start as u64;
-                                    while pos < data.len() {
-                                        let end = (pos + COLLAB_CHUNK_MAX_PAYLOAD).min(data.len());
-                                        outgoing
-                                            .send_chunk(wire_offset, &data[pos..end])
-                                            .await
-                                            .map_err(|e| e.to_string())?;
-                                        wire_offset += (end - pos) as u64;
-                                        pos = end;
+                                    FileChunk::Eof => {
+                                        sent_eof = true;
+                                        break;
                                     }
-                                }
-                                FileChunk::Eof => {
-                                    sent_eof = true;
-                                    break;
                                 }
                             }
+                            if !sent_eof {
+                                let err = access
+                                    .check()
+                                    .err()
+                                    .unwrap_or(ClipboardError::SourceUnavailable);
+                                return Err(err.to_string());
+                            }
+                            if seen != file_size {
+                                return Err(
+                                    "clipboard file ended before its declared size".to_owned()
+                                );
+                            }
+                            access.check().map_err(|err| err.to_string())?;
+                            Ok(())
+                        };
+                        let pump_result: Result<(), String> = tokio::select! {
+                            biased;
+                            _ = conn.cancel_token().cancelled() => return false,
+                            _ = &mut consumer => Err(ClipboardError::Stopped.to_string()),
+                            error = access.interrupted() => Err(error.to_string()),
+                            _ = verified_tx.closed() => Err(access.check().err().unwrap_or(ClipboardError::SourceUnavailable).to_string()),
+                            result = pump => result,
+                        };
+                        if let Err(error) = pump_result {
+                            let _ = outgoing.finish_err(error).await;
+                            return false;
                         }
-                        if !sent_eof {
-                            let err = access
-                                .check()
-                                .err()
-                                .unwrap_or(ClipboardError::SourceUnavailable);
-                            return Err(err.to_string());
+                        if outgoing.finish_ok().await.is_err() {
+                            return false;
                         }
-                        if seen != file_size {
-                            return Err("clipboard file ended before its declared size".to_owned());
+                        tokio::select! {
+                            biased;
+                            _ = conn.cancel_token().cancelled() => false,
+                            _ = access.interrupted() => false,
+                            _ = verified_tx.closed() => false,
+                            result = consumer => matches!(result, Ok(Ok(()))),
                         }
-                        access.check().map_err(|err| err.to_string())?;
-                        let _ = verified_tx.send(());
-                        Ok(())
                     };
-                    let pump_result: Result<(), String> = tokio::select! {
-                        biased;
-                        error = access.interrupted() => Err(error.to_string()),
-                        result = pump => result,
-                    };
-                    match pump_result {
-                        Ok(()) => {
-                            let _ = outgoing.finish_ok().await;
-                        }
-                        Err(err) => {
-                            stream_cancel.cancel();
-                            let _ = outgoing.finish_err(err).await;
-                        }
+                    if !settle.await || !matches!(access.apply(|| verified_tx.send(())), Ok(Ok(())))
+                    {
+                        stream_cancel.cancel();
                     }
                 });
+                true
+            }
+            CollabControl::ClipboardVirtualFileResult {
+                lease_id,
+                stream_id,
+                result,
+            } => {
+                let mut state = self.state.lock().unwrap();
+                if state.attached_bridge_id == Some(bridge_id)
+                    && let Some(active) = state.active_leases.get_mut(lease_id)
+                    && let Some(verdict) = active.opens.get_mut(stream_id).and_then(Option::take)
+                {
+                    let _ = verdict.send(*result);
+                }
                 true
             }
             CollabControl::ClipboardPasteLeaseRelease { lease_id } => {
@@ -1389,6 +1465,23 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 true
             }
             _ => false,
+        }
+    }
+}
+
+struct PendingPin<'a> {
+    conn: &'a CollabConn,
+    request: Option<u64>,
+}
+
+impl Drop for PendingPin<'_> {
+    fn drop(&mut self) {
+        if let Some(request) = self.request {
+            self.conn.send_control_reliable(CollabControl::Extension {
+                req_id: None,
+                kind: CANCEL_PIN.into(),
+                payload_json: request.to_string(),
+            });
         }
     }
 }
@@ -1494,18 +1587,66 @@ impl ClipboardLocalFileStream for ClipboardChunkReader {
 // ============================================================================
 
 /// One open of a lease-backed file. Offsets describe the wire, not Explorer's cursor.
-pub(super) struct PasteFileStream(ClipboardChunkReader);
+pub(super) struct PasteFileStream {
+    reader: ClipboardChunkReader,
+    completion: ConsumerCompletion,
+    ended: bool,
+}
+
+struct ConsumerCompletion {
+    conn: Arc<CollabConn>,
+    lease_id: u64,
+    stream_id: Option<u64>,
+}
+
+impl ConsumerCompletion {
+    fn send(&mut self, result: Result<(), ClipboardError>) {
+        if let Some(stream_id) = self.stream_id.take() {
+            self.conn
+                .send_control_reliable(CollabControl::ClipboardVirtualFileResult {
+                    lease_id: self.lease_id,
+                    stream_id,
+                    result,
+                });
+        }
+    }
+}
+
+impl Drop for ConsumerCompletion {
+    fn drop(&mut self) {
+        self.send(Err(ClipboardError::Stopped));
+    }
+}
 
 impl PasteFileStream {
+    #[cfg(test)]
+    pub(super) fn stream_id(&self) -> u64 {
+        self.completion.stream_id.unwrap()
+    }
+
     fn size(&self) -> u64 {
-        self.0.end
+        self.reader.end
     }
 
     pub(super) async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-        self.0
-            .read_chunk()
-            .await
-            .map_err(ClipboardChunkError::into_io)
+        if self.ended {
+            return Ok(None);
+        }
+        let result = self.reader.read_chunk().await;
+        match &result {
+            Ok(None) => self.ended = true,
+            Err(error) => self.completion.send(Err(error.into_clipboard())),
+            Ok(Some(_)) => {}
+        }
+        result.map_err(ClipboardChunkError::into_io)
+    }
+
+    pub(super) fn complete(&mut self, result: Result<(), ClipboardError>) {
+        self.completion.send(result.and(if self.ended {
+            Ok(())
+        } else {
+            Err(ClipboardError::Protocol)
+        }));
     }
 }
 
@@ -1626,6 +1767,7 @@ impl ClipboardFileReader {
                 // At this offset next_chunk accepts only a successful end record.
                 let end = stream.next_chunk().await?;
                 debug_assert!(end.is_none());
+                stream.complete(Ok(()));
                 self.stream = None;
             }
             return Ok(0);
@@ -1733,6 +1875,11 @@ async fn open_remote_vfile_stream(
             ClipboardChunkSubkind::RemoteToCompanion as u8,
         )
         .map_err(ipc_err_to_clipboard)?;
+    let completion = ConsumerCompletion {
+        conn: conn.clone(),
+        lease_id,
+        stream_id: Some(stream_id),
+    };
     let reply = conn
         .call(
             move |req_id| CollabControl::ClipboardVirtualFileOpenRequest {
@@ -1750,7 +1897,11 @@ async fn open_remote_vfile_stream(
         CollabControl::ClipboardVirtualFileOpenResponse { result, .. } => result?,
         _ => return Err(ClipboardError::Protocol),
     };
-    ClipboardChunkReader::new(incoming, offset, size).map(PasteFileStream)
+    Ok(PasteFileStream {
+        reader: ClipboardChunkReader::new(incoming, offset, size)?,
+        completion,
+        ended: false,
+    })
 }
 
 // ============================================================================
@@ -2089,7 +2240,9 @@ impl RelayHostCompanionBackend {
                         let entry_id = entry.key.version.generation;
                         let bridge = active_bridge.clone();
                         tokio::spawn(async move {
-                            let res = bridge.check_selection(entry_id).await;
+                            let res = entry
+                                .check_visibility(bridge.check_selection(entry_id))
+                                .await;
                             let _ = reply.send(res);
                         });
                     }
@@ -2193,7 +2346,7 @@ impl RelayHostCompanionBackend {
                                         Some(chunk) => {
                                             access.activity.record(
                                                 index,
-                                                reader.0.next_offset,
+                                                reader.reader.next_offset,
                                                 false,
                                             )?;
                                             chunks
@@ -2221,6 +2374,7 @@ impl RelayHostCompanionBackend {
                                 _ = stream_cancel.cancelled() => {}
                                 _ = access.interrupted() => {}
                                 result = transfer => {
+                                    reader.complete(result);
                                     if let Err(error) = result {
                                         access.fail(error);
                                     }
@@ -2342,17 +2496,48 @@ impl CompanionClipboardBackend for RelayHostCompanionBackend {
     }
 }
 
+// One table per Conn #3 generation. Reserve in inbox order, before spawning:
+// neither cancellation nor teardown can be overtaken by a late insertion.
+struct PinSlot {
+    _cancel: tokio_util::sync::DropGuard,
+    selection: Option<Arc<dyn PinnedFileSelection>>,
+}
+
+#[derive(Default)]
 struct CompanionPinnedState {
-    next_selection_id: u64,
-    selections: HashMap<u64, Arc<dyn PinnedFileSelection>>,
+    selections: HashMap<u64, PinSlot>,
 }
 
 impl CompanionPinnedState {
-    fn new() -> Self {
-        Self {
-            next_selection_id: 1,
-            selections: HashMap::new(),
+    fn reserve(&mut self, id: u64) -> Result<CancellationToken, ClipboardError> {
+        if self.selections.len() >= MAX_PINNED_COMPANION_SELECTIONS
+            || self.selections.contains_key(&id)
+        {
+            return Err(ClipboardError::Busy);
         }
+        let cancel = CancellationToken::new();
+        self.selections.insert(
+            id,
+            PinSlot {
+                _cancel: cancel.clone().drop_guard(),
+                selection: None,
+            },
+        );
+        Ok(cancel)
+    }
+
+    fn complete(
+        &mut self,
+        id: u64,
+        cancel: &CancellationToken,
+        pinned: Arc<dyn PinnedFileSelection>,
+    ) -> Result<(), ClipboardError> {
+        let slot = self.selections.get_mut(&id).ok_or(ClipboardError::Gone)?;
+        if cancel.is_cancelled() {
+            return Err(ClipboardError::Gone);
+        }
+        slot.selection = Some(pinned);
+        Ok(())
     }
 }
 
@@ -2375,7 +2560,7 @@ impl CompanionClipboardRunner {
             conn,
             backend,
             bridge,
-            pinned: Mutex::new(CompanionPinnedState::new()),
+            pinned: Mutex::new(CompanionPinnedState::default()),
         })
     }
 
@@ -2466,36 +2651,62 @@ impl CompanionClipboardRunner {
                 true
             }
             CollabControl::ClipboardPinFilesRequest { req_id, revision } => {
+                let reservation = self.pinned.lock().unwrap().reserve(req_id);
+                let cancel = match reservation {
+                    Ok(cancel) => cancel,
+                    Err(error) => {
+                        self.conn
+                            .send_control_reliable(CollabControl::ClipboardPinFilesResponse {
+                                req_id,
+                                result: Err(error),
+                            });
+                        return true;
+                    }
+                };
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let result = async {
+                    let scan = async {
                         let pinned = this
                             .backend
                             .pin_file_selection(HostRevision(revision))
                             .await?;
                         let manifest = pinned.manifest().await?;
-                        let selection_id = {
-                            let mut state = this.pinned.lock().unwrap();
-                            if !this.conn.is_open() {
-                                return Err(ClipboardError::Unavailable);
-                            }
-                            if state.selections.len() >= MAX_PINNED_COMPANION_SELECTIONS {
-                                return Err(ClipboardError::Busy);
-                            }
-                            let id = state.next_selection_id;
-                            state.next_selection_id =
-                                state.next_selection_id.wrapping_add(1).max(1);
-                            state.selections.insert(id, pinned);
-                            id
-                        };
-                        Ok((selection_id, manifest))
+                        this.pinned
+                            .lock()
+                            .unwrap()
+                            .complete(req_id, &cancel, pinned)?;
+                        Ok((req_id, manifest))
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = this.conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
+                        result = scan => result,
+                    };
+                    let failed = result.is_err();
+                    let sent =
+                        this.conn
+                            .send_control_reliable(CollabControl::ClipboardPinFilesResponse {
+                                req_id,
+                                result,
+                            });
+                    if failed || !sent {
+                        this.pinned.lock().unwrap().selections.remove(&req_id);
                     }
-                    .await;
-                    let _ = this
-                        .conn
-                        .send_control(CollabControl::ClipboardPinFilesResponse { req_id, result })
-                        .await;
                 });
+                true
+            }
+            CollabControl::Extension {
+                req_id: None,
+                kind,
+                payload_json,
+            } if kind == CANCEL_PIN => {
+                match payload_json.parse::<u64>() {
+                    Ok(id) => {
+                        self.pinned.lock().unwrap().selections.remove(&id);
+                    }
+                    Err(_) => self.conn.close("invalid_clipboard_pin_cancellation"),
+                }
                 true
             }
             CollabControl::ClipboardUnpinFiles { selection_id } => {
@@ -2516,7 +2727,7 @@ impl CompanionClipboardRunner {
                     .unwrap()
                     .selections
                     .get(&selection_id)
-                    .cloned();
+                    .and_then(|slot| slot.selection.clone());
                 let Some(pinned) = pinned else {
                     let _ = self
                         .conn
@@ -2678,6 +2889,34 @@ mod vfile_integrity_tests {
     use super::*;
 
     #[test]
+    fn cancelled_scans_never_consume_a_pin_slot() {
+        let mut state = CompanionPinnedState::default();
+        let selection = Arc::new(ServicePinnedFileSelection {
+            hub: Arc::new(CollabHub::new()),
+            bridge_id: 1,
+            selection_id: 1,
+            manifest: FileSelectionManifest { entries: vec![] },
+        });
+        for id in 1..=32 {
+            let scan = state.reserve(id).unwrap();
+            if id % 2 == 0 {
+                state.complete(id, &scan, selection.clone()).unwrap();
+            }
+            state.selections.remove(&id);
+            assert!(scan.is_cancelled());
+            assert_eq!(
+                state.complete(id, &scan, selection.clone()),
+                Err(ClipboardError::Gone)
+            );
+            assert_eq!(Arc::strong_count(&selection), 1);
+            assert!(state.selections.is_empty());
+        }
+        let active = state.reserve(33).unwrap();
+        state.selections.clear();
+        assert!(active.is_cancelled());
+    }
+
+    #[test]
     fn an_empty_companion_snapshot_cannot_be_read_as_a_clipboard_source() {
         let mut state = ServiceClipboardState::new();
         state.observe(1, COMPANION_FORMATS.to_vec(), false);
@@ -2693,49 +2932,22 @@ mod vfile_integrity_tests {
         }
     }
 
-    #[tokio::test]
-    async fn clear_retired_preserves_live_paste_leases_and_releases_ended_ones() {
+    async fn connect(
+        hub: &Arc<CollabHub>,
+        cancel: &CancellationToken,
+    ) -> (
+        crate::windows_service::collab_bridge::CollabClient,
+        mpsc::Receiver<CollabControl>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use crate::windows_service::{
-            collab_bridge::{CollabAttachment, CollabClient, CollabHub, CollabSubsystemHandler},
+            collab_bridge::CollabClient,
             ipc::{
                 ControlMessage, FrameReader, IPC_VERSION, IpcFrame, PipeRole, ValidatedPipeClient,
                 write_control_with_timeout,
             },
         };
 
-        struct LeaseReleaseRecorder {
-            released: Mutex<Vec<u64>>,
-        }
-        impl CollabSubsystemHandler for LeaseReleaseRecorder {
-            fn capabilities(&self) -> &'static [&'static str] {
-                &[CAP_CLIPBOARD_V1]
-            }
-            fn on_attach(&self, _attachment: &CollabAttachment) {}
-            fn on_detach(&self, _bridge_id: u64, _reason: &str) {}
-            fn handle_message(
-                self: Arc<Self>,
-                _bridge_id: u64,
-                _conn: &Arc<CollabConn>,
-                message: &CollabControl,
-            ) -> bool {
-                if let CollabControl::ClipboardPasteLeaseRelease { lease_id } = message {
-                    self.released
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(*lease_id);
-                    return true;
-                }
-                false
-            }
-        }
-
-        let hub = Arc::new(CollabHub::new());
-        let recorder = Arc::new(LeaseReleaseRecorder {
-            released: Mutex::new(Vec::new()),
-        });
-        hub.register_handler(recorder.clone());
-
-        let cancel = CancellationToken::new();
         let (mut server_io, client_io) = tokio::io::duplex(64 * 1024);
         let hub_clone = hub.clone();
         let server_cancel = cancel.clone();
@@ -2779,7 +2991,7 @@ mod vfile_integrity_tests {
                 .await;
         });
 
-        let (client, _inbox) = CollabClient::connect_stream(
+        let (client, inbox) = CollabClient::connect_stream(
             client_io,
             1002,
             1,
@@ -2792,6 +3004,125 @@ mod vfile_integrity_tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
+        (client, inbox, server)
+    }
+
+    #[tokio::test]
+    async fn dropped_pin_cancels_the_dispatched_rpc_and_manifest_reads_do_not_refresh() {
+        let hub = Arc::new(CollabHub::new());
+        let wake = Arc::new(Notify::new());
+        let (tx, mut renders) = mpsc::channel(2);
+        let (host, _) = ServiceClipboardHost::new(hub.clone(), tx, wake.clone(), Arc::new(|_| {}));
+        hub.register_handler(host.clone());
+        let cancel = CancellationToken::new();
+        let (_client, mut inbox, server) = connect(&hub, &cancel).await;
+        let conn = hub.active().unwrap().conn;
+        let entry = Arc::new(DelayedEntry::new(
+            EntryRef {
+                source: PeerPermit::companion_local().peer,
+                version: EntryVersion {
+                    instance: 1,
+                    generation: 1,
+                },
+            },
+            Instant::now() + ENTRY_TTL,
+            Arc::new(PeerPermit::companion_local()),
+        ));
+        {
+            let mut state = host.state.lock().unwrap();
+            state.observe(1, vec![Format::FileSelection], false);
+            state.remote_entries.insert(
+                1,
+                ServiceRemoteEntry {
+                    entry: entry.clone(),
+                    manifest: Arc::new(OnceCell::new()),
+                },
+            );
+        }
+        let mut pin = host.pin_file_selection(host.observed().revision);
+        let request = tokio::select! {
+            _ = &mut pin => panic!("pin finished without a reply"),
+            request = inbox.recv() => request.unwrap(),
+        };
+        let CollabControl::ClipboardPinFilesRequest { req_id, .. } = request else {
+            panic!("expected pin")
+        };
+        drop(pin);
+        let message = tokio::time::timeout(Duration::from_secs(2), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            message,
+            CollabControl::Extension {
+                req_id: None,
+                kind: CANCEL_PIN.into(),
+                payload_json: req_id.to_string(),
+            }
+        );
+
+        let mut first = std::pin::pin!(host.fetch_or_get_manifest(&conn, 1, &entry));
+        let mut second = std::pin::pin!(host.fetch_or_get_manifest(&conn, 1, &entry));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let RenderRequest::Format { reply, .. } = renders.try_recv().unwrap() else {
+            panic!("expected manifest")
+        };
+        assert!(renders.try_recv().is_err());
+        let wire = FileSelectionManifest {
+            entries: vec![crate::clipboard::FileSelectionEntry {
+                path: "one.txt".into(),
+                directory: false,
+                size: 1,
+            }],
+        }
+        .to_wire()
+        .unwrap();
+        reply.send(Ok(wire)).unwrap();
+        let (a, _) = first.await.unwrap();
+        let (b, _) = second.await.unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(futures_util::poll!(std::pin::pin!(wake.notified())).is_pending());
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn clear_retired_preserves_live_paste_leases_and_releases_ended_ones() {
+        struct LeaseReleaseRecorder {
+            released: Mutex<Vec<u64>>,
+        }
+        impl CollabSubsystemHandler for LeaseReleaseRecorder {
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[CAP_CLIPBOARD_V1]
+            }
+            fn on_attach(&self, _attachment: &CollabAttachment) {}
+            fn on_detach(&self, _bridge_id: u64, _reason: &str) {}
+            fn handle_message(
+                self: Arc<Self>,
+                _bridge_id: u64,
+                _conn: &Arc<CollabConn>,
+                message: &CollabControl,
+            ) -> bool {
+                if let CollabControl::ClipboardPasteLeaseRelease { lease_id } = message {
+                    self.released
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(*lease_id);
+                    return true;
+                }
+                false
+            }
+        }
+
+        let hub = Arc::new(CollabHub::new());
+        let recorder = Arc::new(LeaseReleaseRecorder {
+            released: Mutex::new(Vec::new()),
+        });
+        hub.register_handler(recorder.clone());
+
+        let cancel = CancellationToken::new();
+        let (client, _inbox, server) = connect(&hub, &cancel).await;
         let leases: Arc<Mutex<HashMap<u64, TrackedCompanionLease>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let live_lease = PasteLease::new();
@@ -2919,6 +3250,7 @@ mod vfile_integrity_tests {
                 state.active_leases.insert(
                     id,
                     ActiveServiceLease {
+                        opens: HashMap::new(),
                         entry_id: 1,
                         entry: entry.clone(),
                         lease: lease.clone(),

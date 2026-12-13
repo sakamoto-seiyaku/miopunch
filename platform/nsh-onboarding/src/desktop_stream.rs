@@ -1343,6 +1343,20 @@ mod windows {
             }
         }
 
+        pub(crate) fn viewer_active(&self) -> bool {
+            self.running.is_some()
+        }
+
+        pub(crate) async fn persist_prefs(
+            &mut self,
+            patch: ViewerPrefsPatch,
+        ) -> Result<(), ClientError> {
+            let (_, saved) = self.prefs.apply_patch_async(patch).await?;
+            self.host_mute_tx.send_replace(saved.host_mute_enabled);
+            Ok(())
+        }
+
+        #[allow(dead_code)]
         pub(crate) fn save_prefs(&mut self, patch: ViewerPrefsPatch) -> Result<(), ClientError> {
             let (_, saved) = self.prefs.apply_patch(patch)?;
             // Preserve the saved value even before capture subscribes.
@@ -1380,6 +1394,19 @@ mod windows {
                     );
                     self.action_issue = Some((IssueTime::now(), StreamIssue::Window));
                 }
+            }
+        }
+
+        pub(crate) async fn refresh_playback(&mut self, view: &mut ViewState) {
+            self.reap().await;
+            view.viewing = self.running.as_ref().map(|running| running.peer.clone());
+            view.playback = self.playback.snapshot();
+            let (revision, mut prefs) = self.prefs.current_with_rev();
+            prefs.host_mute_enabled = view.prefs.host_mute_enabled;
+            view.prefs_revision = revision;
+            view.prefs = prefs;
+            if let Some(issue) = view.playback.last_issue {
+                view.issue(Some(issue));
             }
         }
 
@@ -1461,7 +1488,7 @@ mod tests {
 
     const PEER: &str = "0123456789ab789";
 
-    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<node::Action>>> =
+    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::node::Submission>>> =
         Mutex::new(None);
 
     #[component]
@@ -1701,76 +1728,76 @@ mod tests {
         let mut actions = ACTIONS.lock().unwrap();
         let actions = actions.as_mut().unwrap();
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::HostEnabled(true))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::Access(peer, true)) if peer == PEER
         ));
         // 8 viewer preference patches before opening
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ResolutionCap(
                 EncodeResolutionCap::P1440
             )))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::TargetFps(
                 TargetFps::Fps120
             )))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::MaxBitrate(
                 MaxBitrate::Mbps30
             )))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Vsync(false)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::HideFloatingButton(
                 true
             )))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ImmersiveKeys(true)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::ConstantFps(true)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::Open(peer)) if peer == PEER
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::H264)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::HostEnabled(false))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::Codec(Codec::Hevc)))
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::Access(peer, false)) if peer == PEER
         ));
         assert!(matches!(
-            actions.try_recv().unwrap(),
+            actions.try_recv().unwrap().action,
             node::Action::DesktopStream(Action::Close)
         ));
     }

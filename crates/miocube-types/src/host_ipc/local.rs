@@ -13,10 +13,82 @@ use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
     files::{FileError, FileReceipt},
     virtual_network::{
-        SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
-        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+        SubnetConflictPage, SubnetConflictQuery, SubnetOfferApproval, SubnetRouteViewDto,
+        VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
+        VirtualNetworkStatusDto,
     },
 };
+
+/// Inclusive per-file staging limit. The server still reserves aggregate
+/// space and enforces the declared length against the actual byte stream.
+pub const LOCAL_API_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub const fn local_api_file_fits(total_bytes: u64) -> bool {
+    total_bytes <= LOCAL_API_MAX_FILE_BYTES
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiPeerSelector {
+    Key(VerifyingKeyId),
+    Alias(String),
+}
+
+impl LocalApiPeerSelector {
+    pub fn resolve<'a>(
+        &self,
+        peers: impl IntoIterator<Item = (VerifyingKeyId, &'a str)>,
+    ) -> Result<VerifyingKeyId, LocalApiErrorCode> {
+        let name = match self {
+            Self::Key(key) => return Ok(*key),
+            Self::Alias(name) => name.as_str(),
+        };
+        let mut matches = peers.into_iter().filter(|(_, alias)| *alias == name);
+        let (key, _) = matches.next().ok_or(LocalApiErrorCode::NotFound)?;
+        if matches.next().is_some() {
+            return Err(LocalApiErrorCode::AmbiguousPeer);
+        }
+        Ok(key)
+    }
+}
+
+/// Explicit offer:<digest> never matches a logical ID. Bare input can
+/// match either, and must not silently choose between different offers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiOfferSelector {
+    Exact(DigestId),
+    Bare(String),
+}
+
+impl LocalApiOfferSelector {
+    /// Resolve against visible (digest, logical ID, provider, approval)
+    /// tuples in the same authoritative view used by the command.
+    pub fn resolve<'a>(
+        &self,
+        provider: Option<VerifyingKeyId>,
+        offers: impl IntoIterator<Item = (DigestId, &'a str, VerifyingKeyId, SubnetOfferApproval)>,
+    ) -> Result<DigestId, LocalApiErrorCode> {
+        let (digest, logical) = match self {
+            Self::Exact(id) => (Some(*id), None),
+            Self::Bare(name) => (name.parse().ok(), Some(name.as_str())),
+        };
+        let mut matched = None;
+        for (id, route, owner, approval) in offers {
+            if approval == SubnetOfferApproval::Withdrawn
+                || provider.is_some_and(|key| key != owner)
+                || (digest != Some(id) && logical != Some(route))
+            {
+                continue;
+            }
+            if matched.is_some_and(|previous| previous != id) {
+                return Err(LocalApiErrorCode::AmbiguousPeer);
+            }
+            matched = Some(id);
+        }
+        matched.ok_or(LocalApiErrorCode::NotFound)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +266,41 @@ pub enum LocalApiRequest {
     // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
     /// ReadOnly. Query the local virtual-network status.
     VirtualNetworkStatus,
+    /// ReadOnly projections. Apply the same visibility checks as status.
+    SubnetRoutes,
+    SubnetConflicts {
+        query: SubnetConflictQuery,
+    },
+    /// Resolve selectors before target-dependent authorization or mutation.
+    /// The original key-only requests below retain their wire representation.
+    VirtualNetworkAclBy {
+        provider: LocalApiPeerSelector,
+    },
+    SetVirtualIpRuleBy {
+        provider: Option<LocalApiPeerSelector>,
+        peer: LocalApiPeerSelector,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    SetSubnetRuleBy {
+        provider: Option<LocalApiPeerSelector>,
+        route_id: String,
+        peer: LocalApiPeerSelector,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    WithdrawSubnetRouteBy {
+        offer: LocalApiOfferSelector,
+        provider: Option<LocalApiPeerSelector>,
+    },
+    ApproveSubnetRouteBy {
+        offer: LocalApiOfferSelector,
+        provider: Option<LocalApiPeerSelector>,
+        #[serde(default, rename = "route_id", alias = "approve_as_backup_for")]
+        approve_as_backup_for: Option<String>,
+        priority: Option<u16>,
+    },
     /// ReadOnly. None selects the local provider.
     VirtualNetworkAcl {
         provider: Option<VerifyingKeyId>,
@@ -322,6 +429,13 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::StreamResize { .. } => "StreamResize",
             Self::StreamClose { .. } => "StreamClose",
             Self::VirtualNetworkStatus => "VirtualNetworkStatus",
+            Self::SubnetRoutes => "SubnetRoutes",
+            Self::SubnetConflicts { .. } => "SubnetConflicts",
+            Self::VirtualNetworkAclBy { .. } => "VirtualNetworkAclBy",
+            Self::SetVirtualIpRuleBy { .. } => "SetVirtualIpRuleBy",
+            Self::SetSubnetRuleBy { .. } => "SetSubnetRuleBy",
+            Self::WithdrawSubnetRouteBy { .. } => "WithdrawSubnetRouteBy",
+            Self::ApproveSubnetRouteBy { .. } => "ApproveSubnetRouteBy",
             Self::VirtualNetworkAcl { .. } => "VirtualNetworkAcl",
             Self::SetVirtualNetworkEnabled { .. } => "SetVirtualNetworkEnabled",
             Self::ClaimVirtualIp { .. } => "ClaimVirtualIp",
@@ -607,6 +721,12 @@ pub enum LocalApiResponse {
         #[serde(rename = "network_status")]
         status: VirtualNetworkStatusDto,
     },
+    SubnetRoutes {
+        routes: Vec<SubnetRouteViewDto>,
+    },
+    SubnetConflicts {
+        page: SubnetConflictPage,
+    },
     VirtualNetworkAcl {
         snapshot: VirtualNetworkAclSnapshotDto,
     },
@@ -885,4 +1005,75 @@ pub enum LocalApiAdminResult {
         /// None means no migration, not a migration whose exit has yet to start.
         progress: Option<LocalApiMigrationProgressDto>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_preflight_includes_exactly_256_mib() {
+        assert!(local_api_file_fits(268_435_456));
+        assert!(!local_api_file_fits(268_435_457));
+        assert!(!local_api_file_fits(u64::MAX));
+    }
+
+    #[test]
+    fn selector_requests_are_typed_and_redacted() {
+        let id = "ab".repeat(32);
+        let peer = serde_json::json!({"alias": "west"});
+        let selector = serde_json::json!({"proto": "tcp", "port_start": 80, "port_end": 80});
+        for request in [
+            serde_json::json!({"op":"virtual_network_acl_by","provider":peer}),
+            serde_json::json!({"op":"set_virtual_ip_rule_by","provider":null,
+                "peer":peer,"selector":selector,"effect":"deny"}),
+            serde_json::json!({"op":"set_subnet_rule_by","provider":{"key":id},
+                "route_id":"office","peer":peer,"selector":selector,"effect":null,"sub_prefix":null}),
+            serde_json::json!({"op":"withdraw_subnet_route_by","offer":{"bare":"office"},"provider":peer}),
+            serde_json::json!({"op":"approve_subnet_route_by","offer":{"exact":id},
+                "provider":peer,"route_id":null,"priority":5}),
+            serde_json::json!({"op":"subnet_routes"}),
+        ] {
+            let decoded: LocalApiRequest = serde_json::from_value(request.clone()).unwrap();
+            assert!(!format!("{decoded:?}").contains("west"));
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+        let routes = LocalApiResponse::SubnetRoutes { routes: vec![] };
+        assert_eq!(
+            serde_json::to_value(routes).unwrap(),
+            serde_json::json!({"status":"subnet_routes","routes":[]})
+        );
+    }
+
+    #[test]
+    fn selectors_preserve_ambiguity_provider_scope_and_exact_digests() {
+        use LocalApiErrorCode::{AmbiguousPeer, NotFound};
+        use SubnetOfferApproval::{Pending, Withdrawn};
+
+        let a = VerifyingKeyId::from_bytes([1; 32]);
+        let b = VerifyingKeyId::from_bytes([2; 32]);
+        let alias = LocalApiPeerSelector::Alias("west".into());
+        assert_eq!(LocalApiPeerSelector::Key(a).resolve([]), Ok(a));
+        assert_eq!(alias.resolve([]), Err(NotFound));
+        assert_eq!(alias.resolve([(a, "west")]), Ok(a));
+        assert_eq!(
+            alias.resolve([(a, "west"), (b, "west")]),
+            Err(AmbiguousPeer)
+        );
+        let first = DigestId::from_bytes([3; 32]);
+        let other = DigestId::from_bytes([4; 32]);
+        let logical = first.to_string();
+        let offers = [
+            (first, "branch", a, Pending),
+            (other, logical.as_str(), b, Pending),
+            (other, logical.as_str(), a, Withdrawn),
+        ];
+        let bare = LocalApiOfferSelector::Bare(logical.clone());
+        let exact = LocalApiOfferSelector::Exact(first);
+        assert_eq!(bare.resolve(None, offers), Err(AmbiguousPeer));
+        assert_eq!(bare.resolve(Some(a), offers), Ok(first));
+        assert_eq!(bare.resolve(Some(b), offers), Ok(other));
+        assert_eq!(exact.resolve(None, offers), Ok(first));
+        assert_eq!(exact.resolve(Some(b), offers), Err(NotFound));
+    }
 }

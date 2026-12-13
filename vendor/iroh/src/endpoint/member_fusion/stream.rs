@@ -18,17 +18,34 @@ pub(super) enum StreamKind {
     BusinessControl,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Admission {
+    Ordinary,
+    Maintenance,
+    Pairing,
+}
+
 impl StreamKind {
-    fn uses_control_reserve(self) -> bool {
-        self == Self::BusinessControl
+    pub(super) fn admission(self) -> Admission {
+        match self {
+            Self::BusinessControl => Admission::Pairing,
+            Self::Maintenance => Admission::Maintenance,
+            _ => Admission::Ordinary,
+        }
     }
 
-    pub(super) async fn open_bi(self, conn: &Connection) -> io::Result<(SendStream, RecvStream)> {
-        if self.uses_control_reserve() {
-            conn.open_bi().await.map_err(io::Error::other)
-        } else {
-            conn.open_member_bi().await.map_err(io::Error::other)
+    pub(super) async fn open_bi(
+        self,
+        conn: &Connection,
+        paired: bool,
+    ) -> io::Result<(SendStream, RecvStream)> {
+        match self.admission() {
+            Admission::Ordinary if self == Self::Business => conn.open_member_data(paired).await,
+            Admission::Ordinary => conn.open_member_bi().await,
+            Admission::Maintenance => conn.open_member_maintenance().await,
+            Admission::Pairing => conn.open_bi().await,
         }
+        .map_err(io::Error::other)
     }
 
     pub(super) async fn write_prefix(self, send: &mut SendStream, priority: i32) -> io::Result<()> {
@@ -188,6 +205,11 @@ impl MemberStream {
         self.kind == StreamKind::Relay
     }
 
+    /// Whether this stream carries maintenance without a business lease.
+    pub fn is_maintenance(&self) -> bool {
+        self.kind.admission() == Admission::Maintenance
+    }
+
     /// Whether this is the auxiliary control half of an application channel.
     pub fn is_business_control(&self) -> bool {
         self.kind == StreamKind::BusinessControl
@@ -228,17 +250,20 @@ pub struct MemberStreamLease {
 
 #[cfg(test)]
 mod tests {
-    use super::StreamKind;
+    use super::{Admission, StreamKind};
 
     #[test]
-    fn only_pairing_control_uses_the_reserve_on_the_application_open_path() {
-        for kind in [
-            StreamKind::Business,
-            StreamKind::Maintenance,
-            StreamKind::Relay,
+    fn wire_kinds_select_distinct_member_admission_lanes() {
+        for (kind, lane) in [
+            (StreamKind::Business, Admission::Ordinary),
+            (StreamKind::Relay, Admission::Ordinary),
+            (StreamKind::Maintenance, Admission::Maintenance),
+            (StreamKind::BusinessControl, Admission::Pairing),
         ] {
-            assert!(!kind.uses_control_reserve());
+            assert_eq!(
+                StreamKind::dispatched_kind(kind as u8).unwrap().admission(),
+                lane
+            );
         }
-        assert!(StreamKind::BusinessControl.uses_control_reserve());
     }
 }

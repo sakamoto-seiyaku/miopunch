@@ -44,6 +44,24 @@ mod secrets;
 pub use secrets::{read_recovery_card_file, verify_recovery_card};
 mod streams;
 pub use streams::archive;
+
+/// Incremental LocalAPI file verification over borrowed frame bodies. The
+/// CLI and server each hash their own bytes, never a peer-provided digest.
+#[derive(Default)]
+pub struct LocalApiFileDigest(sha2::Sha256);
+
+impl LocalApiFileDigest {
+    pub fn update(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> String {
+        use sha2::Digest;
+        hex::encode(self.0.finalize())
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use streams::sweep_file_staging;
 #[cfg(test)]
@@ -226,14 +244,16 @@ pub trait LocalApiHostHooks: Send + Sync {
     ) -> LocalApiHostFuture<'_>;
     fn files<'a>(&'a self, operation: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a>;
 
-    /// Start a transfer from a verified file in the service's private data
-    /// directory. Return the native task ID so LocalAPI can track completion.
-    fn send_cli_staged_file<'a>(
+    /// Stream a verified companion receipt into LocalAPI's bounded, write-only
+    /// destination. Drop the writer on completion. Only absence of this hook
+    /// permits the older path-based adapter, never a failed transfer.
+    fn stage_cli_receive_into<'a>(
         &'a self,
-        _target: NodeId,
-        _relative_name: &'a str,
-        _staged_path: &'a Path,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
+        _task_id: &'a str,
+        _receipt: &'a miocube_types::files::FileReceipt,
+        _dest: Box<dyn AsyncWrite + Unpin + Send>,
+        _cancel: CancellationToken,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), LocalApiError>> + Send + 'a>>> {
         None
     }
 
@@ -260,6 +280,7 @@ pub(crate) trait OperatorTransportPolicy: Send + Sync {
 /// Shared state for all connections to a single native host.
 #[derive(Clone)]
 pub struct LocalApiServer {
+    spool_budget: &'static crate::spool_file::SpoolBudget,
     data_dir: PathBuf,
     store: Arc<dyn NodeStore>,
     identity: Option<Arc<dyn OperatorIdentity>>,
@@ -518,6 +539,9 @@ impl LocalControl {
                     | Request::PeerPing { .. }
                     | Request::Netcheck
                     | Request::VirtualNetworkStatus
+                    | Request::SubnetRoutes
+                    | Request::SubnetConflicts { .. }
+                    | Request::VirtualNetworkAclBy { .. }
                     | Request::VirtualNetworkAcl { .. }
             )
         {
@@ -542,6 +566,9 @@ impl LocalControl {
             | Request::FilesList
             | Request::ExportRedactedLog { .. }
             | Request::VirtualNetworkStatus
+            | Request::SubnetRoutes
+            | Request::SubnetConflicts { .. }
+            | Request::VirtualNetworkAclBy { .. }
             | Request::VirtualNetworkAcl { .. } => ReadOnly,
 
             Request::Up
@@ -571,6 +598,9 @@ impl LocalControl {
             | Request::AcceptSubnetRoute { .. }
             | Request::AdvertiseSubnetRoute { .. }
             | Request::WithdrawSubnetRoute { .. }
+            | Request::WithdrawSubnetRouteBy { .. }
+            | Request::SetVirtualIpRuleBy { .. }
+            | Request::SetSubnetRuleBy { .. }
             // The dispatcher requires Admin if the provider is not this client.
             | Request::SetVirtualIpRule { .. }
             | Request::SetSubnetRule { .. } => Operator,
@@ -589,6 +619,7 @@ impl LocalControl {
             | Request::AdminAction { .. }
             | Request::SetVirtualNetworkPool { .. }
             | Request::ApproveSubnetRoute { .. }
+            | Request::ApproveSubnetRouteBy { .. }
             | Request::RevokeSubnetRoute { .. }
             | Request::Links {
                 throughput: true, ..
@@ -795,6 +826,7 @@ impl LocalApiServer {
         };
         Self {
             data_dir,
+            spool_budget: &crate::spool_file::SPOOL_BUDGET,
             store: Arc::new(ProfileStore),
             identity: None,
             host_mode,
@@ -897,10 +929,53 @@ impl LocalApiServer {
         }
     }
 
-    fn host_operator(&self) -> Option<String> {
-        self.identity
-            .as_ref()
-            .and_then(|identity| identity.live_operator(&self.data_dir))
+    async fn read_policy<T: Send + 'static>(
+        &self,
+        inspect: impl FnOnce(&dyn OperatorIdentity, &Path) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let identity = self.identity.clone()?;
+        let directory = self.data_dir.clone();
+        let permit = READERS.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            inspect(identity.as_ref(), &directory)
+        })
+        .await
+        .ok()?
+    }
+
+    async fn admission_snapshot(&self) -> (Option<String>, CancellationToken) {
+        let (operator, epoch) = {
+            let state = self.state.read().await;
+            (state.operator.clone(), state.operator_epoch.clone())
+        };
+        if self.host_mode == LocalApiHostMode::WindowsService {
+            let sid = self
+                .read_policy(|identity, dir| identity.live_operator(dir))
+                .await;
+            (sid, epoch)
+        } else {
+            (operator, epoch)
+        }
+    }
+
+    // The transport still owns OS identity and console checks. Validate an
+    // Operator against exactly the observation passed to its classifier.
+    async fn admission_tier(
+        &self,
+        context: &LocalApiConnectionContext,
+        operator: Option<&str>,
+    ) -> LocalApiAccessTier {
+        if self.host_mode != LocalApiHostMode::WindowsService {
+            return self.effective_tier(context).await;
+        }
+        if context.tier == Operator
+            && !operator.is_some_and(|sid| sid.eq_ignore_ascii_case(&context.caller_id))
+        {
+            return ReadOnly;
+        }
+        context.tier
     }
 
     async fn effective_tier(&self, context: &LocalApiConnectionContext) -> LocalApiAccessTier {
@@ -908,9 +983,12 @@ impl LocalApiServer {
             return context.tier;
         }
         if self.host_mode == LocalApiHostMode::WindowsService {
-            return if self.identity.as_ref().is_some_and(|identity| {
-                identity.is_current_operator(&self.data_dir, &context.caller_id)
-            }) {
+            let caller = context.caller_id.clone();
+            return if self
+                .read_policy(move |identity, dir| Some(identity.is_current_operator(dir, &caller)))
+                .await
+                == Some(true)
+            {
                 Operator
             } else {
                 ReadOnly
@@ -967,6 +1045,20 @@ impl LocalApiServer {
     }
 
     async fn status(&self, tier: LocalApiAccessTier) -> Response {
+        let host_operator = if self.host_mode == LocalApiHostMode::WindowsService {
+            self.read_policy(|identity, dir| identity.live_operator(dir))
+                .await
+        } else {
+            None
+        };
+        self.status_with_operator(tier, host_operator).await
+    }
+
+    async fn status_with_operator(
+        &self,
+        tier: LocalApiAccessTier,
+        host_operator: Option<String>,
+    ) -> Response {
         let state = self.state.read().await;
         let mut snapshot = LocalApiStatusDto {
             stage: Stage::Unconfigured,
@@ -978,7 +1070,7 @@ impl LocalApiServer {
             operator: if unix_diagnostics_only(self.host_mode, tier) {
                 None
             } else if self.host_mode == LocalApiHostMode::WindowsService {
-                self.host_operator()
+                host_operator
             } else {
                 state.operator.clone()
             },
@@ -1416,6 +1508,80 @@ impl LocalApiServer {
         Ok(Response::Ok)
     }
 
+    // A companion projection is a single authenticated read. Buffer each
+    // typed section until the generation fence passes, then write separate
+    // MCIP frames so a full inventory need not fit one aggregate frame.
+    #[cfg(target_os = "linux")]
+    async fn unix_sections(
+        &self,
+        tier: LocalApiAccessTier,
+        wait: bool,
+        previous: &mut Option<UnixCursor>,
+    ) -> ApiResult<Vec<Response>> {
+        let active = self.active().await.ok();
+        if wait && let (Some(active), Some(cursor)) = (&active, previous.as_ref()) {
+            let client = &active.client;
+            let runtime = client.runtime();
+            let mut changes = client.state_changes();
+            if cursor.generation.ptr_eq(&Arc::downgrade(&runtime))
+                && cursor.tier == tier
+                && changes.borrow_and_update().revision == cursor.revision
+            {
+                tokio::select! {
+                    _ = active.cancel.cancelled() => {}
+                    _ = changes.changed() => {}
+                    _ = runtime.files.tasks.changed_since(cursor.files), if tier != ReadOnly => {}
+                    // Links and forwarding counters have no change cursor.
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        }
+        let cursor = active.as_ref().map(|active| {
+            let runtime = active.client.runtime();
+            UnixCursor {
+                generation: Arc::downgrade(&runtime),
+                tier,
+                revision: active.client.state_changes().borrow().revision,
+                files: runtime.files.tasks.revision(),
+            }
+        });
+        let mut sections = Vec::new();
+        for request in [
+            Request::Status,
+            Request::Peers,
+            Request::VirtualNetworkStatus,
+            Request::FilesList,
+            Request::ForwardList,
+        ] {
+            if tier == ReadOnly && matches!(request, Request::FilesList | Request::ForwardList) {
+                continue;
+            }
+            let grant = self.control().authorize(tier, request)?;
+            let section = self.dispatch(grant, SEQUENTIAL_REQUEST_ID, None).await?;
+            let offline = matches!(&section, Response::Status { snapshot } if snapshot.stage != Stage::Running);
+            sections.push(section);
+            if offline {
+                *previous = None;
+                return Ok(sections);
+            }
+        }
+        let changed = || error(Code::Conflict, "the node changed during refresh");
+        let active = active.ok_or_else(changed)?;
+        let cursor = cursor.ok_or_else(changed)?;
+        let current = self.active().await.map_err(|_| changed())?;
+        if !Arc::ptr_eq(&active.client, &current.client)
+            || active.cancel.is_cancelled()
+            || !cursor
+                .generation
+                .ptr_eq(&Arc::downgrade(&active.client.runtime()))
+            || active.client.state_changes().borrow().revision != cursor.revision
+        {
+            return Err(changed());
+        }
+        *previous = Some(cursor);
+        Ok(sections)
+    }
+
     pub async fn handle_request(
         &self,
         context: &LocalApiConnectionContext,
@@ -1464,6 +1630,8 @@ impl LocalApiServer {
         };
         tokio::pin!(revoked);
         let mut reader = FrameReader::new();
+        #[cfg(target_os = "linux")]
+        let mut cursor = None;
         loop {
             let (kind, payload) = tokio::select! {
                 biased;
@@ -1477,17 +1645,37 @@ impl LocalApiServer {
             if kind != FrameKind::ControlJson {
                 return Err(protocol("expected a LocalAPI control request"));
             }
-            let (context, operator_epoch) = {
-                let state = self.state.read().await;
-                let context = authenticate(&stream, state.operator.as_deref())?;
-                (context, state.operator_epoch.clone())
-            };
+            let (operator, operator_epoch) = self.admission_snapshot().await;
+            let context = authenticate(&stream, operator.as_deref())?;
+            let tier = self.admission_tier(&context, operator.as_deref()).await;
+            let decoded = decode_envelope(&payload);
+            #[cfg(target_os = "linux")]
+            if decoded.is_err()
+                && self.host_mode == LocalApiHostMode::UnixDaemon
+                && let Ok(UnixRead::UnixSnapshot { wait_for_change }) =
+                    serde_json::from_slice(&payload)
+            {
+                drop(payload);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = &mut revoked => return Ok(()),
+                    _ = operator_epoch.cancelled() => return Ok(()),
+                    result = async {
+                        let sections = self.unix_sections(tier, wait_for_change, &mut cursor).await;
+                        for response in sections.unwrap_or_else(|err| vec![err.into()]) {
+                            respond(&mut stream, SEQUENTIAL_REQUEST_ID, response).await?;
+                        }
+                        Ok::<_, IpcError>(())
+                    } => result?,
+                }
+                continue;
+            }
             let LocalApiEnvelope {
                 request_id,
                 request,
-            } = decode_envelope(&payload)?;
+            } = decoded?;
             drop(payload);
-            let tier = self.effective_tier(&context).await;
             if tier == Operator && operator_epoch.is_cancelled() {
                 respond(
                     &mut stream,
@@ -1572,7 +1760,16 @@ impl LocalApiServer {
                 continue;
             }
 
-            let result = if matches!(
+            let result = if matches!(grant.request, Request::Status)
+                && self.host_mode == LocalApiHostMode::WindowsService
+            {
+                // Report the same policy that classified this pipe request.
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    status = self.status_with_operator(tier, operator) => Ok(status),
+                }
+            } else if matches!(
                 grant.request,
                 Request::PeerPing { .. }
                     | Request::Links {
@@ -1753,6 +1950,16 @@ async fn generation_work(active: Active) {
 }
 
 async fn sync_member_services(Active { client, cancel }: Active) {
+    use std::collections::{BTreeMap, BTreeSet};
+    use tokio::time::Instant;
+
+    // Notifications invalidate *all* prior successes. Failed or timed out
+    // contacts stay on the short retry interval without driving healthy peers.
+    const RETRY: Duration = Duration::from_secs(4);
+    const RECONCILE: Duration = Duration::from_secs(30);
+    let mut due = BTreeMap::new();
+    let mut changes = client.state_changes();
+    let mut expiry = None;
     loop {
         let status = tokio::select! {
             biased;
@@ -1763,62 +1970,95 @@ async fn sync_member_services(Active { client, cancel }: Active) {
             return;
         }
 
-        let notify = client.runtime().service_sync_notify();
+        let runtime = client.runtime();
+        let notify = runtime.service_sync_notify();
+        let mut wake = Instant::now() + RETRY;
         if status.member_ready() {
-            let runtime = client.runtime();
             let prepare = async {
                 if runtime.files.has_external_backend()
                     && let Err(error) = runtime.policy.refresh_external_file_receiver().await
                 {
                     tracing::warn!(%error, "could not publish live Files availability");
                 }
-                client.member_contact_peers().await
+                let peers = client.member_contact_peers().await;
+                let node = runtime.node.lock().await;
+                let services = runtime.services.lock().await;
+                let now = crate::service_policy::now();
+                let next = services
+                    .access_shared(&node)
+                    .ok()
+                    .and_then(|access| access.ledger.next_guest_expiry(now));
+                (peers, now, next)
             };
-            let peers = tokio::select! {
+            let (mut peers, now, next) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                peers = prepare => peers,
+                result = prepare => result,
             };
+            if expiry != next {
+                due.clear();
+                expiry = next;
+            }
+            if let Some(deadline) = next {
+                wake = wake.min(Instant::now() + Duration::from_secs((deadline - now).min(4)));
+            }
+            let admitted: BTreeSet<_> = peers.iter().copied().collect();
+            due.retain(|peer, _| admitted.contains(peer));
+            let start = Instant::now();
+            peers.retain(|peer| due.get(peer).is_none_or(|deadline| *deadline <= start));
             let mut exchanges = JoinSet::new();
-            tokio::select! {
+            let results = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    exchanges.shutdown().await;
-                    return;
-                }
-                // A new local alias/ACL or attachment supersedes the snapshots
-                // in flight. Don't wait for a stalled exchange to pick it up.
-                _ = notify.notified() => {
-                    exchanges.shutdown().await;
-                    continue;
-                }
-                () = sync_member_peers(&mut exchanges, peers, move |peer| {
+                _ = cancel.cancelled() => return,
+                _ = notify.notified() => None,
+                _ = changes.changed() => None,
+                result = sync_member_peers(&mut exchanges, peers, move |peer| {
                     let runtime = Arc::clone(&runtime);
                     async move {
-                        let _ = runtime
+                        runtime
                             .sync_full_services(iroh::EndpointAddr::new(peer), ContactClass::Background)
-                            .await;
+                            .await
+                            .is_ok()
                     }
-                }) => {}
+                }) => Some(result),
+            };
+            let Some(results) = results else {
+                exchanges.shutdown().await;
+                due.clear();
+                continue;
+            };
+            for (peer, completed, success) in results {
+                due.insert(peer, completed + if success { RECONCILE } else { RETRY });
             }
+            if let Some(earliest) = due.values().min() {
+                wake = wake.min(*earliest);
+            }
+        } else {
+            due.clear();
         }
 
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            _ = notify.notified() => due.clear(),
+            _ = changes.changed() => due.clear(),
+            _ = tokio::time::sleep_until(wake) => {}
         }
     }
 }
 
+type SyncResult<P> = (P, tokio::time::Instant, bool);
+
 async fn sync_member_peers<P, F>(
-    exchanges: &mut JoinSet<()>,
+    exchanges: &mut JoinSet<SyncResult<P>>,
     peers: Vec<P>,
     mut sync_peer: impl FnMut(P) -> F,
-) where
-    F: Future<Output = ()> + Send + 'static,
+) -> Vec<SyncResult<P>>
+where
+    P: Copy + Send + 'static,
+    F: Future<Output = bool> + Send + 'static,
 {
+    let mut results = Vec::with_capacity(peers.len());
     let mut peers = peers.into_iter();
     loop {
         while exchanges.len() < MEMBER_SYNC_CONCURRENCY {
@@ -1827,13 +2067,17 @@ async fn sync_member_peers<P, F>(
             };
             let exchange = tokio::time::timeout(MEMBER_SYNC_PEER_TIMEOUT, sync_peer(peer));
             exchanges.spawn(async move {
-                let _ = exchange.await;
+                let success = exchange.await.unwrap_or(false);
+                (peer, tokio::time::Instant::now(), success)
             });
         }
         let Some(result) = exchanges.join_next().await else {
-            break;
+            return results;
         };
-        result.expect("member service sync task failed");
+        // A failed worker leaves its peer due for the next sweep.
+        if let Ok(result) = result {
+            results.push(result);
+        }
     }
 }
 
@@ -1858,6 +2102,7 @@ async fn member_sync_runs_later_peers_while_one_peer_is_stalled() {
                     } else {
                         healthy.acquire().await.unwrap().forget();
                     }
+                    true
                 }
             })
             .await;
@@ -1995,6 +2240,23 @@ async fn send_event<S: AsyncWrite + Unpin>(
     .await
 }
 
+#[cfg(target_os = "linux")]
+struct UnixCursor {
+    generation: std::sync::Weak<crate::native_client::NativeClientRuntime>,
+    tier: LocalApiAccessTier,
+    revision: u64,
+    files: u64,
+}
+
+// Same-version UDS companion only. This distinct, strict read has no
+// user-supplied commands, identities or privilege fields.
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum UnixRead {
+    UnixSnapshot { wait_for_change: bool },
+}
+
 const SEQUENTIAL_REQUEST_ID: u64 = 1;
 
 /// Exchanges one control request and its response on an already-connected
@@ -2014,7 +2276,7 @@ pub async fn connect_and_call<S: AsyncRead + AsyncWrite + Unpin>(
     read_response(stream).await
 }
 
-async fn read_response(
+pub(crate) async fn read_response(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<LocalApiResponse, IpcError> {
     let mut reader = FrameReader::new();

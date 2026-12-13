@@ -192,7 +192,12 @@ impl Drop for RoundTrace {
 pub(super) struct Planner {
     analyzer: [Mutex<Analyzer>; 2],
     slot: Arc<Slot>,
-    slots: Mutex<std::collections::HashMap<crate::socket::binding_scope::BindingScope, Arc<Slot>>>,
+    slots: Mutex<
+        std::collections::HashMap<
+            crate::socket::binding_scope::BindingScope,
+            std::sync::Weak<Slot>,
+        >,
+    >,
     #[cfg(feature = "miocube-test-hooks")]
     reservation_barrier: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<AtomicBool>)>>,
     #[cfg(feature = "miocube-test-hooks")]
@@ -219,24 +224,28 @@ impl Planner {
     }
 
     pub(super) fn business_changed(&self, active: bool) {
-        let slots = self.slots.lock().expect("UDP interface slots");
+        let mut slots = self.slots.lock().expect("UDP interface slots");
         let business = self.slot.business_changed(active);
-        for slot in slots.values() {
+        slots.retain(|_, slot| {
+            let Some(slot) = slot.upgrade() else {
+                return false;
+            };
             slot.set_business(business);
-        }
+            true
+        });
     }
 
     fn slot_for(&self, exit: crate::socket::binding_scope::BindingScope) -> Arc<Slot> {
-        self.slots
-            .lock()
-            .expect("UDP interface slots")
-            .entry(exit)
-            .or_insert_with(|| {
-                let slot = Arc::new(Slot::default());
-                slot.set_business(self.slot.business_count());
-                slot
-            })
-            .clone()
+        let mut slots = self.slots.lock().expect("UDP interface slots");
+        if let Some(slot) = slots.get(&exit).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        // Reservations own the strong reference; never replace a live slot.
+        slots.retain(|_, slot| slot.strong_count() != 0);
+        let slot = Arc::new(Slot::default());
+        slot.set_business(self.slot.business_count());
+        slots.insert(exit, Arc::downgrade(&slot));
+        slot
     }
 
     #[cfg(feature = "miocube-test-hooks")]
@@ -598,6 +607,8 @@ impl FamilyPlanning {
                     StreamKind::UdpImprovement,
                 )
             };
+            let cooldown = self.cooldown();
+            let due = due.map(|at| cooldown.as_ref().map_or(at, |(_, until)| at.max(*until)));
             if let Some(due) = due.filter(|due| *due <= Instant::now())
                 && due < deadline
                 && deadline > Instant::now()
@@ -632,6 +643,11 @@ impl FamilyPlanning {
             }
             tokio::select! {
                 _ = self.endpoint.inner.wait_network_generation_change(&generation), if standby => {},
+                _ = async {
+                    if let Some((generation, _)) = &cooldown {
+                        self.endpoint.inner.wait_for_binding_loss(generation).await;
+                    }
+                }, if cooldown.is_some() => {},
                 _ = active.changed() => {},
                 _ = needed.changed() => {},
                 _ = permitted.changed() => {},
@@ -652,6 +668,17 @@ impl FamilyPlanning {
             && self.check_scope(&plan.scope).is_ok()
             && plan.evidence.check().is_ok())
         .then_some(plan)
+    }
+
+    fn cooldown(&self) -> Option<(ObservationValidity, Instant)> {
+        let (generation, started) = self.last_work.lock().expect("peer UDP pacing").clone()?;
+        let until = cooldown_deadline(
+            started,
+            self.config.round_interval,
+            generation.is_current(),
+            Instant::now(),
+        )?;
+        Some((generation, until))
     }
 
     fn scope(&self) -> io::Result<LearningScope> {
@@ -716,12 +743,7 @@ impl FamilyPlanning {
         if scope.authorization != self.scope()? {
             return Err(denied("member scope changed during UDP coordination"));
         }
-        if scope
-            .sources
-            .qad
-            .relays::<Vec<_>>()
-            .iter()
-            .any(|relay| !self.allows(&relay.url))
+        if scope.sources.qad_urls.iter().any(|url| !self.allows(url))
             || scope.sources.stun.iter().any(|url| !self.allows(url))
         {
             return Err(denied("UDP observation permission changed"));
@@ -735,13 +757,18 @@ impl FamilyPlanning {
         scope: &RoundScope,
         work: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        let scope_changed = async {
-            loop {
-                self.check_scope(scope)?;
-                time::sleep(Duration::from_millis(10)).await;
-            }
-        };
+        let mut revision = self
+            .endpoint
+            .inner
+            .static_config
+            .admission
+            .as_ref()
+            .and_then(|policy| policy.member_udp_revision(&self.connection));
+        self.check_scope(scope)?;
+        let scope_changed =
+            async { wait_for_revocation(revision.as_mut(), || self.check_scope(scope)).await };
         tokio::select! { biased;
+            _ = self.endpoint.inner.wait_for_binding_loss(&scope.generation) => Err(io::ErrorKind::Interrupted.into()),
             _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
             result = scope_changed => result,
             result = work => {
@@ -768,27 +795,27 @@ impl FamilyPlanning {
         exchange: Option<ControlExchange>,
     ) -> io::Result<MemberUdpPlan> {
         let deadline = deadline.min(Instant::now() + self.config.round_timeout);
+        let traverse = kind != StreamKind::UdpPlan;
+        let check_pacing = || {
+            if traverse && self.cooldown().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "member UDP round cooling down",
+                ));
+            }
+            Ok(())
+        };
         let scope = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
             _ = time::sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
-            scope = async { self.round_scope(self.scope()?, deadline).await } => scope?,
+            scope = async {
+                let authorization = self.scope()?;
+                check_pacing()?;
+                self.round_scope(authorization, deadline).await
+            } => scope?,
         };
-        let traverse = kind != StreamKind::UdpPlan;
-        if traverse
-            && self
-                .last_work
-                .lock()
-                .expect("peer UDP pacing")
-                .as_ref()
-                .is_some_and(|(generation, started)| {
-                    generation.is_current() && started.elapsed() < self.config.round_interval
-                })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "member UDP round cooling down",
-            ));
-        }
+        check_pacing()?;
+        self.check_scope(&scope)?;
 
         let priority = if kind == StreamKind::UdpMaintenance {
             Priority::Maintenance
@@ -819,6 +846,7 @@ impl FamilyPlanning {
             priority,
             deadline,
         )?;
+        check_pacing()?;
         let mut trace = RoundTrace::new(&self.connection, "initiator", kind);
         let mut exchange = exchange;
         let work = async {
@@ -958,12 +986,18 @@ impl FamilyPlanning {
                     _ => {}
                 }
             }
-            let scope = self.round_scope(scope, deadline).await?;
-            if kind.automatically_improves_path()
-                && (!self.can_maintain() || !*self.path_work.needed[self.index()].borrow())
-            {
+            let needed = || {
+                !kind.automatically_improves_path()
+                    || (self.can_maintain() && *self.path_work.needed[self.index()].borrow())
+            };
+            if !needed() {
                 return Err(busy());
             }
+            let scope = self.round_scope(scope, deadline).await?;
+            if !needed() {
+                return Err(busy());
+            }
+            self.check_scope(&scope)?;
             let fusion = self
                 .endpoint
                 .inner
@@ -1272,7 +1306,11 @@ impl FamilyPlanning {
         if limit == 0 || self.config.peer_datagrams == 0 {
             return Err(busy());
         }
-        Ok(Sources { qad, stun })
+        Ok(Sources {
+            qad_urls: qad.urls(),
+            qad,
+            stun,
+        })
     }
 
     async fn observe(
@@ -1358,6 +1396,82 @@ impl Drop for RunningPath<'_> {
     }
 }
 
+fn cooldown_deadline(
+    started: Instant,
+    interval: Duration,
+    current: bool,
+    now: Instant,
+) -> Option<Instant> {
+    let deadline = started.checked_add(interval)?;
+    (current && now < deadline).then_some(deadline)
+}
+
+async fn wait_for_revocation<T>(
+    revision: Option<&mut watch::Receiver<u64>>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<T> {
+    if let Some(revision) = revision {
+        // A closed channel is also loss of authorization evidence.
+        let _ = revision.changed().await;
+        return Err(denied("UDP authorization revision changed"));
+    }
+    loop {
+        time::sleep(Duration::from_millis(10)).await;
+        check()?;
+    }
+}
+
+#[tokio::test]
+async fn revision_and_closed_authority_cancel_without_polling() {
+    let (tx, mut rx) = watch::channel(0);
+    tx.send_replace(1);
+    assert!(
+        wait_for_revocation::<()>(Some(&mut rx), || panic!("unexpected poll"))
+            .await
+            .is_err()
+    );
+    drop(tx);
+    assert!(
+        wait_for_revocation::<()>(Some(&mut rx), || panic!("unexpected poll"))
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn cooldown_expires_at_the_work_deadline_or_binding_loss() {
+    let start = Instant::now();
+    let interval = Duration::from_secs(30);
+    assert_eq!(
+        cooldown_deadline(start, interval, true, start),
+        Some(start + interval)
+    );
+    assert_eq!(cooldown_deadline(start, interval, false, start), None);
+    assert_eq!(
+        cooldown_deadline(start, interval, true, start + interval),
+        None
+    );
+}
+
+#[test]
+fn live_interface_slot_survives_pruning() {
+    let planner = Planner::default();
+    let state = netwatch::interfaces::State::fake();
+    let scope = crate::socket::binding_scope::BindingScope::for_binding(
+        "192.168.0.189:2345".parse().unwrap(),
+        false,
+        &state,
+    )
+    .unwrap();
+    let slot = planner.slot_for(scope.clone());
+    planner.business_changed(true);
+    assert_eq!(slot.business_count(), 1);
+    assert!(Arc::ptr_eq(&slot, &planner.slot_for(scope)));
+    drop(slot);
+    planner.business_changed(false);
+    assert!(planner.slots.lock().unwrap().is_empty());
+}
+
 fn ordered(result: io::Result<UdpMappingSequence>) -> io::Result<Option<UdpMappingSequence>> {
     match result {
         Ok(sequence) => Ok(Some(sequence)),
@@ -1383,6 +1497,7 @@ struct RoundScope {
 
 #[derive(Debug, Clone)]
 struct Sources {
+    qad_urls: Vec<RelayUrl>,
     qad: RelayMap,
     stun: Vec<RelayUrl>,
 }

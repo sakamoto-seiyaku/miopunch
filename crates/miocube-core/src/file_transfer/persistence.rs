@@ -45,7 +45,7 @@ pub trait ReceiptJournal {
     fn diagnostic(&self, id: &str, operation: &'static str, error: FileError);
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiveCheckpoint {
     pub identity: Identity,
     pub offset: u64,

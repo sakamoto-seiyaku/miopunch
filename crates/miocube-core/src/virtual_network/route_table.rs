@@ -6,12 +6,16 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+use iroh_base::EndpointId;
 pub use miocube_types::virtual_network::SubnetRouteBlockReason as RouteBlockReason;
 use miocube_types::virtual_network::SubnetRoutePreflightDto;
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use super::ip_pool::{Ipv4Cidr, Ipv6Cidr, VirtualNetworkPool, decode_via6, via6_prefix_for_site};
+use super::ip_pool::{
+    Ipv4Cidr, Ipv6Cidr, PeerVirtualIpAssignment, VirtualNetworkPool, decode_via6,
+    via6_prefix_for_site,
+};
 use crate::service_policy::ServiceLedger;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -143,10 +147,115 @@ fn record_physical_overlaps(
     }
 }
 
+/// Build once per policy projection from resolved (collision-suppressed)
+/// assignments. Offer positions refer only to that same ordered snapshot.
+pub struct DestinationIndex {
+    peers: BTreeMap<IpAddr, VerifyingKey>,
+    endpoints: BTreeMap<VerifyingKey, EndpointId>,
+    offers: BTreeMap<Hash, usize>,
+}
+
+impl DestinationIndex {
+    pub fn new(
+        assignments: &BTreeMap<VerifyingKey, PeerVirtualIpAssignment>,
+        offers: &[SubnetOfferRecord],
+    ) -> Self {
+        let mut peers = BTreeMap::new();
+        let mut endpoints = BTreeMap::new();
+        for (&peer, vip) in assignments {
+            if let Some(ip) = vip.ipv4 {
+                peers.insert(IpAddr::V4(ip), peer);
+            }
+            if let Some(ip) = vip.ipv6 {
+                peers.insert(IpAddr::V6(ip), peer);
+            }
+            if let Ok(id) = EndpointId::from_bytes(peer.as_bytes()) {
+                endpoints.insert(peer, id);
+            }
+        }
+        let offers = offers
+            .iter()
+            .enumerate()
+            .map(|(i, offer)| (offer.offer_id, i))
+            .collect();
+        Self {
+            peers,
+            endpoints,
+            offers,
+        }
+    }
+
+    pub fn peer(&self, ip: IpAddr) -> Option<VerifyingKey> {
+        self.peers.get(&ip).copied()
+    }
+
+    pub fn endpoint(&self, peer: VerifyingKey) -> Option<EndpointId> {
+        self.endpoints.get(&peer).copied()
+    }
+
+    pub fn offer_position(&self, id: Hash) -> Option<usize> {
+        self.offers.get(&id).copied()
+    }
+}
+
+// CIDRs are either disjoint or nested. Drop contained physical networks
+// after sorting, so a predecessor lookup answers point queries exactly.
+fn disjoint_ranges(mut ranges: Vec<(u128, u128)>) -> BTreeMap<u128, u128> {
+    ranges.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+    let mut result = BTreeMap::new();
+    for (start, end) in ranges {
+        if result
+            .last_key_value()
+            .is_none_or(|(_, &last)| last < start)
+        {
+            result.insert(start, end);
+        }
+    }
+    result
+}
+
+fn last_v4(prefix: Ipv4Cidr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(prefix.addr()) | (prefix.host_count() - 1) as u32)
+}
+
+const INLINE_CONFLICTS: usize = 8;
+
+#[derive(Default)]
+struct Consents {
+    by_prefix: BTreeMap<Ipv4Cidr, Vec<String>>,
+    ids: BTreeSet<String>,
+}
+
+impl Consents {
+    fn overlaps(&self, prefix: Ipv4Cidr) -> impl Iterator<Item = &Vec<String>> {
+        let ancestors = (0..prefix.prefix_len()).filter_map(move |len| {
+            self.by_prefix
+                .get(&Ipv4Cidr::new(prefix.addr(), len).unwrap())
+        });
+        let end = Ipv4Cidr::new(last_v4(prefix), 32).unwrap();
+        ancestors.chain(self.by_prefix.range(prefix..=end).map(|(_, ids)| ids))
+    }
+}
+
+/// A byte-bounded JSON array of visible logical IDs. Continue after the
+/// last returned ID on the same topology revision.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ConflictPage {
+    pub ids: Vec<String>,
+    pub more: bool,
+}
+
 pub struct SubnetRoutingTable {
     pool: VirtualNetworkPool,
     routes: BTreeMap<String, LogicalSubnetRoute>,
     ready_offers: BTreeSet<Hash>,
+    installed_v4: BTreeMap<Ipv4Addr, String>,
+    installed_sites: BTreeMap<u32, String>,
+    physical_v4: BTreeMap<u128, u128>,
+    physical_v6: BTreeMap<u128, u128>,
+    accepted_bare: BTreeSet<String>,
+    counts: BTreeMap<String, (usize, usize)>,
+    revision: u64,
 }
 
 impl SubnetRoutingTable {
@@ -211,7 +320,7 @@ impl SubnetRoutingTable {
             }
         }
         let mut sites: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-        let mut accepted_bare = Vec::new();
+        let mut accepted_bare = Consents::default();
         for route in routes.values() {
             sites
                 .entry(route.site_id)
@@ -221,10 +330,17 @@ impl SubnetRoutingTable {
                 .get(&route.route_id)
                 .is_some_and(|choice| !choice.via6 && choice.accepts(route.prefix, route.site_id))
             {
-                accepted_bare.push((route.route_id.clone(), route.prefix));
+                accepted_bare
+                    .by_prefix
+                    .entry(route.prefix)
+                    .or_default()
+                    .push(route.route_id.clone());
+                accepted_bare.ids.insert(route.route_id.clone());
             }
         }
-        let mut installed_v4 = Vec::new();
+        let mut installed_v4 = BTreeMap::<Ipv4Addr, Ipv4Cidr>::new();
+        let mut counts = BTreeMap::new();
+        let mut prefix_counts = BTreeMap::new();
         // BTreeMap order is the deterministic tie-breaker for actual installation.
         for route in routes.values_mut() {
             route
@@ -234,11 +350,15 @@ impl SubnetRoutingTable {
             let via6 = &mut route.via6_preflight;
             let site_routes = &sites[&route.site_id];
             if site_routes.len() > 1 {
-                let others: Vec<_> = site_routes
-                    .iter()
-                    .filter(|id| **id != route.route_id)
-                    .cloned()
-                    .collect();
+                let others: Vec<_> = if site_routes.len() - 1 <= INLINE_CONFLICTS {
+                    site_routes
+                        .iter()
+                        .filter(|id| **id != route.route_id)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 bare.block(RouteBlockReason::SiteIdCollision, others.clone());
                 via6.block(RouteBlockReason::SiteIdCollision, others);
             }
@@ -256,12 +376,28 @@ impl SubnetRoutingTable {
                 .iter()
                 .filter(|net| net.overlaps(&route.prefix));
             record_physical_overlaps(bare, local_v4);
-            let others: Vec<_> = accepted_bare
-                .iter()
-                .filter(|(id, net)| id != &route.route_id && net.overlaps(&route.prefix))
-                .map(|(id, _)| id.clone())
-                .collect();
-            if !others.is_empty() {
+            let total = *prefix_counts.entry(route.prefix).or_insert_with(|| {
+                accepted_bare
+                    .overlaps(route.prefix)
+                    .map(Vec::len)
+                    .sum::<usize>()
+            });
+            let conflicts = total - usize::from(accepted_bare.ids.contains(&route.route_id));
+            counts.insert(route.route_id.clone(), (conflicts, site_routes.len() - 1));
+            if conflicts != 0 {
+                // A compact blocker still blocks. Do not present a partial list
+                // as complete; large groups use conflict_count/conflict_page.
+                let mut others = Vec::new();
+                if conflicts <= INLINE_CONFLICTS {
+                    others.extend(
+                        accepted_bare
+                            .overlaps(route.prefix)
+                            .flatten()
+                            .filter(|id| **id != route.route_id)
+                            .cloned(),
+                    );
+                    others.sort_unstable();
+                }
                 bare.block(RouteBlockReason::RemoteOverlap, others);
             }
             if let Some(prefix) = route.candidate_via6_prefix {
@@ -293,8 +429,9 @@ impl SubnetRoutingTable {
             if let Some(blocker) = candidate.blockers().iter().find(|blocker| {
                 blocker.reason != RouteBlockReason::RemoteOverlap
                     || installed_v4
-                        .iter()
-                        .any(|net: &Ipv4Cidr| net.overlaps(&route.prefix))
+                        .range(..=last_v4(route.prefix))
+                        .next_back()
+                        .is_some_and(|(_, net)| net.overlaps(&route.prefix))
             }) {
                 route.status = RouteStatus::Blocked(blocker.reason);
             } else {
@@ -302,15 +439,138 @@ impl SubnetRoutingTable {
                 if choice.via6 {
                     route.via6_prefix = route.candidate_via6_prefix;
                 } else {
-                    installed_v4.push(route.prefix);
+                    installed_v4.insert(route.prefix.addr(), route.prefix);
                 }
             }
         }
+        let mut installed_v4 = BTreeMap::new();
+        let mut installed_sites = BTreeMap::new();
+        for route in routes.values().filter(|route| route.is_install_candidate()) {
+            match route.mode {
+                RouteMode::BareIpv4 => {
+                    installed_v4.insert(route.prefix.addr(), route.route_id.clone());
+                }
+                RouteMode::Via6 => {
+                    installed_sites.insert(route.site_id, route.route_id.clone());
+                }
+            }
+        }
+        let physical_v4 = disjoint_ranges(
+            local_physical_subnets
+                .ipv4
+                .iter()
+                .map(|&net| {
+                    (
+                        u128::from(u32::from(net.addr())),
+                        u128::from(u32::from(last_v4(net))),
+                    )
+                })
+                .collect(),
+        );
+        let physical_v6 = disjoint_ranges(
+            local_physical_subnets
+                .ipv6
+                .iter()
+                .map(|net| {
+                    let start = u128::from(net.addr());
+                    let mask = u128::MAX
+                        .checked_shr(u32::from(net.prefix_len()))
+                        .unwrap_or(0);
+                    (start, start | mask)
+                })
+                .collect(),
+        );
         Self {
             pool: *active_pool,
             routes,
             ready_offers: ready_offers.clone(),
+            installed_v4,
+            installed_sites,
+            physical_v4,
+            physical_v6,
+            accepted_bare: accepted_bare.ids,
+            counts,
+            revision: rand::random(),
         }
+    }
+
+    /// Availability changes do not invalidate structural bindings or pages.
+    pub fn set_offer_ready(&mut self, offer: Hash, ready: bool) {
+        if ready {
+            self.ready_offers.insert(offer);
+        } else {
+            self.ready_offers.remove(&offer);
+        }
+    }
+
+    pub fn overlaps_vip(&self, vip: IpAddr) -> bool {
+        let (ranges, addr) = match vip {
+            IpAddr::V4(ip) => (&self.physical_v4, u128::from(u32::from(ip))),
+            IpAddr::V6(ip) => (&self.physical_v6, u128::from(ip)),
+        };
+        ranges
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(_, &last)| addr <= last)
+    }
+
+    pub fn topology_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// For callers authorized to see the whole topology. ID lists larger
+    /// than eight are omitted from overview blockers, never from the index.
+    pub fn conflict_count(&self, route_id: &str, reason: RouteBlockReason) -> Option<usize> {
+        let &(overlaps, collisions) = self.counts.get(route_id)?;
+        match reason {
+            RouteBlockReason::RemoteOverlap => Some(overlaps),
+            RouteBlockReason::SiteIdCollision => Some(collisions),
+            _ => None,
+        }
+    }
+
+    /// Budget covers the JSON array including punctuation, capped at 64 KiB.
+    /// None means stale, unauthorized, unsupported, or unable to fit one ID.
+    pub fn conflict_page(
+        &self,
+        revision: u64,
+        route_id: &str,
+        reason: RouteBlockReason,
+        after: Option<&str>,
+        budget: usize,
+        visible: impl Fn(&str) -> bool,
+    ) -> Option<ConflictPage> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if revision != self.revision || !visible(route_id) {
+            return None;
+        }
+        self.conflict_count(route_id, reason)?;
+        let route = self.route(route_id)?;
+        let mut remaining = budget.min(65536).checked_sub(2)?;
+        let mut ids = Vec::new();
+        let start = after.map_or(Unbounded, Excluded);
+        for (id, other) in self.routes.range::<str, _>((start, Unbounded)) {
+            if id == route_id || !visible(id) {
+                continue;
+            }
+            let conflict = match reason {
+                RouteBlockReason::RemoteOverlap => {
+                    self.accepted_bare.contains(id) && route.prefix.overlaps(&other.prefix)
+                }
+                RouteBlockReason::SiteIdCollision => route.site_id == other.site_id,
+                _ => unreachable!(),
+            };
+            if conflict {
+                // Signed route IDs are restricted to unescaped ASCII.
+                let cost = id.len() + 2 + usize::from(!ids.is_empty());
+                if cost > remaining {
+                    return (!ids.is_empty()).then_some(ConflictPage { ids, more: true });
+                }
+                remaining -= cost;
+                ids.push(id.clone());
+            }
+        }
+        Some(ConflictPage { ids, more: false })
     }
 
     pub fn routes(&self) -> impl Iterator<Item = &LogicalSubnetRoute> {
@@ -351,15 +611,10 @@ impl SubnetRoutingTable {
         self.select_provider_for_new_flow(route_id, &self.ready_offers)
     }
 
-    /// On any route, policy or liveness change, drop state for invalid bindings.
-    /// This check never picks a replacement provider for an existing flow.
-    pub fn binding_is_live(
-        &self,
-        binding: &ProviderBinding,
-        ready_offers: &BTreeSet<Hash>,
-    ) -> bool {
+    /// Structural validity is independent of the current handle exchange.
+    /// Only new flows may select a different provider.
+    pub fn binding_is_valid(&self, binding: &ProviderBinding) -> bool {
         self.pool == binding.pool
-            && ready_offers.contains(&binding.offer_id)
             && self.installed(&binding.route_id).is_some_and(|route| {
                 (route.site_id, route.prefix, route.mode)
                     == (binding.site_id, binding.prefix, binding.mode)
@@ -372,14 +627,9 @@ impl SubnetRoutingTable {
 
     /// Returns one route, so the caller cannot retry a broader prefix on deny.
     pub fn lookup_ipv4_destination(&self, dst: Ipv4Addr) -> Option<&LogicalSubnetRoute> {
-        self.routes
-            .values()
-            .filter(|route| {
-                route.status == RouteStatus::Installed
-                    && route.mode == RouteMode::BareIpv4
-                    && route.prefix.contains_ip(dst)
-            })
-            .max_by_key(|route| route.prefix.prefix_len())
+        // Installed bare prefixes are pairwise disjoint by reconciliation.
+        let (_, id) = self.installed_v4.range(..=dst).next_back()?;
+        self.route(id)
             .filter(|route| route.prefix.contains_unicast_host(dst))
     }
 
@@ -389,12 +639,10 @@ impl SubnetRoutingTable {
         dst: Ipv6Addr,
     ) -> Option<(&LogicalSubnetRoute, Ipv4Addr)> {
         let (site, ipv4) = decode_via6(&self.pool, dst)?;
-        let route = self.routes.values().find(|route| {
-            route.status == RouteStatus::Installed
-                && route.mode == RouteMode::Via6
-                && route.site_id == site
-                && route.prefix.contains_unicast_host(ipv4)
-        })?;
+        let route = self.route(self.installed_sites.get(&site)?)?;
+        if !route.prefix.contains_unicast_host(ipv4) {
+            return None;
+        }
         Some((route, ipv4))
     }
 }
@@ -446,6 +694,124 @@ mod tests {
             via6,
             accepted_prefix: Some(offer.prefix),
             accepted_site_id: Some(offer.approval.as_ref().unwrap().site_id),
+        }
+    }
+
+    #[test]
+    fn dense_conflicts_are_counted_once_and_paged_in_stable_visible_order() {
+        let template = offer("route", "10.1.0.0/16", 1, 0);
+        let mut choices = BTreeMap::new();
+        let mut offers = Vec::new();
+        for n in 1..=360 {
+            let mut item = template.clone();
+            let id = format!("{n:064}");
+            item.offer_id = Hash::digest(id.as_bytes());
+            let approval = item.approval.as_mut().unwrap();
+            approval.site_id = n;
+            approval.route_id = id.clone();
+            choices.insert(id, accepted(&item, false));
+            offers.push(item);
+        }
+        let mut table = SubnetRoutingTable::from_offers(
+            &offers,
+            &choices,
+            &PhysicalPrefixes::default(),
+            &BTreeSet::new(),
+            &pool(),
+            true,
+        );
+        let revision = table.topology_revision();
+        let first = format!("{:064}", 1);
+        let second = format!("{:064}", 2);
+        let reason = RouteBlockReason::RemoteOverlap;
+        assert_eq!(table.conflict_count(&first, reason), Some(359));
+        assert_eq!(
+            table.routes().filter(|r| r.is_install_candidate()).count(),
+            1
+        );
+        for route in table.routes() {
+            let blocker = &route.bare_ipv4_preflight.blockers()[0];
+            assert_eq!(blocker.reason, reason);
+            assert!(blocker.conflicts.is_empty());
+        }
+        assert!(
+            table
+                .conflict_page(revision ^ 1, &first, reason, None, 512, |_| true)
+                .is_none()
+        );
+        assert!(
+            table
+                .conflict_page(revision, &first, reason, None, 67, |_| true)
+                .is_none()
+        );
+        assert!(
+            table
+                .conflict_page(revision, &first, reason, None, 512, |_| false)
+                .is_none()
+        );
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            let page = table
+                .conflict_page(
+                    revision,
+                    &first,
+                    reason,
+                    seen.last().map(String::as_str),
+                    512,
+                    |id| id != second,
+                )
+                .unwrap();
+            assert!(serde_json::to_vec(&page.ids).unwrap().len() <= 512);
+            seen.extend(page.ids);
+            if !page.more {
+                break;
+            }
+        }
+        assert!(seen.iter().eq(choices.keys().skip(2)));
+        assert!(table.bind_new_flow(&first).is_none());
+        table.set_offer_ready(offers[0].offer_id, true);
+        let binding = table.bind_new_flow(&first).unwrap();
+        table.set_offer_ready(offers[0].offer_id, false);
+        assert!(table.binding_is_valid(&binding));
+        assert!(table.bind_new_flow(&first).is_none());
+        assert_eq!(revision, table.topology_revision());
+    }
+
+    #[test]
+    fn indexed_addresses_preserve_partial_collisions_and_nested_physical_ranges() {
+        let item = offer("office", "192.168.10.0/24", 51, 0);
+        let peer = item.provider;
+        let ip = "fd00::7".parse::<Ipv6Addr>().unwrap();
+        let vip = PeerVirtualIpAssignment {
+            peer,
+            ipv4: None,
+            ipv6: Some(ip),
+            conflict_unresolved: true,
+        };
+        let index =
+            DestinationIndex::new(&BTreeMap::from([(peer, vip)]), std::slice::from_ref(&item));
+        assert_eq!(index.peer(ip.into()), Some(peer));
+        assert_eq!(index.peer(Ipv4Addr::LOCALHOST.into()), None);
+        assert_eq!(index.endpoint(peer).unwrap().as_bytes(), peer.as_bytes());
+        assert_eq!(index.offer_position(item.offer_id), Some(0));
+        let physical = PhysicalPrefixes {
+            ipv4: vec![
+                "10.1.0.0/16".parse().unwrap(),
+                "10.0.0.0/8".parse().unwrap(),
+            ],
+            ipv6: vec!["fd00::/128".parse().unwrap(), "fd00::/48".parse().unwrap()],
+        };
+        let table = SubnetRoutingTable::from_offers(
+            &[item],
+            &BTreeMap::new(),
+            &physical,
+            &BTreeSet::new(),
+            &pool(),
+            true,
+        );
+        for addr in ["10.1.0.0", "10.2.0.1", "11.0.0.0", "fd00::7", "fd01::7"] {
+            let addr = addr.parse().unwrap();
+            assert_eq!(physical.overlaps_vip(addr), table.overlaps_vip(addr));
         }
     }
 
@@ -518,7 +884,7 @@ mod tests {
             RouteStatus::Blocked(RouteBlockReason::LocalOverlap)
         );
         assert!(table.lookup_ipv4_destination(dst).is_none());
-        assert!(!table.binding_is_live(&installed, &online));
+        assert!(!table.binding_is_valid(&installed));
         let table =
             SubnetRoutingTable::from_offers(&[office], &via6, &network, &online, &pool, true);
         assert_eq!(
@@ -774,8 +1140,9 @@ mod tests {
             .select_provider_for_new_flow("site", &only_backup)
             .unwrap();
         assert_eq!(backup_flow.provider, backup.provider);
-        assert!(!table.binding_is_live(&primary_flow, &only_backup));
-        assert!(table.binding_is_live(&backup_flow, &both)); // main back online; no preemption
+        // Removing the primary from new-flow selection does not revoke it.
+        assert!(table.binding_is_valid(&primary_flow));
+        assert!(table.binding_is_valid(&backup_flow)); // main back online; no preemption
         assert_eq!(table.bind_new_flow("site").unwrap(), primary_flow);
         let revoked = SubnetOfferRecord {
             approval: None,
@@ -789,8 +1156,8 @@ mod tests {
             &pool,
             true,
         );
-        assert!(!next.binding_is_live(&primary_flow, &both));
-        assert!(next.binding_is_live(&backup_flow, &both));
+        assert!(!next.binding_is_valid(&primary_flow));
+        assert!(next.binding_is_valid(&backup_flow));
         assert_eq!(next.bind_new_flow("site").unwrap(), backup_flow);
     }
 

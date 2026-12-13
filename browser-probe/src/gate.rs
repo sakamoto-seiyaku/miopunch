@@ -1499,6 +1499,28 @@ impl BrowserGate {
                 client: connection.side().is_client(),
             },
         );
+        // A weak close future does not pin the transport or the gate.
+        // Re-check liveness: a replacement may already occupy this key.
+        let closed = connection.revocation_handle().closed();
+        let stable = connection.stable_id();
+        let owner = Arc::downgrade(&self.0);
+        wasm_bindgen_futures::spawn_local(async move {
+            closed.await;
+            if let Some(owner) = owner.upgrade() {
+                let mut gate = owner.lock().unwrap();
+                if gate
+                    .control_sessions
+                    .get(&stable)
+                    .is_some_and(|s| !s.connection.is_open())
+                {
+                    gate.control_sessions.remove(&stable);
+                }
+                gate.connections.retain(|weak| weak.is_open());
+                gate.service_streams
+                    .retain(member_services::ServiceScope::is_live);
+                gate.proofs.retain(BootstrapProof::is_live);
+            }
+        });
         Ok(handshake_started)
     }
 }
@@ -1840,7 +1862,12 @@ impl BrowserGate {
             state.member_relay = Some(member_relay);
             state.pairing_receiver = pairing;
         }
-        gate.install_encoded(saved, encoded);
+        if encoded.starts_with("{\"miocube_replica_history\":1,") {
+            let (_, bytes) = saved.metadata().expect("validated browser metadata");
+            gate.install_version(saved, encoded, bytes, false);
+        } else {
+            gate.install_encoded(saved, encoded);
+        }
         gate
     }
 

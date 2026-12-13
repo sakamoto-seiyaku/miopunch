@@ -40,8 +40,9 @@ use tracing::warn;
 use crate::{
     desktop_input::{Input, Point, Rect},
     desktop_stream::{
-        AudioFrame, AudioHostState, AudioResetReason, CursorUpdate, DisplayTopology,
+        AudioFrame, AudioHostState, AudioResetReason, Codec, CursorUpdate, DisplayTopology,
         Frame as VideoFrame, StreamSettings, TransportSample, VerifiedCapture, ViewerEvent,
+        rate_control::StreamObservation,
     },
     native_desktop_input::{DesktopInputEndReason, HeldInput},
 };
@@ -105,7 +106,7 @@ pub trait AgentStreamHandle: Send + 'static {
     fn apply_viewer_event(&mut self, event: ViewerEvent) -> io::Result<()>;
 
     /// Releases all currently held stream inputs (keys/buttons/modifiers).
-    fn release_inputs(&mut self) -> io::Result<()>;
+    fn release_inputs(&mut self, commit_epoch: Option<u64>) -> io::Result<()>;
 
     /// Waits for the capture worker to exit while the stream is active.
     /// Dropping the wait must leave completion available for the next poll.
@@ -269,10 +270,20 @@ impl AgentDesktopEvents {
         reconfigured: bool,
         reconfig_epoch: u64,
     ) -> bool {
+        self.send_owned_video(stream_id, frame.clone(), reconfigured, reconfig_epoch)
+    }
+
+    fn send_owned_video(
+        &self,
+        stream_id: u64,
+        frame: VideoFrame,
+        reconfigured: bool,
+        reconfig_epoch: u64,
+    ) -> bool {
         self.egress
             .send_p3_video_frame(AgentVideoFrame {
                 stream_id,
-                frame: frame.clone(),
+                frame,
                 reconfigured,
                 reconfig_epoch,
             })
@@ -306,6 +317,15 @@ pub trait AgentBackend: Send + Sync + 'static {
         &self,
         req: AgentStreamStartRequest,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>;
+
+    fn start_offered_stream(
+        &self,
+        req: AgentStreamStartRequest,
+        _candidates: Vec<Codec>,
+        _observations: watch::Receiver<Option<StreamObservation>>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>> {
+        self.start_stream(req)
+    }
 
     fn set_capture(&self, enabled: bool);
 
@@ -423,10 +443,7 @@ type StreamHandle = Box<dyn AgentStreamHandle>;
 
 enum StreamWorker {
     Starting(tokio::task::JoinHandle<io::Result<StreamHandle>>),
-    Active {
-        input_generation: u64,
-        handle: StreamHandle,
-    },
+    Active(StreamHandle),
 }
 
 struct CurrentStream {
@@ -434,9 +451,12 @@ struct CurrentStream {
     cancel: CancellationToken,
     settings_tx: watch::Sender<StreamSettings>,
     telemetry_tx: watch::Sender<TransportSample>,
+    observations: watch::Sender<Option<StreamObservation>>,
     media_backlog_resets: Arc<AtomicU64>,
     audio_enabled: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
+    input_generation: u64,
+    startup_commit: Option<u64>,
     worker: StreamWorker,
 }
 
@@ -456,7 +476,7 @@ struct RetiredCapture {
 impl RetiredCapture {
     async fn shutdown(mut self) {
         let stream_id = self.stream_id;
-        if let Err(error) = self.handle.release_inputs() {
+        if let Err(error) = self.handle.release_inputs(None) {
             warn!(stream_id, %error, "could not schedule release of stream input");
             self.egress.send_input_feedback(AgentInputFeedback::Status {
                 stream_id: Some(stream_id),
@@ -480,6 +500,8 @@ struct DesktopStreamSession<B> {
     host_mute: watch::Sender<bool>,
     exclude_pid: watch::Sender<Option<u32>>,
     current: Option<CurrentStream>,
+    retiring: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    replacement: Option<(u64, StreamSettings, bool, Vec<Codec>)>,
 }
 
 impl<B: AgentBackend> DesktopStreamSession<B> {
@@ -492,6 +514,8 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
             host_mute: watch::channel(true).0,
             exclude_pid: watch::channel(None).0,
             current: None,
+            retiring: None,
+            replacement: None,
         }
     }
 
@@ -504,14 +528,51 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
         self.backend.on_exclude_pid_changed(pid);
     }
 
-    async fn start(&mut self, stream_id: u64, settings: StreamSettings, host_mute: bool) {
+    async fn start(
+        &mut self,
+        stream_id: u64,
+        settings: StreamSettings,
+        host_mute: bool,
+        candidates: Vec<Codec>,
+    ) {
+        if candidates.first() != Some(&settings.codec)
+            || candidates.len() > 3
+            || candidates
+                .iter()
+                .enumerate()
+                .any(|(i, c)| candidates[..i].contains(c))
+        {
+            self.events
+                .send_stream_failed(stream_id, "invalid agent codec offer".to_owned());
+            return;
+        }
         self.stop().await;
+        if self.retiring.is_some() {
+            if let Some((old, ..)) = self
+                .replacement
+                .replace((stream_id, settings, host_mute, candidates))
+            {
+                self.events
+                    .send_stream_failed(old, "capture request superseded".to_owned());
+            }
+            return;
+        }
+        self.launch(stream_id, settings, host_mute, candidates);
+    }
+
+    fn launch(
+        &mut self,
+        stream_id: u64,
+        settings: StreamSettings,
+        host_mute: bool,
+        candidates: Vec<Codec>,
+    ) {
         self.set_host_mute(host_mute);
         let (settings_tx, settings_rx) = watch::channel(settings);
         let (telemetry_tx, telemetry_rx) = watch::channel(TransportSample::default());
         let media_backlog_resets = Arc::new(AtomicU64::new(0));
         let keyframe_requested = Arc::new(AtomicBool::new(false));
-        let audio_enabled = Arc::new(AtomicBool::new(true));
+        let audio_enabled = Arc::new(AtomicBool::new(settings.audio_enabled));
         let cancel = self.connection.child_token();
         let egress = self.events.egress();
         egress.open_media_session(SessionScope { stream_id });
@@ -530,15 +591,22 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
             cancel: cancel.clone(),
         };
         let backend = self.backend.clone();
-        let task = tokio::spawn(async move { backend.start_stream(req).await });
+        let (observations, samples) = watch::channel(None);
+        let task =
+            tokio::spawn(
+                async move { backend.start_offered_stream(req, candidates, samples).await },
+            );
         self.current = Some(CurrentStream {
             stream_id,
             cancel,
             settings_tx,
             telemetry_tx,
+            observations,
             media_backlog_resets,
             audio_enabled,
             keyframe_requested,
+            input_generation: 1,
+            startup_commit: None,
             worker: StreamWorker::Starting(task),
         });
     }
@@ -548,6 +616,22 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
     }
 
     fn control(&mut self, stream_id: u64, control: StreamControl) {
+        if let Some((id, settings, _, candidates)) = &mut self.replacement
+            && *id == stream_id
+        {
+            match control {
+                StreamControl::Settings(next) => {
+                    if settings.codec != next.codec {
+                        *candidates = vec![next.codec];
+                    }
+                    *settings = next;
+                }
+                StreamControl::Audio(enabled) => settings.audio_enabled = enabled,
+                // A new capture already starts at an IDR with a fresh path baseline.
+                _ => {}
+            }
+            return;
+        }
         let Some(stream) = self.matching(stream_id) else {
             return;
         };
@@ -571,6 +655,15 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
     // when a retired handle needs uninterrupted release and shutdown outside select!.
     async fn wait_for_retired_capture(&mut self) -> RetiredCapture {
         loop {
+            // Keep the future in the owner across select cancellation. Only
+            // capture replacement depends on display and speaker restoration.
+            if let Some(shutdown) = &mut self.retiring {
+                shutdown.await;
+                self.retiring = None;
+                if let Some((id, settings, mute, candidates)) = self.replacement.take() {
+                    self.launch(id, settings, mute, candidates);
+                }
+            }
             let Some(stream) = &mut self.current else {
                 return std::future::pending().await;
             };
@@ -582,11 +675,22 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
                         .unwrap_or_else(|_| Err(io::Error::other("stream startup task panicked")));
                     let cancelled = stream.cancel.is_cancelled();
                     match result {
-                        Ok(handle) if !cancelled => {
-                            stream.worker = StreamWorker::Active {
-                                input_generation: 1,
-                                handle,
-                            };
+                        Ok(mut handle) if !cancelled => {
+                            // Ready and the first reconfiguration can reach the pipe
+                            // before this task is promoted. Never reopen generation 1.
+                            if stream.input_generation > 1
+                                && let Err(err) =
+                                    handle.release_inputs(stream.startup_commit.take())
+                            {
+                                self.events.send_stream_failed(stream_id, err.to_string());
+                                drop(self.retire());
+                                return RetiredCapture {
+                                    stream_id,
+                                    handle,
+                                    egress: self.events.egress().clone(),
+                                };
+                            }
+                            stream.worker = StreamWorker::Active(handle);
                             continue;
                         }
                         Ok(handle) => {
@@ -611,14 +715,14 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
                         }
                     }
                 }
-                StreamWorker::Active { handle, .. } => {
+                StreamWorker::Active(handle) => {
                     let message = match handle.wait_for_capture_exit().await {
                         Ok(()) => "desktop capture worker exited unexpectedly".to_owned(),
                         Err(err) => err.to_string(),
                     };
                     let retired = self.retire().expect("capture belonged to current stream");
                     self.events.send_stream_failed(stream_id, message);
-                    let StreamWorker::Active { handle, .. } = retired.worker else {
+                    let StreamWorker::Active(handle) = retired.worker else {
                         unreachable!("only an active stream can report capture exit");
                     };
                     handle
@@ -632,29 +736,33 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
         }
     }
 
-    async fn release_input(&mut self, stream_id: u64, generation: u64) {
-        if let Some(StreamWorker::Active {
-            input_generation,
-            handle,
-        }) = self.matching(stream_id).map(|s| &mut s.worker)
-        {
-            if generation <= *input_generation {
-                return;
+    async fn release_input(&mut self, stream_id: u64, generation: u64, commit_epoch: Option<u64>) {
+        let Some(stream) = self.matching(stream_id) else {
+            return;
+        };
+        if generation <= stream.input_generation {
+            return;
+        }
+        stream.input_generation = generation;
+        match &mut stream.worker {
+            StreamWorker::Starting(_) => {
+                if commit_epoch.is_some() {
+                    stream.startup_commit = commit_epoch;
+                }
             }
-            *input_generation = generation;
-            if let Err(err) = handle.release_inputs() {
-                self.fail_input(stream_id, format!("stream input release failed: {err}"))
-                    .await;
+            StreamWorker::Active(handle) => {
+                if let Err(err) = handle.release_inputs(commit_epoch) {
+                    self.fail_input(stream_id, format!("stream input release failed: {err}"))
+                        .await;
+                }
             }
         }
     }
 
     async fn viewer_event(&mut self, stream_id: u64, generation: u64, event: ViewerEvent) {
-        if let Some(StreamWorker::Active {
-            input_generation,
-            handle,
-        }) = self.matching(stream_id).map(|s| &mut s.worker)
-            && generation == *input_generation
+        if let Some(stream) = self.matching(stream_id)
+            && generation == stream.input_generation
+            && let StreamWorker::Active(handle) = &mut stream.worker
             && let Err(err) = handle.apply_viewer_event(event)
         {
             self.fail_input(stream_id, format!("stream input apply failed: {err}"))
@@ -669,6 +777,13 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
     }
 
     async fn stop_if_current(&mut self, stream_id: u64) {
+        if self
+            .replacement
+            .as_ref()
+            .is_some_and(|(id, ..)| *id == stream_id)
+        {
+            self.replacement = None;
+        }
         if self.matching(stream_id).is_some() {
             self.stop().await;
         }
@@ -687,13 +802,13 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
 
     async fn stop(&mut self) {
         if let Some(stream) = self.retire() {
-            self.shutdown_worker(stream).await;
+            self.retiring = Some(Box::pin(Self::shutdown_worker(self.events.clone(), stream)));
         }
     }
 
-    async fn shutdown_worker(&mut self, stream: CurrentStream) {
+    async fn shutdown_worker(events: AgentDesktopEvents, stream: CurrentStream) {
         let handle = match stream.worker {
-            StreamWorker::Active { handle, .. } => handle,
+            StreamWorker::Active(handle) => handle,
             StreamWorker::Starting(mut task) => {
                 let result = match timeout(STREAM_START_CANCEL_JOIN_TIMEOUT, &mut task).await {
                     Ok(result) => result,
@@ -706,12 +821,11 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
                 match result {
                     Ok(Ok(handle)) => handle,
                     Ok(Err(err)) if err.kind() == io::ErrorKind::TimedOut => {
-                        self.events
-                            .send_stream_failed(stream.stream_id, err.to_string());
+                        events.send_stream_failed(stream.stream_id, err.to_string());
                         return;
                     }
                     Err(err) if err.is_cancelled() => {
-                        self.events
+                        events
                             .send_stream_failed(stream.stream_id, retirement_timeout().to_string());
                         return;
                     }
@@ -721,7 +835,7 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
         };
         RetiredCapture {
             stream_id: stream.stream_id,
-            egress: self.events.egress().clone(),
+            egress: events.egress().clone(),
             handle,
         }
         .shutdown()
@@ -1141,6 +1255,10 @@ impl DesktopOpsWorker {
                                             if motion_seq != 0 =>
                                         {
                                             worker_events.send_cursor_echo(motion_seq, point);
+                                            report(&mut last_status, name, Ok(()));
+                                            // Motion cannot mutate the journal. Discrete operations
+                                            // and independent snapshots publish held changes.
+                                            continue;
                                         }
                                         _ => {}
                                     }
@@ -1461,7 +1579,7 @@ where
                 }
                 break;
             }
-            retired = stream.wait_for_retired_capture() => retired.shutdown().await,
+            retired = stream.wait_for_retired_capture() => stream.retiring = Some(Box::pin(retired.shutdown())),
             frame_res = reader.read_frame(&mut read_half) => {
                 match frame_res {
                     Ok(IpcFrame::Control(msg)) => {
@@ -1478,7 +1596,10 @@ where
                                 settings,
                                 host_mute_enabled,
                             } => {
-                                stream.start(stream_id, settings, host_mute_enabled).await;
+                                stream.start(stream_id, settings, host_mute_enabled, vec![settings.codec]).await;
+                            }
+                            ControlMessage::StreamStartOffer { stream_id, settings, host_mute_enabled, candidates } => {
+                                stream.start(stream_id, settings, host_mute_enabled, candidates).await;
                             }
                             ControlMessage::StreamStop { stream_id } => {
                                 stream.stop_if_current(stream_id).await;
@@ -1488,6 +1609,18 @@ where
                             }
                             ControlMessage::StreamRequestKeyframe { stream_id, .. } => {
                                 stream.control(stream_id, StreamControl::Keyframe);
+                            }
+                            ControlMessage::StreamObservation {
+                                stream_id, path_generation, sample_ms, rtt_ms,
+                                packet_loss_total, delivered_total, route, path_id, backlog_resets,
+                            } => {
+                                if let Some(active) = stream.matching(stream_id) {
+                                    active.media_backlog_resets.fetch_max(backlog_resets, Ordering::Release);
+                                    active.observations.send_replace(Some(StreamObservation {
+                                        path_generation, sample_ms, rtt_ms, packet_loss_total,
+                                        delivered_total, route, path_id,
+                                    }));
+                                }
                             }
                             ControlMessage::StreamTelemetry {
                                 stream_id,
@@ -1509,11 +1642,17 @@ where
                                 stream.control(stream_id, StreamControl::Audio(enabled));
                             }
                             ControlMessage::StreamHostMuteChanged { host_mute_enabled } => {
+                                if let Some((_, _, pending, _)) = &mut stream.replacement {
+                                    *pending = host_mute_enabled;
+                                }
                                 stream.set_host_mute(host_mute_enabled);
                             }
                             ControlMessage::StreamAudioExcludePid { pid } => stream.set_exclude_pid(pid),
                             ControlMessage::StreamInputRelease { stream_id, input_generation } => {
-                                stream.release_input(stream_id, input_generation).await;
+                                stream.release_input(stream_id, input_generation, None).await;
+                            }
+                            ControlMessage::StreamInputCommit { stream_id, reconfigure_epoch, input_generation } => {
+                                stream.release_input(stream_id, input_generation, Some(reconfigure_epoch)).await;
                             }
                             ControlMessage::DesktopInputCapture { enabled } => {
                                 desktop_ops.push_p0(DesktopP0Op::SetCapture(enabled));
@@ -1638,6 +1777,9 @@ where
     // Stop input and audio even when capture outlives the bounded IPC wait.
     // The capture thread retains exclusive ownership through restoration.
     stream.stop().await;
+    if let Some(shutdown) = stream.retiring.take() {
+        shutdown.await;
+    }
     desktop_ops.shutdown().await;
     session_cancel.cancel();
     egress_tx.close();
@@ -1652,7 +1794,7 @@ mod windows_backend {
     use std::{
         collections::VecDeque,
         future::Future,
-        io::{self, Write},
+        io::{self, Read, Seek, SeekFrom, Write},
         path::{Path, PathBuf},
         pin::Pin,
         sync::{
@@ -1672,10 +1814,10 @@ mod windows_backend {
         desktop_input::{Input, PhysicalKey, Point, Rect},
         desktop_stream::{
             AudioFrame, AudioHostSink, AudioHostState, AudioResetReason, BacklogSignal,
-            CapturePipelineInputs, CaptureTelemetry, DisplayTopology, HostAudioWorker,
-            HostControlItem, HostStreamItem, SpawnedCapturePipeline, ViewerEvent, WindowsMedia,
+            CapturePipelineInputs, CaptureTelemetry, HostAudioWorker, HostControlItem,
+            HostStreamItem, SpawnedCapturePipeline, ViewerEvent, WindowsMedia,
             display_routing::DesktopRect,
-            spawn_capture_pipeline, start_host_audio_with_sink,
+            spawn_offered_pipeline, start_host_audio_with_sink,
             windows_stream_injector::{self, StreamInjector},
         },
         native_desktop_input::{
@@ -1684,7 +1826,7 @@ mod windows_backend {
         windows_desktop_input::{
             PhysicalPixels, WindowsInput, inject_desktop_point, inject_event, monitor_rects,
         },
-        windows_service::config::create_protected_file,
+        windows_service::config::open_input_ledger,
     };
 
     use super::{
@@ -1744,36 +1886,96 @@ mod windows_backend {
     /// separate ownership; an ordinary desktop focus reset cannot release a
     /// running stream's inputs.
     struct InputJournal {
-        path: PathBuf,
+        file: std::fs::File,
+        generation: u64,
         held: HeldInput,
+        buffer: Vec<u8>,
+    }
+
+    // Alternate disjoint, sector-aligned slots. A torn new record cannot
+    // destroy the last committed set. Only write the used prefix of a slot.
+    const HOLD_SLOT: usize = 64 * 1024;
+
+    fn decode_hold(slot: &[u8]) -> Option<(u64, HeldInput)> {
+        if slot.get(..4)? != b"MIH1" {
+            return None;
+        }
+        let generation = u64::from_le_bytes(slot.get(4..12)?.try_into().ok()?);
+        let len = u32::from_le_bytes(slot.get(12..16)?.try_into().ok()?) as usize;
+        let end = 16usize.checked_add(len)?;
+        let record = slot.get(..end)?;
+        if slot.get(end..end + 32)? != blake3::hash(record).as_bytes() {
+            return None;
+        }
+        Some((generation, serde_json::from_slice(&record[16..]).ok()?))
+    }
+
+    fn encode_hold(bytes: &mut Vec<u8>, generation: u64, held: &HeldInput) -> io::Result<()> {
+        bytes.clear();
+        bytes.extend_from_slice(b"MIH1");
+        bytes.extend_from_slice(&generation.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut *bytes, held).map_err(io::Error::other)?;
+        if bytes.len() + 32 > HOLD_SLOT {
+            return Err(io::Error::other("input recovery slot exhausted"));
+        }
+        let size = (bytes.len() - 16) as u32;
+        bytes[12..16].copy_from_slice(&size.to_le_bytes());
+        let checksum = blake3::hash(bytes);
+        bytes.extend_from_slice(checksum.as_bytes());
+        Ok(())
+    }
+
+    fn recover_hold(bytes: &[u8]) -> io::Result<(u64, HeldInput)> {
+        if let Some(record) = bytes
+            .chunks(HOLD_SLOT)
+            .filter_map(decode_hold)
+            .max_by_key(|(generation, _)| *generation)
+        {
+            return Ok(record);
+        }
+        // Generation one is always written into the second slot, leaving
+        // the original protected JSON intact through migration or a crash.
+        let first = &bytes[..bytes.len().min(HOLD_SLOT)];
+        let legacy = first.split(|b| *b == 0).next().unwrap_or_default();
+        if legacy.is_empty() && first.iter().all(|b| *b == 0) {
+            return Ok((0, HeldInput::default()));
+        }
+        Ok((0, serde_json::from_slice(legacy).map_err(io::Error::other)?))
     }
 
     impl InputJournal {
         fn open(path: PathBuf) -> io::Result<Self> {
-            let held = match std::fs::read(&path) {
-                Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => HeldInput::default(),
-                Err(error) => return Err(error),
-            };
-            Ok(Self { path, held })
+            let mut file = open_input_ledger(&path)?;
+            if file.metadata()?.len() > (2 * HOLD_SLOT) as u64 {
+                return Err(io::Error::other("invalid input recovery ledger length"));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let (generation, held) = recover_hold(&bytes)?;
+            file.set_len((2 * HOLD_SLOT) as u64)?;
+            Ok(Self {
+                file,
+                held,
+                generation,
+                buffer: Vec::new(),
+            })
         }
 
         fn save(&mut self, held: HeldInput) -> io::Result<()> {
             if held_input_eq(&self.held, &held) {
                 return Ok(());
             }
-            let bytes = serde_json::to_vec(&held).map_err(io::Error::other)?;
-            let temp = self.path.with_extension("pending");
-            match std::fs::remove_file(&temp) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            let mut file = create_protected_file(&temp)?;
-            let write = file.write_all(&bytes);
-            drop(file);
-            write?;
-            crate::native_files::replace_file(&temp, &self.path)?;
+            let generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("input generation exhausted"))?;
+            encode_hold(&mut self.buffer, generation, &held)?;
+            self.file
+                .seek(SeekFrom::Start((generation % 2) * HOLD_SLOT as u64))?;
+            self.file.write_all(&self.buffer)?;
+            self.file.sync_data()?;
+            self.generation = generation;
             self.held = held;
             Ok(())
         }
@@ -1783,6 +1985,9 @@ mod windows_backend {
             event: Input,
             do_input: impl FnOnce(Input) -> io::Result<()>,
         ) -> io::Result<()> {
+            if !matches!(event, Input::Key { .. } | Input::Button { .. }) {
+                return do_input(event);
+            }
             let mut next = self.held.clone();
             let down = match event {
                 Input::Key { key, down } => {
@@ -1801,7 +2006,7 @@ mod windows_backend {
                     }
                     down
                 }
-                _ => return do_input(event),
+                _ => unreachable!("only journal transitions reach this point"),
             };
             if down {
                 let previous = self.held.clone();
@@ -1840,17 +2045,29 @@ mod windows_backend {
         }
     }
 
-    fn journal_path(data_dir: &Path, session_id: u32, owner: &str) -> PathBuf {
-        data_dir.join(format!("agent-{session_id}-{owner}-held-input.json"))
+    #[test]
+    fn torn_hold_slot_preserves_legacy_then_last_commit() {
+        let mut bytes = vec![0; 2 * HOLD_SLOT];
+        let legacy = serde_json::to_vec(&HeldInput::default()).unwrap();
+        bytes[..legacy.len()].copy_from_slice(&legacy);
+        let mut pressed = HeldInput::default();
+        pressed.keys.insert(PhysicalKey { page: 7, usage: 4 });
+        let mut record = Vec::new();
+        encode_hold(&mut record, 1, &pressed).unwrap();
+        bytes[HOLD_SLOT..HOLD_SLOT + 12].copy_from_slice(&record[..12]);
+        assert_eq!(recover_hold(&bytes).unwrap().0, 0);
+        bytes[HOLD_SLOT..HOLD_SLOT + record.len()].copy_from_slice(&record);
+        encode_hold(&mut record, 2, &HeldInput::default()).unwrap();
+        bytes[..record.len()].copy_from_slice(&record);
+        assert_eq!(recover_hold(&bytes).unwrap().0, 2);
+        bytes[16] ^= 1;
+        let (generation, held) = recover_hold(&bytes).unwrap();
+        assert_eq!(generation, 1);
+        assert!(held_input_eq(&held, &pressed));
     }
 
-    fn display_target(topology: &DisplayTopology) -> Option<DesktopRect> {
-        let active = topology.active_display_id?;
-        topology
-            .displays
-            .iter()
-            .find(|display| display.id == active)
-            .map(DesktopRect::of)
+    fn journal_path(data_dir: &Path, session_id: u32, owner: &str) -> PathBuf {
+        data_dir.join(format!("agent-{session_id}-{owner}-held-input.json"))
     }
 
     fn stream_input(
@@ -1860,6 +2077,7 @@ mod windows_backend {
         display: Option<DesktopRect>,
         journal: &mut InputJournal,
         injector: &mut StreamInjector,
+        dispatch_press: impl FnOnce(Input) -> io::Result<()>,
     ) -> io::Result<()> {
         let input = match event {
             ViewerEvent::Pointer { x, y } => {
@@ -1869,13 +2087,12 @@ mod windows_backend {
                     .map_pointer(x, y)
                     .ok_or_else(|| io::Error::other("invalid stream display bounds"))?;
                 let (right, bottom) = display.edges().expect("mapped display has valid edges");
-                let monitors = monitor_rects()?;
-                if !monitors.contains(&Rect::new(display.x, display.y, right, bottom)) {
-                    return Err(io::Error::other(
-                        "stream display changed before pointer dispatch",
-                    ));
-                }
-                let bounds = Rect::bounds(&monitors).expect("stream display is present");
+                let bounds = windows_stream_injector::point_bounds(Rect::new(
+                    display.x, display.y, right, bottom,
+                ))?
+                .ok_or_else(|| {
+                    io::Error::other("stream display changed before pointer dispatch")
+                })?;
                 ensure_active_desktop(desktop)?;
                 return inject_desktop_point(marker, Point::new(px, py), bounds);
             }
@@ -1911,6 +2128,12 @@ mod windows_backend {
             _ => return Ok(()),
         };
         journal.apply(input, |input| {
+            if matches!(
+                input,
+                Input::Key { down: true, .. } | Input::Button { down: true, .. }
+            ) {
+                return dispatch_press(input);
+            }
             ensure_active_desktop(desktop)?;
             inject_event(marker, input)
         })
@@ -1926,11 +2149,42 @@ mod windows_backend {
     #[derive(Default)]
     struct StreamInputQueue {
         inputs: VecDeque<(u64, ViewerEvent)>,
+        reconfigure_epoch: u64,
+        candidate: Option<Box<dyn FnOnce() + Send + Sync>>,
+        commit_pending: bool,
         release_pending: bool,
         shutdown: bool,
     }
 
     impl StreamInputQueue {
+        fn begin_switch(&mut self, epoch: u64, candidate: Option<Box<dyn FnOnce() + Send + Sync>>) {
+            self.reconfigure_epoch = epoch;
+            self.commit_pending = false;
+            // A codec-only change can overtake a pending display IDR.
+            if candidate.is_some() {
+                self.candidate = candidate;
+            }
+        }
+
+        fn release(&mut self, commit_epoch: Option<u64>) {
+            self.inputs.clear();
+            self.release_pending = true;
+            if commit_epoch == Some(self.reconfigure_epoch) {
+                self.commit_pending = true;
+            }
+        }
+
+        // Called only on the injection thread after successful held-state cleanup.
+        fn commit(&mut self) {
+            if !self.shutdown
+                && !self.release_pending
+                && std::mem::take(&mut self.commit_pending)
+                && let Some(commit) = self.candidate.take()
+            {
+                commit();
+            }
+        }
+
         fn enqueue(&mut self, fence: u64, event: ViewerEvent) -> bool {
             if matches!(event, ViewerEvent::Pointer { .. }) {
                 if let Some((last_fence, last_event @ ViewerEvent::Pointer { .. })) =
@@ -1952,7 +2206,7 @@ mod windows_backend {
 
     type SharedStreamInputQueue = Arc<(Mutex<StreamInputQueue>, Condvar)>;
 
-    fn next_stream_input(queue: &SharedStreamInputQueue) -> StreamInputCmd {
+    fn next_stream_input(queue: &SharedStreamInputQueue, refresh: bool) -> StreamInputCmd {
         let (lock, ready) = &**queue;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1965,6 +2219,10 @@ mod windows_backend {
             }
             if let Some((generation, event)) = state.inputs.pop_front() {
                 return StreamInputCmd::Apply(generation, event);
+            }
+            if !refresh {
+                state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             let (next, timeout) = ready
                 .wait_timeout(state, std::time::Duration::from_millis(40))
@@ -2113,7 +2371,7 @@ mod windows_backend {
             Ok(())
         }
 
-        fn release_inputs(&mut self) -> io::Result<()> {
+        fn release_inputs(&mut self, commit_epoch: Option<u64>) -> io::Result<()> {
             let (lock, ready) = &*self.input_queue;
             let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
             if queue.shutdown {
@@ -2123,8 +2381,7 @@ mod windows_backend {
                 ));
             }
             self.input_fence.fetch_add(1, Ordering::AcqRel);
-            queue.inputs.clear();
-            queue.release_pending = true;
+            queue.release(commit_epoch);
             ready.notify_one();
             Ok(())
         }
@@ -2194,10 +2451,30 @@ mod windows_backend {
             req: AgentStreamStartRequest,
         ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>
         {
+            let codec = req.settings.codec;
+            self.start_offered_stream(req, vec![codec], tokio::sync::watch::channel(None).1)
+        }
+
+        fn start_offered_stream(
+            &self,
+            req: AgentStreamStartRequest,
+            candidates: Vec<super::Codec>,
+            observations: tokio::sync::watch::Receiver<Option<super::StreamObservation>>,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>
+        {
             Box::pin(async move {
                 let initial_settings = req.settings;
                 let backend = self.media.backend();
-                let open_backend = Arc::clone(&backend);
+                let factory = |local: bool| {
+                    let backend = Arc::clone(&backend);
+                    move |capture: &DesktopCapture, parameters| {
+                        if local {
+                            backend.open_same_adapter_encoder(capture, parameters)
+                        } else {
+                            backend.open_encoder(capture, parameters)
+                        }
+                    }
+                };
                 let desktop_policy = self.desktop_policy;
                 let stream_cancel = req.cancel.child_token();
                 let stop_on_abort = stream_cancel.clone().drop_guard();
@@ -2206,12 +2483,12 @@ mod windows_backend {
                     ready,
                     mut frames,
                     mut controls,
-                    active_monitor: _,
+                    active_monitor,
                     worker_done,
-                } = spawn_capture_pipeline(
-                    move |capture: &DesktopCapture, parameters| {
-                        open_backend.open_encoder(capture, parameters)
-                    },
+                } = spawn_offered_pipeline(
+                    factory(false),
+                    Some(factory(true)),
+                    candidates,
                     CapturePipelineInputs {
                         initial_settings,
                         evidence: None,
@@ -2222,7 +2499,7 @@ mod windows_backend {
                         backlog: BacklogSignal::default(),
                         media_backlog_resets: Arc::clone(&req.media_backlog_resets),
                         settings_rx: req.settings_rx,
-                        telemetry: CaptureTelemetry::Remote(req.telemetry_rx),
+                        telemetry: CaptureTelemetry::Observed(observations, req.telemetry_rx),
                         session_lease: None,
                     },
                 )?;
@@ -2252,8 +2529,7 @@ mod windows_backend {
                 let input_queue: SharedStreamInputQueue =
                     Arc::new((Mutex::new(StreamInputQueue::default()), Condvar::new()));
                 let worker_input_queue = Arc::clone(&input_queue);
-                let stream_target = Arc::new(Mutex::new(display_target(&topology)));
-                let worker_target = Arc::clone(&stream_target);
+                let forward_queue = input_queue.clone();
                 let worker_holds = Arc::clone(&self.stream_holds);
                 let input_events = events.clone();
                 let stream_id = req.stream_id;
@@ -2285,18 +2561,35 @@ mod windows_backend {
                                         })?;
                                         cancel?;
                                         release_pending = false;
+                                        worker_input_queue.0.lock().unwrap().commit();
                                     }
                                     if changed {
                                         return Err(desktop_changed());
                                     }
-                                    injector.refresh(*worker_target.lock().unwrap())?;
+                                    injector.refresh(active_monitor.get())?;
                                     if let StreamInputCmd::Apply(generation, ref event) = cmd {
                                         if generation != worker_input_fence.load(Ordering::Acquire) {
                                             return Ok(());
                                         }
                                         operation = "apply stream input";
-                                        let target = *worker_target.lock().unwrap();
-                                        stream_input(&current, marker, event.clone(), target, &mut holds, &mut injector)?;
+                                        if matches!(event, ViewerEvent::Key { .. } | ViewerEvent::Button { .. } | ViewerEvent::ReleaseInput) {
+                                            let display_generation = active_monitor.press_generation();
+                                            stream_input(&current, marker, event.clone(), None, &mut holds, &mut injector, |input| {
+                                                let target = display_generation.ok_or_else(|| io::Error::other("no active display for press"))?;
+                                                active_monitor.dispatch_press(target, || {
+                                                    if generation != worker_input_fence.load(Ordering::Acquire) {
+                                                        return Err(io::Error::other("stream input revoked"));
+                                                    }
+                                                    ensure_active_desktop(&current)?;
+                                                    inject_event(marker, input)
+                                                })
+                                            })?;
+                                        } else {
+                                            active_monitor.dispatch(event.clone(), |event, target| {
+                                                stream_input(&current, marker, event, target, &mut holds, &mut injector,
+                                                    |_| Err(io::Error::other("invalid stream press")))
+                                            })?;
+                                        }
                                     }
                                     Ok(())
                                 })();
@@ -2316,7 +2609,12 @@ mod windows_backend {
                                 );
                             }
                             if matches!(cmd, StreamInputCmd::Shutdown) { break; }
-                            cmd = next_stream_input(&worker_input_queue);
+                            let refresh = {
+                                let holds = worker_holds.lock().unwrap();
+                                release_pending || injector.needs_refresh()
+                                    || !holds.held.keys.is_empty() || !holds.held.buttons.is_empty()
+                            };
+                            cmd = next_stream_input(&worker_input_queue, refresh);
                         }
                     })
                 {
@@ -2347,7 +2645,6 @@ mod windows_backend {
                                 };
                                 match control {
                                     HostControlItem::Displays(topology) => {
-                                        *stream_target.lock().unwrap() = display_target(&topology);
                                         let _ = forward_events
                                             .send_stream_displays(stream_id, topology);
                                     }
@@ -2363,9 +2660,9 @@ mod windows_backend {
                                 };
                                 match frame_item {
                                     Ok(HostStreamItem::Frame(frame)) => {
-                                        let _ = forward_events.send_video_frame(
+                                        let _ = forward_events.send_owned_video(
                                             stream_id,
-                                            &frame,
+                                            frame,
                                             false,
                                             reconfigure_epoch,
                                         );
@@ -2377,9 +2674,7 @@ mod windows_backend {
                                         on_epoch_switch,
                                     }) => {
                                         reconfigure_epoch = reconfigure_epoch.saturating_add(1);
-                                        if let Some(topology) = &topology {
-                                            *stream_target.lock().unwrap() = display_target(topology);
-                                        }
+                                        forward_queue.0.lock().unwrap().begin_switch(reconfigure_epoch, on_epoch_switch);
                                         if !forward_events.send_stream_reconfigured(
                                             stream_id,
                                             reconfigure_epoch,
@@ -2388,15 +2683,12 @@ mod windows_backend {
                                         ) {
                                             break;
                                         }
-                                        let _ = forward_events.send_video_frame(
+                                        let _ = forward_events.send_owned_video(
                                             stream_id,
-                                            &first_frame,
+                                            first_frame,
                                             true,
                                             reconfigure_epoch,
                                         );
-                                        if let Some(on_epoch_switch) = on_epoch_switch {
-                                            on_epoch_switch();
-                                        }
                                     }
                                     Err(_) => break, // The session monitors worker_done.
                                 }
@@ -2539,6 +2831,7 @@ mod windows_backend {
             let desktop_holds = Arc::clone(&self.desktop_holds);
             tokio::spawn(async move {
                 let mut last_held: Option<HeldInput> = None;
+                let mut previous_drag = None;
                 let sync_held =
                     |events: &AgentDesktopEvents,
                      input: &WindowsInput,
@@ -2568,7 +2861,9 @@ mod windows_backend {
                                     delta,
                                     left_held,
                                 } => {
-                                    sync_held(&events, &input, &desktop_holds, &mut last_held);
+                                    if previous_drag.replace(left_held) != Some(left_held) {
+                                        sync_held(&events, &input, &desktop_holds, &mut last_held);
+                                    }
                                     if !events.send_captured_motion(cursor, delta, left_held) {
                                         cancel.cancel();
                                         break;
@@ -2598,6 +2893,62 @@ mod windows_backend {
     mod stream_input_queue_tests {
         use super::*;
         use crate::desktop_stream::MouseButton;
+
+        #[test]
+        fn commit_waits_for_cleanup_and_never_promotes_a_superseded_target() {
+            let queue = Arc::new((Mutex::new(StreamInputQueue::default()), Condvar::new()));
+            let target = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let candidate = |id| {
+                let target = target.clone();
+                Some(Box::new(move || target.store(id, Ordering::Release))
+                    as Box<dyn FnOnce() + Send + Sync>)
+            };
+            let cleanup = || {
+                assert!(matches!(
+                    next_stream_input(&queue, false),
+                    StreamInputCmd::Release
+                ));
+                queue.0.lock().unwrap().commit();
+            };
+            let pointer = ViewerEvent::Pointer { x: 1, y: 2 };
+            let button = ViewerEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            };
+            {
+                let mut q = queue.0.lock().unwrap();
+                q.begin_switch(2, candidate(2));
+                assert!(q.enqueue(1, pointer.clone()));
+                assert!(q.enqueue(1, button.clone()));
+                q.release(None);
+                assert!(q.inputs.is_empty());
+            }
+            cleanup();
+            assert_eq!(target.load(Ordering::Acquire), 0);
+            {
+                let mut q = queue.0.lock().unwrap();
+                q.begin_switch(3, candidate(3));
+                q.release(Some(2));
+            }
+            cleanup();
+            assert_eq!(target.load(Ordering::Acquire), 0);
+            {
+                let mut q = queue.0.lock().unwrap();
+                q.release(Some(3));
+                q.commit();
+                assert_eq!(target.load(Ordering::Acquire), 0);
+                assert!(q.enqueue(4, pointer.clone()));
+                assert!(q.enqueue(4, button.clone()));
+            }
+            cleanup();
+            assert_eq!(target.load(Ordering::Acquire), 3);
+            assert!(
+                matches!(next_stream_input(&queue, false),StreamInputCmd::Apply(4,event) if event==pointer)
+            );
+            assert!(
+                matches!(next_stream_input(&queue, false),StreamInputCmd::Apply(4,event) if event==button)
+            );
+        }
 
         #[test]
         fn pointer_coalescing_stops_at_button_transitions() {
@@ -2644,9 +2995,12 @@ mod windows_backend {
             state.release_pending = true;
             state.shutdown = true;
             let queue = Arc::new((Mutex::new(state), Condvar::new()));
-            assert!(matches!(next_stream_input(&queue), StreamInputCmd::Release));
             assert!(matches!(
-                next_stream_input(&queue),
+                next_stream_input(&queue, false),
+                StreamInputCmd::Release
+            ));
+            assert!(matches!(
+                next_stream_input(&queue, false),
                 StreamInputCmd::Shutdown
             ));
         }
@@ -2672,7 +3026,7 @@ mod capture_exit_tests {
             Ok(())
         }
 
-        fn release_inputs(&mut self) -> io::Result<()> {
+        fn release_inputs(&mut self, _: Option<u64>) -> io::Result<()> {
             self.released.store(true, Ordering::Release);
             Ok(())
         }

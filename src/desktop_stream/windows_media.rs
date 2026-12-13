@@ -189,14 +189,22 @@ impl WindowsMedia {
         display_restore: &Path,
         options: CaptureHostOptions,
     ) -> io::Result<Arc<dyn DesktopStreamHost>> {
-        let backend = self.0.clone();
         let audio_backend = self.0.clone();
-        let mut host = WindowsCaptureHost::new(move |capture: &DesktopCapture, parameters| {
-            backend.open_encoder(capture, parameters)
-        })
-        .with_display_restore(display_restore)
-        .with_audio_backend(audio_backend)
-        .with_desktop_policy(options.desktop_policy);
+        let factory = |local_only: bool| {
+            let backend = self.0.clone();
+            move |capture: &DesktopCapture, parameters| {
+                if local_only {
+                    backend.open_same_adapter_encoder(capture, parameters)
+                } else {
+                    backend.open_encoder(capture, parameters)
+                }
+            }
+        };
+        let mut host = WindowsCaptureHost::new(factory(false))
+            .with_local_encoder(factory(true))
+            .with_display_restore(display_restore)
+            .with_audio_backend(audio_backend)
+            .with_desktop_policy(options.desktop_policy);
         if let Some(rx) = options.host_mute_rx {
             host = host.with_host_mute_enabled(rx);
         }
@@ -264,6 +272,19 @@ impl WindowsVideoEncoder for HwEncoder {
         HwEncoder::encode(self, frame, pts_ms, force_random_access)
     }
 
+    fn begin_encode(
+        &mut self,
+        frame: &CapturedFrame<'_>,
+        pts_ms: i64,
+        force: bool,
+    ) -> io::Result<Option<Vec<BackendPacket>>> {
+        HwEncoder::begin_encode(self, frame, pts_ms, force)
+    }
+
+    fn poll_encode(&mut self) -> io::Result<Option<Vec<BackendPacket>>> {
+        HwEncoder::poll_encode(self)
+    }
+
     fn set_bitrate(&mut self, bitrate_kbps: u32, vbv_buffer_bits: u32) -> io::Result<bool> {
         HwEncoder::set_bitrate(self, bitrate_kbps, vbv_buffer_bits)
     }
@@ -280,8 +301,16 @@ impl WindowsVideoPresenter for HwPresenter {
         HwPresenter::resize(self, width, height)
     }
 
-    fn present_last(&mut self, vsync: bool) -> io::Result<()> {
-        HwPresenter::present_last(self, vsync)
+    fn retire_candidate(&mut self) {
+        HwPresenter::retire_candidate(self)
+    }
+
+    fn present_candidate(&mut self, vsync: bool) -> io::Result<Option<u64>> {
+        HwPresenter::present_candidate(self, vsync)
+    }
+
+    fn repaint(&mut self, vsync: bool) -> io::Result<()> {
+        HwPresenter::repaint(self, vsync)
     }
 
     fn clear(&mut self, vsync: bool) -> io::Result<()> {
@@ -298,6 +327,11 @@ impl WindowsVideoPresenter for HwPresenter {
 }
 
 impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {
+    fn flush_epoch(&mut self, presenter: &mut HwPresenter) -> io::Result<bool> {
+        HwZeroCopyDecoder::flush(self, presenter)?;
+        Ok(true)
+    }
+
     fn hardware_session(&self) -> &HardwareSessionInfo {
         HwZeroCopyDecoder::info(self)
     }
@@ -310,13 +344,13 @@ impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {
     ) -> io::Result<Vec<PresentedPicture>> {
         let pts = i64::try_from(frame.capture_us / 1000).map_err(io::Error::other)?;
         let mut out = Vec::new();
-        for picture in HwZeroCopyDecoder::decode_and_present(
+        for picture in HwZeroCopyDecoder::decode_owned(
             self,
             presenter,
-            &frame.data,
+            frame.data,
             frame.sequence,
             pts,
-            vsync,
+            Some(vsync),
         )? {
             out.push(PresentedPicture {
                 sequence: picture.seq,
@@ -340,7 +374,7 @@ impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {
         let pts = i64::try_from(frame.capture_us / 1000).map_err(io::Error::other)?;
         let mut out = Vec::new();
         for picture in
-            HwZeroCopyDecoder::decode_only(self, presenter, &frame.data, frame.sequence, pts)?
+            HwZeroCopyDecoder::decode_owned(self, presenter, frame.data, frame.sequence, pts, None)?
         {
             out.push(PresentedPicture {
                 sequence: picture.seq,

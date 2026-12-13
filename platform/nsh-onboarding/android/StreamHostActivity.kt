@@ -17,10 +17,11 @@ import org.miocube.onboarding.NativeAndroidBridge as Bridge
 
 internal data class HostPlan(
     val codec: Int, val width: Int, val height: Int, val fps: Int, val bitrate: Int, val audio: Boolean,
+    val constant: Boolean = false,
 )
 
 internal data class HostRequest(
-    val id: Long, val plan: HostPlan, val peer: String,
+    val id: Long, val plan: HostPlan, val peer: String, val opus: Boolean,
     var control: Boolean = false, var playback: Boolean = false,
 )
 
@@ -98,7 +99,7 @@ class StreamHostActivity : Activity() {
         }
         request.control = false
         request.playback = false
-        val audio = request.plan.audio && audioGranted
+        val audio = request.opus && audioGranted
         val control = ShizukuInputInjector.authorized()
         val choices = mutableListOf<String>()
         if (audio) choices.add("共享允许录制的系统声音")

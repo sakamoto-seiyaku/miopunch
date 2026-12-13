@@ -3079,12 +3079,14 @@ fn first_contact_relay_survives_a_blackholed_active_ip() {
     ] {
         let start = records
             .iter()
-            .position(|record| record["stage"] == stage)
+            .position(|record| {
+                record["phase"] == "first-contact-fixture" && record["result"] == stage
+            })
             .unwrap();
         let attempt = &records[start + 1..];
         let end = attempt
             .iter()
-            .position(|record| record["event"] == "first-contact-fixture")
+            .position(|record| record["phase"] == "first-contact-fixture")
             .unwrap();
         let events: Vec<_> = attempt[..end]
             .iter()
@@ -3299,7 +3301,12 @@ async fn first_contact_relay_fixture() {
             "the blackholed IP must still be an active hint: {remotes:?}",
         );
     };
-    let mark = |stage| {
+    // Stage boundaries must travel through the same FIFO as route events.
+    // Direct stderr writes can overtake both cancellation records.
+    let stages = AttemptLog::new(AttemptRole::Initiator, "fixture");
+    let mark = |stage: &'static str| {
+        stages.event("first-contact-fixture", stage, Value::Null);
+        // The external netem harness still consumes the synchronous marker.
         eprintln!(
             "{}",
             serde_json::json!({
@@ -3652,6 +3659,7 @@ async fn first_contact_relay_fixture() {
         .unwrap();
 
     mark("finished");
+    assert_eq!(connection_diagnostic::stderr_dropped_records(), 0);
     router.abort();
     tokio::join!(caller.close(), responder.close());
 }

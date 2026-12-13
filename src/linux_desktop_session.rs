@@ -42,6 +42,14 @@ fn classify(x: bool, wayland: bool, session: Option<&str>) -> SessionKind {
     }
 }
 
+impl SessionKind {
+    /// Eligibility only: capture and encoder checks belong to viewer admission.
+    pub fn can_host_desktop_stream(self) -> bool {
+        self == Self::X11
+    }
+}
+
+/// Environment-only startup check; no library loads or portal round trip.
 pub fn session_kind() -> SessionKind {
     classify(
         field("DISPLAY").is_some(),
@@ -109,10 +117,11 @@ pub fn probe() -> DesktopSession {
             .chain(["libavcodec.so".to_owned()])
             .find(|name| Library::open(name).is_some()),
     );
-    let introspection = if kind == SessionKind::Headless {
-        Err("headless")
-    } else {
-        Command::new("busctl")
+    // Native X11 capture and input do not depend on Wayland portals.
+    let introspection = match kind {
+        SessionKind::Headless => Err("headless"),
+        SessionKind::X11 => Err("not_probed_x11"),
+        SessionKind::Wayland => Command::new("busctl")
             .args([
                 "--user",
                 "--no-pager",
@@ -129,7 +138,7 @@ pub fn probe() -> DesktopSession {
                     .success()
                     .then_some(out.stdout)
                     .ok_or("portal_not_reachable")
-            })
+            }),
     };
     let interfaces = String::from_utf8_lossy(introspection.as_deref().unwrap_or_default());
     let portals = [
@@ -167,6 +176,10 @@ mod tests {
     use super::*;
     #[test]
     fn native_wayland_beats_xwayland_and_tty_can_have_x11() {
+        assert!(classify(true, false, Some("x11")).can_host_desktop_stream());
+        assert!(!classify(true, true, None).can_host_desktop_stream());
+        assert!(!classify(true, false, Some("wayland")).can_host_desktop_stream());
+        assert!(!classify(false, false, None).can_host_desktop_stream());
         assert_eq!(classify(true, true, None), SessionKind::Wayland);
         assert_eq!(classify(true, false, Some("wayland")), SessionKind::Wayland);
         assert_eq!(classify(true, false, Some("tty")), SessionKind::X11);

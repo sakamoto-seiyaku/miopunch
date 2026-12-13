@@ -23,6 +23,8 @@ pub const DEFAULT_PROGRAM_DATA_FALLBACK: &str = r"C:\ProgramData";
 /// Subdirectory created under `%PROGRAMDATA%` for machine-level service state.
 pub const DEFAULT_DATA_SUBDIR: &str = "MioCube";
 
+pub const WINTUN_OWNER: &str = "miocube-wintun.owner";
+
 /// Runtime mode for the single-binary Windows MioCube executable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceMode {
@@ -335,8 +337,9 @@ pub use machine_data::reject_machine_state_output;
 
 #[cfg(windows)]
 pub(crate) use machine_data::{
-    MachineDataGuard, create_protected_directory, create_protected_file, harden_protected_tree,
-    is_protected_machine_path, prepare_machine_data, verify_replacement_source,
+    MachineDataGuard, WintunDevice, WintunLease, create_protected_directory, create_protected_file,
+    harden_protected_tree, is_protected_machine_path, open_input_ledger, prepare_machine_data,
+    verify_replacement_source,
 };
 
 #[cfg(windows)]
@@ -351,7 +354,7 @@ mod machine_data {
             io::{AsRawHandle, FromRawHandle},
         },
         path::{Component, Path, PathBuf, Prefix},
-        sync::Mutex,
+        sync::{Arc, Mutex},
     };
 
     use windows::{
@@ -388,19 +391,110 @@ mod machine_data {
     const FILE_SDDL: PCWSTR = w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)");
     const NEW_FILE_SDDL: PCWSTR = w!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
 
-    static PROTECTED_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static PROTECTED_ROOTS: Mutex<Vec<Arc<ProtectedRoot>>> = Mutex::new(Vec::new());
 
-    pub(crate) struct MachineDataGuard {
-        root: PathBuf,
+    #[derive(PartialEq)]
+    enum RootUse {
+        Service,
+        Offline,
+    }
+
+    struct ProtectedRoot {
+        path: PathBuf,
+        usage: RootUse,
         _pins: Vec<File>,
     }
+
+    pub(crate) struct MachineDataGuard(Arc<ProtectedRoot>);
 
     impl Drop for MachineDataGuard {
         fn drop(&mut self) {
             let mut roots = PROTECTED_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = roots.iter().position(|root| root == &self.root) {
-                roots.swap_remove(index);
+            roots.retain(|root| !Arc::ptr_eq(root, &self.0));
+        }
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct WintunDevice {
+        pub(crate) guid: String,
+        pub(crate) instance: String,
+    }
+
+    /// The service guard pins the configured state tree, not the executable
+    /// directory. A temporary offline inspection never selects an adapter root.
+    pub(crate) struct WintunLease {
+        file: File,
+        device: Option<WintunDevice>,
+        _root: Arc<ProtectedRoot>,
+    }
+
+    impl WintunLease {
+        pub(crate) fn acquire() -> io::Result<Self> {
+            let roots = PROTECTED_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+            Self::acquire_from(&roots)
+        }
+
+        fn acquire_from(roots: &[Arc<ProtectedRoot>]) -> io::Result<Self> {
+            use std::io::Read;
+            let mut services = roots.iter().filter(|root| root.usage == RootUse::Service);
+            let root = services
+                .next()
+                .filter(|_| services.next().is_none())
+                .ok_or_else(|| io::Error::other("expected exactly one secured service root"))?;
+            let descriptor = Descriptor::from_sddl(NEW_FILE_SDDL)?;
+            let mut file = exclusive_file(
+                &root.path.join(super::WINTUN_OWNER),
+                &descriptor,
+                FileMode::Lease,
+            )?;
+            if object_is_dir(&file)?
+                || !acl_matches(HANDLE(file.as_raw_handle()), descriptor.dacl()?)?
+                || file.metadata()?.len() > 4096
+            {
+                return Err(io::Error::other("invalid protected Wintun record"));
             }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let device = if bytes.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_slice(&bytes)?)
+            };
+            Ok(Self {
+                file,
+                device,
+                _root: root.clone(),
+            })
+        }
+
+        pub(crate) fn device(&self) -> Option<&WintunDevice> {
+            self.device.as_ref()
+        }
+
+        pub(crate) fn owns(&self, device: &WintunDevice) -> bool {
+            self.device().is_some_and(|record| {
+                record.guid.eq_ignore_ascii_case(&device.guid)
+                    && record.instance.eq_ignore_ascii_case(&device.instance)
+            })
+        }
+
+        pub(crate) fn persist(&mut self, device: Option<WintunDevice>) -> io::Result<()> {
+            use std::io::{Seek, Write};
+            let bytes = device
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()?
+                .unwrap_or_default();
+            if bytes.len() > 4096 {
+                return Err(io::Error::other("oversized Wintun record"));
+            }
+            self.file.rewind()?;
+            self.file.write_all(&bytes)?;
+            self.file.set_len(bytes.len() as u64)?;
+            self.file.sync_all()?;
+            self.device = device;
+            Ok(())
         }
     }
 
@@ -417,7 +511,9 @@ mod machine_data {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new(".")),
         )?;
-        Ok(roots.iter().any(|root| path_is_in_tree(&parent, root)))
+        Ok(roots
+            .iter()
+            .any(|root| path_is_in_tree(&parent, &root.path)))
     }
 
     fn resolve_existing_ancestors(path: &Path) -> io::Result<PathBuf> {
@@ -850,6 +946,24 @@ mod machine_data {
         result
     }
 
+    pub(crate) fn read_transaction_file(path: &Path) -> io::Result<File> {
+        let file = open_object(
+            path,
+            (FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL).0,
+            false,
+        )?;
+        let descriptor = Descriptor::from_sddl(NEW_FILE_SDDL)?;
+        if object_is_dir(&file)? || !acl_matches(HANDLE(file.as_raw_handle()), descriptor.dacl()?)?
+        {
+            return Err(io::Error::other("invalid protected transaction file"));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn pin_transaction_directory(path: &Path) -> io::Result<File> {
+        pin_protected_directory(path, &Descriptor::from_sddl(DIRECTORY_SDDL)?)
+    }
+
     fn pin_protected_directory(path: &Path, descriptor: &Descriptor) -> io::Result<File> {
         let file = open_object(
             path,
@@ -864,16 +978,46 @@ mod machine_data {
     }
 
     pub(crate) fn create_protected_file(path: &Path) -> io::Result<File> {
-        create_file_new(path, &Descriptor::from_sddl(NEW_FILE_SDDL)?)
+        exclusive_file(path, &Descriptor::from_sddl(NEW_FILE_SDDL)?, FileMode::New)
     }
 
-    fn create_file_new(path: &Path, descriptor: &Descriptor) -> io::Result<File> {
+    /// Open once per agent input owner, without truncating recovery slots.
+    /// The caller supplies its journal path under the secured machine root.
+    pub(crate) fn open_input_ledger(path: &Path) -> io::Result<File> {
+        let descriptor = Descriptor::from_sddl(NEW_FILE_SDDL)?;
+        let file = exclusive_file(path, &descriptor, FileMode::Lease)?;
+        if object_is_dir(&file)? || !acl_matches(HANDLE(file.as_raw_handle()), descriptor.dacl()?)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid input ledger",
+            ));
+        }
+        Ok(file)
+    }
+
+    enum FileMode {
+        New,
+        Lease,
+    }
+
+    /// Keep sharing disabled continuously, including first creation. An
+    /// existing lease record must be inspected without following a reparse point.
+    fn exclusive_file(path: &Path, descriptor: &Descriptor, mode: FileMode) -> io::Result<File> {
         use windows_sys::Win32::{
-            Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+            Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
             Security::SECURITY_ATTRIBUTES,
-            Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+            Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_ALWAYS},
         };
 
+        let (access, disposition, flags) = match mode {
+            FileMode::New => (GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL),
+            FileMode::Lease => (
+                GENERIC_READ | GENERIC_WRITE,
+                OPEN_ALWAYS,
+                FILE_FLAG_OPEN_REPARSE_POINT.0,
+            ),
+        };
         let name = win32_wide_path(path)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -884,11 +1028,11 @@ mod machine_data {
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_WRITE,
+                access,
                 0,
                 &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
+                disposition,
+                flags,
                 std::ptr::null_mut(),
             )
         };
@@ -931,15 +1075,20 @@ mod machine_data {
             }
         }
         harden_children(&source, directory_dacl, file_dacl).map_err(io::Error::other)?;
-        Ok(Some(register_root(source, pins)))
+        Ok(Some(register_root(source, pins, RootUse::Offline)))
     }
 
-    fn register_root(root: PathBuf, pins: Vec<File>) -> MachineDataGuard {
+    fn register_root(path: PathBuf, pins: Vec<File>, usage: RootUse) -> MachineDataGuard {
+        let root = Arc::new(ProtectedRoot {
+            path,
+            usage,
+            _pins: pins,
+        });
         PROTECTED_ROOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(root.clone());
-        MachineDataGuard { root, _pins: pins }
+        MachineDataGuard(root)
     }
 
     fn path_error(path: &Path, error: io::Error) -> String {
@@ -958,6 +1107,17 @@ mod machine_data {
     /// Protects the state tree before any logs, config, or node state are opened.
     /// Keep the returned handles alive while using paths under the secured root.
     pub(crate) fn prepare_machine_data(config: &ServiceConfig) -> Result<MachineDataGuard, String> {
+        secure_machine_data(config, RootUse::Service)
+    }
+
+    pub(crate) fn pin_offline_profile(config: &ServiceConfig) -> Result<MachineDataGuard, String> {
+        secure_machine_data(config, RootUse::Offline)
+    }
+
+    fn secure_machine_data(
+        config: &ServiceConfig,
+        usage: RootUse,
+    ) -> Result<MachineDataGuard, String> {
         let invalid_path = || {
             format!(
                 "expected an absolute local service state directory: '{}'",
@@ -1029,12 +1189,56 @@ mod machine_data {
         pinned.push(log_dir);
         harden_children(&path, directory_dacl, file_dacl)?;
         let root = path.canonicalize().map_err(|err| path_error(&path, err))?;
-        Ok(register_root(root, pinned))
+        Ok(register_root(root, pinned, usage))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn wintun_lease_survives_restart_and_excludes_offline_roots() {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let config = ServiceConfig::new(None, Some(base.join("custom"))).unwrap();
+            let other = ServiceConfig::new(None, Some(base.join("offline"))).unwrap();
+            let offline = pin_offline_profile(&other).unwrap();
+            assert!(WintunLease::acquire_from(std::slice::from_ref(&offline.0)).is_err());
+            let identity = WintunDevice {
+                guid: "{AB}".into(),
+                instance: r"SWD\WINTUN\1".into(),
+            };
+            {
+                let service = prepare_machine_data(&config).unwrap();
+                let roots = [service.0.clone(), offline.0.clone()];
+                let mut lease = WintunLease::acquire_from(&roots).unwrap();
+                assert!(!lease.owns(&identity));
+                assert!(WintunLease::acquire_from(&roots).is_err());
+                lease.persist(Some(identity.clone())).unwrap();
+                assert!(config.data_dir.join(super::super::WINTUN_OWNER).is_file());
+                assert!(!other.data_dir.join(super::super::WINTUN_OWNER).exists());
+            }
+            let restarted = prepare_machine_data(&config).unwrap();
+            let roots = [restarted.0.clone()];
+            let mut lease = WintunLease::acquire_from(&roots).unwrap();
+            let mut observed = identity.clone();
+            observed.guid.make_ascii_lowercase();
+            assert!(lease.owns(&observed));
+            observed.instance.push('2');
+            assert!(!lease.owns(&observed));
+            observed = identity.clone();
+            observed.guid = "{CD}".into();
+            assert!(!lease.owns(&observed));
+            assert_eq!(lease.device(), Some(&identity));
+            lease.persist(None).unwrap();
+            drop(lease);
+            assert!(
+                WintunLease::acquire_from(&roots)
+                    .unwrap()
+                    .device()
+                    .is_none()
+            );
+        }
 
         #[test]
         fn legacy_user_writable_and_null_dacls_require_offline_migration() {
@@ -1125,6 +1329,45 @@ mod machine_data {
         }
 
         #[test]
+        fn input_ledger_excludes_other_agents_and_reopens_without_truncating() {
+            use std::io::{Read, Write};
+
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("input.ledger");
+            let mut first = open_input_ledger(&path).unwrap();
+            first.write_all(b"held").unwrap();
+            first.sync_all().unwrap();
+            assert!(open_input_ledger(&path).is_err());
+            drop(first);
+            let mut bytes = Vec::new();
+            open_input_ledger(&path)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, b"held");
+            fs::hard_link(&path, temp.path().join("alias")).unwrap();
+            assert!(open_input_ledger(&path).is_err());
+        }
+
+        #[test]
+        fn restart_checks_even_the_last_paused_manifest_segment() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("machine-state");
+            let config = ServiceConfig::new(None, Some(root.clone())).unwrap();
+            let guard = prepare_machine_data(&config).unwrap();
+            let manifest = root.join("node").join("paused");
+            fs::create_dir_all(&manifest).unwrap();
+            let pages = 30_000_usize.div_ceil(256);
+            for page in 0..pages {
+                drop(create_protected_file(&manifest.join(format!("{page}.segment"))).unwrap());
+            }
+            drop(guard);
+            drop(prepare_machine_data(&config).unwrap());
+            fs::hard_link(manifest.join("117.segment"), temp.path().join("alias")).unwrap();
+            assert!(prepare_machine_data(&config).is_err());
+        }
+
+        #[test]
         fn scm_verification_normalizes_inherited_log_acl_without_delete_sharing() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap().join("machine-state");
@@ -1133,7 +1376,7 @@ mod machine_data {
             let path = config.logs_dir().join("runtime.log");
             // A service-created log initially inherits its trusted parent ACL.
             let inherited = Descriptor::from_sddl(w!("O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)")).unwrap();
-            drop(create_file_new(&path, &inherited).unwrap());
+            drop(exclusive_file(&path, &inherited, FileMode::New).unwrap());
             let reader = OpenOptions::new()
                 .read(true)
                 .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)

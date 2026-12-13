@@ -366,7 +366,17 @@ impl Progress {
     }
 }
 
-const UPLOAD_SLAB_BYTES: usize = 4 * CHUNK_BYTES;
+const INITIAL_READ: usize = 4096;
+
+fn next_read_limit(limit: usize, count: usize) -> usize {
+    if count == limit {
+        (limit * 2).min(CHUNK_BYTES)
+    } else if count < limit / 2 {
+        INITIAL_READ
+    } else {
+        limit
+    }
+}
 const UPLOAD_BATCH_CHUNKS: usize = 8;
 const DOWNLOAD_BATCH_CHUNKS: usize = 48;
 const DELIVER_IOV_MAX: usize = 64;
@@ -453,17 +463,14 @@ impl ByteQueue {
         out
     }
 
-    fn clone_from_offset(&self, mut offset: usize, out: &mut [Bytes], max_bytes: usize) -> usize {
-        if offset >= self.len || out.is_empty() || max_bytes == 0 {
+    fn clone_from_cursor(&self, cursor: SendCursor, out: &mut [Bytes], max_bytes: usize) -> usize {
+        let mut offset = cursor.offset;
+        if cursor.chunk == self.chunks.len() || out.is_empty() || max_bytes == 0 {
             return 0;
         }
         let mut count = 0;
         let mut remaining = max_bytes;
-        for chunk in &self.chunks {
-            if offset >= chunk.len() {
-                offset -= chunk.len();
-                continue;
-            }
+        for chunk in self.chunks.range(cursor.chunk..) {
             let take = (chunk.len() - offset).min(remaining);
             out[count] = if offset == 0 && take == chunk.len() {
                 chunk.clone()
@@ -495,8 +502,15 @@ impl ChunkSink for iroh::endpoint::SendStream {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SendCursor {
+    chunk: usize,
+    offset: usize,
+}
+
 #[derive(Default)]
 struct State {
+    cursor: SendCursor,
     // Bytes stay here until the peer has accepted them into its channel buffer.
     pending: ByteQueue,
     acknowledged: u64,
@@ -519,6 +533,23 @@ struct State {
     recovery_deadline: Option<n0_future::time::Instant>,
 }
 impl State {
+    fn restart_upload(&mut self) {
+        self.sent = self.acknowledged;
+        self.cursor = SendCursor::default();
+    }
+
+    fn wrote(&mut self, count: usize) {
+        self.sent += count as u64;
+        self.cursor.offset += count;
+        while let Some(chunk) = self.pending.chunks.get(self.cursor.chunk) {
+            if self.cursor.offset < chunk.len() {
+                break;
+            }
+            self.cursor.offset -= chunk.len();
+            self.cursor.chunk += 1;
+        }
+    }
+
     fn end(&self) -> u64 {
         self.acknowledged + self.pending.len() as u64
     }
@@ -532,8 +563,13 @@ impl State {
         {
             return Err(invalid());
         }
+        let before = self.pending.chunks.len();
         self.pending
             .advance((progress.accepted - self.acknowledged) as usize);
+        self.cursor.chunk -= before - self.pending.chunks.len();
+        if self.cursor.chunk == 0 {
+            self.cursor.offset = (self.sent - progress.accepted) as usize;
+        }
         self.acknowledged = progress.accepted;
         self.remote_delivered = progress.delivered;
         self.fin_acknowledged |= progress.fin;
@@ -597,6 +633,46 @@ impl Drop for BusinessChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_grows_on_full_reads_and_releases_burst_capacity() {
+        let mut limit = INITIAL_READ;
+        for _ in 0..10 {
+            limit = next_read_limit(limit, limit);
+        }
+        assert_eq!(limit, CHUNK_BYTES);
+        assert_eq!(next_read_limit(limit, 1), INITIAL_READ);
+    }
+
+    #[test]
+    fn delayed_ack_moves_cursor_into_shortened_front() {
+        let mut state = State::default();
+        for i in 0..1024 {
+            state.pending.push(Bytes::from_static(b"abcd"));
+            state.wrote(4);
+            assert_eq!(state.cursor.chunk, i + 1);
+        }
+        state.pending.push(Bytes::from_static(b"abcd"));
+        state.wrote(2);
+        state
+            .acknowledge(Progress {
+                accepted: 4097,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut out = [Bytes::new()];
+        assert_eq!(
+            state.pending.clone_from_cursor(state.cursor, &mut out, 4),
+            1
+        );
+        assert_eq!(&out[0][..], b"cd");
+        state.restart_upload();
+        assert_eq!(
+            state.pending.clone_from_cursor(state.cursor, &mut out, 4),
+            1
+        );
+        assert_eq!(&out[0][..], b"bcd");
+    }
 
     struct NoopTransport;
     impl ChannelTransport for NoopTransport {}
@@ -930,7 +1006,8 @@ mod tests {
                 notified.as_mut().enable();
                 let finished = {
                     let mut state = channel.state.lock().unwrap();
-                    state.sent = state.end();
+                    let unsent = (state.end() - state.sent) as usize;
+                    state.wrote(unsent);
                     state.local_fin
                 };
                 channel.signals.read.notify_waiters();
@@ -1071,7 +1148,7 @@ mod tests {
         assert_eq!(write.observed, payload);
         // A replacement carrier starts at the last accepted position.
         write.observed.clear();
-        channel.state.lock().unwrap().sent = accepted;
+        channel.state.lock().unwrap().restart_upload();
         while channel.write_pending(&mut write).await.unwrap() == UploadStep::Wrote {}
         assert_eq!(write.observed, payload[accepted as usize..]);
         assert!(
@@ -1618,7 +1695,8 @@ impl BusinessChannel {
     }
 
     async fn read_local<R: AsyncRead + Unpin>(&self, read: &mut R) -> io::Result<()> {
-        let mut slab = BytesMut::with_capacity(UPLOAD_SLAB_BYTES);
+        let mut slab = BytesMut::new();
+        let mut limit = INITIAL_READ;
         loop {
             let notified = self.signals.read.notified();
             tokio::pin!(notified);
@@ -1646,8 +1724,9 @@ impl BusinessChannel {
                 notified.await;
                 continue;
             }
-            if slab.capacity() < available {
-                slab.reserve(UPLOAD_SLAB_BYTES.max(available));
+            let available = available.min(limit);
+            if slab.capacity() < available || slab.capacity() > limit * 2 {
+                slab = BytesMut::with_capacity(available);
             }
             let mut limited = (&mut slab).limit(available);
             let count = tokio::select! {
@@ -1655,6 +1734,7 @@ impl BusinessChannel {
                 _ = &mut notified => continue,
                 result = read.read_buf(&mut limited) => result?,
             };
+            limit = next_read_limit(limit, count);
             let chunk = if count > 0 {
                 let chunk = slab.split().freeze();
                 let mut usage = self.budget.usage.lock().unwrap();
@@ -2094,7 +2174,7 @@ impl BusinessChannel {
         }
         {
             let mut state = self.state.lock().unwrap();
-            state.sent = state.acknowledged;
+            state.restart_upload();
             state.replay_capacity = send
                 .control()
                 .send_window()
@@ -2147,9 +2227,11 @@ impl BusinessChannel {
             }
             // Clone zero-copy Bytes slices before awaiting QUIC write readiness so
             // state.lock() is never held across an await or QUIC connection lock.
-            state
-                .pending
-                .clone_from_offset(offset, &mut chunks, self.class.upload_batch_bytes())
+            state.pending.clone_from_cursor(
+                state.cursor,
+                &mut chunks,
+                self.class.upload_batch_bytes(),
+            )
         };
         let written = tokio::select! {
             biased;
@@ -2159,7 +2241,7 @@ impl BusinessChannel {
         if written == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        self.state.lock().unwrap().sent += written as u64;
+        self.state.lock().unwrap().wrote(written);
         Ok(UploadStep::Wrote)
     }
 

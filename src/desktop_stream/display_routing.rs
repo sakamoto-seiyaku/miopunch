@@ -99,10 +99,7 @@ pub fn short_display_label(display: &DisplayDescriptor) -> String {
 
 /// Full label for lists: `显示器 2 · 2560×1440 @144Hz · 主屏`.
 pub fn display_label(display: &DisplayDescriptor) -> String {
-    let mut label = format!(
-        "{} · {}×{}",
-        display.name, display.width, display.height
-    );
+    let mut label = format!("{} · {}×{}", display.name, display.width, display.height);
     if display.refresh_hz > 0 {
         label.push_str(&format!(" @{}Hz", display.refresh_hz));
     }
@@ -116,7 +113,14 @@ pub fn display_label(display: &DisplayDescriptor) -> String {
 mod tests {
     use super::*;
 
-    fn display(id: u32, x: i32, y: i32, width: u32, height: u32, primary: bool) -> DisplayDescriptor {
+    fn display(
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        primary: bool,
+    ) -> DisplayDescriptor {
         DisplayDescriptor {
             id,
             name: descriptor_name(id),
@@ -183,7 +187,10 @@ mod tests {
     #[test]
     fn empty_or_overflowing_rect_has_no_mapping() {
         assert_eq!(DesktopRect::new(0, 0, 0, 100).map_pointer(1, 1), None);
-        assert_eq!(DesktopRect::new(i32::MAX, 0, 10, 10).map_pointer(1, 1), None);
+        assert_eq!(
+            DesktopRect::new(i32::MAX, 0, 10, 10).map_pointer(1, 1),
+            None
+        );
     }
 
     #[test]

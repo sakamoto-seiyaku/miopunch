@@ -1869,60 +1869,76 @@ pub mod companion {
             Ok(response)
         }
 
-        async fn status(&mut self) -> io::Result<LocalApiStatusDto> {
-            match self.call(Request::Status).await? {
-                Response::Status { snapshot }
-                    if snapshot.host_mode == LocalApiHostMode::UnixDaemon =>
-                {
-                    Ok(snapshot)
-                }
-                _ => Err(invalid()),
-            }
+        pub async fn snapshot(&mut self) -> io::Result<Snapshot> {
+            self.refresh(false).await
         }
 
-        pub async fn snapshot(&mut self) -> io::Result<Snapshot> {
-            let status = self.status().await?;
-            let mut view = Snapshot {
-                status,
-                peers: Vec::new(),
-                virtual_network: None,
-                files: None,
-                forwards: None,
-            };
-            if view.status.stage != LocalApiStage::Running {
-                return Ok(view);
-            }
-            let Response::Peers { peers } = self.call(Request::Peers).await? else {
-                return Err(invalid());
-            };
-            view.peers = peers;
-            let Response::VirtualNetworkStatus { status } =
-                self.call(Request::VirtualNetworkStatus).await?
-            else {
-                return Err(invalid());
-            };
-            view.virtual_network = Some(status);
-            if view.status.access_tier != LocalApiAccessTier::ReadOnly {
-                let Response::Files { tasks } = self.call(Request::FilesList).await? else {
-                    return Err(invalid());
-                };
-                let Response::Forwards { entries } = self.call(Request::ForwardList).await? else {
-                    return Err(invalid());
-                };
-                view.files = Some(tasks);
-                view.forwards = Some(entries);
-            }
-            let after = self.status().await?;
-            if after.node_id != view.status.node_id
-                || after.network_id != view.status.network_id
-                || after.stage != view.status.stage
-                || after.access_tier != view.status.access_tier
-            {
-                return Err(invalid());
-            }
-            view.status = after;
+        /// Wake early on node or visible task changes, refreshing unversioned
+        /// sections after at most two seconds. Use snapshot() after a command.
+        pub async fn snapshot_after_change(&mut self) -> io::Result<Snapshot> {
+            self.refresh(true).await
+        }
+
+        async fn refresh(&mut self, wait_for_change: bool) -> io::Result<Snapshot> {
+            use crate::local_api::UnixRead;
+            use crate::local_frame::{WRITE_TIMEOUT, write_json_frame_with_timeout};
+
+            // Do not return a cancelled or partially consumed stream to the pool.
+            let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
+            let view = timeout(Duration::from_secs(15), async {
+                let request = UnixRead::UnixSnapshot { wait_for_change };
+                write_json_frame_with_timeout(&mut stream, &request, WRITE_TIMEOUT)
+                    .await
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                read_snapshot(&mut stream).await
+            })
+            .await??;
+            self.stream = Some(stream);
             Ok(view)
         }
+    }
+
+    async fn read_snapshot(stream: &mut UnixStream) -> io::Result<Snapshot> {
+        async fn section(stream: &mut UnixStream) -> io::Result<Response> {
+            crate::local_api::read_response(stream)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+        }
+        let Response::Status { snapshot: status } = section(stream).await? else {
+            return Err(invalid());
+        };
+        if status.host_mode != LocalApiHostMode::UnixDaemon {
+            return Err(invalid());
+        }
+        let mut view = Snapshot {
+            status,
+            peers: Vec::new(),
+            virtual_network: None,
+            files: None,
+            forwards: None,
+        };
+        if view.status.stage != LocalApiStage::Running {
+            return Ok(view);
+        }
+        let Response::Peers { peers } = section(stream).await? else {
+            return Err(invalid());
+        };
+        view.peers = peers;
+        let Response::VirtualNetworkStatus { status } = section(stream).await? else {
+            return Err(invalid());
+        };
+        view.virtual_network = Some(status);
+        if view.status.access_tier != LocalApiAccessTier::ReadOnly {
+            let Response::Files { tasks } = section(stream).await? else {
+                return Err(invalid());
+            };
+            let Response::Forwards { entries } = section(stream).await? else {
+                return Err(invalid());
+            };
+            view.files = Some(tasks);
+            view.forwards = Some(entries);
+        }
+        Ok(view)
     }
 
     #[cfg(test)]
@@ -1954,8 +1970,13 @@ pub mod companion {
                     .unwrap(),
                 Response::Ok
             ));
-            let active = client.snapshot().await.unwrap();
+            // An offline cursor must not wait for an additional change after Init.
+            let active = client.snapshot_after_change().await.unwrap();
             assert_eq!(active.status.stage, LocalApiStage::Running);
+            assert!(matches!(
+                client.call(Request::Ping { seq: 33 }).await.unwrap(),
+                Response::Pong { seq: 33 }
+            ));
             assert!(active.status.node_id.is_some());
             assert!(active.virtual_network.is_some());
             assert!(active.files.is_some() && active.forwards.is_some());

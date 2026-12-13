@@ -31,11 +31,6 @@ const PROFILE_LINKED: u32 = 0x4c49_4e4b;
 const PROFILE_EMBEDDED: u32 = 0x4d42_4544;
 pub(super) const MAX_DIB_BYTES: usize = 65 * 1024 * 1024;
 
-pub(super) struct PngAndDib {
-    pub png: Vec<u8>,
-    pub dib: Vec<u8>,
-}
-
 struct Apartment;
 
 impl Apartment {
@@ -62,11 +57,11 @@ pub(super) fn read_png(data: &[u8]) -> Result<Vec<u8>, ClipboardError> {
     Ok(data[..length].to_vec())
 }
 
-pub(super) fn decode(png: Vec<u8>) -> Result<PngAndDib, ClipboardError> {
-    let dimensions = png_dimensions(&png)?;
+pub(super) fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, ClipboardError> {
+    let dimensions = png_dimensions(png)?;
     let _apartment = Apartment::init()?;
     let factory = factory()?;
-    let source = bgra_source(&factory, &CLSID_WICPngDecoder, &png, dimensions)?;
+    let source = bgra_source(&factory, &CLSID_WICPngDecoder, png, dimensions)?;
     let (width, height) = dimensions;
     let stride = width * 4;
     let size = (stride * height) as usize;
@@ -89,7 +84,7 @@ pub(super) fn decode(png: Vec<u8>) -> Result<PngAndDib, ClipboardError> {
     }
     unsafe { source.CopyPixels(null(), stride, &mut dib[DIB_V5_HEADER..]) }
         .map_err(|_| ClipboardError::Protocol)?;
-    Ok(PngAndDib { png, dib })
+    Ok(dib)
 }
 
 pub(super) fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, ClipboardError> {
@@ -317,15 +312,15 @@ mod tests {
         assert_eq!(png_dimensions(&png).unwrap(), (3, 2));
         assert_eq!(png_length(&png).unwrap(), png.len());
         assert!(read_png(&png[..png.len() - 1]).is_err());
-        let result = decode(png).unwrap();
+        let result = png_to_dib(&png).unwrap();
         assert_eq!(
-            &result.dib[DIB_V5_HEADER..],
+            &result[DIB_V5_HEADER..],
             &[
                 0, 0, 255, 255, 10, 20, 30, 255, 0, 255, 0, 255, 255, 0, 0, 255, 50, 60, 70, 255,
                 0, 255, 255, 255,
             ]
         );
-        assert_eq!(le32(&result.dib, 8) as i32, -2);
+        assert_eq!(le32(&result, 8) as i32, -2);
 
         let mut dib = test_dib(DIB_V5_HEADER, 32, BI_BITFIELDS);
         for (offset, value) in [
@@ -342,8 +337,8 @@ mod tests {
         dib.extend_from_slice(&bottom);
         dib.extend_from_slice(&top);
         let png = dib_to_png(&dib).unwrap();
-        let result = decode(png).unwrap();
-        assert_eq!(&result.dib[DIB_V5_HEADER..], &[top, bottom].concat());
+        let result = png_to_dib(&png).unwrap();
+        assert_eq!(&result[DIB_V5_HEADER..], &[top, bottom].concat());
         dib[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
         assert_eq!(
             dib_to_png(&dib),

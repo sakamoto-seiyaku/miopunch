@@ -429,12 +429,120 @@ impl PendingApproval<'_> {
 pub struct OperationJournal {
     pub entries: Vec<OperationEntry>,
 }
+// Native storage is opt-in. Keep the portable backup and peer JSON shapes
+// unchanged; an older reader must reject, not ignore, a compact journal.
+const COMPACT_JOURNAL: &[u8] = b"MioCube-operations-2\n";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalStorage {
+    #[serde(with = "crate::management_record::stored_records")]
+    originals: ManagementRecords,
+    // Index zero is the empty history. Every edge points strictly backwards.
+    edges: Vec<(usize, usize)>,
+    entries: Vec<(OperationEntry, usize)>,
+}
+
 impl OperationJournal {
+    /// Encode verified evidence once, preserving original order on each branch.
+    pub fn storage_bytes(&self, network: NetworkAnchor) -> io::Result<Vec<u8>> {
+        self.verify(network)?;
+        let mut originals = Vec::new();
+        let mut edges = Vec::new();
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut records = std::collections::HashMap::new();
+        let mut prefixes = std::collections::HashMap::new();
+        for entry in &self.entries {
+            let mut tip = 0;
+            for record in &entry.receipt_history {
+                let index = *records.entry(record).or_insert_with(|| {
+                    originals.push(record.clone());
+                    originals.len() - 1
+                });
+                let edge = (tip, index);
+                tip = *prefixes.entry(edge).or_insert_with(|| {
+                    edges.push(edge);
+                    edges.len()
+                });
+            }
+            entries.push((
+                OperationEntry {
+                    operation: entry.operation.clone(),
+                    approval: entry.approval.clone(),
+                    first_delivery_recipient: entry.first_delivery_recipient,
+                    receipt_history: Vec::new(),
+                },
+                tip,
+            ));
+        }
+        let mut bytes = COMPACT_JOURNAL.to_vec();
+        serde_json::to_writer(
+            &mut bytes,
+            &JournalStorage {
+                originals,
+                edges,
+                entries,
+            },
+        )?;
+        Ok(bytes)
+    }
+
+    /// Decode either native format. Limit expansion of shared records into
+    /// the legacy owned entry API before cloning any of their payloads.
+    pub fn from_storage_bytes(
+        network: NetworkAnchor,
+        bytes: &[u8],
+        max_expanded_bytes: usize,
+    ) -> io::Result<Self> {
+        let Some(payload) = bytes.strip_prefix(COMPACT_JOURNAL) else {
+            let legacy: Self = serde_json::from_slice(bytes)?;
+            legacy.verify(network)?;
+            return Ok(legacy);
+        };
+        let storage: JournalStorage = serde_json::from_slice(payload)?;
+        if storage.entries.len() > MAX_OPERATIONS {
+            return Err(rejected());
+        }
+        let mut costs = vec![0usize];
+        for &(parent, index) in &storage.edges {
+            let record = storage.originals.get(index).ok_or_else(rejected)?;
+            let cost = costs
+                .get(parent)
+                .ok_or_else(rejected)?
+                .checked_add(std::mem::size_of_val(record))
+                .and_then(|n| n.checked_add(record.0.len()))
+                .and_then(|n| n.checked_add(record.1.as_ref().map_or(0, Vec::len)))
+                .ok_or_else(rejected)?;
+            costs.push(cost);
+        }
+        let mut remaining = max_expanded_bytes;
+        let mut journal = Self::default();
+        for (mut entry, mut tip) in storage.entries {
+            if !entry.receipt_history.is_empty() {
+                return Err(rejected());
+            }
+            remaining = remaining
+                .checked_sub(*costs.get(tip).ok_or_else(rejected)?)
+                .ok_or_else(rejected)?;
+            while tip != 0 {
+                let (parent, index) = storage.edges[tip - 1];
+                entry.receipt_history.push(storage.originals[index].clone());
+                tip = parent;
+            }
+            entry.receipt_history.reverse();
+            journal.entries.push(entry);
+        }
+        journal.verify(network)?;
+        Ok(journal)
+    }
+
     pub fn verify(&self, network: NetworkAnchor) -> io::Result<()> {
         if self.entries.len() > MAX_OPERATIONS {
             return Err(rejected());
         }
         let mut ids = std::collections::BTreeSet::new();
+        let mut auth = ManagementAuth::new(network);
+        let mut prefix: &[(Vec<u8>, Option<Vec<u8>>)] = &[];
         for entry in &self.entries {
             entry.operation.check_description(network)?;
             if !ids.insert(entry.operation.id) {
@@ -442,8 +550,13 @@ impl OperationJournal {
             }
             if let Some(approval) = &entry.approval {
                 approval.verify(&entry.operation, network)?;
-                let auth = ManagementAuth::replay_records(network, &entry.receipt_history)
+                if !entry.receipt_history.starts_with(prefix) {
+                    auth = ManagementAuth::new(network);
+                    prefix = &[];
+                }
+                auth.replay_page(&entry.receipt_history[prefix.len()..])
                     .map_err(io::Error::other)?;
+                prefix = &entry.receipt_history;
                 if !auth.contains_operation(approval.record_id()) {
                     return Err(rejected());
                 }
@@ -620,6 +733,7 @@ fn rejected() -> io::Error {
 #[cfg(test)]
 mod operations_tests {
     //! Public domain invariants behind the real Native/Browser device operations.
+    use super::{COMPACT_JOURNAL, JournalStorage};
     use crate::{
         credential_custody::{
             CustodyJournal, CustodyOffer, CustodyProbe, CustodyProof, CustodyReceipt,
@@ -628,6 +742,7 @@ mod operations_tests {
             ApprovalContext, ApprovalDecision, DeviceAction, DeviceOperation, OperationJournal,
         },
         management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor},
+        service_protocol::ManagementRecords,
     };
     use p2panda_auth::{
         Access, GroupsExtensionArgs,
@@ -1138,6 +1253,35 @@ mod operations_tests {
         assert!(reopened.get(fresh.id).unwrap().recipient_confirmed());
         assert_eq!(reopened.get(fresh.id).unwrap().delivery().unwrap(), None);
         reopened.verify(anchor).unwrap();
+    }
+
+    #[test]
+    fn compact_journal_preserves_divergent_receipts_and_bounds_expansion() {
+        let (_, _, member, anchor, auth) = network();
+        let local = member.verifying_key();
+        let mut journal = OperationJournal::default();
+        for _ in 0..2 {
+            let op =
+                DeviceOperation::propose(anchor, &auth, local, DeviceAction::Leave, local).unwrap();
+            let approval = op.approve(anchor, &auth, &member).unwrap();
+            let mut history: ManagementRecords =
+                auth.headers().iter().cloned().map(|h| (h, None)).collect();
+            history.push((approval.record.clone(), None));
+            journal.retain(op).unwrap();
+            journal.approve(approval, history).unwrap();
+        }
+        let bytes = journal.storage_bytes(anchor).unwrap();
+        let storage: JournalStorage =
+            serde_json::from_slice(&bytes[COMPACT_JOURNAL.len()..]).unwrap();
+        assert_eq!(storage.originals.len(), auth.headers().len() + 2);
+        assert_eq!(storage.edges.len(), storage.originals.len());
+        assert!(OperationJournal::from_storage_bytes(anchor, &bytes, 1).is_err());
+        let legacy = serde_json::to_vec(&journal).unwrap();
+        for encoded in [&bytes, &legacy] {
+            let restored =
+                OperationJournal::from_storage_bytes(anchor, encoded, 1024 * 1024).unwrap();
+            assert_eq!(serde_json::to_vec(&restored).unwrap(), legacy);
+        }
     }
 
     #[test]

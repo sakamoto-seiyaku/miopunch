@@ -2790,13 +2790,11 @@ async fn run_cli_pipe_accept_loop(
             continue;
         }
         let api = api.clone();
-        let config = config.clone();
         let cancel = shutdown.child_token();
         connections.spawn(async move {
-            let authenticate = |pipe: &NamedPipeServer| {
-                let effective =
-                    super::config::resolve_effective_operator_sid(&config.data_dir).ok();
-                let operator = effective.as_ref().and_then(|op| op.sid());
+            // LocalAPI reads policy off-thread and fences this same observation
+            // against the live operator epoch after token classification.
+            let authenticate = |pipe: &NamedPipeServer, operator: Option<&str>| {
                 let tier =
                     validate_cli_pipe_client(pipe, operator).map(LocalApiAccessTier::from)?;
                 let mut pid = 0;
@@ -2816,7 +2814,10 @@ async fn run_cli_pipe_accept_loop(
                     transport_label: "windows-service-pipe".to_owned(),
                 })
             };
-            if let Err(error) = api.serve_stream(pipe, authenticate, cancel).await {
+            if let Err(error) = api
+                .serve_authenticated_stream(pipe, authenticate, cancel, None)
+                .await
+            {
                 tracing::debug!(%error, "CLI pipe session closed");
             }
         });

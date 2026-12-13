@@ -1,7 +1,10 @@
 //! The "Server" side of the client. Uses the `ClientConnManager`.
 // Based on tailscale/derp/derp_server.go
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use dashmap::DashMap;
 use iroh_base::EndpointId;
@@ -32,12 +35,61 @@ pub struct Clients(Arc<Inner>);
 struct Inner {
     /// The list of all currently connected clients.
     clients: DashMap<EndpointId, ClientState>,
-    /// Map of which client has sent where
-    sent_to: DashMap<EndpointId, HashSet<EndpointId>>,
+}
+
+// One identity generation spans duplicate connection promotion. Weak edges
+// allow cleanup after releasing the registry shard, even for self-delivery.
+#[derive(Debug, Default)]
+struct Links {
+    outgoing: Mutex<HashMap<EndpointId, Weak<Links>>>,
+    incoming: Mutex<HashMap<EndpointId, Weak<Links>>>,
+}
+
+impl Links {
+    fn record(src: EndpointId, from: &Arc<Self>, dst: EndpointId, to: &Arc<Self>) {
+        let mut outgoing = from.outgoing.lock().unwrap();
+        let recipient = Arc::downgrade(to);
+        if outgoing
+            .get(&dst)
+            .is_some_and(|link| link.ptr_eq(&recipient))
+        {
+            return;
+        }
+        outgoing.insert(dst, recipient);
+        to.incoming
+            .lock()
+            .unwrap()
+            .insert(src, Arc::downgrade(from));
+    }
+
+    fn unlink(self: &Arc<Self>, id: EndpointId) -> HashMap<EndpointId, Weak<Self>> {
+        let generation = Arc::downgrade(self);
+        let incoming = std::mem::take(&mut *self.incoming.lock().unwrap());
+        for sender in incoming.into_values().filter_map(|link| link.upgrade()) {
+            let mut edges = sender.outgoing.lock().unwrap();
+            if edges.get(&id).is_some_and(|link| link.ptr_eq(&generation)) {
+                edges.remove(&id);
+            }
+        }
+        let mut outgoing = std::mem::take(&mut *self.outgoing.lock().unwrap());
+        outgoing.retain(|_, link| {
+            let Some(peer) = link.upgrade() else {
+                return false;
+            };
+            let mut edges = peer.incoming.lock().unwrap();
+            if edges.get(&id).is_some_and(|link| link.ptr_eq(&generation)) {
+                edges.remove(&id);
+                return true;
+            }
+            false
+        });
+        outgoing
+    }
 }
 
 #[derive(Debug)]
 struct ClientState {
+    links: Arc<Links>,
     active: Client,
     inactive: Vec<Client>,
 }
@@ -94,6 +146,7 @@ impl Clients {
             }
             dashmap::Entry::Vacant(entry) => {
                 entry.insert(ClientState {
+                    links: Arc::default(),
                     active: client,
                     inactive: Vec::new(),
                 });
@@ -116,9 +169,7 @@ impl Clients {
             %connection_id, "unregistering client"
         );
 
-        let mut notify_peers = None;
-
-        self.0.clients.remove_if_mut(&endpoint_id, |_id, state| {
+        let removed = self.0.clients.remove_if_mut(&endpoint_id, |_id, state| {
             if state.active.connection_id() == connection_id {
                 // The unregistering client is the currently active client
                 if let Some(last_inactive_client) = state.inactive.pop() {
@@ -130,9 +181,6 @@ impl Clients {
                     // Don't remove the entry from client map.
                     false
                 } else {
-                    // No inactive clients: collect sent_to set for peer-gone notifications.
-                    notify_peers = self.0.sent_to.remove(&endpoint_id).map(|(_, peers)| peers);
-                    // Remove entry from the client map.
                     true
                 }
             } else {
@@ -146,29 +194,28 @@ impl Clients {
             }
         });
 
-        // Inform peers that this endpoint is gone.
-        // Done outside the remove_if_mut closure to avoid DashMap deadlocks.
-        if let Some(peers) = notify_peers {
-            for peer_id in peers {
-                if let Some(peer) = self.0.clients.get(&peer_id) {
-                    match peer.active.try_send_peer_gone(endpoint_id) {
-                        Ok(_) => {}
-                        Err(TrySendError::Full(_)) => {
-                            debug!(
-                                dst = %peer_id.fmt_short(),
-                                "client too busy to receive peer gone notification, dropping"
-                            );
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            debug!(
-                                dst = %peer_id.fmt_short(),
-                                "can no longer write to client, dropping peer gone notification"
-                            );
-                        }
-                    }
+        if let Some((_, state)) = removed {
+            for (peer_id, generation) in state.links.unlink(endpoint_id) {
+                let queue = self.0.clients.get(&peer_id).and_then(|peer| {
+                    generation
+                        .ptr_eq(&Arc::downgrade(&peer.links))
+                        .then(|| peer.active.control_queue())
+                });
+                if let Some(queue) = queue
+                    && queue
+                        .try_send(crate::protos::relay::RelayToClientMsg::EndpointGone(
+                            endpoint_id,
+                        ))
+                        .is_err()
+                {
+                    debug!(dst = %peer_id.fmt_short(), "dropping peer gone notification");
                 }
             }
         }
+    }
+
+    pub(super) fn connected(&self, id: EndpointId) -> bool {
+        self.0.clients.contains_key(&id)
     }
 
     /// Disconnects connections registered for `endpoint_id`.
@@ -206,6 +253,9 @@ impl Clients {
         src: EndpointId,
         metrics: &Metrics,
     ) -> Result<(), ForwardPacketError> {
+        // The sending actor unregisters only after this call returns. Never
+        // nest shard guards: src and dst can hash to the same shard.
+        let sender = self.0.clients.get(&src).map(|state| state.links.clone());
         let Some(client) = self.0.clients.get(&dst) else {
             debug!(dst = %dst.fmt_short(), "no connected client, dropped packet");
             metrics.send_packets_dropped.inc();
@@ -213,8 +263,9 @@ impl Clients {
         };
         match client.active.try_send_packet(src, data) {
             Ok(_) => {
-                // Record sent_to relationship
-                self.0.sent_to.entry(src).or_default().insert(dst);
+                if let Some(sender) = sender {
+                    Links::record(src, &sender, dst, &client.links);
+                }
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
@@ -282,6 +333,23 @@ mod tests {
             }
             Some(Err(err)) => Err(err).anyerr(),
             None => n0_error::bail_any!("Unexpected EOF, expected frame {frame_type:?}"),
+        }
+    }
+
+    #[test]
+    fn recipient_churn_and_delayed_cleanup_preserve_only_live_edges() {
+        let a = SecretKey::from_bytes(&[1; 32]).public();
+        let b = SecretKey::from_bytes(&[2; 32]).public();
+        let sender = Arc::new(Links::default());
+        for _ in 0..100 {
+            let old = Arc::new(Links::default());
+            let new = Arc::new(Links::default());
+            Links::record(a, &sender, b, &old);
+            Links::record(a, &sender, b, &new);
+            old.unlink(b);
+            assert_eq!(sender.outgoing.lock().unwrap().len(), 1);
+            new.unlink(b);
+            assert!(sender.outgoing.lock().unwrap().is_empty());
         }
     }
 

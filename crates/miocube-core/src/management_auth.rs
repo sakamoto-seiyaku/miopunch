@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use p2panda_auth::group::resolver::StrongRemove;
@@ -214,8 +214,11 @@ pub struct EffectiveMember {
 pub struct ManagementAuth {
     anchor: NetworkAnchor,
     state: State,
+    devices: OnceLock<HashMap<VerifyingKey, Access>>,
+    revision: Hash,
+    observed: HashSet<VerifyingKey>,
     log_heads: HashMap<(VerifyingKey, [u8; 16]), (u32, Hash)>,
-    headers: Vec<Vec<u8>>,
+    headers: Arc<Vec<Vec<u8>>>,
     demotion_cutoffs: std::collections::BTreeMap<Hash, (VerifyingKey, ServiceFrontierCutoff)>,
     verified_headers: HashMap<Hash, Arc<Header<ManagementExtension>>>,
 }
@@ -236,13 +239,31 @@ impl PreparedManagementRecord {
     }
 }
 
+pub(crate) fn history_seed(anchor: NetworkAnchor) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"miocube/applied-history/v1\0");
+    hasher.update(anchor.root.as_bytes());
+    hasher.update(anchor.genesis.as_bytes());
+    Hash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+pub(crate) fn history_step(previous: Hash, id: Hash) -> Hash {
+    let mut pair = [0; 64];
+    pair[..32].copy_from_slice(previous.as_bytes());
+    pair[32..].copy_from_slice(id.as_bytes());
+    Hash::digest(&pair)
+}
+
 impl ManagementAuth {
     pub fn new(anchor: NetworkAnchor) -> Self {
         Self {
             anchor,
             state: Crdt::init(),
+            devices: OnceLock::new(),
+            revision: history_seed(anchor),
+            observed: HashSet::new(),
             log_heads: HashMap::new(),
-            headers: Vec::new(),
+            headers: Arc::default(),
             verified_headers: HashMap::new(),
             demotion_cutoffs: Default::default(),
         }
@@ -368,11 +389,29 @@ impl ManagementAuth {
         {
             self.demotion_cutoffs.insert(id, (*target, cutoff));
         }
+        self.devices.take();
+        self.revision = history_step(self.revision, id);
+        let mut observe = |member: &GroupMember<VerifyingKey>| {
+            if let GroupMember::Individual(node) = member {
+                self.observed.insert(*node);
+            }
+        };
+        match &header.extensions.group.action {
+            GroupAction::Create { initial_members } => {
+                for (member, _) in initial_members {
+                    observe(member);
+                }
+            }
+            GroupAction::Add { member, .. }
+            | GroupAction::Remove { member }
+            | GroupAction::Promote { member, .. }
+            | GroupAction::Demote { member, .. } => observe(member),
+        }
         self.log_heads.insert(
             (header.verifying_key, header.extensions.log_id),
             (header.seq_num, id),
         );
-        self.headers.push(bytes);
+        Arc::make_mut(&mut self.headers).push(bytes);
         self.verified_headers.insert(id, header);
         id
     }
@@ -397,10 +436,17 @@ impl ManagementAuth {
         records: &[(Vec<u8>, Option<Vec<u8>>)],
     ) -> Result<Self, AuthError> {
         let mut auth = Self::new(anchor);
-        for (header, body) in records {
-            auth.accept_record(header, body.as_deref())?;
-        }
+        auth.replay_page(records)?;
         Ok(auth)
+    }
+
+    /// Append ordered originals to a private, unpublished replay. On any
+    /// error discard the replay: earlier records in this page may be applied.
+    pub fn replay_page(&mut self, records: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<(), AuthError> {
+        for (header, body) in records {
+            self.accept_record(header, body.as_deref())?;
+        }
+        Ok(())
     }
 
     /// The signed originals rebuild the causal graph. Persist exactly the
@@ -409,6 +455,12 @@ impl ManagementAuth {
         let mut members = self.state.members(self.anchor.root);
         members.sort_by_key(|(id, _)| *id.as_bytes());
         p2panda_core::cbor::encode_cbor(&members)
+    }
+
+    /// Order-sensitive commitment to the anchor and complete verified
+    /// originals. Signed header IDs already bind the body hash and length.
+    pub fn revision(&self) -> Hash {
+        self.revision
     }
 
     pub fn headers(&self) -> &[Vec<u8>] {
@@ -441,8 +493,7 @@ impl ManagementAuth {
     /// Current daily role only. Genesis actions require the root signature
     /// and are always checked against their own causal predecessor in policy.
     pub fn is_daily_administrator(&self, target: VerifyingKey) -> bool {
-        self.effective_members()
-            .any(|member| member.id == target && member.administrator)
+        self.target_access(target) == Some(Access::manage())
     }
 
     /// The verified membership at signed causal heads. Service records use
@@ -558,51 +609,20 @@ impl ManagementAuth {
     /// Unknown identities remain eligible for restricted bootstrap proof;
     /// known removed identities are rejected before requesting history.
     pub fn known_removed(&self, target: VerifyingKey) -> bool {
-        let observed =
-            self.state
-                .inner
-                .operations
-                .values()
-                .any(|operation| match &operation.action {
-                    GroupAction::Create { initial_members } => initial_members
-                        .iter()
-                        .any(|(member, _)| *member == GroupMember::Individual(target)),
-                    GroupAction::Add { member, .. }
-                    | GroupAction::Remove { member }
-                    | GroupAction::Promote { member, .. }
-                    | GroupAction::Demote { member, .. } => {
-                        *member == GroupMember::Individual(target)
-                    }
-                });
-        observed && !self.nodes().iter().any(|(id, _)| *id == target)
+        self.observed.contains(&target) && self.target_access(target).is_none()
     }
 
     /// Device identities present in verified history but absent from the
     /// current authorization view. A later valid re-add removes the identity
     /// from this list.
     pub fn removed_nodes(&self) -> Vec<VerifyingKey> {
-        let current = self.nodes();
-        let mut removed = Vec::new();
-        for operation in self.state.inner.operations.values() {
-            let members: Vec<_> = match &operation.action {
-                GroupAction::Create { initial_members } => {
-                    initial_members.iter().map(|(member, _)| member).collect()
-                }
-                GroupAction::Add { member, .. }
-                | GroupAction::Remove { member }
-                | GroupAction::Promote { member, .. }
-                | GroupAction::Demote { member, .. } => vec![member],
-            };
-            for member in members {
-                if let GroupMember::Individual(node) = member
-                    && *node != self.anchor.root
-                    && !current.iter().any(|(id, _)| id == node)
-                    && !removed.contains(node)
-                {
-                    removed.push(*node);
-                }
-            }
-        }
+        let mut removed: Vec<_> = self
+            .observed
+            .iter()
+            .copied()
+            .filter(|&node| node != self.anchor.root && self.target_access(node).is_none())
+            .collect();
+        removed.sort_unstable();
         removed
     }
 
@@ -647,7 +667,7 @@ impl ManagementAuth {
     /// resume after a valid removal and a later, separately authorized rejoin.
     /// Filtered removals remain corrections rather than permanent tombstones.
     pub fn membership_authorization_valid(&self, id: Hash, target: VerifyingKey) -> bool {
-        if !self.nodes().iter().any(|(node, _)| *node == target) || self.filtered_operation(id) {
+        if self.target_access(target).is_none() || self.filtered_operation(id) {
             return false;
         }
         let Some(grant) = self.state.inner.operations.get(&id) else {
@@ -953,6 +973,27 @@ mod decision_tests {
             assert_eq!(header.verifying_key, author);
             auth.accept_record(record.header(), record.body()).unwrap();
         }
+        let originals: Vec<_> = records
+            .iter()
+            .map(|r| (r.header().to_vec(), r.body().map(Vec::from)))
+            .collect();
+        let mut replay = ManagementAuth::new(anchor);
+        for page in originals.chunks(2) {
+            replay.replay_page(page).unwrap();
+            assert_eq!(replay.target_access(anchor.root), None);
+            for (id, access) in replay.nodes() {
+                assert_eq!(replay.target_access(id), Some(access));
+                assert!(!replay.known_removed(id));
+            }
+        }
+        assert_eq!(
+            auth.member_view_bytes().unwrap(),
+            replay.member_view_bytes().unwrap()
+        );
+        assert_eq!(auth.removed_nodes(), replay.removed_nodes());
+        assert!(replay.replay_page(&[(vec![0], None)]).is_err());
+        let snapshot = auth.clone();
+        assert!(std::ptr::eq(auth.headers(), snapshot.headers()));
         assert!(auth.filtered_operation(ids[2]));
         assert_eq!(auth.tips(), vec![ids[4]]);
         assert_eq!(auth.target_access(admin), Some(Access::read()));

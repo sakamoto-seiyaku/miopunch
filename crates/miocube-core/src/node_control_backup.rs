@@ -322,6 +322,8 @@ pub struct PendingAdmissionReceipt {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NativeRotationState {
+    /// Highest generation allocated, including discarded takeover rounds.
+    pub high_water: u64,
     pub rotations: Vec<RetainedRotation>,
     pub acknowledgements: Vec<RetainedRotationAck>,
     pub materials: Vec<RetainedRotationMaterial>,
@@ -330,7 +332,8 @@ pub struct NativeRotationState {
 }
 impl NativeRotationState {
     pub fn verify_shape(&self) -> io::Result<()> {
-        if self.rotations.len() > 4096
+        if self.high_water > i64::MAX as u64
+            || self.rotations.len() > 4096
             || self.acknowledgements.len() > 4096
             || self.materials.len() > 4096
             || self.pending_receipts.len() > 4096
@@ -339,7 +342,8 @@ impl NativeRotationState {
         }
         let mut generations = std::collections::BTreeSet::new();
         for rotation in &self.rotations {
-            if rotation.generation > i64::MAX as u64
+            if rotation.generation == 0
+                || rotation.generation > self.high_water
                 || !generations.insert(rotation.generation)
                 || rotation.proposal.is_empty()
                 || rotation.proposal.len() > 1024 * 1024
@@ -594,6 +598,7 @@ mod tests {
         )
         .with_ip_addr("192.0.2.1:443".parse().unwrap());
         let state = NativeRotationState {
+            high_water: 2,
             rotations: vec![RetainedRotation {
                 generation: 1,
                 proposal: encode(&signed_proposal).unwrap(),
@@ -662,6 +667,7 @@ mod tests {
         assert!(extra_orphan.verify_cryptographic(anchor).is_err());
 
         let only_orphan = NativeRotationState {
+            high_water: 1,
             rotations: Vec::new(),
             acknowledgements: Vec::new(),
             materials: vec![RetainedRotationMaterial {
@@ -675,14 +681,21 @@ mod tests {
     }
 
     #[test]
-    fn native_rotation_deserializes_legacy_payload_without_pending_receipts() {
-        let legacy = serde_json::json!({
-            "rotations": [],
-            "acknowledgements": [],
-            "materials": []
-        });
-        let decoded: NativeRotationState = serde_json::from_value(legacy).unwrap();
-        assert!(decoded.pending_receipts.is_empty());
-        assert!(decoded.verify_shape().is_ok());
+    fn rotation_fence_is_required_even_without_retained_decisions() {
+        let empty = NativeRotationState::default();
+        let mut payload = serde_json::to_value(&empty).unwrap();
+        let decoded: NativeRotationState = serde_json::from_value(payload.clone()).unwrap();
+        decoded.verify_shape().unwrap();
+        assert_eq!(decoded.high_water, 0);
+        payload.as_object_mut().unwrap().remove("high_water");
+        assert!(serde_json::from_value::<NativeRotationState>(payload).is_err());
+
+        let (anchor, mut state) = sample_rotation_state();
+        state.high_water = 0;
+        assert!(state.verify_cryptographic(anchor).is_err());
+        state.high_water = i64::MAX as u64;
+        state.verify_cryptographic(anchor).unwrap();
+        state.high_water += 1;
+        assert!(state.verify_shape().is_err());
     }
 }

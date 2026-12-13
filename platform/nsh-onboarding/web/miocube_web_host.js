@@ -1,17 +1,134 @@
 import init, { BrowserNetwork } from './pkg/miocube_browser.js';
 import { createPlayer } from './nsh.js';
 
-// An SDK observer owns its subscription, but async &mut self methods borrow
-// the handle until settlement. Serialize *all* handle accesses, including reads.
-let tail = Promise.resolve();
-function serialized(run) {
-  const result = tail.then(run);
-  tail = result.catch(() => {});
-  return result;
+// A page has one lease at a time. Only &self calls can overlap. Observers
+// own their subscriptions and Web responses own their SDK request slots;
+// neither holds a borrow while waiting for an event.
+class PageLease {
+  calls = new Set();
+  queue = [];
+  writing = false;
+  usingTerminal = false;
+  refreshNumber = 0;
+  generation = {};
+
+  bind(handle) {
+    this.node = handle;
+    this.cancel = handle.cancellation_handle();
+    if (this.closing) this.cancel.cancel();
+  }
+
+  run(action, { exclusive = false, session = false, observe = false } = {}) {
+    if (this.closing) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (exclusive) terminal?.wait?.interrupt();
+      this.queue.push({ action, exclusive, session, observe, generation: this.generation, resolve, reject });
+      this.admit();
+    });
+  }
+
+  admit() {
+    // Writers are FIFO. Short observations can pass a waiting writer while
+    // a shared exchange is still active, but never a live mutable borrow.
+    while (!this.closing && !this.writing && this.queue.length) {
+      let index = 0;
+      if (this.calls.size) {
+        index = this.queue.findIndex(job => job.exclusive || !(job.session && this.usingTerminal));
+        if (index >= 0 && this.queue[index].exclusive)
+          index = this.queue.findIndex(job => job.observe && !(job.session && this.usingTerminal));
+        if (index < 0) return;
+      }
+      const [job] = this.queue.splice(index, 1);
+      this.writing = job.exclusive;
+      if (job.session) this.usingTerminal = true;
+      const call = Promise.resolve().then(() => {
+        if (!this.closing && job.generation === this.generation) return job.action(this.node);
+      }).finally(() => {
+        this.calls.delete(call);
+        if (job.session) this.usingTerminal = false;
+        this.writing = false;
+        this.admit();
+      });
+      this.calls.add(call);
+      call.then(job.resolve, job.reject);
+    }
+  }
+
+  dismiss() {
+    pending = undefined;
+    desktop?.close();
+    terminal?.wait?.interrupt();
+    inspection?.abort();
+    previewOwner?.cancel();
+    for (const id of ['picker', 'preview', 'share']) byId(id).close();
+  }
+
+  // Called only under an exclusive borrow or after the final drain.
+  async release() {
+    this.generation = {};
+    this.watching = undefined;
+    this.ready = false;
+    this.dismiss();
+    const { node, cancel } = this;
+    this.node = this.cancel = undefined;
+    terminal = forward = previousFiles = projection = this.fileWatch = undefined;
+    cancelAnimationFrame(paint);
+    paint = undefined;
+    message = '';
+    if (!node) return;
+    replaced = true;
+    try {
+      await node.close();
+    } finally {
+      cancel.free();
+      node.free();
+    }
+  }
+
+  close(permanent = true) {
+    if (permanent) this.stopped = true;
+    if (!this.closing) {
+      this.closing = Promise.allSettled(this.calls).then(async () => {
+        await this.release();
+        if (!this.stopped) {
+          this.closing = undefined;
+          message = '节点观察已中断，请重新打开。';
+          publish({});
+        }
+      });
+      this.cancel?.cancel();
+      for (const job of this.queue.splice(0)) job.resolve();
+      this.dismiss();
+    }
+    return this.closing;
+  }
+
+  observe(cursor) {
+    if (this.watching) return;
+    const observer = this.node.observe_state(cursor);
+    this.watching = observer;
+    observer.then(() => {
+      if (this.watching !== observer || this.closing) return;
+      this.watching = undefined;
+      this.run(refresh, { observe: true });
+    }, () => {
+      if (this.watching !== observer || this.closing) return;
+      return this.close(false);
+    });
+  }
+
+  async result(action) {
+    try {
+      const outcome = await action();
+      if (!this.closing) message = outcome ?? '';
+    } catch (error) {
+      if (!this.closing) message = failure(error);
+    }
+    if (!this.closing) await refresh(this.node);
+  }
 }
 
-let node;
-let watching;
+const lease = new PageLease();
 let replaced = false;
 let message = '';
 let terminal;
@@ -19,7 +136,11 @@ let forward;
 let pending;
 let wake;
 let previousFiles;
-let stopping = false;
+let projection;
+let paint;
+let inspection;
+let previewOwner;
+let sdk;
 let capabilities;
 let desktop;
 
@@ -34,15 +155,49 @@ export function nextProjection() {
 }
 
 function publish(state) {
-  // Coalesce bursts, but don't lose the lease boundary in the process.
-  const next = JSON.stringify({ ...state, message, replaced, offline: !navigator.onLine });
-  if (wake) {
-    wake(next);
-    wake = undefined;
-    replaced = false;
-  } else {
-    pending = next;
-  }
+  projection = JSON.stringify(state);
+  repaint();
+}
+
+// Reuse the two independently serialized sections across terminal frames.
+// The UI still consumes one complete JSON object, including lease changes.
+function repaint() {
+  if (paint || document.hidden || !projection || lease.closing) return;
+  paint = requestAnimationFrame(() => {
+    paint = undefined;
+    if (!projection || lease.closing) return;
+    const tail = JSON.stringify({
+      message, replaced, offline: !navigator.onLine, forward,
+      desktop: desktop?.projection() ?? { unavailable: desktopUnavailable() },
+      terminal: terminal && { peer: terminal.peer, workspace: terminal.workspace, output: terminal.output },
+    });
+    const prefix = projection === '{}' ? '{' : projection.slice(0, -1) + ',';
+    const next = prefix + '"files":' + (previousFiles ?? 'null') + ',' + tail.slice(1);
+    if (wake) {
+      wake(next);
+      wake = undefined;
+      replaced = false;
+    } else pending = next;
+  });
+}
+
+function observeFiles(node) {
+  if (document.hidden || lease.fileWatch || !lease.ready || !node) return;
+  const revision = node.file_revision();
+  previousFiles = node.file_status();
+  const watch = lease.fileWatch = node.observe_files(revision);
+  watch.then(() => {
+    if (lease.fileWatch !== watch || lease.closing) return;
+    lease.fileWatch = undefined;
+    if (document.hidden || !lease.ready) return;
+    requestAnimationFrame(() => lease.run(current => {
+      if (node !== current || lease.fileWatch) return;
+      observeFiles(current);
+      repaint();
+    }, { observe: true }));
+  }, () => {
+    if (lease.fileWatch === watch && !lease.closing) lease.close(false);
+  });
 }
 
 function failure(error) {
@@ -57,89 +212,68 @@ function failure(error) {
   return '操作未完成，请检查输入和节点状态。';
 }
 
-async function release() {
-  desktop?.close();
-  if (!node) return;
-  const old = node;
-  watching = undefined;
-  await old.close();
-  old.free();
-  node = terminal = forward = previousFiles = undefined;
-  replaced = true;
-}
-
 export function closeNode() {
-  stopping = true;
-  desktop?.close();
-  byId('picker').close();
-  return serialized(release);
+  return lease.close();
 }
 
-function subscribe(current, cursor) {
-  if (watching) return;
-  const observer = current.observe_state(cursor); // opaque decimal string, never a JS number
-  watching = observer;
-  const changed = failed => serialized(async () => {
-    if (observer !== watching || current !== node || stopping) return;
-    watching = undefined;
-    if (failed) {
-      message = '节点观察已中断，请重新打开。';
-      await release();
-    }
-    // Read the latest projection under the same queue as writes. A delayed
-    // observer must never overwrite a newer command result.
-    await refresh();
-  });
-  observer.then(() => changed(false), () => changed(true));
-}
-
-async function refresh() {
-  if (stopping) return;
+async function refresh(node) {
+  const number = ++lease.refreshNumber;
+  const current = () => !lease.closing && number === lease.refreshNumber;
+  if (!current()) return;
   if (!node) return publish({});
   try {
     const { cursor, status, pending_admissions, device_operations } = JSON.parse(node.state_snapshot());
-    subscribe(node, cursor);
+    lease.observe(cursor);
     const ready = ['Complete', 'GuestActive'].includes(status.stage);
     const services = ready ? JSON.parse(await node.service_status()) : null;
+    if (!current()) return;
     if (status.stage !== 'Complete') desktop?.close();
     if (!ready) {
+      previewOwner?.cancel();
+      byId('preview').close();
+      terminal?.wait?.interrupt();
       if (terminal) await node.cancel_terminal(terminal.id).catch(() => {});
+      if (!current()) return;
       terminal = forward = undefined;
     }
     const scope = status.stage.startsWith('Guest') ? JSON.parse(node.guest_status())?.scope : null;
-    previousFiles = ready ? node.file_status() : null;
-    publish({
-      status, pending_admissions, device_operations, services, scope,
-      files: JSON.parse(previousFiles), forward,
-      desktop: desktop?.projection() ?? { unavailable: desktopUnavailable() },
-      terminal: terminal && { peer: terminal.peer, workspace: terminal.workspace, output: terminal.output },
-    });
+    lease.ready = ready;
+    if (!ready) {
+      previousFiles = undefined;
+      lease.fileWatch = undefined;
+    } else observeFiles(node);
+    publish({ status, pending_admissions, device_operations, services, scope });
   } catch (error) {
+    if (!current()) return;
     message = failure(error);
+    previousFiles = lease.fileWatch = undefined;
+    lease.ready = false;
     publish({});
   }
 }
 
 async function open() {
-  if (!node) node = await BrowserNetwork.start('{}');
+  if (!lease.node && !lease.closing) lease.bind(await BrowserNetwork.start('{}'));
 }
 
 // Only an unadmitted identity can select a network. Close and await Web
 // Lock release before reopening the same SDK store. Never retry as "create".
-async function enter(kind, alias, link) {
+async function enter(node, kind, alias, link) {
   if (!node || JSON.parse(node.state_snapshot()).status.network) throw new Error('network already selected');
-  await release();
+  await lease.release();
+  if (lease.closing) return;
   const config = JSON.stringify(alias.trim() ? { host_device_name: alias.trim() } : {});
   try {
-    if (kind === 'create') node = await BrowserNetwork.create(config);
-    else if (kind === 'guest') node = await BrowserNetwork.join_guest(config, link);
-    else node = await BrowserNetwork.join(config, link);
+    if (kind === 'create') lease.bind(await BrowserNetwork.create(config));
+    else if (kind === 'guest') lease.bind(await BrowserNetwork.join_guest(config, link));
+    else lease.bind(await BrowserNetwork.join(config, link));
   } catch (error) {
     await open();
     throw error;
   }
-  if (kind === 'guest') await node.redeem_guest();
-  if (kind === 'join') await node.request_join(false);
+  if (lease.closing) return;
+  if (kind === 'guest') await lease.node.redeem_guest();
+  if (kind === 'join') await lease.node.request_join(false);
 }
 
 const byId = id => document.getElementById(id);
@@ -147,6 +281,7 @@ for (const button of document.querySelectorAll('[data-close]')) {
   button.onclick = () => button.closest('dialog').close();
 }
 function share(link) {
+  if (lease.closing) return;
   byId('secret').value = link;
   byId('copy').textContent = '复制链接';
   byId('share').showModal();
@@ -193,6 +328,7 @@ function pickFile(purpose) {
 }
 
 function download(blob, name) {
+  if (lease.closing) return;
   const anchor = document.createElement('a');
   anchor.href = URL.createObjectURL(blob);
   anchor.download = name;
@@ -201,10 +337,26 @@ function download(blob, name) {
   return '已请求下载，请在浏览器中确认保存结果。';
 }
 
-async function inspect(passphrase, file) {
+async function inspect(node, passphrase, file) {
   if (file.size > 65536) return '恢复卡文件过大。';
   try {
-    const anchor = JSON.parse(BrowserNetwork.inspect_recovery_card(await file.text(), passphrase));
+    const text = await file.text();
+    if (lease.closing || inspection) return;
+    const worker = new Worker(new URL('./miocube_recovery_worker.js', import.meta.url), { type: 'module' });
+    const owner = inspection = new AbortController();
+    let anchor;
+    try {
+      const result = await new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => data ? resolve(data) : reject();
+        worker.onerror = worker.onmessageerror = reject;
+        owner.signal.onabort = reject;
+        worker.postMessage({ text, passphrase });
+      });
+      anchor = JSON.parse(result);
+    } finally {
+      inspection = undefined;
+      worker.terminate();
+    }
     const status = JSON.parse(node.status());
     if (!status.network) return '已在本地核验恢复卡。网络：' + anchor.network;
     return anchor.network === status.network && anchor.genesis === status.genesis
@@ -214,7 +366,7 @@ async function inspect(passphrase, file) {
   }
 }
 
-async function setRule({ provider, service, revision, peer, allow }) {
+async function setRule(node, { provider, service, revision, peer, allow }) {
   const { policies } = JSON.parse(await node.service_status());
   const current = policies.find(row => row.provider === provider && row.service === service);
   if ((current?.revision ?? null) !== revision) return '规则已更新，请检查后重新操作。';
@@ -226,16 +378,77 @@ async function setRule({ provider, service, revision, peer, allow }) {
   } else {
     rule.guests = allow;
   }
+  if (lease.closing) return;
   await node.set_service_rule(provider, service, revision, JSON.stringify(rule));
   return '已在本地保存规则，其他设备同步后生效。';
 }
 
 // A bounded response, never a navigation in the node's origin. No script,
 // network, forms, inherited credentials or follow-up navigation from content.
-async function preview({ peer, url }) {
-  const result = JSON.parse(await node.request_web(peer, JSON.stringify({ url })));
-  const bytes = Uint8Array.from(atob(result.body), c => c.charCodeAt(0));
-  const body = new TextDecoder().decode(bytes);
+async function preview(node, { peer, url }) {
+  if (previewOwner || byId('preview').open) return '请先关闭当前预览。';
+  const dialog = byId('preview');
+  const generation = lease.generation;
+  const owner = previewOwner = {
+    cancel() {
+      if (previewOwner !== owner) return;
+      previewOwner = undefined;
+      if (owner.id && generation === lease.generation && !lease.closing)
+        lease.run(current => current.cancel_web_request(owner.id).catch(() => {}), { observe: true });
+    },
+  };
+  const active = () => previewOwner === owner && generation === lease.generation && !lease.closing && dialog.open;
+  byId('response').textContent = '正在读取网页…';
+  dialog.onclose = () => {
+    owner.cancel();
+    dialog.querySelector('iframe').srcdoc = '';
+  };
+  dialog.showModal();
+  try {
+    const { id } = JSON.parse(await node.begin_web_response(peer, JSON.stringify({ url })));
+    if (!active()) {
+      await node.cancel_web_request(id).catch(() => {});
+      return;
+    }
+    owner.id = id;
+    const decoder = new TextDecoder();
+    const parts = [];
+    let head;
+    const drain = async current => {
+      try {
+        for (let i = 0; i < 16 && active(); ++i) {
+          const value = await current.read_web_binary(id);
+          if (!active()) return;
+          if (value === undefined) return schedule(25);
+          if (value === null) {
+            owner.id = undefined;
+            parts.push(decoder.decode());
+            showPreview(head, parts.join(''));
+            previewOwner = undefined;
+            return;
+          }
+          if (typeof value === 'string') head = JSON.parse(value);
+          else parts.push(decoder.decode(value, { stream: true }));
+        }
+        if (active()) schedule(0);
+      } catch (error) {
+        if (!active()) return;
+        owner.cancel();
+        byId('response').textContent = failure(error);
+      }
+    };
+    function schedule(delay) {
+      setTimeout(() => { if (active()) lease.run(drain, { observe: true }); }, delay);
+    }
+    schedule(0);
+  } catch (error) {
+    owner.cancel();
+    dialog.close();
+    throw error;
+  }
+}
+
+function showPreview(result, body) {
   const frame = byId('preview').querySelector('iframe');
   const policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; base-uri \'none\'; form-action \'none\'">';
   const template = document.createElement('template');
@@ -263,25 +476,39 @@ async function preview({ peer, url }) {
   }
   frame.srcdoc = policy + template.innerHTML;
   byId('response').textContent = 'HTTP ' + result.status + ' · 静态预览，脚本和外部资源已停用';
-  byId('preview').onclose = () => { frame.srcdoc = ''; };
-  byId('preview').showModal();
+
 }
 
-async function attach({ peer, workspace }) {
+async function attach(node, { peer, workspace }) {
   if (terminal) return '请先分离当前终端。';
   if (!workspace) {
     const created = await node.request_terminal(peer, '{"operation":"create"}');
     workspace = JSON.parse(created).workspace;
   }
+  if (lease.closing) return;
   const { id } = JSON.parse(await node.attach_terminal(peer, workspace, 80, 24));
-  terminal = { peer, workspace, id, decoder: new TextDecoder(), output: '' };
+  if (lease.closing) return;
+  terminal = { peer, workspace, id, decoder: new TextDecoder(), output: '', inputs: 0 };
+  drainTerminal(terminal);
 }
 
-async function readTerminal() {
-  const { id, decoder } = terminal;
+async function drainTerminal(session) {
+  while (session === terminal && !lease.closing && !session.detaching) {
+    await lease.run(async node => {
+      if (session !== terminal || session.detaching || lease.queue.some(job => job.exclusive)) return;
+      await readTerminal(node, session);
+    });
+  }
+}
+
+async function readTerminal(node, session) {
+  const { id, decoder } = session;
   try {
-    const event = JSON.parse(await node.read_terminal(id, 50));
-    if (event.pending) return false;
+    session.wait = node.terminal_wait();
+    const raw = await node.terminal_output(session.wait, session.peer, id);
+    if (!raw || session !== terminal || session.detaching || lease.closing) return;
+    const event = JSON.parse(raw);
+    if (event.pending) return;
     if (!event.attached) {
       await node.cancel_terminal(id);
       terminal = undefined;
@@ -290,32 +517,42 @@ async function readTerminal() {
       const chunk = decoder.decode(new Uint8Array(event.message.data), { stream: true });
       terminal.output = (terminal.output + chunk).slice(-4096);
     }
-    return true;
+    repaint();
   } catch (error) {
+    if (session !== terminal || session.detaching || lease.closing) return;
     terminal = undefined;
     await node.cancel_terminal(id).catch(() => {});
-    throw error;
+    message = failure(error);
+    repaint();
+  } finally {
+    session.wait?.free();
+    session.wait = undefined;
   }
 }
 
-async function perform([name, arg, second, third], file) {
+async function perform(node, [name, arg, second, third], file) {
   switch (name) {
     case 'open': return open();
-    case 'create': return enter(name, arg);
-    case 'join': return enter(arg.startsWith('miocube://guest/') ? 'guest' : 'join', second, arg);
+    case 'create': return enter(node, name, arg);
+    case 'join': return enter(node, arg.startsWith('miocube://guest/') ? 'guest' : 'join', second, arg);
     case 'retry': await node.request_join(false); return '';
-    case 'retryManual': await node.new_manual_attempt(); await node.request_join(false); return '';
-    case 'rejoin': await node.new_rejoin_attempt(arg); await node.request_join(false); return '';
+    case 'retryManual':
+    case 'rejoin':
+      if (name === 'retryManual') await node.new_manual_attempt();
+      else await node.new_rejoin_attempt(arg);
+      if (!lease.closing) await node.request_join(false);
+      return '';
     case 'redeem': await node.redeem_guest(); break;
     case 'endGuest': await node.end_guest(); break;
     case 'alias': await node.set_device_display_name(arg); break;
     case 'saved': await node.acknowledge_recovery_saved(); break;
     case 'export': {
       if (!arg) return '请先填写恢复卡口令。';
-      const card = await node.export_recovery_card(arg);
+      const card = await node.export_recovery_in_worker(arg);
+      if (lease.closing) return;
       return download(new Blob([card], { type: 'text/plain' }), 'MioCube-恢复卡.txt');
     }
-    case 'inspect': return inspect(arg, file);
+    case 'inspect': return inspect(node, arg, file);
     case 'invite': return share(node.invitation());
     case 'precode': return share(await node.precode_invitation(expires(arg), BigInt(second)));
     case 'decide':
@@ -330,7 +567,7 @@ async function perform([name, arg, second, third], file) {
     case 'requestConfirmation': await node.request_device_confirmation(arg.id, arg.peer); break;
     case 'collect': await node.collect_device_result(arg.id, arg.peer); break;
     case 'sync': await node.sync_services(arg); break;
-    case 'rule': return setRule(arg);
+    case 'rule': return setRule(node, arg);
     case 'guest': {
       const address = JSON.stringify({ id: arg.provider, addrs: [] });
       return share(await node.issue_service_guest(address, arg.service, expires(3600)));
@@ -339,6 +576,7 @@ async function perform([name, arg, second, third], file) {
     case 'receive':
       if (arg) await node.enable_files();
       else await node.disable_files();
+      if (lease.ready) previousFiles = node.file_status();
       break;
     case 'send':
     case 'resume': {
@@ -351,7 +589,7 @@ async function perform([name, arg, second, third], file) {
     case 'cancel': if (!node.cancel_file(arg)) return '该任务已无法取消。'; break;
     case 'check': await node.check_file_result(arg); break;
     case 'download': return download(await node.received_file(arg), arg);
-    case 'terminal': return attach(arg);
+    case 'terminal': return attach(node, arg);
     case 'input':
       if (!terminal || terminal.peer !== arg.peer) return '终端未连接。';
       await node.send_terminal(terminal.id, JSON.stringify({
@@ -360,8 +598,8 @@ async function perform([name, arg, second, third], file) {
       break;
     case 'detach':
       if (!terminal || terminal.peer !== arg) return '终端未连接。';
-      await node.detach_terminal(terminal.id);
-      terminal = undefined;
+      try { await node.detach_terminal(terminal.id); }
+      finally { terminal = undefined; }
       break;
     case 'forward': {
       const payload = new TextEncoder().encode(arg.input);
@@ -370,11 +608,12 @@ async function perform([name, arg, second, third], file) {
         return '请求和响应均不能超过 4096 字节，响应至少 1 字节。';
       }
       const bytes = await node.forward_exchange(arg.peer, arg.protocol, arg.target, payload, size);
+      if (lease.closing) return;
       forward = { peer: arg.peer, protocol: arg.protocol, text: new TextDecoder().decode(bytes) };
       break;
     }
-    case 'web': return preview(arg);
-    case 'openDesktopStream': return openDesktopStream(arg);
+    case 'web': return preview(node, arg);
+    case 'openDesktopStream': return openDesktopStream(node, arg);
     case 'closeDesktopStream':
       if (desktop?.peer === arg) desktop.close();
       return '已断开桌面串流。';
@@ -385,39 +624,47 @@ async function perform([name, arg, second, third], file) {
 
 const expires = seconds => BigInt(Math.floor(Date.now() / 1000) + seconds);
 
+// Default to exclusive: every entry here is an audited SDK &self call.
+const shared = new Set([
+  'export', 'send', 'resume', 'accept', 'reject', 'cancel', 'check', 'download', 'invite', 'inspect',
+  'terminal', 'input', 'detach', 'forward', 'web', 'openDesktopStream', 'closeDesktopStream',
+]);
+const terminalCommands = new Set(['terminal', 'input']);
+
 export async function dispatch(command) {
+  await sdk;
+  if (lease.closing) return;
   const args = JSON.parse(command);
   const [name, arg] = args;
   const purpose = name === 'send' ? '发送到 ' + arg
     : { resume: '重选原文件继续发送', inspect: '本地核验恢复卡' }[name];
-  const owner = node;
+  const generation = lease.generation;
   const file = purpose && await pickFile(purpose);
-  if (purpose && !file) return;
-  return serialized(async () => {
-    if (stopping || owner !== node) return;
-    try {
-      message = await perform(args, file) ?? '';
-    } catch (error) {
-      message = failure(error);
+  if (lease.closing || generation !== lease.generation || (purpose && !file)) return;
+  // The Rust command owner can immediately observe or shut down. The lease
+  // retains the actual borrow and publishes its eventual result.
+  const session = terminal;
+  if (name === 'input' || name === 'detach') {
+    if (!session || session.detaching || session.peer !== (name === 'input' ? arg.peer : arg)) return;
+    if (name === 'detach') {
+      session.detaching = true;
+      session.wait?.interrupt();
+    } else {
+      if (session.inputs >= 16 || arg.line.length > 16384) {
+        message = '终端输入过长或队列已满，请稍后重试。';
+        return repaint();
+      }
+      session.inputs++;
     }
-    await refresh();
-  });
-}
-
-// Transfer progress and terminal bytes are not membership events. At most
-// one timer read is outstanding; idle ticks never republish a projection.
-async function poll() {
-  await serialized(async () => {
-    if (!node || stopping || !previousFiles) return;
-    try {
-      const changed = terminal && await readTerminal();
-      if (changed || previousFiles !== node.file_status()) await refresh();
-    } catch (error) {
-      message = failure(error);
-      await refresh();
+  }
+  lease.run(node => {
+    if (name === 'input' || name === 'detach') {
+      if (session !== terminal || (name === 'input' && session.detaching)) return;
     }
-  });
-  if (!stopping) setTimeout(poll, terminal ? 50 : 700);
+    return lease.result(() => perform(node, args, file));
+  }, { exclusive: !shared.has(name), session: terminalCommands.has(name),
+    observe: name === 'detach' || name === 'closeDesktopStream' })
+    .finally(() => { if (name === 'input') session.inputs--; });
 }
 
 const opus = { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 };
@@ -460,10 +707,11 @@ async function probeDesktop() {
 }
 
 function desktopUnavailable() {
+  if (!capabilities) return '正在检测视频解码能力…';
   if (!capabilities.secureContext) return '桌面观看需要安全连接，请使用 HTTPS 或 localhost。';
   if (!capabilities.webCodecs) return '当前浏览器不支持 WebCodecs 视频解码，请升级浏览器。';
   if (!Object.keys(capabilities.video).length) return '此浏览器无法解码 H.264、HEVC 或 AV1。';
-  if (typeof BrowserNetwork.prototype.open_desktop_stream !== 'function') return '此版本未包含桌面串流服务。';
+  if (typeof BrowserNetwork.prototype.open_desktop_stream_cancellable !== 'function') return '此版本未包含桌面串流服务。';
   return null;
 }
 
@@ -476,7 +724,7 @@ function desktopFailure(error) {
   return '桌面串流已中断，请检查网络和对端状态后重新连接。';
 }
 
-async function openDesktopStream(peer) {
+async function openDesktopStream(node, peer) {
   const reason = desktopUnavailable();
   if (reason) return reason;
   if (desktop) {
@@ -488,10 +736,21 @@ async function openDesktopStream(peer) {
   desktop = viewer;
   try {
     viewer.show();
-    const handle = await node.open_desktop_stream(peer, JSON.stringify({
+    viewer.opening = node.desktop_opening();
+    const handle = await node.open_desktop_stream_cancellable(viewer.opening, peer, JSON.stringify({
+      typed_media: true,
       codecs: Object.keys(capabilities.video), opus_48k_stereo: capabilities.opus, inputs: capabilities.inputs,
-    }), (meta, data) => {
-      if (desktop === viewer) viewer.receive(JSON.parse(meta), data);
+    }), (type, data, epoch, seq, time, flag, discontinuity) => {
+      if (desktop !== viewer) return;
+      // Media views are valid only until this callback returns. WebCodecs
+      // copies the bytes during chunk construction, before we return credit.
+      if (type === 'video') return viewer.decodeVideo({
+        media_epoch: epoch, sequence: seq, capture_us: time, random_access: flag,
+      }, data);
+      if (type === 'audio') return viewer.decodeAudio({
+        audio_epoch: epoch, seq, timestamp_us: time, silence: flag, discontinuity,
+      }, data);
+      viewer.receive(JSON.parse(type), data);
     });
     if (desktop !== viewer) {
       handle.close();
@@ -499,17 +758,51 @@ async function openDesktopStream(peer) {
       return '';
     }
     viewer.handle = handle;
+    if (viewer.paused) handle.set_video_paused(true);
     viewer.settingsEnabled(true);
+    viewer.soundLabel();
     viewer.present();
     return '';
   } catch (error) {
+    if (desktop !== viewer) return '';
     viewer.close();
     return desktopFailure(error);
+  } finally {
+    viewer.opening?.free();
+    viewer.opening = undefined;
   }
 }
 
 function dispose(decoder) {
   if (decoder && decoder.state !== 'closed') decoder.close();
+}
+
+// Rust validates every epoch's random access unit before this callback.
+// Compare the initialization prefix exactly; never retain the borrowed view.
+function initialization(codec, bytes) {
+  const end = Math.min(65536, bytes.length);
+  if (codec === 'av1') {
+    for (let i = 0; i < end;) {
+      const header = bytes[i];
+      const type = (header >> 3) & 15;
+      if (type === 3 || type === 6) return bytes.slice(0, i);
+      i += header & 4 ? 2 : 1;
+      let size = 0;
+      for (let scale = 1; i < end; scale *= 128) {
+        const part = bytes[i++];
+        size += (part & 127) * scale;
+        if (!(part & 128)) break;
+      }
+      i += size;
+    }
+  } else {
+    for (let i = 2; i < end && i + 1 < bytes.length; i++) {
+      if (bytes[i] !== 1 || bytes[i - 1] || bytes[i - 2]) continue;
+      const nal = bytes[i + 1];
+      if (codec === 'h264' ? (nal & 31) === 5 : [19, 20].includes((nal >> 1) & 63))
+        return bytes.slice(0, i + 1);
+    }
+  }
 }
 
 class DesktopViewer {
@@ -525,7 +818,8 @@ class DesktopViewer {
     this.touches = new Map();
     this.gesture = 0;
     this.pending = new Map();
-    this.sources = new Set();
+    this.soundEpoch = 0;
+    this.queuedSound = 0;
     this.muted = true;
     this.audioAvailable = false;
     this.frames = 0;
@@ -533,7 +827,8 @@ class DesktopViewer {
     this.status = '正在连接…';
     this.bindControls();
     this.bindInput();
-    this.timer = setInterval(() => this.tick(), 1000);
+    this.paused = undefined;
+    this.soundGeneration = 0;
   }
 
   on(element, name, listener, options = {}) {
@@ -550,16 +845,46 @@ class DesktopViewer {
 
   show() {
     if (!this.dialog.open) this.dialog.showModal();
+    this.visibility();
     this.canvas.focus();
     this.reveal();
     this.present();
   }
 
   reveal() {
-    clearTimeout(this.hideTimer);
+    this.controlsUntil = performance.now() + 2600;
     const bar = byId('desktop-controls');
     bar.classList.remove('idle');
-    if (this.last) this.hideTimer = setTimeout(() => bar.classList.add('idle'), 2600);
+    if (!this.last || this.hideTimer) return;
+    const expire = () => {
+      const remaining = this.controlsUntil - performance.now();
+      if (remaining > 0) this.hideTimer = setTimeout(expire, remaining);
+      else {
+        this.hideTimer = undefined;
+        bar.classList.add('idle');
+      }
+    };
+    this.hideTimer = setTimeout(expire, 2600);
+  }
+
+  visibility() {
+    const paused = document.hidden || !this.dialog.open;
+    if (paused === this.paused) return;
+    const restoring = this.paused === true;
+    this.paused = paused;
+    if (paused) {
+      clearInterval(this.timer);
+      this.release();
+      this.mute();
+      this.clearVideo();
+      this.last = undefined;
+      this.recovering = true;
+    } else {
+      this.timer = setInterval(() => this.tick(), 1000);
+      this.lastVideo = performance.now();
+      if (restoring && this.format) this.recovering = true;
+    }
+    if (desktop === this) this.handle?.set_video_paused(paused);
   }
 
   notice(text) {
@@ -569,8 +894,9 @@ class DesktopViewer {
 
   tick() {
     if (!this.format) return;
-    if ((!this.last || this.recovering || this.pending.size) &&
-        performance.now() - this.lastVideo > 8000 && !document.hidden) {
+    if (this.paused) return;
+    const since = this.recovering || !this.last ? this.lastVideo : this.pendingSince;
+    if (since !== undefined && performance.now() - since > 8000) {
       this.recover();
     }
     if (this.last) {
@@ -589,35 +915,41 @@ class DesktopViewer {
       document.exitFullscreen().catch(() => {});
     }
     this.dialog.close();
-    this.silence();
+    this.visibility();
   }
 
   close(reason) {
     if (desktop !== this) return;
+    this.opening?.cancel();
     desktop = undefined;
     this.events.abort();
     clearInterval(this.timer);
     clearTimeout(this.hideTimer);
     this.hide();
+    this.clearVideo();
     this.handle?.close();
     this.handle?.free();
     this.handle = undefined;
     dispose(this.video);
+    this.pcm?.disconnect();
+    this.pcm?.port.close();
     this.audioContext?.close().catch(() => {});
     this.canvas.width = 0;
-    if (reason) serialized(async () => { message = reason; await refresh(); });
+    if (reason) lease.run(() => lease.result(() => reason));
   }
 
   receive(event, data) {
     switch (event.type) {
       case 'ready':
-        this.audioEpoch = event.ready.audio_epoch;
+        this.audioEpoch = BigInt(event.ready.audio_epoch);
         this.setAudio(event.ready.audio_state);
         this.resetVideo(event.ready);
         break;
       case 'input_granted':
+        clearTimeout(this.receiptTimer);
+        this.receiptTimer = undefined;
         this.grant = event.stamp;
-        if (!this.dialog.open || !document.hasFocus()) return this.release();
+        if (this.paused || this.recovering || !this.last || !document.hasFocus()) return this.release();
         this.caps = event.caps;
         byId('lock-pointer').disabled = !this.caps.relative_pointer;
         byId('ime-toggle').disabled = !this.caps.text_commit;
@@ -630,7 +962,7 @@ class DesktopViewer {
       case 'video': this.decodeVideo(event, data); break;
       case 'cursor_update': this.canvas.style.cursor = event.visible ? 'default' : 'none'; break;
       case 'audio_reset':
-        this.audioEpoch = event.audio_epoch;
+        this.audioEpoch = BigInt(event.audio_epoch);
         this.silence();
         break;
       case 'audio_state': this.setAudio(event.state); break;
@@ -639,29 +971,69 @@ class DesktopViewer {
     }
   }
 
+  clearVideo() {
+    this.pending.clear();
+    this.pendingSince = undefined;
+    this.pendingBytes = 0;
+    this.resumeReader?.();
+    this.resumeReader = undefined;
+  }
+
+  decoderProgress() {
+    if (this.video?.decodeQueueSize < 6 && this.pending.size < 12 && this.pendingBytes < 8 * 1024 * 1024) {
+      this.resumeReader?.();
+      this.resumeReader = undefined;
+    }
+  }
+
   resetVideo(format) {
+    format.media_epoch = BigInt(format.media_epoch);
     this.clearInput();
     this.last = undefined;
     this.lastVideo = performance.now();
     this.format = format;
     this.status = '等待关键帧…';
     byId('desktop-stats').textContent = this.status;
-    this.pending.clear();
+    this.clearVideo();
     this.waitKey = true;
     this.recovering = false;
     this.notice('等待关键帧…');
+  }
+
+  configureVideo(data) {
+    const format = this.format;
+    const previous = this.decoderFormat;
+    const header = initialization(format.codec, data);
+    const reuse = this.video?.state === 'configured' && !this.decoderFailed &&
+      ['rotation', 'width', 'height', 'codec'].every(key => previous[key] === format[key]) &&
+      header && header.length === this.header?.length && header.every((b, i) => this.header[i] === b);
+    this.header = header;
+    this.decoderFormat = format;
+    this.decoderFailed = false;
+    if (reuse) {
+      try {
+        this.video.reset();
+        this.video.configure(capabilities.video[format.codec]);
+        return;
+      } catch { /* Replace a failed backend. */ }
+    }
     dispose(this.video);
     const rotation = { r0: 0, r90: 1, r180: 2, r270: 3 }[format.rotation];
     this.rotation = rotation;
-    this.canvas.width = rotation % 2 ? format.height : format.width;
-    this.canvas.height = rotation % 2 ? format.width : format.height;
+    const width = rotation % 2 ? format.height : format.width;
+    const height = rotation % 2 ? format.width : format.height;
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
     const decoder = new VideoDecoder({
       output: frame => {
         try {
-          if (decoder !== this.video || desktop !== this || this.recovering) return;
+          if (decoder !== this.video || desktop !== this || this.recovering || this.paused) return;
           const meta = this.pending.get(frame.timestamp);
-          if (!meta) return;
+          if (!meta || meta.media_epoch !== this.format.media_epoch) return;
           this.pending.delete(frame.timestamp);
+          this.pendingSince = this.pending.size ? performance.now() : undefined;
+          this.pendingBytes -= meta.bytes;
+          this.decoderProgress();
           this.ctx.setTransform(1, 0, 0, 1, this.canvas.width / 2, this.canvas.height / 2);
           this.ctx.rotate(rotation * Math.PI / 2);
           this.ctx.drawImage(frame, -format.width / 2, -format.height / 2, format.width, format.height);
@@ -671,7 +1043,7 @@ class DesktopViewer {
             this.notice('');
             this.status = this.canvas.width + ' × ' + this.canvas.height + ' · ' + format.codec.toUpperCase();
             byId('desktop-stats').textContent = this.status;
-            serialized(refresh);
+            lease.run(refresh, { observe: true });
           }
           this.frames++;
           this.retries = 0;
@@ -683,31 +1055,42 @@ class DesktopViewer {
           frame.close();
         }
       },
-      error: () => { if (decoder === this.video) this.recover(); },
+      error: () => { if (decoder === this.video) { this.decoderFailed = true; this.recover(); } },
     });
     this.video = decoder;
+    decoder.ondequeue = () => { if (this.video === decoder) this.decoderProgress(); };
     // Without description, AVC/HEVC accept Annex B, including in-band SPS/PPS.
     // The Rust receiver validates the IDR and parameter sets on each new epoch.
     decoder.configure(capabilities.video[format.codec]);
   }
 
   decodeVideo(meta, data) {
-    if (this.recovering || meta.media_epoch !== this.format.media_epoch) return;
-    if (this.waitKey && !meta.random_access) return;
-    if (this.video.decodeQueueSize >= 6 || this.pending.size >= 12) return this.recover();
+    if (this.paused || this.recovering || meta.media_epoch !== this.format.media_epoch) return;
+    if (this.waitKey) {
+      if (!meta.random_access) return;
+      try { this.configureVideo(data); }
+      catch { this.decoderFailed = true; return this.recover(); }
+    }
+    if (!this.pending.size) this.pendingSince = performance.now();
+    meta.bytes = data.byteLength;
+    this.pendingBytes += meta.bytes;
     this.waitKey = false;
     const timestamp = Math.max(Number(meta.capture_us), (this.pts ?? -1) + 1);
     this.pts = timestamp;
     this.pending.set(timestamp, meta);
     try {
       this.video.decode(new EncodedVideoChunk({ type: meta.random_access ? 'key' : 'delta', timestamp, data }));
+      if (this.video.decodeQueueSize >= 6 || this.pending.size >= 12 || this.pendingBytes >= 8 * 1024 * 1024)
+        return new Promise(resolve => { this.resumeReader = resolve; });
     } catch {
+      this.decoderFailed = true;
       this.recover();
     }
   }
 
   recover() {
-    if (desktop !== this || !this.handle) return;
+    if (desktop !== this || !this.handle || this.paused) return;
+    this.clearVideo();
     if (++this.retries > 3) return this.close('无法恢复桌面画面，请检查网络或更换浏览器。');
     this.lastVideo = performance.now();
     this.recovering = true;
@@ -717,48 +1100,82 @@ class DesktopViewer {
   }
 
   present() {
-    if (this.last && this.handle && this.dialog.open && document.hasFocus() && !document.hidden && !this.recovering) {
-      this.handle.presented(BigInt(this.last.media_epoch), BigInt(this.last.sequence));
+    if (!this.last || !this.handle || this.grant || this.receiptTimer || this.paused ||
+        !document.hasFocus() || this.recovering || this.receipts >= 3) return;
+    this.handle.presented(this.last.media_epoch, this.last.sequence);
+    if (++this.receipts < 3) {
+      this.receiptTimer = setTimeout(() => {
+        this.receiptTimer = undefined;
+        this.present();
+      }, 750);
     }
   }
 
   setAudio(state) {
-    this.audioAvailable = capabilities.opus && !['unavailable', 'disabled_by_viewer'].includes(state);
-    if (!this.audioAvailable) this.silence();
+    this.audioAvailable = capabilities.opus && state !== 'unavailable';
+    if (!this.audioAvailable || state === 'disabled_by_viewer') this.mute();
     this.soundLabel();
   }
 
   soundLabel() {
     const button = byId('sound');
-    button.disabled = !this.audioAvailable;
+    button.disabled = !this.audioAvailable || !this.handle || this.soundStarting;
     button.textContent = !this.audioAvailable ? '无音频' : this.muted ? '开启声音' : '静音';
   }
 
   silence() {
     dispose(this.audio);
     this.audio = undefined;
-    for (const source of this.sources) source.stop();
-    this.sources.clear();
-    this.nextSound = 0;
+    this.pcm?.port.postMessage({ reset: ++this.soundEpoch });
+    this.queuedSound = 0;
     this.audioSeq = undefined;
   }
 
-  async toggleSound() {
-    if (this.muted) {
-      try {
-        this.audioContext ??= new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
-        await this.audioContext.resume();
-        if (desktop !== this) return;
-        this.muted = this.audioContext.state !== 'running';
-      } catch {
-        this.muted = true;
-      }
-      if (this.muted) this.notice('声音未开启，请检查浏览器的声音权限。');
-    } else {
-      this.muted = true;
-      this.silence();
-    }
+  mute() {
+    this.soundGeneration++;
+    const notify = !this.muted && this.handle && desktop === this;
+    this.muted = true;
+    this.silence();
+    this.audioContext?.suspend().catch(() => {});
     this.soundLabel();
+    if (notify) this.handle.update_settings('{"type":"update_settings","audio_enabled":false}');
+  }
+
+  async toggleSound() {
+    if (!this.muted) return this.mute();
+    if (this.soundStarting || this.paused || !this.handle) return;
+    const generation = ++this.soundGeneration;
+    this.soundStarting = true;
+    this.soundLabel();
+    try {
+      const ctx = this.audioContext ??= new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+      await ctx.resume();
+      if (desktop !== this || generation !== this.soundGeneration) return;
+      if (ctx.state !== 'running' || ctx.sampleRate !== 48000) throw new Error('audio unavailable');
+      if (!this.pcm) {
+        await ctx.audioWorklet.addModule(this.handle.audio_worklet_url());
+        if (desktop !== this || generation !== this.soundGeneration) return;
+        this.pcm = new AudioWorkletNode(ctx, 'miocube-pcm', {
+          numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+        });
+        this.pcm.port.postMessage({ reset: this.soundEpoch });
+        this.pcm.port.onmessage = ({data}) => {
+          if (data.epoch === this.soundEpoch) this.queuedSound = Math.max(0, this.queuedSound - data.frames);
+        };
+        this.pcm.onprocessorerror = () => { if (desktop === this) this.mute(); };
+        this.pcm.connect(ctx.destination);
+      }
+      this.handle.update_settings('{"type":"update_settings","audio_enabled":true}');
+      this.muted = false;
+    } catch {
+      if (desktop === this) {
+        this.mute();
+        this.notice('声音未开启，请检查浏览器的声音权限。');
+      }
+    } finally {
+      this.soundStarting = false;
+      if (desktop === this) this.soundLabel();
+    }
   }
 
   decodeAudio(meta, data) {
@@ -767,9 +1184,7 @@ class DesktopViewer {
     this.audioSeq = (meta.seq + 1) >>> 0;
     if (meta.silence) return;
     const fail = () => {
-      this.muted = true;
-      this.silence();
-      this.soundLabel();
+      this.mute();
       this.notice('音频播放中断，可重新开启声音。');
     };
     try {
@@ -780,19 +1195,15 @@ class DesktopViewer {
               if (this.audio !== decoder || this.muted) return;
               const ctx = this.audioContext;
               if (ctx.state !== 'running') return fail();
-              if (this.nextSound > ctx.currentTime + 0.15) return;
-              const buffer = ctx.createBuffer(frame.numberOfChannels, frame.numberOfFrames, frame.sampleRate);
+              if (this.queuedSound + frame.numberOfFrames > 7200) return;
+              const planes = [];
               for (let i = 0; i < frame.numberOfChannels; i++) {
-                frame.copyTo(buffer.getChannelData(i), { planeIndex: i, format: 'f32-planar' });
+                const plane = new Float32Array(frame.numberOfFrames);
+                frame.copyTo(plane, { planeIndex: i, format: 'f32-planar' });
+                planes.push(plane);
               }
-              const source = ctx.createBufferSource();
-              source.buffer = buffer;
-              source.connect(ctx.destination);
-              this.sources.add(source);
-              source.onended = () => this.sources.delete(source);
-              const when = Math.max(this.nextSound || 0, ctx.currentTime + 0.012);
-              source.start(when);
-              this.nextSound = when + buffer.duration;
+              this.queuedSound += frame.numberOfFrames;
+              this.pcm.port.postMessage(planes, planes.map(plane => plane.buffer));
             } catch {
               fail();
             } finally {
@@ -829,11 +1240,11 @@ class DesktopViewer {
     this.notice('正在连接远程桌面…');
     click('disconnect', () => {
       this.close();
-      serialized(refresh);
+      lease.run(refresh, { observe: true });
     });
     click('minimize', () => {
       this.hide();
-      serialized(refresh);
+      lease.run(refresh, { observe: true });
     });
     click('keyframe', () => this.handle?.request_keyframe());
     click('sound', () => this.toggleSound());
@@ -895,16 +1306,59 @@ class DesktopViewer {
     this.on(this.dialog, 'pointerdown', () => this.reveal());
   }
 
-  send(type, data) {
+  queueMotion(type, dx = 0, dy = 0) {
+    const old = this.motion;
+    if (old && (old.type !== type || Math.abs(old.dx + dx) > 2147483647 ||
+        Math.abs(old.dy + dy) > 2147483647)) this.flushMotion();
+    if (!this.motion) {
+      this.motion = { type, dx: 0, dy: 0 };
+      this.motionTimer = setTimeout(() => this.flushMotion(), 12);
+    }
+    this.motion.dx += dx;
+    this.motion.dy += dy;
+  }
+
+  flushMotion() {
+    const motion = this.motion;
+    if (!motion) return;
+    clearTimeout(this.motionTimer);
+    this.motion = undefined;
     if (!this.grant || !this.handle) return;
     try {
-      this.handle.send_input(JSON.stringify({ type, data }));
+      if (motion.type === 'relative') this.handle.relative_pointer(motion.dx, motion.dy);
+      else {
+        const points = new Uint16Array(this.touches.size * 4);
+        let i = 0;
+        for (const p of this.touches.values()) {
+          points[i++] = p.pointer_id;
+          points[i++] = p.x;
+          points[i++] = p.y;
+          points[i++] = p.pressure;
+        }
+        this.handle.finger_moves(BigInt(this.gesture), BigInt(Math.floor(performance.now() * 1000)), points);
+      }
+    } catch {
+      this.close('输入通道异常，已断开串流。');
+    }
+  }
+
+  send(type, data) {
+    this.flushMotion();
+    if (!this.grant || !this.handle) return;
+    try {
+      if (type === 'pointer') this.handle.pointer(data.x, data.y);
+      else this.handle.send_input(JSON.stringify({ type, data }));
     } catch {
       this.close('输入通道异常，已断开串流。');
     }
   }
 
   clearInput() {
+    clearTimeout(this.receiptTimer);
+    this.receiptTimer = undefined;
+    this.receipts = 0;
+    clearTimeout(this.motionTimer);
+    this.motion = undefined;
     this.grant = this.caps = undefined;
     this.keys.clear();
     this.buttons.clear();
@@ -933,6 +1387,7 @@ class DesktopViewer {
 
   touch(event, phase) {
     if (!this.caps?.native_touch) return;
+    if (phase !== 'move') this.flushMotion();
     const points = this.touches;
     const id = event.pointerId;
     if (phase === 'down') {
@@ -949,6 +1404,8 @@ class DesktopViewer {
     }
     if (!points.has(id)) return;
     Object.assign(points.get(id), this.point(event, true), { pressure: unit(event.pressure) });
+    if (phase === 'move' && Array.from(points.values()).every(p => p.tool === 'finger'))
+      return this.queueMotion('touch');
     const contacts = Array.from(points, ([key, contact]) => ({
       ...contact, phase: phase === 'cancel' || key === id ? phase : 'move',
     }));
@@ -968,12 +1425,7 @@ class DesktopViewer {
     this.on(canvas, 'auxclick', prevent);
     this.on(window, 'blur', () => this.release());
     this.on(window, 'focus', () => this.present());
-    this.on(document, 'visibilitychange', () => {
-      if (document.hidden) {
-        this.release();
-        this.silence();
-      } else this.present();
-    });
+    this.on(document, 'visibilitychange', () => this.visibility());
     this.on(canvas, 'blur', () => {
       if (this.keys.size || this.buttons.size || this.touches.size) this.release();
     });
@@ -994,7 +1446,7 @@ class DesktopViewer {
     this.on(canvas, 'mousemove', event => {
       if (!this.grant) return;
       if (locked()) {
-        this.send('relative_pointer', { dx: fixed(event.movementX), dy: fixed(event.movementY) });
+        this.queueMotion('relative', fixed(event.movementX), fixed(event.movementY));
       } else {
         const pos = this.point(event, this.buttons.size > 0);
         if (pos) this.send('pointer', pos);
@@ -1080,21 +1532,21 @@ usages(135, 'IntlRo KanaMode IntlYen Convert NonConvert');
 usages(224, 'ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight');
 
 async function start() {
-  const [, player, support] = await Promise.all([
-    init(),
-    createPlayer(byId('app'), {
-      wasm: './miocube_ui_bg.wasm', glue: './miocube_ui.js', dark: false,
-      onError: () => { byId('startup').textContent = '界面运行失败，请刷新页面。'; },
-    }),
-    probeDesktop(),
-  ]);
-  capabilities = support;
+  sdk = init();
+  const probe = probeDesktop();
+  const player = await createPlayer(byId('app'), {
+    wasm: './miocube_ui_bg.wasm', glue: './miocube_ui.js', dark: false,
+    onError: () => { byId('startup').textContent = '界面运行失败，请刷新页面。'; },
+  });
   player.runRust();
   byId('startup').textContent = '';
-  await dispatch('["open"]');
+  await sdk;
+  probe.then(support => { capabilities = support; repaint(); });
+  await lease.run(() => lease.result(open), { exclusive: true });
+  if (lease.closing) return;
   window.__miocubeWebHost = Object.freeze({
-    ready: true, capabilities,
-    get nodeReady() { return Boolean(node); },
+    ready: true, get capabilities() { return capabilities; },
+    get nodeReady() { return Boolean(lease.node && !lease.closing); },
     desktopStream: Object.freeze({
       open: peer => dispatch(JSON.stringify(['openDesktopStream', peer])),
       close: () => dispatch(JSON.stringify(['closeDesktopStream', desktop?.peer])),
@@ -1102,11 +1554,17 @@ async function start() {
       requestKeyframe: () => desktop?.handle?.request_keyframe(),
     }),
   });
-  poll();
+
 }
 
-window.addEventListener('offline', () => serialized(refresh));
-window.addEventListener('online', () => serialized(refresh));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) lease.run(node => {
+    observeFiles(node);
+    repaint();
+  }, { observe: true });
+});
+window.addEventListener('offline', () => lease.run(refresh, { observe: true }));
+window.addEventListener('online', () => lease.run(refresh, { observe: true }));
 window.addEventListener('pagehide', closeNode, { once: true });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 start().catch(() => {

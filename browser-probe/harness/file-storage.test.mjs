@@ -42,6 +42,7 @@ async function storage(afterMove = async () => {}, destinationMode = 0o600) {
                     info = await stat(path);
                 }
                 return {
+                    identity: info,
                     async isSameEntry(other) {
                         return other.identity?.dev === info.dev && other.identity?.ino === info.ino;
                     },
@@ -153,6 +154,23 @@ test('writer abort failure is reported after remaining cleanup is attempted', as
     }
 });
 
+test('discard never acknowledges or removes a different same-name entry', async () => {
+    for (const published of [false, true]) {
+        const owned = await storage();
+        try {
+            if (published) await sink_save(owned.sink, owned.savedName);
+            else await owned.closeWriter();
+            const file = owned.path(published ? owned.savedName : owned.sink.temporary);
+            await rename(file, owned.path('original'));
+            await writeFile(file, 'replacement', {flag: 'wx'});
+            await assert.rejects(sink_abort(owned.sink), {name: 'InvalidStateError'});
+            assert.equal(await readFile(file, 'utf8'), 'replacement');
+        } finally {
+            await owned.cleanup();
+        }
+    }
+});
+
 test('fallback writer creation failure still cleans its provisional destination', async () => {
     assert.notEqual(process.getuid(), 0, 'ordinary filesystem permission checks require a non-root test process');
     const owned = await storage(undefined, 0o400);
@@ -224,3 +242,211 @@ test('two saves reserve the same candidate through asynchronous publication', as
         await first.cleanup();
     }
 });
+
+// Exercise the actual WASM journal, lease and OPFS move. The isolated browser
+// profiles share no storage. Kill the receiver page, not just its dialog.
+async function journalRow(page, id) {
+    return page.evaluate(async id => {
+        const sets = await store('readonly', table =>
+            table.getAll(IDBKeyRange.bound(['file-tasks-v1'], ['file-tasks-v1', []])));
+        const rows = sets.flatMap(tasks => tasks[id] ? [tasks[id]] : []);
+        if (!rows.length) return null;
+        if (rows.length !== 1) throw new Error('duplicate task');
+        const [{record, handle, cleared}] = rows;
+        return {...JSON.parse(record), handle: handle?.name, cleared};
+    }, id);
+}
+
+async function interrupt(receiver, sender, name, after) {
+    await receiver.evaluate(({name, after}) => {
+        const proto = FileSystemFileHandle.prototype;
+        const move = proto.move;
+        if (!move) throw new Error('test requires OPFS move');
+        proto.move = async function (directory, target) {
+            if (target !== name) return move.apply(this, arguments);
+            if (after) await move.apply(this, arguments);
+            window.interrupted = true;
+            await new Promise(() => {});
+        };
+    }, {name, after});
+    const peer = await receiver.evaluate(() => node.id());
+    const id = await sender.evaluate(([peer, name]) =>
+        node.send_file(peer, new File(['published bytes'], name)), [peer, name]);
+    await receiver.waitForFunction(() => window.interrupted);
+    const intent = await journalRow(receiver, id);
+    assert.equal(intent.state, 'publishing');
+    assert.equal(intent.handle, '.partial-' + id);
+    await receiver.close();
+    return id;
+}
+
+async function publicationRecovery(profile, scenario, sdk) {
+    const {admit, allowFiles, call, close, online, start} = sdk;
+    let receiver = await profile();
+    const context = receiver.context();
+    const sender = await profile();
+    await start(receiver, 'create');
+    await receiver.evaluate(async () => { await node.export_paper_recovery_card(true); });
+    await call(receiver, 'acknowledge_recovery_saved');
+    await admit(receiver, sender);
+    const provider = await call(receiver, 'id');
+    await allowFiles(receiver, [await call(sender, 'id')]);
+    await call(receiver, 'enable_files');
+    await call(sender, 'sync_services', provider);
+    const other = await sender.evaluate(peer => node.send_file(peer, new File(['other'], 'other.txt')), provider);
+    await receiver.waitForFunction(id => JSON.parse(node.file_status()).tasks
+        .some(t => t.id === id && t.state === 'complete'), other);
+    const id = await interrupt(receiver, sender, 'interrupted.txt', scenario === 'moved');
+    // Keep the sender's durable intent but prevent automatic reconnect during recovery.
+    await close(sender);
+    receiver = await profile(context);
+    if (scenario === 'mismatch') {
+        await receiver.evaluate(async ({provider, id}) => {
+            const root = await navigator.storage.getDirectory();
+            const dir = await root.getDirectoryHandle('miocube-file-partials-' + provider);
+            const name = '.partial-' + id;
+            await dir.removeEntry(name);
+            const file = await dir.getFileHandle(name, {create: true});
+            const writer = await file.createWritable();
+            await writer.write('unrelated bytes');
+            await writer.close();
+            window.replacement = file;
+        }, {provider, id});
+    }
+    if (scenario === 'abort') {
+        await receiver.evaluate(id => {
+            const put = IDBObjectStore.prototype.put;
+            IDBObjectStore.prototype.put = function (tasks, key) {
+                if (key?.[0] === 'file-tasks-v1' && tasks[id] && JSON.parse(tasks[id].record).state === 'receive') {
+                    IDBObjectStore.prototype.put = put;
+                    this.transaction.abort();
+                    return;
+                }
+                return put.apply(this, arguments);
+            };
+        }, id);
+    }
+    if (scenario === 'moved') {
+        await receiver.evaluate(() => {
+            const get = FileSystemFileHandle.prototype.getFile;
+            FileSystemFileHandle.prototype.getFile = async function () {
+                if (this.name === 'interrupted.txt') {
+                    window.verifiedSlowly = true;
+                    await new Promise(resolve => setTimeout(resolve, 250));
+                }
+                return get.apply(this, arguments);
+            };
+        });
+    }
+    await start(receiver, 'start', undefined, scenario === 'moved' ? {maintenance: {contact_timeout_ms: 100}} : {});
+    const tasks = JSON.parse(await call(receiver, 'file_status')).tasks;
+    assert.equal(tasks.find(t => t.id === other).state, 'complete');
+    const task = tasks.find(t => t.id === id);
+    const row = await journalRow(receiver, id);
+    if (scenario === 'moved') {
+        assert.ok(await receiver.evaluate(() => window.verifiedSlowly));
+        assert.equal(row.state, 'saved');
+        assert.equal(task.state, 'complete');
+        assert.deepEqual(task.receipt, row.receipt);
+        assert.equal(await receiver.evaluate(async () => (await node.received_file('interrupted.txt')).text()),
+            'published bytes');
+        await close(receiver);
+        await start(receiver);
+        assert.deepEqual(await journalRow(receiver, id), row);
+        assert.equal(JSON.parse(await call(receiver, 'file_status')).tasks.filter(t => t.id === id).length, 1);
+        return;
+    }
+    if (scenario === 'mismatch' || scenario === 'abort') {
+        assert.equal(task.error, 'save_failed');
+        assert.equal(row.state, 'publishing');
+        assert.equal(row.cleared, false);
+        if (scenario === 'mismatch') {
+            await assert.rejects(call(receiver, 'clear_file_partial', id));
+            assert.equal(await receiver.evaluate(async () => (await replacement.getFile()).text()), 'unrelated bytes');
+            assert.deepEqual(await journalRow(receiver, id), row);
+            return;
+        }
+    } else {
+        assert.equal(task.state, 'paused');
+        assert.equal(row.state, 'receive');
+        assert.equal(row.handle, '.partial-' + id);
+        assert.equal(row.checkpoint.offset, 'published bytes'.length);
+    }
+    if (scenario !== 'abandon') {
+        await call(receiver, 'clear_file_partial', id);
+        assert.equal((await journalRow(receiver, id)).cleared, true);
+        await close(receiver);
+        await start(receiver);
+        assert.equal((await journalRow(receiver, id)).cleared, true);
+    }
+    await online(receiver);
+    await call(receiver, 'enable_files');
+    await start(sender);
+    await online(sender);
+    await call(sender, 'sync_services', provider);
+    if (scenario === 'abandon') {
+        await call(sender, 'abandon_file', id);
+        await receiver.waitForFunction(id => !JSON.parse(node.file_status()).tasks.some(t => t.id === id),
+            id, {timeout: 45000});
+    } else {
+        await call(sender, 'check_file_result', id);
+        await sender.waitForFunction(id => JSON.parse(node.file_status()).tasks
+            .some(t => t.id === id && t.error === 'restart_required'), id);
+    }
+    assert.equal(await receiver.evaluate(async ({provider, id}) => {
+        const root = await navigator.storage.getDirectory();
+        const dir = await root.getDirectoryHandle('miocube-file-partials-' + provider);
+        try { await dir.getFileHandle('.partial-' + id); return true; }
+        catch (error) { if (error.name !== 'NotFoundError') throw error; return false; }
+    }, {provider, id}), false);
+}
+
+test('browser transfers cross the storage boundary and survive an OPFS restart', {
+    skip: !process.env.MIOCUBE_WEB_APP_DIR && 'requires assembled web-app and MIOCUBE_TEST_RELAY',
+}, async () => {
+    const {withWorkbench, start, close, call, admit, allowFiles} = await import('./startup-recovery.mjs');
+    await withWorkbench(async profile => {
+        const receiver = await profile();
+        const sender = await profile();
+        await start(receiver, 'create');
+        await receiver.evaluate(() => node.export_paper_recovery_card(true));
+        await call(receiver, 'acknowledge_recovery_saved');
+        await admit(receiver, sender);
+        const peer = await call(receiver, 'id');
+        await allowFiles(receiver, [await call(sender, 'id')]);
+        await call(receiver, 'enable_files');
+        await call(sender, 'sync_services', peer);
+        const sizes = [65535, 65536, 65537, 262144, 3 * 1024 * 1024 + 19];
+        for (const size of sizes) {
+            const id = await sender.evaluate(([peer, size]) => {
+                const bytes = Uint8Array.from({length: size}, (_, i) => (i * 13 + (i >>> 16)) & 255);
+                return node.send_file(peer, new File([bytes], size + '.bin'));
+            }, [peer, size]);
+            for (const page of [sender, receiver]) {
+                await page.waitForFunction(id => JSON.parse(node.file_status()).tasks
+                    .some(task => task.id === id && task.state === 'complete'), id);
+            }
+        }
+        await close(receiver);
+        await start(receiver);
+        await receiver.evaluate(async sizes => {
+            const root = await navigator.storage.getDirectory();
+            const directory = await root.getDirectoryHandle('miocube-files-' + node.id());
+            for (const size of sizes) {
+                const file = await (await directory.getFileHandle(size + '.bin')).getFile();
+                const data = new Uint8Array(await file.arrayBuffer());
+                if (data.length !== size || data.some((byte, i) => byte !== ((i * 13 + (i >>> 16)) & 255)))
+                    throw new Error('independent readback failed at ' + size);
+            }
+        }, sizes);
+    });
+});
+
+for (const scenario of ['partial', 'moved', 'mismatch', 'abort', 'abandon']) {
+    test('browser publication recovery: ' + scenario, {
+        skip: !process.env.MIOCUBE_WEB_APP_DIR && 'requires assembled web-app and MIOCUBE_TEST_RELAY',
+    }, async () => {
+        const sdk = await import('./startup-recovery.mjs');
+        await sdk.withWorkbench(profile => publicationRecovery(profile, scenario, sdk));
+    });
+}

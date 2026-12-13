@@ -19,7 +19,29 @@ fn every_native_export_including_visible_crop_is_required() {
             &declaration[declaration.find("mio_").unwrap()..]
         })
         .collect();
-    assert!(exports.contains(&"mio_presenter_set_expected_size"));
+    assert!(HEADER.contains("#define MIO_FFMPEG_BRIDGE_ABI 8u"));
+    assert!(adapter.contains("BRIDGE_ABI_VERSION:u32=8;"));
+    let presenter: Vec<_> = exports
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("mio_presenter_"))
+        .collect();
+    assert_eq!(
+        presenter,
+        [
+            "mio_presenter_open",
+            "mio_presenter_resize",
+            "mio_presenter_set_expected_size",
+            "mio_presenter_retire_candidate",
+            "mio_presenter_present_candidate",
+            "mio_presenter_repaint",
+            "mio_presenter_clear",
+            "mio_presenter_recover",
+            "mio_presenter_close",
+        ]
+    );
+    assert!(!adapter.contains("mio_presenter_present_last"));
+    assert!(HEADER.split_whitespace().collect::<String>().contains("intmio_presenter_present_candidate(void*presenter,intvsync,MioPresentResult*result,char*error,size_terror_size);"));
     for name in exports {
         let binding = format!("symbol(lookup,c\"{name}\"");
         let (_, tail) = adapter
@@ -30,6 +52,106 @@ fn every_native_export_including_visible_crop_is_required() {
             "{name} must be required"
         );
     }
+}
+
+const NATIVE: &str = include_str!("../native/ffmpeg_bridge.c");
+const ADAPTER: &str = include_str!("../src/backend.rs");
+
+fn function(name: &str) -> &'static str {
+    let start = ["int", "static int", "static void"]
+        .into_iter()
+        .find_map(|prefix| NATIVE.find(&format!("\n{prefix} {name}(")))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    NATIVE[start..].split_once("\n}").unwrap().0
+}
+
+#[test]
+fn same_adapter_probe_precedes_crossing_and_staging_polls_without_recopy() {
+    let open = function("mio_encoder_open");
+    assert!(
+        open.find("if (same_adapter_only)").unwrap()
+            < open.find("collect_physical_hw_adapters").unwrap()
+    );
+    let queue = function("queue_cross_adapter");
+    assert!(queue.find("blit_nv12").unwrap() < queue.find("CopyResource").unwrap());
+    assert!(queue.contains("ID3D11DeviceContext_Flush"));
+    let convert = function("convert_texture");
+    assert!(convert.contains("nonblocking ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0"));
+    assert!(convert.contains("hr == DXGI_ERROR_WAS_STILL_DRAWING) return 2;"));
+    let send = function("mio_encoder_send");
+    assert!(send.contains("texture && (encoder->staged || encoder->retry_frame)"));
+    assert!(send.contains("pts_ms = encoder->staged_pts"));
+    assert!(send.contains("force_keyframe = encoder->staged_key"));
+}
+
+#[test]
+fn borrowed_outputs_and_retained_padded_input_have_distinct_owners() {
+    assert!(HEADER.contains("#define MIO_PACKET_PADDING 64u"));
+    assert!(ADAPTER.contains("pub const INPUT_PADDING: usize = 64;"));
+    assert!(!NATIVE.contains("av_memdup("));
+    assert!(function("mio_encoder_receive").contains("output->data = packet->data;"));
+    assert!(!ADAPTER.contains("buffer_free)(packet.data"));
+    assert!(function("mio_decoder_send_owned").contains("AV_BUFFER_FLAG_READONLY"));
+    let send = function("send_access_unit");
+    assert!(send.contains("!av_buffer_is_writable(packet->buf)"));
+    assert!(
+        send.contains("memset(packet->buf->data + data_size, 0, AV_INPUT_BUFFER_PADDING_SIZE)")
+    );
+    let retry = function("mio_decoder_retry");
+    assert!(!retry.contains("memcpy"));
+    assert!(retry.find("AVERROR(EAGAIN)").unwrap() < retry.find("decoder->pending = 0").unwrap());
+    assert_eq!(ADAPTER.matches(".decoder_retry)(").count(), 2);
+}
+
+#[test]
+fn transport_flush_retires_only_the_candidate_and_fences_old_receipts() {
+    let flush = function("mio_decoder_flush");
+    assert!(flush.contains("decoder->device->data != presenter->device->data"));
+    assert!(flush.contains("mio_presenter_retire_candidate(presenter)"));
+    assert!(!flush.contains("committed"));
+    assert!(flush.contains("decoder->generation++"));
+    assert!(flush.contains("avcodec_flush_buffers(decoder->codec)"));
+    assert!(function("send_access_unit").contains("{decoder->generation, seq, pts_ms}"));
+    let receive = function("decoder_receive_zero_copy");
+    assert!(
+        receive
+            .find("identity.generation != decoder->generation")
+            .unwrap()
+            < receive.find("output->seq").unwrap()
+    );
+}
+
+#[test]
+fn processor_views_are_bounded_and_retired_before_resize() {
+    let convert = function("convert_texture");
+    assert!(convert.contains("source == encoder->upload_texture"));
+    assert!(function("blit_nv12").contains("if (vp->vp_nv12_target) vp->nv12_view = output_view"));
+    let present = function("presenter_blit_and_present_frame");
+    assert!(present.contains("array_slice < ARRAYSIZE(presenter->slice_views)"));
+    assert!(present.contains("presenter->input_array != src_texture"));
+    assert!(present.contains("presenter->backbuffer != backbuffer"));
+    let release = function("presenter_release_video_processor");
+    assert!(release.contains("presenter_release_inputs(presenter)"));
+    assert!(release.contains("ID3D11VideoProcessorOutputView_Release(presenter->backbuffer_view)"));
+    let resize = function("mio_presenter_resize");
+    assert!(
+        resize.find("presenter_release_video_processor").unwrap()
+            < resize.find("ResizeBuffers").unwrap()
+    );
+}
+
+#[test]
+fn audio_frames_are_borrowed_and_capacity_is_checked_before_conversion() {
+    assert!(function("mio_opus_encoder_send").contains("av_frame_make_writable"));
+    assert!(function("mio_opus_encoder_receive").contains("out->data = packet->data"));
+    assert!(
+        function("mio_opus_decoder_receive").contains("pcm->samples = (float *)frame->data[0]")
+    );
+    assert!(!ADAPTER.contains("buffer_free)(pcm.samples"));
+    let process = function("mio_audio_resampler_process");
+    assert!(!process.contains("av_malloc"));
+    assert!(process.find("capacity < out_cap").unwrap() < process.find("swr_convert(").unwrap());
+    assert!(process.contains("output_pcm->samples_per_ch = (size_t)converted"));
 }
 
 #[cfg(windows)]
@@ -49,6 +171,40 @@ mod windows {
                 fields.next()?.trim_matches(['(', ')', 'u']).parse().ok()
             })
             .unwrap_or_else(|| panic!("missing {name}"))
+    }
+
+    #[test]
+    #[ignore = "requires MIOCUBE_TEST_MEDIA_RUNTIME pointing to the packaged Windows DLLs"]
+    fn reusable_audio_buffers_preserve_sample_counts_and_compensation() {
+        let path = std::env::var_os("MIOCUBE_TEST_MEDIA_RUNTIME").unwrap();
+        let backend = HwBackend::load(std::path::Path::new(&path)).unwrap();
+        let mut encoder = backend.open_opus_encoder(128_000).unwrap();
+        let mut decoder = backend.open_opus_decoder().unwrap();
+        let mut resampler = backend.open_audio_resampler().unwrap();
+        let mut reference = backend.open_audio_resampler().unwrap();
+        let mut decoded = Vec::with_capacity(1920);
+        let mut output = Vec::new();
+        let ptr = decoded.as_ptr();
+        let mut packets = 0;
+        for i in 0..8 {
+            let input = vec![0.01 * i as f32; 1920];
+            for packet in encoder.encode(&input, i * 960).unwrap() {
+                decoder.decode_into(&packet.data, &mut decoded).unwrap();
+                assert_eq!(decoded.len(), 1920);
+                assert_eq!(ptr, decoded.as_ptr());
+                if packets == 2 {
+                    resampler.set_compensation(3, 48000).unwrap();
+                    reference.set_compensation(3, 48000).unwrap();
+                }
+                resampler.process_into(&decoded, &mut output).unwrap();
+                assert_eq!(output, reference.process(&decoded).unwrap());
+                assert_eq!(resampler.delay_samples(), reference.delay_samples());
+                packets += 1;
+            }
+        }
+        assert!(packets >= 7);
+        resampler.process_into(&[], &mut output).unwrap();
+        assert!(output.is_empty());
     }
 
     #[test]

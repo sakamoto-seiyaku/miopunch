@@ -1,3 +1,9 @@
+#[path = "unix_packet.rs"]
+mod unix_packet;
+
+#[path = "desktop_inventory.rs"]
+mod desktop_inventory;
+
 use std::{
     collections::BTreeSet,
     ffi::CStr,
@@ -6,6 +12,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, Mutex},
     task::{Poll, ready},
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -24,6 +31,17 @@ use super::{
 const TUN_DEVICE: &CStr = c"/dev/net/tun";
 
 pub(super) fn check_support() -> io::Result<()> {
+    static VERIFIED: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut verified = VERIFIED.lock().unwrap();
+    if verified.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return Ok(());
+    }
+    verify_support()?;
+    *verified = Some(Instant::now());
+    Ok(())
+}
+
+fn verify_support() -> io::Result<()> {
     fs::metadata("/dev/net/tun").map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -197,7 +215,7 @@ fn open_device(requested_name: &str) -> io::Result<(OwnedFd, String, u32)> {
 
 impl LinuxTun {
     pub(super) fn open(config: TunConfig) -> io::Result<Self> {
-        check_support()?;
+        verify_support()?;
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let lease = acquire_lease(b"miocube-vnet-tun-owner-v1")?;
         let mut netlink = netlink::Socket::new()?;
@@ -209,7 +227,7 @@ impl LinuxTun {
             // larger than the configured MTU; do not silently truncate it.
             read_buf: vec![0; usize::from(u16::MAX) + 40],
         };
-        let events = netlink::event_socket()?;
+        let events = netlink::event_socket();
         let tun = Self {
             shared: Arc::new(Shared {
                 identity: TunIdentity {
@@ -235,8 +253,13 @@ impl LinuxTun {
             control.netlink.set_link_up_and_mtu(index, config.mtu)?;
             let Control { netlink, rules, .. } = &mut *control;
             netlink.recover_rules(rules)?;
-            let (tx, rx) = watch::channel(0);
-            control.watcher = Some((runtime.spawn(netlink::watch(events, index, tx)), rx));
+            control.watcher = Some(netlink::watch(
+                &runtime,
+                tun.shared.shutdown.subscribe(),
+                index,
+                events,
+                netlink::event_socket,
+            ));
         }
         Ok(tun)
     }
@@ -322,19 +345,7 @@ impl TunDriver for LinuxTun {
     }
 
     fn read_packet<'a>(&'a self) -> BoxFuture<'a, io::Result<Vec<u8>>> {
-        Box::pin(self.packet_io(Interest::READABLE, |fd, buf| {
-            let count = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if count > 0 {
-                Ok(buf[..count as usize].to_vec())
-            } else if count == 0 {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Linux TUN returned EOF",
-                ))
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }))
+        Box::pin(self.packet_io(Interest::READABLE, unix_packet::read))
     }
 
     fn write_packet<'a>(&'a self, packet: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
@@ -386,7 +397,7 @@ impl TunDriver for LinuxTun {
     }
 
     fn host_network_inventory(&self) -> Result<super::HostNetworkInventory, super::TunError> {
-        Ok(super::inventory_from_links(self.host_interfaces()?))
+        Ok(desktop_inventory::project(self.host_interfaces()?))
     }
 
     fn guarantees_physical_precedence(&self) -> bool {
@@ -395,9 +406,9 @@ impl TunDriver for LinuxTun {
 
     fn subscribe_roaming(&self) -> Option<watch::Receiver<u64>> {
         let control = self.shared.control.lock().unwrap();
-        let mut receiver = control.watcher.as_ref()?.1.clone();
-        receiver.mark_unchanged();
-        Some(receiver)
+        // Preserve invalidations between opening the driver and attaching
+        // the controller, including an immediate subscription failure.
+        Some(control.watcher.as_ref()?.1.clone())
     }
 
     fn close<'a>(&'a self) -> BoxFuture<'a, io::Result<()>> {
@@ -447,6 +458,7 @@ mod netlink {
     pub(super) struct Socket {
         fd: OwnedFd,
         seq: u32,
+        rx: Vec<u8>,
     }
 
     fn format_error(message: &'static str) -> io::Error {
@@ -667,7 +679,11 @@ mod netlink {
                     return Err(io::Error::last_os_error());
                 }
             }
-            Ok(Self { fd, seq: 0 })
+            Ok(Self {
+                fd,
+                seq: 0,
+                rx: vec![0; RX_SIZE],
+            })
         }
 
         fn exchange(
@@ -704,10 +720,9 @@ mod netlink {
                     return Err(error);
                 }
             }
-            let mut buf = vec![0; RX_SIZE];
             let mut interrupted = false;
             loop {
-                let mut bytes = recv_kernel(&self.fd, &mut buf).map_err(|error| {
+                let mut bytes = recv_kernel(&self.fd, &mut self.rx).map_err(|error| {
                     if error.kind() == io::ErrorKind::WouldBlock {
                         io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -875,11 +890,12 @@ mod netlink {
                     }
                 }
             }
-            for rule in installed.clone() {
-                self.remove_exact_rule(rule)?;
-                installed.remove(&rule);
-            }
-            Ok(())
+            self.sync_prefixes(
+                0,
+                &mut AppliedConfig::default(),
+                installed,
+                &BTreeSet::new(),
+            )
         }
 
         pub(super) fn sync_prefixes(
@@ -889,14 +905,56 @@ mod netlink {
             rules: &mut BTreeSet<Rule>,
             desired: &BTreeSet<TunRoute>,
         ) -> io::Result<()> {
-            // Each successful write is recorded immediately, including partial installations.
+            // A concurrent edit can invalidate even a completed dump. Replan
+            // once from fresh images and the writes already acknowledged.
+            match self.sync_image(index, applied, rules, desired) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        || matches!(
+                            error.raw_os_error(),
+                            Some(libc::ENOENT | libc::ESRCH | libc::EEXIST)
+                        ) =>
+                {
+                    self.sync_image(index, applied, rules, desired)
+                }
+                result => result,
+            }
+        }
+
+        fn sync_image(
+            &mut self,
+            index: u32,
+            applied: &mut AppliedConfig,
+            rules: &mut BTreeSet<Rule>,
+            desired: &BTreeSet<TunRoute>,
+        ) -> io::Result<()> {
             let keep: BTreeSet<_> = desired
                 .iter()
                 .flat_map(|p| [Rule::new(p, true), Rule::new(p, false)])
                 .collect();
-            for rule in rules.difference(&keep).copied().collect::<Vec<_>>() {
-                self.remove_exact_rule(rule)?;
-                rules.remove(&rule);
+            let remove: Vec<_> = rules.difference(&keep).copied().collect();
+            let families: BTreeSet<_> = keep.iter().chain(&remove).map(|r| r.family).collect();
+            let mut before = RuleImage::default();
+            for family in families {
+                before.extend(self.dump_rules(family)?);
+            }
+            // An interrupted dump or a conflicting selector invalidates the
+            // whole image. Never retain a snapshot across apply/close retries.
+            for &rule in &keep {
+                before.check_slot(rule)?;
+            }
+            let mut changed = BTreeSet::new();
+            for &rule in &remove {
+                let count = before.count(rule);
+                if count != 0 {
+                    // RTM_DELRULE treats omitted selectors as wildcards.
+                    before.check_slot(rule)?;
+                    for _ in 0..count {
+                        self.request(rule.message(false))?;
+                    }
+                    changed.insert(rule.family);
+                }
+                // Keep cleanup responsibility until absence is verified.
             }
             for prefix in applied
                 .routes
@@ -905,47 +963,48 @@ mod netlink {
                 .collect::<Vec<_>>()
             {
                 self.change_route(index, &prefix, false)?;
+                changed.insert(Rule::new(&prefix, false).family);
                 applied.routes.remove(&prefix);
             }
             for prefix in desired {
                 if !applied.routes.contains(prefix) {
                     self.change_route(index, prefix, true)?;
+                    changed.insert(Rule::new(prefix, false).family);
                     applied.routes.insert(prefix.clone());
                 }
                 for main in [true, false] {
                     let rule = Rule::new(prefix, main);
-                    // Re-read even on retry: an ACK alone does not prove that the
-                    // kernel retained FRA_PROTOCOL, especially after a failed dump.
-                    let entries = self.dump_rules(rule.family)?;
-                    if entries
-                        .iter()
-                        .any(|e| e.same_slot(rule) && !e.is_exact(rule))
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "foreign RPDB rule at priority {} for {prefix:?}",
-                                rule.priority()
-                            ),
-                        ));
-                    }
-                    if !entries.iter().any(|e| e.is_exact(rule)) {
+                    if before.count(rule) == 0 {
                         self.request(rule.message(true))?;
-                        rules.insert(rule);
-                        if !self
-                            .dump_rules(rule.family)?
-                            .iter()
-                            .any(|e| e.is_exact(rule))
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                "kernel did not return MioCube FRA_PROTOCOL and destination",
-                            ));
-                        }
+                        changed.insert(rule.family);
                     }
+                    // Account immediately, even if the next request fails.
                     rules.insert(rule);
                 }
             }
+            for family in changed {
+                let mut after = RuleImage::default();
+                after.extend(self.dump_rules(family)?);
+                for &rule in keep.iter().filter(|rule| rule.family == family) {
+                    after.check_slot(rule)?;
+                    if after.count(rule) == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "kernel did not return MioCube FRA_PROTOCOL and destination",
+                        ));
+                    }
+                }
+                if remove
+                    .iter()
+                    .any(|r| r.family == family && after.count(*r) != 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "MioCube RPDB selectors changed during removal",
+                    ));
+                }
+            }
+            rules.retain(|rule| keep.contains(rule));
             Ok(())
         }
 
@@ -964,36 +1023,6 @@ mod netlink {
                 },
             )?;
             Ok(rules)
-        }
-
-        fn remove_exact_rule(&mut self, rule: Rule) -> io::Result<()> {
-            let rules = self.dump_rules(rule.family)?;
-            let exact = rules.iter().filter(|entry| entry.is_exact(rule)).count();
-            if exact == 0 {
-                return Ok(());
-            }
-            // RTM_DELRULE treats omitted selectors as wildcards. Leave stale
-            // rules for the next startup when a foreign entry shares the slot.
-            if rules
-                .iter()
-                .any(|entry| entry.same_slot(rule) && !entry.is_exact(rule))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "foreign entry conflicts with MioCube RPDB cleanup",
-                ));
-            }
-            for _ in 0..exact {
-                match self.request(rule.message(false)) {
-                    Err(error)
-                        if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) =>
-                    {
-                        break;
-                    }
-                    result => result?,
-                }
-            }
-            Ok(())
         }
 
         pub(super) fn change_route(
@@ -1339,6 +1368,61 @@ mod netlink {
         len: u8,
     }
 
+    #[derive(Default)]
+    struct RuleImage {
+        exact: BTreeMap<Rule, usize>,
+        foreign: BTreeSet<Rule>,
+        global: BTreeSet<(u8, u32)>,
+    }
+
+    impl RuleImage {
+        fn extend(&mut self, entries: Vec<RuleEntry>) {
+            for entry in entries {
+                let Some(priority) = entry.priority else {
+                    continue;
+                };
+                if entry.len == 0 {
+                    self.global.insert((entry.family, priority));
+                    continue;
+                }
+                let Some(destination) = entry.dst else {
+                    continue;
+                };
+                let rule = Rule {
+                    family: entry.family,
+                    main: priority == super::super::MIOCUBE_LINUX_RPDB_MAIN_SUPPRESS_PRIO,
+                    destination,
+                    len: entry.len,
+                };
+                if entry.is_exact(rule) {
+                    *self.exact.entry(rule).or_default() += 1;
+                } else if entry.same_slot(rule) {
+                    self.foreign.insert(rule);
+                }
+            }
+        }
+
+        fn count(&self, rule: Rule) -> usize {
+            self.exact.get(&rule).copied().unwrap_or_default()
+        }
+
+        fn check_slot(&self, rule: Rule) -> io::Result<()> {
+            if self.foreign.contains(&rule) || self.global.contains(&(rule.family, rule.priority()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "foreign RPDB rule at priority {} for {}/{}",
+                        rule.priority(),
+                        rule.destination,
+                        rule.len
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+
     struct RuleEntry {
         family: u8,
         action: u8,
@@ -1561,40 +1645,276 @@ mod netlink {
         Ok(false)
     }
 
-    pub(super) async fn watch(socket: AsyncFd<OwnedFd>, exclude: u32, roaming: watch::Sender<u64>) {
-        let mut buf = vec![0; RX_SIZE];
-        loop {
-            let mut ready = match socket.readable().await {
-                Ok(ready) => ready,
-                Err(error) => {
-                    tracing::warn!(%error, "MioCube Netlink roaming watcher stopped");
-                    return;
-                }
-            };
-            match ready.try_io(|inner| {
-                let data = recv_kernel(inner.get_ref(), &mut buf)?;
-                roaming_event(data, exclude)
-            }) {
-                Ok(Ok(false)) | Err(_) => continue,
-                Ok(Ok(true)) => bump_roaming(&roaming),
-                // A lost or malformed datagram calls for taking a fresh snapshot.
-                Ok(Err(error))
-                    if error.raw_os_error() == Some(libc::ENOBUFS)
-                        || error.kind() == io::ErrorKind::InvalidData =>
-                {
-                    bump_roaming(&roaming)
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "MioCube Netlink roaming watcher stopped");
-                    return;
+    pub(super) trait EventReader: Send + 'static {
+        fn next(
+            &mut self,
+            exclude: u32,
+            buf: &mut [u8],
+        ) -> impl Future<Output = io::Result<bool>> + Send;
+    }
+
+    impl EventReader for AsyncFd<OwnedFd> {
+        async fn next(&mut self, exclude: u32, buf: &mut [u8]) -> io::Result<bool> {
+            loop {
+                let mut ready = self.readable().await?;
+                if let Ok(result) = ready.try_io(|inner| {
+                    let data = recv_kernel(inner.get_ref(), buf)?;
+                    roaming_event(data, exclude)
+                }) {
+                    return result;
                 }
             }
         }
     }
 
+    // The subscription belongs to the lease, not to an individual Netlink
+    // socket. Only the inventory probe can tell us what changed during a gap.
+    pub(super) fn watch<E: EventReader>(
+        runtime: &Handle,
+        shutdown: watch::Receiver<bool>,
+        exclude: u32,
+        initial: io::Result<E>,
+        mut reopen: impl FnMut() -> io::Result<E> + Send + 'static,
+    ) -> (JoinHandle<()>, watch::Receiver<u64>) {
+        const MIN_DELAY: Duration = Duration::from_millis(100);
+        const MAX_DELAY: Duration = Duration::from_secs(30);
+        let (roaming, rx) = watch::channel(0);
+        let task = runtime.spawn(async move {
+            let mut socket = initial;
+            let mut buf = vec![0; RX_SIZE];
+            let mut delay = MIN_DELAY;
+            let resample = || {
+                // Serialize wakeups with Shared::close, even on a busy reader.
+                let closed = shutdown.borrow();
+                if !*closed {
+                    bump_roaming(&roaming);
+                }
+            };
+            loop {
+                let error = match socket {
+                    Ok(mut reader) => loop {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                        match reader.next(exclude, &mut buf).await {
+                            Ok(changed) => {
+                                delay = MIN_DELAY;
+                                if changed {
+                                    resample();
+                                }
+                            }
+                            Err(error)
+                                if error.raw_os_error() == Some(libc::ENOBUFS)
+                                    || error.kind() == io::ErrorKind::InvalidData =>
+                            {
+                                resample();
+                                tokio::time::sleep(delay).await;
+                                delay = (delay * 2).min(MAX_DELAY);
+                            }
+                            Err(error) => break error,
+                        }
+                    },
+                    Err(error) => error,
+                };
+                resample();
+                tracing::warn!(%error, ?delay, "reopening MioCube Netlink roaming subscription");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_DELAY);
+                let closed = shutdown.borrow();
+                if *closed {
+                    return;
+                }
+                socket = reopen();
+                // Subscribe first, then sample: no blind spot between the
+                // recovery snapshot and the next independent event.
+                if socket.is_ok() {
+                    bump_roaming(&roaming);
+                }
+            }
+        });
+        (task, rx)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        use tokio::{sync::mpsc, time::timeout};
+
+        struct Events(mpsc::UnboundedReceiver<io::Result<bool>>);
+
+        impl EventReader for Events {
+            async fn next(&mut self, exclude: u32, _: &mut [u8]) -> io::Result<bool> {
+                assert_eq!(exclude, 42);
+                self.0.recv().await.unwrap_or_else(|| Err(closed()))
+            }
+        }
+
+        fn watched_driver(
+            reopen: impl FnMut() -> io::Result<Events> + Send + 'static,
+        ) -> (LinuxTun, mpsc::UnboundedSender<io::Result<bool>>) {
+            let (events, rx) = mpsc::unbounded_channel();
+            let shutdown = watch::channel(false).0;
+            let watcher = watch(
+                &Handle::current(),
+                shutdown.subscribe(),
+                42,
+                Ok(Events(rx)),
+                reopen,
+            );
+            let tun = LinuxTun {
+                shared: Arc::new(Shared {
+                    identity: TunIdentity {
+                        name: "test".into(),
+                        index: 42,
+                        mtu: 1280,
+                    },
+                    packet: Mutex::new(None),
+                    control: Mutex::new(Control {
+                        netlink: Socket::new().unwrap(),
+                        applied: AppliedConfig::default(),
+                        lease: None,
+                        rules: BTreeSet::new(),
+                        watcher: Some(watcher),
+                    }),
+                    shutdown,
+                }),
+                read: AsyncMutex::new(()),
+                write: AsyncMutex::new(()),
+            };
+            (tun, events)
+        }
+
+        async fn changed(rx: &mut watch::Receiver<u64>) {
+            timeout(Duration::from_secs(3), rx.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn roaming_recovers_on_the_same_subscription_and_resamples_the_pin() {
+            use crate::virtual_network::{
+                ApprovedExit, Hash, HostOffers, SubnetExit, VirtualNetworkPool, VnProto,
+                lan_forward::{ipv4_packet, udp_segment},
+                tun::PhysicalSubnetInfo,
+            };
+            use std::collections::BTreeMap;
+
+            let (later, rx) = mpsc::unbounded_channel();
+            let mut attempts = [Err(io::Error::other("busy")), Ok(Events(rx))].into_iter();
+            let (tun, events) = watched_driver(move || attempts.next().unwrap());
+            let mut roaming = tun.subscribe_roaming().unwrap();
+            let pool = VirtualNetworkPool {
+                ipv4: "100.64.0.0/10".parse().unwrap(),
+                ipv6_ula: "fd12:3456:789a::/48".parse().unwrap(),
+            };
+            let mut exit = SubnetExit::new(pool, mpsc::channel(1).0);
+            let lan = PhysicalSubnetInfo {
+                cidr: "198.18.0.0/24".parse().unwrap(),
+                interface_name: "test-lan".into(),
+                interface_index: 7,
+                local_ip: Ipv4Addr::new(198, 18, 0, 20),
+                on_link: true,
+                metric: 10,
+            };
+            let interfaces = Arc::new(Mutex::new(vec![lan.clone().into()]));
+            exit.use_memory(interfaces.clone(), true);
+            let id = Hash::digest(b"office");
+            let offers = HostOffers::from([(
+                id,
+                ApprovedExit {
+                    route_id: "office".into(),
+                    site_id: 7,
+                    prefix: lan.cidr,
+                },
+            )]);
+            let provider = exit.provider();
+            let pins = BTreeMap::from([(
+                id.to_hex(),
+                provider.publication_pin(lan.cidr, None).unwrap(),
+            )]);
+            let sample = |exit: &mut SubnetExit| {
+                exit.reconcile(pool, provider.probe(&offers, &pins));
+                exit.ready(id)
+            };
+            assert!(sample(&mut exit));
+            let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let dst = Ipv4Addr::new(198, 18, 0, 10);
+            let peer = p2panda_core::SigningKey::generate().verifying_key();
+            let packet = ipv4_packet(
+                Ipv4Addr::new(100, 64, 0, 5),
+                dst,
+                VnProto::Udp,
+                udp_segment((12345, port), b"live"),
+            );
+            let send = |exit: &mut SubnetExit| {
+                exit.forward(id, peer, (dst, VnProto::Udp, Some(port)), None, &packet)
+            };
+            send(&mut exit).unwrap();
+            let mut buf = [0; 8];
+            let (len, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..len], b"live");
+            for error in [
+                io::Error::from_raw_os_error(libc::ENOBUFS),
+                format_error("bad frame"),
+            ] {
+                events.send(Err(error)).unwrap();
+                changed(&mut roaming).await;
+                assert!(!events.is_closed());
+            }
+            events.send(Err(io::Error::other("terminal"))).unwrap();
+            changed(&mut roaming).await;
+            assert!(events.is_closed());
+            assert!(sample(&mut exit)); // monitoring loss is not an empty inventory
+            assert_eq!(exit.active_flow_count(), 1);
+            interfaces.lock().unwrap()[0].physical.local_ip = Ipv4Addr::new(198, 18, 0, 21);
+            changed(&mut roaming).await; // failed reopen still triggers a sample
+            assert!(!sample(&mut exit));
+            assert_eq!(exit.active_flow_count(), 0);
+            assert_eq!(
+                send(&mut exit).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            interfaces.lock().unwrap()[0].physical = lan;
+            changed(&mut roaming).await; // subscribed again before sampling
+            assert!(sample(&mut exit));
+            later.send(Ok(true)).unwrap();
+            changed(&mut roaming).await;
+            assert!(tun.is_active());
+            tun.close().await.unwrap();
+            timeout(Duration::from_secs(1), later.closed())
+                .await
+                .unwrap();
+            assert!(roaming.changed().await.is_err());
+        }
+
+        #[tokio::test]
+        async fn close_during_backoff_stops_replacement_and_wakeups() {
+            let (opened, mut attempts) = mpsc::unbounded_channel();
+            let (tun, events) = watched_driver(move || {
+                opened.send(()).unwrap();
+                Err(io::Error::other("busy"))
+            });
+            let mut roaming = tun.subscribe_roaming().unwrap();
+            events.send(Err(io::Error::other("lost"))).unwrap();
+            changed(&mut roaming).await;
+            tun.close().await.unwrap();
+            assert!(!tun.is_active());
+            assert!(
+                timeout(Duration::from_secs(1), roaming.changed())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert_eq!(attempts.recv().await, None);
+        }
 
         #[test]
         fn netns_lease_stays_exclusive_until_drop() {
@@ -1659,6 +1979,13 @@ mod netlink {
                         ..owned
                     };
                     assert!(global.same_slot(rule) && !global.is_exact(rule));
+                    let mut image = RuleImage::default();
+                    image.extend(vec![parse(rule.message(true)), parse(rule.message(true))]);
+                    assert_eq!(image.count(rule), 2);
+                    assert!(image.check_slot(rule).is_ok());
+                    image.extend(vec![global]);
+                    assert!(image.check_slot(rule).is_err());
+                    assert!(image.check_slot(Rule::new(&prefix, !main)).is_ok());
                 }
             }
         }

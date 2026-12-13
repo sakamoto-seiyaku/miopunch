@@ -6,10 +6,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use pin_project_lite::pin_project;
 use proto::{ClosedStream, ConnectionError, FinishError, StreamAffinity, StreamId};
 use thiserror::Error;
-use tokio::sync::futures::OwnedNotified;
 
 use crate::{
     VarInt,
@@ -336,6 +334,13 @@ impl SendStream {
             .set_affinity(affinity)
     }
 
+    /// Accepted end, contiguous QUIC ACK end and peer MAX_STREAM_DATA, in bytes.
+    /// Neither an ACK nor a credit increase proves application presentation.
+    /// Returns None after reset, STOP, retirement, early rejection or connection loss.
+    pub fn delivery_progress(&self) -> Option<(u64, u64, u64)> {
+        delivery_progress(&self.conn, self.stream, self.is_0rtt)
+    }
+
     /// Completes when the peer stops the stream or reads the stream to completion
     ///
     /// Yields `Some` with the stop error code if the peer stops the stream. Yields `None` if the
@@ -372,6 +377,18 @@ impl SendStream {
     ) -> Poll<Result<usize, WriteError>> {
         pin!(self.get_mut().write(buf)).as_mut().poll(cx)
     }
+}
+
+pub(crate) fn delivery_progress(
+    conn: &ConnectionRef,
+    stream: StreamId,
+    is_0rtt: bool,
+) -> Option<(u64, u64, u64)> {
+    let mut state = conn.lock_without_waking("delivery_progress");
+    if state.error.is_some() || (is_0rtt && state.check_0rtt().is_err()) {
+        return None;
+    }
+    state.inner.send_stream(stream).delivery_progress()
 }
 
 /// Check if a send stream is stopped.
@@ -534,35 +551,31 @@ impl From<StoppedError> for io::Error {
     }
 }
 
-pin_project! {
-    /// Future returned from [`SendStream::stopped`].
-    #[derive(Debug)]
-    pub struct Stopped {
-        conn: ConnectionRef,
-        stream: StreamId,
-        is_0rtt: bool,
-        #[pin]
-        notified: OwnedNotified,
-    }
+/// Future returned from [`SendStream::stopped`].
+#[derive(Debug)]
+pub struct Stopped {
+    conn: ConnectionRef,
+    stream: StreamId,
+    is_0rtt: bool,
+    registration: Option<u64>,
 }
 
 impl Stopped {
     pub(crate) fn new(conn: &ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
-        let notified = {
-            // Create an `OwnedNotified` to move into the future. By creating it before the first
-            // poll, we make sure that we don't miss any notifications.
-            let mut conn = conn.lock_without_waking("SendStream::stopped");
-            conn.stopped
-                .entry(stream)
-                .or_default()
-                .clone()
-                .notified_owned()
-        };
         Self {
             conn: conn.clone(),
             stream,
             is_0rtt,
-            notified,
+            registration: None,
+        }
+    }
+
+    fn unregister(state: &mut State, stream: StreamId, registration: u64) {
+        if let Some(waiters) = state.stopped.get_mut(&stream) {
+            waiters.retain(|(id, _)| *id != registration);
+            if waiters.is_empty() {
+                state.stopped.remove(&stream);
+            }
         }
     }
 }
@@ -571,15 +584,35 @@ impl Future for Stopped {
     type Output = Result<Option<VarInt>, StoppedError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        loop {
-            let mut conn = this.conn.lock_without_waking("SendStream::stopped");
-            // Check if the stream is stopped before polling the notify. This makes sure that
-            // no wakeups are missed.
-            if let Some(output) = send_stream_stopped(&mut conn, *this.stream, *this.is_0rtt) {
-                return Poll::Ready(output);
+        let this = self.get_mut();
+        let mut state = this.conn.lock_without_waking("SendStream::stopped");
+        // Finish and STOP events use the same lock. Never create an entry
+        // after the last event has already been consumed.
+        if let Some(output) = send_stream_stopped(&mut state, this.stream, this.is_0rtt) {
+            if let Some(id) = this.registration.take() {
+                Self::unregister(&mut state, this.stream, id);
             }
-            std::task::ready!(this.notified.as_mut().poll(cx));
+            return Poll::Ready(output);
+        }
+        let id = *this.registration.get_or_insert_with(|| {
+            state.next_stop_waiter = state.next_stop_waiter.wrapping_add(1);
+            state.next_stop_waiter
+        });
+        let waiters = state.stopped.entry(this.stream).or_default();
+        if let Some((_, waker)) = waiters.iter_mut().find(|(key, _)| *key == id) {
+            waker.clone_from(cx.waker());
+        } else {
+            waiters.push((id, cx.waker().clone()));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if let Some(id) = self.registration {
+            let mut state = self.conn.lock_without_waking("cancel stopped");
+            Self::unregister(&mut state, self.stream, id);
         }
     }
 }

@@ -70,10 +70,14 @@ impl Journal {
         let value = read_file_task(self.token, &self.scope, id)
             .await
             .map_err(|_| FileError::SaveFailed)?;
-        (!value.is_null())
-            .then(|| decode(value))
-            .transpose()
-            .map_err(|_| FileError::SaveFailed)
+        if value.is_null() {
+            return Ok(None);
+        }
+        let row = decode(value).map_err(|_| FileError::SaveFailed)?;
+        if row.0.identity().offer.id != id {
+            return Err(FileError::SaveFailed);
+        }
+        Ok(Some(row))
     }
 
     pub async fn write(&self, record: Record, handle: &JsValue) -> Result<(), FileError> {
@@ -93,6 +97,104 @@ impl Journal {
         .map_err(|_| FileError::SaveFailed)
     }
 
+    /// Reconcile while the caller owns this receive (startup, follow-up or
+    /// removal). A successful return always describes the committed row.
+    pub async fn reconcile(
+        &self,
+        namespace: &str,
+        record: &Record,
+        handle: &JsValue,
+        clear: bool,
+    ) -> Result<Record, FileError> {
+        let (checkpoint, location) = match record {
+            Record::Publishing {
+                checkpoint,
+                location,
+                ..
+            }
+            | Record::Receive {
+                checkpoint,
+                location,
+            }
+            | Record::Cleared {
+                staging: Some((checkpoint, location)),
+                ..
+            } => (checkpoint, location),
+            _ => return Ok(record.clone()),
+        };
+        let identity = &checkpoint.identity;
+        let id = &identity.offer.id;
+        if *location != super::opfs_partial_path(namespace, id)
+            || identity.offer.tree_entries.is_some()
+            || handle.is_null()
+            || handle.is_undefined()
+        {
+            return Err(FileError::SaveFailed);
+        }
+        let sink = super::sink_reopen(namespace, id, handle)
+            .await
+            .map_err(|_| FileError::SaveFailed)?;
+        let deleting = matches!(record, Record::Cleared { .. });
+        if !sink.is_null() && (clear || deleting || matches!(record, Record::Publishing { .. })) {
+            super::verify_staging(&sink, checkpoint).await?;
+        }
+        if let Record::Publishing {
+            receipt,
+            destination,
+            ..
+        } = record
+        {
+            if destination != &receipt.saved_name {
+                return Err(FileError::SaveFailed);
+            }
+            if super::verified_publication(namespace, receipt).await? {
+                discard_staging(&sink).await?;
+                let saved = Record::Saved {
+                    identity: identity.clone(),
+                    receipt: receipt.clone(),
+                    location: destination.clone(),
+                };
+                self.write(saved.clone(), &JsValue::NULL).await?;
+                return Ok(saved);
+            }
+            if sink.is_null() {
+                return Err(FileError::SaveFailed);
+            }
+        }
+        let receive = Record::Receive {
+            checkpoint: checkpoint.clone(),
+            location: location.clone(),
+        };
+        if matches!(record, Record::Publishing { .. }) {
+            self.write(receive.clone(), handle).await?;
+        }
+        if !clear && !deleting {
+            return if sink.is_null() {
+                Err(FileError::SaveFailed)
+            } else {
+                Ok(receive)
+            };
+        }
+        if !deleting {
+            // Staging is a deletion intent, not the cleared acknowledgement.
+            self.write(
+                Record::Cleared {
+                    identity: identity.clone(),
+                    staging: Some((checkpoint.clone(), location.clone())),
+                },
+                handle,
+            )
+            .await?;
+        }
+        discard_staging(&sink).await?;
+        let cleared = Record::Cleared {
+            identity: identity.clone(),
+            staging: None,
+        };
+        self.write(cleared.clone(), &JsValue::NULL).await?;
+        Ok(cleared)
+    }
+
     pub async fn remove(&self, id: &str) -> Result<(), FileError> {
         remove_file_task(self.token, &self.scope, id, false)
             .await
@@ -104,6 +206,15 @@ impl Journal {
             .await
             .map_err(|_| FileError::SaveFailed)
     }
+}
+
+async fn discard_staging(sink: &JsValue) -> Result<(), FileError> {
+    if !sink.is_null() {
+        super::sink_abort(sink)
+            .await
+            .map_err(|_| FileError::SaveFailed)?;
+    }
+    Ok(())
 }
 
 #[wasm_bindgen]

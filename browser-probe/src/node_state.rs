@@ -10,14 +10,13 @@ extern "C" {
         next: String,
         receipt: &str,
     ) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = checkNode)]
-    async fn check_node(token: u32, expected: &str) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = saveReplica)]
     async fn save_replica(
         token: u32,
         previous: &str,
         added: &str,
         pending: &str,
+        metadata: JsValue,
     ) -> Result<String, JsValue>;
 }
 
@@ -38,11 +37,18 @@ pub(in crate::network) struct NodeWrite<'a> {
 }
 
 impl BrowserGate {
-    async fn read_version(&self) -> Result<(Box<SavedNode>, NodeVersion<'_>), JsValue> {
+    // Snapshot the immutable owner, not its contents. Serialize only with
+    // commits, never with a pending network or terminal read.
+    pub(in crate::network) async fn check_version(&self) -> Result<(), JsValue> {
+        let _writer = self.2.lock().await;
+        self.read_version().await.map(|_| ())
+    }
+
+    async fn read_version(&self) -> Result<(Arc<SavedNode>, NodeVersion<'_>), JsValue> {
         let (saved, raw, token, migration_owner, other_state_bytes, version_is_snapshot) = {
             let state = self.0.lock().unwrap();
             (
-                Box::new(state.saved.as_ref().ok_or_else(rejected)?.as_ref().clone()),
+                state.saved.clone().ok_or_else(rejected)?,
                 state.installed_raw.clone().ok_or_else(rejected)?,
                 state.lease.ok_or_else(rejected)?,
                 state.migration_owner.clone(),
@@ -82,14 +88,14 @@ impl BrowserGate {
     ) -> Result<(SavedNode, NodeVersion<'_>), JsValue> {
         let _writer = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
-        Ok((*saved, version))
+        Ok((saved.as_ref().clone(), version))
     }
 
     pub(in crate::network) async fn installed(&self) -> Result<Box<SavedNode>, JsValue> {
         // Admission polls this future inside the WASM handshake. Keep the full
         // node out of the nested protocol frames.
         let _writer = self.2.lock().await;
-        Ok(self.read_version().await?.0)
+        Ok(Box::new(self.read_version().await?.0.as_ref().clone()))
     }
 
     pub(in crate::network) async fn write_node(
@@ -98,7 +104,7 @@ impl BrowserGate {
         let guard = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
         Ok((
-            *saved,
+            saved.as_ref().clone(),
             NodeWrite {
                 version,
                 _writer: guard,
@@ -111,15 +117,48 @@ impl BrowserGate {
         edit: impl FnOnce(&mut SavedNode) -> Result<T, JsValue>,
     ) -> Result<T, JsValue> {
         let (mut saved, mut write) = self.write_node().await?;
-        let before = (!write.version.version_is_snapshot).then(|| saved.clone());
+        let before = saved.clone();
         let result = edit(&mut saved)?;
-        let raw = encode_saved(&saved)?;
-        let changed = match before {
-            Some(before) => raw != serde_json::to_string(&before).map_err(error)?,
-            None => raw != write.version.previous.as_ref(),
-        };
-        if changed {
-            write.version.persist(&saved, raw, None, None).await?;
+        let shared = before.records.same_version(&saved.records);
+        if shared && before.metadata()? == saved.metadata()? {
+            return Ok(result);
+        }
+        saved.verify()?;
+        saved.validate_migration()?;
+        let version = &mut write.version;
+        // Never infer a prefix from a length or an anchor alone.
+        if saved.migration.is_none()
+            && before.migration.is_none()
+            && !before.records.is_empty()
+            && (!version.version_is_snapshot || version.previous.len() > 256 * 1024)
+            && (shared
+                || (saved.records.len() >= before.records.len()
+                    && before
+                        .records
+                        .iter()
+                        .eq(saved.records.iter().take(before.records.len()))))
+        {
+            let (metadata, bytes) = saved.metadata()?;
+            let pending = serde_json::to_string(&saved.pending).map_err(error)?;
+            let added = saved
+                .records
+                .delta_json(before.records.len())
+                .map_err(error)?;
+            let token = save_replica(
+                version.lease,
+                &version.previous,
+                &added,
+                &pending,
+                JsValue::from_str(&metadata),
+            )
+            .await?;
+            self.install_version(&saved, token.into(), bytes, false);
+        } else {
+            let raw = serde_json::to_string(&saved).map_err(error)?;
+            saved.check_snapshot_size(raw.len())?;
+            if !version.version_is_snapshot || raw != version.previous.as_ref() {
+                version.persist(&saved, raw, None, None).await?;
+            }
         }
         Ok(result)
     }
@@ -244,7 +283,14 @@ impl NodeVersion<'_> {
         let other_state_bytes =
             self.other_state_bytes - previous_pending.len() + pending.len() + commas;
         SavedNode::check_other_state_size(other_state_bytes)?;
-        let version = save_replica(self.lease, &self.previous, &added, &pending).await?;
+        let version = save_replica(
+            self.lease,
+            &self.previous,
+            &added,
+            &pending,
+            JsValue::UNDEFINED,
+        )
+        .await?;
         self.previous = version.into();
         self.other_state_bytes = other_state_bytes;
         self.version_is_snapshot = false;
@@ -327,6 +373,16 @@ fn encode_saved(next: &SavedNode) -> Result<String, JsValue> {
 }
 
 impl SavedNode {
+    // Preserve the exact non-original byte budget including array commas.
+    pub(in crate::network) fn metadata(&self) -> Result<(String, usize), JsValue> {
+        let mut node = self.clone();
+        node.records = AppliedHistory::default();
+        let raw = serde_json::to_string(&node).map_err(error)?;
+        let bytes = node.other_state_bytes(raw.len()) + self.records.len().saturating_sub(1);
+        Self::check_other_state_size(bytes)?;
+        Ok((raw, bytes))
+    }
+
     /// Applied signed history can span many exchange pages. Keep the previous
     /// local limit on the rest of the snapshot, including unresolved records.
     pub(in crate::network) fn check_snapshot_size(

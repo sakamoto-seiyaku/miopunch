@@ -173,8 +173,20 @@ fn concurrent_root_demote_filters_daily_remove_in_both_arrival_orders() {
         let mut auth = ManagementAuth::new(anchor);
         auth.accept(&create).unwrap();
         auth.accept(&approve).unwrap();
+        let before = auth.revision();
+        assert_eq!(
+            auth.target_access(target.verifying_key()),
+            Some(Access::read())
+        );
         auth.accept(concurrent[0]).unwrap();
+        assert_ne!(before, auth.revision());
+        assert_eq!(
+            auth.known_removed(target.verifying_key()),
+            concurrent[0] == &remove
+        );
         auth.accept(concurrent[1]).unwrap();
+        assert!(!auth.known_removed(target.verifying_key()));
+        assert!(!auth.removed_nodes().contains(&target.verifying_key()));
         assert!(auth.contains_operation(remove_id));
         assert!(auth.filtered_operation(remove_id));
         assert!(
@@ -567,7 +579,9 @@ type Crdt = GroupCrdt<VerifyingKey, Hash, GroupsOperation, (), Resolver>;
 
 mod unchanged_original_consumer {
     use p2panda_auth::group::resolver::StrongRemove;
-    use p2panda_auth::group::{GroupAction, GroupCrdt, GroupCrdtError, GroupCrdtState, GroupMember};
+    use p2panda_auth::group::{
+        GroupAction, GroupCrdt, GroupCrdtError, GroupCrdtState, GroupMember,
+    };
     use p2panda_auth::{Access, GroupsOperation};
     use p2panda_core::{Hash, SigningKey, VerifyingKey};
 

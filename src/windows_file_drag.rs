@@ -18,7 +18,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINTL, WPARAM},
+        Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINTL, WAIT_FAILED, WPARAM},
         Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush},
         System::{
             Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
@@ -34,9 +34,9 @@ use windows::{
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTCLIENT,
                 LWA_ALPHA, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-                PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-                SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-                TranslateMessage, UnregisterClassW, WM_APP, WM_NCHITTEST, WM_QUIT, WNDCLASSW,
+                QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+                SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+                TranslateMessage, UnregisterClassW, WM_NCHITTEST, WM_QUIT, WNDCLASSW,
                 WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
@@ -44,13 +44,19 @@ use windows::{
     core::{PCWSTR, Ref, Result, implement, w},
 };
 use windows_sys::Win32::{
-    System::LibraryLoader::GetModuleHandleW,
+    Foundation::CloseHandle,
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Threading::{CreateEventW, INFINITE, SetEvent},
+    },
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
 };
 
 use crate::{
     desktop_input::Point,
-    native_desktop_input::{Capture, CaptureQueue, DRAG_EDGE_RADIUS},
+    native_desktop_input::{
+        Capture, CaptureQueue, DRAG_EDGE_RADIUS, SELECTION_METADATA_LIMIT, drag_root_minimum,
+    },
 };
 
 mod explorer;
@@ -256,16 +262,26 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
         }
         let drop = HDROP(hglobal.0);
         let count = DragQueryFileW(drop, u32::MAX, None);
-        if count == 0 {
+        let mut budget = SELECTION_METADATA_LIMIT - br#"{"items":[]}"#.len();
+        if count == 0 || count as usize > budget / drag_root_minimum("x") {
             return None;
         }
         let paths = (0..count)
             .map(|index| {
                 let len = DragQueryFileW(drop, index, None) as usize;
+                if !(1..=32767).contains(&len) {
+                    return None;
+                }
                 let mut name = vec![0; len + 1];
                 (len > 0 && DragQueryFileW(drop, index, Some(&mut name)) as usize == len)
                     .then(|| PathBuf::from(OsString::from_wide(&name[..len])))
                     .filter(|p| p.is_absolute())
+                    .and_then(|path| {
+                        let name = path.file_name()?.to_str()?;
+                        budget = budget
+                            .checked_sub(drag_root_minimum(name) + usize::from(index != 0))?;
+                        Some(path)
+                    })
             })
             .collect::<Option<Vec<_>>>();
         paths.filter(|p| !p.is_empty())
@@ -344,7 +360,37 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
     }
 }
 
-const WM_COMPANION_EDGE_UPDATE: u32 = WM_APP + 0x41;
+// An auto-reset event survives a full message queue and a wake just
+// before the STA parks. Both the waiter and the sender own the handle.
+struct EdgeWake(HANDLE);
+
+unsafe impl Send for EdgeWake {}
+unsafe impl Sync for EdgeWake {}
+
+impl EdgeWake {
+    fn new() -> std::io::Result<Self> {
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(HANDLE(handle)))
+    }
+
+    fn signal(&self) {
+        unsafe {
+            SetEvent(self.0.0);
+        }
+    }
+}
+
+impl Drop for EdgeWake {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0.0);
+        }
+    }
+}
+
 const PUMP_WAKE_MS: u32 = 50;
 
 fn mark_update(pending: &AtomicBool) -> bool {
@@ -354,7 +400,7 @@ fn mark_update(pending: &AtomicBool) -> bool {
 /// Dedicated STA Win32 message-pump thread that hosts the Explorer edge
 /// `IDropTarget` window, separate from the low-level input hook pump.
 pub(crate) struct EdgeTargetThread {
-    thread_id: u32,
+    wake: Arc<EdgeWake>,
     edge: Arc<Mutex<Option<DesiredEdge>>>,
     stopping: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
@@ -369,7 +415,9 @@ impl EdgeTargetThread {
         let thread_stopping = stopping.clone();
         let pending = Arc::new(AtomicBool::new(false));
         let thread_pending = pending.clone();
-        let (ready_tx, ready_rx) = std_mpsc::channel::<std::io::Result<u32>>();
+        let wake = Arc::new(EdgeWake::new()?);
+        let thread_wake = wake.clone();
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<std::io::Result<()>>(0);
         let join = thread::Builder::new()
             .name("miocube-drag-edge".into())
             .spawn(move || {
@@ -395,7 +443,7 @@ impl EdgeTargetThread {
                 unsafe {
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 }
-                if ready_tx.send(Ok(tid)).is_err() {
+                if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
                 let mut window: Option<EdgeWindow> = None;
@@ -457,28 +505,38 @@ impl EdgeTargetThread {
                             if thread_stopping.load(Ordering::Acquire) {
                                 break;
                             }
-                            if msg.message != WM_COMPANION_EDGE_UPDATE {
-                                let _ = TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
-                            }
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
                         }
                         if !thread_stopping.load(Ordering::Acquire)
                             && !thread_pending.load(Ordering::Acquire)
                         {
-                            let _ =
-                                MsgWaitForMultipleObjects(None, false, PUMP_WAKE_MS, QS_ALLINPUT);
+                            let timeout = if window.is_some() {
+                                PUMP_WAKE_MS
+                            } else {
+                                INFINITE
+                            };
+                            if MsgWaitForMultipleObjects(
+                                Some(&[thread_wake.0]),
+                                false,
+                                timeout,
+                                QS_ALLINPUT,
+                            ) == WAIT_FAILED
+                            {
+                                break;
+                            }
                         }
                     }
                 }
                 drop(window);
             })?;
-        let thread_id = ready_rx
+        ready_rx
             .recv_timeout(Duration::from_secs(2))
             .map_err(|error| {
                 std::io::Error::other(format!("drag edge STA did not start: {error}"))
             })??;
         Ok(Self {
-            thread_id,
+            wake,
             edge,
             stopping,
             pending,
@@ -518,14 +576,7 @@ impl EdgeTargetThread {
             mark_update(&self.pending)
         };
         if wake {
-            unsafe {
-                let _ = PostThreadMessageW(
-                    self.thread_id,
-                    WM_COMPANION_EDGE_UPDATE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            self.wake.signal();
         }
     }
 }
@@ -534,9 +585,7 @@ impl Drop for EdgeTargetThread {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.clear();
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
+        self.wake.signal();
         // A provider can be stuck in synchronous GetData. Its gesture is
         // already cancelled; don't wait for external COM on shutdown.
         if let Some(join) = self.join.take().filter(|join| join.is_finished()) {

@@ -106,6 +106,14 @@ impl CollabChunkHeader {
         Ok(buf)
     }
 
+    pub(crate) fn decode_owned<T: AsRef<[u8]>>(
+        mut frame: miocube_types::host_ipc::frame::BinaryPayload<T>,
+    ) -> Result<(Self, miocube_types::host_ipc::frame::BinaryPayload<T>), IpcError> {
+        let (header, _) = Self::decode(frame.payload())?;
+        frame.advance(COLLAB_CHUNK_HEADER_LEN)?;
+        Ok((header, frame))
+    }
+
     pub fn decode(frame: &[u8]) -> Result<(Self, &[u8]), IpcError> {
         if frame.len() < COLLAB_CHUNK_HEADER_LEN {
             return Err(IpcError::ProtocolViolation(format!(
@@ -355,6 +363,12 @@ pub enum CollabControl {
         req_id: u64,
         result: Result<u64, ClipboardError>,
     },
+    /// Consumer verdict for one open on this attachment, not the whole lease.
+    ClipboardVirtualFileResult {
+        lease_id: u64,
+        stream_id: u64,
+        result: Result<(), ClipboardError>,
+    },
     ClipboardPasteLeaseRelease {
         lease_id: u64,
     },
@@ -537,6 +551,19 @@ pub enum FileDataControl {
     TreePublished {
         saved_path: String,
     },
+    OpenTrimRead {
+        stream_id: u64,
+        task_id: String,
+        relative_path: String,
+        prefix_bytes: u64,
+    },
+    ConfirmTrim {
+        stream_id: u64,
+        task_id: String,
+        relative_path: String,
+        bytes: u64,
+        blake3_hex: String,
+    },
     OpenPartialRead {
         stream_id: u64,
         task_id: String,
@@ -573,6 +600,17 @@ pub enum FileDataControl {
         path: String,
         receipt: miocube_types::files::FileReceipt,
     },
+    SyncReceive {
+        stream_id: u64,
+        task_id: String,
+        relative_path: String,
+        offset: u64,
+        close: bool,
+    },
+    ReceiveSynced {
+        stream_id: u64,
+        offset: u64,
+    },
     CheckpointReceive {
         stream_id: Option<u64>,
         task_id: String,
@@ -598,6 +636,10 @@ pub enum FileDataControl {
         size: u64,
         tree_entries: Option<u64>,
         entries: Vec<crate::file_transfer::TreeEntry>,
+    },
+    ReleaseShareEntries {
+        share_id: String,
+        indices: Vec<u32>,
     },
     ReleaseShareEntry {
         share_id: String,

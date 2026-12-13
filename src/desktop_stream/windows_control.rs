@@ -12,9 +12,7 @@ use miocube_windows_media::{
 
 use crate::{
     desktop_input::{Input, PhysicalKey, Point, Rect},
-    windows_desktop_input::{
-        inject_desktop_point, inject_event, interactive_for_policy, monitor_rects,
-    },
+    windows_desktop_input::{inject_desktop_point, inject_event, interactive_for_policy},
 };
 
 use super::{
@@ -27,20 +25,25 @@ use super::{
 pub(super) const STREAM_INPUT_MARKER: usize = 0x4d49_4f53;
 const INPUT_WORKER_QUEUE_DEPTH: usize = 256;
 
-/// Physical rectangle of the display currently streamed, shared between the
-/// capture worker (which switches displays) and the input session. `None`
-/// while a display switch is in flight: pointer events are dropped meanwhile.
+/// Capture owns the switch generation. A delayed IDR callback cannot activate
+/// a rectangle once another capture has started replacing it.
 #[derive(Clone, Default)]
-pub struct ActiveMonitor(Arc<Mutex<Option<DesktopRect>>>);
+pub struct ActiveMonitor(Arc<Mutex<TargetLease>>);
+
+#[derive(Default)]
+struct TargetLease {
+    generation: u64,
+    active: Option<DesktopRect>,
+}
 
 impl ActiveMonitor {
     pub fn new(origin: (i32, i32), width: u32, height: u32) -> io::Result<Self> {
         let monitor = Self::default();
-        monitor.set(origin, width, height)?;
+        monitor.initialize(origin, width, height)?;
         Ok(monitor)
     }
 
-    pub fn set(&self, origin: (i32, i32), width: u32, height: u32) -> io::Result<()> {
+    pub(super) fn initialize(&self, origin: (i32, i32), width: u32, height: u32) -> io::Result<()> {
         let rect = DesktopRect::new(origin.0, origin.1, width, height);
         if rect.edges().is_none() {
             return Err(io::Error::new(
@@ -48,16 +51,68 @@ impl ActiveMonitor {
                 "invalid captured monitor bounds",
             ));
         }
-        *self.0.lock().unwrap() = Some(rect);
+        let mut lease = self.0.lock().unwrap();
+        assert_eq!(lease.generation, 0);
+        lease.generation = 1;
+        lease.active = Some(rect);
         Ok(())
     }
 
-    pub fn clear(&self) {
-        *self.0.lock().unwrap() = None;
+    pub(super) fn begin_switch(&self) -> u64 {
+        let mut lease = self.0.lock().unwrap();
+        lease.active = None;
+        lease.generation += 1;
+        lease.generation
     }
 
-    fn get(&self) -> Option<DesktopRect> {
-        *self.0.lock().unwrap()
+    pub(super) fn commit(&self, generation: u64, rect: DesktopRect) {
+        let mut lease = self.0.lock().unwrap();
+        if lease.generation == generation && lease.active.is_none() {
+            lease.active = Some(rect);
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<DesktopRect> {
+        self.0.lock().unwrap().active
+    }
+
+    pub(crate) fn press_generation(&self) -> Option<u64> {
+        let lease = self.0.lock().unwrap();
+        lease.active.map(|_| lease.generation)
+    }
+
+    /// The journal is committed outside this lock. Never inject a press
+    /// into a different display, even if its rectangle happens to match.
+    pub(crate) fn dispatch_press(
+        &self,
+        generation: u64,
+        inject: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let lease = self.0.lock().unwrap();
+        if lease.generation != generation || lease.active.is_none() {
+            return Err(io::Error::other("stream display changed before press"));
+        }
+        inject()
+    }
+
+    /// Keep target validation and dispatch on the same side of begin_switch.
+    pub(crate) fn dispatch(
+        &self,
+        event: ViewerEvent,
+        apply: impl FnOnce(ViewerEvent, Option<DesktopRect>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let lease = self.0.lock().unwrap();
+        match (&event, lease.active) {
+            (
+                ViewerEvent::ReleaseInput
+                | ViewerEvent::Key { down: false, .. }
+                | ViewerEvent::Button { down: false, .. },
+                _,
+            )
+            | (_, Some(_)) => apply(event, lease.active),
+            (ViewerEvent::TouchFrame(_), None) => apply(ViewerEvent::ReleaseInput, None),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -283,6 +338,12 @@ impl WorkerState {
     }
 
     fn apply(&mut self, event: ViewerEvent) -> io::Result<()> {
+        self.monitor
+            .clone()
+            .dispatch(event, |event, target| self.apply_to(event, target))
+    }
+
+    fn apply_to(&mut self, event: ViewerEvent, target: Option<DesktopRect>) -> io::Result<()> {
         if matches!(
             event,
             ViewerEvent::Presented { .. }
@@ -312,7 +373,7 @@ impl WorkerState {
         self.flush_pending_releases();
         match event {
             ViewerEvent::Pointer { x, y } => {
-                let Some(active) = self.monitor.get() else {
+                let Some(active) = target else {
                     return Ok(());
                 };
                 let (right, bottom) = active.edges().expect("validated monitor bounds");
@@ -320,14 +381,12 @@ impl WorkerState {
                 let (px, py) = active.map_pointer(x, y).expect("validated monitor bounds");
                 let point = Point::new(px, py);
                 let result = (|| {
-                    let monitors = monitor_rects()?;
-                    if !monitors.contains(&target) {
-                        // The host topology moved before the capture worker reopened
-                        // and refreshed the active monitor. Drop this single pointer
-                        // event; the worker recovers the stream without ending it.
+                    let Some(bounds) = windows_stream_injector::point_bounds(target)? else {
                         return Ok(());
+                    };
+                    if !interactive_for_policy(self.policy) {
+                        return Err(io::Error::other("input desktop changed"));
                     }
-                    let bounds = Rect::bounds(&monitors).expect("captured monitor is present");
                     inject_desktop_point(STREAM_INPUT_MARKER, point, bounds)
                 })();
                 match result {
@@ -358,8 +417,7 @@ impl WorkerState {
             | ViewerEvent::RelativePointer { .. }
             | ViewerEvent::TextCommit(_)
             | ViewerEvent::TouchFrame(_) => {
-                self.injector
-                    .apply(STREAM_INPUT_MARKER, &event, self.monitor.get())
+                self.injector.apply(STREAM_INPUT_MARKER, &event, target)
             }
             ViewerEvent::ReleaseInput => self.release(),
             ViewerEvent::Presented { .. }
@@ -428,6 +486,27 @@ fn control_event_to_input(event: ViewerEvent) -> Input {
     }
 }
 
+pub(super) fn start_direct(
+    monitor: ActiveMonitor,
+    policy: DesktopSwitchPolicy,
+    session: &super::HostSession,
+) -> io::Result<super::DirectInput> {
+    super::DirectInput::start(session, move || {
+        let mut state = WorkerState::new(monitor, policy);
+        move |event| {
+            match event {
+                Some(event) => state.apply(event)?,
+                None => {
+                    state.sync_if_due();
+                    state.flush_pending_releases();
+                    state.injector.refresh(state.monitor.get())?;
+                }
+            }
+            Ok(state.injector.needs_refresh() || !state.pending_releases.is_empty())
+        }
+    })
+}
+
 fn run_stream_input_worker(
     monitor: ActiveMonitor,
     policy: DesktopSwitchPolicy,
@@ -435,14 +514,20 @@ fn run_stream_input_worker(
 ) {
     let mut state = WorkerState::new(monitor, policy);
     loop {
-        let cmd = match rx.recv_timeout(std::time::Duration::from_millis(40)) {
-            Ok(cmd) => cmd,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                if state.injector.refresh(state.monitor.get()).is_err() {
-                    break;
+        let cmd = if !state.injector.needs_refresh() && state.pending_releases.is_empty() {
+            let Ok(cmd) = rx.recv() else { break };
+            cmd
+        } else {
+            match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                Ok(cmd) => cmd,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    state.flush_pending_releases();
+                    if state.injector.refresh(state.monitor.get()).is_err() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         match cmd {
@@ -458,4 +543,49 @@ fn run_stream_input_worker(
         }
     }
     let _ = state.release();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_stream::MouseButton;
+
+    #[test]
+    fn switch_fences_entire_click_and_release_never_activates_a_candidate() {
+        let target = ActiveMonitor::new((0, 0), 100, 100).unwrap();
+        let pointer = ViewerEvent::Pointer { x: 0, y: 0 };
+        let button = ViewerEvent::Button {
+            button: MouseButton::Left,
+            down: true,
+        };
+        let mut applied = Vec::new();
+        let mut send = |event| {
+            target
+                .dispatch(event, |event, rect| {
+                    applied.push((event, rect.map(|r| r.x)));
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let b = target.begin_switch();
+        send(pointer.clone());
+        send(button.clone());
+        send(ViewerEvent::ReleaseInput);
+        assert!(target.get().is_none());
+        let c = target.begin_switch();
+        target.commit(b, DesktopRect::new(100, 0, 100, 100));
+        send(pointer.clone());
+        send(button.clone());
+        target.commit(c, DesktopRect::new(200, 0, 100, 100));
+        send(pointer.clone());
+        send(button.clone());
+        assert_eq!(
+            applied,
+            [
+                (ViewerEvent::ReleaseInput, None),
+                (pointer, Some(200)),
+                (button, Some(200))
+            ]
+        );
+    }
 }

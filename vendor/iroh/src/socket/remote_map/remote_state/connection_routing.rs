@@ -193,8 +193,8 @@ impl<'a> PathSelectionContext<'a> {
     ) -> Option<QualifiedRound<'a>> {
         let (owner, generation) = match &self.source {
             PathsSource::Connection(state) => {
-                let conn = state.handle.upgrade()?;
-                (Some(state.connection_id), conn.observation_generation())
+                state.handle.upgrade()?;
+                (Some(state.connection_id), state.observation_generation)
             }
             PathsSource::Live(_) => return None,
             #[cfg(any(test, feature = "miocube-test-hooks"))]

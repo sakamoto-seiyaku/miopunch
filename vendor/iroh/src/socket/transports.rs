@@ -202,6 +202,7 @@ impl Transports {
         metrics: &EndpointMetrics,
         shutdown_token: CancellationToken,
         portmapper_config: &crate::endpoint::PortmapperConfig,
+        network_monitor: &netwatch::netmon::Monitor,
     ) -> io::Result<Self> {
         #[cfg(not(wasm_browser))]
         let ip_configs = {
@@ -257,9 +258,10 @@ impl Transports {
                     "auxiliary transport resource is forbidden",
                 ));
             }
-            let transport = config.bind_with_portmapper_config(
+            let transport = config.bind_with_network_monitor(
                 portmapper_config,
                 &relay_actor_config.resource_policy,
+                network_monitor,
             )?;
             custom.push(Box::new(custom::ResourceBoundEndpoint {
                 inner: transport,
@@ -285,6 +287,7 @@ impl Transports {
         bufs: &mut [io::IoSliceMut<'_>],
         metas: &mut [noq_udp::RecvMeta],
         sock: &Socket,
+        owned: &mut [Option<bytes::BytesMut>],
     ) -> Poll<io::Result<usize>> {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
         assert!(bufs.len() <= noq_udp::BATCH_SIZE, "too many buffers");
@@ -292,7 +295,7 @@ impl Transports {
             return Poll::Pending;
         }
 
-        match self.inner_poll_recv(cx, bufs, metas)? {
+        match self.inner_poll_recv(cx, bufs, metas, owned)? {
             Poll::Pending => Poll::Pending,
             Poll::Ready(0) => Poll::Ready(Ok(0)),
             Poll::Ready(n) => {
@@ -308,17 +311,22 @@ impl Transports {
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [noq_udp::RecvMeta],
+        owned: &mut [Option<bytes::BytesMut>],
     ) -> Poll<io::Result<usize>> {
         assert_eq!(bufs.len(), metas.len(), "non matching bufs & metas");
 
+        let batch_len = bufs.len();
         let mut total_polled = 0;
         let mut total_errors = 0;
         let mut return_ready = false;
 
         macro_rules! poll_transport {
             ($transport:expr) => {
+                poll_transport!($transport, poll_recv);
+            };
+            ($transport:expr, $method:ident $(, $slots:expr)?) => {
                 total_polled += 1;
-                match $transport.poll_recv(cx, bufs, metas, &mut self.recv_infos) {
+                match $transport.$method(cx, bufs, metas, &mut self.recv_infos[..batch_len] $(, $slots)?) {
                     Poll::Pending => {}
                     Poll::Ready(Ok(0)) => {
                         return_ready = true;
@@ -357,7 +365,7 @@ impl Transports {
             if lane < custom_end {
                 poll_transport!(self.custom[custom_end - 1 - lane]);
             } else if lane < relay_end {
-                poll_transport!(self.relay[lane - custom_end]);
+                poll_transport!(self.relay[lane - custom_end], poll_recv_owned, owned);
             } else {
                 #[cfg(not(wasm_browser))]
                 if lane + 1 < lane_count {
@@ -1064,7 +1072,8 @@ impl noq::AsyncUdpSocket for Transport {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [noq_udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        self.transports.poll_recv(cx, bufs, meta, &self.sock)
+        self.transports
+            .poll_recv(cx, bufs, meta, &self.sock, &mut [])
     }
 
     fn poll_recv_with_sockets(
@@ -1074,9 +1083,20 @@ impl noq::AsyncUdpSocket for Transport {
         meta: &mut [noq_udp::RecvMeta],
         sockets: &mut [Option<noq::LocalSocketId>],
     ) -> Poll<io::Result<usize>> {
+        self.poll_recv_with_owned(cx, bufs, meta, sockets, &mut [])
+    }
+
+    fn poll_recv_with_owned(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [noq_udp::RecvMeta],
+        sockets: &mut [Option<noq::LocalSocketId>],
+        owned: &mut [Option<bytes::BytesMut>],
+    ) -> Poll<io::Result<usize>> {
         assert_eq!(meta.len(), sockets.len());
         sockets.fill(None);
-        let received = self.poll_recv(cx, bufs, meta);
+        let received = self.transports.poll_recv(cx, bufs, meta, &self.sock, owned);
         #[cfg(not(wasm_browser))]
         if let Poll::Ready(Ok(n)) = &received {
             for (slot, info) in sockets[..*n]
@@ -1316,6 +1336,68 @@ mod tests {
     }
 
     const FAIRNESS_SAMPLE_POLLS: usize = 10_000;
+
+    #[cfg(all(
+        not(wasm_browser),
+        with_crypto_provider,
+        feature = "unstable-custom-transports"
+    ))]
+    #[tokio::test]
+    async fn custom_bind_receives_the_endpoint_monitor() {
+        use crate::endpoint::{Endpoint, PortmapperConfig, RelayResourcePolicy, presets};
+        #[derive(Debug)]
+        struct Factory(Arc<AtomicUsize>);
+        impl CustomTransport for Factory {
+            fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+                panic!("endpoint must pass its own monitor")
+            }
+            fn bind_with_network_monitor(
+                &self,
+                _: &PortmapperConfig,
+                _: &RelayResourcePolicy,
+                monitor: &netwatch::netmon::Monitor,
+            ) -> io::Result<Box<dyn CustomEndpoint>> {
+                let _initial = monitor.interface_state().get();
+                let _activity = monitor.network_activity().get();
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result = Endpoint::builder(presets::Minimal)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .add_custom_transport(Arc::new(Factory(calls.clone())))
+            .bind()
+            .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn only_eligible_custom_senders_limit_the_route() {
+        let mut sender = custom_only_transports(Vec::new()).create_sender();
+        let path = FourTuple::Custom {
+            remote: CustomAddr::from_parts(42, &[1]),
+            local: None,
+        };
+        sender
+            .custom
+            .push((Arc::new(NoopCustomSender), NonZeroUsize::MIN));
+        assert_eq!(
+            sender.max_transmit_segments_for(&path, None),
+            NonZeroUsize::MIN
+        );
+        let ten = NonZeroUsize::new(10).unwrap();
+        sender.custom.push((Arc::new(PendingCustomSender), ten));
+        assert_eq!(sender.max_transmit_segments_for(&path, None), ten);
+        sender
+            .custom
+            .push((Arc::new(PendingCustomSender), NonZeroUsize::MIN));
+        assert_eq!(
+            sender.max_transmit_segments_for(&path, None),
+            NonZeroUsize::MIN
+        );
+    }
 
     #[test]
     fn pending_custom_sender_keeps_backpressure_visible() {
@@ -1587,7 +1669,7 @@ mod tests {
 
         for _ in 0..polls {
             let mut bufs = [IoSliceMut::new(&mut storage)];
-            let n = match transports.inner_poll_recv(&mut cx, &mut bufs, &mut metas) {
+            let n = match transports.inner_poll_recv(&mut cx, &mut bufs, &mut metas, &mut []) {
                 Poll::Ready(Ok(n)) => n,
                 Poll::Ready(Err(err)) => panic!("custom transport poll failed: {err}"),
                 Poll::Pending => panic!("ready custom transport returned pending"),

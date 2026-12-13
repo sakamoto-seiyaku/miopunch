@@ -134,7 +134,14 @@ pub(crate) async fn export(
     }
     admission.verify_shape()?;
 
-    let mut rotation = NativeRotationState::default();
+    let mut rotation = NativeRotationState {
+        high_water: node
+            .store
+            .rotation_high_water()
+            .await?
+            .max(node.scope.secret_generation()),
+        ..Default::default()
+    };
     let rows = sqlx::query(
         "SELECT generation,proposal,completion FROM admission_rotations ORDER BY generation",
     )
@@ -239,6 +246,13 @@ pub(crate) async fn import(
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::query(
+        "INSERT INTO admission_rotation_high_water VALUES (1, ?)
+         ON CONFLICT(singleton) DO UPDATE SET generation=max(generation, excluded.generation)",
+    )
+    .bind(i64::try_from(rotation.high_water)?)
+    .execute(&mut *tx)
+    .await?;
     for row in &rotation.rotations {
         sqlx::query("INSERT INTO admission_rotations VALUES (?,?,?)")
             .bind(i64::try_from(row.generation)?)
@@ -318,6 +332,7 @@ mod tests {
         };
         let signed_completion = Signed::sign(COMMIT_DOMAIN, &completion, root).unwrap();
         NativeRotationState {
+            high_water: 2,
             rotations: vec![RetainedRotation {
                 generation: 1,
                 proposal: encode(&signed_proposal).unwrap(),
@@ -348,6 +363,21 @@ mod tests {
             .await
             .unwrap();
         let mut rotation = signed_rotation_state(anchor, &root);
+        for invalid in [0, i64::MAX as u64 + 1] {
+            rotation.high_water = invalid;
+            assert!(
+                import(&store, dir.path(), &AdmissionLedger::default(), &rotation)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.rotation_high_water().await.unwrap(), 0);
+            assert!(
+                !dir.path()
+                    .join("rotation.material.0000000000000001")
+                    .exists()
+            );
+        }
+        rotation.high_water = 2;
         let mut forged: Signed = decode(&rotation.rotations[0].completion).unwrap();
         forged.signature[0] ^= 0xff;
         rotation.rotations[0].completion = encode(&forged).unwrap();
@@ -451,6 +481,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_portable_fence_rejects_allocation_without_staging_a_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let mut node = NativeNetwork::create(&path).await.unwrap();
+        let rotation = NativeRotationState {
+            high_water: i64::MAX as u64,
+            ..Default::default()
+        };
+        import(&node.store, &path, &AdmissionLedger::default(), &rotation)
+            .await
+            .unwrap();
+        let mut session = node.begin_management_session();
+        let credential = node.saved_genesis_credential().unwrap();
+        assert!(matches!(
+            node.begin_admission_rotation(&mut session, credential)
+                .await,
+            Err(crate::admission_rotation::RotationError::Rejected)
+        ));
+        assert!(node.rotation_progress().await.unwrap().is_none());
+        assert_eq!(export(&node).await.unwrap().1.high_water, i64::MAX as u64);
+        node.close().await;
+    }
+
+    #[tokio::test]
     async fn export_filters_orphan_rotation_material_files() {
         let dir = tempfile::tempdir().unwrap();
         let source_dir = dir.path().join("source");
@@ -477,6 +531,20 @@ mod tests {
         )
         .await
         .unwrap();
+        // A later insert failure must roll back the fence in the same transaction.
+        let mut duplicate = retained.clone();
+        duplicate.high_water = 7;
+        assert!(
+            import(
+                &node.store,
+                &source_dir,
+                &AdmissionLedger::default(),
+                &duplicate
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(node.store.rotation_high_water().await.unwrap(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -491,6 +559,7 @@ mod tests {
         .unwrap();
 
         let (_admission, exported) = export(&node).await.unwrap();
+        assert_eq!(exported.high_water, 2);
         assert_eq!(exported.rotations.len(), 1);
         assert_eq!(exported.rotations[0].generation, 1);
         assert_eq!(exported.materials.len(), 1);

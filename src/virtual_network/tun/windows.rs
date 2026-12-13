@@ -1,8 +1,11 @@
+#[path = "desktop_inventory.rs"]
+mod desktop_inventory;
+
 use std::{
     collections::BTreeSet,
     ffi::{OsString, c_void},
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -11,11 +14,9 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{self, NonNull},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
+    time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, watch},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -82,6 +84,8 @@ use super::{
     TunApplied, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, WINTUN_DLL_SHA256,
     bump_roaming, closed, overlay_description, overlay_name,
 };
+
+use crate::windows_service::config::{WintunDevice, WintunLease};
 
 const SESSION_CAPACITY: u32 = 0x400000;
 const PACKET_QUEUE_LEN: usize = 256;
@@ -381,7 +385,19 @@ pub(super) fn check_support(config: &TunConfig) -> io::Result<()> {
         ));
     }
     require_local_system()?;
-    VerifiedDll::open(config).map(|_| ())
+    // Advisory default-path status only. Explicit path checks and every
+    // Module::load still pin the directories and verify the complete image.
+    static VERIFIED: Mutex<Option<Instant>> = Mutex::new(None);
+    if config.wintun_dll_dir.is_some() {
+        return VerifiedDll::open(config).map(|_| ());
+    }
+    let mut verified = VERIFIED.lock().unwrap();
+    if verified.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+        return Ok(());
+    }
+    VerifiedDll::open(config)?;
+    *verified = Some(Instant::now());
+    Ok(())
 }
 
 fn require_local_system() -> io::Result<()> {
@@ -539,15 +555,6 @@ wintun_api! {
     _set_logger: unsafe extern "system" fn(Logger) = "WintunSetLogger",
 }
 
-// Bind ownership to the actual network GUID and PnP instance, not to the
-// requested GUID or the display name. Keep the protected record exclusively
-// open until teardown; a service restart can finish a previous removal.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct DeviceIdentity {
-    guid: String,
-    instance: String,
-}
-
 fn registry_string(
     key: windows::Win32::System::Registry::HKEY,
     subkey: &str,
@@ -577,19 +584,7 @@ fn registry_string(
     String::from_utf16(v.strip_suffix(&[0]).unwrap_or(v)).map_err(io::Error::other)
 }
 
-impl DeviceIdentity {
-    fn prove_ownership(&self, recorded: Option<&Self>) -> io::Result<()> {
-        if recorded.is_some_and(|r| {
-            self.guid.eq_ignore_ascii_case(&r.guid)
-                && self.instance.eq_ignore_ascii_case(&r.instance)
-        }) {
-            return Ok(());
-        }
-        Err(untrusted(
-            "same-name Wintun has no matching protected creation record",
-        ))
-    }
-
+impl WintunDevice {
     fn read(luid: &NET_LUID_LH) -> io::Result<Self> {
         use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
         let mut g = GUID::from_u128(0);
@@ -700,65 +695,16 @@ impl DeviceIdentity {
     }
 }
 
-struct OwnerRecord {
-    file: File,
-    _directories: Vec<File>,
-    device: Option<DeviceIdentity>,
-}
-
-impl OwnerRecord {
-    fn lock() -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
-        let dir = exe
-            .parent()
-            .ok_or_else(|| untrusted("missing service directory"))?;
-        let directories = pin_directories(dir)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(dir.join("miocube-wintun.owner"))?;
-        file_attributes(&file)?;
-        require_admin_control(&file)?;
-        if file.metadata()?.len() > 4096 {
-            return Err(untrusted("invalid Wintun creation record"));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let device = if bytes.is_empty() {
-            None
-        } else {
-            Some(serde_json::from_slice(&bytes).map_err(io::Error::other)?)
-        };
-        Ok(Self {
-            file,
-            _directories: directories,
-            device,
-        })
-    }
-    fn save(&mut self, device: DeviceIdentity) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&device).map_err(io::Error::other)?;
-        self.file.rewind()?;
-        self.file.write_all(&bytes)?;
-        self.file.set_len(bytes.len() as u64)?;
-        self.file.sync_all()?;
-        self.device = Some(device);
-        Ok(())
-    }
+impl WintunLease {
     fn finish_removal(&mut self) -> io::Result<()> {
-        if let Some(device) = &self.device {
+        if let Some(device) = self.device() {
             device.remove_remaining(false).map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!("removing owned Wintun {}: {e}", device.guid),
                 )
             })?;
-            self.file.set_len(0)?;
-            self.file.sync_all()?;
-            self.device = None;
+            self.persist(None)?;
         }
         Ok(())
     }
@@ -780,7 +726,7 @@ unsafe impl Send for Adapter {}
 unsafe impl Sync for Adapter {}
 
 impl Adapter {
-    fn open(api: WintunApi, name: &str, owner: &mut OwnerRecord) -> io::Result<Self> {
+    fn open(api: WintunApi, name: &str, owner: &mut WintunLease) -> io::Result<Self> {
         let wide_name = wide_c_string(name.as_ref())?;
         let tunnel_type = wide_c_string("MioCube".as_ref())?;
         let mut handle = unsafe { (api.open_adapter)(wide_name.as_ptr()) };
@@ -810,11 +756,15 @@ impl Adapter {
         let mut luid = NET_LUID_LH::default();
         unsafe { (api.get_adapter_luid)(handle, &mut luid) };
         let adapter = Self { api, handle, luid };
-        let identity = DeviceIdentity::read(&adapter.luid)?;
+        let identity = WintunDevice::read(&adapter.luid)?;
         match acquisition {
-            Acquisition::Created => owner.save(identity)?,
+            Acquisition::Created => owner.persist(Some(identity))?,
             Acquisition::Opened => {
-                identity.prove_ownership(owner.device.as_ref())?;
+                if !owner.owns(&identity) {
+                    return Err(untrusted(
+                        "same-name Wintun has no matching protected creation record",
+                    ));
+                }
                 // Opened handles do not remove the device. Rebuild only this
                 // proven residual device, so stale routes/addresses are gone.
                 let api = adapter.api;
@@ -831,7 +781,7 @@ impl Adapter {
                     (api.get_adapter_luid)(handle, &mut luid);
                 }
                 let adapter = Self { api, handle, luid };
-                owner.save(DeviceIdentity::read(&adapter.luid)?)?;
+                owner.persist(Some(WintunDevice::read(&adapter.luid)?))?;
                 return Ok(adapter);
             }
         }
@@ -900,7 +850,7 @@ impl Drop for Session {
 
 struct ReaderStop {
     event: OwnedHandle,
-    requested: AtomicBool,
+    requested: CancellationToken,
 }
 
 struct PacketReader {
@@ -916,19 +866,57 @@ impl PacketReader {
         }
         let stop = Arc::new(ReaderStop {
             event: unsafe { OwnedHandle::from_raw_handle(stop_event) },
-            requested: AtomicBool::new(false),
+            requested: CancellationToken::new(),
         });
         let reader_stop = stop.clone();
+        let runtime = Handle::current();
         let join = thread::Builder::new()
             .name("miocube-wintun-reader".into())
-            .spawn(move || Self::read_loop(&session, &reader_stop, &packets))?;
+            .spawn(move || Self::read_loop(&runtime, &session, &reader_stop, &packets))?;
         Ok(Self {
             stop,
             join: Some(join),
         })
     }
 
+    fn reserve<'a>(
+        runtime: &Handle,
+        stop: &CancellationToken,
+        packets: &'a mpsc::Sender<Vec<u8>>,
+        stalls: &mut u64,
+        batch: &mut Option<mpsc::PermitIterator<'a, Vec<u8>>>,
+    ) -> Option<mpsc::Permit<'a, Vec<u8>>> {
+        if stop.is_cancelled() || packets.is_closed() {
+            return None;
+        }
+        if let Some(permit) = batch.as_mut().and_then(Iterator::next) {
+            return Some(permit);
+        }
+        // One producer. Amortize uncontended reservations but never wait
+        // for an entire burst when the channel is saturated.
+        match packets.try_reserve_many(packets.capacity().clamp(1, 8)) {
+            Ok(permits) => batch.insert(permits).next(),
+            Err(mpsc::error::TrySendError::Closed(())) => None,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                *stalls = stalls.saturating_add(1);
+                if stalls.is_power_of_two() {
+                    tracing::debug!(count = *stalls, "Wintun handoff waiting for capacity");
+                }
+                // Only the dedicated reader thread parks, never with a ring
+                // pointer outstanding. Stop must not depend on receiver drain.
+                runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => None,
+                        permit = packets.reserve() => permit.ok(),
+                    }
+                })
+            }
+        }
+    }
+
     fn read_loop(
+        runtime: &Handle,
         session: &Session,
         stop: &ReaderStop,
         packets: &mpsc::Sender<Vec<u8>>,
@@ -937,33 +925,36 @@ impl PacketReader {
         let read_event = unsafe { (api.read_wait_event)(session.handle) };
         // With stop first, shutdown wins when both events are signalled.
         let events = [stop.event.as_raw_handle(), read_event];
-        while !stop.requested.load(Ordering::Acquire) {
+        let mut stalls = 0;
+        let mut batch = None;
+        while !stop.requested.is_cancelled() {
+            let Some(permit) =
+                Self::reserve(runtime, &stop.requested, packets, &mut stalls, &mut batch)
+            else {
+                return Ok(());
+            };
             let mut size = 0;
             let packet = unsafe { (api.receive_packet)(session.handle, &mut size) };
             if !packet.is_null() {
-                // Reserve bounded queue space before copying; always release the ring slot.
-                let permit = packets.try_reserve();
-                let copied = match &permit {
-                    Ok(_) if size as usize <= MAX_PACKET_SIZE => {
-                        Some(unsafe { std::slice::from_raw_parts(packet, size as usize) }.to_vec())
-                    }
-                    _ => None,
-                };
-                unsafe { (api.release_packet)(session.handle, packet) };
-                match (permit, copied) {
-                    (Ok(permit), Some(packet)) => permit.send(packet),
-                    (Ok(_), None) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid Wintun receive packet length",
-                        ));
-                    }
-                    (Err(mpsc::error::TrySendError::Full(())), _) => {}
-                    (Err(mpsc::error::TrySendError::Closed(())), _) => return Ok(()),
+                let size = size as usize;
+                if size > MAX_PACKET_SIZE {
+                    unsafe { (api.release_packet)(session.handle, packet) };
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Wintun receive packet length",
+                    ));
                 }
+                let mut copy = Vec::with_capacity(
+                    size + miocube_core::virtual_network::fragment::SINGLE_HEADER,
+                );
+                copy.extend_from_slice(unsafe { std::slice::from_raw_parts(packet, size) });
+                unsafe { (api.release_packet)(session.handle, packet) };
+                permit.send(copy);
                 continue;
             }
             let error = io::Error::last_os_error();
+            drop(permit);
+            batch = None;
             if error.raw_os_error() != Some(ERROR_NO_MORE_ITEMS as i32) {
                 return Err(error);
             }
@@ -985,7 +976,7 @@ impl PacketReader {
         let Some(join) = self.join.take() else {
             return Ok(());
         };
-        self.stop.requested.store(true, Ordering::Release);
+        self.stop.requested.cancel();
         let signal = if unsafe { SetEvent(self.stop.event.as_raw_handle()) } == 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -1006,8 +997,13 @@ impl Drop for PacketReader {
     }
 }
 
+struct RoamingContext {
+    events: mpsc::Sender<()>,
+    own_luid: u64,
+}
+
 struct Roaming {
-    context: Option<Box<mpsc::Sender<()>>>,
+    context: Option<Box<RoamingContext>>,
     handles: [HANDLE; 3],
     task: JoinHandle<()>,
     receiver: watch::Receiver<u64>,
@@ -1018,11 +1014,11 @@ struct Roaming {
 unsafe impl Send for Roaming {}
 
 impl Roaming {
-    fn start(runtime: &Handle) -> io::Result<Self> {
+    fn start(runtime: &Handle, own_luid: u64) -> io::Result<Self> {
         let (events, mut receive) = mpsc::channel(1);
         let (sender, receiver) = watch::channel(0);
         let mut roaming = Self {
-            context: Some(Box::new(events)),
+            context: Some(Box::new(RoamingContext { events, own_luid })),
             handles: [ptr::null_mut(); 3],
             task: runtime.spawn(async move {
                 while receive.recv().await.is_some() {
@@ -1084,27 +1080,29 @@ impl Drop for Roaming {
     }
 }
 
-unsafe fn signal_roaming(context: *const c_void) {
+unsafe fn signal_roaming(context: *const c_void, luid: Option<u64>) {
     // The registration owns the boxed sender until all callbacks are deregistered.
     // Never block a platform callback on a watch receiver or driver control lock.
-    let sender = unsafe { &*context.cast::<mpsc::Sender<()>>() };
-    let _ = sender.try_send(());
+    let context = unsafe { &*context.cast::<RoamingContext>() };
+    if luid != Some(context.own_luid) {
+        let _ = context.events.try_send(());
+    }
 }
 
 unsafe extern "system" fn route_changed(
     context: *const c_void,
-    _: *const MIB_IPFORWARD_ROW2,
+    row: *const MIB_IPFORWARD_ROW2,
     _: MIB_NOTIFICATION_TYPE,
 ) {
-    unsafe { signal_roaming(context) };
+    unsafe { signal_roaming(context, row.as_ref().map(|r| r.InterfaceLuid.Value)) };
 }
 
 unsafe extern "system" fn interface_changed(
     context: *const c_void,
-    _: *const MIB_IPINTERFACE_ROW,
+    row: *const MIB_IPINTERFACE_ROW,
     _: MIB_NOTIFICATION_TYPE,
 ) {
-    unsafe { signal_roaming(context) };
+    unsafe { signal_roaming(context, row.as_ref().map(|r| r.InterfaceLuid.Value)) };
 }
 
 unsafe extern "system" fn address_changed(
@@ -1112,7 +1110,8 @@ unsafe extern "system" fn address_changed(
     _: *const MIB_UNICASTIPADDRESS_ROW,
     _: MIB_NOTIFICATION_TYPE,
 ) {
-    unsafe { signal_roaming(context) };
+    // Even a new address on our own adapter can invalidate a LAN target.
+    unsafe { signal_roaming(context, None) };
 }
 
 fn ip_interface(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> io::Result<MIB_IPINTERFACE_ROW> {
@@ -1412,7 +1411,7 @@ struct Shared {
 
 struct Control {
     adapter: Option<Arc<Adapter>>,
-    owner: Option<OwnerRecord>,
+    owner: Option<WintunLease>,
     reader: Option<PacketReader>,
     roaming: Option<Roaming>,
     original_mtus: Vec<(ADDRESS_FAMILY, u32)>,
@@ -1430,7 +1429,7 @@ impl WindowsWintun {
         require_local_system()?;
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let api = WintunApi::load(&config)?;
-        let mut owner = OwnerRecord::lock()?;
+        let mut owner = WintunLease::acquire()?;
         let adapter = Arc::new(Adapter::open(api, &config.interface_name, &mut owner)?);
         let luid = adapter.luid;
         let mut index = 0;
@@ -1469,7 +1468,7 @@ impl WindowsWintun {
                     control.original_mtus.push((family, original));
                 }
             }
-            control.roaming = Some(Roaming::start(&runtime)?);
+            control.roaming = Some(Roaming::start(&runtime, unsafe { luid.Value })?);
             control.reader = Some(PacketReader::start(session, sender)?);
         }
         Ok(tun)
@@ -1600,7 +1599,7 @@ impl TunDriver for WindowsWintun {
     }
 
     fn host_network_inventory(&self) -> Result<super::HostNetworkInventory, super::TunError> {
-        Ok(super::inventory_from_links(self.host_interfaces()?))
+        Ok(desktop_inventory::project(self.host_interfaces()?))
     }
 
     fn guarantees_physical_precedence(&self) -> bool {
@@ -1639,23 +1638,42 @@ impl Drop for WindowsWintun {
 #[cfg(test)]
 mod path_tests {
     use super::*;
-    #[test]
-    fn opened_adapter_requires_both_recorded_identifiers() {
-        let identity = DeviceIdentity {
-            guid: "{AB}".into(),
-            instance: r"SWD\WINTUN\1".into(),
-        };
-        assert!(identity.prove_ownership(None).is_err());
-        let mut recorded = identity.clone();
-        recorded.guid.make_ascii_lowercase();
-        assert!(identity.prove_ownership(Some(&recorded)).is_ok());
-        recorded.instance.push('2');
-        assert!(identity.prove_ownership(Some(&recorded)).is_err());
-        let other_guid = DeviceIdentity {
-            guid: "{CD}".into(),
-            ..identity.clone()
-        };
-        assert!(other_guid.prove_ownership(Some(&identity)).is_err());
+
+    #[tokio::test]
+    async fn bounded_handoff_preserves_burst_and_stops_while_full() {
+        let (tx, mut rx) = mpsc::channel(PACKET_QUEUE_LEN);
+        let runtime = Handle::current();
+        let stop = CancellationToken::new();
+        let token = stop.clone();
+        let producer = thread::spawn(move || {
+            let mut stalls = 0;
+            let mut batch = None;
+            for i in 0..PACKET_QUEUE_LEN * 2 {
+                PacketReader::reserve(&runtime, &token, &tx, &mut stalls, &mut batch)
+                    .unwrap()
+                    .send(i.to_ne_bytes().to_vec());
+            }
+            for _ in 0..PACKET_QUEUE_LEN {
+                PacketReader::reserve(&runtime, &token, &tx, &mut stalls, &mut batch)
+                    .unwrap()
+                    .send(Vec::new());
+            }
+            assert!(
+                PacketReader::reserve(&runtime, &token, &tx, &mut stalls, &mut batch).is_none()
+            );
+        });
+        for i in 0..PACKET_QUEUE_LEN * 2 {
+            assert_eq!(rx.recv().await.unwrap(), i.to_ne_bytes());
+        }
+        let full = tokio::time::timeout(Duration::from_secs(3), async {
+            while rx.len() != PACKET_QUEUE_LEN {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        stop.cancel();
+        producer.join().unwrap();
+        full.unwrap();
     }
 
     #[test]

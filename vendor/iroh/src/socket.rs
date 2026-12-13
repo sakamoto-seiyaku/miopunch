@@ -762,7 +762,10 @@ impl DirectAddrUpdateState {
             return;
         }
         self.sock.metrics.net_report.portmap_attempts.inc();
-        self.port_mapper.procure_mapping();
+        self.port_mapper.procure_mapping(matches!(
+            why,
+            UpdateReason::LinkChangeMajor | UpdateReason::LinkChangeMinor
+        ));
         if self.observation_servers.is_empty() {
             debug!("skipping net_report, no observation servers");
             self.sock
@@ -778,6 +781,9 @@ impl DirectAddrUpdateState {
         // Ensure that reports are cancelled when we shutdown
         let token = self.shutdown_token.child_token();
         let inner_token = token.child_token();
+        #[cfg(not(wasm_browser))]
+        net_reporter
+            .set_incremental_sample(self.explicit_qad_servers && why == UpdateReason::Periodic);
         let force_full = why.is_major() || self.explicit_qad_servers;
         let generation = *sock.observation_generation.lock().expect("poisoned");
         let network_generation = *sock.network_generation.lock().expect("network epoch");
@@ -977,12 +983,17 @@ impl EndpointInner {
         let shutdown_state = ShutdownState::default();
         let shutdown_token = shutdown_state.at_endpoint_closed.child_token();
 
+        let network_monitor = netmon::Monitor::new()
+            .await
+            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
+
         let transports = Transports::bind(
             &transport_configs,
             relay_actor_config,
             &metrics,
             shutdown_token.child_token(),
             &portmapper_config,
+            &network_monitor,
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
 
@@ -1020,10 +1031,6 @@ impl EndpointInner {
         let has_ip_transports = !transports.ip_bind_addrs().is_empty();
 
         let direct_addrs = DiscoveredDirectAddrs::default();
-
-        let network_monitor = netmon::Monitor::new()
-            .await
-            .map_err(|err| e!(BindError::CreateNetmonMonitor, anyerr!(err)))?;
 
         let remote_map = {
             let mut map = RemoteMap::new(

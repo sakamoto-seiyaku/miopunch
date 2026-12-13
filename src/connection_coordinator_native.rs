@@ -616,25 +616,11 @@ impl NativeAdmission {
         &self,
         connection: &iroh::endpoint::ControlConnection,
     ) -> io::Result<iroh::endpoint::AdmissionOutcome> {
-        if let Some(tcp) = &self.tcp
-            && connection.paths().iter().any(|path| {
-                matches!(path.remote_addr(), TransportAddr::Custom(address)
-                    if address.id() == crate::tcp_transport::DATA_TRANSPORT_ID)
-            })
-        {
-            let control =
-                crate::control_session::ControlSession::from_control(connection.control_handle());
-            let mut cancellation = control.cancellation_guard();
-            tcp.retain_existing_control(connection).await?;
-            if !self.gate.allows_member_path_upgrade(connection) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "TCP membership changed before data release",
-                ));
-            }
-            cancellation.disarm();
-        }
-        self.gate
+        // The faster peer may already be discovering secondary IP paths.
+        // Don't let that retire our proof between the probe and handoff.
+        connection.hold_ip_bootstrap_until_delivery();
+        let qualify = self
+            .gate
             .admit_member_control(connection, |remote| match remote {
                 TransportAddr::Ip(_) => self.coordinator.udp_allowed,
                 TransportAddr::Relay(url) => {
@@ -654,8 +640,28 @@ impl NativeAdmission {
                     .as_ref()
                     .is_some_and(|resources| resources.allows_custom(address)),
                 _ => false,
+            });
+        if let Some(tcp) = &self.tcp
+            && connection.paths().iter().any(|path| {
+                matches!(path.remote_addr(), TransportAddr::Custom(address)
+                    if address.id() == crate::tcp_transport::DATA_TRANSPORT_ID)
             })
-            .await
+        {
+            let control =
+                crate::control_session::ControlSession::from_control(connection.control_handle());
+            let mut cancellation = control.cancellation_guard();
+            let outcome = tcp.retain_existing_after(connection, qualify).await?;
+            if !self.gate.allows_member_path_upgrade(connection) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "TCP membership changed before data release",
+                ));
+            }
+            cancellation.disarm();
+            Ok(outcome)
+        } else {
+            qualify.await
+        }
     }
 }
 fn negotiated_relay_candidate(
@@ -886,19 +892,31 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
                             .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
                         let probe = path.start_scoped_probe()?;
                         self.active_diagnostic(original, control, "native-fresh-probe-started");
+                        // The enclosing attempt owns the absolute deadline and
+                        // cancellation. Keep this exact proof for the commit fence.
+                        use n0_watcher::Watcher;
+                        let mut updates = self.0.gate.path_qualification(original)
+                            .ok_or_else(|| ControlFailure::IdentityOrAdmissionRejected.into_io())?
+                            .updates();
+                        loop {
+                            prepared.check(original, false)?;
+                            self.check(control, SessionPurpose::ActiveImprovement).await?;
+                            tokio::select! {
+                                _ = control.closed() => return Err(io::ErrorKind::NotConnected.into()),
+                                _ = updates.updated() => continue,
+                                result = probe.wait_acknowledged() => {
+                                    result.map_err(io::Error::other)?;
+                                    break;
+                                }
+                            }
+                        }
                         prepared = prepared.with_proof(
                             path.id().to_string(),
                             probe.watermark(),
                             move || probe.is_acknowledged().map_err(io::Error::other),
                         );
-                        // The surrounding active attempt owns the deadline/cancellation.
-                        // READY may describe only a freshly acknowledged path on M.
-                        while !prepared.acknowledged.as_ref().unwrap()()? {
-                            prepared.check(original, false)?;
-                            self.check(control, SessionPurpose::ActiveImprovement)
-                                .await?;
-                            n0_future::time::sleep(std::time::Duration::from_millis(1)).await;
-                        }
+                        prepared.check(original, true)?;
+                        self.check(control, SessionPurpose::ActiveImprovement).await?;
                         self.active_diagnostic(
                             original,
                             control,

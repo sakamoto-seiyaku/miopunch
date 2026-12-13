@@ -31,7 +31,7 @@ internal interface HostPlatform {
     fun showForeground(token: Long)
     fun hasIdentity(): Boolean
     fun prepare(token: Long): Boolean
-    fun acquireWakeLock(): () -> Unit
+    fun trackWork(token: Long): () -> Unit
     fun registerDefaultNetwork(): () -> Unit
     fun registerNetwork(): () -> Unit
     fun scheduleNetworkRefresh()
@@ -41,6 +41,24 @@ internal interface HostPlatform {
     fun completeStop(token: Long)
     fun releaseService(id: Int)
     fun log(failure: Throwable)
+}
+
+// A null result leaves the OS timeout alone. A zero result releases it.
+// Each progress source can extend only its own deadline.
+internal class WorkDeadlines {
+    private val deadlines = mutableMapOf<String, Long>()
+    val active: Boolean get() = deadlines.isNotEmpty()
+
+    fun change(key: String, active: Boolean, now: Long): Long? {
+        deadlines.entries.removeAll { it.value <= now }
+        if (active) {
+            if ((deadlines[key] ?: 0L) > now + 10_000L) return null
+            deadlines[key] = now + 15_000L
+        } else if (deadlines.remove(key) == null) return null
+        return (deadlines.values.maxOrNull() ?: now) - now
+    }
+
+    fun clear() = deadlines.clear()
 }
 
 // Rust owns the lease. Only the main looper touches the delivery and release stack.
@@ -114,7 +132,7 @@ internal class HostLifecycle(
             when (val state = platform.state(token) ?: return) {
                 "prepared", "running" -> {
                     if (releases.isEmpty()) {
-                        releases.addLast(platform.acquireWakeLock())
+                        releases.addLast(platform.trackWork(token))
                         releases.addLast(platform.registerDefaultNetwork())
                         releases.addLast(platform.registerNetwork())
                         platform.scheduleNetworkRefresh()
@@ -198,12 +216,13 @@ class HostService : Service() {
         override fun completeStop(token: Long) = NativeAndroidBridge.nativeHostStoppedByUser(token)
         override fun scheduleNetworkRefresh() = networkChanged()
 
-        override fun acquireWakeLock(): () -> Unit {
-            val lock = getSystemService(PowerManager::class.java)!!
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MioCube:host")
-            lock.setReferenceCounted(false)
-            lock.acquire()
-            return { lock.release() }
+        override fun trackWork(token: Long): () -> Unit {
+            val owner = WorkLease(token, this@HostService)
+            work = owner
+            return {
+                if (work === owner) work = null
+                owner.close()
+            }
         }
 
         override fun registerDefaultNetwork(): () -> Unit {
@@ -249,14 +268,25 @@ class HostService : Service() {
         return if (lifecycle.command(id, expected, stop)) START_STICKY else START_NOT_STICKY
     }
 
+    private var refreshing = false
+    private var dirty = false
+
     private fun networkChanged() {
+        if (destroyed) return
+        MioCubeVpnService.invalidateInventory()
+        if (refreshing) {
+            dirty = true
+            return
+        }
         // Collapse callbacks for one network transition without capturing a stale Network.
         main.removeCallbacks(deliverNetworkChange)
         main.post(deliverNetworkChange)
     }
 
     private val deliverNetworkChange = Runnable {
-        if (lifecycle.watchingNetwork) lease.execute {
+        if (!lifecycle.watchingNetwork || destroyed || refreshing) return@Runnable
+        refreshing = true
+        lease.execute {
             if (!destroyed) {
                 try {
                     if (!NativeAndroidBridge.nativeIsHostRunning()) return@execute
@@ -270,6 +300,14 @@ class HostService : Service() {
                     Log.e(TAG, "Android connectivity JNI unavailable", failure)
                 } catch (failure: RuntimeException) {
                     Log.e(TAG, "Network change failed: ${failure.javaClass.simpleName}")
+                } finally {
+                    main.post {
+                        refreshing = false
+                        if (dirty && !destroyed) {
+                            dirty = false
+                            networkChanged()
+                        }
+                    }
                 }
             }
         }
@@ -311,7 +349,43 @@ class HostService : Service() {
         super.onDestroy()
     }
 
+    // Registration itself holds nothing. Progress renews a short OS timeout;
+    // a wedged producer cannot keep the CPU awake by forgetting to cancel.
+    private class WorkLease(val token: Long, context: Context) {
+        private val lock by lazy {
+            checkNotNull(context.getSystemService(PowerManager::class.java))
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MioCube:work")
+                .apply { setReferenceCounted(false) }
+        }
+        private val deadlines = WorkDeadlines()
+        private var closed = false
+
+        @Synchronized fun update(key: String, active: Boolean) {
+            if (closed) return
+            val remaining = deadlines.change(key, active, android.os.SystemClock.elapsedRealtime()) ?: return
+            if (remaining > 0) lock.acquire(remaining)
+            else if (lock.isHeld) lock.release()
+        }
+
+        @Synchronized fun close() {
+            closed = true
+            if (deadlines.active && lock.isHeld) lock.release()
+            deadlines.clear()
+        }
+    }
+
     companion object {
+        @Volatile private var work: WorkLease? = null
+
+        internal fun workProgress(token: Long, key: String, active: Boolean) {
+            val owner = work ?: return
+            if (token != owner.token) return
+            runCatching { owner.update(key, active) }
+                .onFailure { Log.w(TAG, "Work wake lock unavailable", it) }
+        }
+
+        internal fun workToken() = work?.token ?: 0L
+
         const val ACTION_START_HOST = "org.miocube.onboarding.START_HOST"
         const val ACTION_STOP_HOST = "org.miocube.onboarding.STOP_HOST"
         private const val EXTRA_GENERATION = "host_generation"

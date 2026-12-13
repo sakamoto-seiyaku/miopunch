@@ -334,6 +334,42 @@ pub enum HostControl<Shape = serde_json::Value> {
     },
 }
 
+/// Optional presentation request on a negotiated control path. This does
+/// not change audio, release input implicitly, or acknowledge a video epoch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerPresentation {
+    pub video_paused: bool,
+    pub cursor_visibility_only: bool,
+}
+
+impl ViewerPresentation {
+    /// True once on restore. The host must bootstrap before resuming deltas.
+    pub fn replace(&mut self, next: Self) -> bool {
+        let restore = self.video_paused && !next.video_paused;
+        *self = next;
+        restore
+    }
+
+    /// Strip cosmetic pixels before serialization without losing clear order.
+    pub fn cursor<Shape>(
+        &self,
+        visible: bool,
+        shape: Option<Shape>,
+        clear_shape: bool,
+    ) -> HostControl<Shape> {
+        HostControl::CursorUpdate {
+            visible,
+            shape: if self.cursor_visibility_only || clear_shape {
+                None
+            } else {
+                shape
+            },
+            clear_shape,
+        }
+    }
+}
+
 /// 25-byte header prefixed to every `MemberService::DesktopStreamMedia` stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaHeader {
@@ -381,6 +417,113 @@ impl MediaHeader {
             width,
             height,
         })
+    }
+}
+
+/// Control announces the format; exactly one reader may claim it. Only
+/// contiguous frames starting at a validated bootstrap can be presented.
+#[derive(Debug)]
+pub struct VideoEpoch {
+    header: MediaHeader,
+    phase: VideoPhase,
+}
+
+#[derive(Debug)]
+enum VideoPhase {
+    Announced,
+    Attached,
+    Decodable {
+        first: u64,
+        last: u64,
+        presented: bool,
+    },
+    Retired,
+}
+
+impl VideoEpoch {
+    pub fn announced(header: MediaHeader) -> Self {
+        Self {
+            header,
+            phase: VideoPhase::Announced,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.header.media_epoch
+    }
+
+    pub fn attach(&mut self, header: MediaHeader) -> io::Result<bool> {
+        if header.media_epoch != self.epoch() || !matches!(self.phase, VideoPhase::Announced) {
+            return Ok(false);
+        }
+        if header != self.header {
+            return Err(invalid("conflicting metadata for desktop video epoch"));
+        }
+        self.phase = VideoPhase::Attached;
+        Ok(true)
+    }
+
+    pub fn expected_sequence(&self) -> Option<u64> {
+        match self.phase {
+            VideoPhase::Decodable { last, .. } => last.checked_add(1),
+            _ => None,
+        }
+    }
+
+    pub fn accept(&mut self, frame: &Frame) -> io::Result<()> {
+        match &mut self.phase {
+            VideoPhase::Attached => {
+                validate_first(self.header.codec, frame)?;
+                self.phase = VideoPhase::Decodable {
+                    first: frame.sequence,
+                    last: frame.sequence,
+                    presented: false,
+                };
+            }
+            VideoPhase::Decodable { last, .. } if last.checked_add(1) == Some(frame.sequence) => {
+                *last = frame.sequence;
+            }
+            _ => return Err(invalid("invalid desktop frame chain")),
+        }
+        Ok(())
+    }
+
+    pub fn present(&mut self, epoch: u64, sequence: u64) -> bool {
+        if epoch == self.epoch()
+            && let VideoPhase::Decodable {
+                first,
+                last,
+                presented,
+            } = &mut self.phase
+            && (*first..=*last).contains(&sequence)
+        {
+            *presented = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn allows_input(&self, epoch: u64) -> bool {
+        epoch == self.epoch()
+            && matches!(
+                self.phase,
+                VideoPhase::Decodable {
+                    presented: true,
+                    ..
+                }
+            )
+    }
+
+    pub fn live(&self, epoch: u64) -> bool {
+        epoch == self.epoch() && !matches!(self.phase, VideoPhase::Retired)
+    }
+
+    pub fn retire(&mut self, epoch: u64) -> bool {
+        if !self.live(epoch) {
+            return false;
+        }
+        self.phase = VideoPhase::Retired;
+        true
     }
 }
 
@@ -1010,6 +1153,32 @@ impl InputSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visibility_only_omits_pixels_and_restore_requests_one_bootstrap() {
+        let mut state = ViewerPresentation::default();
+        let hidden = ViewerPresentation {
+            video_paused: true,
+            cursor_visibility_only: true,
+        };
+        assert!(!state.replace(hidden));
+        let update = state.cursor(true, Some(vec![1u8; 262144]), false);
+        assert!(serde_json::to_vec(&update).unwrap().len() < 128);
+        assert!(matches!(
+            state.cursor(false, Some(1), true),
+            HostControl::CursorUpdate {
+                shape: None,
+                visible: false,
+                clear_shape: true
+            }
+        ));
+        assert!(state.replace(ViewerPresentation::default()));
+        assert!(!state.replace(ViewerPresentation::default()));
+        assert!(matches!(
+            state.cursor(true, Some(1), false),
+            HostControl::CursorUpdate { shape: Some(1), .. }
+        ));
+    }
 
     #[test]
     fn ready_handshake_preserves_linux_x11_capture() {

@@ -244,6 +244,7 @@ impl Worker {
             base,
             WorkerOptions::from_service_config(&config, false),
             Some(control),
+            Default::default(),
         )
     }
 }
@@ -256,17 +257,29 @@ pub fn worker(base: PathBuf) -> &'static Worker {
             configured_worker_options(),
             #[cfg(test)]
             None,
+            Default::default(),
         )
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+pub(super) fn standalone_worker(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> Worker {
+    start_worker(
+        base,
+        configured_worker_options(),
+        #[cfg(test)]
+        None,
+        state,
+    )
 }
 
 fn start_worker(
     base: PathBuf,
     options: WorkerOptions,
     #[cfg(test)] test_control: Option<UserControlClient>,
+    state: Arc<Mutex<Snapshot>>,
 ) -> Worker {
     let (sender, receiver) = unbounded_channel();
-    let state = Arc::new(Mutex::new(Snapshot::default()));
     let view = state.clone();
     #[cfg(windows)]
     let active_client = ActiveClient::default();
@@ -352,7 +365,22 @@ fn start_worker(
                         timer
                     };
                     loop {
+                        super::view_updates().send_replace(());
+                        #[cfg(windows)]
+                        let viewer_active = node.viewer_active();
                         tokio::select! {
+                            control = async {
+                                #[cfg(windows)]
+                                if let Some(attempt) = node.reconnect.as_mut() {
+                                    return attempt.await;
+                                }
+                                std::future::pending().await
+                            } => {
+                                #[cfg(windows)]
+                                node.reconnected(control).await;
+                                #[cfg(not(windows))]
+                                let (): () = control;
+                            }
                             response = node.poll.wait() => node.finish_poll(response).await,
                             result = node.features.wait() => {
                                 #[cfg(target_os = "android")]
@@ -361,12 +389,33 @@ fn start_worker(
                             }
                             _ = async {
                                 #[cfg(windows)]
-                                stream_clock.tick().await;
+                                if viewer_active {
+                                    stream_clock.tick().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
                                 #[cfg(not(windows))]
                                 pending::<()>().await;
                             } => {
                                 #[cfg(windows)]
                                 node.refresh_stream().await;
+                            }
+                            prepared = async {
+                                #[cfg(windows)]
+                                { node.shares.prepared().await }
+                                #[cfg(not(windows))]
+                                { std::future::pending::<()>().await }
+                            } => {
+                                #[cfg(windows)]
+                                {
+                                    match node.finish_preparation(prepared).await {
+                                        Ok(()) => node.change(|state| state.last_error = None),
+                                        Err(error) => node.change(|state| apply_error(state, error.to_string())),
+                                    }
+                                    node.refresh().await;
+                                }
+                                #[cfg(not(windows))]
+                                let _ = prepared;
                             }
                             selection = async {
                                 #[cfg(any(windows, test))]
@@ -410,10 +459,16 @@ fn start_worker(
                                 {
                                     let epoch = node.commands.epoch();
                                     node.refresh_android_attachment().await;
-                                    if node.commands.epoch() != epoch
-                                        && matches!(event, Event::Completed(_) | Event::Dispatch(Dispatch::Start(..)))
-                                    {
-                                        continue;
+                                    if node.commands.epoch() != epoch {
+                                        use super::Command;
+                                        match event {
+                                            Event::Dispatch(Dispatch::Owner(action) | Dispatch::Start(_, action)) => {
+                                                action.reject();
+                                                continue;
+                                            }
+                                            Event::Completed(_) => continue,
+                                            _ => {}
+                                        }
                                     }
                                 }
                                 let result = match event {
@@ -451,6 +506,7 @@ fn start_worker(
                                         if driver.finish_shutdown(&mut node.commands, done, result) {
                                             break;
                                         }
+                                        node.change(|state| state.scope = node.commands.epoch());
                                         Ok(())
                                     }
                                     Event::Dispatch(Dispatch::Shutdown(_)) => unreachable!(),
@@ -465,7 +521,23 @@ fn start_worker(
                             }
                             _ = clock.tick() => {
                                 node.advance().await;
-                                node.refresh().await;
+                                // The Android host and receipt exporter outlive the Activity.
+                                // Retire session work above, but skip the unobserved UI inventory.
+                                #[cfg(target_os = "android")]
+                                if super::view_updates().receiver_count() == 0 {
+                                    continue;
+                                }
+                                #[cfg(windows)]
+                                if super::TRAY_HIDDEN.load(std::sync::atomic::Ordering::Acquire)
+                                    && node.can_park_presentation()
+                                {
+                                    continue;
+                                }
+                                node.refresh_inventory().await;
+                                #[cfg(windows)]
+                                if !viewer_active {
+                                    node.refresh_stream().await;
+                                }
                             }
                         }
                     }
@@ -723,12 +795,14 @@ mod tests {
         let (worker, _, stop) = start_control(host.clone(), "MioCubeCommandTest").await;
         let write = |provider, allowed| {
             worker
-                .sender
-                .send(Action::SetRemoteProviderPolicy {
-                    provider,
-                    service: AclService::Clipboard,
-                    allowed,
-                })
+                .submit(
+                    worker.observed_scope(),
+                    Action::SetRemoteProviderPolicy {
+                        provider,
+                        service: AclService::Clipboard,
+                        allowed,
+                    },
+                )
                 .unwrap();
         };
         let a = NodeId::from_bytes([1; 32]);
@@ -743,8 +817,7 @@ mod tests {
             let (provider, allowed, independent) = started.recv().await.unwrap();
             assert_eq!((provider, allowed), (b.to_string(), true));
             worker
-                .sender
-                .send(Action::QueryRemoteProviderPolicies)
+                .submit(worker.observed_scope(), Action::QueryRemoteProviderPolicies)
                 .unwrap();
             wait_for_snapshot(&worker, "1").await;
             independent.send(()).unwrap();
@@ -769,7 +842,9 @@ mod tests {
             assert!(worker.state.lock().unwrap().last_error.is_none());
             write(a, false);
             let (done, closed) = oneshot::channel();
-            worker.sender.send(Action::Quit(done)).unwrap();
+            worker
+                .submit(worker.observed_scope(), Action::Quit(done))
+                .unwrap();
             closed.await.unwrap().unwrap();
             assert!(started.try_recv().is_err());
             drop(held);
@@ -795,7 +870,7 @@ mod tests {
             Feature::Netcheck => Action::RunNetcheck,
             Feature::Backup => backup_action(),
         };
-        worker.sender.send(action).unwrap();
+        worker.submit(worker.observed_scope(), action).unwrap();
         let request = started.recv().await.unwrap();
         assert_eq!(request.kind, kind);
         request
@@ -838,7 +913,9 @@ mod tests {
 
             // Retiring the waiter does not release Conn #1's single archive slot.
             // A new request must reach the bridge and fail without entering Control.
-            worker.sender.send(backup_action()).unwrap();
+            worker
+                .submit(worker.observed_scope(), backup_action())
+                .unwrap();
             let busy = BackupExportState::Failed("busy: another backup is in progress".into());
             wait_for_view(&worker, |state| state.backup_export == busy).await;
             assert!(matches!(
@@ -885,11 +962,13 @@ mod tests {
 
             // Verification publishes a local result, independent of the control backend.
             worker
-                .sender
-                .send(Action::VerifyRecoveryCard {
-                    source: RecoveryCardSource::Pasted(String::from("invalid card").into()),
-                    passphrase: None,
-                })
+                .submit(
+                    worker.observed_scope(),
+                    Action::VerifyRecoveryCard {
+                        source: RecoveryCardSource::Pasted(String::from("invalid card").into()),
+                        passphrase: None,
+                    },
+                )
                 .unwrap();
             wait_for_view(&worker, |state| state.recovery_verification.is_some()).await;
             {
@@ -905,7 +984,9 @@ mod tests {
 
             let _held = start_feature(&worker, &mut started, Feature::Backup).await;
             let (done, closed) = oneshot::channel();
-            worker.sender.send(Action::Quit(done)).unwrap();
+            worker
+                .submit(worker.observed_scope(), Action::Quit(done))
+                .unwrap();
             closed.await.unwrap().unwrap();
             assert_idle(&worker);
         })

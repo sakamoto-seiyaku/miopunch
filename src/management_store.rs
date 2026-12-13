@@ -98,6 +98,7 @@ pub struct ManagementStore {
     pub(crate) changes: crate::state_observation::StateChanges,
     pub(crate) staged_admission:
         Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
+    pub(crate) rotation_files: crate::native_files::PrivateFileOwner,
     pub(crate) staged_rotation:
         Arc<tokio::sync::Mutex<Option<crate::admission_history_wire::HistoryCheckpoint>>>,
     #[cfg(test)]
@@ -107,7 +108,7 @@ pub struct ManagementStore {
 }
 
 struct CommittedView {
-    auth: ManagementAuth,
+    auth: Arc<ManagementAuth>,
     applied_count: i64,
 }
 
@@ -194,186 +195,231 @@ impl ManagementStore {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        crate::admission_history_store::initialize(&pool).await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS management_anchor (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                root BLOB NOT NULL,
-                genesis BLOB NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_deliveries (
-                applicant BLOB NOT NULL,
-                request_id BLOB NOT NULL,
-                authorization BLOB,
-                phase INTEGER NOT NULL DEFAULT 0 CHECK (phase BETWEEN 0 AND 3),
-                PRIMARY KEY (applicant, request_id)
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_completion_receipts (
-                applicant BLOB NOT NULL,
-                request_id BLOB NOT NULL,
-                authorization BLOB NOT NULL,
-                PRIMARY KEY (applicant, request_id, authorization)
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS local_admission_attempt (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                request_id BLOB NOT NULL,
-                progress INTEGER NOT NULL CHECK (progress BETWEEN 0 AND 4),
-                authorization BLOB
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS pending_admission_receipts (
-                receipt BLOB PRIMARY KEY,
-                contact TEXT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS management_recoveries (
-                target BLOB NOT NULL,
-                attempt BLOB NOT NULL,
-                authorization BLOB,
-                proof_statement BLOB NOT NULL,
-                proof_signature BLOB NOT NULL,
-                phase INTEGER NOT NULL CHECK (phase BETWEEN 1 AND 3),
-                PRIMARY KEY (target, attempt)
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS recovery_history_offers (
-                target BLOB NOT NULL, attempt BLOB NOT NULL, tips BLOB NOT NULL,
-                PRIMARY KEY (target, attempt, tips),
-                FOREIGN KEY (target, attempt) REFERENCES management_recoveries(target, attempt)
-            ) WITHOUT ROWID",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_rejections (
-                applicant BLOB NOT NULL, request_id BLOB NOT NULL,
-                PRIMARY KEY (applicant, request_id)
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS precodes (
-            token BLOB PRIMARY KEY, origin BLOB NOT NULL, expires INTEGER NOT NULL,
-            max_uses INTEGER, used INTEGER NOT NULL DEFAULT 0,
-            stopped INTEGER NOT NULL DEFAULT 0,
-            revoked INTEGER NOT NULL DEFAULT 0
-        )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS precode_redemptions (
-            token BLOB NOT NULL, applicant BLOB NOT NULL, request_id BLOB NOT NULL,
-            PRIMARY KEY(token, applicant, request_id)
-        )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS management_records (
-                arrival INTEGER PRIMARY KEY AUTOINCREMENT,
-                id BLOB NOT NULL UNIQUE,
-                header BLOB NOT NULL,
-                body BLOB,
-                applied_order INTEGER UNIQUE,
-                rejected_reason TEXT
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS management_view (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                applied_count INTEGER NOT NULL,
-                state BLOB NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS management_admission (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                generation INTEGER NOT NULL,
-                credential_fingerprint BLOB NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_rotations (
-            generation INTEGER PRIMARY KEY, proposal BLOB NOT NULL,
-            completion BLOB
-        )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_rotation_high_water (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                generation INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_rotation_acks (
-            rotation BLOB NOT NULL, member BLOB NOT NULL, acknowledgement BLOB NOT NULL,
-            PRIMARY KEY (rotation, member)
-        )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS admission_material_generations (
-            request_id BLOB PRIMARY KEY, generation INTEGER NOT NULL CHECK (generation >= 0)
-        )",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS pending_rejoin_material (request_id BLOB PRIMARY KEY)",
-        )
-        .execute(&pool)
-        .await?;
-
-        for statement in [
-            "CREATE INDEX IF NOT EXISTS admission_deliveries_request ON admission_deliveries(request_id)",
-            "CREATE INDEX IF NOT EXISTS precode_redemptions_request ON precode_redemptions(applicant, request_id)",
-        ] {
-            sqlx::query(statement).execute(&pool).await?;
-        }
-
-        sqlx::query("INSERT OR IGNORE INTO management_anchor VALUES (1, ?, ?)")
-            .bind(anchor.root.as_bytes().as_slice())
-            .bind(anchor.genesis.as_bytes().as_slice())
-            .execute(&pool)
-            .await?;
-        let pinned = sqlx::query("SELECT root, genesis FROM management_anchor WHERE singleton = 1")
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&pool)
+            .await?;
+        if !matches!(version, 0 | 1) {
+            return Err(StoreError::Corrupt("unsupported management schema"));
+        }
+        // The history stage owns a separate, idempotent pool initializer.
+        // Stamp the schema only after that initializer and the anchor check.
+        if version == 0 {
+            crate::admission_history_store::initialize(&pool).await?;
+        }
+        let mut tx = pool.begin().await?;
+        if version == 0 {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS management_anchor (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    root BLOB NOT NULL,
+                    genesis BLOB NOT NULL
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_deliveries (
+                    applicant BLOB NOT NULL,
+                    request_id BLOB NOT NULL,
+                    authorization BLOB,
+                    phase INTEGER NOT NULL DEFAULT 0 CHECK (phase BETWEEN 0 AND 3),
+                    PRIMARY KEY (applicant, request_id)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_completion_receipts (
+                    applicant BLOB NOT NULL,
+                    request_id BLOB NOT NULL,
+                    authorization BLOB NOT NULL,
+                    PRIMARY KEY (applicant, request_id, authorization)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS local_admission_attempt (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    request_id BLOB NOT NULL,
+                    progress INTEGER NOT NULL CHECK (progress BETWEEN 0 AND 4),
+                    authorization BLOB
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS pending_admission_receipts (
+                    receipt BLOB PRIMARY KEY,
+                    contact TEXT NOT NULL
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS management_recoveries (
+                    target BLOB NOT NULL,
+                    attempt BLOB NOT NULL,
+                    authorization BLOB,
+                    proof_statement BLOB NOT NULL,
+                    proof_signature BLOB NOT NULL,
+                    phase INTEGER NOT NULL CHECK (phase BETWEEN 1 AND 3),
+                    PRIMARY KEY (target, attempt)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_history_offers (
+                    target BLOB NOT NULL, attempt BLOB NOT NULL, tips BLOB NOT NULL,
+                    PRIMARY KEY (target, attempt, tips),
+                    FOREIGN KEY (target, attempt) REFERENCES management_recoveries(target, attempt)
+                ) WITHOUT ROWID",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rejections (
+                    applicant BLOB NOT NULL, request_id BLOB NOT NULL,
+                    PRIMARY KEY (applicant, request_id)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS precodes (
+                token BLOB PRIMARY KEY, origin BLOB NOT NULL, expires INTEGER NOT NULL,
+                max_uses INTEGER, used INTEGER NOT NULL DEFAULT 0,
+                stopped INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS precode_redemptions (
+                token BLOB NOT NULL, applicant BLOB NOT NULL, request_id BLOB NOT NULL,
+                PRIMARY KEY(token, applicant, request_id)
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS management_records (
+                    arrival INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id BLOB NOT NULL UNIQUE,
+                    header BLOB NOT NULL,
+                    body BLOB,
+                    applied_order INTEGER UNIQUE,
+                    rejected_reason TEXT
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS management_view (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    applied_count INTEGER NOT NULL,
+                    state BLOB NOT NULL
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS management_admission (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    generation INTEGER NOT NULL,
+                    credential_fingerprint BLOB NOT NULL
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rotations (
+                generation INTEGER PRIMARY KEY, proposal BLOB NOT NULL,
+                completion BLOB
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rotation_activation (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    generation INTEGER NOT NULL REFERENCES admission_rotations(generation)
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rotation_high_water (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    generation INTEGER NOT NULL
+                )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rotation_acks (
+                rotation BLOB NOT NULL, member BLOB NOT NULL, acknowledgement BLOB NOT NULL,
+                PRIMARY KEY (rotation, member)
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_material_generations (
+                request_id BLOB PRIMARY KEY, generation INTEGER NOT NULL CHECK (generation >= 0)
+            )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS pending_rejoin_material (request_id BLOB PRIMARY KEY)",
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            for statement in [
+                "CREATE INDEX IF NOT EXISTS admission_deliveries_request ON admission_deliveries(request_id)",
+                "CREATE INDEX IF NOT EXISTS precode_redemptions_request ON precode_redemptions(applicant, request_id)",
+            ] {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+
+            sqlx::query("INSERT OR IGNORE INTO management_anchor VALUES (1, ?, ?)")
+                .bind(anchor.root.as_bytes().as_slice())
+                .bind(anchor.genesis.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            management_orderer::initialize_in(&mut tx).await?;
+            let empty = ManagementAuth::new(anchor);
+            sqlx::query("INSERT OR IGNORE INTO management_view VALUES (1, 0, ?)")
+                .bind(empty.member_view_bytes()?)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("PRAGMA user_version = 1")
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            // A versioned store can still lack the derived readiness index.
+            // Repair its schema before restore rebuilds rows from originals.
+            let needs_repair: bool = sqlx::query_scalar(
+                "SELECT count(*) <> 6 FROM sqlite_master
+                 WHERE (type = 'table' AND name IN (
+                     'management_requirements', 'management_waiting', 'management_pending_budget'))
+                    OR (type = 'index' AND name IN (
+                     'management_requirements_dependency', 'management_waiting_ready', 'management_rejected'))",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if needs_repair {
+                management_orderer::initialize_in(&mut tx).await?;
+            }
+        }
+        let pinned = sqlx::query("SELECT root, genesis FROM management_anchor WHERE singleton = 1")
+            .fetch_one(&mut *tx)
             .await?;
         let root: Vec<u8> = pinned.try_get("root")?;
         let genesis: Vec<u8> = pinned.try_get("genesis")?;
@@ -381,51 +427,65 @@ impl ManagementStore {
             return Err(StoreError::WrongAnchor);
         }
 
-        management_orderer::initialize(&pool).await?;
-        let empty = ManagementAuth::new(anchor);
-        sqlx::query("INSERT OR IGNORE INTO management_view VALUES (1, 0, ?)")
-            .bind(empty.member_view_bytes()?)
-            .execute(&pool)
-            .await?;
         let snapshot =
             sqlx::query("SELECT applied_count, state FROM management_view WHERE singleton = 1")
-                .fetch_one(&pool)
+                .fetch_one(&mut *tx)
                 .await?;
         let applied_count: i64 = snapshot.try_get("applied_count")?;
         let state: Vec<u8> = snapshot.try_get("state")?;
-        let rows = sqlx::query(
-            "SELECT id, header, body FROM management_records
-             WHERE applied_order IS NOT NULL ORDER BY applied_order",
-        )
-        .fetch_all(&pool)
-        .await?;
-        if rows.len() as i64 != applied_count {
+        let mut auth = ManagementAuth::new(anchor);
+        let mut cursor = i64::MIN;
+        let mut count = 0;
+        loop {
+            let rows = sqlx::query(
+                "SELECT applied_order,id,header,body FROM management_records
+                 WHERE applied_order >= ? ORDER BY applied_order LIMIT 64",
+            )
+            .bind(cursor)
+            .fetch_all(&mut *tx)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let last: i64 = rows.last().unwrap().try_get("applied_order")?;
+            count += rows.len() as i64;
+            auth = tokio::task::spawn_blocking(move || {
+                let mut records = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let id: Vec<u8> = row.try_get("id")?;
+                    let header: Vec<u8> = row.try_get("header")?;
+                    if id != Hash::digest(&header).as_bytes() {
+                        return Err(StoreError::Corrupt("record id differs from signed header"));
+                    }
+                    records.push((header, row.try_get("body")?));
+                }
+                auth.replay_page(&records)?;
+                Ok::<_, StoreError>(auth)
+            })
+            .await
+            .map_err(|_| StoreError::Corrupt("management replay worker stopped"))??;
+            let Some(next) = last.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        if count != applied_count || auth.headers().len() as i64 != applied_count {
             return Err(StoreError::Corrupt(
                 "applied count differs from committed records",
             ));
         }
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Vec<u8> = row.try_get("id")?;
-            let header: Vec<u8> = row.try_get("header")?;
-            let body: Option<Vec<u8>> = row.try_get("body")?;
-            if id != Hash::digest(&header).as_bytes() {
-                return Err(StoreError::Corrupt("record id differs from signed header"));
-            }
-            records.push((header, body));
-        }
-        let auth = ManagementAuth::replay_records(anchor, &records)?;
         if auth.member_view_bytes()? != state {
             return Err(StoreError::Corrupt(
                 "saved Groups view differs from signed replay",
             ));
         }
+        tx.commit().await?;
         management_orderer::restore(&pool, anchor).await?;
         let store = Self {
             pool,
             anchor,
             view: Arc::new(RwLock::new(CommittedView {
-                auth,
+                auth: Arc::new(auth),
                 applied_count,
             })),
             pending_commit: None,
@@ -433,6 +493,7 @@ impl ManagementStore {
             publication: Arc::default(),
             changes: Default::default(),
             staged_admission: Arc::default(),
+            rotation_files: Default::default(),
             staged_rotation: Arc::default(),
             #[cfg(test)]
             original_read_queries: Default::default(),
@@ -1276,6 +1337,48 @@ impl ManagementStore {
         self.commit_view(tx, next, next_count).await
     }
 
+    /// Only the authenticated delta reader supplies this suffix. Never treat
+    /// a manifest, a pending record, or an arbitrary replica as verified.
+    pub(crate) async fn apply_member_delta(
+        &mut self,
+        base: &Arc<ManagementAuth>,
+        records: &crate::service_protocol::ManagementRecords,
+        verified: Arc<ManagementAuth>,
+    ) -> Result<(), StoreError> {
+        self.finish_pending_commit().await?;
+        let prefix = base.headers().len();
+        if !Arc::ptr_eq(base, &self.authorization_arc())
+            || verified.anchor() != self.anchor
+            || verified.headers().len() != prefix + records.len()
+            || !verified.headers().starts_with(base.headers())
+        {
+            return Err(StoreError::Corrupt("member delta base changed"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut count = self.applied_count();
+        for (expected, (header, body)) in verified.headers()[prefix..].iter().zip(records) {
+            if expected != header {
+                return Err(StoreError::Corrupt(
+                    "member delta differs from verification",
+                ));
+            }
+            let id = Hash::digest(header);
+            let typed = verified
+                .header_by_hash(id)
+                .ok_or(StoreError::Corrupt("missing verified header"))?;
+            Self::insert_record(&mut tx, &typed, header, body.as_deref()).await?;
+            count += 1;
+            Self::mark_record_applied(&mut tx, id.as_bytes(), count).await?;
+        }
+        self.save_view(&mut tx, count, &verified).await?;
+        self.commit_view(tx, Arc::unwrap_or_clone(verified), count)
+            .await?;
+        // Never fold arbitrary pending originals into a trusted suffix.
+        // Settle newly unblocked revocations through the ordinary orderer.
+        self.apply_ready().await?;
+        Ok(())
+    }
+
     /// The history receiver already verified these exact originals in order.
     /// Reuse that view only when it extends this store's current complete prefix.
     pub(crate) async fn apply_verified_history(
@@ -1352,9 +1455,9 @@ impl ManagementStore {
             let _publication = publication.lock().expect("management publication lock");
             let mut committed = view.write().expect("management view lock");
             match change {
-                AuthorizationChange::Replace(auth) => committed.auth = auth,
+                AuthorizationChange::Replace(auth) => committed.auth = Arc::new(auth),
                 AuthorizationChange::Append(record) => {
-                    committed.auth.apply_prepared(record);
+                    Arc::make_mut(&mut committed.auth).apply_prepared(record);
                 }
             }
             committed.applied_count = applied_count;
@@ -1542,6 +1645,10 @@ impl ManagementStore {
         AuthorizationRead(self.view.read().expect("management view lock"))
     }
 
+    pub(crate) fn authorization_arc(&self) -> Arc<ManagementAuth> {
+        self.authorization().0.auth.clone()
+    }
+
     pub(crate) fn authorization_snapshot(&self) -> (AuthorizationRead<'_>, i64) {
         let view = self.authorization();
         let count = view.0.applied_count;
@@ -1618,6 +1725,53 @@ impl ManagementStore {
         .await?;
         row.map(|row| self.applied_record(id, row.try_get("header")?, row.try_get("body")?))
             .transpose()
+    }
+
+    /// Bind IDs rather than interpolating them. Check lengths in SQLite
+    /// before returning any blobs, even for an adversarial manifest.
+    pub(crate) async fn applied_page(
+        &self,
+        ids: &[Hash],
+    ) -> Result<Vec<Option<ManagementRecord>>, StoreError> {
+        let mut budget = crate::replica_snapshot::MAX_BYTES;
+        let mut page = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(128) {
+            let values = (0..chunk.len())
+                .map(|i| format!("({i},?)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH wanted(pos,id) AS (VALUES {values}),
+                 cost(total) AS (
+                    SELECT coalesce(sum(length(header)+coalesce(length(body),0)),0)
+                    FROM wanted JOIN management_records USING(id)
+                    WHERE applied_order IS NOT NULL
+                 )
+                 SELECT r.header,r.body FROM wanted w
+                 LEFT JOIN management_records r ON r.id=w.id AND r.applied_order IS NOT NULL
+                 WHERE (SELECT total FROM cost) <= ? ORDER BY w.pos"
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id.as_bytes().as_slice());
+            }
+            let rows = query.bind(budget as i64).fetch_all(&self.pool).await?;
+            if rows.len() != chunk.len() {
+                break;
+            }
+            for (&id, row) in chunk.iter().zip(rows) {
+                let header: Option<Vec<u8>> = row.try_get("header")?;
+                page.push(match header {
+                    Some(header) => {
+                        let body: Option<Vec<u8>> = row.try_get("body")?;
+                        budget -= header.len() + body.as_ref().map_or(0, Vec::len);
+                        Some(self.applied_record(id, header, body)?)
+                    }
+                    None => None,
+                });
+            }
+        }
+        Ok(page)
     }
 
     fn applied_record(
@@ -1713,6 +1867,8 @@ impl ManagementStore {
         let _ = self.finish_pending_commit().await;
         let _staging = self.staged_admission.lock().await;
         let _rotation_staging = self.staged_rotation.lock().await;
+        // A cancelled waiter can leave a private stage or retirement running.
+        let _ = self.rotation_files.run(|| ()).await;
         crate::sqlite_shutdown::close(&self.pool).await;
     }
 }

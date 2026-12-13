@@ -8,7 +8,7 @@ use super::{
     StreamEvent, StreamHalf,
 };
 use crate::{
-    Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
+    Dir, FxHashMap, FxHashSet, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
     connection::{PacketBuilder, stats::FrameStats},
     frame::{self, FrameStruct},
     hash_map,
@@ -25,6 +25,8 @@ struct BusinessRoute {
 
 pub(super) const MEMBER_CONTROL_BYTES: u64 = 64 * 1024;
 const MEMBER_CONTROL_STREAM_BYTES: u64 = 4 * 1024;
+/// Maintenance may take the penultimate credit; pairing or repair may take the last.
+pub(super) const BI_CONTROL_SLOTS: u64 = 2;
 
 /// Wrapper around `Recv` that facilitates reusing `Recv` instances
 #[derive(Debug)]
@@ -90,13 +92,17 @@ pub struct StreamsState {
     sent_max_remote: [u64; 2],
     /// Number of streams the peer may open and which aren't fully closed.
     pub(super) allocated_remote_count: [u64; 2],
-    /// Size of the desired stream flow control window. May be smaller than
-    /// `allocated_remote_count` due to `set_max_concurrent` calls.
+    /// Target window including any control slots. May be smaller than
+    /// `allocated_remote_count` because advertised credit cannot be withdrawn.
     max_concurrent_remote_count: [u64; 2],
     /// Whether `max_concurrent_remote_count` has ever changed
     flow_control_adjusted: bool,
     /// Explicit shared-session policy: application streams leave control credit.
     pub(super) bi_control_reserve: bool,
+    /// Includes placeholders and halves still waiting for FIN/reset.
+    pub(super) local_bi_halves: u64,
+    /// Local data carriers that may still need a separate control stream.
+    pub(super) paired_data: FxHashSet<StreamId>,
     /// Lowest remotely-initiated stream index that haven't actually been opened by the peer
     pub(super) next_remote: [u64; 2],
     /// Whether the remote opened streams which are not yet reported to the application.
@@ -202,6 +208,8 @@ impl StreamsState {
             max_concurrent_remote_count: [max_remote_bi.into(), max_remote_uni.into()],
             flow_control_adjusted: false,
             bi_control_reserve: false,
+            local_bi_halves: 0,
+            paired_data: FxHashSet::default(),
             next_remote: [0, 0],
             opened: [false, false],
             next_reported_remote: [0, 0],
@@ -305,10 +313,13 @@ impl StreamsState {
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
     /// to be open, and notify the peer if the window has moved
     fn ensure_remote_streams(&mut self, dir: Dir) {
-        let new_count = self.max_concurrent_remote_count[dir as usize]
-            .saturating_sub(self.allocated_remote_count[dir as usize]);
-        self.allocated_remote_count[dir as usize] += new_count;
-        self.max_remote[dir as usize] += new_count;
+        let i = dir as usize;
+        // MAX_STREAMS limits cumulative IDs, not just the concurrent window.
+        let new_count = self.max_concurrent_remote_count[i]
+            .saturating_sub(self.allocated_remote_count[i])
+            .min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[i]));
+        self.allocated_remote_count[i] += new_count;
+        self.max_remote[i] += new_count;
     }
 
     pub(crate) fn zero_rtt_rejected(&mut self) {
@@ -335,6 +346,8 @@ impl StreamsState {
             }
         }
 
+        self.local_bi_halves = 0;
+        self.paired_data.clear();
         self.send_streams = 0;
         self.data_sent = 0;
         self.connection_blocked.clear();
@@ -1253,12 +1266,19 @@ impl StreamsState {
     pub(crate) fn set_max_concurrent(&mut self, dir: Dir, count: VarInt) {
         self.flow_control_adjusted = true;
         let count = u64::from(count);
-        self.max_concurrent_remote_count[dir as usize] =
-            if dir == Dir::Bi && self.bi_control_reserve && count != 0 {
-                (count + 1).min(MAX_STREAM_COUNT)
-            } else {
-                count
-            };
+        let window = if dir == Dir::Bi && self.bi_control_reserve {
+            // Compact windows share the first slot between business and
+            // maintenance at count 1. Growing to 2 separates them, without
+            // admitting a second business ahead of maintenance.
+            match count {
+                0 => 0,
+                1 | 2 => count + 1,
+                _ => (count + BI_CONTROL_SLOTS).min(MAX_STREAM_COUNT),
+            }
+        } else {
+            count
+        };
+        self.max_concurrent_remote_count[dir as usize] = window;
         self.ensure_remote_streams(dir);
     }
 
@@ -1303,6 +1323,7 @@ impl StreamsState {
         debug_assert_eq!(id.initiator(), self.side);
         assert!(self.send.insert(id, None).is_none());
         if id.dir() == Dir::Bi {
+            self.local_bi_halves += 2;
             let recv = self.free_recv.pop();
             assert!(self.recv.insert(id, recv).is_none());
         }
@@ -1383,6 +1404,14 @@ impl StreamsState {
             if fully_free {
                 self.allocated_remote_count[id.dir() as usize] -= 1;
                 self.ensure_remote_streams(id.dir());
+            }
+        } else if id.dir() == Dir::Bi {
+            self.local_bi_halves -= 1;
+            if !self.paired_data.is_empty()
+                && !self.send.contains_key(&id)
+                && !self.recv.contains_key(&id)
+            {
+                self.paired_data.remove(&id);
             }
         }
         if half == StreamHalf::Send {
@@ -1475,6 +1504,139 @@ mod tests {
             (1024 * 1024u32).into(),
             true,
         )
+    }
+
+    #[test]
+    fn bi_control_reserve_tracks_initial_and_dynamic_windows() {
+        let bi = Dir::Bi as usize;
+        for (count, window) in [
+            (0, 0),
+            (1, 2),
+            (2, 3),
+            (3, 5),
+            (100, 102),
+            (MAX_STREAM_COUNT - 1, MAX_STREAM_COUNT),
+            (MAX_STREAM_COUNT, MAX_STREAM_COUNT),
+        ] {
+            let limit = VarInt::from_u64(count).unwrap();
+            let mut state = StreamsState::new(
+                Side::Server,
+                7u32.into(),
+                limit,
+                1024,
+                1024u32.into(),
+                1024u32.into(),
+                true,
+            );
+            assert_eq!(state.max_concurrent(Dir::Bi), count);
+            state.enable_bi_control_reserve();
+            assert_eq!(state.max_remote[bi], window);
+            state.enable_bi_control_reserve();
+            state.set_max_concurrent(Dir::Bi, limit);
+            assert_eq!(state.max_concurrent_remote_count[bi], window);
+            assert_eq!(state.max_concurrent(Dir::Bi), window);
+            assert_eq!(state.max_remote[bi], window);
+            assert_eq!(state.max_concurrent(Dir::Uni), 7);
+            state.set_max_concurrent(Dir::Bi, 0u32.into());
+            assert_eq!(state.max_concurrent_remote_count[bi], 0);
+            assert_eq!(state.max_remote[bi], window);
+        }
+
+        // Even a small window cannot replenish IDs beyond the cumulative cap.
+        let mut state = make(Side::Server);
+        state.max_remote[bi] = MAX_STREAM_COUNT - 1;
+        state.next_remote[bi] = state.max_remote[bi] - state.allocated_remote_count[bi];
+        state.next_reported_remote[bi] = state.next_remote[bi];
+        state.enable_bi_control_reserve();
+        assert_eq!(state.max_remote[bi], MAX_STREAM_COUNT);
+        assert_eq!(state.max_concurrent(Dir::Bi), 129);
+    }
+
+    #[test]
+    fn bi_control_reserve_keeps_pairing_available_at_business_capacity() {
+        let conn_state = ConnState::established();
+        let mut state = make(Side::Client);
+        state.enable_bi_control_reserve();
+        state.received_max_streams(Dir::Bi, 102).unwrap();
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        for _ in 0..100 {
+            streams.open_single_business().unwrap();
+        }
+        assert!(!streams.idle_two_credit_window());
+        assert!(!streams.single_business_unblocked());
+        assert!(streams.open_single_business().is_none());
+        assert!(streams.open_bi_with_reserve(2).is_none());
+        assert!(streams.open_paired_data().is_none());
+        assert_eq!(streams.open_bi_with_reserve(1).unwrap().index(), 100);
+        assert!(streams.open_bi_with_reserve(1).is_none());
+        assert_eq!(streams.open(Dir::Bi).unwrap().index(), 101);
+        assert!(streams.open(Dir::Bi).is_none());
+    }
+
+    #[test]
+    fn bi_control_reserve_waits_for_both_paired_halves() {
+        let conn_state = ConnState::established();
+        let mut state = make(Side::Client);
+        state.enable_bi_control_reserve();
+        state.received_max_streams(Dir::Bi, 5).unwrap();
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        streams.open_single_business().unwrap();
+        let paired = streams.open_paired_data().unwrap();
+        assert!(streams.open_single_business().is_none());
+        streams.open(Dir::Bi).unwrap();
+        streams.state.received_max_streams(Dir::Bi, 6).unwrap();
+        streams.state.recv.remove(&paired);
+        streams.state.stream_freed(paired, StreamHalf::Recv);
+        assert!(!streams.single_business_unblocked());
+        assert!(streams.open_single_business().is_none());
+        streams.state.send.remove(&paired);
+        streams.state.stream_freed(paired, StreamHalf::Send);
+        assert!(streams.single_business_unblocked());
+        streams.open_single_business().unwrap();
+        assert!(streams.open_single_business().is_none());
+        streams.open_bi_with_reserve(1).unwrap();
+        streams.open(Dir::Bi).unwrap();
+    }
+
+    #[test]
+    fn idle_credit_counts_both_halves_and_rolls_back_early_data() {
+        let mut state = make(Side::Client);
+        state.max[Dir::Bi as usize] = 3;
+        let conn_state = ConnState::established();
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        let id = streams.open(Dir::Bi).unwrap();
+        assert_eq!(streams.state.local_bi_halves, 2);
+        streams.state.send.remove(&id);
+        streams.state.stream_freed(id, StreamHalf::Send);
+        assert!(!streams.idle_two_credit_window());
+        streams.state.recv.remove(&id);
+        streams.state.stream_freed(id, StreamHalf::Recv);
+        assert!(streams.idle_two_credit_window());
+        streams.state.enable_bi_control_reserve();
+        streams.open_single_business().unwrap();
+        assert!(streams.open_bi_with_reserve(1).is_none());
+        streams.open(Dir::Bi).unwrap();
+
+        let mut early = make(Side::Client);
+        early.max[Dir::Bi as usize] = 2;
+        early.enable_bi_control_reserve();
+        let mut streams = Streams {
+            state: &mut early,
+            conn_state: &conn_state,
+        };
+        streams.open_paired_data().unwrap();
+        streams.state.zero_rtt_rejected();
+        assert!(streams.idle_two_credit_window());
+        assert!(streams.state.paired_data.is_empty());
     }
 
     #[test]

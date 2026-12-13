@@ -12,8 +12,8 @@ use iroh::{
     endpoint::{
         Builder, Connection, ControlConfirmation, ControlConnection, ControlExchange,
         ControlHandle, ExportKeyingMaterialError, MemberConnection, MemberDirectCandidate,
-        MemberDirectPaths, MemberFusionAdmission, MemberFusionEndpoint, MemberFusionEvent, MemberUdpConfig, PathId,
-        RelayResourcePolicy, RelayResourceUse, RestrictedBuilder,
+        MemberDirectPaths, MemberFusionAdmission, MemberFusionEndpoint, MemberFusionEvent,
+        MemberUdpConfig, PathId, RelayResourcePolicy, RelayResourceUse, RestrictedBuilder,
         RestrictedEndpoint, presets,
     },
 };
@@ -283,7 +283,8 @@ impl Authorization {
                     .retain();
                 Ok(())
             }
-        }).with_network_validity(validity))
+        })
+        .with_network_validity(validity))
     }
 }
 
@@ -292,8 +293,15 @@ impl MemberFusionAdmission for Authorization {
         let log = attempt_log(connection);
         let admission = log.phase("member-admission", json!({"peer": connection.remote_id()}));
         if let Err(error) = self.gate.authenticate_fusion_member(connection).await {
-            let result = if error.kind() == io::ErrorKind::PermissionDenied { "rejected" } else { "failed" };
-            admission.finish_with(result, json!({"kind": format!("{:?}", error.kind()), "reason": error.to_string()}));
+            let result = if error.kind() == io::ErrorKind::PermissionDenied {
+                "rejected"
+            } else {
+                "failed"
+            };
+            admission.finish_with(
+                result,
+                json!({"kind": format!("{:?}", error.kind()), "reason": error.to_string()}),
+            );
             return Err(error);
         }
         admission.finish("succeeded");
@@ -330,12 +338,16 @@ impl MemberFusionAdmission for Authorization {
         &self,
         connection: &ControlConnection,
     ) -> impl FnOnce(Result<Option<PathId>, &io::Error>) + Send + 'static {
-        let phase = crate::connection_coordinator::connection_diagnostic::link_log_enabled()
-            .then(|| attempt_log(connection).phase("member-path-validation", serde_json::Value::Null));
+        let phase =
+            crate::connection_coordinator::connection_diagnostic::link_log_enabled().then(|| {
+                attempt_log(connection).phase("member-path-validation", serde_json::Value::Null)
+            });
         move |result| {
             let Some(phase) = phase else { return };
             match result {
-                Ok(Some(path)) => phase.finish_with("succeeded", json!({"pathId": path.to_string()})),
+                Ok(Some(path)) => {
+                    phase.finish_with("succeeded", json!({"pathId": path.to_string()}))
+                }
                 Ok(None) => phase.finish("rejected"),
                 Err(error) => phase.finish_with("failed", json!({"reason": error.to_string()})),
             }
@@ -347,19 +359,33 @@ impl MemberFusionAdmission for Authorization {
         connection: &ControlConnection,
         allowed: &[u64],
     ) -> io::Result<Option<iroh::endpoint::AdmissionOutcome>> {
-        let Some(coordinator) = self.coordinator.clone() else { return Ok(None) };
+        let Some(coordinator) = self.coordinator.clone() else {
+            return Ok(None);
+        };
         if !crate::member_service::browser_bootstrap(connection, false).await? {
             return Ok(None);
         }
         let adapter = crate::connection_coordinator::NativeControlAdapter(coordinator);
         let prepared = Box::pin(crate::connection_coordinator::prepare_control_session(
-            None, &connection.control_handle(), &adapter,
-        )).await?;
-        prepared.into_outcome(connection, || allowed.to_vec(), |prepared| {
-            ControlConfirmation::with_control(move |control| Box::pin(async move {
-                prepared.confirm(&control.control_handle(), &adapter).await
-            }))
-        }).await.map(Some)
+            None,
+            &connection.control_handle(),
+            &adapter,
+        ))
+        .await?;
+        prepared
+            .into_outcome(
+                connection,
+                || allowed.to_vec(),
+                |prepared| {
+                    ControlConfirmation::with_control(move |control| {
+                        Box::pin(async move {
+                            prepared.confirm(&control.control_handle(), &adapter).await
+                        })
+                    })
+                },
+            )
+            .await
+            .map(Some)
     }
 
     fn is_current(&self, connection: &ControlConnection) -> bool {
@@ -375,11 +401,12 @@ impl MemberFusionAdmission for Authorization {
     }
 
     fn udp_scope(&self, connection: &Connection) -> Option<crate::nat_selector::LearningScope> {
-        if !self.udp.load(Ordering::Acquire) || !self.gate.allows(connection, ProtocolScope::Member)
-        {
+        // The live connector switch is an AtomicBool, not a notifying
+        // permission. Retain the guarded fallback until it can wake a watch.
+        if !self.udp.load(Ordering::Acquire) {
             return None;
         }
-        self.gate.nat_learning_scope(connection)
+        self.gate.member_learning_scope(connection)
     }
 
     fn business_released(&self, connection: &Connection) {
@@ -396,8 +423,12 @@ impl MemberFusionAdmission for Authorization {
             iroh::TransportAddr::Ip(_) => self.ip_data_enabled(),
             iroh::TransportAddr::Custom(addr) => match addr.id() {
                 crate::tcp_transport::DATA_TRANSPORT_ID => self.resources.allows_custom(addr),
-                crate::member_transport::DATA_TRANSPORT_ID => self.member_relay.as_ref()
-                    .map_or_else(|| self.resources.allows_custom(addr), |relay| relay.permits_address(addr)),
+                crate::member_transport::DATA_TRANSPORT_ID => {
+                    self.member_relay.as_ref().map_or_else(
+                        || self.resources.allows_custom(addr),
+                        |relay| relay.permits_address(addr),
+                    )
+                }
                 id => self.allow_custom && !ResourceConfig::is_restricted_contact_carrier(id),
             },
             _ => false,
@@ -552,7 +583,10 @@ mod tests {
         let obs_domain: iroh::RelayUrl = "https://relay.example.com:3478".parse().unwrap();
 
         // Dual-stack with IPv6-only observers selects IPv6 binding directly.
-        assert_eq!(preferred_tcp_binding(&[v4, v6], &[obs_v6.clone()]), Some(v6));
+        assert_eq!(
+            preferred_tcp_binding(&[v4, v6], &[obs_v6.clone()]),
+            Some(v6)
+        );
         // Dual-stack with mixed or domain observers starts with IPv4 (and repair falls back to IPv6).
         assert_eq!(
             preferred_tcp_binding(&[v4, v6], &[obs_v4, obs_v6.clone()]),

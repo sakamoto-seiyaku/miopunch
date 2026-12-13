@@ -97,7 +97,6 @@ const HC_ACTION: i32 = 0;
 const EVENT_CAPACITY: usize = 256;
 /// Reserve a small slice of the event queue so high-rate pointer moves cannot
 /// starve key-up/button-up events or local control signals.
-const CONTROL_HEADROOM: usize = 16;
 const DEFAULT_WINDOW_WIDTH: i32 = 1280;
 const DEFAULT_WINDOW_HEIGHT: i32 = 760;
 
@@ -171,7 +170,12 @@ impl BgraFrame {
     }
 }
 
+type PointerSlot = Arc<Mutex<Option<(u64, ViewerEvent, Instant)>>>;
+
 pub(super) enum WindowSignal {
+    Pointer(PointerSlot),
+    Visibility(bool),
+    Focus(bool),
     Input {
         generation: u64,
         event: ViewerEvent,
@@ -264,6 +268,7 @@ struct PresentationSlot {
     /// media epoch resets), so hardware cursor shape persists across IDR resets.
     stream_generation: u64,
     live: bool,
+    minimized: bool,
     shown: Option<PresentedMeta>,
     paint_trace: Option<(tokio::time::Instant, Timeline<PaintPoint>)>,
     /// Host cursor updates not yet applied by the window thread (coalesced).
@@ -365,6 +370,10 @@ impl ViewerWindow {
                 result.and(Err(io::Error::other("viewer window exited before ready")))
             }
         }
+    }
+
+    pub(super) fn minimized(&self) -> bool {
+        self.shared.lock_state().minimized
     }
 
     pub fn hwnd(&self) -> isize {
@@ -493,7 +502,16 @@ impl Drop for ViewerWindow {
     fn drop(&mut self) {
         self.close();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let suspension = self._input_suspension.take();
+            let reap = move || {
+                let _ = thread.join();
+                drop(suspension);
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(reap);
+            } else {
+                reap();
+            }
         }
     }
 }
@@ -521,7 +539,7 @@ impl WindowPresentation {
     ) -> bool {
         let (accepted, became_live, hwnd) = {
             let mut slot = self.shared.lock_state();
-            if slot.generation != generation {
+            if slot.generation != generation || slot.minimized {
                 return false;
             }
             let was_live = slot.live;
@@ -550,6 +568,7 @@ impl WindowPresentation {
 }
 
 struct WindowState {
+    pointer_slot: RefCell<Option<PointerSlot>>,
     shared: Arc<Shared>,
     events: Sender<WindowSignal>,
     show_overlay: bool,
@@ -615,20 +634,29 @@ impl WindowState {
 
     fn emit_input(&self, event: ViewerEvent) {
         let is_pointer = matches!(event, ViewerEvent::Pointer { .. });
-        let reserve = CONTROL_HEADROOM.min(self.events.max_capacity() / 2);
-        if is_pointer && self.events.capacity() <= reserve {
-            // High-rate pointer moves are coalesced/dropped under pressure so
-            // they never kill the viewer window or starve key-ups/control events.
-            return;
-        }
-        let signal = WindowSignal::Input {
-            generation: self.generation.get(),
-            event,
-            created: Instant::now(),
+        let signal = if is_pointer {
+            let generation = self.generation.get();
+            let mut pending = self.pointer_slot.borrow_mut();
+            if let Some(slot) = pending.as_ref() {
+                let mut point = slot.lock().unwrap();
+                if point.as_ref().is_some_and(|(old, _, _)| *old == generation) {
+                    *point = Some((generation, event, Instant::now()));
+                    return;
+                }
+            }
+            let slot = Arc::new(Mutex::new(Some((generation, event, Instant::now()))));
+            *pending = Some(slot.clone());
+            WindowSignal::Pointer(slot)
+        } else {
+            self.pointer_slot.borrow_mut().take();
+            WindowSignal::Input {
+                generation: self.generation.get(),
+                event,
+                created: Instant::now(),
+            }
         };
         match self.events.try_send(signal) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) if is_pointer => {}
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 // Player has already stopped consuming window signals; do not
                 // surface a spurious fatal error during teardown.
@@ -643,6 +671,7 @@ impl WindowState {
     }
 
     fn emit_signal(&self, signal: WindowSignal) {
+        self.pointer_slot.borrow_mut().take();
         if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.events.try_send(signal) {
             // Control headroom should prevent saturation; only surface when the
             // player stops draining signals completely.
@@ -1378,6 +1407,7 @@ fn run_window(
     };
     let initial_hide = shared.lock_state().prefs.hide_floating_button;
     let mut state = Box::new(WindowState {
+        pointer_slot: RefCell::default(),
         shared,
         events,
         show_overlay,
@@ -1689,6 +1719,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
         }
         WM_SETFOCUS => {
             state.set_window_focus(window, true);
+            state.emit_signal(WindowSignal::Focus(true));
             return 0;
         }
         WM_STREAM_TITLE_LIVE => {
@@ -1710,6 +1741,17 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             return 0;
         }
         WM_SIZE => {
+            let minimized = unsafe { IsIconic(window) != 0 };
+            let changed = {
+                let mut slot = state.shared.lock_state();
+                std::mem::replace(&mut slot.minimized, minimized) != minimized
+            };
+            if changed {
+                if minimized {
+                    state.release(Boundary::FocusLost);
+                }
+                state.emit_signal(WindowSignal::Visibility(!minimized));
+            }
             let width = (lparam & 0xffff) as u32;
             let height = ((lparam >> 16) & 0xffff) as u32;
             if width > 0 && height > 0 {
@@ -1752,6 +1794,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             if message == WM_KILLFOCUS {
                 // Hook off and local arrow back before another window gets keys.
                 state.set_window_focus(window, false);
+                state.emit_signal(WindowSignal::Focus(false));
             }
             return 0;
         }
@@ -2646,6 +2689,7 @@ mod tests {
     fn window_input_queue_overflow_stops_window() {
         let (events, _receiver) = channel(4);
         let state = WindowState {
+            pointer_slot: RefCell::default(),
             shared: Arc::new(Shared {
                 state: Mutex::new(PresentationSlot::default()),
                 client_size: AtomicU64::new(pack_size(1280, 760)),
@@ -2694,9 +2738,10 @@ mod tests {
     }
 
     #[test]
-    fn pointer_queue_overflow_drops_without_stopping_window_and_preserves_control_headroom() {
+    fn adjacent_pointer_updates_keep_latest_and_preserve_control_headroom() {
         let (events, mut receiver) = channel(8);
         let state = WindowState {
+            pointer_slot: RefCell::default(),
             shared: Arc::new(Shared {
                 state: Mutex::new(PresentationSlot::default()),
                 client_size: AtomicU64::new(pack_size(1280, 760)),
@@ -2750,6 +2795,13 @@ mod tests {
         });
         assert!(!state.shared.stop.is_cancelled());
         assert!(state.error.borrow().is_none());
+        let WindowSignal::Pointer(slot) = receiver.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            slot.lock().unwrap().take(),
+            Some((1, ViewerEvent::Pointer { x: 310, y: 310 }, _))
+        ));
         let mut saw_select = false;
         let mut saw_wheel = false;
         while let Ok(sig) = receiver.try_recv() {
@@ -2802,6 +2854,7 @@ mod tests {
         );
         let (events, mut receiver) = channel(8);
         let state = WindowState {
+            pointer_slot: RefCell::default(),
             shared: Arc::new(Shared {
                 state: Mutex::new(PresentationSlot::default()),
                 client_size: AtomicU64::new(pack_size(1280, 760)),

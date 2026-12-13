@@ -37,7 +37,11 @@ const MAX_FRAME: usize = 2048;
 const INBOUND_QUEUE_DEPTH: usize = 1024;
 const OUTBOUND_QUEUE_DEPTH: usize = 512;
 const IO_BUFFER_CAPACITY: usize = 64 * 1024;
-const MAX_WRITE_BUF_RETAIN_CAPACITY: usize = 128 * 1024;
+const READ_SLAB_BYTES: usize = 8 * 1024;
+// In addition to one exact-size frame per queue slot, bound pinned backing
+// stores to 1 MiB per endpoint (charge a whole slab even for a shared slice).
+const PINNED_SLAB_LIMIT: usize = 1024 * 1024 / READ_SLAB_BYTES;
+const OUTBOUND_BYTES: usize = OUTBOUND_QUEUE_DEPTH * (MAX_FRAME + 2);
 const MAX_WRITE_BATCH_FRAMES: usize = 64;
 const MAX_GSO_SEGMENTS: usize = MAX_WRITE_BATCH_FRAMES;
 const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,11 +62,12 @@ fn reject_excluded_address(addr: SocketAddr) -> io::Result<()> {
 
 async fn write_checked_batch(
     writer: &tokio::net::tcp::OwnedWriteHalf,
-    mut remaining: &[u8],
+    mut remaining: &[io::IoSlice<'_>],
     check_path: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     use n0_watcher::Watcher;
     let mut exclusions = watch_virtual_network_exclusion_epoch();
+    let mut offset = 0;
     while !remaining.is_empty() {
         check_path()?;
         tokio::select! {
@@ -71,9 +76,30 @@ async fn write_checked_batch(
             ready = writer.writable() => ready?,
         }
         check_path()?;
-        match writer.try_write(&remaining[..remaining.len().min(16 * 1024)]) {
+        // Preserve the exclusion fence at each 16 KiB boundary, including
+        // short writes that stop inside a two-byte frame length.
+        let mut slices = [io::IoSlice::new(&[]); MAX_WRITE_BATCH_FRAMES];
+        let mut budget = 16 * 1024;
+        let mut count = 0;
+        for (i, part) in remaining.iter().enumerate() {
+            let bytes = &part[if i == 0 { offset } else { 0 }..];
+            let len = budget.min(bytes.len());
+            slices[count] = io::IoSlice::new(&bytes[..len]);
+            count += 1;
+            budget -= len;
+            if budget == 0 {
+                break;
+            }
+        }
+        match writer.try_write_vectored(&slices[..count]) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => remaining = &remaining[n..],
+            Ok(n) => {
+                offset += n;
+                while !remaining.is_empty() && offset >= remaining[0].len() {
+                    offset -= remaining[0].len();
+                    remaining = &remaining[1..];
+                }
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => return Err(err),
         }
@@ -543,17 +569,25 @@ struct Packet {
     source: SocketAddr,
     local: SocketAddr,
     bytes: Bytes,
+    _slab: Option<tokio::sync::OwnedSemaphorePermit>,
     traffic: Arc<Traffic>,
 }
 
 impl Packet {
-    fn new(source: SocketAddr, local: SocketAddr, bytes: Bytes, traffic: Arc<Traffic>) -> Self {
+    fn new(
+        source: SocketAddr,
+        local: SocketAddr,
+        bytes: Bytes,
+        slab: Option<tokio::sync::OwnedSemaphorePermit>,
+        traffic: Arc<Traffic>,
+    ) -> Self {
         let current = traffic.inbound_outstanding.fetch_add(1, Ordering::Relaxed) + 1;
         traffic.inbound_peak.fetch_max(current, Ordering::Relaxed);
         Self {
             source,
             local,
             bytes,
+            _slab: slab,
             traffic,
         }
     }
@@ -569,6 +603,8 @@ impl Drop for Packet {
 
 #[derive(Debug)]
 struct Channel {
+    credit: Arc<ByteCredit>,
+    readiness: tokio::sync::watch::Sender<()>,
     sender: mpsc::Sender<QueuedPacket>,
     pending_queue: Option<mpsc::Receiver<QueuedPacket>>,
     active: bool,
@@ -595,6 +631,7 @@ impl Channel {
         self.handshakes
             .retain(|handshake| handshake.strong_count() != 0);
         self.handshakes.push(Arc::downgrade(handshake));
+        self.readiness.send_replace(());
     }
 
     fn is_associated(&self) -> bool {
@@ -639,6 +676,10 @@ pub(crate) struct TcpCircuitLease {
 }
 
 impl TcpCircuitLease {
+    pub(crate) fn handshake_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.channel.lock().unwrap().readiness.subscribe()
+    }
+
     pub(crate) fn handshake_ready(&self) -> bool {
         let channel = self.channel.lock().unwrap();
         !channel.sender.is_closed()
@@ -768,6 +809,8 @@ fn channel(
     let (cancel, _) = tokio::sync::watch::channel(false);
     let (dial_cancel, _) = tokio::sync::watch::channel(false);
     Arc::new(Mutex::new(Channel {
+        credit: Arc::default(),
+        readiness: tokio::sync::watch::channel(()).0,
         sender,
         pending_queue: Some(queue),
         active: false,
@@ -792,66 +835,71 @@ struct OutboundCircuit {
     _dial_guard: DialInFlightGuard,
 }
 
+#[derive(Debug, Default)]
+struct ByteCredit {
+    used: std::sync::atomic::AtomicUsize,
+    ready: futures_util::task::AtomicWaker,
+}
+
+impl ByteCredit {
+    // All reservations for this binding are serialized by Channel. Only
+    // releases race with this check; register before the second load.
+    fn reserve(&self, len: usize, cx: &Context<'_>) -> bool {
+        if self.used.load(Ordering::Acquire) > OUTBOUND_BYTES - len {
+            self.ready.register(cx.waker());
+            if self.used.load(Ordering::Acquire) > OUTBOUND_BYTES - len {
+                return false;
+            }
+        }
+        self.used.fetch_add(len, Ordering::Relaxed);
+        true
+    }
+}
+
 #[derive(Debug)]
 struct QueuedPacket {
-    payload: Bytes,
-    segment_size: Option<usize>,
+    framed: Bytes,
+    frames: u64,
+    credit: Arc<ByteCredit>,
     traffic: Arc<Traffic>,
 }
 
 impl QueuedPacket {
-    fn new(datagram: &[u8], segment_size: Option<usize>, traffic: Arc<Traffic>) -> Self {
-        let payload = Bytes::copy_from_slice(datagram);
+    fn try_new(
+        transmit: &Transmit<'_>,
+        credit: &Arc<ByteCredit>,
+        traffic: &Arc<Traffic>,
+        cx: &Context<'_>,
+    ) -> Option<Self> {
+        let data = transmit.contents;
+        let stride = transmit.segment_size.unwrap_or(data.len());
+        let frames = data.len().div_ceil(stride);
+        let len = data.len() + 2 * frames;
+        if !credit.reserve(len, cx) {
+            return None;
+        }
+        let mut framed = BytesMut::with_capacity(len);
+        for segment in data.chunks(stride) {
+            framed.put_u16(segment.len() as u16);
+            framed.extend_from_slice(segment);
+        }
         let current = traffic.outbound_outstanding.fetch_add(1, Ordering::Relaxed) + 1;
         traffic.outbound_peak.fetch_max(current, Ordering::Relaxed);
-        Self {
-            payload,
-            segment_size,
-            traffic,
-        }
-    }
-
-    fn frame_count(&self) -> u64 {
-        match self.segment_size {
-            Some(stride) => self.payload.len().div_ceil(stride) as u64,
-            None => 1,
-        }
-    }
-
-    fn encoded_len(&self) -> usize {
-        match self.segment_size {
-            Some(stride) => {
-                let segments = self.payload.len().div_ceil(stride);
-                segments * 2 + self.payload.len()
-            }
-            None => 2 + self.payload.len(),
-        }
-    }
-
-    fn write_frames(&self, out: &mut BytesMut) -> (u64, u64) {
-        match self.segment_size {
-            Some(stride) => {
-                let mut frames = 0u64;
-                let mut bytes = 0u64;
-                for segment in self.payload.chunks(stride) {
-                    out.put_u16(segment.len() as u16);
-                    out.extend_from_slice(segment);
-                    frames += 1;
-                    bytes += segment.len() as u64;
-                }
-                (frames, bytes)
-            }
-            None => {
-                out.put_u16(self.payload.len() as u16);
-                out.extend_from_slice(&self.payload);
-                (1, self.payload.len() as u64)
-            }
-        }
+        Some(Self {
+            framed: framed.freeze(),
+            frames: frames as u64,
+            credit: credit.clone(),
+            traffic: traffic.clone(),
+        })
     }
 }
 
 impl Drop for QueuedPacket {
     fn drop(&mut self) {
+        self.credit
+            .used
+            .fetch_sub(self.framed.len(), Ordering::Release);
+        self.credit.ready.wake();
         self.traffic
             .outbound_outstanding
             .fetch_sub(1, Ordering::Relaxed);
@@ -865,6 +913,7 @@ struct Shared {
     channels: Mutex<HashMap<SocketAddr, Arc<Mutex<Channel>>>>,
     pending_paths: Mutex<PendingPaths>,
     incoming: tokio::sync::mpsc::Sender<Packet>,
+    pinned_slabs: Arc<tokio::sync::Semaphore>,
     inbound_limit: Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     traffic: Arc<Traffic>,
@@ -1230,6 +1279,20 @@ fn bind_listener(address: SocketAddr, reuse_local_port: bool) -> io::Result<TcpL
 }
 
 impl CustomTransport for TcpTransport {
+    fn bind_with_network_monitor(
+        &self,
+        config: &iroh::endpoint::PortmapperConfig,
+        policy: &iroh::endpoint::RelayResourcePolicy,
+        monitor: &Monitor,
+    ) -> io::Result<Box<dyn CustomEndpoint>> {
+        let mut transport = self.clone();
+        if matches!(transport.address_source, TcpAddressSource::System) {
+            transport.address_source =
+                TcpAddressSource::Endpoint(monitor.interface_state(), monitor.network_activity());
+        }
+        transport.bind_with_portmapper_config(config, policy)
+    }
+
     fn bind_with_portmapper_config(
         &self,
         config: &iroh::endpoint::PortmapperConfig,
@@ -1289,6 +1352,7 @@ impl CustomTransport for TcpTransport {
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming,
+            pinned_slabs: Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
             inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
             shutdown,
             traffic: self.traffic.clone(),
@@ -1388,6 +1452,7 @@ impl CustomTransport for TcpTransport {
 #[derive(Debug, Clone)]
 enum TcpAddressSource {
     System,
+    Endpoint(Direct<State>, Direct<u64>),
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     Unmonitored(Watchable<State>),
 }
@@ -1396,9 +1461,13 @@ impl TcpAddressSource {
     // CustomTransport::bind is synchronous. netwatch has already used the
     // interfaces to rank this list; reclassifying the IPs loses tunnel scope.
     fn at_bind(&self, locals: &[SocketAddr]) -> TcpAddressSnapshot {
+        use n0_watcher::Watcher;
         let ordered_ips = if locals.iter().any(|local| local.ip().is_unspecified()) {
             match self {
                 Self::System => netwatch::ip::LocalAddresses::new().regular,
+                Self::Endpoint(state, _) => {
+                    return TcpAddressSnapshot::from_interfaces(state.clone().get());
+                }
                 #[cfg(any(test, feature = "miocube-test-hooks"))]
                 Self::Unmonitored(state) => state.get().local_addresses.regular,
             }
@@ -1413,6 +1482,7 @@ impl TcpAddressSource {
 
     async fn monitor(&self) -> io::Result<Monitor> {
         match self {
+            Self::Endpoint(..) => unreachable!("endpoint already owns the monitor"),
             Self::System => Monitor::new().await.map_err(io::Error::other),
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             Self::Unmonitored(_) => Err(io::Error::other("injected TCP monitor failure")),
@@ -1421,7 +1491,7 @@ impl TcpAddressSource {
 
     async fn read_interfaces(&self) -> State {
         match self {
-            Self::System => State::new().await,
+            Self::System | Self::Endpoint(..) => State::new().await,
             #[cfg(any(test, feature = "miocube-test-hooks"))]
             Self::Unmonitored(state) => state.get(),
         }
@@ -1440,15 +1510,18 @@ impl TcpAddressSource {
         let addresses = Watchable::new(initial.candidates(&shared.locals, None));
         let announced = addresses.clone();
         let task = tokio::spawn(async move {
-            let mut monitored = match self.monitor().await {
-                Ok(monitor) => {
-                    let updates = monitor.interface_state().or(monitor.network_activity());
-                    Some((monitor, updates))
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "TCP interface monitor unavailable");
-                    None
-                }
+            let mut monitored = match &self {
+                Self::Endpoint(state, activity) => Some((None, state.clone().or(activity.clone()))),
+                _ => match self.monitor().await {
+                    Ok(monitor) => {
+                        let updates = monitor.interface_state().or(monitor.network_activity());
+                        Some((Some(monitor), updates))
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "TCP interface monitor unavailable");
+                        None
+                    }
+                },
             };
             let mut external = mapping
                 .as_ref()
@@ -1492,18 +1565,25 @@ impl TcpAddressSource {
                     _ = shutdown.changed() => break,
                     change = exclusions.updated() => if change.is_err() { break },
                     _ = shared.network_changed.notified() => {
-                        if let Some((monitor, _)) = &monitored
+                        if let Some((Some(monitor), _)) = &monitored
                             && monitor.network_change().await.is_err()
                         {
                             monitored = None;
                         }
                     }
-                    _ = async {
+                    live = async {
                         match &mut monitored {
-                            Some((_, updates)) => { let _ = updates.updated().await; }
+                            Some((_, updates)) => updates.updated().await.is_ok(),
                             None => std::future::pending().await,
                         }
-                    } => {}
+                    } => {
+                        if !live {
+                            monitored = None;
+                        }
+                        if let Some(mapping) = &mapping {
+                            mapping.client.network_changed();
+                        }
+                    }
                     _ = async {
                         match &mut external {
                             Some(watch) => { let _ = watch.changed().await; }
@@ -1624,6 +1704,10 @@ impl TcpAddressSnapshot {
 }
 
 impl CustomEndpoint for TcpEndpoint {
+    fn max_transmit_segments(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(10).unwrap()
+    }
+
     fn shutdown_handler(&self) -> Option<Arc<dyn CustomEndpointShutdown>> {
         Some(Arc::new(TcpCleanup {
             shared: self.shared.clone(),
@@ -1796,11 +1880,11 @@ impl CustomSender for TcpSender {
                 "TCP carrier closed",
             ))),
             Poll::Ready(Ok(())) => {
-                let packet = QueuedPacket::new(
-                    transmit.contents,
-                    transmit.segment_size,
-                    self.0.traffic.clone(),
-                );
+                let Some(packet) =
+                    QueuedPacket::try_new(transmit, &channel.credit, &self.0.traffic, cx)
+                else {
+                    return Poll::Pending;
+                };
                 Pin::new(&mut channel.sender)
                     .start_send(packet)
                     .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TCP carrier closed"))?;
@@ -2028,12 +2112,15 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
     peer: SocketAddr,
     local: SocketAddr,
     incoming: &tokio::sync::mpsc::Sender<Packet>,
+    pinned_slabs: &Arc<tokio::sync::Semaphore>,
     traffic: &Arc<Traffic>,
     partial_frame_timeout: Duration,
     unassociated_timeout: Option<Duration>,
     mut is_associated: impl FnMut() -> bool,
 ) -> io::Result<()> {
-    let mut read_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+    // A reader reuses the residual tail. Dense reads share one bounded
+    // slab; a sparse arrival never owns that slab in the inbound queue.
+    let mut read_buf = BytesMut::with_capacity(READ_SLAB_BYTES);
     let mut unassociated_deadline =
         unassociated_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     loop {
@@ -2062,14 +2149,25 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                 break;
             }
             read_buf.advance(2);
-            let bytes = read_buf.split_to(len).freeze();
+            let slab = if read_buf.len() >= READ_SLAB_BYTES / 2 {
+                pinned_slabs.clone().try_acquire_owned().ok()
+            } else {
+                None
+            };
+            let bytes = if slab.is_some() {
+                read_buf.split_to(len).freeze()
+            } else {
+                let bytes = Bytes::copy_from_slice(&read_buf[..len]);
+                read_buf.advance(len);
+                bytes
+            };
             traffic.received_packets.fetch_add(1, Ordering::Relaxed);
             traffic
                 .received_bytes
                 .fetch_add(len as u64, Ordering::Relaxed);
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                incoming.send(Packet::new(peer, local, bytes, traffic.clone())),
+                incoming.send(Packet::new(peer, local, bytes, slab, traffic.clone())),
             )
             .await
             {
@@ -2096,8 +2194,8 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
         }
         if read_buf.is_empty() {
             read_buf.clear();
-            if read_buf.capacity() < IO_BUFFER_CAPACITY {
-                read_buf.reserve(IO_BUFFER_CAPACITY);
+            if read_buf.capacity() < 2 && !read_buf.try_reclaim(READ_SLAB_BYTES) {
+                read_buf = BytesMut::with_capacity(READ_SLAB_BYTES);
             }
             if let Some(deadline) = unassociated_deadline {
                 match tokio::time::timeout_at(deadline, reader.read_buf(&mut read_buf)).await {
@@ -2127,8 +2225,15 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
         } else {
-            if read_buf.capacity() - read_buf.len() < 2 + MAX_FRAME {
-                read_buf.reserve(2 + MAX_FRAME);
+            let required = if read_buf.len() < 2 {
+                2
+            } else {
+                2 + usize::from(u16::from_be_bytes([read_buf[0], read_buf[1]]))
+            };
+            if read_buf.capacity() < required && !read_buf.try_reclaim(required - read_buf.len()) {
+                let mut next = BytesMut::with_capacity(READ_SLAB_BYTES);
+                next.extend_from_slice(&read_buf);
+                read_buf = next;
             }
             let partial_deadline = tokio::time::Instant::now() + partial_frame_timeout;
             let (deadline, waiting_association) = match unassociated_deadline {
@@ -2279,6 +2384,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                 io::Error::new(io::ErrorKind::AlreadyExists, "TCP circuit already active")
             })?;
             channel.active = true;
+            channel.readiness.send_replace(());
             channel.inbound_preface = is_inbound.then_some(remote);
             channel.local_addr = Some(socket_local);
             if !is_inbound || socket_peer == peer {
@@ -2303,7 +2409,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         };
         let mut exclusions = watch_virtual_network_exclusion_epoch();
         let mut writer_task = tokio::spawn(async move {
-            let mut write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
+            let mut batch = Vec::with_capacity(MAX_WRITE_BATCH_FRAMES);
             let mut deferred: Option<QueuedPacket> = None;
             loop {
                 if *writer_cancel.borrow() || *writer_shutdown.borrow() {
@@ -2337,25 +2443,25 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                         }
                     }
                 };
-                write_buf.clear();
-                let (mut batch_frames, mut batch_bytes) = first.write_frames(&mut write_buf);
-                while batch_frames < MAX_WRITE_BATCH_FRAMES as u64
-                    && write_buf.len() < IO_BUFFER_CAPACITY
-                {
-                    match queue.try_recv() {
-                        Ok(packet) => {
-                            if batch_frames + packet.frame_count() > MAX_WRITE_BATCH_FRAMES as u64
-                                || write_buf.len() + packet.encoded_len() > IO_BUFFER_CAPACITY
-                            {
-                                deferred = Some(packet);
-                                break;
-                            }
-                            let (frames, bytes) = packet.write_frames(&mut write_buf);
-                            batch_frames += frames;
-                            batch_bytes += bytes;
-                        }
-                        Err(_) => break,
+                let mut batch_frames = first.frames;
+                let mut encoded = first.framed.len();
+                batch.push(first);
+                while batch_frames < MAX_WRITE_BATCH_FRAMES as u64 && encoded < IO_BUFFER_CAPACITY {
+                    let Ok(packet) = queue.try_recv() else { break };
+                    if batch_frames + packet.frames > MAX_WRITE_BATCH_FRAMES as u64
+                        || encoded + packet.framed.len() > IO_BUFFER_CAPACITY
+                    {
+                        deferred = Some(packet);
+                        break;
                     }
+                    batch_frames += packet.frames;
+                    encoded += packet.framed.len();
+                    batch.push(packet);
+                }
+                let batch_bytes = encoded as u64 - 2 * batch_frames;
+                let mut slices = [io::IoSlice::new(&[]); MAX_WRITE_BATCH_FRAMES];
+                for (slot, packet) in slices.iter_mut().zip(&batch) {
+                    *slot = io::IoSlice::new(&packet.framed);
                 }
                 tokio::time::timeout(Duration::from_secs(5), async {
                     tokio::select! {
@@ -2363,13 +2469,10 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                         _ = wait_flag(&mut writer_cancel) => Err(io::Error::other("TCP circuit canceled")),
                         _ = wait_flag(&mut writer_shutdown) => Err(io::ErrorKind::BrokenPipe.into()),
                         _ = &mut writer_stop_rx => Err(io::ErrorKind::BrokenPipe.into()),
-                        result = write_checked_batch(&writer, &write_buf, check_path) => result,
+                        result = write_checked_batch(&writer, &slices[..batch.len()], check_path) => result,
                     }
                 }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
-                write_buf.clear();
-                if write_buf.capacity() > MAX_WRITE_BUF_RETAIN_CAPACITY {
-                    write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
-                }
+                batch.clear();
                 traffic
                     .sent_packets
                     .fetch_add(batch_frames, Ordering::Relaxed);
@@ -2383,6 +2486,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             peer,
             local,
             &shared.incoming,
+            &shared.pinned_slabs,
             &shared.traffic,
             PARTIAL_FRAME_TIMEOUT,
             unassociated_timeout,
@@ -2563,7 +2667,8 @@ mod tests {
         let (_, writer) = client.into_split();
         let logical = SocketAddr::from(([192, 0, 2, 194], 4433));
         let batch = vec![0x75; 4 * 1024 * 1024];
-        let pending = write_checked_batch(&writer, &batch, || reject_excluded_address(logical));
+        let slices = [io::IoSlice::new(&batch)];
+        let pending = write_checked_batch(&writer, &slices, || reject_excluded_address(logical));
         tokio::pin!(pending);
         let mut prefix = [0; 1];
         tokio::select! {
@@ -2728,8 +2833,9 @@ mod tests {
             let (stream, source) = listener.accept().await.unwrap();
             assert_eq!(source, transport.bound_socket_addr().unwrap());
             tokio::time::timeout(Duration::from_secs(1), async {
+                let mut ready = lease.handshake_changes();
                 while !lease.handshake_ready() {
-                    tokio::task::yield_now().await;
+                    ready.changed().await.unwrap();
                 }
             })
             .await
@@ -3111,6 +3217,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gso_holds_byte_credit_through_the_last_write() {
+        let waker = futures_util::task::noop_waker();
+        let cx = Context::from_waker(&waker);
+        let credit = Arc::new(ByteCredit::default());
+        let traffic = Arc::new(Traffic::default());
+        let payload = vec![0x42; MAX_FRAME * 10];
+        let transmit = Transmit::new(&payload, Some(MAX_FRAME));
+        let mut queued = Vec::new();
+        while let Some(packet) = QueuedPacket::try_new(&transmit, &credit, &traffic, &cx) {
+            queued.push(packet);
+        }
+        assert_eq!(queued.len(), OUTBOUND_QUEUE_DEPTH / 10);
+        queued.pop();
+        assert!(QueuedPacket::try_new(&transmit, &credit, &traffic, &cx).is_some());
+        drop(queued);
+        assert_eq!(credit.used.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn paused_consumer_cannot_pin_unbudgeted_read_slabs() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let slabs = Arc::new(tokio::sync::Semaphore::new(1));
+        for count in [1, 5] {
+            let frame = [&1200u16.to_be_bytes()[..], &[0x23; 1200]].concat();
+            let input = frame.repeat(count);
+            read_framed_packets(
+                &mut input.as_slice(),
+                local,
+                local,
+                &tx,
+                &slabs,
+                &Arc::new(Traffic::default()),
+                PARTIAL_FRAME_TIMEOUT,
+                None,
+                || true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(slabs.available_permits(), usize::from(count == 1));
+            for _ in 0..count {
+                assert_eq!(&rx.try_recv().unwrap().bytes[..], &frame[2..]);
+            }
+            assert_eq!(slabs.available_permits(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn read_framed_packets_survives_idle_beyond_partial_timeout_and_rejects_stalled_half_frame()
      {
@@ -3126,6 +3280,7 @@ mod tests {
                 peer,
                 local,
                 &incoming_tx,
+                &Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
                 &traffic,
                 partial_timeout,
                 None,
@@ -3279,7 +3434,8 @@ mod tests {
         .expect_err("GSO payload exceeding MAX_GSO_SEGMENTS must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // Exactly MAX_GSO_SEGMENTS segments of MAX_FRAME exercises write_buf shrink after write.
+        assert_eq!(client_ep.max_transmit_segments().get(), 10);
+        // Keep accepting legacy bounded batches even above our advertised limit.
         let max_payload = vec![0xA5u8; MAX_GSO_SEGMENTS * MAX_FRAME];
         let max_gso = Transmit::new(&max_payload, Some(MAX_FRAME));
         std::future::poll_fn(|cx| client_sender.poll_send(cx, &server_custom, None, &max_gso))
@@ -3334,6 +3490,7 @@ mod tests {
                 peer,
                 local,
                 &incoming_tx,
+                &Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
                 &traffic,
                 partial_timeout,
                 Some(unassoc_timeout),
@@ -3359,6 +3516,7 @@ mod tests {
                 peer,
                 local,
                 &incoming_tx,
+                &Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
                 &traffic,
                 partial_timeout,
                 Some(unassoc_timeout),
@@ -3401,6 +3559,7 @@ mod tests {
                 peer,
                 local,
                 &incoming_tx,
+                &Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
                 &traffic,
                 partial_timeout,
                 Some(unassoc_timeout),
@@ -3523,6 +3682,7 @@ mod tests {
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming,
+            pinned_slabs: Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
             inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
             shutdown,
             traffic: Arc::new(Traffic::default()),
@@ -3815,6 +3975,7 @@ mod tests {
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming: incoming_tx,
+            pinned_slabs: Arc::new(tokio::sync::Semaphore::new(PINNED_SLAB_LIMIT)),
             inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
             shutdown: shutdown_tx,
             traffic: Arc::new(Traffic::default()),

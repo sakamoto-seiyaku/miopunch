@@ -41,7 +41,7 @@ struct RequestSlot {
 }
 #[derive(Default)]
 struct State {
-    access: Option<ServiceAccess>,
+    access: Option<Arc<ServiceAccess>>,
     origins: BTreeSet<String>,
     client: Option<reqwest::Client>,
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -189,6 +189,9 @@ impl NativeWeb {
                         .is_none_or(|target| state.origins.contains(target)))
     }
     pub fn enforce_access(&self, access: &ServiceAccess) {
+        self.enforce_shared_access(Arc::new(access.clone()));
+    }
+    pub(crate) fn enforce_shared_access(&self, access: Arc<ServiceAccess>) {
         self.gate.update_service_policy(
             web::WEB_ALPN,
             access.guest_pairs_for(Service::Web),
@@ -196,14 +199,14 @@ impl NativeWeb {
         );
         let mut state = self.state.lock().unwrap();
         for flow in state.flows.values() {
-            if !Self::permitted(&state, access, flow) {
+            if !Self::permitted(&state, &access, flow) {
                 flow.cancel.cancel();
                 if let Some(connection) = &flow.connection {
                     connection.abort(1, b"Web authorization ended");
                 }
             }
         }
-        state.access = Some(access.clone());
+        state.access = Some(access);
     }
     fn claim(
         self: &Arc<Self>,
@@ -576,16 +579,16 @@ impl NativeClient {
         }
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
+        let access = services.access_shared(&node)?;
         if !access.member(access.local) {
             return Err("only members provide Web".into());
         }
         if let Some(change) = access.declaration_change(Service::Web, true, true) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
-        let updated_access = services.access(&node).await?;
+        let updated_access = services.access_shared(&node)?;
         client_runtime.web.install_provider_config(config)?;
-        client_runtime.web.enforce_access(&updated_access);
+        client_runtime.web.enforce_shared_access(updated_access);
         Ok(client_runtime.web.status())
     }
     pub async fn disable_web(&self) -> Result<Value, ClientError> {
@@ -600,7 +603,7 @@ impl NativeClient {
         client_runtime.web.wait_provider_flows_stopped().await;
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
+        let access = services.access_shared(&node)?;
         if let Some(change) = access.declaration_change(Service::Web, true, false) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
@@ -634,11 +637,9 @@ impl NativeClient {
         client_runtime.require_ready()?;
         origin(&request.url)?;
         let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
-        let access = {
-            let node = client_runtime.node.lock().await;
-            client_runtime.services.lock().await.access(&node).await?
-        };
-        client_runtime.web.enforce_access(&access);
+        let node = client_runtime.node.lock().await;
+        let access = client_runtime.services.lock().await.access_shared(&node)?;
+        client_runtime.web.enforce_shared_access(access);
         client_runtime.web.claim(peer, false)
     }
     /// Start a bounded HTTP operation without blocking the host control loop.

@@ -153,10 +153,24 @@ fn seal_with_params(
             &mut plaintext,
         )
         .map_err(|_| invalid())?;
+    // Only ciphertext can be reallocated here. The JSON writer already
+    // left room for the tag; direct callers may supply a tightly sized Vec.
+    plaintext
+        .try_reserve_exact(TAG_LEN)
+        .map_err(io::Error::other)?;
     plaintext.extend_from_slice(&tag);
-    let ciphertext = URL_SAFE_NO_PAD.encode(&*plaintext);
-    envelope.ciphertext = &ciphertext;
-    Ok(serde_json::to_string(&envelope)?)
+    let mut json = serde_json::to_string(&envelope)?;
+    // ciphertext is the final field. URL-safe base64 needs no JSON escaping.
+    if !json.ends_with(r#""ciphertext":""}"#) {
+        return Err(invalid());
+    }
+    json.try_reserve_exact(base64::encoded_len(plaintext.len(), false).ok_or_else(invalid)?)
+        .map_err(io::Error::other)?;
+    json.truncate(json.len() - 2);
+    URL_SAFE_NO_PAD.encode_string(&*plaintext, &mut json);
+    drop(plaintext);
+    json.push_str("\"}");
+    Ok(json)
 }
 
 fn open_with_params(
@@ -251,11 +265,12 @@ impl Write for PlaintextWriter {
         if needed > self.limit {
             return Err(invalid());
         }
-        if needed > self.bytes.capacity() {
+        if needed > self.bytes.capacity().saturating_sub(TAG_LEN) {
             // Reserve in a fresh buffer so realloc never frees live plaintext.
             let capacity = needed.max(self.bytes.capacity().saturating_mul(2).min(self.limit));
             let mut next = Zeroizing::new(Vec::new());
-            next.try_reserve_exact(capacity).map_err(io::Error::other)?;
+            next.try_reserve_exact(capacity.checked_add(TAG_LEN).ok_or_else(invalid)?)
+                .map_err(io::Error::other)?;
             next.extend_from_slice(&self.bytes);
             self.bytes = next;
         }
@@ -322,6 +337,11 @@ mod tests {
         let second = sealed();
         let a: Envelope<'_> = serde_json::from_str(&first).unwrap();
         let b: Envelope<'_> = serde_json::from_str(&second).unwrap();
+        assert_eq!(serde_json::to_string(&a).unwrap(), first);
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(a.ciphertext).unwrap().len(),
+            PAYLOAD.len() + TAG_LEN
+        );
         assert_ne!(a.salt, b.salt);
         assert_ne!(a.nonce, b.nonce);
         assert_eq!(&*opened(PURPOSE, PASSPHRASE, &first).unwrap(), PAYLOAD);

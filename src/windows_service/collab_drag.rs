@@ -40,7 +40,7 @@ use crate::{
     native_desktop_input::{
         Capture, CaptureQueue, CompanionDragSelection, DesktopDragHost, DragStreamAdapter,
         DropCallbacks, FileDragSource, FocusStop, IncomingDrag, NativeDesktopInput, PrepareDrop,
-        SaveDrop, StreamDrop,
+        SELECTION_METADATA_LIMIT, SaveDrop, StreamDrop, drag_metadata_budget, drag_root_minimum,
     },
     native_file_transfer::{
         DragEntry, DragSelection, DragSource, DropDestinationStorage, InteractiveDragSource,
@@ -61,13 +61,10 @@ use crate::{
 
 pub const FILE_DRAG_UNAVAILABLE_ERROR: &str =
     "target user session unavailable for file drag-and-drop";
-pub const SERVICE_DRAG_FILE_IO_UNAVAILABLE: &str =
-    "Session 0 service refuses direct file drag I/O; file transfer must run in the User Companion process";
+pub const SERVICE_DRAG_FILE_IO_UNAVAILABLE: &str = "Session 0 service refuses direct file drag I/O; file transfer must run in the User Companion process";
 const DRAG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAG_SAVE_RPC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-// Same serialized DragSelection budget as native_desktop_input::write_entry.
-// The shared descriptor validator has no file-count cap.
-const SELECTION_METADATA_LIMIT: usize = 1024 * 1024;
+// This limits active selections, not the number of roots in one gesture.
 const MAX_ACTIVE_DRAG_SESSIONS: usize = 64;
 
 const DRAG_STREAM_KIND: &str = "file_drag_stream_v1";
@@ -179,12 +176,12 @@ impl DragSource for RemoteDragSource {
             .await
             .map_err(|_| FileError::SourceFailed)?;
             let mut entries = Vec::new();
-            while let Some(packet) = drag_chunk(&mut reader).await? {
-                if packet.offset_or_seq != entries.len() as u64 {
+            while let Some((offset, body)) = drag_chunk(&mut reader).await? {
+                if offset != entries.len() as u64 {
                     return Err(FileError::InvalidFile);
                 }
                 let batch: Vec<DragEntry> =
-                    serde_json::from_slice(&packet.payload).map_err(|_| FileError::InvalidFile)?;
+                    serde_json::from_slice(body.payload()).map_err(|_| FileError::InvalidFile)?;
                 if batch.is_empty() || (entries.len() + batch.len()) as u64 > count {
                     return Err(FileError::InvalidFile);
                 }
@@ -198,10 +195,12 @@ impl DragSource for RemoteDragSource {
     }
 }
 
+type DragBody = miocube_types::host_ipc::frame::BinaryPayload<zeroize::Zeroizing<Vec<u8>>>;
+
 async fn drag_chunk(
     stream: &mut IncomingCollabStream,
-) -> Result<Option<super::collab_bridge::CollabChunkPacket>, FileError> {
-    tokio::time::timeout(DRAG_RPC_TIMEOUT, stream.next_chunk())
+) -> Result<Option<(u64, DragBody)>, FileError> {
+    tokio::time::timeout(DRAG_RPC_TIMEOUT, stream.next_owned_chunk())
         .await
         .map_err(|_| FileError::SourceFailed)?
         .map_err(|_| FileError::SourceFailed)
@@ -210,7 +209,7 @@ async fn drag_chunk(
 struct DragReadCursor {
     offset: u64,
     stream: IncomingCollabStream,
-    buffered: VecDeque<u8>,
+    buffered: Option<DragBody>,
 }
 
 struct RemoteDragFile {
@@ -262,25 +261,35 @@ impl FileSource for RemoteDragFile {
                     DragReadCursor {
                         offset,
                         stream: reader,
-                        buffered: VecDeque::new(),
+                        buffered: None,
                     }
                 }
             };
             let mut result = Vec::with_capacity(length);
             while result.len() < length {
-                if cursor.buffered.is_empty() {
-                    let chunk = drag_chunk(&mut cursor.stream)
-                        .await?
-                        .filter(|packet| {
-                            packet.offset_or_seq == cursor.offset
-                                && !packet.payload.is_empty()
-                                && packet.payload.len() as u64 <= self.size - cursor.offset
-                        })
-                        .ok_or(FileError::SourceFailed)?;
-                    cursor.buffered = chunk.payload.into();
+                let mut body = match cursor.buffered.take() {
+                    Some(body) => body,
+                    None => {
+                        let (start, body) = drag_chunk(&mut cursor.stream)
+                            .await?
+                            .ok_or(FileError::SourceFailed)?;
+                        if start != cursor.offset
+                            || body.payload().is_empty()
+                            || body.payload().len() as u64 > self.size - cursor.offset
+                        {
+                            return Err(FileError::SourceFailed);
+                        }
+                        body
+                    }
+                };
+                // FileSource requires a Vec. Copy directly into its final
+                // allocation and retain any suffix in the original wiping frame.
+                let take = body.payload().len().min(length - result.len());
+                result.extend_from_slice(&body.payload()[..take]);
+                if take < body.payload().len() {
+                    body.advance(take).map_err(|_| FileError::SourceFailed)?;
+                    cursor.buffered = Some(body);
                 }
-                let take = cursor.buffered.len().min(length - result.len());
-                result.extend(cursor.buffered.drain(..take));
                 cursor.offset += take as u64;
             }
             if cursor.offset == self.size {
@@ -333,11 +342,11 @@ impl DropDestinationStorage for RemoteDropStorage {
                 .map_err(|_| FileError::SaveFailed)?;
             // The pipe reader can receive binary data ahead of the control
             // dispatcher. Wait until the companion has registered the stream.
-            let ready = tokio::time::timeout(DRAG_RPC_TIMEOUT, reply.next_chunk())
+            let ready = tokio::time::timeout(DRAG_RPC_TIMEOUT, reply.next_owned_chunk())
                 .await
                 .map_err(|_| FileError::SaveFailed)?
                 .map_err(|_| FileError::SaveFailed)?;
-            if !ready.is_some_and(|packet| packet.offset_or_seq == 0 && packet.payload.is_empty()) {
+            if !ready.is_some_and(|(offset, body)| offset == 0 && body.payload().is_empty()) {
                 return Err(FileError::SaveFailed);
             }
             Ok(Box::new(RemoteDropSink {
@@ -410,13 +419,13 @@ impl FileSink for RemoteDropSink {
                 .map_err(|_| FileError::SaveFailed)?;
             let receipt = self
                 .reply
-                .next_chunk()
+                .next_owned_chunk()
                 .await
                 .map_err(|_| FileError::SaveFailed)?
-                .filter(|packet| packet.offset_or_seq == 1)
+                .filter(|(offset, _)| *offset == 1)
                 .ok_or(FileError::SaveFailed)?;
             let path = PathBuf::from(
-                String::from_utf8(receipt.payload).map_err(|_| FileError::SaveFailed)?,
+                std::str::from_utf8(receipt.1.payload()).map_err(|_| FileError::SaveFailed)?,
             );
             let name = path
                 .file_name()
@@ -426,7 +435,7 @@ impl FileSink for RemoteDropSink {
                 .to_owned();
             if self
                 .reply
-                .next_chunk()
+                .next_owned_chunk()
                 .await
                 .map_err(|_| FileError::SaveFailed)?
                 .is_some()
@@ -1154,7 +1163,10 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
                 return;
             }
             state.attached_bridge_id = None;
-            let desktop_input = state.desktop_input.as_ref().and_then(std::sync::Weak::upgrade);
+            let desktop_input = state
+                .desktop_input
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
             let outgoing: Vec<CancellationToken> = state
                 .outgoing_drags
                 .drain()
@@ -1318,8 +1330,8 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
                         Err("unknown or already ended drop_id".to_string())
                     }
                 };
-                let _ =
-                    conn.send_control_reliable(CollabControl::DragDropClaimReply { req_id, result });
+                let _ = conn
+                    .send_control_reliable(CollabControl::DragDropClaimReply { req_id, result });
                 true
             }
             CollabControl::DragDropSave {
@@ -1619,8 +1631,14 @@ pub(crate) struct CompanionDragRunner {
     backend: Arc<dyn CompanionDragBackend>,
     drops: Arc<Mutex<CompanionDrops>>,
     next_selection_id: AtomicU64,
-    selections: Mutex<HashMap<u64, Vec<Arc<InteractiveDragSource>>>>,
+    selections: Mutex<HashMap<u64, PinnedSelection>>,
+    selection_slots: Arc<Semaphore>,
     source_slots: Arc<Semaphore>,
+}
+
+struct PinnedSelection {
+    files: Vec<Arc<InteractiveDragSource>>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl CompanionDragRunner {
@@ -1631,6 +1649,7 @@ impl CompanionDragRunner {
             drops: Arc::new(Mutex::new(CompanionDrops::default())),
             next_selection_id: AtomicU64::new(1),
             selections: Mutex::default(),
+            selection_slots: Arc::new(Semaphore::new(MAX_ACTIVE_DRAG_SESSIONS)),
             source_slots: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
         })
     }
@@ -1678,9 +1697,16 @@ impl CompanionDragRunner {
         if paths.is_empty() {
             return Err(FileError::InvalidFile.into());
         }
+        let slot = self
+            .selection_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FileError::Busy)?;
         let cancel_open = self.conn.cancel_token().child_token();
         let _cancel_on_drop = cancel_open.clone().drop_guard();
         let open = tokio::task::spawn_blocking(move || {
+            InteractiveDragSource::preflight(&paths, SELECTION_METADATA_LIMIT)?;
+            let mut remaining = drag_metadata_budget(&paths)?;
             let mut items = Vec::with_capacity(paths.len());
             let mut files = Vec::with_capacity(paths.len());
             let mut remaining_preview = 4096;
@@ -1691,6 +1717,13 @@ impl CompanionDragRunner {
                     return Err(FileError::Cancelled.into());
                 }
                 let (mut descriptor, source) = InteractiveDragSource::select(&path, &cancel_open)?;
+                let preview = descriptor.preview.take();
+                let required = serde_json::to_vec(&descriptor)?.len();
+                let reserved = drag_root_minimum(&descriptor.name);
+                remaining = remaining
+                    .checked_sub(required.saturating_sub(reserved))
+                    .ok_or("drag selection metadata too large")?;
+                descriptor.preview = preview;
                 if let Some(preview) = &descriptor.preview {
                     if preview.len() > remaining_preview {
                         descriptor.preview = None;
@@ -1701,7 +1734,10 @@ impl CompanionDragRunner {
                 files.push(Arc::new(source));
                 items.push(descriptor);
             }
-            Ok::<_, ClientError>((DragSelection { items }, files))
+            Ok::<_, ClientError>((
+                DragSelection { items },
+                PinnedSelection { files, _slot: slot },
+            ))
         });
         let (mut descriptor, files) = tokio::select! {
             biased;
@@ -1723,8 +1759,8 @@ impl CompanionDragRunner {
         let id = self.next_selection_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut selections = self.selections.lock().unwrap();
-            if selections.len() >= MAX_ACTIVE_DRAG_SESSIONS {
-                return Err(FileError::Busy.into());
+            if self.selection_slots.is_closed() || live.is_cancelled() || !self.conn.is_open() {
+                return Err(FileError::Cancelled.into());
             }
             selections.insert(id, files);
         }
@@ -1964,6 +2000,7 @@ impl CompanionDragRunner {
             .lock()
             .unwrap()
             .get(&id)?
+            .files
             .get(index)
             .cloned()
     }
@@ -2201,7 +2238,10 @@ impl CompanionDragRunner {
                     {
                         let drops = save_drops.upgrade().ok_or("file drop cancelled")?;
                         let mut drops = drops.lock().unwrap();
-                        let entry = drops.active.get_mut(&drop_id).ok_or("file drop cancelled")?;
+                        let entry = drops
+                            .active
+                            .get_mut(&drop_id)
+                            .ok_or("file drop cancelled")?;
                         entry.destination = Some(directory.clone());
                     }
                     let reply = save_conn
@@ -2308,6 +2348,7 @@ impl CompanionDragRunner {
             std::mem::take(&mut drops.active)
         };
         self.backend.clear_drag_edge();
+        self.selection_slots.close();
         self.selections.lock().unwrap().clear();
         for entry in entries.into_values() {
             entry.cancel();
@@ -2385,14 +2426,14 @@ async fn verify_drop_body(
     let mut body_hash = Sha256::new();
     let mut tree_hash = Sha256::new();
     let invalid = || FileError::InvalidFile.to_string();
-    while let Some(packet) = reader
-        .next_chunk()
+    while let Some((position, body)) = reader
+        .next_owned_chunk()
         .await
         .map_err(|error| error.to_string())?
     {
-        if packet.offset_or_seq == DROP_RECORD {
+        if position == DROP_RECORD {
             let count = offer.tree_entries.ok_or_else(invalid)?;
-            match serde_json::from_slice::<DropRecord>(&packet.payload).map_err(|_| invalid())? {
+            match serde_json::from_slice::<DropRecord>(body.payload()).map_err(|_| invalid())? {
                 DropRecord::Entry { entry } => {
                     if current.is_some()
                         || entry.id != next_entry
@@ -2434,21 +2475,21 @@ async fn verify_drop_body(
                 }
             }
         } else {
-            let length = packet.payload.len() as u64;
+            let length = body.payload().len() as u64;
             let limit = match current.as_ref().map(|entry| &entry.kind) {
                 Some(TreeKind::File { size, .. }) => *size,
                 None if offer.tree_entries.is_none() => offer.size,
                 _ => return Err(invalid()),
             };
             if length == 0
-                || packet.offset_or_seq != offset
+                || position != offset
                 || length > limit - offset
                 || length > offer.size - received
             {
                 return Err(invalid());
             }
-            body_hash.update(&packet.payload);
-            sink.write(offset, packet.payload)
+            body_hash.update(body.payload());
+            sink.write(offset, body.payload().to_vec())
                 .await
                 .map_err(|error| error.to_string())?;
             offset += length;
@@ -2629,6 +2670,25 @@ mod tests {
             std::fs::create_dir(&destination).unwrap();
 
             let live = CancellationToken::new();
+            let slots = runner
+                .selection_slots
+                .clone()
+                .try_acquire_many_owned(MAX_ACTIVE_DRAG_SESSIONS as u32)
+                .unwrap();
+            let rejected = runner
+                .emit_stream_selection(
+                    Point::default(),
+                    Point::new(1, 0),
+                    vec![workspace.path().join("missing")],
+                    live.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                rejected.downcast_ref::<FileError>(),
+                Some(FileError::Busy)
+            ));
+            drop(slots);
             let id = runner
                 .emit_stream_selection(
                     Point::new(1, 2),
@@ -2663,6 +2723,19 @@ mod tests {
             assert_eq!(
                 original,
                 data[position as usize..position as usize + COLLAB_CHUNK_MAX_PAYLOAD]
+            );
+            let split = position + COLLAB_CHUNK_MAX_PAYLOAD as u64;
+            let start = split as usize;
+            assert_eq!(
+                reader.read_at(split, 7).await.unwrap(),
+                data[start..start + 7]
+            );
+            assert_eq!(
+                reader
+                    .read_at(split + 7, COLLAB_CHUNK_MAX_PAYLOAD)
+                    .await
+                    .unwrap(),
+                data[start + 7..start + 7 + COLLAB_CHUNK_MAX_PAYLOAD]
             );
 
             let offer = FileOffer {
@@ -2785,6 +2858,10 @@ mod tests {
             while runner.selections.lock().unwrap().contains_key(&id) {
                 tokio::task::yield_now().await;
             }
+            assert_eq!(
+                runner.selection_slots.available_permits(),
+                MAX_ACTIVE_DRAG_SESSIONS
+            );
         })
         .await
         .unwrap();

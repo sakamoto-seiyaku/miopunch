@@ -726,7 +726,7 @@ async fn open_target(
     if !switched {
         check_activation(&path)?;
     }
-    let mut node = if switched || path.try_exists()? {
+    let node = if switched || path.try_exists()? {
         NativeNetwork::open_migration_context(&path).await?
     } else {
         NativeNetwork::join_migration(&path, material, &source.node_key).await?

@@ -326,6 +326,65 @@ fn embedded_flow(raw: &[u8]) -> Option<EmbeddedFlow> {
     })
 }
 
+/// A strict parse tied to the exact immutable input, including its validated
+/// transport checksum. Never substitute bytes from a different packet.
+pub struct ValidatedPacket<'a> {
+    raw: &'a [u8],
+    parsed: ParsedPacket,
+}
+
+impl<'a> ValidatedPacket<'a> {
+    pub fn parse(raw: &'a [u8], max_len: usize) -> Result<Self, PacketDropReason> {
+        Ok(Self {
+            raw,
+            parsed: parse_unicast_l3_packet_with_max_len(raw, max_len)?,
+        })
+    }
+
+    pub fn parsed(&self) -> &ParsedPacket {
+        &self.parsed
+    }
+
+    pub fn transport(&self) -> &'a [u8] {
+        &self.raw[self.parsed.header_len..]
+    }
+
+    /// Return the authorized socket destination and decremented hop limit.
+    /// Use the original ports and borrowed TCP/UDP bytes for socket I/O only;
+    /// their checksums still belong to the incoming family. ICMP needs the
+    /// full translation path, including any quoted packet.
+    pub fn socket_target(
+        &self,
+        pool: &VirtualNetworkPool,
+        site: u32,
+    ) -> Result<(Ipv4Addr, u8), PacketDropReason> {
+        use PacketDropReason::*;
+        if self.parsed.proto == VnProto::Icmp {
+            return Err(Protocol);
+        }
+        let dst = match self.parsed.dst {
+            IpAddr::V4(dst) => dst,
+            IpAddr::V6(alias) => {
+                let (decoded, dst) = decode_via6(pool, alias).ok_or(Translation)?;
+                if self.parsed.header_len != 40 || site == 0 || decoded != site {
+                    return Err(Translation);
+                }
+                if !unicast(dst.into()) {
+                    return Err(NonUnicast);
+                }
+                dst
+            }
+        };
+        if self.raw.len() > usize::from(VN_MTU) {
+            return Err(PacketTooBig { mtu: VN_MTU });
+        }
+        if self.parsed.ttl_or_hop_limit <= 1 {
+            return Err(HopLimit);
+        }
+        Ok((dst, self.parsed.ttl_or_hop_limit - 1))
+    }
+}
+
 pub fn parse_unicast_l3_packet(raw: &[u8]) -> Result<ParsedPacket, PacketDropReason> {
     parse_unicast_l3_packet_with_max_len(raw, VN_MTU.into())
 }
@@ -409,18 +468,21 @@ pub fn parse_unicast_l3_packet_with_max_len(
     Ok(packet)
 }
 
-// All callers supply bounded IP payloads (or public checksum input). Fold
-// incrementally so the accumulator does not depend on input size.
-fn checksum_sum(mut sum: u32, bytes: &[u8]) -> u32 {
-    let mut words = bytes.chunks_exact(2);
-    for word in &mut words {
-        sum += u32::from(be16(word));
-        sum = (sum & 0xffff) + (sum >> 16);
+// An even block boundary keeps an odd final byte in the high octet.
+// A full block adds at most 32768 * 65535 before folding.
+fn checksum_sum(sum: u32, bytes: &[u8]) -> u32 {
+    let mut wide = u64::from(sum);
+    for block in bytes.chunks(65536) {
+        let mut words = block.chunks_exact(2);
+        for word in &mut words {
+            wide += u64::from(be16(word));
+        }
+        if let Some(&last) = words.remainder().first() {
+            wide += u64::from(last) << 8;
+        }
+        wide = (wide & 0xffff) + (wide >> 16);
     }
-    if let Some(&last) = words.remainder().first() {
-        sum += u32::from(last) << 8;
-    }
-    sum
+    wide as u32
 }
 
 fn finish_checksum(mut sum: u32) -> u16 {
@@ -613,6 +675,77 @@ fn ipv6_header(
     header
 }
 
+/// Encode locally generated TCP/UDP directly in the final family. The
+/// transport header includes TCP options but not the borrowed flight bytes.
+pub fn build_transport_reply(
+    src: IpAddr,
+    dst: IpAddr,
+    proto: VnProto,
+    header: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, PacketDropReason> {
+    use PacketDropReason::*;
+    if !unicast(src) || !unicast(dst) {
+        return Err(NonUnicast);
+    }
+    match proto {
+        VnProto::Tcp if header.len() >= 20 && usize::from(header[12] >> 4) * 4 == header.len() => {}
+        VnProto::Udp if header.len() == 8 => {}
+        VnProto::Icmp => return Err(Protocol),
+        _ => return Err(Header),
+    }
+    let ip_len = if src.is_ipv4() { 20 } else { 40 };
+    let len = header.len() + payload.len();
+    if ip_len + len > usize::from(VN_MTU) {
+        return Err(TooLarge);
+    }
+    let mut raw = Vec::with_capacity(ip_len + len);
+    match (src, dst) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            raw.extend_from_slice(&ipv4_header(a, b, proto, 64, 0, (ip_len + len) as u16))
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            raw.extend_from_slice(&ipv6_header(a, b, proto, 64, 0, len as u16))
+        }
+        _ => return Err(Translation),
+    }
+    raw.extend_from_slice(header);
+    raw.extend_from_slice(payload);
+    if proto == VnProto::Udp {
+        raw[ip_len + 4..ip_len + 6].copy_from_slice(&(len as u16).to_be_bytes());
+    }
+    set_transport_checksum(&mut raw[ip_len..], proto, src, dst);
+    Ok(raw)
+}
+
+// For validated TCP/UDP only the pseudo-header changes. IPv4 UDP zero
+// carries no checksum, so an IPv6 conversion must compute it from scratch.
+fn append_translated(
+    raw: &mut Vec<u8>,
+    packet: &ParsedPacket,
+    segment: &[u8],
+    src: IpAddr,
+    dst: IpAddr,
+) {
+    let start = raw.len();
+    raw.extend_from_slice(segment);
+    let offset = checksum_offset(packet.proto);
+    let old = be16(&segment[offset..]);
+    if packet.proto == VnProto::Udp && old == 0 {
+        set_transport_checksum(&mut raw[start..], packet.proto, src, dst);
+        return;
+    }
+    let before = pseudo_checksum(packet.src, packet.dst, packet.proto, segment.len());
+    let after = pseudo_checksum(src, dst, packet.proto, segment.len());
+    let sum = u32::from(!old) + u32::from(before) + u32::from(!after);
+    put_checksum(
+        &mut raw[start..],
+        offset,
+        finish_checksum(sum),
+        packet.proto,
+    );
+}
+
 /// Translate only after the caller has authorized the original site/target.
 /// IP options and extension headers are not carried across address families.
 pub fn translate_via6_to_ipv4(
@@ -635,16 +768,33 @@ pub fn translate_via6_to_ipv4(
     if raw_v6.len() > usize::from(VN_MTU) {
         return Err(PacketTooBig { mtu: VN_MTU });
     }
-    let mut payload = raw_v6[40..].to_vec();
-    if packet.proto == VnProto::Icmp {
-        match (payload[0], payload[1]) {
-            (128, 0) => payload[0] = 8,
-            (129, 0) => payload[0] = 0,
-            (2, 0) => translate_v6_ptb(&mut payload, packet.src, dst_v6, translated_src_v4, dst)?,
-            _ => return Err(Translation),
-        }
-    }
     let tos = (raw_v6[0] << 4) | (raw_v6[1] >> 4);
+    if packet.proto != VnProto::Icmp {
+        let mut raw = Vec::with_capacity(raw_v6.len() - 20);
+        raw.extend_from_slice(&ipv4_header(
+            translated_src_v4,
+            dst,
+            packet.proto,
+            packet.ttl_or_hop_limit,
+            tos,
+            (raw_v6.len() - 20) as u16,
+        ));
+        append_translated(
+            &mut raw,
+            &packet,
+            &raw_v6[40..],
+            translated_src_v4.into(),
+            dst.into(),
+        );
+        return Ok((site, raw));
+    }
+    let mut payload = raw_v6[40..].to_vec();
+    match (payload[0], payload[1]) {
+        (128, 0) => payload[0] = 8,
+        (129, 0) => payload[0] = 0,
+        (2, 0) => translate_v6_ptb(&mut payload, packet.src, dst_v6, translated_src_v4, dst)?,
+        _ => return Err(Translation),
+    }
     let mut raw = ipv4_header(
         translated_src_v4,
         dst,
@@ -684,14 +834,34 @@ pub fn translate_ipv4_to_via6(
         return Err(NonUnicast);
     }
     let src_v6 = encode_via6(pool, site_id, src);
-    let mut payload = raw_v4[20..].to_vec();
-    if packet.proto == VnProto::Icmp {
-        match (payload[0], payload[1]) {
-            (8, 0) => payload[0] = 128,
-            (0, 0) => payload[0] = 129,
-            (3 | 11, _) => translate_v4_error(&mut payload, pool, site_id, dst, dst_v6)?,
-            _ => return Err(Translation),
+    if packet.proto != VnProto::Icmp {
+        if raw_v4.len() + 20 > usize::from(VN_MTU) {
+            return Err(PacketTooBig { mtu: VN_MTU - 20 });
         }
+        let mut raw = Vec::with_capacity(raw_v4.len() + 20);
+        raw.extend_from_slice(&ipv6_header(
+            src_v6,
+            dst_v6,
+            packet.proto,
+            packet.ttl_or_hop_limit,
+            raw_v4[1],
+            (raw_v4.len() - 20) as u16,
+        ));
+        append_translated(
+            &mut raw,
+            &packet,
+            &raw_v4[20..],
+            src_v6.into(),
+            dst_v6.into(),
+        );
+        return Ok(raw);
+    }
+    let mut payload = raw_v4[20..].to_vec();
+    match (payload[0], payload[1]) {
+        (8, 0) => payload[0] = 128,
+        (0, 0) => payload[0] = 129,
+        (3 | 11, _) => translate_v4_error(&mut payload, pool, site_id, dst, dst_v6)?,
+        _ => return Err(Translation),
     }
     if 40 + payload.len() > usize::from(VN_MTU) {
         return Err(PacketTooBig { mtu: VN_MTU - 20 });
@@ -944,6 +1114,63 @@ mod tests {
         set_transport_checksum(&mut data, proto, src.into(), dst.into());
         raw.extend(data);
         raw
+    }
+
+    #[test]
+    fn block_checksums_match_word_folding_across_odd_boundaries_and_carries() {
+        for len in [0, 1, 2, 19, 1221, 65535, 65536, 65537, 262145] {
+            for fill in [0xff, 0x55] {
+                let mut bytes = vec![fill; len];
+                if len > 2 {
+                    bytes[1] = 0x7b;
+                }
+                let mut sum = 0u32;
+                for pair in bytes.chunks(2) {
+                    sum += (u32::from(pair[0]) << 8) + u32::from(pair.get(1).copied().unwrap_or(0));
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                assert_eq!(ipv4_header_checksum(&bytes), finish_checksum(sum));
+            }
+        }
+    }
+
+    #[test]
+    fn socket_view_and_direct_replies_use_original_transport_and_final_family() {
+        let pool = pool();
+        let initiator = addresses_v6().0;
+        let alias = encode_via6(&pool, 79, DEST_V4);
+        for proto in [VnProto::Tcp, VnProto::Udp] {
+            let bytes = segment(proto, IpVersion::V6, false);
+            let len = if proto == VnProto::Tcp { 20 } else { 8 };
+            let raw = packet_v6(initiator, alias, proto, bytes.clone());
+            let packet = ValidatedPacket::parse(&raw, 1280).unwrap();
+            assert_eq!(packet.transport().as_ptr(), raw[40..].as_ptr());
+            assert_eq!(packet.socket_target(&pool, 79), Ok((DEST_V4, 41)));
+            assert_eq!(
+                packet.socket_target(&pool, 80),
+                Err(PacketDropReason::Translation)
+            );
+            for (src, dst) in [
+                (IpAddr::V6(alias), IpAddr::V6(initiator)),
+                (DEST_V4.into(), SOURCE_V4.into()),
+            ] {
+                let reply =
+                    build_transport_reply(src, dst, proto, &bytes[..len], &bytes[len..]).unwrap();
+                let parsed = ValidatedPacket::parse(&reply, 1280).unwrap();
+                assert_eq!(parsed.parsed().src, src);
+                assert_eq!(&parsed.transport()[len..], &bytes[len..]);
+            }
+        }
+        let mut udp = packet_v4(
+            DEST_V4,
+            SOURCE_V4,
+            VnProto::Udp,
+            segment(VnProto::Udp, IpVersion::V4, false),
+        );
+        udp[26..28].fill(0);
+        let converted = translate_ipv4_to_via6(&udp, &pool, 79, initiator).unwrap();
+        assert_ne!(be16(&converted[46..]), 0);
+        assert!(parse_unicast_l3_packet(&converted).is_ok());
     }
 
     #[test]

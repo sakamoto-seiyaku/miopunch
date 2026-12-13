@@ -20,6 +20,27 @@ use crate::endpoint::nat_plan::MAX_OBSERVATIONS;
 // A concurrency window, not a cap on the number of eligible stations.
 const MAX_RELAYS: usize = 5;
 
+const SAMPLE_TARGET: usize = 2;
+const HEDGE_DELAY: Duration = Duration::from_millis(100);
+
+fn sample_stream<S: futures_util::Stream + Unpin>(
+    mut stream: S,
+    incremental: bool,
+    success: impl Fn(&S::Item) -> bool,
+) -> impl futures_util::Stream<Item = S::Item> + Unpin {
+    let mut successes = 0;
+    stream::poll_fn(move |cx| {
+        if incremental && successes >= SAMPLE_TARGET {
+            return std::task::Poll::Ready(None);
+        }
+        let item = std::task::ready!(stream.poll_next_unpin(cx));
+        if item.as_ref().is_some_and(&success) {
+            successes += 1;
+        }
+        std::task::Poll::Ready(item)
+    })
+}
+
 fn station_budget(stations: usize) -> Duration {
     let waves = stations.min(MAX_OBSERVATIONS).div_ceil(MAX_RELAYS).max(1);
     QAD_PROBE_TIMEOUT / waves as u32
@@ -113,15 +134,23 @@ pub(super) async fn run(
         v4: ObservationDestinations::new(MAX_OBSERVATIONS),
         v6: ObservationDestinations::new(MAX_OBSERVATIONS),
     };
+    let incremental = conns.incremental_sample;
+    let hedge_at = Instant::now() + HEDGE_DELAY;
     let queue = |family, needed| {
         let stations = if needed { relays.as_slice() } else { &[] };
-        stream::iter(stations.iter().cloned())
-            .map(move |relay| async move {
+        let probes = stream::iter(stations.iter().cloned().enumerate())
+            .map(move |(index, relay)| async move {
+                if incremental && index >= SAMPLE_TARGET {
+                    time::sleep_until(hedge_at).await;
+                }
                 let operation = round.probe(relay, family);
                 let result = periodic_qad_probe(round.deadline, budget, operation).await;
                 (family, result)
             })
-            .buffer_unordered(MAX_RELAYS)
+            .buffer_unordered(MAX_RELAYS);
+        sample_stream(probes, incremental, |(_, result)| {
+            matches!(result, Some(Ok(_)))
+        })
     };
 
     let mut pending = stream::select(
@@ -190,6 +219,17 @@ mod tests {
 
     use super::*;
     use crate::net_report::{Client, Options, QuicConfig, test_utils};
+
+    #[tokio::test]
+    async fn incremental_sampling_refills_failures_and_stops_at_two_successes() {
+        let input = [false, true, false, true, true];
+        for incremental in [true, false] {
+            let reports = sample_stream(stream::iter(input), incremental, |ok| *ok)
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(reports, &input[..if incremental { 4 } else { 5 }]);
+        }
+    }
 
     #[test]
     fn station_budget_tracks_waves_up_to_the_destination_limit() {

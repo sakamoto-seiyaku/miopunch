@@ -148,20 +148,22 @@ pub(crate) async fn write_input(
     message: &TerminalInput,
 ) -> io::Result<()> {
     message.validate()?;
-    let bytes = match message {
-        TerminalInput::Bytes { data } => [vec![1], data.clone()].concat(),
-        TerminalInput::Resize { columns, rows } => [
-            vec![2],
-            columns.to_be_bytes().to_vec(),
-            rows.to_be_bytes().to_vec(),
-        ]
-        .concat(),
-        TerminalInput::Detach => vec![3],
-    };
-    writer.write_chunk(&bytes).await
+    match message {
+        TerminalInput::Bytes { data } => writer.write_tagged(1, data).await,
+        TerminalInput::Resize { columns, rows } => {
+            let [a, b] = columns.to_be_bytes();
+            let [c, d] = rows.to_be_bytes();
+            writer.write_tagged(2, &[a, b, c, d]).await
+        }
+        TerminalInput::Detach => writer.write_chunk(&[3]).await,
+    }
 }
 pub async fn read_input(reader: &mut crate::data_stream::DataReader) -> io::Result<TerminalInput> {
-    let bytes = reader.read_chunk().await?;
+    let mut bytes = reader.read_chunk().await?;
+    if bytes.first() == Some(&1) && bytes.len() <= MAX_BYTES + 1 {
+        bytes.remove(0);
+        return Ok(TerminalInput::Bytes { data: bytes });
+    }
     input_record(&bytes)
 }
 pub fn input_record(bytes: &[u8]) -> io::Result<TerminalInput> {
@@ -184,24 +186,23 @@ pub async fn write_output(
     message: &TerminalOutput,
 ) -> io::Result<()> {
     message.validate()?;
-    let bytes = match message {
-        TerminalOutput::Bytes { data } => [vec![1], data.clone()].concat(),
-        TerminalOutput::Detached => vec![3],
-    };
-    writer.write_chunk(&bytes).await
+    match message {
+        TerminalOutput::Bytes { data } => writer.write_tagged(1, data).await,
+        TerminalOutput::Detached => writer.write_chunk(&[3]).await,
+    }
 }
-pub(crate) async fn read_output(
+pub async fn read_output(
     reader: &mut crate::data_stream::DataReader,
 ) -> io::Result<TerminalOutput> {
-    let bytes = reader.read_chunk().await?;
-    let message = match bytes.split_first() {
-        Some((1, data)) if data.len() <= MAX_BYTES => TerminalOutput::Bytes {
-            data: data.to_vec(),
-        },
-        Some((3, [])) => TerminalOutput::Detached,
-        _ => return Err(invalid("invalid terminal output")),
-    };
-    Ok(message)
+    let mut bytes = reader.read_chunk().await?;
+    match bytes.as_slice() {
+        [1, ..] if bytes.len() <= MAX_BYTES + 1 => {
+            bytes.remove(0);
+            Ok(TerminalOutput::Bytes { data: bytes })
+        }
+        [3] => Ok(TerminalOutput::Detached),
+        _ => Err(invalid("invalid terminal output")),
+    }
 }
 
 /// A replacement changes the paired streams, never the workspace or terminal size.
@@ -295,13 +296,7 @@ impl AttachmentTarget {
                 .carry_or_reopen(stream, &transport, |at| async move {
                     let carrier = reconnect(at, sent.clone()).await?;
                     let (next, stream, request) = self
-                        .confirm(
-                            business,
-                            carrier,
-                            Some(at),
-                            reconnect,
-                            attachment_handshake,
-                        )
+                        .confirm(business, carrier, Some(at), reconnect, attachment_handshake)
                         .await?;
                     *sent = request;
                     Ok((next, stream, ()))
@@ -466,6 +461,28 @@ mod tests {
     use tokio::sync::{Mutex, mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
 
+    #[tokio::test]
+    async fn tagged_binary_roundtrip_keeps_one_frame() {
+        let (stream, mut rx, mut tx) = DataStream::local(MAX_BYTES + 5);
+        let (mut writer, mut reader) = stream.split();
+        let data = vec![0xff; MAX_BYTES];
+        write_output(&mut writer, &TerminalOutput::Bytes { data: data.clone() })
+            .await
+            .unwrap();
+        let mut frame = vec![0; MAX_BYTES + 5];
+        rx.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame[..4], &((MAX_BYTES + 1) as u32).to_be_bytes());
+        assert_eq!(frame[4], 1);
+        tx.write_all(&frame).await.unwrap();
+        assert!(
+            matches!(read_output(&mut reader).await.unwrap(), TerminalOutput::Bytes { data: got } if got == data)
+        );
+        tx.write_all(&frame).await.unwrap();
+        assert!(
+            matches!(read_input(&mut reader).await.unwrap(), TerminalInput::Bytes { data: got } if got == data)
+        );
+    }
+
     fn channel_for_open() -> (BusinessChannel, ChannelRequest) {
         use crate::business_channel::{ChannelClass, ChannelContext};
         use crate::forwarding::ChannelOrigin;
@@ -494,7 +511,12 @@ mod tests {
                 None,
                 &mut |at, previous: ChannelRequest| {
                     resumes.push((at, previous.generation));
-                    ready(previous.next_attempt().map(|next| (next.generation, (), next)).map_err(Into::into))
+                    ready(
+                        previous
+                            .next_attempt()
+                            .map(|next| (next.generation, (), next))
+                            .map_err(Into::into),
+                    )
                 },
                 |(), wire, deadline| {
                     let TerminalRequest::AttachChannel {

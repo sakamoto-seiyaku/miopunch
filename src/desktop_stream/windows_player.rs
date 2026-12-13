@@ -228,6 +228,8 @@ const MAX_DECODE_TIMINGS: usize = 64;
 /// a recovery keyframe (prevents unbounded growth during GPU hangs while
 /// allowing smooth 120 FPS -> 60 Hz VSync catch-up without stalling `receive`).
 const MAX_DECODE_QUEUE_FRAMES: usize = 64;
+const MAX_DECODE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DECODE_AGE: Duration = Duration::from_millis(150);
 
 /// Imperative viewer commands dispatched out-of-band from host UI (e.g. NSH panel).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,7 +269,9 @@ pub trait WindowsVideoPresenter: Send + 'static {
     fn open_decoder(&self, codec: Codec) -> io::Result<Self::Decoder>;
     fn resize(&mut self, width: u32, height: u32) -> io::Result<()>;
     fn set_expected_size(&mut self, width: u32, height: u32) -> io::Result<()>;
-    fn present_last(&mut self, vsync: bool) -> io::Result<()>;
+    fn retire_candidate(&mut self);
+    fn present_candidate(&mut self, vsync: bool) -> io::Result<Option<u64>>;
+    fn repaint(&mut self, vsync: bool) -> io::Result<()>;
     fn clear(&mut self, vsync: bool) -> io::Result<()>;
     fn recover(&mut self, width: u32, height: u32) -> io::Result<()>;
 }
@@ -275,6 +279,12 @@ pub trait WindowsVideoPresenter: Send + 'static {
 /// Zero-copy hardware decoder that outputs D3D11 texture-array NV12 frames directly
 /// into the shared `WindowsVideoPresenter` without CPU readback.
 pub trait WindowsZeroCopyDecoder<P: ?Sized> {
+    /// Return true only if all references and pending presentation identities
+    /// from the old generation have been invalidated.
+    fn flush_epoch(&mut self, _presenter: &mut P) -> io::Result<bool> {
+        Ok(false)
+    }
+
     fn hardware_session(&self) -> &HardwareSessionInfo;
     fn decode_and_present(
         &mut self,
@@ -282,17 +292,12 @@ pub trait WindowsZeroCopyDecoder<P: ?Sized> {
         frame: Frame,
         vsync: bool,
     ) -> io::Result<Vec<PresentedPicture>>;
-    /// Decode `frame` on the GPU and update the presenter's `last_frame` without
+    /// Decode `frame` on the GPU and update the presenter's candidate without
     /// waiting on swap-chain VSync or calling `Present`. Used when newer frames
     /// are already queued (e.g., 120 FPS stream on a 60 Hz VSync display) so
     /// inter-frame references stay intact while only the latest frame is shown.
-    fn decode_only(
-        &mut self,
-        presenter: &mut P,
-        frame: Frame,
-    ) -> io::Result<Vec<PresentedPicture>> {
-        self.decode_and_present(presenter, frame, false)
-    }
+    fn decode_only(&mut self, presenter: &mut P, frame: Frame)
+    -> io::Result<Vec<PresentedPicture>>;
 }
 
 /// Watch until the user closes the window or access or hardware fails.
@@ -511,29 +516,42 @@ async fn play<P: WindowsVideoPresenter>(
         initial_prefs.audio_volume_percent,
     );
 
-    let (window, mut signals) =
-        ViewerWindow::spawn(title, status.clone(), initial_prefs, product, suspension).map_err(
-            |error| {
-                eprintln!("Windows desktop viewer could not open: {error}");
-                super::RemoteIssue(StreamIssue::Window, "could not open desktop viewer window")
-            },
-        )?;
+    let title = title.to_owned();
+    let playback = status.clone();
+    let open_presenter = Arc::new(open_presenter);
+    let open = open_presenter.clone();
+    let opening_stop = stop_viewer.clone();
+    let opening = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
+        let (window, signals) =
+            ViewerWindow::spawn(&title, playback, initial_prefs, product, suspension).map_err(
+                |error| {
+                    eprintln!("Windows desktop viewer could not open: {error}");
+                    super::RemoteIssue(StreamIssue::Window, "could not open desktop viewer window")
+                },
+            )?;
+        if opening_stop.is_cancelled() || window.closed().is_cancelled() {
+            return Ok(None);
+        }
+        let (w, h) = window.client_size();
+        let mut presenter = open(window.hwnd(), w.max(1), h.max(1))?;
+        if !opening_stop.is_cancelled() && !window.closed().is_cancelled() {
+            presenter.clear(initial_prefs.vsync)?;
+            Ok(Some((window, signals, presenter)))
+        } else {
+            Ok(None)
+        }
+    });
+    let opened = tokio::select! {
+        biased;
+        _ = stop_viewer.cancelled() => return Ok(()),
+        result = opening => result.map_err(io::Error::other)??,
+    };
+    let Some((window, mut signals, first_presenter)) = opened else {
+        return Ok(());
+    };
     let closed = window.closed();
     let hwnd = window.hwnd();
-    let (init_w, init_h) = window.client_size();
-    let open_presenter = Arc::new(open_presenter);
-
-    let mut presenter = match open_presenter(hwnd, init_w.max(1), init_h.max(1)) {
-        Ok(mut presenter) => {
-            let _ = presenter.clear(initial_prefs.vsync);
-            Some(presenter)
-        }
-        Err(error) => {
-            window.close();
-            let _ = window.join();
-            return Err(error.into());
-        }
-    };
+    let mut presenter = Some(first_presenter);
 
     let (mut generation, _) = window.next_generation()?;
     let mut deadline = watch_started + crate::connection_budget::DEFAULT;
@@ -616,29 +634,28 @@ async fn play<P: WindowsVideoPresenter>(
                     };
                     match signal {
                         WindowSignal::UpdatePrefs(patch) => {
-                            let Ok(snapshot) = prefs_store.apply_patch(patch) else { continue };
+                            let Ok(snapshot) = prefs_store.apply_patch_async(patch).await else { continue };
                             ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer)
                         }
                         WindowSignal::SelectDisplay(id) => {
                             let Ok(change) = ViewerPreferenceChange::select_display(
                                 &prefs_store, id, PrefsSource::Viewer,
-                            ) else { continue };
+                            ).await else { continue };
                             change
                         }
                         WindowSignal::ClientMonitor { width, height } => {
                             ViewerPreferenceChange::Monitor(width, height)
                         }
                         WindowSignal::Resized { width, height } => {
-                            resize_idle_presenter(
-                                &mut presenter,
-                                width,
-                                height,
-                                vsync_flag.load(Ordering::Acquire),
-                                ever_presented,
-                            );
+                            let mut idle = presenter.take();
+                            let vsync = vsync_flag.load(Ordering::Acquire);
+                            presenter = tokio::task::spawn_blocking(move || {
+                                resize_idle_presenter(&mut idle, width, height, vsync, ever_presented);
+                                idle
+                            }).await.map_err(io::Error::other)?;
                             continue;
                         }
-                        WindowSignal::Input { .. } | WindowSignal::SendCtrlAltDel => continue,
+                        WindowSignal::Input { .. } | WindowSignal::Focus(_) | WindowSignal::Visibility(_) | WindowSignal::Pointer(_) | WindowSignal::SendCtrlAltDel => continue,
                     }
                 }
                 cmd = async {
@@ -682,7 +699,10 @@ async fn play<P: WindowsVideoPresenter>(
             Some(p) => p,
             None => {
                 let (w, h) = window.client_size();
-                open_presenter(hwnd, w.max(1), h.max(1))?
+                let open = open_presenter.clone();
+                tokio::task::spawn_blocking(move || open(hwnd, w.max(1), h.max(1)))
+                    .await
+                    .map_err(io::Error::other)??
             }
         };
 
@@ -748,9 +768,13 @@ async fn play<P: WindowsVideoPresenter>(
             }
         }
     };
-    drop(presenter);
-    window.close();
-    let finish = window.join().map_err(|error| {
+    let finish = tokio::task::spawn_blocking(move || {
+        drop(presenter);
+        window.join()
+    })
+    .await
+    .map_err(io::Error::other)?
+    .map_err(|error| {
         eprintln!("Windows desktop viewer closed: {error}");
         Box::new(super::RemoteIssue(
             StreamIssue::Window,
@@ -787,8 +811,14 @@ enum ViewerPreferenceChange {
 }
 
 impl ViewerPreferenceChange {
-    fn select_display(store: &ViewerPrefsStore, id: u32, source: PrefsSource) -> io::Result<Self> {
-        let saved = store.update(|prefs| prefs.display_id = Some(id))?;
+    async fn select_display(
+        store: &ViewerPrefsStore,
+        id: u32,
+        source: PrefsSource,
+    ) -> io::Result<Self> {
+        let saved = store
+            .apply_patch_async(super::ViewerPrefsPatch::DisplayId(Some(id)))
+            .await?;
         Ok(Self::Saved(saved, source))
     }
 }
@@ -941,6 +971,7 @@ impl DisplayAdoptionGuard {
 }
 
 struct PendingReset {
+    rotation: Option<super::Rotation>,
     generation: u64,
     epoch: u64,
     codec: Codec,
@@ -977,6 +1008,7 @@ struct DecodeQueueState {
     pending_reset: Option<PendingReset>,
     pending_resize: Option<(u32, u32)>,
     frames: VecDeque<QueuedFrame>,
+    bytes: usize,
 }
 
 /// Non-blocking prioritized mailbox between the async `receive`/`send` tasks
@@ -1004,6 +1036,7 @@ impl DecodeMailbox {
                     pending_reset: None,
                     pending_resize: None,
                     frames: VecDeque::new(),
+                    bytes: 0,
                 }),
                 Condvar::new(),
             )),
@@ -1022,11 +1055,24 @@ impl DecodeMailbox {
             return;
         }
         state.frames.clear();
+        state.bytes = 0;
         state.awaiting_keyframe = true;
     }
 
+    #[cfg(test)]
     fn push_reset(
         &self,
+        generation: u64,
+        epoch: u64,
+        codec: Codec,
+        expected_size: (u32, u32),
+    ) -> bool {
+        self.push_reset_with_rotation(None, generation, epoch, codec, expected_size)
+    }
+
+    fn push_reset_with_rotation(
+        &self,
+        rotation: Option<super::Rotation>,
         generation: u64,
         epoch: u64,
         codec: Codec,
@@ -1041,7 +1087,9 @@ impl DecodeMailbox {
         state.codec = codec;
         state.awaiting_keyframe = true;
         state.frames.clear();
+        state.bytes = 0;
         state.pending_reset = Some(PendingReset {
+            rotation,
             generation,
             epoch,
             codec,
@@ -1079,13 +1127,22 @@ impl DecodeMailbox {
             state.awaiting_keyframe = false;
             // A fresh IDR starts a new GOP and supersedes any older queued frames.
             state.frames.clear();
-        } else if state.frames.len() >= MAX_DECODE_QUEUE_FRAMES {
+            state.bytes = 0;
+        } else if state.frames.len() >= MAX_DECODE_QUEUE_FRAMES
+            || state.bytes + frame.data.len() > MAX_DECODE_QUEUE_BYTES
+            || state
+                .frames
+                .front()
+                .is_some_and(|q| received.saturating_duration_since(q.received) >= MAX_DECODE_AGE)
+        {
             // Pathological stall: drop stale frames and ask host for a recovery IDR
             // rather than blocking `receive` or silently breaking P-frame references.
             state.frames.clear();
+            state.bytes = 0;
             state.awaiting_keyframe = true;
             return (true, true);
         }
+        state.bytes += frame.data.len();
         state.frames.push_back(QueuedFrame {
             generation,
             frame,
@@ -1100,6 +1157,7 @@ impl DecodeMailbox {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         state.frames.clear();
+        state.bytes = 0;
         cv.notify_all();
     }
 
@@ -1121,6 +1179,7 @@ impl DecodeMailbox {
                 };
             }
             if let Some(queued) = state.frames.pop_front() {
+                state.bytes -= queued.frame.data.len();
                 let catch_up_only = !state.frames.is_empty() || state.pending_reset.is_some();
                 return NextDecodeWork::Frame {
                     generation: queued.generation,
@@ -1188,7 +1247,7 @@ fn resize_idle_presenter<P: WindowsVideoPresenter>(
                 let paint_res = if ever_presented {
                     // Retain the last valid presented frame during switch/reconnect
                     // resizes rather than wiping the surface to black.
-                    p.present_last(vsync)
+                    p.repaint(vsync)
                 } else {
                     p.clear(vsync)
                 };
@@ -1246,7 +1305,29 @@ fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     Ok(decoder)
 }
 
+// Fail closed for AV1, oversized initialization data and non-IDR starts.
+// Comparing the entire prefix (including optional SEI) can conservatively
+// reopen, but never accepts changed parameter sets on a reuse path.
+fn decoder_prefix(codec: Codec, frame: &Frame) -> Option<&[u8]> {
+    if codec == Codec::Av1 || !frame.random_access {
+        return None;
+    }
+    super::wire::validate_first(codec, frame).ok()?;
+    let end = frame.data.windows(4).take(64 * 1024).position(|nal| {
+        nal[..3] == [0, 0, 1]
+            && match codec {
+                Codec::H264 => nal[3] & 31 == 5,
+                Codec::Hevc => matches!((nal[3] >> 1) & 63, 19 | 20),
+                Codec::Av1 => false,
+            }
+    })?;
+    Some(&frame.data[..end])
+}
+
 struct DecodeWorkerState {
+    rotation: Option<super::Rotation>,
+    headers: Option<Vec<u8>>,
+    check_headers: bool,
     active_codec: Codec,
     current_generation: u64,
     current_epoch: u64,
@@ -1268,6 +1349,9 @@ impl DecodeWorkerState {
         client_size: (u32, u32),
     ) -> Self {
         Self {
+            rotation: None,
+            headers: None,
+            check_headers: false,
             active_codec: codec,
             current_generation: generation,
             current_epoch: epoch,
@@ -1291,7 +1375,27 @@ impl DecodeWorkerState {
                 && height - expected_h < 64)
     }
 
+    fn flush_candidate<P: WindowsVideoPresenter>(
+        &mut self,
+        presenter: &mut P,
+        vsync: bool,
+    ) -> io::Result<Option<(u64, Instant)>> {
+        let Some((expected, started)) = self.last_catch_up.take() else {
+            return Ok(None);
+        };
+        match presenter.present_candidate(vsync)? {
+            Some(seq) if seq == expected => Ok(Some((seq, started))),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected presentation receipt",
+            )),
+            None => Ok(None),
+        }
+    }
+
     fn reset_decode_tracking(&mut self) {
+        self.headers = None;
+        self.check_headers = false;
         self.decode_timings.clear();
         self.first_input = None;
         self.first_output = true;
@@ -1346,6 +1450,7 @@ impl DecodeWorkerState {
     ) -> io::Result<()> {
         // Drop the old decoder before opening the next codec on the same shared
         // D3D11VA device so the swap chain keeps its last frame intact.
+        presenter.retire_candidate();
         decoder.take();
         let opened = presenter
             .set_expected_size(self.expected_size.0, self.expected_size.1)
@@ -1385,11 +1490,26 @@ impl DecodeWorkerState {
         mailbox: &DecodeMailbox,
         keyframes: &KeyframeRequestSlot,
     ) -> io::Result<()> {
+        let reuse = reset.rotation.is_some()
+            && self.rotation == reset.rotation
+            && reset.codec == self.active_codec
+            && self.expected_size == reset.expected_size
+            && !self.first_output
+            && self.headers.is_some()
+            && self.last_client_size == client_size;
+        let headers = self.headers.take();
+        self.rotation = reset.rotation;
         self.active_codec = reset.codec;
         self.current_generation = reset.generation;
         self.current_epoch = reset.epoch;
         self.expected_size = reset.expected_size;
         self.reset_decode_tracking();
+        if reuse {
+            presenter.retire_candidate();
+            self.headers = headers;
+            self.check_headers = true;
+            return Ok(());
+        }
         self.open_or_recover_decoder(
             presenter,
             decoder,
@@ -1451,6 +1571,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let worker_keyframes = keyframes.clone();
     let presented_any = Arc::new(AtomicBool::new(false));
     let worker_presented_any = presented_any.clone();
+    let initial_rotation = match &viewer {
+        ActiveViewer::Direct(v) => Some(v.video.rotation()),
+        ActiveViewer::Proxy(_) => None,
+    };
     let initial_expected_size = viewer.frame_size();
     let initial_generation = *generation;
 
@@ -1471,6 +1595,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 initial_expected_size,
                 initial_client_size,
             );
+            state.rotation = initial_rotation;
             let mut decoder: Option<P::Decoder> = None;
             state.open_or_recover_decoder(
                 &mut presenter,
@@ -1483,6 +1608,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 &worker_keyframes,
             )?;
 
+            let mut next_present = Instant::now() + Duration::from_millis(16);
+            let mut notified_epoch = None;
             loop {
                 let work = worker_mailbox.recv_blocking();
                 if worker_stop.is_cancelled() {
@@ -1537,7 +1664,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 return Err(err);
                             }
                             state.last_client_size = (w, h);
-                            if !has_pending_frames && let Err(err) = presenter.present_last(vsync) {
+                            if !has_pending_frames && let Err(err) = presenter.repaint(vsync) {
                                 if is_device_lost(&err) {
                                     state.recover_device(
                                         &mut presenter,
@@ -1566,6 +1693,15 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         if generation != state.current_generation {
                             continue;
                         }
+                        if received.elapsed() >= MAX_DECODE_AGE {
+                            worker_mailbox.require_keyframe(generation, true);
+                            worker_keyframes.put(state.current_epoch, KeyframeReason::DecoderError);
+                            continue;
+                        }
+                        let catch_up_only = catch_up_only && Instant::now() < next_present;
+                        if !catch_up_only {
+                            next_present = Instant::now() + Duration::from_millis(16);
+                        }
                         (frame, received, catch_up_only)
                     }
                 };
@@ -1593,6 +1729,29 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     state.last_client_size = latest_size;
                 }
 
+                if frame.random_access {
+                    let headers = decoder_prefix(state.active_codec, &frame);
+                    if std::mem::take(&mut state.check_headers) {
+                        let flushed = headers.is_some()
+                            && headers == state.headers.as_deref()
+                            && decoder.as_mut().is_some_and(|active| {
+                                active.flush_epoch(&mut presenter).unwrap_or(false)
+                            });
+                        if !flushed {
+                            state.open_or_recover_decoder(
+                                &mut presenter,
+                                &mut decoder,
+                                presentation.client_size(),
+                                product,
+                                &decode_status,
+                                &worker_stop,
+                                &worker_mailbox,
+                                &worker_keyframes,
+                            )?;
+                        }
+                    }
+                    state.headers = headers.map(<[u8]>::to_vec);
+                }
                 let sequence = frame.sequence;
                 let capture = frame.capture_us;
                 let length = frame.data.len();
@@ -1729,23 +1888,23 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             decode_started.into_std(),
                         ) {
                             worker_presented_any.store(true, Ordering::Release);
-                            let _ = presented_tx.try_send((state.current_epoch, picture.sequence));
+                            if notified_epoch != Some(state.current_epoch)
+                                && presented_tx
+                                    .try_send((state.current_epoch, picture.sequence))
+                                    .is_ok()
+                            {
+                                notified_epoch = Some(state.current_epoch);
+                            }
                         }
                     } else {
-                        // Track the newest catch-up frame sitting in `presenter->last_frame`
-                        // so flushing via `present_last` still marks the viewer live and
-                        // unlocks input routing.
                         state.last_catch_up = Some((picture.sequence, decode_started));
                     }
                 }
                 if !catch_up_only && !any_presented && state.skipped_present_in_burst {
-                    // The burst tail produced no direct output frame; flush the
-                    // last catch-up frame sitting in `presenter->last_frame`.
                     state.skipped_present_in_burst = false;
-                    let pending_catch_up = state.last_catch_up.take();
-                    match presenter.present_last(vsync) {
-                        Ok(()) => {
-                            if let Some((seq, decode_started)) = pending_catch_up
+                    match state.flush_candidate(&mut presenter, vsync) {
+                        Ok(receipt) => {
+                            if let Some((seq, decode_started)) = receipt
                                 && presentation.record_presented(
                                     state.current_generation,
                                     seq,
@@ -1754,7 +1913,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 )
                             {
                                 worker_presented_any.store(true, Ordering::Release);
-                                let _ = presented_tx.try_send((state.current_epoch, seq));
+                                if notified_epoch != Some(state.current_epoch)
+                                    && presented_tx.try_send((state.current_epoch, seq)).is_ok()
+                                {
+                                    notified_epoch = Some(state.current_epoch);
+                                }
                             }
                         }
                         Err(err) if is_device_lost(&err) => {
@@ -1777,6 +1940,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             }
             Ok(())
         })();
+        presenter.retire_candidate();
         if let (Some((sample, timeline)), Some(evidence)) = (trace, decode_evidence) {
             let logged = timeline.write(&evidence.directory.join("decoded.json"));
             let sampled = sample.write(&evidence.directory, evidence.codec);
@@ -1838,6 +2002,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             stop.clone(),
         )
     });
+    let latest_epoch = AtomicU64::new(initial_epoch);
     let receive_generation = active_generation.clone();
     let receive_mailbox = mailbox.clone();
     let receive = async {
@@ -1849,6 +2014,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(deadline) => {
+                        if window.minimized() {
+                            first_frame_deadline = None;
+                            continue;
+                        }
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "desktop video first frame timed out"));
                     }
                     event = video.next_event() => event?,
@@ -1873,14 +2042,20 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                     let next_gen = window.restart_epoch()?;
                     receive_generation.store(next_gen, Ordering::Release);
-                    if product && media_epoch > receive_epoch {
+                    if product && media_epoch > receive_epoch && !window.minimized() {
                         first_frame_deadline = Some(Instant::now() + Duration::from_secs(3));
                     }
                     receive_epoch = media_epoch;
+                    latest_epoch.store(media_epoch, Ordering::Release);
                     if product {
                         status.epoch_ready(next_codec, encoder_name);
                     }
-                    if !receive_mailbox.push_reset(
+                    let rotation = match &video {
+                        ActiveViewerVideo::Direct(v) => Some(v.rotation()),
+                        ActiveViewerVideo::Proxy(_) => None,
+                    };
+                    if !receive_mailbox.push_reset_with_rotation(
+                        rotation,
                         next_gen,
                         media_epoch,
                         next_codec,
@@ -1919,6 +2094,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 }
                 ViewerMediaEvent::Frame { media_epoch, frame } => {
                     if media_epoch != receive_epoch {
+                        continue;
+                    }
+                    if window.minimized() {
+                        first_frame_deadline = None;
                         continue;
                     }
                     let received = Instant::now();
@@ -1960,6 +2139,14 @@ async fn play_attempt<P: WindowsVideoPresenter>(
         let mut heartbeat = tokio::time::interval(Duration::from_millis(250));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut display_guard = DisplayAdoptionGuard::default();
+        let mut focused = true;
+        let mut retry_receipt = None;
+        let mut restoring = None;
+        let mut hidden = window.minimized();
+        if hidden && let ActiveViewerInput::Proxy(proxy) = &mut controls {
+            tokio::time::timeout(CONTROL_BUDGET, proxy.set_video_paused(true)).await??;
+        }
+        let presentation = window.presentation();
         loop {
             if let Some(latest) = host_displays.lock().ok().and_then(|mut slot| slot.take()) {
                 display_guard.observe(latest);
@@ -1980,7 +2167,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 Some(id) = std::future::ready(adopt_display) => {
                     let Ok(change) = ViewerPreferenceChange::select_display(
                         prefs_store, id, PrefsSource::HostTopology,
-                    ) else { continue };
+                    ).await else { continue };
                     Outgoing::Preferences(change)
                 }
                 changed = prefs_rx.changed() => {
@@ -1991,10 +2178,25 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
                     }
                 }
-                _ = heartbeat.tick() => Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()),
+                _ = heartbeat.tick() => {
+                    if let Some((epoch, sequence, retry_at)) = retry_receipt
+                        && Instant::now() >= retry_at {
+                        retry_receipt = None;
+                        if focused && !window.minimized() && epoch == latest_epoch.load(Ordering::Acquire)
+                            && !matches!(&controls, ActiveViewerInput::Direct(v) if v.input_stamp().is_some()) {
+                            Outgoing::Event(ViewerEvent::Presented { media_epoch: epoch, sequence }, Instant::now())
+                        } else { Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()) }
+                    } else { Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()) }
+                }
                 (media_epoch, reason) = keyframes.recv() => Outgoing::Keyframe(media_epoch, reason),
                 pres = presented_rx.recv() => {
                     let Some((media_epoch, sequence)) = pres else { continue };
+                    if media_epoch != latest_epoch.load(Ordering::Acquire)
+                        || restoring == Some(media_epoch) || !focused || window.minimized() {
+                        continue;
+                    }
+                    restoring = None;
+                    retry_receipt = Some((media_epoch, sequence, Instant::now() + Duration::from_millis(500)));
                     Outgoing::Event(
                         ViewerEvent::Presented { media_epoch, sequence },
                         Instant::now(),
@@ -2003,18 +2205,60 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 signal = signals.recv() => {
                     let Some(signal) = signal else { return Ok(()) };
                     match signal {
+                        WindowSignal::Pointer(slot) => {
+                            let Some((generation, event, created)) = slot.lock().unwrap().take() else { continue };
+                            if generation != send_generation.load(Ordering::Acquire) { continue; }
+                            Outgoing::Event(event, created.into())
+                        }
+                        WindowSignal::Visibility(visible) => {
+                            if visible != hidden { continue; }
+                            hidden = !visible;
+                            retry_receipt = None;
+                            send_mailbox.require_keyframe(send_generation.load(Ordering::Acquire), false);
+                            let epoch = latest_epoch.load(Ordering::Acquire);
+                            if let ActiveViewerInput::Proxy(proxy) = &mut controls {
+                                writing = true;
+                                tokio::time::timeout(CONTROL_BUDGET, proxy.set_video_paused(hidden)).await??;
+                                writing = false;
+                                if visible { restoring = Some(epoch); }
+                                else { sent.record(ViewerEvent::ReleaseInput); }
+                                continue;
+                            }
+                            if visible {
+                                if matches!(&controls, ActiveViewerInput::Direct(v) if v.awaiting_bootstrap(epoch)) {
+                                    continue;
+                                }
+                                restoring = Some(epoch);
+                                Outgoing::Keyframe(epoch, KeyframeReason::Explicit)
+                            } else {
+                                Outgoing::Event(ViewerEvent::ReleaseInput, Instant::now())
+                            }
+                        }
+                        WindowSignal::Focus(active) => {
+                            focused = active;
+                            retry_receipt = None;
+                            if !active {
+                                Outgoing::Event(ViewerEvent::ReleaseInput, Instant::now())
+                            } else {
+                                let media_epoch = latest_epoch.load(Ordering::Acquire);
+                                if window.minimized() || restoring == Some(media_epoch) { continue; }
+                                let Some(sequence) = presentation.presented_sequence(send_generation.load(Ordering::Acquire)) else { continue };
+                                retry_receipt = Some((media_epoch, sequence, Instant::now() + Duration::from_millis(500)));
+                                Outgoing::Event(ViewerEvent::Presented { media_epoch, sequence }, Instant::now())
+                            }
+                        }
                         WindowSignal::Resized { width, height } => {
                             send_mailbox.push_resize(width, height);
                             continue;
                         }
                         WindowSignal::UpdatePrefs(patch) => {
-                            let Ok(snapshot) = prefs_store.apply_patch(patch) else { continue };
+                            let Ok(snapshot) = prefs_store.apply_patch_async(patch).await else { continue };
                             Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
                         }
                         WindowSignal::SelectDisplay(id) => {
                             let Ok(change) = ViewerPreferenceChange::select_display(
                                 prefs_store, id, PrefsSource::Viewer,
-                            ) else { continue };
+                            ).await else { continue };
                             Outgoing::Preferences(change)
                         }
                         WindowSignal::ClientMonitor { width, height } => Outgoing::Preferences(
@@ -2198,12 +2442,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
         }
     }
     *presented = presented_any.load(Ordering::Acquire);
+    // The outer blocking reaper drops the presenter before destroying the HWND.
     if closed_during_drain {
-        drop(returned_presenter.take());
-        return (Ok(End::Closed), None);
+        return (Ok(End::Closed), returned_presenter);
     }
     if closes_window {
-        drop(returned_presenter.take());
         if let Ok((next_gen, paints)) = next_generation {
             *generation = next_gen;
             if let Some(evidence) = evidence {
@@ -2222,11 +2465,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 if let Err(error) = write_res
                     && result.is_ok()
                 {
-                    return (Err(AttemptError::Local(error)), None);
+                    return (Err(AttemptError::Local(error)), returned_presenter);
                 }
             }
         }
-        return (result, None);
+        return (result, returned_presenter);
     }
     let (next_generation, paints) = match next_generation {
         Ok(next) => next,
@@ -2342,6 +2585,34 @@ mod tests {
     }
 
     #[test]
+    fn decode_mailbox_expires_by_time_or_bytes_before_count() {
+        let now = Instant::now();
+        for by_age in [true, false] {
+            let mailbox = DecodeMailbox::new(1, Codec::H264);
+            mailbox.push_frame(1, test_frame(1, true), now);
+            let mut delta = test_frame(2, false);
+            let arrival = if by_age {
+                now + MAX_DECODE_AGE
+            } else {
+                delta.data.resize(MAX_DECODE_QUEUE_BYTES / 2, 0);
+                assert_eq!(mailbox.push_frame(1, delta.clone(), now), (true, false));
+                delta.sequence += 1;
+                now
+            };
+            assert_eq!(mailbox.push_frame(1, delta, arrival), (true, true));
+            assert_eq!(
+                mailbox.push_frame(1, test_frame(4, false), arrival),
+                (true, false)
+            );
+            assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
+            assert_eq!(
+                mailbox.push_frame(1, test_frame(5, true), arrival),
+                (true, false)
+            );
+        }
+    }
+
+    #[test]
     fn decode_mailbox_reset_preempts_and_discards_stale_frames() {
         let mailbox = DecodeMailbox::new(1, Codec::H264);
         let now = Instant::now();
@@ -2418,8 +2689,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_display_adoption_applies_unread_panel_preferences_before_watch_deduplication() {
+    #[tokio::test]
+    async fn host_display_adoption_applies_unread_panel_preferences_before_watch_deduplication() {
         for (audio_enabled, codec, expected_action) in [
             (true, Codec::Av1, PrefsAction::None),
             (false, Codec::Av1, PrefsAction::SetAudioEnabled(false)),
@@ -2469,6 +2740,7 @@ mod tests {
             assert!(rx.has_changed().unwrap());
 
             let host = ViewerPreferenceChange::select_display(&store, 2, PrefsSource::HostTopology)
+                .await
                 .unwrap();
             assert_eq!(
                 consumer.apply(host, PrefsPhase::Playing(&mut guard)),
@@ -2695,12 +2967,23 @@ mod tests {
             &self.info
         }
 
+        fn decode_only(
+            &mut self,
+            presenter: &mut MockPresenter,
+            frame: Frame,
+        ) -> io::Result<Vec<PresentedPicture>> {
+            presenter.candidate = Some(frame.sequence);
+            Ok(Vec::new())
+        }
+
         fn decode_and_present(
             &mut self,
-            _presenter: &mut MockPresenter,
-            _frame: Frame,
-            _vsync: bool,
+            presenter: &mut MockPresenter,
+            frame: Frame,
+            vsync: bool,
         ) -> io::Result<Vec<PresentedPicture>> {
+            self.decode_only(presenter, frame)?;
+            presenter.present_candidate(vsync)?;
             Ok(Vec::new())
         }
     }
@@ -2720,10 +3003,13 @@ mod tests {
         recover_calls: Vec<(u32, u32)>,
         expected_sizes: Vec<(u32, u32)>,
         resize_calls: Vec<(u32, u32)>,
-        present_last_calls: Vec<bool>,
+        candidate: Option<u64>,
+        committed: Option<u64>,
+        repainted: Option<u64>,
+        skip_present: bool,
         clear_calls: Vec<bool>,
         resize_fault: Option<BridgeFault>,
-        present_last_fault: Option<BridgeFault>,
+        repaint_fault: Option<BridgeFault>,
     }
 
     impl MockPresenter {
@@ -2785,9 +3071,24 @@ mod tests {
             Ok(())
         }
 
-        fn present_last(&mut self, vsync: bool) -> io::Result<()> {
-            self.present_last_calls.push(vsync);
-            if let Some(fault) = self.present_last_fault.take() {
+        fn retire_candidate(&mut self) {
+            self.candidate = None;
+        }
+
+        fn present_candidate(&mut self, _: bool) -> io::Result<Option<u64>> {
+            if self.skip_present {
+                return Ok(None);
+            }
+            let receipt = self.candidate.take();
+            if receipt.is_some() {
+                self.committed = receipt;
+            }
+            Ok(receipt)
+        }
+
+        fn repaint(&mut self, _: bool) -> io::Result<()> {
+            self.repainted = self.committed;
+            if let Some(fault) = self.repaint_fault.take() {
                 return Err(fault.into_error());
             }
             Ok(())
@@ -2799,6 +3100,8 @@ mod tests {
         }
 
         fn recover(&mut self, width: u32, height: u32) -> io::Result<()> {
+            self.candidate = None;
+            self.committed = None;
             self.recover_calls.push((width, height));
             Ok(())
         }
@@ -2964,15 +3267,45 @@ mod tests {
 
     #[test]
     fn resize_idle_presenter_drops_lost_device_and_retains_healthy_presenter() {
-        let mut presenter = Some(MockPresenter::default());
+        let mut p = MockPresenter::default();
+        let mut decoder = p.open_decoder(Codec::H264).unwrap();
+        decoder
+            .decode_and_present(&mut p, test_frame(10, true), true)
+            .unwrap();
+        decoder.decode_only(&mut p, test_frame(11, false)).unwrap();
+        let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1280, 720));
+        state.last_catch_up = Some((11, Instant::now()));
+        let mut decoder = Some(decoder);
+        state
+            .handle_reset_epoch(
+                PendingReset {
+                    rotation: None,
+                    generation: 2,
+                    epoch: 2,
+                    codec: Codec::H264,
+                    expected_size: (1280, 720),
+                },
+                &mut p,
+                &mut decoder,
+                (1280, 720),
+                false,
+                &PlaybackStatus::default(),
+                &CancellationToken::new(),
+                &DecodeMailbox::new(2, Codec::H264),
+                &KeyframeRequestSlot::default(),
+            )
+            .unwrap();
+        assert_eq!(p.candidate, None);
+        assert!(state.flush_candidate(&mut p, true).unwrap().is_none());
+        let mut presenter = Some(p);
         resize_idle_presenter(&mut presenter, 1280, 720, true, true);
         let p = presenter.as_ref().expect("healthy presenter retained");
         assert_eq!(p.resize_calls, vec![(1280, 720)]);
-        assert_eq!(p.present_last_calls, vec![true]);
+        assert_eq!(p.repainted, Some(10));
         assert!(p.clear_calls.is_empty());
 
-        // Device loss on present_last drops the presenter so next attempt reopens cleanly.
-        presenter.as_mut().unwrap().present_last_fault =
+        // Device loss on repaint drops the presenter so next attempt reopens cleanly.
+        presenter.as_mut().unwrap().repaint_fault =
             Some(BridgeFault(HwBackend::ERR_DEVICE_LOST, "present failed"));
         resize_idle_presenter(&mut presenter, 1440, 900, false, true);
         assert!(presenter.is_none());
@@ -2984,6 +3317,27 @@ mod tests {
         });
         resize_idle_presenter(&mut presenter2, 1600, 900, true, false);
         assert!(presenter2.is_none());
+    }
+
+    #[test]
+    fn deferred_present_requires_a_matching_dxgi_receipt() {
+        let mut p = MockPresenter {
+            committed: Some(1),
+            candidate: Some(2),
+            skip_present: true,
+            ..Default::default()
+        };
+        let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1280, 720));
+        let now = Instant::now();
+        state.last_catch_up = Some((2, now));
+        assert_eq!(state.flush_candidate(&mut p, false).unwrap(), None);
+        assert_eq!(p.committed, Some(1));
+        p.skip_present = false;
+        state.last_catch_up = Some((2, now));
+        assert_eq!(state.flush_candidate(&mut p, true).unwrap(), Some((2, now)));
+        p.candidate = Some(3);
+        p.recover(1280, 720).unwrap();
+        assert_eq!((p.candidate, p.committed), (None, None));
     }
 
     #[test]

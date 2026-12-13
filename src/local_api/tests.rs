@@ -337,9 +337,20 @@ fn virtual_network_privileges_follow_the_command_and_its_target() {
         port_start: None,
         port_end: None,
     };
-    // The route list is carried by VirtualNetworkStatus.
     let mut cases = vec![
         (U::VirtualNetworkStatus, ReadOnly),
+        (
+            U::SubnetConflicts {
+                query: miocube_types::virtual_network::SubnetConflictQuery {
+                    revision: own,
+                    route_id: "office".into(),
+                    mode: miocube_types::virtual_network::SubnetAcceptMode::BareIpv4,
+                    reason: miocube_types::virtual_network::SubnetRouteBlockReason::RemoteOverlap,
+                    offset: 0,
+                },
+            },
+            ReadOnly,
+        ),
         (
             U::SetVirtualNetworkPool {
                 ipv4_cidr: "100.64.0.0/10".into(),
@@ -495,6 +506,59 @@ fn windows_operator_context() -> LocalApiConnectionContext {
 }
 
 #[tokio::test]
+async fn pipe_classification_and_status_share_one_live_policy_per_request() {
+    struct Policy(AtomicUsize);
+    impl OperatorIdentity for Policy {
+        fn live_operator(&self, _: &Path) -> Option<String> {
+            (self.0.fetch_add(1, Ordering::SeqCst) == 0).then(|| OPERATOR_SID.to_owned())
+        }
+
+        fn is_current_operator(&self, _: &Path, _: &str) -> bool {
+            panic!("pipe admission must not reopen the operator policy")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = LocalApiServer::unconfigured(
+        dir.path().into(),
+        LocalApiHostMode::WindowsService,
+        None,
+        local_frame::LeaseRegistry::new(),
+    );
+    let policy = Arc::new(Policy(AtomicUsize::new(0)));
+    server.identity = Some(policy.clone());
+    let (mut client, pipe) = duplex(4096);
+    let task = tokio::spawn(async move {
+        server
+            .serve_authenticated_stream(
+                pipe,
+                |_, sid| {
+                    assert!(sid.is_none_or(|value| value == OPERATOR_SID));
+                    // Even a listener retaining its first classification must
+                    // lose Operator after the policy is cleared.
+                    Ok(windows_operator_context())
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+    });
+    for (count, tier, sid) in [(1, Operator, Some(OPERATOR_SID)), (2, ReadOnly, None)] {
+        let Response::Status { snapshot } = connect_and_call(&mut client, Request::Status)
+            .await
+            .unwrap()
+        else {
+            panic!("expected status")
+        };
+        assert_eq!(snapshot.access_tier, tier);
+        assert_eq!(snapshot.operator.as_deref(), sid);
+        assert_eq!(policy.0.load(Ordering::SeqCst), count);
+    }
+    drop(client);
+    finish(task).await;
+}
+
+#[tokio::test]
 async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_records() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg =
@@ -568,6 +632,8 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"ping","seq":7}"#,
         r#"{"op":"status"}"#,
         r#"{"op":"peers"}"#,
+        r#"{"op":"subnet_routes"}"#,
+        r#"{"op":"virtual_network_acl_by","provider":{"alias":"bob"}}"#,
         r#"{"op":"peer_ping","peer":"a","count":1}"#,
         r#"{"op":"links","throughput":false}"#,
         r#"{"op":"list_requests"}"#,
@@ -581,6 +647,9 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"up"}"#,
         r#"{"op":"down"}"#,
         r#"{"op":"pair_cancel"}"#,
+        r#"{"op":"withdraw_subnet_route_by","offer":{"bare":"office"}}"#,
+        r#"{"op":"set_virtual_ip_rule_by","peer":{"alias":"bob"},"selector":{}}"#,
+        r#"{"op":"set_subnet_rule_by","route_id":"office","peer":{"alias":"bob"},"selector":{}}"#,
         r#"{"op":"set_config","edit":"set_alias","alias":"desk"}"#,
         r#"{"op":"invite_one_time"}"#,
         r#"{"op":"invite_precode","max_uses":1,"ttl_secs":60}"#,
@@ -604,6 +673,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"record_recovery_card_delivery","origin":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#,
         r#"{"op":"acknowledge_recovery_saved"}"#,
         r#"{"op":"pair_start","alias":""}"#,
+        r#"{"op":"approve_subnet_route_by","offer":{"bare":"office"}}"#,
         r#"{"op":"set_config","edit":"set_operator","operator":"1001"}"#,
         r#"{"op":"set_config","edit":"clear_operator"}"#,
         r#"{"op":"join","credential":"not an invitation","precode":false}"#,
@@ -1372,6 +1442,10 @@ fn short_peer_id_and_alias_prefixes_are_unioned_and_deduplicated() {
         commands::resolve_peer(&peers, &exact).unwrap(),
         peers[0].node_id
     );
+    assert!(matches!(
+        commands::resolve_peer(&peers[1..], &exact),
+        Err(Failure(Code::PeerNotFound, _))
+    ));
 }
 
 async fn native_fixture(profile: &Path) -> (Arc<NativeClient>, NodeId) {
@@ -1400,6 +1474,66 @@ async fn open_ready_fixture(profile: &Path) -> NativeClient {
     client.mark_recovery_exported().await.unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
     client
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_host() {
+    use crate::{linux_desktop_session::SessionKind, linux_desktop_stream::LinuxDesktopStreamHost};
+    use miocube_types::host_ipc::{AclService, AclServiceSummary};
+
+    async fn row(client: &NativeClient, dir: &Path, session: SessionKind) -> AclServiceSummary {
+        host_features::read_host_features(client, dir, true, session.can_host_desktop_stream())
+            .await
+            .local_acl
+            .unwrap()
+            .services
+            .into_iter()
+            .find(|row| row.service == AclService::DesktopStream)
+            .unwrap()
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path().join("node");
+    let (client, peer) = native_fixture(profile.path()).await;
+    for session in [
+        SessionKind::X11,
+        SessionKind::Wayland,
+        SessionKind::Headless,
+    ] {
+        let before = row(&client, &dir, session).await;
+        assert_eq!(before.supported, session == SessionKind::X11);
+        assert!(!before.enabled);
+        assert_eq!(before.active, Some(false));
+    }
+    let host = || Arc::new(LinuxDesktopStreamHost::new().unwrap());
+    client
+        .set_desktop_stream_host_enabled(true, Some(host()))
+        .await
+        .unwrap();
+    client
+        .set_desktop_stream_member_allowed(peer.to_string().parse().unwrap(), true)
+        .await
+        .unwrap();
+    Arc::into_inner(client).unwrap().close().await.unwrap();
+
+    let client = NativeClient::open(&dir, BIND).await.unwrap();
+    let saved = row(&client, &dir, SessionKind::Headless).await;
+    assert!(!saved.supported && saved.enabled);
+    assert_eq!(saved.active, Some(false));
+    assert_eq!(saved.peer_rules.get(&peer), Some(&true));
+    assert!(client.restore_desktop_stream_host(host()).await.unwrap());
+    let active = row(&client, &dir, SessionKind::Headless).await;
+    assert!(active.supported && active.enabled);
+    assert_eq!(active.active, Some(true));
+    client
+        .set_desktop_stream_host_enabled(false, None)
+        .await
+        .unwrap();
+    let off = row(&client, &dir, SessionKind::X11).await;
+    assert!(off.supported && !off.enabled);
+    assert_eq!(off.active, Some(false));
+    client.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2627,6 +2761,7 @@ async fn failed_background_forward_reply_rolls_back_the_listener() {
 
 #[tokio::test]
 async fn charged_uploads_hand_off_at_capacity_and_keep_their_bytes_reserved() {
+    use crate::file_transfer::FileSource;
     use crate::spool_file::{SpoolBudget, SpoolFile};
     use streams::{HostFile, Staged};
 
@@ -2635,10 +2770,14 @@ async fn charged_uploads_hand_off_at_capacity_and_keep_their_bytes_reserved() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let staged = || Staged::from(SpoolFile::create_for_test(dir, &BUDGET).unwrap());
-    let first = staged();
-    let second = staged();
-    first.append(Zeroizing::new(vec![1; 150])).await.unwrap();
-    second.append(Zeroizing::new(vec![2; 150])).await.unwrap();
+    let upload = |byte| {
+        let mut spool = crate::spool_file::UploadSpool::create(dir, &BUDGET).unwrap();
+        let data = [byte; 150];
+        spool.append(&data).unwrap();
+        (spool, receipt(String::new(), &data, "item").sha256)
+    };
+    let first = upload(1);
+    let second = upload(2);
     let received = [
         HostFile::for_receive(dir, 256, &BUDGET).unwrap(),
         HostFile::for_receive(dir, 256, &BUDGET).unwrap(),
@@ -2646,10 +2785,10 @@ async fn charged_uploads_hand_off_at_capacity_and_keep_their_bytes_reserved() {
     let mut ordinary = SpoolFile::create_for_test(dir, &BUDGET).unwrap();
     ordinary.append(&[0; 212]).unwrap();
 
-    let (first, second) = tokio::join!(first.into_host_path(dir), second.into_host_path(dir));
-    let (first, second) = (first.unwrap(), second.unwrap());
-    assert_eq!(std::fs::read(&first.path).unwrap(), vec![1; 150]);
-    assert_eq!(std::fs::read(&second.path).unwrap(), vec![2; 150]);
+    let mut first = Staged::from(first.0.seal(150, &first.1).unwrap().into_reader());
+    let mut second = Staged::from(second.0.seal(150, &second.1).unwrap().into_reader());
+    assert_eq!(first.read_at(0, 150).await.unwrap(), vec![1; 150]);
+    assert_eq!(second.read_at(0, 150).await.unwrap(), vec![2; 150]);
     let extra = staged();
     assert!(matches!(
         extra.append(Zeroizing::new(vec![0; 257])).await,
@@ -2663,6 +2802,7 @@ async fn charged_uploads_hand_off_at_capacity_and_keep_their_bytes_reserved() {
         HostFile::for_receive(dir, 1, &BUDGET),
         Err(Failure(Code::Busy, _))
     ));
+    assert_eq!(first.read_at(100, 50).await.unwrap(), vec![1; 50]);
     drop(first);
     extra.append(Zeroizing::new(vec![0; 150])).await.unwrap();
     drop((second, ordinary, received, extra));
@@ -2739,8 +2879,6 @@ fn receive_source_and_snapshot_have_separate_charges_and_distinct_errors() {
 
 struct FileHost {
     live: Active,
-    expected_peer: NodeId,
-    uploaded: Mutex<Vec<Vec<u8>>>,
     download: Vec<u8>,
 }
 
@@ -2761,54 +2899,19 @@ impl LocalApiHostHooks for FileHost {
         unreachable!("the fixture only exposes file streams")
     }
 
-    fn send_cli_staged_file<'a>(
-        &'a self,
-        target: NodeId,
-        relative_name: &'a str,
-        staged_path: &'a Path,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
-        Some(Box::pin(async move {
-            assert_eq!(target, self.expected_peer);
-            assert_eq!(relative_name, "upload.bin");
-            let bytes = tokio::fs::read(staged_path).await.unwrap();
-            let id = format!("{:032x}", rand::random::<u128>());
-            let runtime = self.live.client.runtime();
-            runtime
-                .files
-                .tasks
-                .begin(crate::file_transfer::FileTaskStatus::new(
-                    id.clone(),
-                    "send",
-                    target.to_string(),
-                    relative_name.to_owned(),
-                    bytes.len() as u64,
-                ))
-                .unwrap();
-            self.uploaded.lock().unwrap().push(bytes);
-            Ok(id)
-        }))
-    }
-
-    fn stage_cli_receive_file<'a>(
+    fn stage_cli_receive_into<'a>(
         &'a self,
         task_id: &'a str,
         receipt: &'a miocube_types::files::FileReceipt,
-        dest: &'a Path,
+        mut dest: Box<dyn AsyncWrite + Unpin + Send>,
         cancel: CancellationToken,
     ) -> Option<Pin<Box<dyn Future<Output = Result<(), LocalApiError>> + Send + 'a>>> {
         Some(Box::pin(async move {
             assert_eq!(task_id, receipt.id);
             assert!(!cancel.is_cancelled());
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(dest)
+            tokio::io::AsyncWriteExt::write_all(&mut dest, &self.download)
                 .await
                 .unwrap();
-            tokio::io::AsyncWriteExt::write_all(&mut file, &self.download)
-                .await
-                .unwrap();
-            tokio::io::AsyncWriteExt::flush(&mut file).await.unwrap();
             Ok(())
         }))
     }
@@ -2843,10 +2946,257 @@ fn register_file_task(
 }
 
 #[tokio::test]
-async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_verified_receipt() {
-    use LocalApiUploadOutcome as Outcome;
-    use miocube_types::files::FileError;
+async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
+    use crate::{
+        file_transfer::FileState,
+        native_client::FileReceiveFolder,
+        resources::{ResourceConfig, ResourceTable},
+        service_policy::{Service, ServiceRule, now},
+        spool_file::SpoolBudget,
+    };
+    use streams::HostFile;
+    const SIZE: u64 = 8 << 20;
+    static BUDGET: SpoolBudget = SpoolBudget::new(SIZE, SIZE * 2);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let inbox = dir.join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 1,
+        resources: vec![],
+    });
+    config.business_channel.recovery_ms = 1200;
+    let receiver = NativeClient::create_with_resources(
+        dir.join("receiver"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    receiver
+        .export_recovery_card_to(dir.join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    receiver.acknowledge_recovery_saved().await.unwrap();
+    let invitation = receiver.issue_precode(now() + 300, Some(1)).await.unwrap();
+    let sender = Arc::new(
+        NativeClient::join_with_resources(
+            dir.join("sender"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            config,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        sender.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    let peer = receiver.status().await.node.node_id;
+    receiver
+        .set_service_rule(
+            peer,
+            Service::Files,
+            None,
+            ServiceRule {
+                allowed: [sender.status().await.node.node_id].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    receiver
+        .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(inbox.clone()))
+        .await
+        .unwrap();
+    receiver.enable_preferred_files().await.unwrap();
+    sender.sync_services(receiver.address()).await.unwrap();
+    let mut api = LocalApiServer::new_unconfigured(
+        dir.to_owned(),
+        LocalApiHostMode::WindowsService,
+        None,
+        LeaseRegistry::new(),
+    )
+    .with_host_hooks(Arc::new(FileHost {
+        live: Active {
+            client: sender.clone(),
+            cancel: CancellationToken::new(),
+        },
+        download: vec![],
+    }));
+    api.spool_budget = &BUDGET;
+    api.set_operator(Some(OPERATOR_SID)).await.unwrap();
+    let server = Arc::new(api);
+    let reserve = |size| HostFile::for_receive(dir, size, &BUDGET);
+    let full = || assert!(matches!(reserve(1), Err(Failure(Code::Busy, _))));
+    let wait = async |id: &str| {
+        loop {
+            let task = sender
+                .file_tasks()
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap();
+            if !task.state.active() {
+                return task.state;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for name in [
+            "empty",
+            "regular",
+            #[cfg(feature = "nat-lab-test-hooks")]
+            "resume",
+            #[cfg(feature = "nat-lab-test-hooks")]
+            "replace",
+            #[cfg(feature = "nat-lab-test-hooks")]
+            "abandon",
+        ] {
+            let pause = !matches!(name, "empty" | "regular");
+            let bytes = vec![
+                0x92;
+                if pause {
+                    SIZE as usize
+                } else if name == "empty" {
+                    0
+                } else {
+                    77_777
+                }
+            ];
+            #[cfg(feature = "nat-lab-test-hooks")]
+            if pause {
+                receiver.test_cut_file_after(name.to_owned(), 262144, true);
+            }
+            let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
+            let Response::StreamOpened {
+                stream_id,
+                meta: StreamOpenMeta::Upload,
+            } = connect_and_call(
+                &mut pipe,
+                Request::OpenStream {
+                    stream: LocalApiStreamSpec::FileSend {
+                        peer: peer.to_string(),
+                        relative_name: name.to_owned(),
+                        total_bytes: bytes.len() as u64,
+                        sha256_hex: receipt(String::new(), &bytes, name).sha256,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("upload did not open")
+            };
+            for chunk in bytes.chunks(64 * 1024) {
+                let mut frame = vec![local_frame::BinaryChannelKind::LocalApiStream as u8];
+                frame.extend_from_slice(chunk);
+                local_frame::write_raw_frame(&mut pipe, FrameKind::BinaryPayload, &frame)
+                    .await
+                    .unwrap();
+            }
+            let LocalApiEvent::FileUploadStarted {
+                stream_id: started,
+                task_id,
+            } = stream_event(&mut pipe).await
+            else {
+                panic!("missing task identity")
+            };
+            assert_eq!(started, stream_id);
+            loop {
+                if let Some(t) = receiver.file_tasks().into_iter().find(|t| t.id == task_id) {
+                    if t.state == FileState::AwaitingApproval {
+                        assert!(receiver.approve_file(&task_id).unwrap());
+                        break;
+                    }
+                    if matches!(t.state, FileState::Complete | FileState::Paused) {
+                        break;
+                    }
+                    assert!(!t.state.terminal(), "{t:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let LocalApiEvent::FileUploadOutcome {
+                stream_id: finished,
+                task_id: reported,
+                outcome,
+            } = stream_event(&mut pipe).await
+            else {
+                panic!("missing upload outcome")
+            };
+            assert_eq!((finished, &reported), (stream_id, &task_id));
+            assert_eq!(stream_closed(&mut pipe, stream_id).await, (None, None));
+            drop(pipe);
+            finish(task).await;
+            if pause {
+                assert!(
+                    matches!(outcome, LocalApiUploadOutcome::Paused { .. }),
+                    "{outcome:?}"
+                );
+                while receiver
+                    .file_tasks()
+                    .iter()
+                    .any(|t| t.id == task_id && t.state.active())
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let journal: serde_json::Value = serde_json::from_slice(
+                    &fs::read(
+                        dir.join("sender/file-tasks-v1")
+                            .join(format!("{task_id}.json")),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                assert!(journal["source"]["path"].is_null());
+                let other = reserve(SIZE).unwrap();
+                full();
+                if name == "abandon" {
+                    sender.abandon_file(&task_id).unwrap();
+                } else {
+                    let replacement = dir.join("replacement");
+                    fs::write(&replacement, vec![0; bytes.len()]).unwrap();
+                    sender
+                        .continue_file_from_path(&task_id, replacement.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(wait(&task_id).await, FileState::Paused);
+                    full();
+                    if name == "replace" {
+                        fs::write(&replacement, &bytes).unwrap();
+                        sender
+                            .continue_file_from_path(&task_id, replacement)
+                            .await
+                            .unwrap();
+                    } else {
+                        sender.continue_file(&task_id).await.unwrap();
+                    }
+                    assert_eq!(wait(&task_id).await, FileState::Complete);
+                }
+                let released = reserve(SIZE).unwrap();
+                full();
+                drop((released, other));
+            } else {
+                let LocalApiUploadOutcome::Completed { receipt: saved } = outcome else {
+                    panic!("expected receipt")
+                };
+                assert_eq!(saved, receipt(task_id, &bytes, name));
+            }
+            if name != "abandon" {
+                assert_eq!(fs::read(inbox.join(name)).unwrap(), bytes);
+            }
+        }
+    })
+    .await
+    .expect("managed upload stalled");
+    drop(server);
+    Arc::into_inner(sender).unwrap().close().await.unwrap();
+    receiver.close().await.unwrap();
+}
 
+#[tokio::test]
+async fn managed_downloads_require_a_verified_companion_receipt() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let host = Arc::new(FileHost {
@@ -2854,19 +3204,20 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
             client: native.clone(),
             cancel: CancellationToken::new(),
         },
-        expected_peer: peer,
-        uploaded: Mutex::default(),
         download: vec![0x92; 67_777],
     });
-    let server = Arc::new(
-        LocalApiServer::new_unconfigured(
-            profile.path().to_owned(),
-            LocalApiHostMode::WindowsService,
-            None,
-            LeaseRegistry::new(),
-        )
-        .with_host_hooks(host.clone()),
-    );
+    // The receipt fits exactly once. A second snapshot would hit Busy.
+    static BUDGET: crate::spool_file::SpoolBudget =
+        crate::spool_file::SpoolBudget::new(67_777, 67_777);
+    let mut server = LocalApiServer::new_unconfigured(
+        profile.path().to_owned(),
+        LocalApiHostMode::WindowsService,
+        None,
+        LeaseRegistry::new(),
+    )
+    .with_host_hooks(host.clone());
+    server.spool_budget = &BUDGET;
+    let server = Arc::new(server);
     server.set_operator(Some(OPERATOR_SID)).await.unwrap();
     let oversized = miocube_types::files::FileReceipt {
         size: 268_435_457,
@@ -2896,96 +3247,6 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         ));
         finish(task).await;
     }
-    for (bytes, half_close, failure) in [
-        (&b""[..], false, None),
-        (&b""[..], true, None),
-        (&b"data"[..], false, None),
-        (&b"partial"[..], false, Some(FileError::Paused)),
-        (&b"missing"[..], false, Some(FileError::ResultUnconfirmed)),
-        (&b"rejected"[..], false, Some(FileError::Rejected)),
-        (&b"cancel"[..], false, Some(FileError::Cancelled)),
-        (&b"unsent"[..], false, Some(FileError::NotSent)),
-    ] {
-        let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
-        let opened = connect_and_call(
-            &mut pipe,
-            Request::OpenStream {
-                stream: LocalApiStreamSpec::FileSend {
-                    peer: peer.to_string(),
-                    relative_name: "upload.bin".to_owned(),
-                    total_bytes: bytes.len() as u64,
-                    sha256_hex: receipt(String::new(), bytes, "").sha256,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        let Response::StreamOpened {
-            stream_id,
-            meta: StreamOpenMeta::Upload,
-        } = opened
-        else {
-            panic!("upload did not open: {opened:?}");
-        };
-        if !bytes.is_empty() {
-            let mut frame = vec![local_frame::BinaryChannelKind::LocalApiStream as u8];
-            frame.extend_from_slice(bytes);
-            local_frame::write_raw_frame(&mut pipe, FrameKind::BinaryPayload, &frame)
-                .await
-                .unwrap();
-        }
-        if half_close {
-            tokio::io::AsyncWriteExt::shutdown(&mut pipe).await.unwrap();
-        }
-        let LocalApiEvent::FileUploadStarted {
-            stream_id: started,
-            task_id,
-        } = stream_event(&mut pipe).await
-        else {
-            panic!("task identity must be published before the result");
-        };
-        assert_eq!(started, stream_id);
-        let runtime = native.runtime();
-        let tasks = &runtime.files.tasks;
-        assert!(tasks.status_for(&task_id).unwrap().state.active());
-        let saved = receipt(task_id.clone(), bytes, "upload.bin");
-        tasks.finish(&task_id, &failure.map_or_else(|| Ok(saved.clone()), Err));
-        let LocalApiEvent::FileUploadOutcome {
-            stream_id: finished,
-            task_id: reported,
-            outcome,
-        } = stream_event(&mut pipe).await
-        else {
-            panic!("missing upload outcome");
-        };
-        assert_eq!(finished, stream_id);
-        assert_eq!(reported, task_id);
-        match (failure, outcome) {
-            (None, Outcome::Completed { receipt }) => assert_eq!(receipt, saved),
-            (Some(FileError::Paused), Outcome::Paused { detail })
-            | (Some(FileError::ResultUnconfirmed), Outcome::Unconfirmed { detail })
-            | (Some(FileError::Cancelled), Outcome::Cancelled { detail }) => {
-                assert!(!detail.is_empty());
-            }
-            (Some(FileError::Rejected), Outcome::Failed { code, detail })
-            | (Some(FileError::NotSent), Outcome::NotSent { code, detail }) => {
-                assert_eq!(Some(code), failure);
-                assert!(!detail.is_empty());
-            }
-            other => panic!("unexpected upload result: {other:?}"),
-        }
-        assert_eq!(stream_closed(&mut pipe, stream_id).await, (None, None));
-        finish(task).await;
-        if failure == Some(FileError::Paused) {
-            assert_eq!(
-                tasks.status_for(&task_id).unwrap().state,
-                crate::file_transfer::FileState::Paused
-            );
-        }
-        assert_eq!(host.uploaded.lock().unwrap().pop().unwrap(), bytes);
-    }
-    assert!(host.uploaded.lock().unwrap().is_empty());
-
     let id = "13".repeat(16);
     let expected = receipt(id.clone(), &host.download, "download.bin");
     let runtime = native.runtime();

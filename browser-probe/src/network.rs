@@ -76,6 +76,8 @@ extern "C" {
     fn release_node(token: u32);
     #[wasm_bindgen(catch, js_name = releaseNodeAndWait)]
     async fn release_node_and_wait(token: u32) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = checkNode)]
+    async fn check_node(token: u32, expected: &str) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = readNode)]
     async fn read_node_parts(token: u32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = cacheNode)]
@@ -92,22 +94,36 @@ async fn read_node(token: u32) -> Result<JsValue, JsValue> {
     if stored.is_null() || stored.is_string() {
         return Ok(stored);
     }
+    let (saved, version) = hydrate_history(&stored)?;
+    let raw = serde_json::to_string(&saved).map_err(error)?;
+    cache_node(token, &version, &raw)?;
+    Ok(JsValue::from_str(&raw))
+}
+
+fn hydrate_history(stored: &JsValue) -> Result<(SavedNode, String), JsValue> {
     let part = |name: &str| -> Result<String, JsValue> {
-        js_sys::Reflect::get(&stored, &JsValue::from_str(name))?
+        js_sys::Reflect::get(stored, &JsValue::from_str(name))?
             .as_string()
             .ok_or_else(|| error("browser replica history corrupt"))
     };
     #[derive(Deserialize)]
     struct Originals(#[serde(with = "crate::management_record::stored_records")] Records);
-    let mut saved: SavedNode = serde_json::from_str(&part("base")?).map_err(error)?;
+    let metadata = js_sys::Reflect::get(stored, &"metadata".into())?;
+    let mut saved: SavedNode = if let Some(raw) = metadata.as_string() {
+        let mut saved: SavedNode = serde_json::from_str(&raw).map_err(error)?;
+        if !saved.records.is_empty() {
+            return Err(rejected());
+        }
+        let Originals(records) = serde_json::from_str(&part("base")?).map_err(error)?;
+        saved.records = records.into();
+        saved
+    } else {
+        serde_json::from_str(&part("base")?).map_err(error)?
+    };
     let Originals(records) = serde_json::from_str(&part("records")?).map_err(error)?;
-    for record in records {
-        saved.records.push(record);
-    }
+    saved.records.extend(records);
     saved.pending = serde_json::from_str(&part("pending")?).map_err(error)?;
-    let raw = serde_json::to_string(&saved).map_err(error)?;
-    cache_node(token, &part("version")?, &raw)?;
-    Ok(JsValue::from_str(&raw))
+    Ok((saved, part("version")?))
 }
 
 fn error(value: impl std::fmt::Display) -> JsValue {
@@ -118,6 +134,16 @@ fn rejected() -> JsValue {
 }
 fn admission_timeout() -> JsValue {
     error("admission attempt timed out; durable progress retained")
+}
+
+#[wasm_bindgen]
+pub struct TerminalWait(tokio_util::sync::CancellationToken);
+
+#[wasm_bindgen]
+impl TerminalWait {
+    pub fn interrupt(&self) {
+        self.0.cancel();
+    }
 }
 
 struct Lease(u32);
@@ -957,34 +983,14 @@ impl BrowserNetwork {
         configuration: String,
         startup: Startup,
     ) -> Result<BrowserNetwork, JsValue> {
-        let input: ConfigurationInput = serde_json::from_str(&configuration).map_err(error)?;
-        if let Some(policy) = &input.maintenance {
-            policy.validate().map_err(error)?;
-        }
-        let startup_budget = input
-            .maintenance
-            .as_ref()
-            .map_or(crate::connection_budget::DEFAULT, |policy| {
-                Duration::from_millis(policy.contact_timeout_ms)
-            });
-        let startup_started = n0_future::time::Instant::now();
-        n0_future::time::timeout(
-            startup_budget,
-            Self::start_inner(configuration, startup_started, startup),
-        )
-        .await
-        .map_err(|_| error("temporarily unreachable: browser startup caller deadline"))?
-    }
-    async fn start_inner(
-        configuration: String,
-        startup_started: n0_future::time::Instant,
-        startup: Startup,
-    ) -> Result<BrowserNetwork, JsValue> {
         let mut prepared = startup::PreparedNode::load(configuration, startup).await?;
         let configuration = prepared.configuration();
         let relays = configuration.allowed_relays()?;
         let pairing_receiver = prepared.pairing_receiver();
-        let reopening_application = prepared.reopening_application();
+        let requires_contact = prepared.requires_contact();
+        if requires_contact && relays.is_empty() {
+            return Err(error("temporarily unreachable: no allowed browser relay"));
+        }
         configuration.maintenance.validate().map_err(error)?;
         let channel_budget =
             crate::business_channel::ChannelContext::new(configuration.business_channel.clone())
@@ -1032,16 +1038,7 @@ impl BrowserNetwork {
         let standby_policy = configuration.maintenance.clone();
         let standby_member_limit = standby_policy.standby_member_limit;
         let (saved, committed, lease) = prepared.commit(configuration).await?;
-        let has_relays = !relays.is_empty();
-        // Reopened applicants can read saved progress while paths reconnect.
-        let resume_offline = reopening_application
-            .is_some_and(|attempt| has_relays || attempt.progress != ApplicationProgress::Created)
-            || saved.rotation.is_some()
-            || saved.migration.is_some();
-        if !has_relays && !resume_offline {
-            return Err(error("temporarily unreachable: no allowed browser relay"));
-        }
-        let relay_map = RelayMode::custom(relays.clone()).relay_map();
+        let relay_map = RelayMode::custom(relays).relay_map();
         let gate = BrowserGate::with_runtime(
             &saved,
             committed.clone(),
@@ -1147,13 +1144,12 @@ impl BrowserNetwork {
             )
             .await
             .map_err(error)?;
-        if !resume_offline
-            && n0_future::time::timeout(
-                caller_budget.saturating_sub(startup_started.elapsed()),
-                endpoint.online(),
-            )
-            .await
-            .is_err()
+        // Only a new bootstrap waits for contact. Never time out the
+        // storage lease, its commit or OPFS verification on a network clock.
+        if requires_contact
+            && n0_future::time::timeout(caller_budget, endpoint.online())
+                .await
+                .is_err()
         {
             endpoint.close().await;
             return Err(error(
@@ -1319,6 +1315,34 @@ impl BrowserNetwork {
         }))
     }
 
+    pub fn terminal_wait(&self) -> TerminalWait {
+        TerminalWait(self.observation_stop.child_token())
+    }
+
+    /// An interruptible shared read. A queued exclusive edit can preempt an
+    /// idle receive; once consumed the record must be delivered or rejected.
+    pub async fn terminal_output(
+        &self,
+        wait: &TerminalWait,
+        peer: String,
+        id: String,
+    ) -> Result<Option<String>, JsValue> {
+        let output = tokio::select! {
+            biased;
+            _ = wait.0.cancelled() => return Ok(None),
+            result = self.read_terminal(id, 5000) => result?,
+        };
+        let saved = self.gate.service_snapshot()?;
+        if !BrowserGate::permits(
+            &saved,
+            peer.parse().map_err(error)?,
+            crate::terminal::TERMINAL_ALPN,
+        ) {
+            return Err(error("terminal authorization ended"));
+        }
+        Ok(Some(output))
+    }
+
     /// Redacted loaded material receipt, checked against the actual leased store.
     pub async fn admission_material_receipt(&self) -> Result<String, JsValue> {
         let saved = self.gate.installed().await?;
@@ -1413,6 +1437,7 @@ impl BrowserNetwork {
         use n0_watcher::Watcher;
         let home = self.endpoint.home_relay_status().get();
         let relay_home = serde_json::json!({
+            "ready":home.iter().any(|status| status.is_connected()),
             "publishedCount":self.endpoint.addr().relay_urls().count(),
             "connectedCount":home.iter().filter(|status|status.is_connected()).count(),
             "errorCount":home.iter().filter(|status|status.last_error().is_some()).count(),
@@ -1429,6 +1454,9 @@ impl BrowserNetwork {
     pub fn cancellation_handle(&self) -> BrowserCancellation {
         BrowserCancellation {
             runtime_stop: self.incoming.cancellation(),
+            forwarding: self.forwarding.clone(),
+            web: self.web.clone(),
+            terminal: self.terminal.clone(),
             endpoint: self.endpoint.clone(),
         }
     }
@@ -1599,8 +1627,7 @@ impl BrowserNetwork {
         self.lease
             .as_ref()
             .ok_or_else(|| error("browser node disconnected"))?;
-        self.gate.installed().await?;
-        Ok(())
+        self.gate.check_version().await
     }
     async fn connect(&self, alpn: &[u8]) -> Result<Connection, JsValue> {
         self.check_store().await?;
@@ -1807,6 +1834,9 @@ impl BrowserNetwork {
 
 #[wasm_bindgen]
 pub struct BrowserCancellation {
+    terminal: std::rc::Rc<terminal_host::BrowserTerminal>,
+    forwarding: std::rc::Rc<forwarding_host::BrowserForwarding>,
+    web: std::rc::Rc<web_host::BrowserWeb>,
     runtime_stop: tokio_util::sync::CancellationToken,
     endpoint: RestrictedEndpoint,
 }
@@ -1814,9 +1844,19 @@ pub struct BrowserCancellation {
 impl BrowserCancellation {
     pub fn cancel(&self) {
         self.runtime_stop.cancel();
+        // Closing the endpoint alone may start a forwarding reconnect.
+        // Cancel the owners without borrowing the BrowserNetwork again.
+        let forwarding = self.forwarding.clone();
+        let web = self.web.clone();
+        let terminal = self.terminal.clone();
         let endpoint = self.endpoint.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            endpoint.close().await;
+            tokio::join!(
+                forwarding.close(),
+                web.close(),
+                terminal.close(),
+                endpoint.close()
+            );
         });
     }
 }

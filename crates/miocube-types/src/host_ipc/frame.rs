@@ -117,12 +117,53 @@ pub struct BinaryFrame {
 }
 
 impl BinaryFrame {
-    /// Decode the channel tag, leaving an empty body valid.
+    /// Compatibility path for callers requiring a standalone Vec. Prefer
+    /// decode_owned on ingress to avoid compacting the body.
     pub fn decode(mut payload: Vec<u8>) -> Result<Self, FrameFault> {
-        let tag = *payload.first().ok_or(FrameFault::EmptyBinaryFrame)?;
-        let channel = BinaryChannelKind::try_from(tag)?;
+        let channel = Self::decode_owned(payload.as_slice())?.channel;
         payload.remove(0);
         Ok(Self { channel, payload })
+    }
+
+    /// Keep the original owner (including a wiping guard) on every path.
+    pub fn decode_owned<T: AsRef<[u8]>>(storage: T) -> Result<BinaryPayload<T>, FrameFault> {
+        let bytes = storage.as_ref();
+        FrameLimit::MAX.check(bytes.len())?;
+        let tag = *bytes.first().ok_or(FrameFault::EmptyBinaryFrame)?;
+        Ok(BinaryPayload {
+            channel: BinaryChannelKind::try_from(tag)?,
+            storage,
+            offset: 1,
+        })
+    }
+}
+
+/// A checked window into a complete binary frame. Share the window, not
+/// copies of its storage, when routing a chunk to multiple consumers.
+pub struct BinaryPayload<T> {
+    pub channel: BinaryChannelKind,
+    storage: T,
+    offset: usize,
+}
+
+impl<T: AsRef<[u8]>> BinaryPayload<T> {
+    pub fn payload(&self) -> &[u8] {
+        &self.storage.as_ref()[self.offset..]
+    }
+
+    /// Skip a protocol header relative to the current body, never the tag.
+    pub fn advance(&mut self, bytes: usize) -> Result<(), FrameFault> {
+        if bytes > self.payload().len() {
+            return Err(FrameFault::ProtocolViolation(
+                "truncated binary payload header".into(),
+            ));
+        }
+        self.offset += bytes;
+        Ok(())
+    }
+
+    pub fn into_parts(self) -> (T, usize) {
+        (self.storage, self.offset)
     }
 }
 
@@ -186,4 +227,69 @@ pub fn encode_frame_header(
     header[7] = 0;
     header[8..12].copy_from_slice(&(len as u32).to_le_bytes());
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_window_keeps_original_allocation_and_checked_offsets() {
+        let storage = vec![5, 1, 2, 3];
+        let base = storage.as_ptr();
+        let mut frame = BinaryFrame::decode_owned(storage).unwrap();
+        assert_eq!(frame.channel, BinaryChannelKind::FileChunk);
+        frame.advance(2).unwrap();
+        assert!(frame.advance(usize::MAX).is_err());
+        assert_eq!(frame.payload(), &[3]);
+        let (storage, offset) = frame.into_parts();
+        assert_eq!(storage.as_ptr(), base);
+        assert_eq!(storage, [5, 1, 2, 3]);
+        assert_eq!(offset, 3);
+    }
+
+    #[test]
+    fn binary_window_validates_tag_and_total_frame_length() {
+        assert!(BinaryFrame::decode_owned([7]).unwrap().payload().is_empty());
+        assert!(matches!(
+            BinaryFrame::decode_owned([]),
+            Err(FrameFault::EmptyBinaryFrame)
+        ));
+        assert!(matches!(
+            BinaryFrame::decode_owned([8]),
+            Err(FrameFault::UnknownBinaryChannel(8))
+        ));
+        assert!(matches!(
+            BinaryFrame::decode_owned(vec![7; MAX_FRAME_BYTES + 1]),
+            Err(FrameFault::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn binary_window_keeps_guard_until_last_consumer_or_decode_error() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Guard<'a>(&'a Cell<bool>, [u8; 2]);
+        impl AsRef<[u8]> for Guard<'_> {
+            fn as_ref(&self) -> &[u8] {
+                &self.1
+            }
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Cell::new(false);
+        let frame = Rc::new(BinaryFrame::decode_owned(Guard(&dropped, [7, 42])).unwrap());
+        let routed = Rc::clone(&frame);
+        drop(frame);
+        assert_eq!(routed.payload(), &[42]);
+        assert!(!dropped.get());
+        drop(routed);
+        assert!(dropped.replace(false));
+        assert!(BinaryFrame::decode_owned(Guard(&dropped, [0, 42])).is_err());
+        assert!(dropped.get());
+    }
 }

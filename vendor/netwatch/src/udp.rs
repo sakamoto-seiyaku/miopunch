@@ -21,15 +21,36 @@ use super::IpFamily;
 
 mod traversal;
 
-// Use a route lookup for the actual UDP tuple. Checking which interface
-// *owns* the source address is not sufficient on a weak-host IP stack.
-#[cfg(any(target_os = "linux", windows))]
+// Reuse only the query channel and scratch, never an egress decision.
+#[derive(Default)]
+struct RouteQuery {
+    #[cfg(target_os = "linux")]
+    socket: Option<netlink_sys::Socket>,
+    #[cfg(target_os = "linux")]
+    sequence: u32,
+    #[cfg(target_os = "linux")]
+    buffer: Vec<u8>,
+}
+
 fn check_egress(
     local: SocketAddr,
     dst: SocketAddr,
     explicit: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
+    check_route(&mut RouteQuery::default(), local, dst, explicit)
+}
+
+// Use a route lookup for the actual UDP tuple. Checking which interface
+// *owns* the source address is not sufficient on a weak-host IP stack.
+#[cfg(any(target_os = "linux", windows))]
+fn check_route(
+    query: &mut RouteQuery,
+    local: SocketAddr,
+    dst: SocketAddr,
+    explicit: Option<std::net::IpAddr>,
+) -> io::Result<()> {
     use crate::address_scope::{excluded_egress, exclusions_active, is_excluded_virtual_ip};
+    let epoch = crate::address_scope::virtual_network_exclusion_epoch();
     if !exclusions_active() {
         return Ok(());
     }
@@ -49,15 +70,19 @@ fn check_egress(
     {
         return Err(denied());
     }
-    let (index, names, actual) = udp_route(local, dst, source)?;
-    if is_excluded_virtual_ip(actual) || excluded_egress(index, &[&names.0, &names.1]) {
+    let (index, names, actual) = udp_route(query, local, dst, source)?;
+    if is_excluded_virtual_ip(actual)
+        || excluded_egress(index, &[&names.0, &names.1])
+        || epoch != crate::address_scope::virtual_network_exclusion_epoch()
+    {
         return Err(denied());
     }
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn check_egress(
+fn check_route(
+    _query: &mut RouteQuery,
     local: SocketAddr,
     dst: SocketAddr,
     explicit: Option<std::net::IpAddr>,
@@ -75,6 +100,7 @@ fn check_egress(
 
 #[cfg(target_os = "linux")]
 fn udp_route(
+    query: &mut RouteQuery,
     local: SocketAddr,
     dst: SocketAddr,
     source: Option<std::net::IpAddr>,
@@ -109,21 +135,32 @@ fn udp_route(
     }
     let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
     req.header.flags = NLM_F_REQUEST;
+    query.sequence = query.sequence.wrapping_add(1);
+    req.header.sequence_number = query.sequence;
     req.finalize();
-    let mut bytes = vec![0; req.buffer_len()];
-    req.serialize(&mut bytes);
-    let sock = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE)?;
-    sock.send_to(&bytes, &netlink_sys::SocketAddr::new(0, 0), 0)?;
-    let mut reply = Vec::with_capacity(4096);
+    // Discard the socket on any failure: a delayed reply cannot satisfy a later send.
+    let sock = match query.socket.take() {
+        Some(socket) => socket,
+        None => netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE)?,
+    };
+    let buffer = &mut query.buffer;
+    buffer.resize(req.buffer_len(), 0);
+    req.serialize(buffer);
+    sock.send_to(buffer, &netlink_sys::SocketAddr::new(0, 0), 0)?;
+    buffer.clear();
+    buffer.reserve(4096);
     let (_, origin) = sock
-        .recv_from(&mut reply, libc::MSG_DONTWAIT)
+        .recv_from(buffer, libc::MSG_DONTWAIT)
         .map_err(|e| io::Error::other(format!("UDP route lookup: {e}")))?;
     let no_route = || io::Error::other("cannot determine kernel UDP egress");
     if origin.port_number() != 0 {
         return Err(no_route());
     }
     let msg =
-        NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply).map_err(io::Error::other)?;
+        NetlinkMessage::<RouteNetlinkMessage>::deserialize(buffer).map_err(io::Error::other)?;
+    if msg.header.sequence_number != query.sequence {
+        return Err(no_route());
+    }
     let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) = msg.payload else {
         return Err(no_route());
     };
@@ -149,11 +186,14 @@ fn udp_route(
     let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
         .to_string_lossy()
         .into_owned();
-    Ok((index, (name, String::new()), actual.ok_or_else(no_route)?))
+    let actual = actual.ok_or_else(no_route)?;
+    query.socket = Some(sock);
+    Ok((index, (name, String::new()), actual))
 }
 
 #[cfg(windows)]
 fn udp_route(
+    _query: &mut RouteQuery,
     local: SocketAddr,
     dst: SocketAddr,
     source: Option<std::net::IpAddr>,
@@ -219,8 +259,29 @@ fn submit(
     transmit: &Transmit<'_>,
     confirmed: bool,
 ) -> io::Result<()> {
+    submit_with_route(
+        socket,
+        state,
+        transmit,
+        confirmed,
+        &mut RouteQuery::default(),
+    )
+}
+
+fn submit_with_route(
+    socket: &tokio::net::UdpSocket,
+    state: &noq_udp::UdpSocketState,
+    transmit: &Transmit<'_>,
+    confirmed: bool,
+    query: &mut RouteQuery,
+) -> io::Result<()> {
     socket.try_io(Interest::WRITABLE, || {
-        check_egress(socket.local_addr()?, transmit.destination, transmit.src_ip)?;
+        check_route(
+            query,
+            socket.local_addr()?,
+            transmit.destination,
+            transmit.src_ip,
+        )?;
         if confirmed {
             state.try_send(socket.into(), transmit)
         } else {
@@ -1291,12 +1352,12 @@ impl Drop for UdpSocket {
     }
 }
 
-pin_project_lite::pin_project! {
-    pub struct UdpSender {
-        socket: Arc<UdpSocket>,
-        #[pin]
-        fut: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync + 'static>>>,
-    }
+/// A reusable sender for a UDP socket.
+pub struct UdpSender {
+    socket: Arc<UdpSocket>,
+    route: RouteQuery,
+    #[cfg(test)]
+    fail_receive_after_ready: bool,
 }
 
 impl Clone for UdpSender {
@@ -1313,7 +1374,12 @@ impl std::fmt::Debug for UdpSender {
 
 impl UdpSender {
     fn new(socket: Arc<UdpSocket>) -> Self {
-        Self { socket, fut: None }
+        Self {
+            socket,
+            route: RouteQuery::default(),
+            #[cfg(test)]
+            fail_receive_after_ready: false,
+        }
     }
 
     /// The maximum number of segments that can be sent in a single [`noq_udp::Transmit`].
@@ -1356,38 +1422,35 @@ impl UdpSender {
         cx: &mut Context,
         confirm_submission: bool,
     ) -> Poll<io::Result<()>> {
-        let mut this = self.project();
+        let this = self.get_mut();
         loop {
-            if let Err(err) = this.socket.maybe_rebind() {
-                return Poll::Ready(Err(err));
-            }
-
+            this.socket.maybe_rebind()?;
             let guard =
                 n0_future::ready!(this.socket.poll_read_socket(&this.socket.send_waker, cx));
-
-            if this.fut.is_none() {
-                let socket = this.socket.clone();
-                this.fut.set(Some(Box::pin(async move {
-                    n0_future::future::poll_fn(|cx| socket.poll_writable(cx)).await
-                })));
-            }
-            // We're forced to `unwrap` here because `Fut` may be `!Unpin`, which means we can't safely
-            // obtain an `&mut Fut` after storing it in `this.fut` when `this` is already behind `Pin`,
-            // and if we didn't store it then we wouldn't be able to keep it alive between
-            // `poll_writable` calls.
-            let result = n0_future::ready!(this.fut.as_mut().as_pin_mut().unwrap().poll(cx));
-
-            // Polling an arbitrary `Future` after it becomes ready is a logic error, so arrange for
-            // a new `Future` to be created on the next call.
-            this.fut.set(None);
-
-            // If .writable() fails, propagate the error
-            result?;
-
             let (socket, state) = guard.try_get_connected()?;
-            // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
-            #[allow(deprecated)]
-            let result = submit(socket, state, transmit, confirm_submission);
+            let ready = socket.poll_send_ready(cx);
+            if ready.is_pending() {
+                this.socket.send_waker.register(cx.waker());
+            }
+            #[cfg(test)]
+            if ready.is_ready() && std::mem::take(&mut this.fail_receive_after_ready) {
+                let _ = this
+                    .socket
+                    .handle_read_error(io::ErrorKind::NotConnected.into());
+            }
+            // Receive may have invalidated this generation after maybe_rebind.
+            // Always drop the reader before attempting repair at loop entry.
+            if this.socket.is_broken() {
+                continue;
+            }
+            if let Err(error) = std::task::ready!(ready) {
+                if let Some(error) = this.socket.handle_write_error(error) {
+                    return Poll::Ready(Err(error));
+                }
+                continue;
+            }
+            let result =
+                submit_with_route(socket, state, transmit, confirm_submission, &mut this.route);
 
             match result {
                 // We thought the socket was writable, but it wasn't, then retry so that either another
@@ -1637,6 +1700,45 @@ mod tests {
         UdpSocket::bind_with(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), opts.clone())?;
         UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), opts)?;
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn route_query_reuses_channel_but_requests_each_tuple() -> TestResult {
+        use std::os::fd::AsRawFd;
+        let mut query = RouteQuery::default();
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 1234));
+        udp_route(&mut query, local, local, None)?;
+        let fd = query.socket.as_ref().unwrap().as_raw_fd();
+        udp_route(
+            &mut query,
+            local,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 5678)),
+            None,
+        )?;
+        assert_eq!(query.sequence, 2);
+        assert_eq!(query.socket.unwrap().as_raw_fd(), fd);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sender_recovers_from_receive_failure() -> TestResult {
+        let socket = Arc::new(UdpSocket::bind_local(IpFamily::V4, 0)?);
+        let peer = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let mut sender = socket.clone().create_sender();
+        let tx = Transmit {
+            destination: peer.local_addr()?,
+            contents: b"ok",
+            src_ip: None,
+            segment_size: None,
+            ecn: None,
+        };
+        sender.fail_receive_after_ready = true;
+        std::future::poll_fn(|cx| Pin::new(&mut sender).poll_send_confirmed(&tx, cx)).await?;
+        assert!(!sender.fail_receive_after_ready);
+        assert!(!socket.is_broken());
+        assert_eq!(peer.recv_from(&mut [0; 2]).await?.0, 2);
         Ok(())
     }
 

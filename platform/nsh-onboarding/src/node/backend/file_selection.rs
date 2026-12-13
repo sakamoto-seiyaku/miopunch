@@ -49,7 +49,40 @@ impl SelectionCommit {
     }
 }
 
+// Conn #4 checks this same flag at both insertion and consumption.
+// Keep it live through the submit RPC, including on the resume path.
+#[cfg(windows)]
+#[derive(Default)]
+pub(in crate::node) struct ShareApproval(pub(super) Arc<AtomicBool>);
+
+#[cfg(windows)]
+impl Drop for ShareApproval {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn unused_approval_expires_when_its_owner_is_dropped() {
+    let approval = ShareApproval::default();
+    let cancelled = approval.0.clone();
+    assert!(!cancelled.load(Ordering::Acquire));
+    drop(approval);
+    assert!(cancelled.load(Ordering::Acquire));
+}
+
+#[cfg(windows)]
+struct Preparation {
+    id: u64,
+    peer: String,
+    approval: ShareApproval,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
 pub(crate) struct FileController {
+    #[cfg(windows)]
+    preparation: Option<Preparation>,
     selection: Option<(shares::SelectionRef, FileSelection)>,
     next_selection: u64,
     rates: shares::RateTracker,
@@ -62,6 +95,8 @@ pub(crate) struct FileController {
 impl FileController {
     pub(crate) fn new(completed: UnboundedSender<SelectionDone>) -> Self {
         Self {
+            #[cfg(windows)]
+            preparation: None,
             selection: None,
             next_selection: 0,
             rates: Default::default(),
@@ -165,6 +200,10 @@ impl FileController {
     }
 
     fn cancel_scans(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.preparation.take() {
+            job.task.abort();
+        }
         let superseded = "系统分享已被新选择替换，请重新确认。";
         if let Some(scan) = &mut self.active {
             scan.cancel.store(true, Ordering::Release);
@@ -254,6 +293,11 @@ impl FileController {
         }
     }
 
+    pub(super) fn invalidate_owner(&mut self) {
+        self.cancel_scans();
+        self.selection = None;
+    }
+
     pub(crate) async fn shutdown(&mut self) {
         self.cancel_scans();
         self.selection = None;
@@ -283,22 +327,77 @@ impl FileController {
                 };
                 client.submit_share(peer, files).await?;
             }
-            (NodeBackend::Service(control), Some((_, FileSelection::Paths(paths)))) => {
+            (NodeBackend::Service(_), Some((_, FileSelection::Paths(paths)))) => {
                 #[cfg(windows)]
-                miocube_native::windows_service::collab_files::CompanionFileDataClient::
-                    authorize_windows_companion_share_paths(&peer, paths)?;
-                rpc_ok(
-                    *control,
-                    UserControlRequest::SubmitFileShare {
+                {
+                    use miocube_native::windows_service::collab_files::CompanionFileDataClient;
+                    if self.preparation.is_some() {
+                        return Err("正在准备分享，请稍候。".into());
+                    }
+                    let approval = ShareApproval::default();
+                    let task = tokio::spawn(
+                        CompanionFileDataClient::authorize_windows_companion_share_paths_async(
+                            peer.clone(),
+                            paths.clone(),
+                            approval.0.clone(),
+                        ),
+                    );
+                    self.preparation = Some(Preparation {
+                        id,
                         peer,
-                        paths: paths.clone(),
-                    },
-                )
-                .await?;
-                self.selection = None;
+                        approval,
+                        task,
+                    });
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = paths;
+                    self.submit_prepared(host, id, peer).await?;
+                }
             }
             _ => return Err("请重新选择文件。".into()),
         }
+        Ok(())
+    }
+
+    // A JoinHandle can be polled repeatedly alongside the command inbox.
+    // Taking the preparation only after readiness keeps select! cancel-safe.
+    #[cfg(windows)]
+    pub(in crate::node) async fn prepared(
+        &mut self,
+    ) -> Result<(u64, String, ShareApproval), ClientError> {
+        let Some(job) = &mut self.preparation else {
+            return std::future::pending().await;
+        };
+        let result = (&mut job.task).await;
+        let job = self.preparation.take().expect("completed preparation");
+        result??;
+        Ok((job.id, job.peer, job.approval))
+    }
+
+    pub(super) async fn submit_prepared(
+        &mut self,
+        host: &NodeBackend<'_>,
+        id: u64,
+        peer: String,
+    ) -> Result<(), ClientError> {
+        let (NodeBackend::Service(control), Some((selected, FileSelection::Paths(paths)))) =
+            (host, &self.selection)
+        else {
+            return Err("请重新选择文件。".into());
+        };
+        if selected.id != id {
+            return Err("请重新选择文件。".into());
+        }
+        rpc_ok(
+            *control,
+            UserControlRequest::SubmitFileShare {
+                peer,
+                paths: paths.clone(),
+            },
+        )
+        .await?;
+        self.selection = None;
         Ok(())
     }
 

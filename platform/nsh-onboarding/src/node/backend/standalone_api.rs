@@ -24,10 +24,9 @@ use miocube_types::host_ipc::{
     FileTaskStatusDto, LocalApiErrorCode as Code, LocalApiRequest as Request,
     LocalApiResponse as Response, LocalApiStage as ApiStage,
 };
-use miocube_types::{
-    VerifyingKeyId,
-    virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
-};
+#[cfg(not(target_os = "android"))]
+use miocube_types::virtual_network::VirtualNetworkStatusDto;
+use miocube_types::{VerifyingKeyId, virtual_network::VirtualNetworkAclSnapshotDto};
 #[cfg(any(windows, test))]
 use std::{
     net::Ipv4Addr,
@@ -36,6 +35,7 @@ use std::{
 #[cfg(any(windows, test))]
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(not(target_os = "android"))]
 pub(super) async fn virtual_network_status(
     client: &NativeClient,
 ) -> Result<VirtualNetworkStatusDto, ClientError> {
@@ -78,10 +78,15 @@ pub(super) async fn perform_virtual_network(
             Box::pin(client.claim_virtual_network_conflict_ip(ipv4, ipv6)).await?;
         }
         Action::AdvertiseSubnetRoute {
+            #[cfg(target_os = "android")]
+            selection,
             cidr,
             label,
             backup_for,
         } => {
+            #[cfg(target_os = "android")]
+            Box::pin(client.advertise_selected_subnet(selection, cidr, label, backup_for)).await?;
+            #[cfg(not(target_os = "android"))]
             Box::pin(client.advertise_virtual_network_offer(cidr, label, None, backup_for)).await?;
         }
         Action::WithdrawSubnetRoute { offer_id } => {

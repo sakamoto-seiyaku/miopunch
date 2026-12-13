@@ -77,7 +77,40 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// This means while this batch is sending to the server no other relay protocol frames can
 /// be sent to the server, e.g. no Ping frames or so.  While the maximum packet size is
 /// rather large, each item can typically be expected to up to 1500 or the max GSO size.
-const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
+const SEND_DATAGRAM_BATCH_SIZE: usize = 8;
+
+enum Direction<R, W> {
+    Read(R),
+    Write(W),
+}
+
+async fn next_io<R, W>(
+    read_first: bool,
+    read: impl Future<Output = R>,
+    write: impl Future<Output = W>,
+) -> Direction<R, W> {
+    use std::task::Poll;
+    let mut read = pin!(read);
+    let mut write = pin!(write);
+    std::future::poll_fn(|cx| {
+        if read_first {
+            if let Poll::Ready(value) = read.as_mut().poll(cx) {
+                return Poll::Ready(Direction::Read(value));
+            }
+            write.as_mut().poll(cx).map(Direction::Write)
+        } else {
+            if let Poll::Ready(value) = write.as_mut().poll(cx) {
+                return Poll::Ready(Direction::Write(value));
+            }
+            read.as_mut().poll(cx).map(Direction::Read)
+        }
+    })
+    .await
+}
+
+fn stable_session(established: bool, uptime: Duration) -> bool {
+    established && uptime >= PING_INTERVAL
+}
 
 /// Timeout for establishing the relay connection.
 ///
@@ -163,6 +196,8 @@ struct ActiveRelayActor {
     relay_datagrams_recv: mpsc::Sender<RelayRecvDatagram>,
     /// Channel on which we queue packets to send to the relay.
     relay_datagrams_send: mpsc::Receiver<RelaySendItem>,
+    pending_send: Option<RelaySendItem>,
+    connected_at: Option<Instant>,
 
     // Other actor state.
     /// The relay server for this actor.
@@ -329,6 +364,8 @@ impl ActiveRelayActor {
             relay_datagrams_send,
             url,
             relay_client_builder,
+            pending_send: None,
+            connected_at: None,
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
@@ -395,9 +432,12 @@ impl ActiveRelayActor {
                 &self.url,
                 RelayConnectionState::Disconnected { last_failure },
             );
-            if !was_established {
-                // If dialing failed, or if the relay connection failed before we received a pong,
-                // we wait an exponentially increasing time until we attempt to reconnect again.
+            let uptime = self
+                .connected_at
+                .take()
+                .map_or(Duration::ZERO, |at| at.elapsed());
+            if !stable_session(was_established, uptime) {
+                // An immediate Pong followed by EOF still counts as a failure.
                 let Some(delay) = backoff.next() else {
                     debug!("retries exceeded");
                     break;
@@ -407,8 +447,7 @@ impl ActiveRelayActor {
                     break;
                 }
             } else {
-                // If the relay connection remained established long enough so that we received a pong
-                // from the relay server, we reset the backoff and attempt to reconnect immediately.
+                // Allow a fast first reconnect after sustained service.
                 backoff = Self::build_backoff();
             }
         }
@@ -453,7 +492,16 @@ impl ActiveRelayActor {
                         debug!("Inbox closed, shutdown.");
                         return false;
                     };
+                    if matches!(msg, ActiveRelayMessage::CheckConnection { .. }) {
+                        // A changed attachment merits an immediate attempt,
+                        // but does not prove the server has stabilized.
+                        return true;
+                    }
                     self.handle_msg_while_disconnected(msg);
+                }
+                pending = Self::next_pending(&mut self.relay_datagrams_send, &mut self.pending_send) => {
+                    let Some(at) = pending else { return false; };
+                    self.note_demand(at);
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -485,7 +533,10 @@ impl ActiveRelayActor {
     fn build_backoff() -> impl Backoff {
         ExponentialBuilder::new()
             .with_min_delay(Duration::from_millis(10))
-            .with_max_delay(Duration::from_secs(16))
+            // backon adds up to another base delay *after* applying this
+            // cap. Keep the jittered sleep within one heartbeat so even a
+            // quiet home relay retries before QUIC's idle window runs out.
+            .with_max_delay(PING_INTERVAL / 2)
             .with_jitter()
             .without_max_times()
             .build()
@@ -529,6 +580,7 @@ impl ActiveRelayActor {
             .set_status(&self.url, RelayConnectionState::Connected);
         self.unavailable.send_replace(false);
         self.metrics.relay_conns_success.inc();
+        self.connected_at = Some(Instant::now());
         let res = self
             .run_connected(client)
             .instrument(info_span!("connected"))
@@ -542,10 +594,42 @@ impl ActiveRelayActor {
         res
     }
 
-    fn reset_inactive_timeout(&mut self) {
+    fn note_demand(&mut self, queued_at: Instant) {
         self.inactive_timeout
             .as_mut()
-            .reset(Instant::now() + RELAY_INACTIVE_CLEANUP_TIME);
+            .reset(queued_at + RELAY_INACTIVE_CLEANUP_TIME);
+    }
+
+    // One staged FIFO head spans dial attempts and backoff. Waiting on an
+    // empty queue has no timer, and expiring the head is not new demand.
+    async fn next_pending(
+        queue: &mut mpsc::Receiver<RelaySendItem>,
+        head: &mut Option<RelaySendItem>,
+    ) -> Option<Instant> {
+        loop {
+            if let Some(item) = head.as_ref() {
+                time::sleep_until(item.queued_at + UNDELIVERABLE_DATAGRAM_TIMEOUT).await;
+                *head = None;
+            }
+            let item = queue.recv().await?;
+            if item.live() {
+                let queued_at = item.queued_at;
+                *head = Some(item);
+                return Some(queued_at);
+            }
+        }
+    }
+
+    async fn receive_batch(
+        queue: &mut mpsc::Receiver<RelaySendItem>,
+        head: &mut Option<RelaySendItem>,
+        batch: &mut Vec<RelaySendItem>,
+    ) -> usize {
+        if let Some(item) = head.take() {
+            batch.push(item);
+            return 1;
+        }
+        queue.recv_many(batch, SEND_DATAGRAM_BATCH_SIZE).await
     }
 
     fn set_home_relay(&mut self, is_home: bool) {
@@ -566,16 +650,6 @@ impl ActiveRelayActor {
     /// connection is established, and `Some(Err(err))` if dialing the relay failed.
     async fn run_dialing(&mut self) -> Option<Result<iroh_relay::client::Client, DialError>> {
         trace!("Actor loop: connecting to relay.");
-
-        // We regularly flush the relay_datagrams_send queue so it is not full of stale
-        // packets while reconnecting.  Those datagrams are dropped and the QUIC congestion
-        // controller will have to handle this (DISCO packets do not yet have retry).  This
-        // is not an ideal mechanism, an alternative approach would be to use
-        // e.g. ConcurrentQueue with force_push, though now you might still send very stale
-        // packets when eventually connected.  So perhaps this is a reasonable compromise.
-        let mut send_datagram_flush = time::interval(UNDELIVERABLE_DATAGRAM_TIMEOUT);
-        send_datagram_flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        send_datagram_flush.reset(); // Skip the immediate interval
 
         let dialing_fut = self.dial_relay();
         tokio::pin!(dialing_fut);
@@ -614,15 +688,9 @@ impl ActiveRelayActor {
                     };
                     self.handle_msg_while_disconnected(msg);
                 }
-                _ = send_datagram_flush.tick() => {
-                    self.reset_inactive_timeout();
-                    let mut logged = false;
-                    while self.relay_datagrams_send.try_recv().is_ok() {
-                        if !logged {
-                            debug!(?UNDELIVERABLE_DATAGRAM_TIMEOUT, "Dropping datagrams to send.");
-                            logged = true;
-                        }
-                    }
+                pending = Self::next_pending(&mut self.relay_datagrams_send, &mut self.pending_send) => {
+                    let Some(at) = pending else { break None; };
+                    self.note_demand(at);
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -684,6 +752,7 @@ impl ActiveRelayActor {
 
         // A buffer to pass through multiple datagrams at once as an optimisation.
         let mut send_datagrams_buf = Vec::with_capacity(SEND_DATAGRAM_BATCH_SIZE);
+        let mut read_first = true;
 
         // Regularly send pings so we know the connection is healthy.
         // The first ping will be sent immediately.
@@ -763,50 +832,50 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                count = self.relay_datagrams_send.recv_many(
-                    &mut send_datagrams_buf,
-                    SEND_DATAGRAM_BATCH_SIZE,
-                ) => {
-                    if count == 0 {
-                        warn!("Datagram inbox closed, shutdown");
-                        break Ok(());
-                    };
-                    self.reset_inactive_timeout();
-                    // TODO(frando): can we avoid the clone here?
-                    let metrics = self.metrics.clone();
-                    let relay = self.url.clone();
-                    let flush_start = Instant::now();
-                    let packet_iter = send_datagrams_buf.drain(..).filter(|item| !item.relay_released()).map(|item| {
-                        trace_datagrams("relay-send", &relay, item.remote_endpoint, &item.datagrams);
-                        metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
-                        Ok(ClientToRelayMsg::Datagrams {
-                            dst_endpoint_id: item.remote_endpoint,
-                            datagrams: item.datagrams,
-                        })
-                    });
-                    let mut packet_stream = n0_future::stream::iter(packet_iter);
-                    let fut = client_sink.send_all(&mut packet_stream);
-                    let result = self.run_sending(fut, &mut state, &mut client_stream).await;
-                    relay_diagnostic(format_args!("flush relay={} count={count} elapsed_ms={} ok={}",
-                        self.url.host_str().unwrap_or_default(), flush_start.elapsed().as_millis(), result.is_ok()));
-                    result?;
-                }
-                msg = client_stream.next() => {
-                    let Some(msg) = msg else {
-                        break Err(e!(RunError::StreamClosedServer));
-                    };
-                    match msg {
-                        Ok(msg) => {
-                            self.handle_relay_msg(msg, &mut state);
-                            // reset the ping timer, we have just received a message
-                            ping_interval.reset();
-                        },
-                        Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
-                    }
-                }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
-                    debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (running).");
                     break Ok(());
+                }
+                io = next_io(
+                    read_first,
+                    client_stream.next(),
+                    Self::receive_batch(&mut self.relay_datagrams_send, &mut self.pending_send, &mut send_datagrams_buf),
+                ) => match io {
+                    Direction::Read(msg) => {
+                        read_first = false;
+                        match msg {
+                            None => break Err(e!(RunError::StreamClosedServer)),
+                            Some(Err(err)) => break Err(e!(RunError::ClientStreamRead, err)),
+                            Some(Ok(msg)) => {
+                                self.handle_relay_msg(msg, &mut state);
+                                ping_interval.reset();
+                            }
+                        }
+                    }
+                    Direction::Write(0) => break Ok(()),
+                    Direction::Write(count) => {
+                        read_first = true;
+                        if let Some(at) = send_datagrams_buf.iter().filter(|item| item.live()).map(|item| item.queued_at).max() {
+                            self.note_demand(at);
+                        } else {
+                            send_datagrams_buf.clear();
+                            continue;
+                        }
+                        let metrics = self.metrics.clone();
+                        let relay = self.url.clone();
+                        let flush_start = Instant::now();
+                        let packet_iter = send_datagrams_buf.drain(..).filter(RelaySendItem::live).map(|item| {
+                            let datagrams = item.frame.datagrams();
+                            trace_datagrams("relay-send", &relay, item.remote_endpoint, datagrams);
+                            metrics.send_relay.inc_by(datagrams.contents.len() as _);
+                            Ok(ClientToRelayMsg::Prepared(item.frame))
+                        });
+                        let mut packet_stream = n0_future::stream::iter(packet_iter);
+                        let fut = client_sink.send_all(&mut packet_stream);
+                        let result = self.run_sending(fut, &mut state, &mut client_stream).await;
+                        relay_diagnostic(format_args!("flush relay={} count={count} elapsed_ms={} ok={}",
+                            self.url.host_str().unwrap_or_default(), flush_start.elapsed().as_millis(), result.is_ok()));
+                        result?;
+                    }
                 }
             }
         };
@@ -883,6 +952,9 @@ impl ActiveRelayActor {
                     endpoint_id.fmt_short()
                 ));
                 state.endpoints_present.remove(&endpoint_id);
+                if state.last_packet_src == Some(endpoint_id) {
+                    state.last_packet_src = None;
+                }
             }
             RelayToClientMsg::Ping(data) => state.pong_pending = Some(data),
             RelayToClientMsg::Pong(data) => {
@@ -948,6 +1020,7 @@ impl ActiveRelayActor {
 
         let mut timeout = pin!(time::sleep(send_timeout));
         let mut sending_fut = pin!(sending_fut);
+        let mut read_first = true;
         let res = loop {
             tokio::select! {
                 biased;
@@ -969,28 +1042,20 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                res = &mut sending_fut => {
-                    match res {
-                        Ok(_) => break Ok(()),
-                        Err(err) => break Err(err),
-                    }
-                }
                 _ = state.ping_tracker.timeout() => {
                     break Err(e!(RunError::PingTimeout));
                 }
-                // No need to read the inbox or datagrams to send.
-                msg = client_stream.next() => {
-                    let Some(msg) = msg else {
-                        break Err(e!(RunError::StreamClosedServer));
-                    };
-                    match msg {
-                        Ok(msg) => self.handle_relay_msg(msg, state),
-                        Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
-                    }
-                }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
-                    debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (sending).");
                     break Ok(());
+                }
+                io = next_io(read_first, client_stream.next(), &mut sending_fut) => match io {
+                    Direction::Write(result) => break result.map(|_| ()),
+                    Direction::Read(None) => break Err(e!(RunError::StreamClosedServer)),
+                    Direction::Read(Some(Err(err))) => break Err(e!(RunError::ClientStreamRead, err)),
+                    Direction::Read(Some(Ok(msg))) => {
+                        read_first = false;
+                        self.handle_relay_msg(msg, state);
+                    }
                 }
             }
         };
@@ -1070,12 +1135,33 @@ pub(crate) struct RelaySendItem {
     /// The destination for the datagrams.
     pub(crate) remote_endpoint: EndpointId,
     /// One or more datagrams to send.
-    pub(crate) datagrams: Datagrams,
+    pub(super) frame: relay::protos::relay::PreparedDatagrams,
+    pub(super) queued_at: Instant,
     /// A scoped bootstrap attempt must send through its own relay.
     pub(crate) exact: Option<Arc<super::super::RelayBootstrap>>,
 }
 
 impl RelaySendItem {
+    fn live(&self) -> bool {
+        !self.relay_released() && self.queued_at.elapsed() < UNDELIVERABLE_DATAGRAM_TIMEOUT
+    }
+
+    #[cfg(test)]
+    fn test(url: RelayUrl, remote_endpoint: EndpointId, data: Datagrams) -> Self {
+        Self {
+            url,
+            remote_endpoint,
+            frame: relay::protos::relay::PreparedDatagrams::new(
+                remote_endpoint,
+                data.ecn,
+                data.segment_size,
+                &data.contents,
+            ),
+            exact: None,
+            queued_at: Instant::now(),
+        }
+    }
+
     fn relay_released(&self) -> bool {
         self.exact
             .as_ref()
@@ -1863,7 +1949,10 @@ pub(super) async fn test_relay_send_isolation(
     );
     for index in 0u32..64 {
         let item = stalled_exit.recv().await.unwrap();
-        assert_eq!(item.datagrams.contents.as_ref(), index.to_be_bytes());
+        assert_eq!(
+            item.frame.datagrams().contents.as_ref(),
+            index.to_be_bytes()
+        );
     }
     poll_fn(|cx| sender.poll_send(cx, stalled_url.clone(), peer, &pending, None)).await?;
     assert_eq!(
@@ -1871,7 +1960,8 @@ pub(super) async fn test_relay_send_isolation(
             .recv()
             .await
             .unwrap()
-            .datagrams
+            .frame
+            .datagrams()
             .contents
             .as_ref(),
         b"pending-A"
@@ -1893,6 +1983,52 @@ pub(crate) struct RelayRecvDatagram {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn staged_packet_expires_across_backoff() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let item = RelaySendItem::test(
+            "https://relay.invalid".parse().unwrap(),
+            SecretKey::from_bytes(&[2; 32]).public(),
+            Datagrams::from(b"x"),
+        );
+        let mut head = None;
+        tx.send(item).await.unwrap();
+        ActiveRelayActor::next_pending(&mut rx, &mut head)
+            .await
+            .unwrap();
+        tokio::time::advance(UNDELIVERABLE_DATAGRAM_TIMEOUT).await;
+        assert!(!head.as_ref().unwrap().live());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                ActiveRelayActor::next_pending(&mut rx, &mut head)
+            )
+            .await
+            .is_err()
+        );
+        assert!(head.is_none());
+    }
+
+    #[tokio::test]
+    async fn ready_read_and_write_follow_turn() {
+        use super::{Direction, next_io};
+        assert!(matches!(
+            next_io(true, async {}, async {}).await,
+            Direction::Read(())
+        ));
+        assert!(matches!(
+            next_io(false, async {}, async {}).await,
+            Direction::Write(())
+        ));
+    }
+
+    #[test]
+    fn immediate_pong_does_not_reset_retry() {
+        assert!(!super::stable_session(true, Duration::from_millis(250)));
+        assert!(!super::stable_session(false, super::PING_INTERVAL));
+        assert!(super::stable_session(true, super::PING_INTERVAL));
+    }
+
     #[test]
     fn relay_checks_liveness_when_interfaces_are_unknown() {
         let local = "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap();
@@ -2091,12 +2227,7 @@ mod tests {
                             datagrams,
                         } = recv;
                         info!(from = %src.fmt_short(), "Received datagram");
-                        let send = RelaySendItem {
-                            url,
-                            remote_endpoint: src,
-                            datagrams,
-                            exact: None,
-                        };
+                        let send = RelaySendItem::test(url, src, datagrams);
                         send_datagram_tx.send(send).await.ok();
                     }
                 }
@@ -2132,14 +2263,16 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async move {
             loop {
                 let res = tokio::time::timeout(UNDELIVERABLE_DATAGRAM_TIMEOUT, async {
-                    tx.send(item.clone()).await.std_context("send item")?;
+                    let mut retry = item.clone();
+                    retry.queued_at = super::Instant::now();
+                    tx.send(retry).await.std_context("send item")?;
                     let RelayRecvDatagram {
                         url: _,
                         src: _,
                         datagrams,
                     } = rx.recv().await.unwrap();
 
-                    assert_eq!(datagrams, item.datagrams);
+                    assert_eq!(datagrams, *item.frame.datagrams());
 
                     Ok::<_, Error>(())
                 })
@@ -2157,9 +2290,10 @@ mod tests {
     async fn send_routed(sender: &mut RelaySender, item: &RelaySendItem) -> std::io::Result<()> {
         let transmit = Transmit {
             ecn: None,
-            contents: &item.datagrams.contents,
+            contents: &item.frame.datagrams().contents,
             segment_size: item
-                .datagrams
+                .frame
+                .datagrams()
                 .segment_size
                 .map(|size| usize::from(size.get())),
         };
@@ -2185,7 +2319,7 @@ mod tests {
                 let result = tokio::time::timeout(UNDELIVERABLE_DATAGRAM_TIMEOUT, async {
                     send_routed(sender, &item).await.std_context("send item")?;
                     let datagram = rx.recv().await.unwrap();
-                    assert_eq!(datagram.datagrams, item.datagrams);
+                    assert_eq!(datagram.datagrams, *item.frame.datagrams());
                     Ok::<_, Error>(())
                 })
                 .await;
@@ -2262,12 +2396,8 @@ mod tests {
 
         // Send a datagram to our echo endpoint.
         info!("first echo");
-        let hello_send_item = RelaySendItem {
-            url: relay_url.clone(),
-            remote_endpoint: peer_endpoint,
-            datagrams: Datagrams::from(b"hello"),
-            exact: None,
-        };
+        let hello_send_item =
+            RelaySendItem::test(relay_url.clone(), peer_endpoint, Datagrams::from(b"hello"));
         send_recv_echo(
             hello_send_item.clone(),
             &send_datagram_tx,
@@ -2447,21 +2577,15 @@ mod tests {
         let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url.clone());
         let (msg_tx, mut sender, mut datagram_recv_rx, _task) =
             setup_relay_actor(Default::default());
-        let undialable = RelaySendItem {
-            remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
-            url: "x://h/".parse().unwrap(),
-            datagrams: Datagrams::from(b"lost"),
-            exact: None,
-        };
+        let undialable = RelaySendItem::test(
+            "x://h/".parse().unwrap(),
+            SecretKey::from_bytes(&[2u8; 32]).public(),
+            Datagrams::from(b"lost"),
+        );
         send_routed(&mut sender, &undialable)
             .await
             .std_context("relay actor alive")?;
-        let hello = RelaySendItem {
-            remote_endpoint: peer_endpoint,
-            url: relay_url,
-            datagrams: Datagrams::from(b"hello"),
-            exact: None,
-        };
+        let hello = RelaySendItem::test(relay_url, peer_endpoint, Datagrams::from(b"hello"));
         send_recv_echo_routed(hello.clone(), &mut sender, &mut datagram_recv_rx).await?;
 
         for _ in 0..100 {
@@ -2587,26 +2711,20 @@ mod tests {
         let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url.clone());
         let metrics = Arc::new(SocketMetrics::default());
         let (_msg_tx, mut sender, mut datagram_recv_rx, _task) = setup_relay_actor(metrics.clone());
-        let hello = RelaySendItem {
-            remote_endpoint: peer_endpoint,
-            url: relay_url,
-            datagrams: Datagrams::from(b"hello"),
-            exact: None,
-        };
+        let hello = RelaySendItem::test(relay_url, peer_endpoint, Datagrams::from(b"hello"));
         send_recv_echo_routed(hello.clone(), &mut sender, &mut datagram_recv_rx).await?;
 
-        let undialable = RelaySendItem {
-            remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
-            url: "foo://x/".parse().unwrap(),
-            datagrams: Datagrams::from(b"lost"),
-            exact: None,
-        };
+        let undialable = RelaySendItem::test(
+            "foo://x/".parse().unwrap(),
+            SecretKey::from_bytes(&[2u8; 32]).public(),
+            Datagrams::from(b"lost"),
+        );
         send_routed(&mut sender, &undialable)
             .await
             .std_context("relay actor alive")?;
         let transmit = Transmit {
             ecn: None,
-            contents: &undialable.datagrams.contents,
+            contents: &undialable.frame.datagrams().contents,
             segment_size: None,
         };
         let saturated = std::future::poll_fn(|cx| {
@@ -2715,7 +2833,7 @@ mod tests {
         // Query the actor while it waits out the backoff delay. The reply must
         // arrive well before the delay elapses; before the backoff wait
         // serviced the priority inbox, this reply only arrived after the
-        // remaining backoff delay (up to 16s).
+        // remaining backoff delay (up to one ping interval).
         let (tx, rx) = oneshot::channel();
         prio_inbox_tx
             .send(ActiveRelayPrioMessage::HasEndpointRoute(peer, tx))
@@ -2728,8 +2846,22 @@ mod tests {
         assert!(!reply, "a disconnected relay has no endpoint routes");
 
         // The backoff itself still runs to completion.
-        let (_actor, keep_running) = backoff.await.expect("backoff task panicked");
+        let (mut actor, keep_running) = backoff.await.expect("backoff task panicked");
         assert!(keep_running, "backoff should complete normally");
+        _inbox_tx
+            .send(ActiveRelayMessage::CheckConnection {
+                local_ips: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                actor.sleep_backoff(Duration::from_secs(10))
+            )
+            .await
+            .unwrap()
+        );
     }
 
     #[test]

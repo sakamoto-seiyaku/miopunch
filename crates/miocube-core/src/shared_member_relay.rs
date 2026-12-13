@@ -9,16 +9,16 @@ use iroh::{
     },
 };
 use iroh_base::CustomAddr;
-use n0_future::time::timeout;
+use n0_future::time::{Instant, sleep, timeout};
 use n0_watcher::{Direct, Watchable};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::{CancellationToken, PollSender};
 
 pub const FIND: u8 = 0;
@@ -124,8 +124,86 @@ struct Received {
     packet: Packet,
 }
 
+type Retire = Box<dyn FnOnce() + Send + Sync>;
+
+#[derive(Default)]
+struct Mapping {
+    owners: usize,
+    callbacks: Vec<Retire>,
+}
+
+#[derive(Default)]
+struct MappingBook(Mutex<BTreeMap<CustomAddr, Mapping>>);
+
+impl std::fmt::Debug for MappingBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappingBook").finish_non_exhaustive()
+    }
+}
+
+// Claim addresses before exposing them to iroh. Another installed MID1
+// carrier can use the same transport ID, so ID alone is not ownership.
+// A remote route may span several successive local attachments.
+#[derive(Debug)]
+struct LinkMappings {
+    book: Arc<MappingBook>,
+    via: EndpointId,
+    routes: Mutex<BTreeSet<Route>>,
+}
+
+impl LinkMappings {
+    fn new(book: &Arc<MappingBook>, via: EndpointId, local: Route) -> Self {
+        let mappings = Self {
+            book: book.clone(),
+            via,
+            routes: Mutex::default(),
+        };
+        mappings.claim(local);
+        mappings
+    }
+
+    fn owns(&self, route: Route) -> bool {
+        self.routes.lock().unwrap().contains(&route)
+    }
+
+    fn claim(&self, route: Route) {
+        let mut routes = self.routes.lock().unwrap();
+        if routes.insert(route) {
+            let address = relay_address(self.via, route);
+            self.book
+                .0
+                .lock()
+                .unwrap()
+                .entry(address)
+                .or_default()
+                .owners += 1;
+        }
+    }
+}
+
+impl Drop for LinkMappings {
+    fn drop(&mut self) {
+        let mut retired = Vec::new();
+        {
+            let mut book = self.book.0.lock().unwrap();
+            for &route in self.routes.get_mut().unwrap().iter() {
+                let address = relay_address(self.via, route);
+                let mapping = book.get_mut(&address).expect("claimed MID1 route");
+                mapping.owners -= 1;
+                if mapping.owners == 0 {
+                    retired.extend(book.remove(&address).unwrap().callbacks);
+                }
+            }
+        }
+        for retire in retired {
+            retire();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Link {
+    mappings: LinkMappings,
     route: Route,
     original: WeakConnectionHandle,
     stopped: CancellationToken,
@@ -138,12 +216,114 @@ impl Link {
     }
 }
 
+const FIND_CONCURRENCY: usize = 16;
+const MISS_LIMIT: usize = 128;
+const RECHECK: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Default)]
+struct Searches {
+    pending: BTreeMap<EndpointId, watch::Receiver<Option<CustomAddr>>>,
+    misses: VecDeque<(EndpointId, Instant)>,
+}
+
+impl Searches {
+    fn missed(&mut self, peer: EndpointId, now: Instant) -> bool {
+        while self.misses.front().is_some_and(|(_, until)| *until <= now) {
+            self.misses.pop_front();
+        }
+        self.misses.iter().any(|(target, _)| *target == peer)
+    }
+
+    fn finish(&mut self, peer: EndpointId, found: bool, now: Instant) {
+        self.misses.retain(|(target, _)| *target != peer);
+        if !found {
+            if self.misses.len() == MISS_LIMIT {
+                self.misses.pop_front();
+            }
+            self.misses.push_back((peer, now + RECHECK));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Generation {
+    revision: u64,
+    retired: CancellationToken,
+    searches: Mutex<Searches>,
+}
+
+impl Generation {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            retired: CancellationToken::new(),
+            searches: Mutex::default(),
+        }
+    }
+}
+
+// Cancellation (including a dropped candidate stream) must release the pair.
+// A follower can then take over within its own deadline.
+struct Lookup<'a> {
+    generation: &'a Generation,
+    peer: EndpointId,
+    result: watch::Sender<Option<CustomAddr>>,
+}
+
+impl Drop for Lookup<'_> {
+    fn drop(&mut self) {
+        self.generation
+            .searches
+            .lock()
+            .unwrap()
+            .pending
+            .remove(&self.peer);
+    }
+}
+
+#[derive(Debug)]
+struct Tracked {
+    outer: Outer,
+    generation: Arc<Generation>,
+}
+
 #[derive(Debug)]
 struct State {
     enabled: Option<CancellationToken>,
-    outers: BTreeMap<EndpointId, Outer>,
+    outers: BTreeMap<EndpointId, Tracked>,
+    // Live revisions only. Coalesced watch notifications cannot lose an
+    // addition; a removed generation cannot be rediscovered by a late wake.
+    additions: BTreeMap<u64, EndpointId>,
+    revision: u64,
+    enabled_at: u64,
     links: BTreeMap<EndpointId, Arc<Link>>,
+    // path_abandoned is the last-user notification, not a per-path count.
+    associated: BTreeMap<CustomAddr, LinkMappings>,
     incoming: Option<mpsc::Sender<Received>>,
+}
+
+impl State {
+    fn remove_outer(&mut self, peer: EndpointId) {
+        if let Some(old) = self.outers.remove(&peer) {
+            old.generation.retired.cancel();
+            self.additions.remove(&old.generation.revision);
+        }
+        MemberRelay::retire_link(self, peer);
+    }
+
+    fn changed_since(&self, cursor: &mut u64, peer: EndpointId) -> Vec<EndpointId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let after = if *cursor < self.enabled_at {
+            0
+        } else {
+            *cursor
+        };
+        *cursor = self.revision;
+        self.additions
+            .range((Excluded(after), Unbounded))
+            .filter_map(|(_, &via)| (via != peer).then_some(via))
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -151,6 +331,8 @@ struct Shared {
     state: Mutex<State>,
     addresses: Watchable<Vec<CustomAddr>>,
     topology: watch::Sender<()>,
+    budget: Semaphore,
+    mappings: Arc<MappingBook>,
 }
 
 /// One endpoint transport whose registrations come and go with its outer sessions.
@@ -163,11 +345,17 @@ impl MemberRelay {
             state: Mutex::new(State {
                 enabled: enabled.then(CancellationToken::new),
                 outers: BTreeMap::new(),
+                additions: BTreeMap::new(),
+                revision: 0,
+                enabled_at: 0,
                 links: BTreeMap::new(),
+                associated: BTreeMap::new(),
                 incoming: None,
             }),
             addresses: Watchable::new(Vec::new()),
             topology: watch::Sender::new(()),
+            budget: Semaphore::new(FIND_CONCURRENCY),
+            mappings: Arc::default(),
         }))
     }
 
@@ -184,6 +372,12 @@ impl MemberRelay {
             if let Some(epoch) = state.enabled.take() {
                 epoch.cancel();
             }
+            state.revision += 1;
+            state.enabled_at = state.revision;
+            for tracked in state.outers.values_mut() {
+                tracked.generation.retired.cancel();
+                tracked.generation = Arc::new(Generation::new(tracked.generation.revision));
+            }
             state.links.clear();
             self.publish(&state);
             state.enabled = enabled.then(CancellationToken::new);
@@ -198,13 +392,19 @@ impl MemberRelay {
     pub fn track(&self, connection: &MemberConnection) -> OuterRegistration {
         let peer = connection.remote_id();
         let mut state = self.0.state.lock().unwrap();
-        Self::retire_link(&mut state, peer);
+        state.remove_outer(peer);
+        state.revision += 1;
+        let revision = state.revision;
+        state.additions.insert(revision, peer);
         state.outers.insert(
             peer,
-            Outer {
-                connection: connection.clone(),
-                #[cfg(not(target_arch = "wasm32"))]
-                register: Default::default(),
+            Tracked {
+                generation: Arc::new(Generation::new(revision)),
+                outer: Outer {
+                    connection: connection.clone(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    register: Default::default(),
+                },
             },
         );
         self.publish(&state);
@@ -213,13 +413,19 @@ impl MemberRelay {
         OuterRegistration {
             relay: self.clone(),
             peer,
-            stable: connection.stable_id(),
+            revision,
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn outer(&self, peer: EndpointId) -> Option<Outer> {
-        self.0.state.lock().unwrap().outers.get(&peer).cloned()
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .outers
+            .get(&peer)
+            .map(|tracked| tracked.outer.clone())
     }
 
     fn retire_link(state: &mut State, via: EndpointId) {
@@ -252,64 +458,165 @@ impl MemberRelay {
             .map(|(&id, link)| (id, link.clone()))
     }
 
+    fn send_link(&self, address: &CustomAddr) -> Option<(EndpointId, Arc<Link>)> {
+        let via = relay_via_bytes(address)?;
+        let state = self.0.state.lock().unwrap();
+        let (&id, link) = state.links.get_key_value(via)?;
+        if !link.live() {
+            return None;
+        }
+        if state.associated.contains_key(address) {
+            let route = address.data()[32..].try_into().expect("MID1 route");
+            if !link.mappings.owns(route) {
+                // A retired path still pins the old mappings, not permission
+                // to send through an unrelated replacement registration.
+                return None;
+            }
+        }
+        Some((id, link.clone()))
+    }
+
     pub fn permits_address(&self, address: &CustomAddr) -> bool {
-        relay_via_bytes(address).is_some_and(|via| self.link(via).is_some())
+        self.send_link(address).is_some()
+    }
+
+    fn claim_remote(&self, address: &CustomAddr, expected: Option<&Generation>) -> bool {
+        let Some(via) = relay_via_bytes(address) else {
+            return false;
+        };
+        let state = self.0.state.lock().unwrap();
+        if let Some(generation) = expected
+            && !state
+                .outers
+                .get(via)
+                .is_some_and(|tracked| std::ptr::eq(tracked.generation.as_ref(), generation))
+        {
+            return false;
+        }
+        let Some(link) = state.links.get(via).filter(|link| link.live()) else {
+            return false;
+        };
+        link.mappings
+            .claim(address.data()[32..].try_into().expect("MID1 route"));
+        link.live()
     }
 
     /// Find a route through each current outer session within the caller's
     /// existing budget. Slow or full providers do not stall the other lanes.
     pub fn candidates(&self, peer: EndpointId) -> Option<impl Stream<Item = CustomAddr> + use<>> {
-        let (epoch, mut outers) = {
+        self.search(peer, &mut 0, None, false)
+    }
+
+    fn search(
+        &self,
+        peer: EndpointId,
+        cursor: &mut u64,
+        retry: Option<&mut u64>,
+        maintenance: bool,
+    ) -> Option<impl Stream<Item = CustomAddr> + use<>> {
+        let mut outers = {
             let state = self.0.state.lock().unwrap();
-            let outers = state
-                .outers
-                .iter()
-                .filter(|(via, _)| **via != peer)
-                .map(|(_, outer)| outer.connection.clone())
-                .collect::<Vec<_>>();
-            (state.enabled.clone()?, outers)
+            state.enabled.as_ref()?;
+            let changed = if let Some(last) = retry {
+                // Recheck one outer at a time even when its remote topology
+                // changes without any local session transition.
+                use std::ops::Bound::{Excluded, Unbounded};
+                let (&revision, &next) = state
+                    .additions
+                    .range((Excluded(*last), Unbounded))
+                    .chain(state.additions.iter())
+                    .find(|(_, via)| **via != peer)?;
+                *last = revision;
+                vec![next]
+            } else {
+                state.changed_since(cursor, peer)
+            };
+            changed
+                .into_iter()
+                .map(|via| {
+                    let item = &state.outers[&via];
+                    (item.outer.connection.clone(), item.generation.clone())
+                })
+                .collect::<Vec<_>>()
         };
-        outers.retain(eligible_outer);
+        outers.retain(|(outer, _)| eligible_outer(outer));
         if outers.is_empty() {
             return None;
         }
         let relay = self.clone();
-        let register = move |outer: MemberConnection| {
+        Some(stream::iter(outers).map(move |(outer, generation)| {
             let relay = relay.clone();
-            let epoch = epoch.clone();
             async move {
-                if !eligible_outer(&outer) {
-                    return None;
-                }
-                let request = async {
-                    let mut stream = outer.open_relay_bi().await?;
-                    let (send, recv) = stream.streams();
-                    send.write_all(&[FIND]).await?;
-                    send.write_all(peer.as_bytes()).await?;
-                    send.finish().map_err(io::Error::other)?;
-                    let mut route = [0; 16];
-                    recv.read_exact(&mut route)
-                        .await
-                        .map_err(io::Error::other)?;
-                    let addr = relay_address(outer.remote_id(), route);
-                    if !relay.permits_address(&addr) {
-                        return Err(io::ErrorKind::NotConnected.into());
-                    }
-                    Ok::<_, io::Error>(addr)
-                };
                 tokio::select! {
                     biased;
-                    _ = epoch.cancelled() => None,
-                    result = timeout(STREAM_SETUP, request) => result.ok()?.ok(),
+                    _ = generation.retired.cancelled() => None,
+                    result = timeout(STREAM_SETUP, relay.find(&outer, &generation, peer, maintenance)) => result.ok().flatten(),
                 }
             }
+        }).buffer_unordered(FIND_CONCURRENCY).filter_map(std::future::ready))
+    }
+
+    async fn find(
+        &self,
+        outer: &MemberConnection,
+        generation: &Generation,
+        peer: EndpointId,
+        maintenance: bool,
+    ) -> Option<CustomAddr> {
+        let lookup = loop {
+            let mut follower = {
+                let mut searches = generation.searches.lock().unwrap();
+                if maintenance && searches.missed(peer, Instant::now()) {
+                    return None;
+                }
+                if let Some(result) = searches.pending.get(&peer) {
+                    result.clone()
+                } else {
+                    let (result, receiver) = watch::channel(None);
+                    searches.pending.insert(peer, receiver);
+                    break Lookup {
+                        generation,
+                        peer,
+                        result,
+                    };
+                }
+            };
+            if follower.changed().await.is_ok() {
+                let address = follower.borrow().clone()?;
+                return (eligible_outer(outer)
+                    && !generation.retired.is_cancelled()
+                    && self.permits_address(&address))
+                .then_some(address);
+            }
         };
-        Some(
-            stream::iter(outers)
-                .map(register)
-                .buffer_unordered(16)
-                .filter_map(std::future::ready),
-        )
+        let _permit = self.0.budget.acquire().await.ok()?;
+        if generation.retired.is_cancelled() || !eligible_outer(outer) {
+            return None;
+        }
+        let request = async {
+            let mut stream = outer.open_relay_bi().await?;
+            let (send, recv) = stream.streams();
+            send.write_all(&[FIND]).await?;
+            send.write_all(peer.as_bytes()).await?;
+            send.finish().map_err(io::Error::other)?;
+            let mut route = [0; 16];
+            recv.read_exact(&mut route)
+                .await
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>(relay_address(outer.remote_id(), route))
+        };
+        let address = request.await.ok().filter(|addr| {
+            !generation.retired.is_cancelled()
+                && eligible_outer(outer)
+                && self.claim_remote(addr, Some(generation))
+        });
+        generation
+            .searches
+            .lock()
+            .unwrap()
+            .finish(peer, address.is_some(), Instant::now());
+        lookup.result.send_replace(address.clone());
+        address
     }
 
     /// Offer a setup result to the original QUIC dialer, which alone can
@@ -341,7 +648,7 @@ impl MemberRelay {
             .map_err(|_| io::ErrorKind::TimedOut)?
             .map_err(io::Error::other)?;
         let address = CustomAddr::from_parts(wire::DATA_TRANSPORT_ID, &bytes);
-        if !self.permits_address(&address) {
+        if !self.claim_remote(&address, None) {
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(address)
@@ -358,11 +665,26 @@ impl MemberRelay {
     ) {
         let mut topology = self.0.topology.subscribe();
         let mut paths = connection.connection().path_events();
+        let mut cursor = 0;
+        let mut last_retry = 0;
+        let mut retry = false;
+        let mut next_retry = Instant::now() + RECHECK;
         loop {
-            if self.link(connection.remote_id().as_bytes()).is_none()
-                && !has_member_relay(connection)
-                && needs_relay()
-                && let Some(addresses) = self.candidates(connection.remote_id())
+            let peer = connection.remote_id();
+            let search_possible = {
+                let state = self.0.state.lock().unwrap();
+                state.enabled.is_some()
+                    && state.outers.len() > usize::from(state.outers.contains_key(&peer))
+                    && !state.links.get(&peer).is_some_and(|link| link.live())
+            };
+            let unresolved = search_possible && !has_member_relay(connection) && needs_relay();
+            if unresolved
+                && let Some(addresses) = self.search(
+                    connection.remote_id(),
+                    &mut cursor,
+                    retry.then_some(&mut last_retry),
+                    true,
+                )
             {
                 let attempt = async {
                     futures_util::pin_mut!(addresses);
@@ -377,11 +699,25 @@ impl MemberRelay {
                         }
                     }
                 };
-                let _ = timeout(budget, attempt).await;
+                tokio::select! {
+                    _ = connection.closed() => return,
+                    _ = timeout(budget, attempt) => {}
+                }
             }
             tokio::select! {
-                result = topology.changed() => { if result.is_err() { return; } }
-                event = paths.next() => { if event.is_none() { return; } }
+                result = topology.changed() => {
+                    if result.is_err() { return; }
+                    retry = false;
+                }
+                event = paths.next() => {
+                    if event.is_none() { return; }
+                    cursor = 0;
+                    retry = false;
+                }
+                _ = sleep(next_retry.saturating_duration_since(Instant::now())), if unresolved => {
+                    next_retry = Instant::now() + RECHECK;
+                    retry = true;
+                }
                 _ = connection.closed() => return,
             }
         }
@@ -394,7 +730,7 @@ impl MemberRelay {
         if !eligible_outer(outer) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let (epoch, incoming) = {
+        let (epoch, incoming, generation) = {
             let state = self.0.state.lock().unwrap();
             (
                 state
@@ -402,6 +738,13 @@ impl MemberRelay {
                     .clone()
                     .ok_or(io::ErrorKind::PermissionDenied)?,
                 state.incoming.clone().ok_or(io::ErrorKind::NotConnected)?,
+                state
+                    .outers
+                    .get(&via)
+                    .filter(|tracked| tracked.outer.connection.stable_id() == outer.stable_id())
+                    .ok_or(io::ErrorKind::NotConnected)?
+                    .generation
+                    .clone(),
             )
         };
         let route = rand::random();
@@ -417,11 +760,16 @@ impl MemberRelay {
         };
         tokio::select! {
             biased;
+            _ = generation.retired.cancelled() => return Err(io::ErrorKind::NotConnected.into()),
             _ = epoch.cancelled() => return Err(io::ErrorKind::PermissionDenied.into()),
             result = timeout(STREAM_SETUP, handshake) => result.map_err(|_| io::ErrorKind::TimedOut)??,
         }
+        if !eligible_outer(outer) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (outbound, mut sending) = mpsc::channel::<Packet>(wire::QUEUE_DEPTH);
         let link = Arc::new(Link {
+            mappings: LinkMappings::new(&self.0.mappings, via, route),
             route,
             original: outer.connection().weak_handle(),
             stopped: epoch.child_token(),
@@ -433,7 +781,7 @@ impl MemberRelay {
                 || !state
                     .outers
                     .get(&via)
-                    .is_some_and(|current| current.connection.stable_id() == outer.stable_id())
+                    .is_some_and(|current| Arc::ptr_eq(&current.generation, &generation))
             {
                 return Err(io::ErrorKind::NotConnected.into());
             }
@@ -504,7 +852,7 @@ impl MemberRelay {
 pub struct OuterRegistration {
     relay: MemberRelay,
     peer: EndpointId,
-    stable: usize,
+    revision: u64,
 }
 
 impl Drop for OuterRegistration {
@@ -513,10 +861,9 @@ impl Drop for OuterRegistration {
         if state
             .outers
             .get(&self.peer)
-            .is_some_and(|outer| outer.connection.stable_id() == self.stable)
+            .is_some_and(|tracked| tracked.generation.revision == self.revision)
         {
-            state.outers.remove(&self.peer);
-            MemberRelay::retire_link(&mut state, self.peer);
+            state.remove_outer(self.peer);
             self.relay.publish(&state);
             drop(state);
             self.relay.wake_topology();
@@ -541,6 +888,8 @@ impl Drop for LinkRegistration {
         {
             state.links.remove(&self.via);
             self.relay.publish(&state);
+            drop(state);
+            self.relay.wake_topology();
         }
     }
 }
@@ -549,6 +898,9 @@ impl Drop for LinkRegistration {
 struct RelayEndpoint {
     relay: MemberRelay,
     incoming: mpsc::Receiver<Received>,
+    // RecvInfo is interned just after poll_recv returns. Bridge the handoff
+    // even if ATTACH replaces this generation during the same poll.
+    delivered: Option<Arc<Link>>,
 }
 
 impl CustomTransport for MemberRelay {
@@ -566,6 +918,7 @@ impl CustomTransport for MemberRelay {
         Ok(Box::new(RelayEndpoint {
             relay: self.clone(),
             incoming,
+            delivered: None,
         }))
     }
 }
@@ -586,6 +939,7 @@ impl CustomEndpoint for RelayEndpoint {
         metas: &mut [noq_udp::RecvMeta],
         infos: &mut [RecvInfo],
     ) -> Poll<io::Result<usize>> {
+        self.delivered = None;
         if bufs.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -598,10 +952,12 @@ impl CustomEndpoint for RelayEndpoint {
                 bufs[0][..length].copy_from_slice(&frame.packet.bytes);
                 metas[0].len = length;
                 metas[0].stride = length;
+                frame.link.mappings.claim(frame.packet.route);
                 infos[0] = RecvInfo::new(
                     relay_address(frame.via, frame.packet.route),
                     Some(relay_address(frame.via, frame.link.route)),
                 );
+                self.delivered = Some(frame.link);
                 return Poll::Ready(Ok(1));
             }
         }
@@ -631,22 +987,32 @@ impl MemberSender {
         source: Option<&CustomAddr>,
         contents: &[u8],
     ) -> Poll<io::Result<()>> {
-        let Some((via, link)) = relay_via_bytes(destination).and_then(|via| self.relay.link(via))
-        else {
+        let Some((via, link)) = self.relay.send_link(destination) else {
+            self.cancel_pending(destination, source);
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
         if source.is_some_and(|source| source != &relay_address(via, link.route)) {
+            self.cancel_pending(destination, source);
             return Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
         }
         if !wire::valid_payload_len(contents.len()) {
+            self.cancel_pending(destination, source);
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
         let route = destination.data()[32..]
             .try_into()
             .expect("validated MID1 address");
         let mut sending = self.sending.lock().unwrap();
-        sending.retain(|_, (link, _)| link.live());
         let binding = (destination.clone(), source.cloned());
+        // A pending source-less send is also pinned to its original link.
+        // Never retry it on the next attachment to the same outer.
+        if sending
+            .get(&binding)
+            .is_some_and(|(waiting, _)| !Arc::ptr_eq(waiting, &link))
+        {
+            sending.remove(&binding);
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        }
         let (waiting_link, mut sender) = sending
             .remove(&binding)
             .unwrap_or_else(|| (link.clone(), PollSender::new(link.outbound.clone())));
@@ -674,6 +1040,35 @@ impl MemberSender {
 }
 
 impl CustomSender for MemberSender {
+    fn mapping_created(&self, addr: &CustomAddr, retire: Retire) {
+        if let Some(mapping) = self.relay.0.mappings.0.lock().unwrap().get_mut(addr) {
+            mapping.callbacks.push(retire);
+        }
+    }
+
+    fn path_associated(&self, addr: &CustomAddr) {
+        let Some(via) = relay_via_bytes(addr) else {
+            return;
+        };
+        let route: Route = addr.data()[32..].try_into().expect("MID1 route");
+        let mut state = self.relay.0.state.lock().unwrap();
+        if let Some(link) = state.links.get(via).cloned()
+            && link.live()
+            && link.mappings.owns(route)
+        {
+            // Pin just this pair, not all addresses or queues of the link.
+            let pins = state.associated.entry(addr.clone()).or_insert_with(|| {
+                LinkMappings::new(&self.relay.0.mappings, link.mappings.via, route)
+            });
+            pins.claim(link.route);
+        }
+    }
+
+    fn path_abandoned(&self, addr: &CustomAddr) {
+        let released = self.relay.0.state.lock().unwrap().associated.remove(addr);
+        drop(released);
+    }
+
     fn cancel_pending(&self, remote: &CustomAddr, local: Option<&CustomAddr>) {
         self.sending
             .lock()
@@ -756,6 +1151,120 @@ mod receive_queue_tests {
     }
 
     #[tokio::test]
+    async fn mapped_addresses_drain_after_paths_and_pending_sends_not_before() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (a, b, client, _server) =
+            crate::member_service::tests::pair_with_receive_window(None).await;
+        let relay = MemberRelay::new(true);
+        let sender = MemberSender::new(relay.clone());
+        let via = b.id();
+        let retired = Arc::new(AtomicUsize::new(0));
+        let register = |address: &CustomAddr| {
+            let count = retired.clone();
+            sender.mapping_created(
+                address,
+                Box::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            );
+        };
+        register(&relay_address(a.id(), [0; 16])); // Another carrier.
+        for i in 0..10_000u128 {
+            let local = (i * 2).to_be_bytes();
+            let remote = (i * 2 + 1).to_be_bytes();
+            let mappings = LinkMappings::new(&relay.0.mappings, via, local);
+            mappings.claim(remote);
+            mappings.claim(remote);
+            register(&relay_address(via, local));
+            register(&relay_address(via, remote));
+            drop(mappings);
+            assert!(relay.0.mappings.0.lock().unwrap().is_empty());
+        }
+        assert_eq!(retired.load(Ordering::Relaxed), 20_000);
+
+        let (outbound, _rx) = mpsc::channel(1);
+        let link = Arc::new(Link {
+            mappings: LinkMappings::new(&relay.0.mappings, via, [1; 16]),
+            route: [1; 16],
+            original: client.connection().weak_handle(),
+            stopped: CancellationToken::new(),
+            outbound,
+        });
+        let dest = relay_address(via, [2; 16]);
+        link.mappings.claim([2; 16]);
+        register(&relay_address(via, link.route));
+        register(&dest);
+        relay
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .links
+            .insert(via, link.clone());
+        sender.path_associated(&dest);
+        sender.sending.lock().unwrap().insert(
+            (dest.clone(), None),
+            (link.clone(), PollSender::new(link.outbound.clone())),
+        );
+        MemberRelay::retire_link(&mut relay.0.state.lock().unwrap(), via);
+        drop(link);
+        assert_eq!(retired.load(Ordering::Relaxed), 20_000);
+        let replacement = LinkMappings::new(&relay.0.mappings, via, [3; 16]);
+        replacement.claim([2; 16]);
+        sender.cancel_pending(&dest, None);
+        assert_eq!(retired.load(Ordering::Relaxed), 20_000);
+        sender.path_abandoned(&dest);
+        assert_eq!(retired.load(Ordering::Relaxed), 20_001);
+        drop(replacement);
+        assert_eq!(retired.load(Ordering::Relaxed), 20_002);
+        tokio::join!(a.close(), b.close());
+    }
+
+    #[tokio::test]
+    async fn changes_and_misses_are_generation_scoped_and_finds_share_capacity() {
+        let (a, b, client, _server) =
+            crate::member_service::tests::pair_with_receive_window(None).await;
+        let relay = MemberRelay::new(true);
+        let first = relay.track(&client);
+        let mut cursor = 0;
+        let changes =
+            |cursor: &mut u64| relay.0.state.lock().unwrap().changed_since(cursor, a.id());
+        assert_eq!(changes(&mut cursor), [b.id()]);
+        assert!(changes(&mut cursor).is_empty());
+        let generation = relay.0.state.lock().unwrap().outers[&b.id()]
+            .generation
+            .clone();
+        let now = Instant::now();
+        {
+            let mut searches = generation.searches.lock().unwrap();
+            searches.finish(a.id(), false, now);
+            assert!(searches.missed(a.id(), now));
+            assert!(!searches.missed(a.id(), now + RECHECK));
+        }
+        let permits = relay
+            .0
+            .budget
+            .try_acquire_many(FIND_CONCURRENCY as u32)
+            .unwrap();
+        {
+            let mut one = std::pin::pin!(relay.find(&client, &generation, a.id(), true));
+            let mut two = std::pin::pin!(relay.find(&client, &generation, a.id(), true));
+            assert!(futures_util::poll!(&mut one).is_pending());
+            assert!(futures_util::poll!(&mut two).is_pending());
+            assert_eq!(generation.searches.lock().unwrap().pending.len(), 1);
+        }
+        assert!(generation.searches.lock().unwrap().pending.is_empty());
+        drop(permits);
+        let second = relay.track(&client);
+        drop(first);
+        assert!(generation.retired.is_cancelled());
+        assert_eq!(changes(&mut cursor), [b.id()]);
+        drop(second);
+        assert!(changes(&mut cursor).is_empty());
+        tokio::join!(a.close(), b.close());
+    }
+
+    #[tokio::test]
     async fn shared_sender_requires_a_live_member_and_current_source_route() {
         let (a, b, client, server) =
             crate::member_service::tests::pair_with_receive_window(None).await;
@@ -821,6 +1330,11 @@ mod receive_queue_tests {
         send(&destination, &original).await.unwrap();
         expect_packet(&mut peer).await;
 
+        let (_, old_link) = relay.link(client.remote_id().as_bytes()).unwrap();
+        sender.sending.lock().unwrap().insert(
+            (destination.clone(), None),
+            (old_link.clone(), PollSender::new(old_link.outbound.clone())),
+        );
         relay.set_enabled(false);
         assert!(!sender.is_valid_send_addr(&destination));
         assert_eq!(
@@ -830,6 +1344,10 @@ mod receive_queue_tests {
         relay.set_enabled(true);
         let (replacement, mut peer) = attach_packet_reader(&relay, &client, &server).await;
         assert_ne!(replacement, original);
+        let pending =
+            std::future::poll_fn(|cx| sender.poll_packet(cx, &destination, None, payload)).await;
+        assert_eq!(pending.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert!(sender.sending.lock().unwrap().is_empty());
         assert!(sender.is_valid_send_addr(&destination));
         assert_eq!(
             send(&destination, &original).await.unwrap_err().kind(),
@@ -870,6 +1388,7 @@ mod receive_queue_tests {
         for generation in 0u8..128 {
             let (outbound, _) = mpsc::channel(1);
             let link = Arc::new(Link {
+                mappings: LinkMappings::new(&relay.0.mappings, b.id(), [generation; 16]),
                 route: [generation; 16],
                 original: original.weak_handle(),
                 stopped: CancellationToken::new(),
@@ -921,6 +1440,7 @@ mod receive_queue_tests {
         assert!(generations.iter().all(|link| link.upgrade().is_none()));
         let (outbound, _) = mpsc::channel(1);
         let current = Arc::new(Link {
+            mappings: LinkMappings::new(&relay.0.mappings, b.id(), [0xff; 16]),
             route: [0xff; 16],
             original: original.weak_handle(),
             stopped: CancellationToken::new(),

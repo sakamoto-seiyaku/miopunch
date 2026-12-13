@@ -239,6 +239,26 @@ impl Checkpoints {
         Self(profile.join("android-download-exports"))
     }
 
+    // Retire confirmed directories by atomic rename, keeping both the
+    // confirmation witness and exact display metadata out of the startup scan.
+    fn archive(&self) -> PathBuf {
+        self.0.with_file_name("android-download-confirmed")
+    }
+
+    fn retire(&self, id: &str) -> io::Result<()> {
+        let archive = self.archive();
+        fs::create_dir_all(&archive)?;
+        #[cfg(unix)]
+        fs::File::open(archive.parent().unwrap())?.sync_all()?;
+        fs::rename(self.0.join(id), archive.join(id))?;
+        #[cfg(unix)]
+        {
+            fs::File::open(archive)?.sync_all()?;
+            fs::File::open(&self.0)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn load(&self) -> io::Result<ExportRecords> {
         fs::create_dir_all(&self.0)?;
         #[cfg(unix)]
@@ -383,13 +403,18 @@ fn is_download_task(task: &FileTaskStatus) -> bool {
 }
 
 pub(crate) fn snapshot(views: &ExportViews, tasks: &[FileTaskStatus]) -> ExportRecords {
-    let mut snapshot = views.lock().unwrap().clone();
-    for task in tasks.iter().filter(|task| is_download_task(task)) {
-        snapshot
-            .entry(task.id.clone())
-            .or_insert(State::PrivateReceived { retry: None });
-    }
-    snapshot
+    let views = views.lock().unwrap();
+    tasks
+        .iter()
+        .filter(|task| is_download_task(task))
+        .map(|task| {
+            let state = views
+                .get(&task.id)
+                .cloned()
+                .unwrap_or(State::PrivateReceived { retry: None });
+            (task.id.clone(), state)
+        })
+        .collect()
 }
 
 fn private_source(task: &FileTaskStatus, root: Option<&Path>) -> Result<PathBuf, String> {
@@ -419,30 +444,39 @@ fn private_source(task: &FileTaskStatus, root: Option<&Path>) -> Result<PathBuf,
     Ok(path)
 }
 
-pub(crate) struct ExportWorker<'a> {
+pub(super) struct CopyJob {
+    pub(super) id: String,
+    pub(super) uri: String,
+    pub(super) path: PathBuf,
+    pub(super) bytes: u64,
+}
+
+pub(crate) struct ExportWorker<'a, F: Fn() -> u64 + ?Sized = dyn Fn() -> u64 + 'a> {
     checkpoints: Checkpoints,
     private: Option<PathBuf>,
     views: ExportViews,
     records: ExportRecords,
+    copying: BTreeMap<String, String>,
     loaded: bool,
     reconciled: bool,
     shutdown: &'a AtomicBool,
-    now: &'a dyn Fn() -> u64,
+    now: &'a F,
 }
 
-impl<'a> ExportWorker<'a> {
+impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
     pub(crate) fn new(
         profile: &Path,
         private: Option<&Path>,
         views: ExportViews,
         shutdown: &'a AtomicBool,
-        now: &'a dyn Fn() -> u64,
+        now: &'a F,
     ) -> Self {
         Self {
             checkpoints: Checkpoints::new(profile),
             private: private.and_then(|path| path.canonicalize().ok()),
             views,
             records: BTreeMap::new(),
+            copying: BTreeMap::new(),
             loaded: false,
             reconciled: false,
             shutdown,
@@ -451,6 +485,20 @@ impl<'a> ExportWorker<'a> {
     }
 
     pub(crate) fn poll(&mut self, store: &mut impl MediaStore, tasks: &[FileTaskStatus]) {
+        let mut ready = Vec::new();
+        self.schedule(store, tasks, &mut ready);
+        for job in ready {
+            let result = store.copy(&job.uri, &job.path, job.bytes);
+            self.complete(store, job, result);
+        }
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        store: &mut impl MediaStore,
+        tasks: &[FileTaskStatus],
+        ready: &mut Vec<CopyJob>,
+    ) {
         let mut jobs: BTreeMap<_, _> = tasks
             .iter()
             .filter(|task| is_download_task(task))
@@ -459,7 +507,7 @@ impl<'a> ExportWorker<'a> {
         if !self.loaded {
             match self.checkpoints.load() {
                 Ok(records) => {
-                    *self.views.lock().unwrap() = records.clone();
+                    self.views.lock().unwrap().clear();
                     self.records = records;
                     self.loaded = true;
                 }
@@ -479,6 +527,42 @@ impl<'a> ExportWorker<'a> {
                 }
             }
         }
+        self.records.retain(|id, state| {
+            if jobs.contains_key(id) || !matches!(state, State::Published { .. }) {
+                return true;
+            }
+            let active = self.checkpoints.0.join(id);
+            active.try_exists().unwrap_or(true) && self.checkpoints.retire(id).is_err()
+        });
+        for id in jobs.keys() {
+            if self.records.contains_key(id)
+                || id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                continue;
+            }
+            let dir = self.checkpoints.archive().join(id);
+            if dir.try_exists().unwrap_or(true) {
+                let state = match Checkpoints::read(&dir, id) {
+                    state @ (State::Published { .. } | State::PublicationUnknown { .. }) => state,
+                    _ => State::PublicationUnknown {
+                        last_confirmed_uri: None,
+                    },
+                };
+                self.records.insert(id.clone(), state);
+            }
+        }
+        {
+            let mut views = self.views.lock().unwrap();
+            views.retain(|id, _| jobs.contains_key(id));
+            for id in jobs.keys() {
+                if let Some(record) = self.records.get(id) {
+                    views.entry(id.clone()).or_insert_with(|| record.clone());
+                }
+            }
+        }
         if !self.reconciled {
             match self.reconcile(store) {
                 Ok(()) => self.reconciled = true,
@@ -491,9 +575,25 @@ impl<'a> ExportWorker<'a> {
                 jobs.entry(id.clone()).or_insert(None);
             }
         }
+        // Confirm durable copies first. No copy's data path holds this owner.
+        for id in jobs.keys() {
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if matches!(self.records.get(id), Some(State::Copied { .. })) {
+                self.confirm(store, id);
+            }
+        }
         for (id, task) in jobs {
             if self.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            // Bound queued as well as running jobs, even across task eviction.
+            if self.copying.len() >= 64 {
+                break;
+            }
+            if self.copying.contains_key(&id) {
+                continue;
             }
             match self.records.get(&id) {
                 Some(
@@ -501,13 +601,13 @@ impl<'a> ExportWorker<'a> {
                     | State::PublicationUnknown { .. }
                     | State::Failed { .. },
                 ) => continue,
-                Some(State::Copied { .. }) => self.confirm(store, &id),
+                Some(State::Copied { .. }) => continue,
                 Some(State::PrivateReceived { .. } | State::Reserved { .. }) => {
-                    self.prepare(store, &id, task)
+                    self.prepare(store, &id, task, ready)
                 }
                 None => {
                     if self.checkpoint(&id, State::PrivateReceived { retry: None }) {
-                        self.prepare(store, &id, task);
+                        self.prepare(store, &id, task, ready);
                     }
                 }
             }
@@ -574,7 +674,13 @@ impl<'a> ExportWorker<'a> {
         result.is_ok()
     }
 
-    fn prepare(&mut self, store: &mut impl MediaStore, id: &str, task: Option<&FileTaskStatus>) {
+    fn prepare(
+        &mut self,
+        store: &mut impl MediaStore,
+        id: &str,
+        task: Option<&FileTaskStatus>,
+        ready: &mut Vec<CopyJob>,
+    ) {
         let (reservation, retry) = match self.records.get(id).cloned() {
             Some(State::Reserved {
                 pending_uri,
@@ -607,7 +713,7 @@ impl<'a> ExportWorker<'a> {
             }
         };
         let bytes = task.receipt.as_ref().expect("complete task receipt").size;
-        let (pending_uri, candidate_name) = match reservation {
+        let (pending_uri, _) = match reservation {
             Some(pair) => pair,
             None => match store.reserve(id, &task.name) {
                 Ok((uri, name)) => {
@@ -644,7 +750,68 @@ impl<'a> ExportWorker<'a> {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
-        let result = store.copy(&pending_uri, &path, bytes);
+        if self.copying.values().any(|uri| uri == &pending_uri) {
+            return;
+        }
+        self.copying.insert(id.to_owned(), pending_uri.clone());
+        ready.push(CopyJob {
+            id: id.to_owned(),
+            uri: pending_uri,
+            path,
+            bytes,
+        });
+    }
+
+    pub(super) fn retry_delay(&self) -> Option<u64> {
+        let now = (self.now)();
+        let mut delay = (!self.reconciled).then_some(2);
+        let visible = self.views.lock().unwrap();
+        for (id, state) in &self.records {
+            if self.copying.contains_key(id)
+                || (self.copying.len() >= 64 && !matches!(state, State::Copied { .. }))
+            {
+                continue;
+            }
+            let retry = match state {
+                State::PrivateReceived { retry } if visible.contains_key(id) => retry,
+                State::Reserved { retry, .. } => retry,
+                State::Copied { confirmation, .. } => confirmation,
+                _ => continue,
+            };
+            if let Some(retry) = retry {
+                let wait = if retry.waiting(now) {
+                    retry.retry_at - now
+                } else {
+                    0
+                };
+                delay = Some(delay.map_or(wait, |old| old.min(wait)));
+            } else if matches!(state, State::Reserved { .. }) {
+                delay = Some(delay.unwrap_or(2).min(2));
+            }
+        }
+        delay
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        store: &mut impl MediaStore,
+        job: CopyJob,
+        result: Result<u64, PreparationError>,
+    ) {
+        let id = job.id.as_str();
+        let bytes = job.bytes;
+        self.copying.remove(id);
+        let Some(State::Reserved {
+            pending_uri,
+            candidate_name,
+            retry,
+        }) = self.records.get(id).cloned()
+        else {
+            return;
+        };
+        if pending_uri != job.uri {
+            return;
+        }
         if self.shutdown.load(Ordering::Acquire) && result.is_err() {
             return; // An interrupted stream is truncated on replay of Reserved.
         }
@@ -810,7 +977,13 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn checkpoint(&self, id: &str) -> PathBuf {
-            Checkpoints::new(&self.0).0.join(id).join("state.json")
+            let checkpoints = Checkpoints::new(&self.0);
+            let dir = checkpoints.0.join(id);
+            if dir.exists() {
+                dir.join("state.json")
+            } else {
+                checkpoints.archive().join(id).join("state.json")
+            }
         }
     }
 
@@ -989,13 +1162,74 @@ pub(crate) mod tests {
         let now = || 102;
         let mut worker = ExportWorker::new(&profile.0, None, views.clone(), &shutdown, &now);
         worker.poll(&mut store, &[]);
-        assert!(matches!(&snapshot(&views, &[])["transfer"],
+        assert!(snapshot(&views, &[]).is_empty());
+        assert!(matches!(&worker.records["transfer"],
             State::Published { uri, display_name, .. } if uri == FIRST_URI && display_name == "name (2).txt"));
         assert!(!store.pending.contains_key(orphan));
         assert_eq!(store.kept, [FIRST_URI]);
         assert_eq!(store.probes, [FIRST_URI, FIRST_URI]);
         assert_eq!((store.reservations, store.copies), (1, 1));
         assert!(store.cleanups.is_empty());
+    }
+
+    #[test]
+    fn later_copy_can_publish_while_first_is_still_outstanding() {
+        let profile = Profile::new();
+        let tasks = [profile.task("a"), profile.task("b")];
+        let mut store = ScriptedStore::default();
+        let shutdown = AtomicBool::new(false);
+        let mut worker = ExportWorker::new(
+            &profile.0,
+            Some(&profile.0),
+            ExportViews::default(),
+            &shutdown,
+            &|| 1,
+        );
+        let mut jobs = Vec::new();
+        worker.schedule(&mut store, &tasks[..1], &mut jobs);
+        worker.schedule(&mut store, &tasks, &mut jobs);
+        assert_eq!(jobs.len(), 2);
+        let second = jobs.pop().unwrap();
+        let result = store.copy(&second.uri, &second.path, second.bytes);
+        worker.complete(&mut store, second, result);
+        assert!(matches!(worker.records["b"], State::Published { .. }));
+        assert!(matches!(worker.records["a"], State::Reserved { .. }));
+        assert_eq!(worker.retry_delay(), None);
+        assert_eq!(store.reservations, 2);
+    }
+
+    #[test]
+    fn archived_confirmation_is_loaded_by_id_without_a_second_copy() {
+        let profile = Profile::new();
+        let tasks = [profile.task("a")];
+        let mut store = ScriptedStore::default();
+        let shutdown = AtomicBool::new(false);
+        let views = ExportViews::default();
+        let mut worker = ExportWorker::new(
+            &profile.0,
+            Some(&profile.0),
+            views.clone(),
+            &shutdown,
+            &|| 1,
+        );
+        worker.poll(&mut store, &tasks);
+        worker.poll(&mut store, &[]);
+        assert!(worker.records.is_empty());
+        assert_eq!(worker.retry_delay(), None);
+        drop(worker);
+        ExportWorker::new(
+            &profile.0,
+            Some(&profile.0),
+            views.clone(),
+            &shutdown,
+            &|| 2,
+        )
+        .poll(&mut store, &tasks);
+        assert!(matches!(
+            snapshot(&views, &tasks)["a"],
+            State::Published { .. }
+        ));
+        assert_eq!((store.reservations, store.copies), (1, 1));
     }
 
     #[test]

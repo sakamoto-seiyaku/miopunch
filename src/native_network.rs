@@ -119,6 +119,112 @@ const RESOURCE_CONFIGURATION: &str = "resources.json";
 const MAINTENANCE_CONTACTS: &str = "maintenance.contacts.json";
 pub(crate) const DEVICE_NAMES: &str = "device-names.json";
 
+/// Ownership is defined for regular files directly inside a node, never
+/// recursively or by matching a basename elsewhere in a machine profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeFileKind {
+    NodeKey,
+    GenesisCredential,
+    AdmissionSecret,
+    Durable,
+    RotationMaterial,
+    Sidecar,
+    WriteTemporary,
+    LocalPreference,
+    ReplacementState,
+    RetirementProof,
+}
+
+impl NodeFileKind {
+    pub fn classify(name: &str) -> Option<Self> {
+        use crate::native_node_replacement::{CODES_STOPPED, RESTORED, RETIRED, SETTINGS, SOURCE};
+        let generated = |prefix: &str, width| {
+            name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == width && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        };
+        Some(match name {
+            NODE_KEY => Self::NodeKey,
+            GENESIS_CREDENTIAL => Self::GenesisCredential,
+            ADMISSION_SECRET => Self::AdmissionSecret,
+            ANCHOR
+            | MANAGEMENT_DB
+            | JOIN_BINDING
+            | ADMISSION_MATERIAL
+            | RECOVERY_BINDING
+            | RESOURCE_CONFIGURATION
+            | MAINTENANCE_CONTACTS
+            | DEVICE_NAMES
+            | "services.records"
+            | "services.guest-invitation"
+            | "client.invitation"
+            | "client.recovery-save"
+            | "device.operations"
+            | "credential.custody"
+            | "replacement.package"
+            | SETTINGS => Self::Durable,
+            "management.sqlite-wal"
+            | "management.sqlite-shm"
+            | "management.sqlite-journal"
+            | "credential.custody-check" => Self::Sidecar,
+            "client.file-receive-folder"
+            | "member.contacts.json"
+            | "serve.json"
+            | "desktop-input.json" => Self::LocalPreference,
+            RESTORED | CODES_STOPPED | "backup.version" => Self::ReplacementState,
+            SOURCE | RETIRED => Self::RetirementProof,
+            _ if generated("rotation.material.", 16) => Self::RotationMaterial,
+            _ if generated(".mio-", 32) || generated(".rotation-material-", 32) => {
+                Self::WriteTemporary
+            }
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn retire(self) -> bool {
+        !matches!(self, Self::RetirementProof | Self::LocalPreference)
+    }
+
+    /// Explicit purge also removes both halves of a retirement proof.
+    pub fn purge(self) -> bool {
+        match self {
+            Self::NodeKey
+            | Self::GenesisCredential
+            | Self::AdmissionSecret
+            | Self::Durable
+            | Self::RotationMaterial
+            | Self::Sidecar
+            | Self::WriteTemporary
+            | Self::LocalPreference
+            | Self::ReplacementState
+            | Self::RetirementProof => true,
+        }
+    }
+
+    fn backup(self, name: &str, source: &Path, staging: &Path) -> Result<(), NodeError> {
+        let copy_secret = |credential: CredentialFile| {
+            credential.write(staging, &*credential.read::<32>(source)?, false)
+        };
+        match self {
+            Self::NodeKey => copy_secret(CredentialFile::NodeKey),
+            Self::AdmissionSecret => copy_secret(CredentialFile::AdmissionSecret),
+            Self::GenesisCredential => {
+                let genesis = CredentialFile::GenesisCredential;
+                genesis.write(staging, &*genesis.read::<64>(source)?, false)
+            }
+            // Staged generation references must travel with the database.
+            Self::Durable | Self::RotationMaterial => {
+                write_private(&staging.join(name), &fs::read(source.join(name))?)
+            }
+            Self::Sidecar
+            | Self::WriteTemporary
+            | Self::LocalPreference
+            | Self::ReplacementState
+            | Self::RetirementProof => Ok(()),
+        }
+    }
+}
+
 /// Select shared member streams and the first-contact adapter for caller-owned ALPNs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MemberProtocols {
@@ -164,8 +270,9 @@ fn restricted_native_builder(
 }
 
 enum Initialization {
-    Create,
+    Create(Option<crate::resources::ResourceConfig>),
     Join(ManualInvitation),
+    Guest(ManualInvitation, crate::resources::ResourceConfig, Vec<u8>),
     Migration(ManualInvitation, SigningKey),
     Pairing(
         crate::client_invitation::ClientInvitation,
@@ -261,6 +368,8 @@ pub struct NativeNetwork {
     pub(crate) management_instance: [u8; 16],
     pub(crate) directory: PathBuf,
     pub(crate) device_naming: DeviceNaming,
+    pub(crate) naming_listener: std::sync::Weak<crate::virtual_network::NativeVirtualNetwork>,
+    pub(crate) operations: std::sync::Mutex<crate::native_device_management::OperationProjection>,
     pub(crate) replacement_ready: bool,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
@@ -269,6 +378,10 @@ pub struct NativeNetwork {
 }
 
 impl NativeNetwork {
+    fn saved_anchor(directory: &Path) -> Result<NetworkAnchor, NodeError> {
+        SavedAnchor(read_array::<64>(&directory.join(ANCHOR))?).decode()
+    }
+
     pub(crate) async fn join_from_pairing(
         path: impl AsRef<Path>,
         invitation: &crate::client_invitation::ClientInvitation,
@@ -293,7 +406,7 @@ impl NativeNetwork {
         path: impl AsRef<Path>,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path.as_ref(), Initialization::Create, alias).await
+        Self::initialize(path.as_ref(), Initialization::Create(None), alias).await
     }
 
     /// Initialize an independently identified applicant. The trusted invitation
@@ -330,11 +443,57 @@ impl NativeNetwork {
         .await
     }
 
+    pub(crate) async fn create_configured(
+        path: &Path,
+        alias: Option<&DeviceAlias>,
+        config: crate::resources::ResourceConfig,
+    ) -> Result<Self, NodeError> {
+        Self::initialize(path, Initialization::Create(Some(config)), alias).await
+    }
+
+    pub(crate) async fn join_guest_configured(
+        path: &Path,
+        material: ManualInvitation,
+        config: crate::resources::ResourceConfig,
+        invitation: Vec<u8>,
+    ) -> Result<Self, NodeError> {
+        Self::initialize(
+            path,
+            Initialization::Guest(material, config, invitation),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_pairing(
+        path: &Path,
+        invitation: &crate::client_invitation::ClientInvitation,
+        key: &SigningKey,
+        config: &crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<(), NodeError> {
+        Self::publish_initialization(
+            path,
+            Initialization::Pairing(invitation.clone(), key.clone(), config.clone()),
+            alias,
+        )
+        .await
+    }
+
     async fn initialize(
         path: &Path,
         initialization: Initialization,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, NodeError> {
+        Self::publish_initialization(path, initialization, alias).await?;
+        Self::open_migration_context(path).await
+    }
+
+    async fn publish_initialization(
+        path: &Path,
+        initialization: Initialization,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<(), NodeError> {
         ensure_absent(path)?;
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -345,8 +504,17 @@ impl NativeNetwork {
             Self::prepare_initialization(&staging, initialization, alias.as_ref()).await
         })
         .await?;
-        staging.publish(path, parent)?;
-        Self::open_migration_context(path).await
+        // The caller alone decides publication. A cancelled preparation may
+        // finish cleanup, but can never independently rename into place.
+        let mut staging = staging;
+        ensure_absent(path)?;
+        publish_new_directory(&staging.path, path, parent)?;
+        staging.published = true;
+        let parent = parent.to_owned();
+        tokio::task::spawn_blocking(move || sync_directory(&parent))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(())
     }
 
     async fn prepare_initialization(
@@ -354,47 +522,102 @@ impl NativeNetwork {
         initialization: Initialization,
         alias: Option<&DeviceAlias>,
     ) -> Result<(), NodeError> {
-        match initialization {
-            Initialization::Create => Self::prepare(staging).await?,
-            Initialization::Join(invitation) => {
-                Self::prepare_join(staging, invitation, &SigningKey::generate()).await?;
-            }
-            Initialization::Migration(invitation, key) => {
-                Self::prepare_join(staging, invitation, &key).await?;
-                write_private(&staging.join("migration.managed"), b"1")?;
-                sync_directory(staging)?;
-            }
-            Initialization::Pairing(invitation, key, config) => {
-                let material = ManualInvitation::decode(&invitation.material_bytes()?)
-                    .map_err(|_| NodeError::InvalidData)?;
-                Self::prepare_join(staging, material, &key).await?;
+        let directory = staging.to_owned();
+        let alias = alias.cloned();
+        // A blocking worker never waits for SQLite, which can itself need
+        // blocking-pool capacity while opening and replaying the store.
+        let (anchor, genesis) = tokio::task::spawn_blocking(move || {
+            let staging = directory.as_path();
+            let mut genesis = None;
+            let anchor = match initialization {
+                Initialization::Create(config) => {
+                    if let Some(config) = config {
+                        write_private(
+                            &staging.join(RESOURCE_CONFIGURATION),
+                            &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
+                        )?;
+                    }
+                    let (anchor, key, create, secret) = Self::prepare(staging)?;
+                    genesis = Some((key, create, secret));
+                    anchor
+                }
+                Initialization::Join(invitation) => {
+                    Self::prepare_join(staging, invitation, &SigningKey::generate())?
+                }
+                Initialization::Guest(invitation, config, bytes) => {
+                    let anchor = Self::prepare_join(staging, invitation, &SigningKey::generate())?;
+                    write_private(
+                        &staging.join(RESOURCE_CONFIGURATION),
+                        &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
+                    )?;
+                    write_private(&staging.join("services.guest-invitation"), &bytes)?;
+                    anchor
+                }
+                Initialization::Migration(invitation, key) => {
+                    let anchor = Self::prepare_join(staging, invitation, &key)?;
+                    write_private(&staging.join("migration.managed"), b"1")?;
+                    anchor
+                }
+                Initialization::Pairing(invitation, key, config) => {
+                    let material = ManualInvitation::decode(&invitation.material_bytes()?)
+                        .map_err(|_| NodeError::InvalidData)?;
+                    let anchor = Self::prepare_join(staging, material, &key)?;
+                    write_private(
+                        &staging.join(RESOURCE_CONFIGURATION),
+                        &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
+                    )?;
+                    write_private(&staging.join("client.invitation"), &invitation.encode()?)?;
+                    anchor
+                }
+                Initialization::Recover(root, anchor, contact) => {
+                    Self::prepare_recovery(staging, &root, anchor, contact)?;
+                    anchor
+                }
+            };
+            if let Some(alias) = alias.as_ref() {
+                let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(staging)?);
+                let mut naming = DeviceNaming::default();
+                naming.set_alias(&key, alias)?;
                 write_private(
-                    &staging.join(RESOURCE_CONFIGURATION),
-                    &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
+                    &staging.join(DEVICE_NAMES),
+                    &naming
+                        .to_native_storage(key.verifying_key())
+                        .map_err(std::io::Error::other)?,
                 )?;
-                write_private(&staging.join("client.invitation"), &invitation.encode()?)?;
-                sync_directory(staging)?;
             }
-            Initialization::Recover(root, anchor, contact) => {
-                Self::prepare_recovery(staging, &root, anchor, contact).await?;
+            Ok::<_, NodeError>((anchor, genesis))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let mut store = open_new_staging_store(staging, anchor).await?;
+        let result = async {
+            if let Some((local, create, secret)) = genesis {
+                store.ingest(&create).await?;
+                if store.apply_ready().await? != 1
+                    || store.nodes() != vec![(local, Access::manage())]
+                {
+                    return Err(NodeError::InvalidData);
+                }
+                store
+                    .set_current_admission(
+                        &AdmissionScope::new(*anchor.root.as_bytes(), 0),
+                        &secret,
+                    )
+                    .await?;
             }
+            Ok(())
         }
-        if let Some(alias) = alias {
-            let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(staging)?);
-            let mut naming = DeviceNaming::default();
-            naming.set_alias(&key, alias)?;
-            write_private(
-                &staging.join(DEVICE_NAMES),
-                &naming
-                    .to_native_storage(key.verifying_key())
-                    .map_err(std::io::Error::other)?,
-            )?;
-            sync_directory(staging)?;
-        }
+        .await;
+        store.close().await;
+        result?;
+        let directory = staging.to_owned();
+        tokio::task::spawn_blocking(move || sync_directory(&directory))
+            .await
+            .map_err(std::io::Error::other)??;
         Ok(())
     }
 
-    async fn prepare_recovery(
+    fn prepare_recovery(
         path: &Path,
         root: &SigningKey,
         anchor: NetworkAnchor,
@@ -413,17 +636,14 @@ impl NativeNetwork {
             false,
         )?;
         write_private(&path.join(RECOVERY_BINDING), &binding.encode())?;
-        let store = open_new_staging_store(path, anchor).await?;
-        store.close().await;
-        sync_directory(path)?;
         Ok(())
     }
 
-    async fn prepare_join(
+    fn prepare_join(
         path: &Path,
         invitation: ManualInvitation,
         key: &SigningKey,
-    ) -> Result<(), NodeError> {
+    ) -> Result<NetworkAnchor, NodeError> {
         let binding = JoinBinding {
             invitation,
             request_id: rand::random(),
@@ -434,13 +654,20 @@ impl NativeNetwork {
             &SavedAnchor::encode(invitation.anchor).0,
         )?;
         write_private(&path.join(JOIN_BINDING), &binding.encode())?;
-        let store = open_new_staging_store(path, invitation.anchor).await?;
-        store.close().await;
-        sync_directory(path)?;
-        Ok(())
+        Ok(invitation.anchor)
     }
 
-    async fn prepare(path: &Path) -> Result<(), NodeError> {
+    fn prepare(
+        path: &Path,
+    ) -> Result<
+        (
+            NetworkAnchor,
+            VerifyingKey,
+            ManagementRecord,
+            AdmissionSecret,
+        ),
+        NodeError,
+    > {
         let node_key = SigningKey::generate();
         let root = SigningKey::generate();
         let admission_secret = AdmissionSecret::generate();
@@ -454,27 +681,7 @@ impl NativeNetwork {
         )?;
         write_private(&path.join(ANCHOR), &SavedAnchor::encode(anchor).0)?;
         CredentialFile::AdmissionSecret.write(path, admission_secret.saved_bytes(), false)?;
-        let mut store = open_new_staging_store(path, anchor).await?;
-        let result = async {
-            store.ingest(&create).await?;
-            if store.apply_ready().await? != 1
-                || store.nodes() != vec![(node_key.verifying_key(), Access::manage())]
-            {
-                return Err(NodeError::InvalidData);
-            }
-            store
-                .set_current_admission(
-                    &AdmissionScope::new(*anchor.root.as_bytes(), 0),
-                    &admission_secret,
-                )
-                .await?;
-            Ok(())
-        }
-        .await;
-        store.close().await;
-        result?;
-        sync_directory(path)?;
-        Ok(())
+        Ok((anchor, node_key.verifying_key(), create, admission_secret))
     }
 
     /// Replay a created network or an applicant's durable progress. Creators
@@ -556,7 +763,7 @@ impl NativeNetwork {
 
     pub(crate) async fn open_migration_context(path: &Path) -> Result<Self, NodeError> {
         let node_key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(path)?);
-        let anchor = SavedAnchor(read_array::<64>(&path.join(ANCHOR))?).decode()?;
+        let anchor = Self::saved_anchor(path)?;
         let join = if path.join(JOIN_BINDING).exists() {
             let binding = JoinBinding::decode(&read_array::<112>(&path.join(JOIN_BINDING))?)
                 .map_err(|_| NodeError::InvalidData)?;
@@ -694,6 +901,8 @@ impl NativeNetwork {
                 management_instance: rand::random(),
                 directory: path.to_path_buf(),
                 device_naming,
+                naming_listener: Default::default(),
+                operations: Default::default(),
                 replacement_ready: true,
                 udp: Arc::new(udp),
                 control_udp_rounds: Arc::default(),
@@ -805,10 +1014,17 @@ impl NativeNetwork {
                 &self.directory.join(DEVICE_NAMES),
                 &naming.to_native_storage(self.node_key.verifying_key())?,
             )?;
-            self.device_naming = naming;
-            self.store.changes.publish();
+            self.install_device_naming(naming);
         }
         Ok(())
+    }
+
+    pub(crate) fn install_device_naming(&mut self, naming: DeviceNaming) {
+        self.device_naming = naming;
+        if let Some(listener) = self.naming_listener.upgrade() {
+            listener.update_device_names(&self.device_naming.names);
+        }
+        self.store.changes.publish();
     }
 
     /// Bind only after loading the durable device key; the endpoint can never
@@ -1311,7 +1527,7 @@ impl NativeNetwork {
         if self.store.get_record(id).await?.is_none() {
             return Err(NodeError::NotApplied);
         }
-        self.refresh_authorization();
+        // The commit owner publishes to the attached gate before returning.
         Ok(id)
     }
 
@@ -1632,6 +1848,7 @@ impl StagedDirectory {
     }
 
     fn create(path: PathBuf) -> Result<Self, NodeError> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
@@ -1735,51 +1952,15 @@ async fn prepare_node_backup(
     staging: &Path,
     restoring: bool,
 ) -> Result<(), NodeError> {
-    for credential in [CredentialFile::NodeKey, CredentialFile::AdmissionSecret] {
-        if source.join(credential.name()).exists() {
-            credential.write(staging, &*credential.read::<32>(source)?, false)?;
-        }
-    }
-    let genesis = CredentialFile::GenesisCredential;
-    if source.join(genesis.name()).exists() {
-        genesis.write(staging, &*genesis.read::<64>(source)?, false)?;
-    }
-    for name in [
-        ANCHOR,
-        MANAGEMENT_DB,
-        JOIN_BINDING,
-        ADMISSION_MATERIAL,
-        RECOVERY_BINDING,
-        RESOURCE_CONFIGURATION,
-        MAINTENANCE_CONTACTS,
-        DEVICE_NAMES,
-        "services.records",
-        "services.guest-invitation",
-        "client.invitation",
-        "client.recovery-save",
-        "device.operations",
-        "credential.custody",
-        "replacement.package",
-        "replacement.settings",
-    ] {
-        let path = source.join(name);
-        if path.exists() {
-            write_private(&staging.join(name), &fs::read(path)?)?;
-        }
-    }
-    // Rotation's staged private references must travel with this node's
-    // database. Ignore unreferenced write temporaries and unrelated files.
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name
-            .strip_prefix("rotation.material.")
-            .is_some_and(|suffix| {
-                suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        {
-            write_private(&staging.join(name), &fs::read(entry.path())?)?;
+        if let Some(kind) = NodeFileKind::classify(name) {
+            if !entry.file_type()?.is_file() {
+                return Err(NodeError::InvalidData);
+            }
+            kind.backup(name, source, staging)?;
         }
     }
     // Replay verifies the copied signed history/anchor/material before
@@ -1953,6 +2134,58 @@ mod tests {
         .await
         .unwrap();
         assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn backup_carries_rotation_but_not_write_residue_or_retry_state() {
+        use super::{NativeNetwork, NodeFileKind};
+        use std::fs;
+
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("node");
+        let backup = base.path().join("backup");
+        let mut node = NativeNetwork::create(&source).await.unwrap();
+        let mut session = node.begin_management_session();
+        let credential = node.saved_genesis_credential().unwrap();
+        node.begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        let rotation = node.finish_admission_rotation(&mut session).await.unwrap();
+        let generation = format!("rotation.material.{:016x}", rotation.generation);
+        let material = fs::read(source.join(&generation)).unwrap();
+        let temporary = ".mio-0123456789abcdef0123456789abcdef";
+        fs::write(source.join(temporary), b"temporary").unwrap();
+        node.create_backup(&backup).await.unwrap();
+        assert_eq!(fs::read(backup.join(generation)).unwrap(), material);
+        assert!(!backup.join(temporary).exists());
+        for name in ["replacement.source", "replacement.retired"] {
+            let kind = NodeFileKind::classify(name).unwrap();
+            assert!(!kind.retire());
+            assert!(kind.purge());
+            kind.backup(name, &source, &backup).unwrap();
+            assert!(!backup.join(name).exists());
+        }
+        for name in [
+            temporary,
+            ".rotation-material-0123456789abcdef0123456789abcdef",
+            "rotation.material.0123456789ABCDEF",
+            "replacement.package",
+            "replacement.restore",
+            "replacement.precodes-stopped",
+            "replacement.settings",
+        ] {
+            let kind = NodeFileKind::classify(name).unwrap();
+            assert!(kind.retire() && kind.purge());
+        }
+        for name in [
+            "rotation.material.+123456789012345",
+            "rotation.material.0123456789abcdef0",
+            ".mio-+123456789abcdef0123456789abcdef",
+            ".rotation-material-0123456789abcdef",
+            "replacement.settings.bak",
+        ] {
+            assert!(NodeFileKind::classify(name).is_none());
+        }
     }
 
     #[tokio::test]

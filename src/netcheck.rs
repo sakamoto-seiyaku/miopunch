@@ -265,13 +265,28 @@ impl NetcheckProbe for ConfiguredNetworkProbe {
     }
 }
 
+// HostProbe delegates to a static NetworkProbe. Scope the shared pool to
+// this diagnostic's future, not the process or an individual worker thread.
+tokio::task_local! {
+    static HTTP_CLIENT: std::sync::OnceLock<Option<reqwest::Client>>;
+}
+
 fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, Option<Duration>> {
     Box::pin(probe_relay_with(
         url,
         protocols,
         RELAY_PROBE_TIMEOUT,
         connect_tcp_origin,
-        || rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        || {
+            let build = || {
+                http_client(rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                ))
+            };
+            HTTP_CLIENT
+                .try_with(|cell| cell.get_or_init(build).clone())
+                .unwrap_or_else(|_| build())
+        },
     ))
 }
 
@@ -280,7 +295,7 @@ async fn probe_relay_with<F>(
     protocols: RelayProtocols,
     timeout: Duration,
     connect_tcp: impl FnOnce(url::Url) -> F,
-    http_roots: impl FnOnce() -> rustls::RootCertStore,
+    client: impl FnOnce() -> Option<reqwest::Client>,
 ) -> Option<Duration>
 where
     F: Future<Output = Option<()>>,
@@ -296,21 +311,7 @@ where
             return Some(start.elapsed());
         }
 
-        // HTTP reachability only, not a MioCube handshake. Keep TLS 1.2 support.
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .ok()?
-        .with_root_certificates(http_roots())
-        .with_no_client_auth();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .tls_sslkeylogfile(false)
-            .tls_backend_preconfigured(tls)
-            .build()
-            .ok()?;
+        let client = client()?;
         // Any HTTP status establishes reachability, regardless of its body.
         let start = Instant::now();
         client.get(origin).send().await.ok()?;
@@ -319,6 +320,24 @@ where
     .await
     .ok()
     .flatten()
+}
+
+fn http_client(roots: rustls::RootCertStore) -> Option<reqwest::Client> {
+    // HTTP reachability only, not a MioCube handshake. Keep TLS 1.2 support.
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_sslkeylogfile(false)
+        .tls_backend_preconfigured(tls)
+        .build()
+        .ok()
 }
 
 async fn connect_tcp_origin(origin: url::Url) -> Option<()> {
@@ -373,10 +392,16 @@ enum Event {
     LocalUnavailable,
     Nat(NatObservation),
     Mapping(PortMappingSummary),
-    Relay(usize, Option<Duration>),
+    Relay(Vec<usize>, Option<Duration>),
 }
 
 pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
+    HTTP_CLIENT
+        .scope(Default::default(), run_probes(config))
+        .await
+}
+
+async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
     let captured_at_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -417,15 +442,23 @@ pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
     jobs.push(Box::pin(async {
         Event::Mapping(config.probe.probe_port_mapping().await)
     }));
+    let mut origins = std::collections::HashMap::<&str, usize>::new();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, relay) in relays.iter().enumerate() {
         if !relay.url.is_empty() {
-            let probe = &config.probe;
-            let url = relay.url.clone();
-            jobs.push(Box::pin(async move {
-                Event::Relay(index, probe.probe_relay(&url).await)
-            }));
+            let group = *origins.entry(&relay.url).or_insert_with(|| {
+                groups.push((relay.url.clone(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[group].1.push(index);
         }
     }
+    let mut probes = groups.into_iter().map(|(url, indices)| {
+        let probe = &config.probe;
+        Box::pin(async move { Event::Relay(indices, probe.probe_relay(&url).await) })
+            as ProbeFuture<'_, Event>
+    });
+    jobs.extend(probes.by_ref().take(4));
     let mut nat = NatObservation::default();
     let mut mapping = PortMappingSummary::default();
     let mut local = (None, None);
@@ -438,9 +471,16 @@ pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
                 Some(Event::LocalUnavailable) => {},
                 Some(Event::Nat(value)) => nat = value,
                 Some(Event::Mapping(value)) => mapping = value,
-                Some(Event::Relay(index, result)) => if let Some(duration) = result {
-                    relays[index].reachable = true;
-                    relays[index].rtt_ms = Some(duration.as_millis().min(u64::MAX as u128) as u64);
+                Some(Event::Relay(indices, result)) => {
+                    if let Some(duration) = result {
+                        for index in indices {
+                            relays[index].reachable = true;
+                            relays[index].rtt_ms = Some(duration.as_millis().min(u64::MAX as u128) as u64);
+                        }
+                    }
+                    if let Some(next) = probes.next() {
+                        jobs.push(next);
+                    }
                 },
                 None => break,
             }
@@ -575,6 +615,31 @@ mod tests {
             ],
             probe: Arc::new(MockProbe { nat, hang }),
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_origins_share_a_probe_but_keep_their_rows() {
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl NetcheckProbe for Count {
+            fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+                assert_eq!(url, "https://example.com/");
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async { Some(Duration::from_millis(12)) })
+            }
+        }
+        let probe = Arc::new(Count(Default::default()));
+        let report = run_netcheck(NetcheckConfig {
+            relay_urls: vec![
+                "https://example.com/a".into(),
+                "https://EXAMPLE.com:443/b".into(),
+            ],
+            probe: probe.clone(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(report.relays.len(), 2);
+        assert!(report.relays.iter().all(|row| row.rtt_ms == Some(12)));
     }
 
     #[tokio::test]
@@ -754,7 +819,7 @@ mod tests {
                 RelayProtocols::HttpOnly,
                 RELAY_PROBE_TIMEOUT,
                 connect_tcp_origin,
-                || roots,
+                || http_client(roots),
             ),
         );
         served.unwrap();

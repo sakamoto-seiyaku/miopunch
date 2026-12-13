@@ -43,7 +43,7 @@ use tracing::{Instrument, Span, trace};
 use udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
 
 use crate::{
-    ConnectionEvent, EndpointConfig, IO_LOOP_BOUND, RECV_TIME_BOUND, VarInt,
+    ConnectionEvent, Duration, EndpointConfig, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
     connection::Connecting, incoming::Incoming, work_limiter::WorkLimiter,
 };
 
@@ -103,6 +103,18 @@ impl Endpoint {
     /// Returns relevant stats from this Endpoint
     pub fn stats(&self) -> EndpointStats {
         self.inner.state.lock().unwrap().stats
+    }
+
+    /// Pending ingress charge in bytes, packets shed, and peak dequeue age.
+    pub fn ingress_stats(&self) -> (usize, usize, Duration) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .recv_state
+            .connections
+            .ingress
+            .stats()
     }
 
     /// Helper to construct an endpoint for use with both incoming and outgoing connections
@@ -770,10 +782,144 @@ fn proto_ecn(ecn: udp::EcnCodepoint) -> proto::EcnCodepoint {
     }
 }
 
+// One FIFO preserves ordering across rebind/close and packet events. Only
+// packets need credit: lifecycle and identifier events can always enter.
+const CONNECTION_INGRESS_BYTES: usize = 1024 * 1024;
+const ENDPOINT_INGRESS_BYTES: usize = 16 * CONNECTION_INGRESS_BYTES;
+
+#[derive(Debug, Default)]
+pub(crate) struct IngressMeter {
+    bytes: AtomicUsize,
+    drops: AtomicUsize,
+    peak_micros: AtomicUsize,
+}
+
+impl IngressMeter {
+    pub(crate) fn stats(&self) -> (usize, usize, Duration) {
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.drops.load(Ordering::Relaxed),
+            Duration::from_micros(self.peak_micros.load(Ordering::Relaxed) as u64),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Ingress {
+    pub(crate) connection: IngressMeter,
+    endpoint: Arc<IngressMeter>,
+}
+
+#[derive(Debug)]
+struct PacketCharge {
+    ingress: Arc<Ingress>,
+    cost: usize,
+    queued: Instant,
+}
+
+impl Drop for PacketCharge {
+    fn drop(&mut self) {
+        self.ingress
+            .connection
+            .bytes
+            .fetch_sub(self.cost, Ordering::Relaxed);
+        self.ingress
+            .endpoint
+            .bytes
+            .fetch_sub(self.cost, Ordering::Relaxed);
+    }
+}
+
+type QueuedEvent = (ConnectionEvent, Option<PacketCharge>);
+
+#[derive(Debug)]
+pub(crate) struct EventSender {
+    tx: mpsc::UnboundedSender<QueuedEvent>,
+    ingress: Arc<Ingress>,
+}
+
+#[derive(Debug)]
+pub(crate) struct EventReceiver {
+    rx: mpsc::UnboundedReceiver<QueuedEvent>,
+    pub(crate) ingress: Arc<Ingress>,
+}
+
+pub(crate) fn event_channel(endpoint: Arc<IngressMeter>) -> (EventSender, EventReceiver) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let ingress = Arc::new(Ingress {
+        connection: IngressMeter::default(),
+        endpoint,
+    });
+    (
+        EventSender {
+            tx,
+            ingress: ingress.clone(),
+        },
+        EventReceiver { rx, ingress },
+    )
+}
+
+impl EventSender {
+    fn send(&self, event: ConnectionEvent) -> Result<(), mpsc::error::SendError<QueuedEvent>> {
+        self.tx.send((event, None))
+    }
+
+    fn reserve(&self, bytes: usize, queued: Instant) -> Option<PacketCharge> {
+        let cost = bytes.saturating_add(size_of::<QueuedEvent>());
+        let local = &self.ingress.connection;
+        let global = &self.ingress.endpoint;
+        // The endpoint lock serializes all producers. Concurrent drains
+        // can only reduce either count between the check and the charge.
+        if cost > CONNECTION_INGRESS_BYTES.saturating_sub(local.bytes.load(Ordering::Relaxed))
+            || cost > ENDPOINT_INGRESS_BYTES.saturating_sub(global.bytes.load(Ordering::Relaxed))
+        {
+            local.drops.fetch_add(1, Ordering::Relaxed);
+            global.drops.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        local.bytes.fetch_add(cost, Ordering::Relaxed);
+        global.bytes.fetch_add(cost, Ordering::Relaxed);
+        Some(PacketCharge {
+            ingress: self.ingress.clone(),
+            cost,
+            queued,
+        })
+    }
+
+    fn packet(&self, event: proto::ConnectionEvent, bytes: usize, now: Instant) {
+        if let Some(charge) = self.reserve(bytes, now) {
+            let _ = self.tx.send((ConnectionEvent::Proto(event), Some(charge)));
+        }
+    }
+}
+
+impl EventReceiver {
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> Poll<Option<ConnectionEvent>> {
+        self.rx.poll_recv(cx).map(|event| {
+            let (event, charge) = event?;
+            if let Some(charge) = charge {
+                let micros = now.saturating_duration_since(charge.queued).as_micros();
+                let age = usize::try_from(micros).unwrap_or(usize::MAX);
+                for meter in [&self.ingress.connection, self.ingress.endpoint.as_ref()] {
+                    if age > meter.peak_micros.load(Ordering::Relaxed) {
+                        meter.peak_micros.fetch_max(age, Ordering::Relaxed);
+                    }
+                }
+            }
+            Some(event)
+        })
+    }
+}
+
 #[derive(Debug)]
 struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
-    senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    senders: FxHashMap<ConnectionHandle, EventSender>,
+    ingress: Arc<IngressMeter>,
     /// Stored to give out clones to new ConnectionInners
     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     /// Set if the endpoint has been manually closed
@@ -799,7 +945,7 @@ impl ConnectionSet {
         sender: Pin<Box<dyn UdpSender>>,
         runtime: Arc<dyn Runtime>,
     ) -> Connecting {
-        let (send, recv) = mpsc::unbounded_channel();
+        let (send, recv) = event_channel(self.ingress.clone());
         if let Some((error_code, ref reason)) = self.close {
             send.send(ConnectionEvent::Close {
                 error_code,
@@ -953,6 +1099,7 @@ impl RecvState {
         Self {
             connections: ConnectionSet {
                 senders: FxHashMap::default(),
+                ingress: Arc::default(),
                 sender,
                 close: None,
                 active_connections: 0,
@@ -975,6 +1122,7 @@ impl RecvState {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let mut local_sockets = [None; BATCH_SIZE];
+        let mut owned = [const { None }; BATCH_SIZE];
         let mut iovs: [IoSliceMut<'_>; BATCH_SIZE] = {
             let mut bufs = self
                 .recv_buf
@@ -999,30 +1147,32 @@ impl RecvState {
                 }
                 receives += 1;
             }
-            match socket.poll_recv_with_sockets(cx, &mut iovs, &mut metas, &mut local_sockets) {
+            match socket.poll_recv_with_owned(
+                cx,
+                &mut iovs,
+                &mut metas,
+                &mut local_sockets,
+                &mut owned,
+            ) {
                 Poll::Ready(Ok(msgs)) => {
                     // A later batch can acknowledge packets sent during this driver poll.
                     let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
-                    // Copy the received batch into `datagrams` and split each datagram off as
-                    // an owned slice. We can't read directly into `datagrams` and drop
-                    // `recv_buf`: once a slice has been handed to a connection the allocation
-                    // is shared, so the next `reserve` must allocate fresh backing memory.
-                    // Reading in place would therefore mean reserving the worst-case iovec
-                    // envelope before every poll and reallocating it whenever a prior datagram
-                    // is still in flight. `recv_buf` stays an allocate-once scratch buffer, and
-                    // we reserve only the bytes actually received.
-                    let batch_len = metas.iter().take(msgs).map(|meta| meta.len).sum();
-                    self.datagrams.reserve(batch_len);
-                    for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        self.datagrams.extend_from_slice(&buf[..meta.len]);
-                    }
-                    for (meta, local_socket) in
-                        metas.iter().zip(local_sockets.iter().copied()).take(msgs)
-                    {
-                        let mut data = self.datagrams.split_to(meta.len);
+                    stage_scratch(
+                        &mut self.datagrams,
+                        &iovs[..msgs],
+                        &metas[..msgs],
+                        &owned[..msgs],
+                    )?;
+                    for i in 0..msgs {
+                        let meta = &metas[i];
+                        let local_socket = local_sockets[i];
+                        let mut data = owned[i]
+                            .take()
+                            .unwrap_or_else(|| self.datagrams.split_to(meta.len));
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
+                            let bytes = buf.len();
                             let mut response_buffer = Vec::new();
                             let addresses = FourTuple::new(meta.addr, meta.dst_ip)
                                 .with_local_socket(local_socket);
@@ -1051,12 +1201,7 @@ impl RecvState {
                                     // Ignoring errors from dropped connections that haven't yet
                                     // been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    self.connections.senders[&handle].packet(event, bytes, now);
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond_on_socket(
@@ -1103,6 +1248,40 @@ impl RecvState {
     }
 }
 
+// Keep UDP's reusable scratch and single batch allocation. Owned transports
+// already supply mutable storage for decryption and need neither copy.
+fn stage_scratch(
+    batch: &mut BytesMut,
+    bufs: &[IoSliceMut<'_>],
+    metas: &[RecvMeta],
+    owned: &[Option<BytesMut>],
+) -> io::Result<()> {
+    let mut total = 0;
+    for ((meta, buf), data) in metas.iter().zip(bufs).zip(owned) {
+        if (meta.len != 0 && meta.stride == 0)
+            || match data {
+                Some(bytes) => bytes.len() != meta.len,
+                None => meta.len > buf.len(),
+            }
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid receive batch",
+            ));
+        }
+        if data.is_none() {
+            total += meta.len;
+        }
+    }
+    batch.reserve(total);
+    for ((meta, buf), data) in metas.iter().zip(bufs).zip(owned) {
+        if data.is_none() {
+            batch.extend_from_slice(&buf[..meta.len]);
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Debug for RecvState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecvState")
@@ -1120,4 +1299,94 @@ struct PollProgress {
     received_connection_packet: bool,
     /// Whether datagram handling was interrupted early by the work limiter for fairness
     keep_going: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_owned_batch_skips_copy_and_keeps_gro_boundaries() {
+        let mut first = *b"udp";
+        let mut third = *b"ip";
+        let bufs = [
+            IoSliceMut::new(&mut first),
+            IoSliceMut::new(&mut []),
+            IoSliceMut::new(&mut third),
+        ];
+        let mut metas = [RecvMeta::default(); 3];
+        for (meta, len) in metas.iter_mut().zip([3, 5, 2]) {
+            meta.len = len;
+            meta.stride = 3;
+        }
+        let mut owned = [None, Some(BytesMut::from(&b"relay"[..])), None];
+        let ptr = owned[1].as_ref().unwrap().as_ptr();
+        let mut batch = BytesMut::new();
+        stage_scratch(&mut batch, &bufs, &metas, &owned).unwrap();
+        assert_eq!(&batch[..], b"udpip");
+        let mut data = owned[1].take().unwrap();
+        assert_eq!(data.as_ptr(), ptr);
+        assert_eq!(&data.split_to(metas[1].stride)[..], b"rel");
+        assert_eq!(&data[..], b"ay");
+        assert!(stage_scratch(&mut batch, &bufs, &metas, &owned).is_err());
+    }
+
+    #[test]
+    fn packet_pressure_preserves_barriers_and_releases_both_charges() {
+        let now = Instant::now();
+        let endpoint = Arc::new(IngressMeter::default());
+        let (sender, mut receiver) = event_channel(endpoint.clone());
+        let full = CONNECTION_INGRESS_BYTES - size_of::<QueuedEvent>();
+        let charge = sender.reserve(full, now).unwrap();
+        sender
+            .tx
+            .send((ConnectionEvent::LocalAddressChanged(None), Some(charge)))
+            .unwrap();
+        assert!(sender.reserve(1, now).is_none());
+        sender
+            .send(ConnectionEvent::Close {
+                error_code: 0u32.into(),
+                reason: Bytes::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            endpoint.stats(),
+            (CONNECTION_INGRESS_BYTES, 1, Duration::ZERO)
+        );
+        let delay = Duration::from_millis(5);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            receiver.poll_recv(&mut cx, now + delay),
+            Poll::Ready(Some(ConnectionEvent::LocalAddressChanged(None)))
+        ));
+        assert_eq!(endpoint.stats(), (0, 1, delay));
+        assert_eq!(sender.ingress.connection.stats(), endpoint.stats());
+        assert!(matches!(
+            receiver.poll_recv(&mut cx, now + delay),
+            Poll::Ready(Some(ConnectionEvent::Close { .. }))
+        ));
+
+        let mut receivers = Vec::new();
+        for _ in 0..ENDPOINT_INGRESS_BYTES / CONNECTION_INGRESS_BYTES {
+            let (tx, rx) = event_channel(endpoint.clone());
+            let charge = tx.reserve(full, now).unwrap();
+            tx.tx
+                .send((ConnectionEvent::LocalAddressChanged(None), Some(charge)))
+                .unwrap();
+            receivers.push(rx);
+        }
+        assert!(sender.reserve(1, now).is_none());
+        assert_eq!(endpoint.stats().0, ENDPOINT_INGRESS_BYTES);
+        drop(receivers);
+        assert_eq!(endpoint.stats().0, 0);
+        drop(receiver);
+        let charge = sender.reserve(full, now).unwrap();
+        assert!(
+            sender
+                .tx
+                .send((ConnectionEvent::LocalAddressChanged(None), Some(charge)))
+                .is_err()
+        );
+        assert_eq!(endpoint.stats().0, 0);
+    }
 }

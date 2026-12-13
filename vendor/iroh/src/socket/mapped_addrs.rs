@@ -339,9 +339,13 @@ where
 {
     /// Returns the [`MappedAddr`], generating one if needed.
     pub(super) fn get(&self, key: &K) -> V {
+        self.intern(key).0
+    }
+
+    pub(super) fn intern(&self, key: &K) -> (V, bool) {
         let mut inner = self.inner.lock().expect("poisoned");
         match inner.addrs.get(key) {
-            Some(addr) => *addr,
+            Some(addr) => (*addr, false),
             None => {
                 let addr = loop {
                     let candidate = V::generate();
@@ -352,7 +356,21 @@ where
                 inner.addrs.insert(key.clone(), addr);
                 inner.lookup.insert(addr, key.clone());
                 trace!(?addr, ?key, "generated new addr");
-                addr
+                (addr, true)
+            }
+        }
+    }
+
+    // A delayed completion must never retire a newer mapping for the same key.
+    pub(super) fn retirement(&self, key: K, addr: V) -> impl FnOnce() + use<K, V> {
+        let weak = Arc::downgrade(&self.inner);
+        move || {
+            if let Some(inner) = weak.upgrade() {
+                let mut inner = inner.lock().expect("poisoned");
+                if inner.addrs.get(&key) == Some(&addr) {
+                    inner.addrs.remove(&key);
+                    inner.lookup.remove(&addr);
+                }
             }
         }
     }
@@ -378,4 +396,23 @@ impl<K, V> Default for AddrMapInner<K, V> {
             lookup: Default::default(),
         }
     }
+}
+
+#[test]
+fn drained_generations_retire_both_directions() {
+    let map = AddrMap::<u64, CustomMappedAddr>::default();
+    for key in 0..10_000 {
+        let (mapped, new) = map.intern(&key);
+        assert!(new);
+        assert_eq!(map.intern(&key), (mapped, false));
+        let late = map.retirement(key, mapped);
+        map.retirement(key, mapped)();
+        let replacement = map.get(&key);
+        late();
+        assert_eq!(map.lookup(&mapped), None);
+        assert_eq!(map.lookup(&replacement), Some(key));
+        map.retirement(key, replacement)();
+    }
+    let inner = map.inner.lock().unwrap();
+    assert!(inner.lookup.is_empty() && inner.addrs.is_empty());
 }

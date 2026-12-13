@@ -367,21 +367,32 @@ fn close_vpn(generation: u64) -> Result<(), String> {
 }
 
 #[cfg(feature = "host-runtime")]
-#[derive(Clone, Debug)]
-struct VpnInventory {
-    wifi_epoch: u64,
-    physical_subnets: Vec<miocube_native::virtual_network::tun::ExitCandidate>,
-    pub physical_prefixes: Vec<(std::net::IpAddr, u8)>,
-    pub overlay_prefixes: Vec<(String, std::net::IpAddr, u8)>,
-    pub local_ips: Vec<std::net::IpAddr>,
-    interfaces: Vec<miocube_native::native_client::AndroidLinkSnapshot>,
-    identity: Option<(u64, String, u32)>,
+use miocube_native::virtual_network::tun::android::{AndroidNetworkInventory, AndroidObservation};
+
+#[cfg(feature = "host-runtime")]
+fn parse_inventory(json: &str) -> Result<AndroidObservation, String> {
+    let value: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let wifi_epoch = value["wifi_epoch"].as_u64().ok_or("Missing Wi-Fi epoch")?;
+    let sequence = value["sequence"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("Missing inventory sequence")?;
+    let snapshot = value.get("snapshot").ok_or("Missing network snapshot")?;
+    Ok(AndroidObservation {
+        wifi_epoch,
+        sequence,
+        snapshot: if snapshot.is_null() {
+            None
+        } else {
+            Some(parse_snapshot(snapshot, wifi_epoch)?)
+        },
+    })
 }
 
 #[cfg(feature = "host-runtime")]
-fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
+fn parse_snapshot(value: &Value, wifi_epoch: u64) -> Result<AndroidNetworkInventory, String> {
+    use miocube_native::virtual_network::tun::TunRoute;
     use std::net::IpAddr;
-    let value: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let items = |key: &str| {
         value[key]
             .as_array()
@@ -400,10 +411,16 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
             .as_str()
             .and_then(|s| s.split_once('/'))
             .ok_or("Invalid physical prefix")?;
-        physical_prefixes.push(prefix(
-            ip,
-            len.parse().map_err(|_| "Invalid prefix length")?,
-        )?);
+        let (ip, bits) = prefix(ip, len.parse().map_err(|_| "Invalid prefix length")?)?;
+        let cidr = format!("{ip}/{bits}");
+        physical_prefixes.push(match ip {
+            IpAddr::V4(_) => {
+                TunRoute::V4(cidr.parse().map_err(|_| "Invalid physical IPv4 prefix")?)
+            }
+            IpAddr::V6(_) => {
+                TunRoute::V6(cidr.parse().map_err(|_| "Invalid physical IPv6 prefix")?)
+            }
+        });
     }
     let mut overlay_prefixes = Vec::new();
     for item in items("overlay_prefixes")? {
@@ -427,7 +444,6 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
         );
     }
     // Never reconstruct a Network from links aggregated by interface name.
-    let wifi_epoch = value["wifi_epoch"].as_u64().ok_or("Missing Wi-Fi epoch")?;
     let mut physical_subnets = Vec::new();
     for item in items("wifi_subnets")? {
         use miocube_native::virtual_network::tun::{
@@ -536,8 +552,7 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
                 .ok_or("Missing VPN index")?,
         ))
     };
-    Ok(VpnInventory {
-        wifi_epoch,
+    Ok(AndroidNetworkInventory {
         physical_subnets,
         physical_prefixes,
         overlay_prefixes,
@@ -548,7 +563,7 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
 }
 
 #[cfg(feature = "host-runtime")]
-fn read_network_inventory() -> Result<VpnInventory, String> {
+fn read_network_inventory() -> Result<AndroidObservation, String> {
     let json: String = with_bridge(|env, class| {
         let value = env
             .call_static_method(
@@ -600,6 +615,7 @@ impl Drop for PickRequest {
 }
 
 struct PickedFile {
+    request: i64,
     path: PathBuf,
     display_name: String,
 }
@@ -644,8 +660,9 @@ fn owned_picker_path(path: PathBuf) -> Option<PathBuf> {
 
 #[cfg(feature = "host-runtime")]
 pub(crate) use host::{
-    android_host_snapshot, android_host_state, downloads_export_snapshot, request_host_start,
-    request_host_stop, running_client, runtime, send_picked_file, with_running_client,
+    android_host_snapshot, android_host_state, downloads_export_snapshot,
+    downloads_export_snapshot_for, request_host_start, request_host_stop, running_client, runtime,
+    send_picked_file, with_running_client,
 };
 
 #[cfg(feature = "host-runtime")]
@@ -683,34 +700,14 @@ mod host {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    struct VpnHost;
-
-    impl TryFrom<VpnInventory> for AndroidNetworkInventory {
-        type Error = io::Error;
-        fn try_from(inv: VpnInventory) -> io::Result<Self> {
-            let physical_prefixes = inv
-                .physical_prefixes
-                .into_iter()
-                .map(|(ip, bits)| {
-                    let cidr = format!("{ip}/{bits}");
-                    match ip {
-                        IpAddr::V4(_) => cidr.parse().map(TunRoute::V4),
-                        IpAddr::V6(_) => cidr.parse().map(TunRoute::V6),
-                    }
-                    .map_err(io::Error::other)
-                })
-                .collect::<io::Result<_>>()?;
-            Ok(Self {
-                physical_prefixes,
-                wifi_epoch: inv.wifi_epoch,
-                physical_subnets: inv.physical_subnets,
-                overlay_prefixes: inv.overlay_prefixes,
-                local_ips: inv.local_ips,
-            })
-        }
-    }
+    struct VpnHost(i64);
 
     impl AndroidVpnHost for VpnHost {
+        fn activation_ready(&self) -> bool {
+            let snapshot = android_host_snapshot();
+            snapshot.generation == self.0 && snapshot.client.is_some()
+        }
+
         fn check_support(&self) -> io::Result<()> {
             // Consent is a member-only enable action, not a prerequisite for showing the control.
             app_data_dir()
@@ -718,7 +715,12 @@ mod host {
                 .ok_or_else(|| io::Error::other("Android host unavailable"))
         }
         fn reconfigure_tun(&self, spec: &AndroidTunSpec) -> io::Result<AndroidTunLease> {
-            if !running_client().is_some_and(|client| client.android_vpn_member()) {
+            let snapshot = android_host_snapshot();
+            if snapshot.generation != self.0
+                || !snapshot
+                    .client
+                    .is_some_and(|client| client.android_vpn_member())
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "Android VPN requires membership",
@@ -758,6 +760,9 @@ mod host {
             vpn_lease_generation: u64,
         ) -> io::Result<()> {
             use std::os::fd::AsRawFd;
+            if !self.activation_ready() {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             let status = with_bridge(|env, class| {
                 env.call_static_method(
                     class,
@@ -774,7 +779,8 @@ mod host {
             })
             .map_err(io::Error::other)?;
             match status {
-                0 => Ok(()),
+                0 if self.activation_ready() => Ok(()),
+                0 => Err(io::ErrorKind::NotConnected.into()),
                 1 => Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     "Wi-Fi 已断开或更换",
@@ -791,23 +797,27 @@ mod host {
             }
         }
 
-        fn network_inventory(&self) -> io::Result<AndroidNetworkInventory> {
+        fn network_inventory(&self) -> io::Result<AndroidObservation> {
             read_network_inventory()
-                .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?
-                .try_into()
+                .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))
         }
-    }
 
-    pub(super) fn publish_inventory(inventory: Option<VpnInventory>) {
-        NativeClient::publish_android_interfaces(
-            inventory.as_ref().map(|inv| inv.interfaces.clone()),
-        );
-        if let Some((generation, name, index)) =
-            inventory.as_ref().and_then(|inv| inv.identity.clone())
-        {
-            update_interface_identity(generation, name, index);
+        fn publish_interfaces(
+            &self,
+            links: Option<Vec<miocube_native::native_client::AndroidLinkSnapshot>>,
+        ) {
+            NativeClient::publish_android_interfaces(links);
         }
-        notify_android_network_changed(inventory.and_then(|inv| inv.try_into().ok()));
+
+        fn schedule_refresh(&self) {
+            if let Some(client) = running_client() {
+                runtime().spawn(async move {
+                    if with_running_client(&client, || Ok(())).is_ok() {
+                        client.android_network_changed().await;
+                    }
+                });
+            }
+        }
     }
 
     fn export_mime(name: &str) -> &'static str {
@@ -893,35 +903,110 @@ mod host {
         }
     }
 
-    // The blocking worker owns the journal and all media operations for a host lease.
-    fn export_downloads(
+    fn export_time() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    // One owner serializes checkpoints, reservation and publication. Copies
+    // alone run concurrently; retirement joins both before releasing the lease.
+    async fn export_downloads(
         client: Arc<NativeClient>,
         profile: PathBuf,
         views: ExportViews,
-        handle: tokio::runtime::Handle,
+        start: Arc<tokio::sync::Notify>,
         mut stop: oneshot::Receiver<()>,
     ) {
-        let now = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
+        tokio::select! {
+            biased;
+            _ = &mut stop => return,
+            _ = start.notified() => {}
+        }
+        let Ok(mut worker) = tokio::task::spawn_blocking(move || {
+            ExportWorker::new(
+                &profile,
+                app_data_dir(),
+                views,
+                &EXPORT_SHUTDOWN,
+                &export_time,
+            )
+        })
+        .await
+        else {
+            return;
         };
-        let mut worker = ExportWorker::new(&profile, app_data_dir(), views, &EXPORT_SHUTDOWN, &now);
-        let mut store = AndroidDownloads;
+        let mut copies = tokio::task::JoinSet::new();
+        let mut queued: Vec<downloads::CopyJob> = Vec::new();
+        let mut completion = None;
+        let mut oldest = true;
         while !EXPORT_SHUTDOWN.load(Ordering::Acquire) {
-            worker.poll(&mut store, &client.file_tasks());
-            // Host retirement closes the channel independently of any filesystem/MediaStore locks.
-            let stopped = handle.block_on(async {
-                tokio::select! {
-                    _ = &mut stop => true,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+            let (revision, tasks) = client.received_files();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut store = AndroidDownloads;
+                if let Some((job, result)) = completion {
+                    worker.complete(&mut store, job, result);
                 }
-            });
-            if stopped {
-                return;
+                if !EXPORT_SHUTDOWN.load(Ordering::Acquire) {
+                    worker.schedule(&mut store, &tasks, &mut queued);
+                }
+                let retry = worker.retry_delay();
+                (worker, queued, retry)
+            })
+            .await;
+            let Ok((owner, pending, retry)) = result else {
+                break;
+            };
+            worker = owner;
+            queued = pending;
+            completion = None;
+            while copies.len() < 2 && !queued.is_empty() && !EXPORT_SHUTDOWN.load(Ordering::Acquire)
+            {
+                let index = if oldest {
+                    0
+                } else {
+                    queued
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, job)| job.bytes)
+                        .unwrap()
+                        .0
+                };
+                oldest = !oldest;
+                let job = queued.remove(index);
+                copies.spawn_blocking(move || {
+                    let result = AndroidDownloads.copy(&job.uri, &job.path, job.bytes);
+                    (job, result)
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                done = copies.join_next(), if !copies.is_empty() => {
+                    let Some(Ok(done)) = done else { break };
+                    completion = Some(done);
+                }
+                next = client.file_receipts_changed_since(revision) => {
+                    if next.is_none() { break; }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(retry.unwrap_or_default())), if retry.is_some() => {}
             }
         }
+        while copies.join_next().await.is_some() {}
+    }
+
+    pub(crate) fn downloads_export_snapshot_for(
+        tasks: &[miocube_native::file_transfer::FileTaskStatus],
+    ) -> ExportRecords {
+        let views = HOST
+            .lock()
+            .unwrap()
+            .running()
+            .map(|host| host.export_views.clone());
+        views.map_or_else(ExportRecords::new, |views| {
+            downloads::snapshot(&views, tasks)
+        })
     }
 
     pub(crate) fn downloads_export_snapshot() -> ExportRecords {
@@ -933,12 +1018,13 @@ mod host {
         else {
             return ExportRecords::new();
         };
-        downloads::snapshot(&views, &client.file_tasks())
+        downloads::snapshot(&views, &client.received_files().1)
     }
 
     struct Host {
         client: Arc<NativeClient>,
         lease: HostLease,
+        start_exports: Arc<tokio::sync::Notify>,
         stop_exports: oneshot::Sender<()>,
         export_views: ExportViews,
         exports: tokio::task::JoinHandle<()>,
@@ -1074,8 +1160,14 @@ mod host {
     }
 
     pub(super) fn commit(generation: i64) -> bool {
-        let Some(client) = HOST.lock().unwrap().commit(generation) else {
-            return false;
+        let client = {
+            let mut lease = HOST.lock().unwrap();
+            let Some(client) = lease.commit(generation) else {
+                return false;
+            };
+            EXPORT_SHUTDOWN.store(false, Ordering::Release);
+            lease.running().unwrap().start_exports.notify_one();
+            client
         };
         client.android_vpn_host_ready();
         true
@@ -1083,14 +1175,17 @@ mod host {
 
     fn open(generation: i64, profile_dir: &Path, directory: &Path) -> Result<Host, String> {
         let profile = profile_dir.to_owned();
-        let directory = directory.to_owned();
-        // block_on polls its own future on the JNI caller. Only wait for the worker here.
+        // HostLifecycle serializes prepare on its lease executor. Do the
+        // filesystem and synchronous platform calls here, before discovery.
+        let lease = HostLease::acquire(directory.to_owned())
+            .map_err(|error| crate::sanitize_diagnostic_text(&error.to_string()))?;
+        register_android_vpn_host(Arc::new(VpnHost(generation)));
+        if let Ok(observation) = read_network_inventory() {
+            publish_android_observation(observation);
+        }
         let result = runtime().block_on(async move {
             runtime()
                 .spawn(async move {
-                    let lease = HostLease::acquire(directory)?;
-                    register_android_vpn_host(Arc::new(VpnHost));
-                    publish_inventory(read_network_inventory().ok());
                     clipboard::register_bridge(clipboard::ClipboardBridge {
                         session: clipboard_session,
                         read: read_clipboard_snapshot,
@@ -1099,7 +1194,10 @@ mod host {
                     let client =
                         Box::pin(NativeClient::open(lease.directory(), Ipv4Addr::UNSPECIFIED))
                             .await?;
-                    if matches!(is_vpn_prepared(), Ok(false)) {
+                    if matches!(
+                        tokio::task::spawn_blocking(is_vpn_prepared).await?,
+                        Ok(false)
+                    ) {
                         client.android_restore_vpn_authorization_required();
                     }
                     client.set_virtual_network_service_mode(false);
@@ -1124,20 +1222,17 @@ mod host {
                     let client = Arc::new(client);
                     let (stop_exports, stopped) = oneshot::channel();
                     let export_views = ExportViews::default();
-                    {
-                        let lease = HOST.lock().unwrap();
-                        if lease.snapshot().generation == generation {
-                            EXPORT_SHUTDOWN.store(false, Ordering::Release);
-                        }
-                    }
-                    let export_client = client.clone();
-                    let views = export_views.clone();
-                    let handle = tokio::runtime::Handle::current();
-                    let exports = tokio::task::spawn_blocking(move || {
-                        export_downloads(export_client, profile, views, handle, stopped)
-                    });
+                    let start_exports = Arc::new(tokio::sync::Notify::new());
+                    let exports = tokio::spawn(export_downloads(
+                        client.clone(),
+                        profile,
+                        export_views.clone(),
+                        start_exports.clone(),
+                        stopped,
+                    ));
                     Ok::<_, miocube_native::native_client::ClientError>(Host {
                         client,
+                        start_exports,
                         stop_exports,
                         exports,
                         export_views,
@@ -1191,8 +1286,7 @@ mod host {
         PICKS.lock().unwrap().clear();
         suspend_data_plane();
         host.client.android_stop_clipboard_session();
-        NativeClient::publish_android_interfaces(None);
-        notify_android_network_changed(None);
+        unregister_android_vpn_host();
         let result = runtime().block_on(async move {
             runtime()
                 .spawn(async move {
@@ -1229,7 +1323,8 @@ mod host {
     }
 
     pub(crate) async fn send_picked_file(intent: FilePick) -> Result<(), String> {
-        let client = running_client().ok_or("MioCube 节点未运行。")?;
+        let snapshot = android_host_snapshot();
+        let client = snapshot.client.ok_or("MioCube 节点未运行。")?;
         let (intent, picked) = request_pick_file_for_send(intent).await?;
         let file = tokio::fs::File::open(&picked.path)
             .await
@@ -1241,7 +1336,14 @@ mod host {
         with_running_client(&client, || Ok(()))?;
         let size = metadata.len();
         // Keep the staging object owned by the send job across transfer and resume.
-        let source = StagedSource { file, picked };
+        let source = StagedSource {
+            file,
+            picked,
+            cursor: Some(0),
+            generation: snapshot.generation,
+            renewed: None,
+            size,
+        };
         match intent {
             FilePick::Send(peer) => {
                 let name = source.picked.display_name.clone();
@@ -1261,20 +1363,66 @@ mod host {
     struct StagedSource {
         file: tokio::fs::File,
         picked: PickedFile,
+        cursor: Option<u64>,
+        generation: i64,
+        renewed: Option<std::time::Instant>,
+        size: u64,
+    }
+
+    fn send_work(generation: i64, request: i64, active: bool) {
+        let _ = with_bridge(|env, class| {
+            env.call_static_method(
+                class,
+                "hostWork",
+                "(JJZ)V",
+                &[
+                    JValue::Long(generation),
+                    JValue::Long(request),
+                    JValue::Bool(java_bool(active)),
+                ],
+            )?
+            .v()
+        });
+    }
+
+    impl Drop for StagedSource {
+        fn drop(&mut self) {
+            if self.renewed.is_some() {
+                let (generation, request) = (self.generation, self.picked.request);
+                runtime().spawn_blocking(move || send_work(generation, request, false));
+            }
+        }
     }
 
     impl FileSource for StagedSource {
         fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
             Box::pin(async move {
-                self.file
-                    .seek(SeekFrom::Start(offset))
-                    .await
-                    .map_err(|_| FileError::SourceFailed)?;
+                // An interrupted or failed read leaves the real cursor unknown.
+                if self.cursor.take() != Some(offset) {
+                    self.file
+                        .seek(SeekFrom::Start(offset))
+                        .await
+                        .map_err(|_| FileError::SourceFailed)?;
+                }
                 let mut bytes = vec![0; length];
                 self.file
                     .read_exact(&mut bytes)
                     .await
                     .map_err(|_| FileError::SourceFailed)?;
+                self.cursor = offset.checked_add(length as u64);
+                let active = self.cursor.is_some_and(|end| end < self.size);
+                if (active
+                    && self
+                        .renewed
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(6)))
+                    || (!active && self.renewed.is_some())
+                {
+                    let (generation, request) = (self.generation, self.picked.request);
+                    self.renewed = active.then(std::time::Instant::now);
+                    let _ =
+                        tokio::task::spawn_blocking(move || send_work(generation, request, active))
+                            .await;
+                }
                 Ok(bytes)
             })
         }
@@ -1603,10 +1751,17 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = (handle, epoch);
         #[cfg(feature = "host-runtime")]
         if epoch > 0 {
-            miocube_native::virtual_network::tun::android::on_wifi_changed(
-                handle as u64,
-                epoch as u64,
-            );
+            use miocube_native::virtual_network::tun;
+            tun::android::on_wifi_changed(handle as u64, epoch as u64);
+            // HostService callbacks can finish before the process Wi-Fi callback.
+            // Refill a still-stale inventory even without a VPN or viewer.
+            if let Some(client) = running_client() {
+                runtime().spawn_blocking(move || {
+                    if with_running_client(&client, || Ok(())).is_ok() {
+                        let _ = tun::probe_host_network_inventory();
+                    }
+                });
+            }
         }
         Ok(())
     });
@@ -1623,14 +1778,12 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = (env, json);
         #[cfg(feature = "host-runtime")]
         {
-            let inventory = nullable_string(env, &json)?.and_then(|s| parse_inventory(&s).ok());
-            host::publish_inventory(inventory);
-            if let Some(client) = running_client() {
-                runtime().spawn(async move {
-                    if with_running_client(&client, || Ok(())).is_ok() {
-                        client.android_network_changed().await;
-                    }
-                });
+            if let Some(json) = nullable_string(env, &json)?
+                && let Ok(observation) = parse_inventory(&json)
+            {
+                miocube_native::virtual_network::tun::android::publish_android_observation(
+                    observation,
+                );
             }
         }
         Ok(())
@@ -1921,6 +2074,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
                 .map(PathBuf::from)
                 .and_then(owned_picker_path);
             let picked = path.map(|path| PickedFile {
+                request: request_id,
                 path,
                 display_name: String::new(),
             });
@@ -1964,6 +2118,16 @@ mod projection {
     }
 
     pub(crate) fn start_projection(id: i64, plan: [i32; 5], audio: bool) -> Result<(), String> {
+        start_projection_plan(id, plan, audio, audio, true)
+    }
+
+    pub(crate) fn start_projection_plan(
+        id: i64,
+        plan: [i32; 5],
+        opus: bool,
+        audio: bool,
+        constant: bool,
+    ) -> Result<(), String> {
         if SESSIONS
             .get(VIEWER_HANDLE.load(Ordering::Acquire))
             .is_some()
@@ -1978,7 +2142,7 @@ mod projection {
             env.call_static_method(
                 class,
                 "startProjection",
-                "(JIIIIIZLjava/lang/String;)V",
+                "(JIIIIIZZZLjava/lang/String;)V",
                 &[
                     JValue::Long(id),
                     JValue::Int(plan[0]),
@@ -1986,7 +2150,9 @@ mod projection {
                     JValue::Int(plan[2]),
                     JValue::Int(plan[3]),
                     JValue::Int(plan[4]),
+                    JValue::Bool(java_bool(opus)),
                     JValue::Bool(java_bool(audio)),
+                    JValue::Bool(java_bool(constant)),
                     JValue::Object(label.as_ref()),
                 ],
             )?
@@ -1994,24 +2160,44 @@ mod projection {
         })
     }
 
-    pub(crate) fn update_projection(id: i64, plan: [i32; 5], audio: bool) -> Result<(), String> {
-        with_bridge(|env, class| {
+    pub(crate) fn update_projection(
+        id: i64,
+        revision: i64,
+        plan: [i32; 5],
+        audio: bool,
+    ) -> Result<(), String> {
+        update_projection_plan(id, revision, plan, audio, true)
+    }
+
+    pub(crate) fn update_projection_plan(
+        id: i64,
+        revision: i64,
+        plan: [i32; 5],
+        audio: bool,
+        constant: bool,
+    ) -> Result<(), String> {
+        let queued = with_bridge(|env, class| {
             env.call_static_method(
                 class,
                 "updateProjection",
-                "(JIIIIIZ)V",
+                "(JJIIIIIZZ)Z",
                 &[
                     JValue::Long(id),
+                    JValue::Long(revision),
                     JValue::Int(plan[0]),
                     JValue::Int(plan[1]),
                     JValue::Int(plan[2]),
                     JValue::Int(plan[3]),
                     JValue::Int(plan[4]),
                     JValue::Bool(java_bool(audio)),
+                    JValue::Bool(java_bool(constant)),
                 ],
             )?
-            .v()
-        })
+            .z()
+        })?;
+        queued
+            .then_some(())
+            .ok_or_else(|| "屏幕采集已结束。".into())
     }
 
     pub(crate) fn projection_keyframe(id: i64) -> Result<(), String> {
@@ -2074,25 +2260,45 @@ mod projection {
     }
 
     #[unsafe(no_mangle)]
-    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionGeometry(
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionBudget(
         mut env: JNIEnv,
         _: JClass,
         id: jlong,
+        revision: jlong,
+        width: jint,
+        height: jint,
+        max_fps: jint,
+        min_kbps: jint,
+        max_kbps: jint,
+    ) -> jlong {
+        jni_boundary(&mut env, 0, |_| {
+            let limits = [width, height, max_fps, min_kbps, max_kbps];
+            Ok(host::budget(id, revision, limits).map_or(0, |(kbps, fps)| {
+                (i64::from(fps.as_u32()) << 32) | i64::from(kbps)
+            }))
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionApplied(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        revision: jlong,
         codec: jint,
         width: jint,
         height: jint,
         fps: jint,
         rotation: jint,
+        kbps: jint,
         encoder: JString,
     ) -> jboolean {
         jni_boundary(&mut env, JNI_FALSE, |env| {
-            let Some(name) = nullable_string(env, &encoder)? else {
-                return Ok(JNI_FALSE);
-            };
-            Ok(java_bool(host::geometry(
+            Ok(java_bool(host::applied(
                 id,
-                [codec, width, height, fps, rotation],
-                name,
+                revision,
+                [codec, width, height, fps, rotation, kbps],
+                nullable_string(env, &encoder)?,
             )))
         })
     }
@@ -2124,20 +2330,21 @@ mod projection {
         _: JClass,
         id: jlong,
         pts: jlong,
-        key: jboolean,
+        flags: jint,
         buffer: JByteBuffer,
         len: jint,
-    ) -> jboolean {
-        jni_boundary(&mut env, JNI_FALSE, |env| {
-            let Some(data) = payload(env, &buffer, len, 4 * 1024 * 1024)? else {
-                return Ok(JNI_FALSE);
-            };
-            Ok(java_bool(host::video(
-                id,
-                pts as u64,
-                key == JNI_TRUE,
-                data,
-            )))
+    ) -> jint {
+        jni_boundary(&mut env, -1, |env| {
+            if buffer.is_null()
+                || !(1..=4 * 1024 * 1024).contains(&len)
+                || len as usize > env.get_direct_buffer_capacity(&buffer)?
+            {
+                return Ok(-1);
+            }
+            let ptr = env.get_direct_buffer_address(&buffer)?;
+            // SAFETY: codec output remains leased until this synchronous call returns.
+            let data = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            Ok(host::codec_video(id, pts as u64, flags, data))
         })
     }
 
@@ -2152,6 +2359,14 @@ mod projection {
         len: jint,
     ) -> jboolean {
         jni_boundary(&mut env, JNI_FALSE, |env| {
+            if len == 0 && buffer.is_null() {
+                return Ok(java_bool(host::audio(
+                    id,
+                    seq as u32,
+                    pts as u64,
+                    Vec::new(),
+                )));
+            }
             let limit = miocube_native::desktop_stream::MAX_AUDIO_FRAME_BYTES;
             let Some(data) = payload(env, &buffer, len, limit)? else {
                 return Ok(JNI_FALSE);

@@ -77,8 +77,10 @@ pub(crate) enum Client {
 }
 
 impl Client {
-    pub(crate) fn procure_mapping(&self) {
+    pub(crate) fn procure_mapping(&self, _network_changed: bool) {
         match self {
+            #[cfg(all(not(wasm_browser), feature = "portmapper"))]
+            Client::Enabled(c) if _network_changed => c.network_changed(),
             #[cfg(all(not(wasm_browser), feature = "portmapper"))]
             Client::Enabled(c) => c.procure_mapping(),
             Client::Disabled { .. } => {}

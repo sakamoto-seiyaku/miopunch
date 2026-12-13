@@ -34,15 +34,16 @@ use miocube_types::{
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 
 use crate::{
-    Cli, acl_rule_request,
+    Cli, Offer, Peer, acl_rule_request,
     cli::{
         Acl, Command, Endpoint, ForwardAction, OfferSelection, Protocol, RecoveryCard, Route,
         RouteMode, Switch,
     },
     dispatch_request,
     file_stream::{Upload, UploadTarget},
+    offer_selection,
     output::{CliError, Exit, Output},
-    parse_virtual_acl_rule, select_route_offer, set_request, vnet_peer,
+    parse_virtual_acl_rule, peer_selector, set_request,
 };
 
 pub(crate) struct Scratch(PathBuf);
@@ -585,12 +586,14 @@ fn vnet_status_fixture() -> VirtualNetworkStatusDto {
                 blockers: vec![SubnetRouteBlockerDto {
                     reason: SubnetRouteBlockReason::NotApproved,
                     conflicts: vec![],
+                    detail: None,
                 }],
             },
             via6_preflight: SubnetRoutePreflightDto::Blocked {
                 blockers: vec![SubnetRouteBlockerDto {
                     reason: SubnetRouteBlockReason::NotApproved,
                     conflicts: vec![],
+                    detail: None,
                 }],
             },
         }],
@@ -609,6 +612,55 @@ fn vnet_status_fixture() -> VirtualNetworkStatusDto {
     }
 }
 
+fn selected_offer(
+    status: &VirtualNetworkStatusDto,
+    offer: Offer,
+    provider: Option<Peer>,
+) -> Result<DigestId, LocalApiErrorCode> {
+    let provider = provider
+        .map(|selector| selector.resolve(status.peers.iter().map(|p| (p.peer, p.alias.as_str()))))
+        .transpose()?;
+    offer.resolve(
+        provider,
+        status.routes.iter().flat_map(|route| {
+            route.offers.iter().map(move |offer| {
+                (
+                    offer.offer_id,
+                    offer.route_id.as_deref().unwrap_or(&route.route_id),
+                    offer.provider,
+                    offer.approval,
+                )
+            })
+        }),
+    )
+}
+
+#[test]
+fn upload_preflight_caps_handles_and_rejects_replaced_sources() {
+    use crate::file_stream::Selection;
+    use miocube_types::host_ipc::LOCAL_API_MAX_FILE_BYTES;
+
+    let dir = Scratch::new();
+    let path = dir.path().join("file");
+    let target = UploadTarget::Peer("bob");
+    let mut pins = 0;
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(LOCAL_API_MAX_FILE_BYTES).unwrap();
+    assert!(Selection::check(&path, target, &mut pins).is_ok());
+    file.set_len(LOCAL_API_MAX_FILE_BYTES + 1).unwrap();
+    assert!(Selection::check(&path, target, &mut pins).is_err());
+    assert!(Selection::check(&path, UploadTarget::Task("task"), &mut pins).is_err());
+    drop(file);
+    fs::write(&path, b"one").unwrap();
+    let selected = Selection::check(&path, target, &mut pins).unwrap();
+    fs::rename(&path, dir.path().join("old")).unwrap();
+    fs::write(&path, b"two").unwrap();
+    assert!(selected.reopen(target).is_err());
+    let selected = Selection::check(&path, target, &mut pins).unwrap();
+    fs::write(&path, b"longer").unwrap();
+    assert!(selected.reopen(target).is_err());
+}
+
 #[test]
 fn logical_route_and_exact_digest_share_one_provider_filter() {
     let mut status = vnet_status_fixture();
@@ -616,13 +668,13 @@ fn logical_route_and_exact_digest_share_one_provider_filter() {
     let b = status.routes[0].offers[1].offer_id;
     status.routes[0].offers[1].route_id = Some(a.to_string());
     let select = |name: String, provider: Option<&str>| {
-        select_route_offer(
-            &OfferSelection {
-                offer: name,
-                provider: provider.map(str::to_owned),
-            },
-            &status,
-        )
+        let (offer, provider) = offer_selection(OfferSelection {
+            offer: name,
+            provider: provider.map(str::to_owned),
+        })
+        .unwrap();
+        selected_offer(&status, offer, provider)
+            .map_err(|code| CliError::remote(code, String::new()))
     };
     assert_eq!(select(a.to_string(), Some("bob")).unwrap(), b);
     assert_eq!(select(a.to_string(), Some("alice")).unwrap(), a);
@@ -640,6 +692,59 @@ fn logical_route_and_exact_digest_share_one_provider_filter() {
     );
     assert_eq!(select(format!("offer:{a}"), None).unwrap(), a);
     assert_eq!(select(b.to_string(), None).unwrap(), b);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn alias_acl_edit_and_route_reads_send_only_the_requested_rpc() {
+    let dir = Scratch::new();
+    let socket = dir.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let revision = DigestId::from_bytes([7; 32]);
+    for (index, command) in [
+        "acl vnet-set --provider alice --rule allow:bob:tcp:22".into(),
+        "route ls".into(),
+        format!("route conflicts office --reason remote_overlap --revision {revision} --offset 8"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cli = parse(&format!("{command} --socket {}", socket.display())).unwrap();
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let env = read_envelope(&mut stream).await;
+            match (index, env.request) {
+                (
+                    0,
+                    LocalApiRequest::SetVirtualIpRuleBy {
+                        provider: Some(Peer::Alias(provider)),
+                        peer: Peer::Alias(peer),
+                        ..
+                    },
+                ) => assert!(provider == "alice" && peer == "bob"),
+                (1, LocalApiRequest::SubnetRoutes) => {}
+                (2, LocalApiRequest::SubnetConflicts { query }) => {
+                    assert_eq!(query.revision, revision);
+                    assert_eq!(query.offset, 8);
+                    assert_eq!(query.reason, SubnetRouteBlockReason::RemoteOverlap);
+                }
+                (_, other) => panic!("unexpected RPC: {other:?}"),
+            }
+            message(
+                &mut stream,
+                LocalApiServerMessage::Response {
+                    request_id: env.request_id,
+                    result: LocalApiResponse::Ok,
+                },
+            )
+            .await;
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(false, &mut stdout, &mut stderr);
+        let (exit, ()) = tokio::join!(super::dispatch(cli, &mut out), serve);
+        assert_eq!(exit.unwrap(), 0);
+    }
 }
 
 #[cfg(unix)]
@@ -680,12 +785,11 @@ async fn omitted_ula_sends_one_write_without_a_status_query() {
 async fn offer_selection_writes_only_the_selected_digest() {
     let scratch = Scratch::new();
     let socket = scratch.path().join("control.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let mut status = vnet_status_fixture();
     let a = status.routes[0].offers[0].offer_id;
     let b = status.routes[0].offers[1].offer_id;
     status.routes[0].offers[1].route_id = Some(a.to_string());
-    for (command, expected, reads, error) in [
+    for (command, expected, selectors, error) in [
         (
             format!("route approve {a} --provider bob"),
             Some(b),
@@ -751,17 +855,31 @@ async fn offer_selection_writes_only_the_selected_digest() {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut out = Output::new(true, &mut stdout, &mut stderr);
         let mut writes = Vec::new();
-        let mut queries = 0;
+        let mut resolved = 0;
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut replacement = None;
         let cli = parse(&format!("{command} --socket {} --json", socket.display())).unwrap();
         let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
             loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
                 let env = read_envelope(&mut stream).await;
                 let result = match env.request {
-                    LocalApiRequest::VirtualNetworkStatus => {
-                        queries += 1;
-                        LocalApiResponse::VirtualNetworkStatus {
-                            status: status.clone(),
+                    LocalApiRequest::ApproveSubnetRouteBy {
+                        offer, provider, ..
+                    }
+                    | LocalApiRequest::WithdrawSubnetRouteBy { offer, provider } => {
+                        resolved += 1;
+                        fs::remove_file(&socket).unwrap();
+                        replacement = Some(tokio::net::UnixListener::bind(&socket).unwrap());
+                        match selected_offer(&status, offer, provider) {
+                            Ok(digest) => {
+                                writes.push(digest);
+                                LocalApiResponse::Ok
+                            }
+                            Err(code) => LocalApiResponse::Error {
+                                code,
+                                message: "route selection failed".into(),
+                            },
                         }
                     }
                     LocalApiRequest::ApproveSubnetRoute { offer_id, .. }
@@ -807,7 +925,15 @@ async fn offer_selection_writes_only_the_selected_digest() {
         } else {
             assert_eq!(result.unwrap(), 0, "{command}");
         }
-        assert_eq!(queries, reads, "{command}");
+        fs::remove_file(&socket).unwrap();
+        assert_eq!(resolved, selectors, "{command}");
+        if let Some(other) = replacement {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), other.accept())
+                    .await
+                    .is_err()
+            );
+        }
         assert_eq!(
             writes,
             expected.into_iter().collect::<Vec<_>>(),
@@ -816,27 +942,24 @@ async fn offer_selection_writes_only_the_selected_digest() {
     }
 }
 
-#[tokio::test]
-async fn virtual_acl_rules_build_single_selector_requests() {
+#[test]
+fn virtual_acl_rules_build_single_selector_requests() {
     let provider = VerifyingKeyId::from_bytes([1; 32]);
     let peer = VerifyingKeyId::from_bytes([2; 32]);
     let status = vnet_status_fixture();
-    assert_eq!(vnet_peer("alice", &status.peers).unwrap(), provider);
-    assert_eq!(vnet_peer("bob", &status.peers).unwrap(), peer);
+    let resolve =
+        |name| peer_selector(name).resolve(status.peers.iter().map(|p| (p.peer, p.alias.as_str())));
+    assert_eq!(resolve("alice").unwrap(), provider);
+    assert_eq!(resolve("bob").unwrap(), peer);
     assert_eq!(
-        vnet_peer("bob", &[status.peers[1].clone(), status.peers[1].clone()])
-            .unwrap_err()
-            .exit,
-        Exit::AmbiguousPeer
+        peer_selector("bob").resolve([(peer, "bob"), (peer, "bob")]),
+        Err(LocalApiErrorCode::AmbiguousPeer)
     );
     assert!(matches!(
         parse("acl vnet --provider alice").unwrap().command, Command::Acl(Acl::Vnet { provider: Some(alias) })
             if alias == "alice"
     ));
 
-    let endpoint = Endpoint::default();
-    let (mut stdout, mut stderr) = (std::io::sink(), std::io::sink());
-    let mut out = Output::new(false, &mut stdout, &mut stderr);
     let Command::Acl(Acl::VnetSet { target, rule }) =
         parse(&format!("acl vnet-set --rule allow:{peer}:tcp:22"))
             .unwrap()
@@ -844,9 +967,7 @@ async fn virtual_acl_rules_build_single_selector_requests() {
     else {
         panic!("expected virtual IP rule");
     };
-    let request = acl_rule_request(target, &rule, false, &endpoint, &mut out)
-        .await
-        .unwrap();
+    let request = acl_rule_request(target, &rule, false).unwrap();
     assert!(matches!(&request, LocalApiRequest::SetVirtualIpRule {
         provider: None,
         peer: actual,
@@ -862,9 +983,7 @@ async fn virtual_acl_rules_build_single_selector_requests() {
     else {
         panic!("expected subnet rule");
     };
-    let request = acl_rule_request(target, &rule, true, &endpoint, &mut out)
-        .await
-        .unwrap();
+    let request = acl_rule_request(target, &rule, true).unwrap();
     assert!(matches!(&request, LocalApiRequest::SetSubnetRule {
         provider: Some(actual_provider), peer: actual_peer, route_id, sub_prefix: Some(prefix),
         selector: VirtualNetworkSelectorDto {
@@ -1024,6 +1143,103 @@ fn overlay_probe_failure_and_pool_warnings_are_visible_in_both_formats() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn dense_route_overview_and_full_conflict_page_leave_control_usable() {
+    use LocalApiRequest as Request;
+    use LocalApiResponse as Reply;
+    use miocube_types::virtual_network::{SUBNET_CONFLICT_PAGE_BYTES, SubnetConflictQuery};
+
+    let mut status = vnet_status_fixture();
+    let revision = DigestId::from_bytes([6; 32]);
+    let reason = SubnetRouteBlockReason::RemoteOverlap;
+    let mut route = status.routes.pop().unwrap();
+    route.bare_ipv4_preflight = SubnetRoutePreflightDto::Available;
+    route
+        .bare_ipv4_preflight
+        .block_summary(reason, revision, 2047);
+    route.blocked_reason = Some(reason);
+    for id in 0..2048 {
+        route.route_id = format!("{id:064}");
+        status.routes.push(route.clone());
+    }
+    let query = SubnetConflictQuery {
+        route_id: status.routes[0].route_id.clone(),
+        revision,
+        mode: SubnetAcceptMode::BareIpv4,
+        reason,
+        offset: 0,
+    };
+    let conflicts: Vec<_> = (1..2048).map(|id| format!("{id:064}")).collect();
+    let page = query
+        .page(revision, conflicts.iter().map(String::as_str))
+        .unwrap();
+    assert_eq!(page.next_offset, Some(page.conflicts.len()));
+    let len = serde_json::to_vec(&page).unwrap().len();
+    assert!((SUBNET_CONFLICT_PAGE_BYTES - 256..=SUBNET_CONFLICT_PAGE_BYTES).contains(&len));
+    let (mut client, mut daemon) = tokio::io::duplex(8192);
+    let serve = async {
+        for result in [
+            Reply::VirtualNetworkStatus { status },
+            Reply::SubnetConflicts { page },
+            Reply::Pong { seq: 42 },
+        ] {
+            let env = read_envelope(&mut daemon).await;
+            message(
+                &mut daemon,
+                LocalApiServerMessage::Response {
+                    request_id: env.request_id,
+                    result,
+                },
+            )
+            .await;
+        }
+    };
+    let read = async {
+        use crate::transport::call;
+        let reply = call(&mut client, Request::VirtualNetworkStatus, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::VirtualNetworkStatus { status } if status.routes.len() == 2048)
+        );
+        let reply = call(&mut client, Request::SubnetConflicts { query }, |_| Ok(()))
+            .await
+            .unwrap();
+        let Reply::SubnetConflicts { page } = reply else {
+            panic!("expected conflict page")
+        };
+        assert_eq!(page.conflicts, conflicts[..page.next_offset.unwrap()]);
+        let reply = call(&mut client, Request::Ping { seq: 42 }, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::Pong { seq: 42 }));
+    };
+    tokio::join!(serve, read);
+}
+
+#[test]
+fn long_conflicts_are_escaped_once_without_widening_other_rows() {
+    let mut status = vnet_status_fixture();
+    let mut wide = status.routes.pop().unwrap();
+    let mut narrow = wide.clone();
+    narrow.bare_ipv4_preflight = SubnetRoutePreflightDto::Available;
+    let mut ids: Vec<_> = (0..512).map(|id| format!("{id:064}")).collect();
+    ids.push("line\nbreak".into());
+    wide.bare_ipv4_preflight
+        .block(SubnetRouteBlockReason::RemoteOverlap, ids);
+    status.routes.push(wide);
+    status.routes.extend(std::iter::repeat_n(narrow, 512));
+    let mut text = Vec::new();
+    Output::new(false, &mut text, &mut Vec::new())
+        .subnet_routes(&status.routes)
+        .unwrap();
+    assert!(text.len() < 512 * 1024);
+    let text = String::from_utf8(text).unwrap();
+    assert!(text.contains(&format!("{:064}", 511)));
+    assert!(text.contains("513 conflicts"));
+    assert!(!text.contains("line\nbreak"));
 }
 
 #[test]
@@ -3435,7 +3651,12 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
                 let (result, (), copied) = tokio::join!(
                     Upload::open(&source, UploadTarget::Peer(&peer))
                         .unwrap()
-                        .send(client, &mut out, &mut report),
+                        .send(
+                            crate::file_stream::Destination::Peer(peer.parse().unwrap()),
+                            client,
+                            &mut out,
+                            &mut report
+                        ),
                     forward,
                     tokio::io::copy(&mut from_host, &mut replies),
                 );
@@ -3458,7 +3679,7 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
             };
             assert_eq!(Some(&receipt), task.receipt.as_ref());
             assert_eq!(fs::read(task.saved_receive_path().unwrap()).unwrap(), body);
-            let record = with_local_api(&download_server, async |mut client| {
+            let (record, path, size) = with_local_api(&download_server, async |mut client| {
                 let response =
                     crate::transport::call(&mut client, LocalApiRequest::FilesList, |event| {
                         out.event(event)
@@ -3468,14 +3689,14 @@ async fn real_local_api_sends_and_receives_empty_and_nonempty_files() {
                 let LocalApiResponse::Files { tasks } = response else {
                     panic!("expected file tasks");
                 };
-                tasks.into_iter().find(|entry| entry.id == task.id).unwrap()
+                let record = tasks.into_iter().find(|entry| entry.id == task.id).unwrap();
+                let (path, size) =
+                    crate::file_stream::receive(client, &record, &download_dir, &mut out)
+                        .await
+                        .unwrap();
+                (record, path, size)
             })
             .await;
-            let (path, size) = with_local_api(&download_server, async |client| {
-                crate::file_stream::receive(client, &record, &download_dir, &mut out).await
-            })
-            .await
-            .unwrap();
             assert_eq!(path, download_dir.join(name));
             assert_eq!(size, body.len() as u64);
             assert_eq!(fs::read(&path).unwrap(), body);
@@ -3922,7 +4143,7 @@ mod upload_batch {
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let exit = crate::send_files(
-            &endpoint,
+            crate::transport::Session::new(&endpoint),
             UploadTarget::Peer("office"),
             &paths,
             &mut Output::new(true, &mut stdout, &mut stderr),
@@ -3944,7 +4165,15 @@ mod upload_batch {
     async fn missing_or_invalid_outcome_and_interrupt_preserve_the_first_receipt() {
         use miocube_types::host_ipc::LocalApiUploadOutcome;
 
-        for fault in ["close", "wrong_hash", "paused", "unconfirmed", "interrupt"] {
+        for fault in [
+            "close",
+            "wrong_hash",
+            "paused",
+            "unconfirmed",
+            "interrupt",
+            "node_changed",
+            "network_changed",
+        ] {
             let dir = Scratch::new();
             let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
             for path in &paths {
@@ -3977,7 +4206,7 @@ mod upload_batch {
             let mut stderr = Progress(Vec::new(), (!json).then_some(signal));
             let mut out = Output::new(json, &mut stdout, &mut stderr);
             let send = crate::send_files(
-                &endpoint,
+                crate::transport::Session::new(&endpoint),
                 UploadTarget::Peer("office"),
                 &paths,
                 &mut out,
@@ -3989,15 +4218,101 @@ mod upload_batch {
             );
             let serve = async move {
                 for name in ["a", "b"] {
+                    use miocube_types::host_ipc::{
+                        LocalApiPeerDto, LocalApiStage, LocalApiStatusDto, MemberRoleDto,
+                    };
                     let (mut pipe, _) = listener.accept().await.unwrap();
+                    let status = read_envelope(&mut pipe).await;
+                    assert!(matches!(status.request, LocalApiRequest::Status));
+                    let changed_node = name == "b" && fault == "node_changed";
+                    let changed_network = name == "b" && fault == "network_changed";
+                    message(
+                        &mut pipe,
+                        LocalApiServerMessage::Response {
+                            request_id: status.request_id,
+                            result: LocalApiResponse::Status {
+                                snapshot: LocalApiStatusDto {
+                                    stage: LocalApiStage::Running,
+                                    guest_phase: None,
+                                    node_id: Some(NodeId::from_bytes(
+                                        [if changed_node { 9 } else { 1 }; 32],
+                                    )),
+                                    network_id: Some(NetworkId {
+                                        root: VerifyingKeyId::from_bytes([2; 32]),
+                                        genesis: DigestId::from_bytes(
+                                            [if changed_network { 9 } else { 3 }; 32],
+                                        ),
+                                    }),
+                                    host_mode: LocalApiHostMode::UnixDaemon,
+                                    access_tier: LocalApiAccessTier::Admin,
+                                    operator: None,
+                                    alias: None,
+                                    active_services: vec![],
+                                    pending_actions: vec![],
+                                },
+                            },
+                        },
+                    )
+                    .await;
+                    if changed_node || changed_network {
+                        assert_eq!(
+                            tokio::io::AsyncReadExt::read(&mut pipe, &mut [0])
+                                .await
+                                .unwrap(),
+                            0,
+                            "no second stream"
+                        );
+                        break;
+                    }
+                    let recipient = NodeId::from_bytes([4; 32]);
+                    let peer_row = |node_id, alias: &str| LocalApiPeerDto {
+                        node_id,
+                        alias: Some(alias.into()),
+                        online: true,
+                        role: MemberRoleDto::Member,
+                        active_services: vec![],
+                    };
+                    let peers = if name == "a" {
+                        vec![peer_row(recipient, "office")]
+                    } else {
+                        // The original selector now belongs to another device.
+                        vec![
+                            peer_row(recipient, "home"),
+                            peer_row(NodeId::from_bytes([5; 32]), "office"),
+                        ]
+                    };
+                    if name == "a" {
+                        let query = read_envelope(&mut pipe).await;
+                        assert!(matches!(query.request, LocalApiRequest::Peers));
+                        message(
+                            &mut pipe,
+                            LocalApiServerMessage::Response {
+                                request_id: query.request_id,
+                                result: LocalApiResponse::Peers {
+                                    peers: peers.clone(),
+                                },
+                            },
+                        )
+                        .await;
+                    }
                     let envelope = read_envelope(&mut pipe).await;
                     let LocalApiRequest::OpenStream {
-                        stream: LocalApiStreamSpec::FileSend { relative_name, .. },
+                        stream:
+                            LocalApiStreamSpec::FileSend {
+                                relative_name,
+                                peer,
+                                ..
+                            },
                     } = &envelope.request
                     else {
                         panic!("expected upload");
                     };
                     assert_eq!(relative_name, name);
+                    assert_eq!(peer, &recipient.to_string());
+                    assert_eq!(
+                        miocube_native::peer_selection::resolve_peer(&peers, peer).unwrap(),
+                        recipient
+                    );
                     let request_id = envelope.request_id;
                     let stream_id = 17;
                     message(
@@ -4098,6 +4413,11 @@ mod upload_batch {
                 let result: Value = serde_json::from_slice(&stdout).unwrap();
                 let items = &result["outcomes"];
                 assert_eq!(items[0]["receipt"]["sha256"], EMPTY_SHA256);
+                if matches!(fault, "node_changed" | "network_changed") {
+                    assert_eq!(items[1]["status"], "failed");
+                    assert_eq!(items[2]["status"], "not_attempted");
+                    continue;
+                }
                 assert_eq!(items[1]["task_id"], "b".repeat(32));
                 let status = if fault == "paused" {
                     "paused"

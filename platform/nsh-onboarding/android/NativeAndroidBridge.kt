@@ -121,6 +121,9 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
 
+    @JvmStatic fun hostWork(token: Long, id: Long, active: Boolean) =
+        HostService.workProgress(token, "send:$id", active)
+
     @JvmStatic external fun nativeOnWifiChanged(handle: Long, epoch: Long)
     @JvmStatic fun bindLanSocket(fd: Int, handle: Long, generation: Long, lease: Long): Int =
         MioCubeVpnService.bindLanSocket(fd, handle, generation, lease)
@@ -199,14 +202,18 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeProjectionStopped(id: Long, reason: String)
     @JvmStatic external fun nativeProjectionInputLost(id: Long)
     @JvmStatic external fun nativeProjectionSound(id: Long, active: Boolean)
-    @JvmStatic external fun nativeProjectionGeometry(
-        id: Long, codec: Int, width: Int, height: Int, fps: Int, rotation: Int, encoder: String,
+    @JvmStatic external fun nativeProjectionBudget(
+        id: Long, revision: Long, width: Int, height: Int, maxFps: Int, minKbps: Int, maxKbps: Int,
+    ): Long
+    @JvmStatic external fun nativeProjectionApplied(
+        id: Long, revision: Long, codec: Int, width: Int, height: Int, fps: Int, rotation: Int,
+        kbps: Int, encoder: String?,
     ): Boolean
     @JvmStatic external fun nativeProjectionVideo(
-        id: Long, ptsUs: Long, key: Boolean, buffer: ByteBuffer, length: Int,
-    ): Boolean
+        id: Long, ptsUs: Long, flags: Int, buffer: ByteBuffer, length: Int,
+    ): Int
     @JvmStatic external fun nativeProjectionAudio(
-        id: Long, sequence: Int, ptsUs: Long, buffer: ByteBuffer, length: Int,
+        id: Long, sequence: Int, ptsUs: Long, buffer: ByteBuffer?, length: Int,
     ): Boolean
 
     @JvmStatic fun hostCodecs(): Int = StreamHostService.codecs()
@@ -217,23 +224,25 @@ object NativeAndroidBridge {
     }
 
     @JvmStatic fun startProjection(
-        id: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int, audio: Boolean, peer: String,
+        id: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int,
+        opus: Boolean, audio: Boolean, constant: Boolean, peer: String,
     ) {
         main.post {
             if (!nativeProjectionCurrent(id)) return@post
             val context = checkNotNull(appContext)
-            val plan = HostPlan(codec, width, height, fps, bitrate, audio)
+            val plan = HostPlan(codec, width, height, fps, bitrate, audio, constant)
             runCatching {
-                StreamHostActivity.request(context, resumedActivity(), HostRequest(id, plan, peer))
+                StreamHostActivity.request(context, resumedActivity(), HostRequest(id, plan, peer, opus))
             }.onFailure { nativeProjectionStopped(id, it.message ?: "无法请求屏幕共享授权。") }
         }
     }
 
     @JvmStatic fun updateProjection(
-        id: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int, audio: Boolean,
-    ) {
-        StreamHostService.session(id)?.update(HostPlan(codec, width, height, fps, bitrate, audio))
-    }
+        id: Long, revision: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int, audio: Boolean,
+        constant: Boolean,
+    ): Boolean = StreamHostService.session(id)?.update(
+        revision, HostPlan(codec, width, height, fps, bitrate, audio, constant),
+    ) == true
 
     @JvmStatic fun hostKeyframe(id: Long) { StreamHostService.session(id)?.keyframe() }
     @JvmStatic fun hostControl(id: Long): Boolean = StreamHostService.session(id)?.canControl() == true

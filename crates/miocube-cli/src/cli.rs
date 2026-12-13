@@ -370,6 +370,19 @@ pub(crate) enum Route {
     /// List logical subnet routes.
     #[command(visible_alias = "list")]
     Ls,
+    /// Read one page of conflicts using a revision from route ls or route status.
+    Conflicts {
+        route_id: String,
+        #[arg(long)]
+        revision: DigestId,
+        /// Block reason as shown in the preflight (for example remote_overlap).
+        #[arg(long, value_parser = conflict_reason)]
+        reason: miocube_types::virtual_network::SubnetRouteBlockReason,
+        #[arg(long)]
+        via6: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
     /// Advertise a local IPv4 subnet.
     Advertise {
         #[arg(value_name = "CIDR")]
@@ -423,6 +436,12 @@ pub(crate) enum Route {
         #[arg(value_name = "ROUTE_ID")]
         route_id: String,
     },
+}
+
+fn conflict_reason(
+    name: &str,
+) -> Result<miocube_types::virtual_network::SubnetRouteBlockReason, String> {
+    serde_json::from_value(serde_json::Value::String(name.into())).map_err(|err| err.to_string())
 }
 
 #[derive(Args)]

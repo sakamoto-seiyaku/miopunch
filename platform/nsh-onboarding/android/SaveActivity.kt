@@ -12,9 +12,58 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
+
+private const val MAX_CARD_BYTES = 1024 * 1024
+
+private sealed interface PickerAction {
+    data object Ready : PickerAction
+    data class Warn(val message: String) : PickerAction
+    data class Failed(val message: String) : PickerAction
+}
+
+// Only the serialized export worker reads these bytes. Neither a saved path
+// nor a prior successful check is evidence that the origin is still live.
+private class ClaimedCard(private val path: String?, private val validate: (ByteArray) -> Boolean) {
+    fun read(): ByteArray {
+        val source = File(path ?: throw IOException("导出请求已失效，请重新导出恢复卡。"))
+        val size = source.length()
+        if (size !in 1L..MAX_CARD_BYTES.toLong()) throw IOException("暂存恢复卡缺失或长度无效。")
+        val ciphertext = ByteArray(size.toInt())
+        DataInputStream(source.inputStream().buffered()).use { input ->
+            input.readFully(ciphertext)
+            if (input.read() != -1) throw IOException("暂存恢复卡长度已变化。")
+        }
+        if (!validate(ciphertext)) throw IOException("暂存恢复卡已改变或原节点已停止，请重新导出。")
+        return ciphertext
+    }
+
+    fun prepare(warning: String, fail: (String) -> Unit): PickerAction = try {
+        read()
+        if (warning.isEmpty()) PickerAction.Ready else PickerAction.Warn(warning)
+    } catch (error: Exception) {
+        val message = listOf(warning, error.message ?: "无法准备恢复卡导出。")
+            .filter { it.isNotEmpty() }.joinToString("\n\n")
+        fail(message)
+        PickerAction.Failed(message)
+    }
+}
+
+private fun compensationMessage(reason: String, uri: String?, deleted: Boolean): String =
+    if (deleted) reason else "$reason 文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：$uri"
+
+private fun verifyDocument(stream: InputStream, ciphertext: ByteArray) {
+    val verified = ByteArray(ciphertext.size)
+    DataInputStream(stream.buffered()).use { input ->
+        input.readFully(verified)
+        if (input.read() != -1 || !verified.contentEquals(ciphertext)) {
+            throw IOException("保存文档与原恢复卡内容不一致。")
+        }
+    }
+}
 
 @Suppress("DEPRECATION")
 class SaveActivity : Activity() {
@@ -50,13 +99,11 @@ class SaveActivity : Activity() {
             val attached = matching?.takeIf { it.process == process }
             when {
                 attached != null && attached.terminal -> showAndFinish(attached.result)
-                attached?.source != null && attached.uri == null && !restoredPicker && !restoredSubmission ->
-                    launchPickerWhenAlive()
                 // A re-created Activity may still get the picker result even after process
                 // death. Let that result enter export(), which won't trust the old source.
                 restoredPicker && !restoredSubmission &&
                     matching?.uri == null -> Unit
-                restoredSubmission || restoredPicker -> {
+                restoredSubmission || restoredPicker || attached?.uri != null -> {
                     val message = if (matching != null && !matching.terminal) {
                         recoverInterrupted(app, matching).result
                     } else {
@@ -65,35 +112,29 @@ class SaveActivity : Activity() {
                     if (matching?.phase != "COMPLETED") failed(transaction, message)
                     showAndFinish(message)
                 }
-                else -> {
-                    try {
-                        val source = requestedFile(transaction)
-                            ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
-                        // Only the owner of the current Rust export slot may replace an older
-                        // journal. An unrelated intent must never touch a live transaction.
-                        val interrupted = unfinishedExports(app, transaction).map { old ->
-                            recoverInterrupted(app, old).result
-                        }
-                        checkpoint(app, Export(transaction, process, source))
-                        launchPickerWhenAlive(interrupted.joinToString("\n\n").takeIf { it.isNotEmpty() })
-                    } catch (error: Exception) {
-                        val message = error.message ?: "无法准备恢复卡导出。"
-                        failed(transaction, message)
-                        showAndFinish(message)
-                    }
-                }
+                else -> renderPicker(preparePicker(app, transaction, attached))
             }
         }
     }
 
-    private fun launchPickerWhenAlive(previousFailure: String? = null) = runOnUiThread {
-        if (!isDestroyed && !isFinishing && !pickerLaunched) {
-            if (previousFailure == null) {
-                launchPicker()
-            } else {
+    private fun renderPicker(action: PickerAction): Unit = runOnUiThread {
+        if (isDestroyed || isFinishing || pickerLaunched || submitted) return@runOnUiThread
+        when (action) {
+            PickerAction.Ready -> launchPicker()
+            is PickerAction.Failed -> {
+                submitted = true
+                showAndFinish(action.message)
+            }
+            is PickerAction.Warn -> {
                 warning = AlertDialog.Builder(this).setTitle("上次恢复卡导出未完成")
-                    .setMessage(previousFailure)
-                    .setPositiveButton("继续导出") { _, _ -> launchPicker() }
+                    .setMessage(action.message)
+                    .setPositiveButton("继续导出") { _, _ ->
+                        val transaction = key ?: return@setPositiveButton
+                        val app = applicationContext
+                        worker.execute {
+                            renderPicker(preparePicker(app, transaction, readJournal(app, transaction), true))
+                        }
+                    }
                     .setOnCancelListener { finishExport() }
                     .show()
             }
@@ -226,7 +267,6 @@ class SaveActivity : Activity() {
 
     private companion object {
         const val CREATE_DOCUMENT = 1
-        const val MAX_CARD_BYTES = 1024 * 1024
         const val PREFS = "miocube_recovery_export"
         val READ_WRITE = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         val worker = Executors.newSingleThreadExecutor { work -> Thread(work, "MioCube-recovery-export") }
@@ -237,6 +277,35 @@ class SaveActivity : Activity() {
         @JvmStatic external fun validateSource(key: String, source: ByteArray): Boolean
         @JvmStatic external fun completed(key: String, saved: Boolean): Boolean
         @JvmStatic external fun failed(key: String, message: String): Boolean
+
+        fun source(key: String, claimed: Export?): ClaimedCard =
+            ClaimedCard(claimed?.takeIf { it.process == process && it.phase == "CLAIMED" && it.uri == null }?.source) {
+                validateSource(key, it)
+            }
+
+        fun preparePicker(context: Context, key: String, attached: Export?, acknowledged: Boolean = false): PickerAction {
+            if (attached?.terminal == true) return PickerAction.Failed(attached.result)
+            val claimed = try {
+                if (attached == null) {
+                    // Only the owner of the current slot may replace an older journal.
+                    val path = requestedFile(key) ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
+                    val warning = unfinishedExports(context, key).joinToString("\n\n") {
+                        recoverInterrupted(context, it).result
+                    }
+                    Export(key, process, path, result = warning).also { checkpoint(context, it) }
+                } else if (acknowledged) {
+                    attached.copy(result = "").also { checkpoint(context, it) }
+                } else attached
+            } catch (error: Exception) {
+                val message = error.message ?: "无法准备恢复卡导出。"
+                failed(key, message)
+                return PickerAction.Failed(message)
+            }
+            return source(key, claimed).prepare(claimed.result) { message ->
+                failed(key, message)
+                store(context, claimed.copy(phase = "FAILED", result = message))
+            }
+        }
 
         fun decodeRecord(value: String): Export? = runCatching {
             val json = JSONObject(value)
@@ -296,8 +365,7 @@ class SaveActivity : Activity() {
                 val resolver = context.contentResolver
                 DocumentsContract.deleteDocument(resolver, target)
             }.getOrDefault(false)
-            val message = if (deleted) reason else
-                "$reason 文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：$uri"
+            val message = compensationMessage(reason, uri, deleted)
             val final = export.copy(phase = if (deleted) "FAILED" else "CORRUPT_UNDELETED", result = message)
             if (record) store(context, final)
             releaseGrant(context, export)
@@ -313,19 +381,7 @@ class SaveActivity : Activity() {
             try {
                 checkpoint(context, transaction)
                 if (modes != 0) runCatching { resolver.takePersistableUriPermission(uri, modes) }
-                val path = previous?.takeIf { it.process == process }?.source
-                    ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
-                val source = File(path)
-                val size = source.length()
-                if (size !in 1L..MAX_CARD_BYTES.toLong()) throw IOException("暂存恢复卡缺失或长度无效。")
-                val ciphertext = ByteArray(size.toInt())
-                DataInputStream(source.inputStream().buffered()).use { input ->
-                    input.readFully(ciphertext)
-                    if (input.read() != -1) throw IOException("暂存恢复卡长度已变化。")
-                }
-                if (!validateSource(key, ciphertext)) {
-                    throw IOException("暂存恢复卡已改变或原节点已停止，请重新导出。")
-                }
+                val ciphertext = source(key, previous).read()
                 val digest = MessageDigest.getInstance("SHA-256").digest(ciphertext)
                     .joinToString("") { "%02x".format(it.toInt() and 0xff) }
                 transaction = transaction.copy(phase = "WRITING", bytes = ciphertext.size, sha256 = digest)
@@ -336,14 +392,7 @@ class SaveActivity : Activity() {
                 }
                 transaction = transaction.copy(phase = "VERIFYING")
                 checkpoint(context, transaction)
-                val verified = ByteArray(ciphertext.size)
-                DataInputStream((resolver.openInputStream(uri)
-                    ?: throw IOException("无法重新打开保存文档。")).buffered()).use { input ->
-                    input.readFully(verified)
-                    if (input.read() != -1 || !verified.contentEquals(ciphertext)) {
-                        throw IOException("保存文档与原恢复卡内容不一致。")
-                    }
-                }
+                verifyDocument(resolver.openInputStream(uri) ?: throw IOException("无法重新打开保存文档。"), ciphertext)
                 transaction = transaction.copy(verified = true)
                 checkpoint(context, transaction)
                 if (!completed(key, true)) throw IOException("原节点无法登记此次导出，请重新导出恢复卡。")
@@ -355,6 +404,55 @@ class SaveActivity : Activity() {
                 failed(key, result.result)
                 return result.result
             }
+        }
+    }
+}
+
+// Standalone JVM regression for the worker transition, without a document provider.
+private object RecoveryPickerTest {
+    @JvmStatic fun main(args: Array<String>) {
+        val file = File.createTempFile("recovery-test", ".card")
+        val expected = byteArrayOf(1, 2, 3)
+        var live = true
+        fun claim() = ClaimedCard(file.path) { live && it.contentEquals(expected) }
+        try {
+            for (warning in listOf("", "previous failure")) {
+                for (damage in 0..4) {
+                    file.writeBytes(expected)
+                    live = true
+                    val original = claim()
+                    if (warning.isNotEmpty()) check(original.prepare(warning) { error(it) } is PickerAction.Warn)
+                    when (damage) {
+                        0 -> check(file.delete())
+                        1 -> file.writeBytes(expected.copyOf(2))
+                        2 -> file.writeBytes(byteArrayOf(1, 2, 4))
+                        3 -> live = false
+                        4 -> file.writeBytes(ByteArray(MAX_CARD_BYTES + 1))
+                    }
+                    var failures = 0
+                    val restored = if (warning.isEmpty()) original else claim()
+                    check(restored.prepare("") { failures++ } is PickerAction.Failed)
+                    check(failures == 1)
+                }
+            }
+            file.writeBytes(expected)
+            live = true
+            val card = claim()
+            check(card.prepare("") { error(it) } == PickerAction.Ready)
+            live = false
+            check(runCatching { card.read() }.isFailure)
+            val uri = "content://provider/incomplete"
+            val error = compensationMessage("failed", uri, false)
+            check(uri in error && "不可用作恢复卡备份" in error)
+            check(compensationMessage("failed", uri, true) == "failed")
+            live = true
+            val bytes = card.read()
+            for (bad in listOf(bytes.copyOf(2), bytes + 0.toByte(), byteArrayOf(1, 2, 4))) {
+                check(runCatching { verifyDocument(bad.inputStream(), bytes) }.isFailure)
+            }
+            verifyDocument(expected.inputStream(), bytes)
+        } finally {
+            file.delete()
         }
     }
 }

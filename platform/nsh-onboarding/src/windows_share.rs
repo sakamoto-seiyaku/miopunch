@@ -98,6 +98,7 @@ fn normalize_share_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 }
 
 pub struct IncomingSelection {
+    pub(crate) temporary_owner: Option<[u8; 16]>,
     pub paths: Vec<PathBuf>,
 }
 
@@ -138,9 +139,7 @@ impl Drop for TemporarySource {
     }
 }
 
-pub fn start_receiver(
-    sender: tokio::sync::mpsc::UnboundedSender<crate::node::Action>,
-) -> Result<(), String> {
+pub fn start_receiver(worker: &'static crate::node::Worker) -> Result<(), String> {
     let mut server = RESERVED_RECEIVER
         .lock()
         .expect("share receiver reservation")
@@ -149,19 +148,33 @@ pub fn start_receiver(
     std::thread::Builder::new()
         .name("miocube-share-handoff".into())
         .spawn(move || {
-            server.serve(|request| {
-                let incoming = IncomingSelection {
-                    paths: request.paths,
-                };
-                let (done, result) = mpsc::channel();
-                sender
-                    .send(crate::node::Action::ExternalShare(incoming, done))
-                    .map_err(|_| "MioCube 节点已退出".to_owned())?;
-                let answer = result
-                    .recv_timeout(Duration::from_secs(55))
-                    .map_err(|e| format!("节点未接管分享：{e}"))?;
-                answer
-            })
+            server.serve_with_temporary_sources(
+                || {
+                    let state = worker.state.lock().expect("onboarding view state");
+                    if state.stage != crate::node::Stage::Ready
+                        || state.runtime_mode.is_service_attached()
+                    {
+                        return Err("请先上线并在独立模式下分享临时文件。".into());
+                    }
+                    Ok(state.scope.share_owner())
+                },
+                |request, temporary_owner| {
+                    let incoming = IncomingSelection {
+                        paths: request.paths,
+                        temporary_owner,
+                    };
+                    let (done, result) = mpsc::channel();
+                    worker
+                        .submit(
+                            worker.observed_scope(),
+                            crate::node::Action::ExternalShare(incoming, done),
+                        )
+                        .map_err(|_| "MioCube 节点已退出".to_owned())?;
+                    result
+                        .recv_timeout(Duration::from_secs(55))
+                        .map_err(|e| format!("节点未接管分享：{e}"))?
+                },
+            )
         })
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -218,7 +231,15 @@ fn handoff(operation: &ShareOperation, foreground: bool) -> Result<(), String> {
         .and_then(|op| op.join())
         .map_err(|e| e.to_string())?;
     let mut paths = Vec::new();
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let launch = || {
+        foreground.then_some(ipc::HostLaunch {
+            executable: executable.as_path(),
+            data_dir: None,
+        })
+    };
     let mut temporary = None;
+    let mut permit = None;
     for index in 0..items.Size().map_err(|e| e.to_string())? {
         let item = items.GetAt(index).map_err(|e| e.to_string())?;
         let path = item.Path().map_err(|e| e.to_string())?;
@@ -226,6 +247,7 @@ fn handoff(operation: &ShareOperation, foreground: bool) -> Result<(), String> {
             paths.push(PathBuf::from(path.to_os_string()));
         } else {
             if temporary.is_none() {
+                permit = Some(ipc::preflight_temporary_sources(None, launch())?);
                 temporary = Some(TemporarySource::new()?);
             }
             let source = temporary.as_ref().expect("temporary source installed");
@@ -239,9 +261,11 @@ fn handoff(operation: &ShareOperation, foreground: bool) -> Result<(), String> {
         }
     }
     let request = ipc::Request { paths };
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let result = ipc::submit(&request, foreground.then_some(executable.as_path()))
-        .and_then(|()| operation.ReportDataRetrieved().map_err(|e| e.to_string()));
+    let result = match permit {
+        Some(permit) => ipc::submit_temporary_for_profile(&request, None, launch(), permit),
+        None => ipc::submit_for_profile(&request, None, launch()),
+    }
+    .and_then(|()| operation.ReportDataRetrieved().map_err(|e| e.to_string()));
     drop(temporary);
     result
 }
@@ -307,11 +331,9 @@ mod tests {
             .build()
             .unwrap();
         let selection = runtime
-            .block_on(
-                miocube_native::native_client::OwnedFileSelection::open(vec![
-                    copied.clone(),
-                ]),
-            )
+            .block_on(miocube_native::native_client::OwnedFileSelection::open(
+                vec![copied.clone()],
+            ))
             .unwrap();
         assert!(selection.source_error().is_none());
         drop(item);

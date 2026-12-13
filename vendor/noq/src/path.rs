@@ -403,7 +403,7 @@ pub struct PathProbe {
     proof: ProbeWatermark,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum ProbeWatermark {
     Legacy { watermark: u64, generation: u64 },
     Fresh(proto::FreshPathProbe),
@@ -424,14 +424,65 @@ impl PathProbe {
             .path
             .conn
             .lock_without_waking("path probe acknowledgment");
-        match &self.proof {
-            ProbeWatermark::Legacy {
+        self.proof.check(&state.inner, self.path.id())
+    }
+
+    /// Wait for this exact probe without sending more probes or changing deadlines.
+    /// A closed connection, abandoned path or invalidated binding fails the wait.
+    pub async fn wait_acknowledged(&self) -> Result<(), ClosedPath> {
+        loop {
+            let ready = {
+                let mut state = self.path.conn.lock_without_waking("wait for path ACK");
+                if state.error.is_some() {
+                    return Err(ClosedPath::default());
+                }
+                if self.proof.check(&state.inner, self.path.id())? {
+                    return Ok(());
+                }
+                // Register under the same lock as the check. The driver signals
+                // only resolved proofs. Revalidate after wake in case of migration.
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                state.probe_waiters.retain(|w| !w.ready.is_closed());
+                state.probe_waiters.push(ProbeWaiter {
+                    path: self.path.id(),
+                    proof: self.proof.clone(),
+                    ready: tx,
+                });
+                rx
+            };
+            ready.await.map_err(|_| ClosedPath::default())?;
+        }
+    }
+}
+
+impl ProbeWatermark {
+    fn check(&self, conn: &proto::Connection, path: PathId) -> Result<bool, ClosedPath> {
+        match self {
+            Self::Legacy {
                 watermark,
                 generation,
-            } => state
-                .inner
-                .bound_path_probe_acknowledged(self.path.id(), *watermark, *generation),
-            ProbeWatermark::Fresh(probe) => state.inner.fresh_path_probe_acknowledged(probe),
+            } => conn.bound_path_probe_acknowledged(path, *watermark, *generation),
+            Self::Fresh(probe) => conn.fresh_path_probe_acknowledged(probe),
+        }
+    }
+}
+
+pub(crate) struct ProbeWaiter {
+    path: PathId,
+    proof: ProbeWatermark,
+    ready: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ProbeWaiter {
+    pub(crate) fn resolve(waiters: &mut Vec<Self>, conn: &proto::Connection) {
+        let mut i = 0;
+        while i < waiters.len() {
+            let waiter = &waiters[i];
+            if waiter.ready.is_closed() || waiter.proof.check(conn, waiter.path) != Ok(false) {
+                let _ = waiters.swap_remove(i).ready.send(());
+            } else {
+                i += 1;
+            }
         }
     }
 }

@@ -5,9 +5,11 @@ use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     io,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::Poll,
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -20,6 +22,9 @@ pub(crate) const MAX_HIGH_PRIORITY_QUEUE_PACKETS: usize = 64;
 pub(crate) const HIGH_PRIORITY_BURST_LIMIT: usize = 8;
 
 pub(crate) trait DatagramSink: Send + Sync + 'static {
+    fn connection(&self) -> Option<&iroh::endpoint::Connection> {
+        None
+    }
     fn is_closed(&self) -> bool {
         false
     }
@@ -37,6 +42,10 @@ pub(crate) trait DatagramSink: Send + Sync + 'static {
 }
 
 impl DatagramSink for iroh::endpoint::Connection {
+    fn connection(&self) -> Option<&iroh::endpoint::Connection> {
+        Some(self)
+    }
+
     fn is_closed(&self) -> bool {
         self.close_reason().is_some()
     }
@@ -84,27 +93,78 @@ pub struct SchedulerStats {
     pub normal_queued_bytes: usize,
 }
 
-type SendTag = Arc<dyn Any + Send + Sync>;
+type SendTag = Box<dyn Any + Send + Sync>;
 
-struct NormalFrame {
-    last: bool,
-    wire_tag: u64,
-    bytes: Bytes,
-    tag: SendTag,
-    generation: u64,
+// Scheduling hints only. Authorization always uses the original typed tag.
+// All fragments of a packet take the first fragment's flow and a single turn.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FlowKey {
+    binding: u64,
+    addresses: [u8; 32],
+    protocol: u8,
+    ports: [u8; 4],
 }
 
-struct InFlight {
-    last: bool,
-    bytes: usize,
+impl FlowKey {
+    fn from_frame(frame: &[u8]) -> Self {
+        use miocube_core::virtual_network::fragment::{
+            FLAG_FRAGMENTED, FLAG_SINGLE, SINGLE_HEADER, VN_WIRE_VERSION,
+        };
+        let mut key = Self::default();
+        if frame.len() < SINGLE_HEADER || !frame.starts_with(&[b'V', b'N', VN_WIRE_VERSION]) {
+            return key;
+        }
+        key.binding = u64::from_be_bytes(frame[4..12].try_into().unwrap());
+        let ip = match frame[3] {
+            FLAG_SINGLE => &frame[SINGLE_HEADER..],
+            FLAG_FRAGMENTED if frame.len() >= 18 => &frame[18..],
+            _ => return key,
+        };
+        let offset = match ip.first().map(|b| b >> 4) {
+            Some(4) if ip.len() >= 20 => {
+                key.addresses[..8].copy_from_slice(&ip[12..20]);
+                key.protocol = ip[9];
+                usize::from(ip[0] & 15) * 4
+            }
+            Some(6) if ip.len() >= 40 => {
+                key.addresses.copy_from_slice(&ip[8..40]);
+                key.protocol = ip[6];
+                40
+            }
+            _ => return key,
+        };
+        if matches!(key.protocol, 6 | 17) && ip.len() >= offset + 4 {
+            key.ports.copy_from_slice(&ip[offset..offset + 4]);
+        }
+        key
+    }
+}
+
+struct Packet {
+    id: u64,
+    frames: std::vec::IntoIter<Bytes>,
     tag: SendTag,
-    generation: u64,
-    cancel: CancellationToken,
+    charge: usize,
+    admitted: usize,
+    polling: bool,
+}
+
+struct Flow {
+    key: FlowKey,
+    // The usual single-packet turn needs no per-flow allocation.
+    head: Packet,
+    tail: VecDeque<Packet>,
+}
+
+struct Receipt {
+    id: u64,
+    tag: SendTag,
+    bytes: usize,
 }
 
 enum ScheduledFrame {
     High(Bytes),
-    Normal(NormalFrame, CancellationToken),
+    Normal(u64, Bytes, NonZeroUsize),
 }
 
 #[cfg(feature = "miocube-test-hooks")]
@@ -116,9 +176,14 @@ struct TestPressure {
 #[derive(Default)]
 struct Queue {
     high: VecDeque<Bytes>,
-    normal: VecDeque<NormalFrame>,
+    normal: VecDeque<Flow>,
+    reserved_packets: usize,
+    reserved_bytes: usize,
+    admitted_bytes: usize,
+    drain_sample: Option<(Instant, u64)>,
+    ceiling: usize,
     high_in_flight: bool,
-    in_flight: Option<InFlight>,
+    in_flight: Option<Packet>,
     stats: SchedulerStats,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     test_budget: Option<usize>,
@@ -128,37 +193,145 @@ struct Queue {
     test_pressure: Option<TestPressure>,
     normal_generation: u64,
     next_tag: u64,
-    admitted: VecDeque<(u64, SendTag)>,
+    admitted: VecDeque<Receipt>,
 }
 
 impl Queue {
+    fn fits(&self, bytes: usize) -> bool {
+        self.stats.normal_queued_packets + self.reserved_packets + self.admitted.len()
+            < MAX_NORMAL_QUEUE_PACKETS
+            && bytes
+                <= MAX_NORMAL_QUEUE_BYTES
+                    - self.stats.normal_queued_bytes
+                    - self.reserved_bytes
+                    - self.admitted_bytes
+    }
+
+    fn enqueue(&mut self, frames: Vec<Bytes>, charge: usize, tag: SendTag) {
+        let key = FlowKey::from_frame(&frames[0]);
+        self.next_tag = self
+            .next_tag
+            .checked_add(1)
+            .expect("datagram tag exhausted");
+        self.stats.normal_queued_packets += 1;
+        self.stats.normal_queued_bytes += charge;
+        let packet = Packet {
+            id: self.next_tag,
+            frames: frames.into_iter(),
+            tag,
+            charge,
+            admitted: 0,
+            polling: false,
+        };
+        if let Some(flow) = self.normal.iter_mut().find(|flow| flow.key == key) {
+            flow.tail.push_back(packet);
+        } else {
+            self.normal.push_back(Flow {
+                key,
+                head: packet,
+                tail: VecDeque::new(),
+            });
+        }
+    }
+
     fn pop(&mut self, consecutive_high: &mut usize) -> Option<ScheduledFrame> {
-        if (self.normal.is_empty() || *consecutive_high < HIGH_PRIORITY_BURST_LIMIT)
+        if ((self.normal.is_empty() && self.in_flight.is_none())
+            || *consecutive_high < HIGH_PRIORITY_BURST_LIMIT)
             && let Some(bytes) = self.high.pop_front()
         {
             *consecutive_high = (*consecutive_high + 1).min(HIGH_PRIORITY_BURST_LIMIT);
             self.high_in_flight = true;
             return Some(ScheduledFrame::High(bytes));
         }
-        let frame = self.normal.pop_front()?;
+        if self.in_flight.is_none() {
+            let mut flow = self.normal.pop_front()?;
+            self.in_flight = Some(flow.head);
+            if let Some(next) = flow.tail.pop_front() {
+                flow.head = next;
+                self.normal.push_back(flow);
+            }
+        }
         *consecutive_high = 0;
-        let cancel = CancellationToken::new();
-        // Keep the packet and byte charges until admission or cancellation.
-        self.in_flight = Some(InFlight {
-            last: frame.last,
-            bytes: frame.bytes.len(),
-            tag: frame.tag.clone(),
-            generation: frame.generation,
-            cancel: cancel.clone(),
-        });
-        Some(ScheduledFrame::Normal(frame, cancel))
+        let packet = self.in_flight.as_mut().unwrap();
+        packet.polling = true;
+        Some(ScheduledFrame::Normal(
+            packet.id,
+            packet.frames.next().unwrap(),
+            NonZeroUsize::new(self.ceiling.max(2)).unwrap(),
+        ))
     }
 
-    fn finish_normal(&mut self) -> Option<InFlight> {
-        let flight = self.in_flight.take()?;
-        self.stats.normal_queued_packets -= usize::from(flight.last);
-        self.stats.normal_queued_bytes -= flight.bytes;
-        Some(flight)
+    // Only the FIFO prefix is safe to forget. A round-robin turn can admit
+    // smaller numeric IDs after larger ones. The active group stays separate.
+    fn retire(&mut self, head: Option<u64>) {
+        if let Some(id) = head
+            && self.in_flight.as_ref().is_none_or(|packet| packet.id != id)
+            && self.admitted.front().is_none_or(|receipt| receipt.id != id)
+            && !self.admitted.iter().any(|receipt| receipt.id == id)
+        {
+            return;
+        }
+        while self
+            .admitted
+            .front()
+            .is_some_and(|receipt| Some(receipt.id) != head)
+        {
+            self.admitted_bytes -= self.admitted.pop_front().unwrap().bytes;
+        }
+        if head.is_none() {
+            if let Some(packet) = &mut self.in_flight {
+                packet.admitted = 0;
+            }
+        }
+    }
+
+    fn sample(&mut self, connection: &iroh::endpoint::Connection) {
+        let now = Instant::now();
+        let (head, _, _, drained) = connection.normal_datagram_backlog();
+        self.retire(head);
+        if let Some((at, before)) = self.drain_sample {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            if elapsed < 0.005 {
+                return;
+            }
+            // Roughly four milliseconds of full-size service, bounded even
+            // after a burst. Two frames let a slow path keep making progress.
+            self.ceiling = ((drained.wrapping_sub(before) as f64 * 0.004 / (1200.0 * elapsed))
+                .ceil() as usize)
+                .clamp(2, 32);
+        }
+        self.drain_sample = Some((now, drained));
+    }
+
+    fn settle(&mut self, success: bool, bytes: usize, head: Option<Option<u64>>) {
+        let packet = self.in_flight.as_mut().unwrap();
+        packet.polling = false;
+        if success {
+            packet.admitted += bytes;
+            self.stats.normal_sent += 1;
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
+            if let Some(sent) = self.observed_sends.get_mut(&packet.tag.as_ref().type_id()) {
+                *sent += 1;
+            }
+        }
+        if let Some(head) = head {
+            self.retire(head);
+        }
+        // A definitive loss dooms the rest of the group. Drop the unsent
+        // suffix now, but retain any admitted prefix for later revocation.
+        if !success || self.in_flight.as_ref().unwrap().frames.len() == 0 {
+            let packet = self.in_flight.take().unwrap();
+            self.stats.normal_queued_packets -= 1;
+            self.stats.normal_queued_bytes -= packet.charge;
+            if packet.admitted != 0 {
+                self.admitted_bytes += packet.admitted;
+                self.admitted.push_back(Receipt {
+                    id: packet.id,
+                    tag: packet.tag,
+                    bytes: packet.admitted,
+                });
+            }
+        }
     }
 }
 
@@ -167,6 +340,7 @@ struct Writer {
     queue: Mutex<Queue>,
     wake: Notify,
     high_ready: Notify,
+    credit: Notify,
     shutdown: CancellationToken,
 }
 
@@ -194,7 +368,12 @@ impl DatagramLease {
 impl ServiceDatagramSender {
     pub(crate) fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let handle = self.0.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
-        DatagramScheduler(handle).enqueue_high_priority(Bytes::copy_from_slice(bytes))
+        DatagramScheduler(handle).enqueue_high(bytes.len(), || Bytes::copy_from_slice(bytes))
+    }
+
+    pub(crate) fn send_owned(&self, bytes: Bytes) -> io::Result<()> {
+        let handle = self.0.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        DatagramScheduler(handle).enqueue_high_priority(bytes)
     }
 }
 
@@ -208,7 +387,92 @@ impl Drop for HandleInner {
     }
 }
 
+/// One packet reservation. A policy change invalidates pending reservations;
+/// callers still recheck the grant under the normal VN submission fence.
+pub(crate) struct NormalCredit {
+    scheduler: DatagramScheduler,
+    bytes: usize,
+    generation: u64,
+    consumed: bool,
+}
+
+impl Drop for NormalCredit {
+    fn drop(&mut self) {
+        if !self.consumed {
+            let writer = &self.scheduler.0.writer;
+            let mut queue = writer.queue.lock().unwrap();
+            queue.reserved_packets -= 1;
+            queue.reserved_bytes -= self.bytes;
+            writer.credit.notify_waiters();
+        }
+    }
+}
+
+impl NormalCredit {
+    pub(crate) fn submit<T: Any + Send + Sync>(
+        mut self,
+        frames: Vec<Bytes>,
+        tag: T,
+    ) -> io::Result<()> {
+        let writer = &self.scheduler.0.writer;
+        let mut queue = writer.queue.lock().unwrap();
+        if writer.is_closed() || queue.normal_generation != self.generation {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let bytes = frames.iter().map(Bytes::len).sum::<usize>();
+        if frames.is_empty() || bytes > self.bytes {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        queue.reserved_packets -= 1;
+        queue.reserved_bytes -= self.bytes;
+        self.consumed = true;
+        queue.enqueue(frames, bytes, Box::new(tag));
+        writer.wake.notify_one();
+        if bytes < self.bytes {
+            writer.credit.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
 impl DatagramScheduler {
+    pub(crate) fn try_reserve_normal(&self, bytes: usize) -> io::Result<NormalCredit> {
+        if !(1..=MAX_NORMAL_QUEUE_BYTES).contains(&bytes) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let writer = &self.0.writer;
+        let mut queue = writer.queue.lock().unwrap();
+        if writer.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if !queue.fits(bytes) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        queue.reserved_packets += 1;
+        queue.reserved_bytes += bytes;
+        Ok(NormalCredit {
+            scheduler: self.clone(),
+            bytes,
+            generation: queue.normal_generation,
+            consumed: false,
+        })
+    }
+
+    pub(crate) async fn reserve_normal(&self, bytes: usize) -> io::Result<NormalCredit> {
+        let writer = &self.0.writer;
+        loop {
+            let ready = writer.credit.notified();
+            match self.try_reserve_normal(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            tokio::select! {
+                _ = writer.shutdown.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
+                _ = ready => {}
+            }
+        }
+    }
+
     pub(crate) fn lease(&self) -> DatagramLease {
         DatagramLease(Arc::downgrade(&self.0))
     }
@@ -243,6 +507,7 @@ impl DatagramScheduler {
             queue: Mutex::default(),
             wake: Notify::new(),
             high_ready: Notify::new(),
+            credit: Notify::new(),
             shutdown: cancel.child_token(),
         });
         let handle = Self(Arc::new(HandleInner {
@@ -261,9 +526,14 @@ impl DatagramScheduler {
                 queue.high.len() as u64 + u64::from(queue.high_in_flight);
             queue.high.clear();
             queue.high_in_flight = false;
-            for (id, _) in queue.admitted.drain(..) {
-                writer.sink.purge_normal(id);
+            let mut ids: Vec<_> = queue.admitted.drain(..).map(|item| item.id).collect();
+            if let Some(packet) = &queue.in_flight
+                && packet.admitted > 0
+            {
+                ids.push(packet.id);
             }
+            writer.purge(&ids);
+            queue.admitted_bytes = 0;
             queue.normal.clear();
             queue.in_flight = None;
             queue.stats.normal_queued_packets = 0;
@@ -291,19 +561,24 @@ impl DatagramScheduler {
     }
 
     pub(crate) fn enqueue_high_priority(&self, bytes: Bytes) -> io::Result<()> {
+        self.enqueue_high(bytes.len(), || bytes)
+    }
+
+    fn enqueue_high(&self, len: usize, bytes: impl FnOnce() -> Bytes) -> io::Result<()> {
         let writer = &self.0.writer;
+        let closed = writer.is_closed();
+        let limit = writer.sink.max_datagram_size();
         let mut queue = writer.queue.lock().unwrap();
-        if writer.is_closed() {
+        if closed || writer.shutdown.is_cancelled() {
             queue.stats.high_priority_dropped += 1;
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "datagram writer closed",
             ));
         }
-        if writer
-            .max_datagram_size(&queue)
-            .is_none_or(|max| bytes.len() > max)
-        {
+        #[cfg(any(test, feature = "miocube-test-hooks"))]
+        let limit = limit.map(|max| max.min(queue.test_budget.unwrap_or(max)));
+        if limit.is_none_or(|max| len > max) {
             queue.stats.high_priority_dropped += 1;
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -314,7 +589,7 @@ impl DatagramScheduler {
                 "priority datagram queue full",
             ));
         }
-        queue.high.push_back(bytes);
+        queue.high.push_back(bytes());
         drop(queue);
         writer.high_ready.notify_one();
         writer.wake.notify_one();
@@ -329,37 +604,12 @@ impl DatagramScheduler {
         if writer.is_closed() {
             return false;
         }
-        if frames.is_empty() || queue.stats.normal_queued_packets >= MAX_NORMAL_QUEUE_PACKETS {
+        let bytes = frames.iter().map(Bytes::len).sum();
+        if frames.is_empty() || !queue.fits(bytes) {
             queue.stats.normal_dropped_queue_full += 1;
             return false;
         }
-        let available = MAX_NORMAL_QUEUE_BYTES - queue.stats.normal_queued_bytes;
-        let bytes = frames.iter().try_fold(0usize, |total, frame| {
-            (frame.len() <= available - total).then(|| total + frame.len())
-        });
-        let Some(bytes) = bytes else {
-            queue.stats.normal_dropped_queue_full += 1;
-            return false;
-        };
-        let tag: SendTag = Arc::new(tag);
-        queue.stats.normal_queued_packets += 1;
-        queue.next_tag = queue
-            .next_tag
-            .checked_add(1)
-            .expect("datagram tag exhausted");
-        let wire_tag = queue.next_tag;
-        let count = frames.len();
-        queue.stats.normal_queued_bytes += bytes;
-        let generation = queue.normal_generation;
-        for (i, bytes) in frames.into_iter().enumerate() {
-            queue.normal.push_back(NormalFrame {
-                last: i + 1 == count,
-                wire_tag,
-                bytes,
-                tag: tag.clone(),
-                generation,
-            });
-        }
+        queue.enqueue(frames, bytes, Box::new(tag));
         drop(queue);
         writer.wake.notify_one();
         true
@@ -376,46 +626,60 @@ impl DatagramScheduler {
         let mut removed = 0;
         let mut bytes = 0;
         let mut packets = 0;
-        queue.normal.retain(|frame| {
-            if matches(&frame.tag) {
-                removed += 1;
-                bytes += frame.bytes.len();
-                packets += usize::from(frame.last);
+        queue.normal.retain_mut(|flow| {
+            let mut keep = |packet: &Packet| {
+                if !matches(&packet.tag) {
+                    return true;
+                }
+                removed += packet.frames.len();
+                bytes += packet.charge;
+                packets += 1;
                 false
-            } else {
-                true
+            };
+            flow.tail.retain(&mut keep);
+            if !keep(&flow.head) {
+                let Some(next) = flow.tail.pop_front() else {
+                    return false;
+                };
+                flow.head = next;
             }
+            true
         });
+        let mut ids = Vec::new();
+        let mut cancelled = 0;
+        if queue
+            .in_flight
+            .as_ref()
+            .is_some_and(|packet| matches(&packet.tag))
+        {
+            let packet = queue.in_flight.take().unwrap();
+            if packet.admitted != 0 {
+                ids.push(packet.id);
+            }
+            bytes += packet.charge;
+            packets += 1;
+            removed += packet.frames.len();
+            cancelled = usize::from(packet.polling);
+            queue.stats.normal_cancelled_inflight += cancelled as u64;
+            self.0.writer.high_ready.notify_one();
+        }
         queue.stats.normal_purged_revoked += removed as u64;
+        removed += cancelled;
         queue.stats.normal_queued_packets -= packets;
         queue.stats.normal_queued_bytes -= bytes;
-        if let Some(send) = &queue.in_flight
-            && !send.cancel.is_cancelled()
-            && matches(&send.tag)
-        {
-            send.cancel.cancel();
-            queue.finish_normal();
-            queue.stats.normal_cancelled_inflight += 1;
-            removed += 1;
-        }
-        queue.admitted.retain(|(id, tag)| {
-            if matches(tag) {
-                self.0.writer.sink.purge_normal(*id);
-                false
-            } else {
-                true
+        let mut retired = 0;
+        queue.admitted.retain(|receipt| {
+            if !matches(&receipt.tag) {
+                return true;
             }
+            retired += receipt.bytes;
+            ids.push(receipt.id);
+            false
         });
+        queue.admitted_bytes -= retired;
+        self.0.writer.purge(&ids);
         queue.normal_generation += 1;
-        let generation = queue.normal_generation;
-        for frame in &mut queue.normal {
-            frame.generation = generation;
-        }
-        if let Some(send) = &mut queue.in_flight
-            && !send.cancel.is_cancelled()
-        {
-            send.generation = generation;
-        }
+        self.0.writer.credit.notify_waiters();
         removed
     }
 
@@ -463,78 +727,133 @@ impl Writer {
         Some(limit)
     }
 
+    fn purge(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(connection) = self.sink.connection() {
+            connection.purge_datagrams_by_tags(ids);
+        } else {
+            for id in ids {
+                self.sink.purge_normal(*id);
+            }
+        }
+    }
+
     async fn run(&self) {
         let mut consecutive_high = 0;
+        let connection = self.sink.connection();
         loop {
-            // Yield under a continuously ready sink so shutdown/closed are
-            // still polled even if producers keep refilling the queues.
             tokio::task::consume_budget().await;
             if self.shutdown.is_cancelled() {
                 return;
             }
-            let frame = self.queue.lock().unwrap().pop(&mut consecutive_high);
+            let (frame, draining) = {
+                let mut queue = self.queue.lock().unwrap();
+                if let Some(connection) = connection
+                    && queue
+                        .drain_sample
+                        .is_none_or(|(at, _)| at.elapsed().as_millis() >= 5)
+                {
+                    queue.sample(connection);
+                    self.credit.notify_waiters();
+                }
+                let frame = queue.pop(&mut consecutive_high);
+                // Admission and pop share the revocation fence. Only pressure
+                // needs a second poll or a waiter registered with Noq.
+                let immediate = connection;
+                #[cfg(feature = "miocube-test-hooks")]
+                let immediate = immediate.filter(|_| queue.test_pressure.is_none());
+                let frame = match (frame, immediate) {
+                    (Some(ScheduledFrame::Normal(id, bytes, limit)), Some(connection)) => {
+                        let len = bytes.len();
+                        match connection.try_send_datagram_non_evicting(bytes, Some((id, limit))) {
+                            Ok((Some(bytes), head)) => {
+                                queue.retire(head);
+                                self.credit.notify_waiters();
+                                Some(ScheduledFrame::Normal(id, bytes, limit))
+                            }
+                            result => {
+                                queue.settle(
+                                    result.is_ok(),
+                                    len,
+                                    result.ok().map(|(_, head)| head),
+                                );
+                                self.credit.notify_waiters();
+                                continue;
+                            }
+                        }
+                    }
+                    (frame, _) => frame,
+                };
+                (frame, connection.is_some() && !queue.admitted.is_empty())
+            };
             match frame {
+                None if draining => {
+                    // There is no packetization event when the last send did not
+                    // block. Stop sampling as soon as the live ledger drains.
+                    tokio::select! {
+                        _ = self.wake.notified() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                    }
+                }
                 None => self.wake.notified().await,
                 Some(ScheduledFrame::High(bytes)) => {
-                    let result = self.sink.send_datagram_wait(bytes).await;
+                    let success = if let Some(connection) = connection {
+                        match connection.try_send_datagram_non_evicting(bytes, None) {
+                            Ok((None, _)) => true,
+                            Ok((Some(bytes), _)) => {
+                                connection.send_datagram_wait(bytes).await.is_ok()
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        self.sink.send_datagram_wait(bytes).await.is_ok()
+                    };
                     let mut queue = self.queue.lock().unwrap();
                     queue.high_in_flight = false;
-                    if result.is_ok() {
+                    if success {
                         queue.stats.high_priority_sent += 1;
                     } else {
                         queue.stats.high_priority_dropped += 1;
                     }
                 }
-                Some(ScheduledFrame::Normal(frame, cancel)) => {
-                    let wire_tag = frame.wire_tag;
+                Some(ScheduledFrame::Normal(id, bytes, limit)) => {
                     #[cfg(feature = "miocube-test-hooks")]
-                    let mut pressure = self.test_fill_normal_transport(frame.bytes.len());
-                    let mut send = self.sink.send_normal(frame.bytes, wire_tag);
+                    let mut pressure = self.test_fill_normal_transport(bytes.len());
+                    let len = bytes.len();
+                    let (concrete, mut other) = match connection {
+                        Some(connection) => (
+                            Some(connection.send_normal_datagram_wait_bounded(bytes, id, limit)),
+                            None,
+                        ),
+                        None => (None, Some(self.sink.send_normal(bytes, id))),
+                    };
+                    tokio::pin!(concrete);
                     loop {
                         tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => {
-                                self.queue.lock().unwrap().finish_normal();
-                                break;
-                            }
                             _ = poll_fn(|cx| {
-                                // Authorization through admission is atomic with a purge.
-                                // A Pending send never holds the lock between polls.
                                 let mut queue = self.queue.lock().unwrap();
-                                if cancel.is_cancelled()
-                                    || !queue.in_flight.as_ref().is_some_and(|send| {
-                                        send.generation == queue.normal_generation
-                                    })
+                                if self.shutdown.is_cancelled()
+                                    || queue.in_flight.as_ref().is_none_or(|p| p.id != id)
                                 {
-                                    queue.finish_normal();
                                     return Poll::Ready(());
                                 }
-                                match send.as_mut().poll(cx) {
+                                // Revoke and each admission poll take this same fence.
+                                let result = if let Some(wait) = concrete.as_mut().as_pin_mut() {
+                                    wait.poll_with_oldest(cx).map(|result| result.map(Some).map_err(|_| ()))
+                                } else {
+                                    other.as_mut().unwrap().as_mut().poll(cx)
+                                        .map(|result| result.map(|_| None).map_err(|_| ()))
+                                };
+                                match result {
                                     Poll::Ready(result) => {
-                                        let flight = queue.finish_normal().expect("polled normal send");
-                                        if result.is_ok() {
-                                            #[cfg(any(test, feature = "miocube-test-hooks"))]
-                                            if let Some(sent) = queue.observed_sends.get_mut(&flight.tag.as_ref().type_id()) {
-                                                *sent += 1;
-                                            }
-                                            if queue.admitted.back().is_none_or(|(id,_)| *id != wire_tag) {
-                                                // Bound the recall ledger. Retire a tag from QUIC before forgetting it.
-                                                if queue.admitted.len() == 4096 {
-                                                    let (old, _) = queue.admitted.pop_front().unwrap();
-                                                    self.sink.purge_normal(old);
-                                                }
-                                                queue.admitted.push_back((wire_tag, flight.tag));
-                                            }
-                                            queue.stats.normal_sent += 1;
-                                        }
-                                        Poll::Ready(())
+                                        queue.settle(result.is_ok(), len, result.ok().flatten());
                                     }
                                     Poll::Pending if !queue.high.is_empty() => {
-                                        // Drop this wait, never retry it. Only the last fragment
-                                        // releases the shared packet slot.
-                                        queue.finish_normal().expect("preempted normal send");
+                                        queue.settle(false, len, None);
                                         queue.stats.normal_dropped_for_priority += 1;
-                                        Poll::Ready(())
                                     }
                                     Poll::Pending => {
                                         #[cfg(feature = "miocube-test-hooks")]
@@ -544,9 +863,11 @@ impl Writer {
                                                 test.sender.send(&bytes).expect("enqueue desktop datagram");
                                             }
                                         }
-                                        Poll::Pending
+                                        return Poll::Pending;
                                     }
                                 }
+                                self.credit.notify_waiters();
+                                Poll::Ready(())
                             }) => break,
                             _ = self.high_ready.notified() => {}
                         }
@@ -755,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_preemption_drops_only_the_stalled_frame_and_settles_its_charge() {
+    async fn desktop_preemption_discards_the_unsent_packet_suffix_and_settles_once() {
         for fragmented in [false, true] {
             let (writer, cancel, mut attempts) = fixture();
             let mut packet = vec![frame(b"VN stalled")];
@@ -775,14 +1096,8 @@ mod tests {
                 assert!(stalled.is_closed());
                 let stats = writer.stats();
                 assert_eq!(stats.normal_dropped_for_priority, 1);
-                assert_eq!(stats.normal_queued_packets, 1 + usize::from(fragmented));
-                let tail_bytes = if fragmented { b"VN tail".len() } else { 0 };
-                assert_eq!(stats.normal_queued_bytes, tail_bytes + b"VN next".len());
-                complete.send(()).unwrap();
-            }
-            if fragmented {
-                let (bytes, complete) = next(&mut attempts).await;
-                assert_eq!(bytes, frame(b"VN tail"));
+                assert_eq!(stats.normal_queued_packets, 1);
+                assert_eq!(stats.normal_queued_bytes, b"VN next".len());
                 complete.send(()).unwrap();
             }
             let (bytes, complete) = next(&mut attempts).await;
@@ -796,13 +1111,79 @@ mod tests {
                 writer.stats(),
                 SchedulerStats {
                     high_priority_sent: 2,
-                    normal_sent: 1 + u64::from(fragmented),
+                    normal_sent: 1,
                     normal_dropped_for_priority: 1,
                     ..SchedulerStats::default()
                 }
             );
             cancel.cancel();
         }
+    }
+
+    #[tokio::test]
+    async fn error_discards_tail_but_keeps_admitted_prefix_retractable() {
+        let (writer, cancel, mut attempts) = fixture();
+        assert!(writer.enqueue_normal(vec![frame(b"VN 1"), frame(b"fail"), frame(b"tail")], 1u64));
+        assert!(writer.enqueue_normal(vec![frame(b"other")], 2u64));
+        assert_eq!(next(&mut attempts).await.0, frame(b"VN 1"));
+        let (bytes, failed) = next(&mut attempts).await;
+        assert_eq!(bytes, frame(b"fail"));
+        drop(failed);
+        let (bytes, live) = next(&mut attempts).await;
+        assert_eq!(bytes, frame(b"other"));
+        let stats = writer.stats();
+        assert_eq!(
+            (stats.normal_queued_packets, stats.normal_queued_bytes),
+            (1, 5)
+        );
+        assert_eq!(writer.0.writer.queue.lock().unwrap().admitted.len(), 1);
+        assert_eq!(writer.revoke_where(|tag: &u64| *tag == 1), 0);
+        assert!(writer.0.writer.queue.lock().unwrap().admitted.is_empty());
+        live.send(()).unwrap();
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn reservation_is_bounded_and_fenced_by_revocation() {
+        let (writer, cancel, _) = fixture();
+        let credit = writer.try_reserve_normal(MAX_NORMAL_QUEUE_BYTES).unwrap();
+        assert_eq!(
+            writer.try_reserve_normal(1).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.revoke_where(|_: &u64| true);
+        assert_eq!(
+            credit.submit(vec![frame(b"x")], 1u64).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(writer.reserve_normal(MAX_NORMAL_QUEUE_BYTES).await.unwrap());
+        cancel.cancel();
+    }
+
+    #[test]
+    fn sparse_flow_precedes_bulk_tail_and_recall_uses_admission_order() {
+        let mut queue = Queue::default();
+        for port in [1, 1, 1, 2] {
+            let mut bytes = vec![0; 36];
+            bytes[..4].copy_from_slice(b"VN\x02\x00");
+            bytes[12] = 0x45;
+            bytes[21] = 6;
+            bytes[33] = port;
+            queue.enqueue(vec![Bytes::from(bytes)], 36, Box::new(port));
+        }
+        for expected in [1, 4, 2, 3] {
+            let Some(ScheduledFrame::Normal(id, _, _)) = queue.pop(&mut 0) else {
+                panic!()
+            };
+            assert_eq!(id, expected);
+            queue.settle(true, 36, Some(Some(1)));
+        }
+        queue.retire(Some(2));
+        assert_eq!(queue.admitted.front().unwrap().id, 2);
+        assert_eq!(queue.admitted_bytes, 72);
+        queue.retire(None);
+        assert!(queue.admitted.is_empty());
+        assert_eq!(queue.admitted_bytes, 0);
     }
 
     #[tokio::test]

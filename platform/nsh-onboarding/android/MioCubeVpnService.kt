@@ -218,7 +218,10 @@ class MioCubeVpnService : VpnService() {
             routesJson: String, pool: String?, sessionName: String,
         ): Int {
             check(Looper.myLooper() != Looper.getMainLooper())
+            val token = HostService.workToken()
+            val key = "vpn:$generation"
             return try {
+                HostService.workProgress(token, key, true)
                 val slot = synchronized(lifecycle) {
                     check(generation > 0 && current == null) { "Previous VPN service is still retiring" }
                     val slot = Start(generation)
@@ -233,6 +236,8 @@ class MioCubeVpnService : VpnService() {
                 if (failure is InterruptedException) Thread.currentThread().interrupt()
                 Log.w(TAG, "VPN establishment failed", failure)
                 -1
+            } finally {
+                HostService.workProgress(token, key, false)
             }
         }
 
@@ -258,6 +263,7 @@ class MioCubeVpnService : VpnService() {
         private data class Wifi(val network: Network, val generation: Long)
         private val wifi = mutableMapOf<Long, Wifi>()
         private var wifiEpoch = 0L
+        private var observationSequence = 0L
 
         internal fun observeWifi(context: Context) {
             val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
@@ -330,11 +336,51 @@ class MioCubeVpnService : VpnService() {
             return InetAddress.getByAddress(bytes).hostAddress!!
         }
 
-        @Suppress("DEPRECATION")
+        private class Sample(val epoch: Long, val revision: Long) {
+            val result = java.util.concurrent.CompletableFuture<String>()
+        }
+        private var revision = 0L
+        private var sampling: Sample? = null
+
+        internal fun invalidateInventory() = synchronized(wifi) { revision++ }
+
         fun readNetworkInventoryJson(context: Context): String {
+            var owner = false
+            val sample = synchronized(wifi) {
+                sampling?.takeIf { it.epoch == wifiEpoch && it.revision == revision }
+                    ?: Sample(wifiEpoch, revision).also { sampling = it; owner = true }
+            }
+            if (!owner) return sample.result.join()
+            try {
+                return sampleInventory(context).also { sample.result.complete(it) }
+            } catch (failure: Throwable) {
+                sample.result.completeExceptionally(failure)
+                throw failure
+            } finally {
+                synchronized(wifi) { if (sampling === sample) sampling = null }
+            }
+        }
+
+        private fun sampleInventory(context: Context): String {
+            // Callback and on-demand reads can finish out of order even within one Wi-Fi epoch.
+            val (epoch, sequence, networks) = synchronized(wifi) {
+                observationSequence = Math.incrementExact(observationSequence)
+                Triple(wifiEpoch, observationSequence, wifi.toMap())
+            }
+            val observation = JSONObject().put("wifi_epoch", epoch).put("sequence", sequence)
+            val snapshot = try {
+                enumerateNetworks(context, networks)
+            } catch (error: Exception) {
+                Log.w(TAG, "Network inventory unavailable", error)
+                JSONObject.NULL
+            }
+            return observation.put("snapshot", snapshot).toString()
+        }
+
+        @Suppress("DEPRECATION")
+        private fun enumerateNetworks(context: Context, networks: Map<Long, Wifi>): JSONObject {
             val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
             val own = current
-            val (epoch, networks) = synchronized(wifi) { wifiEpoch to wifi.toMap() }
             val candidates = JSONArray()
             val active = cm.activeNetwork
             val physical = linkedSetOf<String>()
@@ -401,11 +447,11 @@ class MioCubeVpnService : VpnService() {
                     .put("addresses", addresses))
             }
             return JSONObject().put("physical_prefixes", JSONArray(physical)).put("local_ips", JSONArray(local))
-                .put("wifi_epoch", epoch).put("wifi_subnets", candidates)
+                .put("wifi_subnets", candidates)
                 .put("interfaces", interfaces).put("vpn_identity", identity ?: JSONObject.NULL)
                 .put("overlay_prefixes", JSONArray(overlay.map { (iface, ip, prefix) ->
                     JSONObject().put("iface", iface).put("ip", ip).put("prefix", prefix)
-                })).toString()
+                }))
         }
     }
 }

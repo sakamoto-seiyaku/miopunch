@@ -6,8 +6,9 @@ export function file_metadata(file) {
     return JSON.stringify({name: file.name, size: file.size});
 }
 
-export async function file_slice(file, offset, length) {
-    if (!Number.isSafeInteger(offset) || !Number.isInteger(length) || length < 0 || length > 65536)
+export async function file_slice(file, offset, length, limit = 65536) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(length)
+        || length < 0 || length > limit || offset + length > file.size)
         throw new Error('invalid file read');
     return new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
 }
@@ -47,6 +48,23 @@ async function occupied(dir, name) {
 // The node's exclusive storage lease protects this namespace across contexts.
 // In this context, hold each candidate across the asynchronous probe and save.
 const reservations = new Set();
+let directoryRevision = 0;
+
+// A snapshot is only a negative-work hint, scoped to this publication.
+// Do not trust a stale prefix across our own provisional-file rollbacks.
+export async function sink_occupied(sink) {
+    const revision = directoryRevision;
+    if (!sink.dir.keys) return [];
+    const names = [];
+    for await (const name of sink.dir.keys()) {
+        if (revision !== directoryRevision) return [];
+        names.push(name);
+        if (names.length === 4096) break;
+    }
+    return names;
+}
+
+export function sink_revision() { return directoryRevision; }
 
 // Dedicated-worker access handles write in place. Opening this same module by
 // URL keeps the worker within the shipped wasm-bindgen snippet and site's CSP.
@@ -61,7 +79,11 @@ if (typeof DedicatedWorkerGlobalScope !== 'undefined' && self instanceof Dedicat
                     if (result) access = await args[0].createSyncAccessHandle();
                     break;
                 case 'write':
-                    if (access.write(args[1], {at: args[0]}) !== args[1].byteLength) throw new Error('incomplete file write');
+                    for (const chunk of args[1]) {
+                        if (access.write(chunk, {at: args[0]}) !== chunk.byteLength)
+                            throw new Error('incomplete file write');
+                        args[0] += chunk.byteLength;
+                    }
                     break;
                 case 'checkpoint':
                     if (access.getSize() < args[0]) throw new Error('incomplete file checkpoint');
@@ -79,7 +101,97 @@ if (typeof DedicatedWorkerGlobalScope !== 'undefined' && self instanceof Dedicat
     };
 }
 
+// Without sync handles, seal bounded files rather than reopening the
+// growing prefix with keepExistingData. The task directory is the journaled
+// capability. Only the last segment may extend past the durable checkpoint.
+async function segments(dir) {
+    const entries = [];
+    for await (const [name, handle] of dir.entries()) {
+        if (handle.kind !== 'file' || !/^part-(0|[1-9][0-9]*)$/.test(name))
+            throw new Error('unexpected partial entry');
+        const offset = Number(name.slice(5));
+        if (!Number.isSafeInteger(offset)) throw new Error('invalid segment offset');
+        entries.push({name, handle, offset});
+    }
+    return entries.sort((a, b) => a.offset - b.offset);
+}
+
+async function segmentSnapshot(dir) {
+    let end = 0;
+    const files = [];
+    for (const {handle, offset} of await segments(dir)) {
+        if (offset !== end) throw new Error('partial segment gap');
+        const file = await handle.getFile();
+        end += file.size;
+        files.push(file);
+    }
+    return new File(files, dir.name);
+}
+
+async function trimSegments(dir, end) {
+    // The Rust receiver already verified the prefix through end. Trim from
+    // the tail so a crash here never produces a hole in the proven prefix.
+    for (const {name, handle, offset} of (await segments(dir)).reverse()) {
+        if (offset >= end) {
+            if (await ownedFile(dir, name, handle)) await dir.removeEntry(name);
+        } else {
+            const size = (await handle.getFile()).size;
+            if (offset + size < end) throw new Error('incomplete partial');
+            if (offset + size > end) {
+                const writer = await handle.createWritable({keepExistingData: true});
+                await writer.truncate(end - offset);
+                await writer.close();
+            }
+            return;
+        }
+    }
+    if (end) throw new Error('missing partial');
+}
+
+function segmentWriter(sink, offset) {
+    let start = offset, writer, handle, writing;
+    async function seal() {
+        if (!writer) return;
+        await writer.close();
+        writer = null;
+        if ((await handle.getFile()).size !== offset - start) throw new Error('short segment');
+        start = offset;
+    }
+    async function append({position, data}) {
+        if (position !== offset) throw new Error('noncontiguous partial');
+        if (!writer) {
+            const name = 'part-' + start;
+            if (await occupied(sink.file, name)) throw new Error('segment exists');
+            handle = await sink.file.getFileHandle(name, {create: true});
+            writer = await handle.createWritable();
+        }
+        await writer.write(data);
+        offset += data.byteLength;
+        if (offset - start >= 4 * 1024 * 1024) await seal();
+    }
+    return {
+        write: chunk => writing = append(chunk),
+        async checkpoint(end) {
+            if (end !== offset) throw new Error('incomplete file checkpoint');
+            await (writing = seal());
+        },
+        async close() { await writing; await seal(); },
+        async abort() {
+            try { await writing; } finally { await writer?.abort(); }
+        },
+    };
+}
+
+async function removePartial(sink) {
+    const file = await ownedFile(sink.partialDir, sink.temporary, sink.file);
+    if (!file) return;
+    if (file.kind === 'directory') await trimSegments(file, 0);
+    await sink.partialDir.removeEntry(sink.temporary);
+}
+
+let supportsSync;
 async function openWriter(sink, keepExistingData) {
+    if (supportsSync === false) return keepExistingData ? sink.file.createWritable({keepExistingData}) : null;
     const worker = new Worker(import.meta.url, {type: 'module'});
     const pending = new Map();
     let next = 0;
@@ -99,21 +211,59 @@ async function openWriter(sink, keepExistingData) {
         if (failed) return Promise.reject(failed);
         return new Promise((resolve, reject) => {
             const id = next++;
-            worker.postMessage({id, operation, args});
+            const transfer = operation === 'write' ? args[1].map(chunk => chunk.buffer) : [];
+            worker.postMessage({id, operation, args}, transfer);
             pending.set(id, {resolve, reject});
         });
     }
     try {
         if (await call('open', sink.file)) {
-            const finish = async operation => {
-                try { await call(operation); }
-                finally { worker.terminate(); }
-            };
+            supportsSync = true;
+            // One dedicated buffer per WASM copy. At most one 256 KiB
+            // batch in flight. Checkpoints never overtake its acknowledgement.
+            const capacity = 256 * 1024;
+            let chunks = [], start, size = 0, flight, finished;
+            async function flush() {
+                if (flight) await flight;
+                if (!size) return;
+                flight = call('write', start, chunks);
+                chunks = [];
+                size = 0;
+                await flight;
+                flight = undefined;
+            }
+            async function finish(operation) {
+                try {
+                    try {
+                        if (operation === 'close') await flush();
+                        else if (flight) await flight;
+                    } catch (error) {
+                        await call('abort');
+                        throw error;
+                    }
+                    await call(operation);
+                } finally {
+                    worker.terminate();
+                }
+            }
             return {
-                write: ({position, data}) => call('write', position, data),
-                checkpoint: offset => call('checkpoint', offset),
-                close: () => finish('close'),
-                abort: () => finish('abort'),
+                async write({position, data}) {
+                    if (finished) throw new Error('writer closed');
+                    if (size && (position !== start + size || size + data.byteLength > capacity))
+                        await flush();
+                    if (finished) throw new Error('writer closed');
+                    if (!size) start = position;
+                    chunks.push(data);
+                    size += data.byteLength;
+                    if (size === capacity || chunks.length >= 64) await flush();
+                },
+                async checkpoint(offset) {
+                    await flush();
+                    if (finished) throw new Error('writer closed');
+                    await call('checkpoint', offset);
+                },
+                close: () => finished ??= finish('close'),
+                abort: () => finished ??= finish('abort'),
             };
         }
     } catch (error) {
@@ -121,9 +271,9 @@ async function openWriter(sink, keepExistingData) {
         throw error;
     }
     worker.terminate();
-    // Older engines with OPFS but no access handles still retain the same
-    // durable checkpoint using the writable stream's atomic close.
-    return sink.file.createWritable({keepExistingData});
+    supportsSync = false;
+    // A resumed legacy single-file capability must keep its identity.
+    return keepExistingData ? sink.file.createWritable({keepExistingData}) : null;
 }
 
 export async function sink_open(namespace, id) {
@@ -131,45 +281,66 @@ export async function sink_open(namespace, id) {
     const partialDir = await directory(namespace, 'file-partials');
     const temporary = '.partial-' + id;
     if (await occupied(partialDir, temporary)) throw new Error('partial exists');
-    const file = await partialDir.getFileHandle(temporary, {create: true});
+    let file = await partialDir.getFileHandle(temporary, {create: true});
     try {
         const sink = {namespace, dir, partialDir, file, temporary, destinationOwned: false,
             writer: null, saved: false, cancelled: false, saving: null};
         sink.writer = await openWriter(sink, false);
+        if (!sink.writer) {
+            if (!await ownedFile(partialDir, temporary, file)) throw new Error('missing partial');
+            await partialDir.removeEntry(temporary);
+            sink.file = file = await partialDir.getDirectoryHandle(temporary, {create: true});
+            sink.writer = segmentWriter(sink, 0);
+        }
         return sink;
     } catch (error) {
-        await partialDir.removeEntry(temporary);
+        if (await ownedFile(partialDir, temporary, file)) await partialDir.removeEntry(temporary);
         throw error;
     }
+}
+
+// Only a failed lookup proves absence. Errors while checking ownership
+// (including a stale handle) must never be treated as a successful removal.
+async function ownedFile(directory, name, handle) {
+    let file;
+    try {
+        file = handle?.kind === 'directory'
+            ? await directory.getDirectoryHandle(name) : await directory.getFileHandle(name);
+    }
+    catch (error) {
+        if (error?.name === 'NotFoundError') return null;
+        throw error;
+    }
+    if (!handle || !(await file.isSameEntry(handle)))
+        throw new DOMException('file ownership changed', 'InvalidStateError');
+    return file;
 }
 
 export async function sink_reopen(namespace, id, handle) {
     const dir = await directory(namespace);
     const partialDir = await directory(namespace, 'file-partials');
     const temporary = '.partial-' + id;
-    if (!handle || handle.name !== temporary) return null;
-    let file;
-    try { file = await partialDir.getFileHandle(temporary); }
-    catch (error) {
-        if (error?.name === 'NotFoundError') return null;
-        throw error;
-    }
-    if (!(await handle.isSameEntry(file))) return null;
+    const file = await ownedFile(partialDir, temporary, handle);
+    if (!file) return null;
+    if (handle.name !== temporary)
+        throw new DOMException('partial name changed', 'InvalidStateError');
     return {namespace, dir, partialDir, file, temporary, destinationOwned: false,
         writer: null, saved: false, cancelled: false, saving: null};
 }
 
 export function sink_handle(sink) { return sink.file; }
 
-export async function sink_write(sink, offset, bytes) {
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength > 65536)
+export async function sink_write(sink, offset, bytes, limit = 65536) {
+    if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > limit
+        || !Number.isSafeInteger(offset) || offset < 0 || sink.cancelled)
         throw new Error('invalid file chunk');
-    await sink.writer.write({type: 'write', position: offset, data: bytes});
+    const data = bytes.byteOffset || bytes.byteLength !== bytes.buffer.byteLength ? bytes.slice() : bytes;
+    await sink.writer.write({type: 'write', position: offset, data});
 }
 
 export async function sink_checkpoint(sink, offset) {
     await sink_release(sink);
-    if ((await sink.file.getFile()).size !== offset) throw new Error('incomplete file checkpoint');
+    if ((await sink_snapshot(sink)).size !== offset) throw new Error('incomplete file checkpoint');
 }
 
 export async function sink_persist(sink, offset) {
@@ -179,25 +350,25 @@ export async function sink_persist(sink, offset) {
     } else if (writer) {
         await writer.truncate(offset);
         await sink_release(sink);
-        if ((await sink.file.getFile()).size !== offset) throw new Error('incomplete file checkpoint');
+        if ((await sink_snapshot(sink)).size !== offset) throw new Error('incomplete file checkpoint');
         sink.writer = await openWriter(sink, true);
-    } else if ((await sink.file.getFile()).size !== offset) {
+    } else if ((await sink_snapshot(sink)).size !== offset) {
         throw new Error('incomplete file checkpoint');
     }
 }
 
 export async function sink_snapshot(sink) {
-    let file;
-    try { file = await sink.partialDir.getFileHandle(sink.temporary); }
-    catch (error) {
-        if (error?.name === 'NotFoundError') return null;
-        throw error;
-    }
-    if (!(await file.isSameEntry(sink.file))) return null;
-    return file.getFile();
+    const file = await ownedFile(sink.partialDir, sink.temporary, sink.file);
+    if (!file) return null;
+    return file.kind === 'directory' ? segmentSnapshot(file) : file.getFile();
 }
 
 export async function sink_resume(sink, offset) {
+    if (sink.file.kind === 'directory') {
+        await trimSegments(sink.file, offset);
+        sink.writer = segmentWriter(sink, offset);
+        return;
+    }
     sink.writer = await openWriter(sink, true);
     await sink_persist(sink, offset);
 }
@@ -205,7 +376,8 @@ export async function sink_resume(sink, offset) {
 export async function sink_release(sink) {
     const writer = sink.writer;
     sink.writer = null;
-    if (writer) await writer.close();
+    if (writer) sink.closing = writer.close();
+    if (sink.closing) await sink.closing;
 }
 
 function cancellation(sink) {
@@ -240,14 +412,19 @@ async function commit(sink, name) {
     try {
         await sink_release(sink);
         if (sink.cancelled) throw cancellation(sink);
+        if (await occupied(sink.dir, name)) return false;
+        if (sink.cancelled) throw cancellation(sink);
         sink.savedName = name;
         sink.destinationOwned = true;
-        if (typeof sink.file.move === 'function') {
+        if (sink.file.kind !== 'directory' && typeof sink.file.move === 'function') {
+            sink.destinationHandle = sink.file;
             await sink.file.move(sink.dir, name);
         } else {
             // The fallback is also bounded and closes the actual destination.
-            const source = await sink.file.getFile();
+            const source = sink.file.kind === 'directory'
+                ? await segmentSnapshot(sink.file) : await sink.file.getFile();
             const destination = await sink.dir.getFileHandle(name, {create: true});
+            sink.destinationHandle = destination;
             sink.writer = await destination.createWritable();
             for (let offset = 0; offset < source.size; offset += 65536) {
                 if (sink.cancelled) throw cancellation(sink);
@@ -255,7 +432,7 @@ async function commit(sink, name) {
             }
             await sink.writer.close();
             sink.writer = null;
-            await sink.partialDir.removeEntry(sink.temporary);
+            await removePartial(sink);
         }
         if (sink.cancelled) throw cancellation(sink);
         sink.saved = true;
@@ -290,6 +467,10 @@ export async function sink_abort(sink) {
             if (!sink.cancellationError || error !== sink.cancellationError) failures.push(error);
         }
     }
+    if (sink.closing) {
+        try { await sink.closing; }
+        catch (error) { failures.push(error); }
+    }
     if (sink.writer) {
         try { await sink.writer.abort(); }
         catch (error) { failures.push(error); }
@@ -297,22 +478,16 @@ export async function sink_abort(sink) {
     sink.writer = null;
     if (sink.destinationOwned) {
         try {
-            await sink.dir.removeEntry(sink.savedName);
+            if (await ownedFile(sink.dir, sink.savedName, sink.destinationHandle))
+                await sink.dir.removeEntry(sink.savedName);
+            directoryRevision++;
             sink.destinationOwned = false;
             sink.saved = false;
-        } catch (error) {
-            if (error?.name === 'NotFoundError') {
-                sink.destinationOwned = false;
-                sink.saved = false;
-            } else failures.push(error);
-        }
+        } catch (error) { failures.push(error); }
     }
     try {
-        const temporary = await sink.partialDir.getFileHandle(sink.temporary);
-        if (await temporary.isSameEntry(sink.file)) await sink.partialDir.removeEntry(sink.temporary);
-    } catch (error) {
-        if (error?.name !== 'NotFoundError') failures.push(error);
-    }
+        await removePartial(sink);
+    } catch (error) { failures.push(error); }
     release(sink);
     if (failures.length) throw failures[0];
 }
@@ -324,7 +499,7 @@ export async function received_file(namespace, name) {
 export async function published_file(namespace, name) {
     try { return await received_file(namespace, name); }
     catch (error) {
-        if (error?.name === 'NotFoundError' || error?.name === 'TypeMismatchError') return null;
+        if (error?.name === 'NotFoundError') return null;
         throw error;
     }
 }

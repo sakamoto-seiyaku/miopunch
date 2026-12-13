@@ -268,6 +268,8 @@ mod provider_acl {
         apply_virtual_network_read(
             snapshot,
             Some(VirtualNetworkRead {
+                #[cfg(target_os = "android")]
+                wifi_selection: None,
                 provider: None,
                 runtime: Some(VirtualNetworkRuntimeDto {
                     authorization_state,
@@ -808,7 +810,7 @@ mod provider_acl {
 #[test]
 fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text() {
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
     #[component]
     fn OfflineRecovery() -> impl IntoElement {
@@ -858,7 +860,7 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
     let verify = find_press_node(&filled.items, "验证恢复卡");
     assert!(core.component_event(verify, EventKind::Press, &EventPayload::None));
     assert!(matches!(
-        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
         Action::VerifyRecoveryCard {
             source: node::RecoveryCardSource::Pasted(card),
             passphrase: None,
@@ -869,7 +871,7 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
 #[test]
 fn recovery_export_requires_a_masked_passphrase() {
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
     #[component]
     fn RecoveryScreen() -> impl IntoElement {
@@ -1087,6 +1089,54 @@ fn product_ui() -> Ui {
         ..Default::default()
     });
     Ui::new(worker, snapshot)
+}
+
+#[cfg(all(target_os = "linux", feature = "host-runtime"))]
+#[test]
+fn x11_master_and_peer_switches_dispatch_from_the_same_off_row() {
+    use miocube_native::linux_desktop_session::SessionKind;
+    use node::AclService::DesktopStream;
+
+    static ACTIONS: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+    #[component]
+    fn StreamAccess() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|snapshot| {
+            let acl = snapshot
+                .host_features
+                .as_mut()
+                .unwrap()
+                .local_acl
+                .as_mut()
+                .unwrap();
+            acl.services.retain(|row| row.service == DesktopStream);
+            acl.services[0].supported = SessionKind::X11.can_host_desktop_stream();
+            acl.services[0].active = Some(false);
+        });
+        device_services_v3::local_services_view(
+            ui.state,
+            Rc::new(|action| ACTIONS.lock().unwrap().push(action)),
+            UiPalette::light(),
+        )
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<StreamAccess>());
+    let home = core.commit().unwrap().items;
+    let master = find_accessible_view(&home, "被看桌面（桌面串流）开关");
+    let list = press(&mut core, find_press_node(&home, "授权设备"));
+    let peer = find_accessible_view(
+        &list,
+        "允许 Remote 使用被看桌面（桌面串流） · 3d4017…f4660c",
+    );
+    for id in [peer, master] {
+        assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
+    }
+    assert!(matches!(ACTIONS.lock().unwrap().as_slice(), [
+        Action::SetLocalServicePeerRule { service: DesktopStream, peer, allowed: true },
+        Action::SetLocalServiceEnabled { service: DesktopStream, enabled: true }
+    ] if peer.to_string() == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"));
 }
 
 #[component]
@@ -1421,7 +1471,7 @@ fn devices_detail_round_trip_restores_search_and_scroll() {
 #[test]
 fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
     #[component]
     fn JoiningGallery() -> impl IntoElement {
@@ -1464,7 +1514,7 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     let join = find_press_node(&welcome.items, "申请加入");
     assert!(core.component_event(join, EventKind::Press, &EventPayload::None));
     assert!(
-        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
         Action::Join { invitation, alias, precode: false }
             if invitation.as_str() == "miocube://invite/example-join" && alias.is_empty())
     );
@@ -1488,7 +1538,7 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
     use miocube_native::native_client::{ClientInvitation, EndpointId};
 
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
     let mut key = [0x66; 32];
     key[0] = 0x58;
     let endpoint = EndpointId::from_bytes(&key).unwrap();
@@ -1575,7 +1625,7 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
         }
     }
     assert!(matches!(
-        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
         Action::Join { invitation, alias, precode: true }
             if invitation.as_str() == precode_link.as_str() && alias.is_empty()
     ));
@@ -1586,7 +1636,7 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     use miocube_types::host_ipc::LocalApiNetcheckSummary;
 
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
     #[component]
     fn PausedGallery() -> impl IntoElement {
@@ -1653,7 +1703,8 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
             .as_mut()
             .unwrap()
             .try_recv()
-            .unwrap(),
+            .unwrap()
+            .action,
         Action::RunNetcheck
     ));
 
@@ -1677,7 +1728,7 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
 #[test]
 fn explorer_selection_replaces_peer_scope_and_keeps_filename_anchor() {
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
     #[component]
     fn ExternalFiles() -> impl IntoElement {
@@ -1786,13 +1837,13 @@ fn explorer_selection_replaces_peer_scope_and_keeps_filename_anchor() {
     let send = find_press_node(&selected.items, "发送给 Second peer");
     assert!(core.component_event(send, EventKind::Press, &EventPayload::None));
     assert!(
-        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
         Action::Files(shares::Action::Submit { selection: 41, peer }) if peer == "Second peer")
     );
 }
 
 #[cfg(feature = "host-runtime")]
-static PING_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+static PING_ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 #[cfg(feature = "host-runtime")]
 static PING_WORKER: OnceLock<Worker> = OnceLock::new();
 
@@ -2210,7 +2261,8 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
             .as_mut()
             .unwrap()
             .try_recv()
-            .unwrap(),
+            .unwrap()
+            .action,
         Action::StartThroughput(_, _, LinkThroughputMode::Channel4)
     ));
 
@@ -2219,7 +2271,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     {
         let mut rx_guard = PING_ACTIONS.lock().expect("ping action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
-        let action = rx.try_recv().expect("StartPing action emitted");
+        let action = rx.try_recv().expect("StartPing action emitted").action;
         assert!(matches!(action, Action::StartPing(_, _)));
     }
 
@@ -2309,7 +2361,8 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
             .as_mut()
             .unwrap()
             .try_recv()
-            .unwrap(),
+            .unwrap()
+            .action,
         Action::StartThroughput(_, _, LinkThroughputMode::RawTcp1)
     ));
 
@@ -2351,7 +2404,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     {
         let mut rx_guard = PING_ACTIONS.lock().expect("ping action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
-        let action = rx.try_recv().expect("StopPing action emitted");
+        let action = rx.try_recv().expect("StopPing action emitted").action;
         assert!(matches!(action, Action::StopPing(_, _)));
     }
 
@@ -2364,7 +2417,8 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
             .as_mut()
             .unwrap()
             .try_recv()
-            .unwrap(),
+            .unwrap()
+            .action,
         Action::StopThroughput(_, _)
     ));
     for expected in [
@@ -2487,7 +2541,7 @@ fn copied_diagnostics_redact_peer_display_names_on_both_link_lines() {
 }
 
 #[cfg(feature = "host-runtime")]
-static FILES_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+static FILES_ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 #[cfg(feature = "host-runtime")]
 static FILES_WORKER: OnceLock<Worker> = OnceLock::new();
 
@@ -3062,15 +3116,15 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
         let mut rx_guard = FILES_ACTIONS.lock().expect("files action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
         assert!(matches!(
-            rx.try_recv().expect("Continue action"),
+            rx.try_recv().expect("Continue action").action,
             Action::Files(shares::Action::Continue { ref task, source: None }) if task == "send-paused"
         ));
         assert!(matches!(
-            rx.try_recv().expect("Abandon action"),
+            rx.try_recv().expect("Abandon action").action,
             Action::Files(shares::Action::Abandon(ref task)) if task == "send-paused"
         ));
         assert!(matches!(
-            rx.try_recv().expect("ClearPartial action"),
+            rx.try_recv().expect("ClearPartial action").action,
             Action::Files(shares::Action::ClearPartial(ref task)) if task == "recv-paused"
         ));
     }
@@ -3333,8 +3387,9 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
 }
 
 static CLIPBOARD_WORKER: OnceLock<Worker> = OnceLock::new();
-static CLIPBOARD_ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> =
-    Mutex::new(None);
+static CLIPBOARD_ACTIONS: Mutex<
+    Option<tokio::sync::mpsc::UnboundedReceiver<crate::node::Submission>>,
+> = Mutex::new(None);
 
 #[test]
 fn repeated_clipboard_failure_becomes_latest_only_when_the_count_changes() {
@@ -3535,7 +3590,10 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
     {
         let mut rx_guard = CLIPBOARD_ACTIONS.lock().expect("clipboard action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
-        let action = rx.try_recv().expect("ClipboardAccess action emitted");
+        let action = rx
+            .try_recv()
+            .expect("ClipboardAccess action emitted")
+            .action;
         assert!(matches!(action, Action::ClipboardAccess(_, false)));
     }
 
@@ -3629,7 +3687,8 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
         let rx = rx_guard.as_mut().expect("receiver present");
         let action = rx
             .try_recv()
-            .expect("second ClipboardAccess action emitted");
+            .expect("second ClipboardAccess action emitted")
+            .action;
         assert!(matches!(action, Action::ClipboardAccess(_, true)));
     }
 }
@@ -3682,8 +3741,8 @@ fn clipboard_paste_rate_displays_in_diagnostics_and_resets_when_idle() {
     assert_eq!(clipboard::format_paste_rate(12_500_000), "12.50 MB/s");
 }
 
-static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
-static LAYOUT_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+static INPUT_ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
+static LAYOUT_ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
 
 #[derive(Clone, PartialEq, Props)]
 struct DesktopInputFixture {
@@ -3880,20 +3939,20 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
         let receiver = receiver.as_mut().unwrap();
         assert!(
             matches!(
-                receiver.try_recv().unwrap(),
+                receiver.try_recv().unwrap().action,
                 Action::DesktopInput(desktop_input::Action::Refresh(_))
             ),
             "opening the cross-screen workbench refreshes the initial peer"
         );
         let Action::DesktopInput(desktop_input::Action::Refresh(selected)) =
-            receiver.try_recv().unwrap()
+            receiver.try_recv().unwrap().action
         else {
             panic!("selecting a peer should refresh its display");
         };
-        assert!(matches!(receiver.try_recv().unwrap(),
+        assert!(matches!(receiver.try_recv().unwrap().action,
             Action::DesktopInput(desktop_input::Action::Arrange { peer, edge: input_values::Edge::Right, offset: 37 }) if peer == selected));
         assert!(matches!(
-            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap().action,
             Action::DesktopInput(desktop_input::Action::ForceRelease)
         ));
     }
@@ -4039,7 +4098,7 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
     assert!(core.component_event(save, EventKind::Press, &EventPayload::None));
     let mut actions = LAYOUT_ACTIONS.lock().unwrap();
     assert!(matches!(
-        actions.as_mut().unwrap().try_recv().unwrap(),
+        actions.as_mut().unwrap().try_recv().unwrap().action,
         Action::DesktopInput(desktop_input::Action::Refresh(_))
     ));
     let Action::DesktopInput(desktop_input::Action::Save {
@@ -4051,6 +4110,7 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
         .unwrap()
         .try_recv()
         .expect("save after dragging")
+        .action
     else {
         panic!("layout was not submitted");
     };
@@ -4598,7 +4658,7 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
     let store = ViewerPrefsStore::open(dir.clone());
     assert!(store.current().host_mute_enabled);
 
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
     static INITIAL_PREFS: Mutex<Option<ViewerPrefs>> = Mutex::new(None);
 
@@ -4646,7 +4706,8 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
         .as_mut()
         .unwrap()
         .try_recv()
-        .expect("host mute action emitted");
+        .expect("host mute action emitted")
+        .action;
     let patch = match action {
         Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
         other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
@@ -4686,7 +4747,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
     assert!(store.current().audio_enabled);
     assert_eq!(store.current().audio_volume_percent, 100);
 
-    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
     static INITIAL_PREFS: Mutex<Option<ViewerPrefs>> = Mutex::new(None);
 
@@ -4742,7 +4803,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
         ViewerPrefsPatch::AudioVolumePercent(50),
         ViewerPrefsPatch::AudioEnabled(false),
     ] {
-        let patch = match rx.try_recv().expect("viewer audio patch") {
+        let patch = match rx.try_recv().expect("viewer audio patch").action {
             Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
             other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
         };
@@ -4955,7 +5016,8 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
 #[test]
 fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_action() {
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
-    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::node::Submission>>> =
+        Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
 
     #[component]
@@ -5006,7 +5068,7 @@ fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_a
 
     let mut actions = ACTIONS.lock().unwrap();
     let rx = actions.as_mut().expect("action receiver");
-    let dispatched = rx.try_recv().expect("SendCtrlAltDel action emitted");
+    let dispatched = rx.try_recv().expect("SendCtrlAltDel action emitted").action;
     assert!(matches!(
         dispatched,
         Action::DesktopStream(desktop_stream::Action::SendCtrlAltDel)
@@ -5330,7 +5392,8 @@ fn tray_menu_labels_distinguish_service_mode_from_standalone() {
 fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Action>>> = Mutex::new(None);
+    static ACTIONS: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::node::Submission>>> =
+        Mutex::new(None);
 
     #[component]
     fn ServiceStreamPanel() -> impl IntoElement {
@@ -5384,7 +5447,7 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
     let mut actions = ACTIONS.lock().unwrap();
     let rx = actions.as_mut().expect("action receiver");
     assert!(matches!(
-        rx.try_recv().expect("SendCtrlAltDel emitted"),
+        rx.try_recv().expect("SendCtrlAltDel emitted").action,
         Action::DesktopStream(desktop_stream::Action::SendCtrlAltDel)
     ));
 }
@@ -5643,10 +5706,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
 
     // Toggle stream host via Companion UI #1 and confirm state persisted in background service.
     worker_1
-        .sender
-        .send(Action::DesktopStream(desktop_stream::Action::HostEnabled(
-            true,
-        )))
+        .submit(
+            worker_1.observed_scope(),
+            Action::DesktopStream(desktop_stream::Action::HostEnabled(true)),
+        )
         .expect("send HostEnabled");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !backend.host_enabled.load(Ordering::Acquire) {
@@ -5662,11 +5725,13 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     let prepare = |passphrase: &str| {
         let (receipt, prepared) = tokio::sync::oneshot::channel();
         worker_1
-            .sender
-            .send(Action::PrepareRecoveryFile {
-                passphrase: passphrase.to_owned().into(),
-                receipt,
-            })
+            .submit(
+                worker_1.observed_scope(),
+                Action::PrepareRecoveryFile {
+                    passphrase: passphrase.to_owned().into(),
+                    receipt,
+                },
+            )
             .expect("request encrypted recovery file");
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(15), prepared)
@@ -5679,12 +5744,14 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         rt.block_on(async {
             let (receipt, result) = tokio::sync::oneshot::channel();
             worker_1
-                .sender
-                .send(Action::SaveRecoveryFile {
-                    file,
-                    destination,
-                    receipt,
-                })
+                .submit(
+                    worker_1.observed_scope(),
+                    Action::SaveRecoveryFile {
+                        file,
+                        destination,
+                        receipt,
+                    },
+                )
                 .expect("send recovery file destination");
             tokio::time::timeout(Duration::from_secs(15), result)
                 .await
@@ -5729,11 +5796,13 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     let log_path = temp_dir.join("redacted.log");
     let (receipt, result) = tokio::sync::oneshot::channel();
     worker_1
-        .sender
-        .send(Action::ExportDiagnosticLog {
-            path: log_path.clone(),
-            receipt,
-        })
+        .submit(
+            worker_1.observed_scope(),
+            Action::ExportDiagnosticLog {
+                path: log_path.clone(),
+                receipt,
+            },
+        )
         .expect("send log export");
     rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), result).await })
         .expect("log export timeout")
@@ -5744,10 +5813,12 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     // Toggle host auto-mute via Companion UI #1: must propagate to Session 0 and NOT write
     // `host_mute_enabled` into per-user `%APPDATA%` ViewerPrefsStore.
     worker_1
-        .sender
-        .send(Action::DesktopStream(desktop_stream::Action::UpdatePrefs(
-            ViewerPrefsPatch::HostMuteEnabled(true),
-        )))
+        .submit(
+            worker_1.observed_scope(),
+            Action::DesktopStream(desktop_stream::Action::UpdatePrefs(
+                ViewerPrefsPatch::HostMuteEnabled(true),
+            )),
+        )
         .expect("send HostMuteEnabled");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !backend.host_mute_enabled.load(Ordering::Acquire) {
@@ -5767,8 +5838,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     //    must cleanly release UserCompanion lease WITHOUT stopping background service!
     let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
     worker_1
-        .sender
-        .send(Action::Quit(quit_tx))
+        .submit(worker_1.observed_scope(), Action::Quit(quit_tx))
         .expect("send Quit #1");
     let quit_res = rt
         .block_on(async { tokio::time::timeout(Duration::from_secs(3), quit_rx).await })
@@ -5825,8 +5895,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
 
     let (quit2_tx, quit2_rx) = tokio::sync::oneshot::channel();
     worker_2
-        .sender
-        .send(Action::Quit(quit2_tx))
+        .submit(worker_2.observed_scope(), Action::Quit(quit2_tx))
         .expect("send Quit #2");
     let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), quit2_rx).await });
     service_shutdown.cancel();
@@ -6152,8 +6221,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     // 2. Trigger a newer local action error and wait for subsequent service polls.
     let polls_before = backend.poll_count.load(Ordering::Acquire);
     worker
-        .sender
-        .send(Action::RecoverySaved)
+        .submit(worker.observed_scope(), Action::RecoverySaved)
         .expect("send failing RecoverySaved");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -6220,8 +6288,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     // 4. Succeeding local action clears local error so summary reports no error.
     backend.fail_ack.store(false, Ordering::Release);
     worker
-        .sender
-        .send(Action::RecoverySaved)
+        .submit(worker.observed_scope(), Action::RecoverySaved)
         .expect("send succeeding RecoverySaved");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -6241,8 +6308,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
 
     let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
     worker
-        .sender
-        .send(Action::Quit(quit_tx))
+        .submit(worker.observed_scope(), Action::Quit(quit_tx))
         .expect("send Quit");
     let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), quit_rx).await });
     shutdown.cancel();

@@ -161,10 +161,7 @@ mod policy_tests {
         incoming.close(0u32.into(), b"done");
         client.close().await;
         server.close().await;
-        assert_eq!(
-            state,
-            crate::file_transfer::FileState::AwaitingApproval
-        );
+        assert_eq!(state, crate::file_transfer::FileState::AwaitingApproval);
         assert!(
             duplicate_result == Some(FileError::Busy),
             "duplicate waiters must be rejected before changing the task"
@@ -402,9 +399,17 @@ mod policy_tests {
                 expires: 200,
             },
         );
-        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).is_err());
+        assert!(
+            ledger
+                .redeem(invitation, &token, guest, &n.auth, 150)
+                .is_err()
+        );
         n.enable_guest_sharing(&mut ledger);
-        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).unwrap());
+        assert!(
+            ledger
+                .redeem(invitation, &token, guest, &n.auth, 150)
+                .unwrap()
+        );
         assert!(!ledger.allows(provider, Service::Files, guest, &n.auth, 150));
         n.append(
             &mut ledger,
@@ -428,7 +433,11 @@ mod policy_tests {
         );
         assert!(n.auth.known_removed(guest));
         assert!(!ledger.allows(provider, Service::Files, guest, &n.auth, 150));
-        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).is_err());
+        assert!(
+            ledger
+                .redeem(invitation, &token, guest, &n.auth, 150)
+                .is_err()
+        );
     }
 
     #[test]
@@ -616,7 +625,9 @@ mod policy_tests {
         let restrict = ServiceAction::SetRule {
             provider: n.provider.verifying_key(),
             service: Service::Files,
-            previous: ledger.rule(n.provider.verifying_key(), Service::Files).revision,
+            previous: ledger
+                .rule(n.provider.verifying_key(), Service::Files)
+                .revision,
             rule: ServiceRule {
                 guests: true,
                 denied: BTreeSet::from([guest.verifying_key()]),
@@ -648,7 +659,13 @@ mod policy_tests {
                 rule: ServiceRule::default(),
             },
         );
-        assert!(!ledger.guest_access(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
+        assert!(!ledger.guest_access(
+            provider,
+            Service::Files,
+            guest.verifying_key(),
+            &n.auth,
+            150
+        ));
     }
 
     #[test]
@@ -764,6 +781,193 @@ mod policy_tests {
             &n.auth,
             150
         ));
+    }
+
+    #[test]
+    fn offline_acl_heads_converge_and_one_edit_resolves_the_observed_set() {
+        use crate::service_policy::{Extension, PolicyError};
+        use crate::service_protocol::ServiceBundle;
+
+        let n = Network::new();
+        let provider = n.provider.verifying_key();
+        let caller = n.caller.verifying_key();
+        let common = n.admin.verifying_key();
+        let service = Service::DesktopStream;
+        let action = |previous, rule| ServiceAction::SetRule {
+            provider,
+            service,
+            previous,
+            rule,
+        };
+        let mut base = ServiceLedger::default();
+        let root = n.append(&mut base, &n.provider, action(None, ServiceRule::default()));
+        let grant = ServiceRule {
+            guests: true,
+            allowed: BTreeSet::from([caller, common, provider]),
+            ..Default::default()
+        };
+        let deny = ServiceRule {
+            allowed: BTreeSet::from([common, caller]),
+            denied: BTreeSet::from([caller]),
+            ..Default::default()
+        };
+        let mut a = base.clone();
+        let mut b = base.clone();
+        assert!(std::ptr::eq(a.records(), base.records()));
+        let a_id = n.append(&mut a, &n.provider, action(Some(root), grant.clone()));
+        let b_id = n.append(&mut b, &n.admin, action(Some(root), deny.clone()));
+        assert!(a.allows(provider, service, caller, &n.auth, 150));
+        let bundle = |ledger: &ServiceLedger| ServiceBundle {
+            management: n
+                .auth
+                .headers()
+                .iter()
+                .cloned()
+                .map(|h| (h, None))
+                .collect(),
+            services: ledger.records().to_vec(),
+        };
+        let sync = |local: &ServiceLedger, remote: &ServiceLedger| {
+            bundle(local)
+                .merged(n.anchor, &bundle(remote))
+                .unwrap()
+                .verify(n.anchor)
+                .unwrap()
+                .1
+        };
+        let mut left = sync(&a, &b);
+        let right = sync(&b, &a);
+        let mut records = left.records().to_vec();
+        records.reverse();
+        records.extend_from_slice(b.records());
+        let third = ServiceLedger::replay(n.anchor, &n.auth, &records).unwrap();
+        let revision = left.rule(provider, service).revision.unwrap();
+        assert_ne!(revision, a_id);
+        assert_ne!(revision, b_id);
+        for copy in [&left, &right, &third] {
+            assert_eq!(copy.records(), left.records());
+            let status = copy.rule(provider, service);
+            assert_eq!(status.revision, Some(revision));
+            assert_eq!(status.rule.allowed, BTreeSet::from([common]));
+            for peer in [provider, caller, common] {
+                assert_eq!(
+                    copy.allows(provider, service, peer, &n.auth, 150),
+                    status.rule.allows_member(peer)
+                );
+            }
+            assert_eq!(status.rule.denied, BTreeSet::from([caller]));
+            assert!(!status.rule.guests);
+            assert!(!copy.allows(provider, service, caller, &n.auth, 150));
+            assert!(copy.allows(provider, service, common, &n.auth, 150));
+            assert!(matches!(
+                copy.author(
+                    n.anchor,
+                    &n.auth,
+                    &n.provider,
+                    action(Some(a_id), grant.clone())
+                ),
+                Err(PolicyError::StaleRevision)
+            ));
+        }
+
+        let resolved = n.append(&mut left, &n.provider, action(Some(revision), deny));
+        let child = left
+            .records()
+            .iter()
+            .find(|r| Hash::digest(r) == resolved)
+            .unwrap();
+        let header = Header::<Extension>::decode(child).unwrap();
+        let mut expected = [a_id, b_id];
+        expected.sort();
+        assert_eq!(header.extensions.parents().collect::<Vec<_>>(), expected);
+        let (waiting, error) = b.reconcile(n.anchor, &n.auth, std::slice::from_ref(child));
+        assert!(matches!(error, Some(PolicyError::History)));
+        assert_eq!(waiting.records(), b.records());
+        let unrelated = waiting
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Clipboard,
+                    previous: None,
+                    rule: ServiceRule::default(),
+                },
+            )
+            .unwrap();
+        assert!(waiting.merge(n.anchor, &n.auth, &[unrelated]).is_ok());
+        let (caught_up, error) = waiting.reconcile(n.anchor, &n.auth, a.records());
+        assert!(error.is_none());
+        for copy in [sync(&right, &left), sync(&third, &left), caught_up] {
+            let copy = sync(&copy, &a);
+            assert_eq!(copy.rule(provider, service).revision, Some(resolved));
+            assert!(!copy.allows(provider, service, caller, &n.auth, 150));
+            assert_eq!(copy.signed_record_count(), 4);
+        }
+    }
+
+    #[test]
+    fn resolution_requires_canonical_real_parents_and_management_coverage_of_each() {
+        use crate::service_policy::Extension;
+        let mut n = Network::new();
+        let provider = n.provider.verifying_key();
+        let action = |previous| ServiceAction::SetRule {
+            provider,
+            service: Service::Files,
+            previous,
+            rule: ServiceRule::default(),
+        };
+        let mut a = ServiceLedger::default();
+        let mut b = a.clone();
+        n.append(&mut a, &n.provider, action(None));
+        let earlier = n.auth.tips();
+        n.management(
+            false,
+            GroupAction::Add {
+                member: GroupMember::Individual(SigningKey::generate().verifying_key()),
+                access: Access::read(),
+            },
+        );
+        n.append(&mut b, &n.admin, action(None));
+        let (fork, error) = a.reconcile(n.anchor, &n.auth, b.records());
+        assert!(error.is_none());
+        let revision = fork.rule(provider, Service::Files).revision;
+        let resolution = fork
+            .author(n.anchor, &n.auth, &n.provider, action(revision))
+            .unwrap();
+        let ext = Header::<Extension>::decode(&resolution).unwrap().extensions;
+        let mut uncovered = ext.clone();
+        uncovered.management = earlier;
+        let mut unsorted = ext.clone();
+        unsorted.dependencies.reverse();
+        let mut synthetic = ext.clone();
+        synthetic.dependencies = vec![revision.unwrap()];
+        let mut missing = ext;
+        missing.management = vec![Hash::digest(b"unseen management")];
+        let unrelated = a
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Web,
+                    previous: None,
+                    rule: ServiceRule::default(),
+                },
+            )
+            .unwrap();
+        for invalid in [uncovered, unsorted, synthetic, missing] {
+            let signed = Header::builder().build(&n.provider, invalid).encode();
+            let (next, error) = fork.reconcile(n.anchor, &n.auth, &[signed, unrelated.clone()]);
+            assert!(error.is_some());
+            assert_eq!(next.rule(provider, Service::Files).revision, revision);
+            assert_eq!(
+                next.rule(provider, Service::Web).revision,
+                Some(Hash::digest(&unrelated))
+            );
+        }
     }
 
     #[test]
@@ -984,9 +1188,9 @@ mod policy_tests {
                     service: Service::Files,
                     previous: Some(restricted),
                     rule: ServiceRule {
-                    allowed: BTreeSet::from([n.caller.verifying_key()]),
-                    ..Default::default()
-                },
+                        allowed: BTreeSet::from([n.caller.verifying_key()]),
+                        ..Default::default()
+                    },
                 },
             )
             .unwrap();
@@ -1103,9 +1307,9 @@ mod policy_tests {
                     service: Service::Files,
                     previous: Some(restricted),
                     rule: ServiceRule {
-                    allowed: BTreeSet::from([n.caller.verifying_key()]),
-                    ..Default::default()
-                },
+                        allowed: BTreeSet::from([n.caller.verifying_key()]),
+                        ..Default::default()
+                    },
                 },
             )
             .unwrap();
@@ -1392,7 +1596,9 @@ mod policy_tests {
         );
 
         let mut next = replayed;
-        let previous = next.rule(n.provider.verifying_key(), Service::Files).revision;
+        let previous = next
+            .rule(n.provider.verifying_key(), Service::Files)
+            .revision;
         n.append(
             &mut next,
             &n.provider,
@@ -1407,7 +1613,12 @@ mod policy_tests {
                 },
             },
         );
-        assert!(!next.rule(n.provider.verifying_key(), Service::Files).rule.guests);
+        assert!(
+            !next
+                .rule(n.provider.verifying_key(), Service::Files)
+                .rule
+                .guests
+        );
     }
 
     #[test]
@@ -1482,7 +1693,7 @@ mod policy_tests {
 
     #[test]
     fn reconcile_isolates_obsolete_or_invalid_service_records_while_committing_valid_acl_and_revocation()
-    {
+     {
         use crate::service_protocol::ServiceBundle;
 
         let mut n = Network::new();
@@ -1538,7 +1749,13 @@ mod policy_tests {
             },
         );
         assert!(base.allows(provider, Service::Files, caller, &n.auth, 150));
-        assert!(base.allows(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
+        assert!(base.allows(
+            provider,
+            Service::Files,
+            guest.verifying_key(),
+            &n.auth,
+            150
+        ));
 
         // Concurrent StrongRemove bubble: admin admits removed_provider while root demotes admin.
         let before_bubble = n.auth.tips();
@@ -1596,7 +1813,13 @@ mod policy_tests {
         n.auth.accept(&grant_header.encode()).unwrap();
         n.auth.accept(&demotion_header.encode()).unwrap();
         assert!(base.allows(provider, Service::Files, caller, &n.auth, 150));
-        assert!(base.allows(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
+        assert!(base.allows(
+            provider,
+            Service::Files,
+            guest.verifying_key(),
+            &n.auth,
+            150
+        ));
         let tighten_rule = base
             .author(
                 n.anchor,

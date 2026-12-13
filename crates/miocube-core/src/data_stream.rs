@@ -216,7 +216,62 @@ impl DataStream {
     }
 }
 
+/// Read-only stream observation, including while the writer is borrowed by a
+/// blocked bootstrap write. Drop with the media epoch.
+pub struct DeliveryMonitor(iroh::endpoint::StreamControl);
+
+impl DeliveryMonitor {
+    pub fn progress(&self) -> Option<(u64, u64, u64)> {
+        self.0.delivery_progress()
+    }
+}
+
+/// One bounded delta chain per stream. Bootstrap progress has its own
+/// deadline and is not aged as a delta. A full ledger requires a reset,
+/// not eviction of the oldest (and potentially stale) picture.
+#[derive(Default)]
+pub struct DeltaFlight {
+    frames: std::collections::VecDeque<(u64, n0_future::time::Instant)>,
+    end: u64,
+}
+
+impl DeltaFlight {
+    pub fn record(&mut self, end: u64, started: n0_future::time::Instant) -> bool {
+        if end <= self.end || self.frames.len() >= 256 {
+            return false;
+        }
+        self.end = end;
+        self.frames.push_back((end, started));
+        true
+    }
+
+    /// Retire only whole frames covered by the supplied contiguous frontier.
+    /// Returns the admission time of the oldest outstanding picture.
+    pub fn advance(&mut self, frontier: u64) -> Option<n0_future::time::Instant> {
+        while self.frames.front().is_some_and(|(end, _)| *end <= frontier) {
+            self.frames.pop_front();
+        }
+        self.frames.front().map(|(_, started)| *started)
+    }
+}
+
 impl DataWriter {
+    pub fn delivery_monitor(&self) -> Option<DeliveryMonitor> {
+        match &self.inner {
+            Some(Writer::Quic(stream)) => Some(DeliveryMonitor(stream.control())),
+            _ => None,
+        }
+    }
+
+    /// Accepted end, contiguous QUIC ACK end and peer MAX_STREAM_DATA.
+    /// This is transport progress, not evidence of presentation.
+    pub fn delivery_progress(&self) -> Option<(u64, u64, u64)> {
+        match &self.inner {
+            Some(Writer::Quic(stream)) => stream.delivery_progress(),
+            _ => None,
+        }
+    }
+
     pub async fn write_control(&mut self, value: &impl Serialize) -> io::Result<()> {
         self.write_control_limited(value, CONTROL_BYTES).await
     }
@@ -268,17 +323,40 @@ impl DataWriter {
         bytes: &[u8],
         max_record: usize,
     ) -> io::Result<()> {
+        self.write_parts(&[], bytes, max_record).await
+    }
+
+    pub(crate) async fn write_tagged(&mut self, tag: u8, data: &[u8]) -> io::Result<()> {
+        let local = matches!(self.inner, Some(Writer::Local(_)));
+        let prefix = [tag];
+        let write = self.write_parts(&prefix, data, CHUNK_BYTES);
+        if local {
+            return write.await;
+        }
+        n0_future::time::timeout(IDLE, write)
+            .await
+            .map_err(transport)?
+    }
+
+    async fn write_parts(
+        &mut self,
+        prefix: &[u8],
+        bytes: &[u8],
+        max_record: usize,
+    ) -> io::Result<()> {
         if self.terminated {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if bytes.len() > max_record {
+        let len = prefix.len().saturating_add(bytes.len());
+        if len > max_record {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record too large",
             ));
         }
-        let mut frame = Vec::with_capacity(4 + bytes.len());
-        frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        let mut frame = Vec::with_capacity(4 + len);
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.extend_from_slice(prefix);
         frame.extend_from_slice(bytes);
         self.terminated = true;
         let mut guard = InFlightWriter(self.inner.take());
@@ -560,8 +638,28 @@ impl DataReader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn short_writes_and_partial_drain_do_not_reset_oldest_delta() {
+        let mut flight = DeltaFlight::default();
+        let first = n0_future::time::Instant::now();
+        for i in 1..=256 {
+            assert!(flight.record(i * 1000, first + Duration::from_millis(i)));
+        }
+        assert!(!flight.record(257000, first));
+        assert_eq!(flight.advance(999), Some(first + Duration::from_millis(1)));
+        assert_eq!(flight.advance(1500), Some(first + Duration::from_millis(2)));
+        assert_eq!(flight.advance(256000), None);
+        assert!(!flight.record(256000, first));
+    }
+
+    #[test]
+    fn local_writer_never_fabricates_transport_credit() {
+        let (stream, _, _) = DataStream::local(16);
+        assert_eq!(stream.split().0.delivery_progress(), None);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -733,8 +831,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test]
-    async fn wait_until_sent_after_finish_observes_quic_ack_and_peer_stop() {
+    pub(crate) async fn quic_pair() -> (iroh::Endpoint, iroh::Endpoint, Connection, Connection) {
         const TEST_ALPN: &[u8] = b"miocube/data-stream-test/1";
         let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
@@ -744,6 +841,11 @@ mod tests {
             .unwrap();
         let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![TEST_ALPN.to_vec()])
+            .transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .stream_receive_window(96_000u32.into())
+                    .build(),
+            )
             .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
             .unwrap()
             .bind()
@@ -757,8 +859,44 @@ mod tests {
             ),
             async { server.accept().await.unwrap().await.unwrap() }
         );
-        let outgoing = outgoing.unwrap();
-        let incoming = incoming;
+        (client, server, outgoing.unwrap(), incoming)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn bootstrap_larger_than_stream_credit_drains_under_observation() {
+        let (client, server, outgoing, incoming) = quic_pair().await;
+        let mut sender = DataStream::open(&outgoing).await.unwrap();
+        let monitor = sender.send.delivery_monitor().unwrap();
+        let payload = vec![0x55; 3 * 1024 * 1024];
+        let initial = monitor.progress().unwrap().2;
+        assert!(initial < payload.len() as u64);
+        let send = async {
+            sender.send.write_raw(&payload).await.unwrap();
+            let (accepted, ack, credit) = monitor.progress().unwrap();
+            assert_eq!(accepted, payload.len() as u64);
+            assert!(ack <= accepted && credit > initial);
+            sender.finish().unwrap();
+        };
+        let drain = async {
+            let mut stream = DataStream::accept(&incoming).await.unwrap();
+            let mut chunk = [0u8; 8192];
+            for expected in payload.chunks(chunk.len()) {
+                stream.recv.read_raw_exact(&mut chunk).await.unwrap();
+                assert_eq!(&chunk[..], expected);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(send, drain) })
+            .await
+            .unwrap();
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn wait_until_sent_after_finish_observes_quic_ack_and_peer_stop() {
+        let (client, server, outgoing, incoming) = quic_pair().await;
 
         // Case 1: peer stops the receive half before draining -> wait_until_sent must error.
         let (mut sender, mut receiver) = tokio::join!(
@@ -791,6 +929,10 @@ mod tests {
             async {
                 let mut stream = DataStream::open(&outgoing).await.unwrap();
                 stream.write_control(&"begin-paste-ack").await.unwrap();
+                let monitor = stream.send.delivery_monitor().unwrap();
+                let (accepted, acknowledged, credit) = monitor.progress().unwrap();
+                assert_eq!(stream.send.delivery_progress().unwrap().0, accepted);
+                assert!(accepted > 0 && acknowledged <= accepted && credit >= accepted);
                 stream.finish().unwrap();
                 stream
             },

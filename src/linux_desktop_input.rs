@@ -5,12 +5,16 @@ use crate::{
         valid_monitors,
     },
     linux_desktop_session::{self as session, Library, SessionKind},
-    native_desktop_input::{Capture, CaptureQueue, DesktopHost, FocusStop, HeldInput},
+    native_desktop_input::{
+        Capture, CaptureQueue, DesktopHost, FocusStop, HeldInput, PendingReleaseQueue,
+    },
 };
 use std::{
     ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void},
-    io, ptr,
-    sync::{Arc, Mutex, MutexGuard},
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    ptr,
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -134,19 +138,93 @@ fn record(held: &mut HeldInput, input: Input) {
     }
 }
 
-fn releases(held: &mut HeldInput) -> impl Iterator<Item = Input> + use<> {
-    let held = std::mem::take(held);
-    held.buttons
-        .into_iter()
-        .map(|button| Input::Button {
-            button,
-            down: false,
-        })
-        .chain(
-            held.keys
-                .into_iter()
-                .map(|key| Input::Key { key, down: false }),
-        )
+// All XTEST owners in this process address the same Xorg seat. Transfer
+// responsibility for an up under the admission lock, never to a route task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    Input(Input),
+    Wheel(c_uint),
+}
+
+#[derive(Default)]
+struct Cleanup {
+    pending: PendingReleaseQueue<Release>,
+    started: bool,
+    disconnected: bool,
+}
+
+static CLEANUP: LazyLock<Mutex<Cleanup>> = LazyLock::new(Default::default);
+static WAKE: Condvar = Condvar::new();
+
+impl Cleanup {
+    fn lock() -> MutexGuard<'static, Self> {
+        CLEANUP.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ready(&self) -> io::Result<()> {
+        if self.disconnected {
+            return Err(io::Error::other("X11 显示服务不可用"));
+        }
+        if !self.pending.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "等待 X11 释放按键",
+            ));
+        }
+        Ok(())
+    }
+
+    fn transfer(&mut self, held: &mut HeldInput, mut inject: impl FnMut(Input) -> io::Result<()>) {
+        for event in HeldInput::default().releases(&held.keys, &held.buttons) {
+            self.pending
+                .release_or_queue(Release::Input(event), |_| inject(event));
+            // The up either succeeded or now belongs to the seat queue.
+            record(held, event);
+        }
+        if !self.pending.is_empty() {
+            WAKE.notify_one();
+        }
+    }
+
+    fn failed(&mut self, up: Release) {
+        self.pending.release_or_queue(up, |_| Err(()));
+        WAKE.notify_one();
+    }
+
+    fn run() {
+        loop {
+            let mut seat = Self::lock();
+            while seat.pending.is_empty() {
+                seat = WAKE.wait(seat).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(seat);
+            // Open outside the admission lock. A stream injector may already
+            // have closed its own display by the time the worker wakes.
+            let display = X11::connect();
+            let mut seat = Self::lock();
+            match display {
+                Ok(x) => {
+                    seat.disconnected = false;
+                    let done = seat.pending.flush_in_order(|up| match up {
+                        Release::Input(input) => x.send(input),
+                        Release::Wheel(code) => x.wheel_button(code, false).map(|()| x.sync()),
+                    });
+                    drop(seat);
+                    if done {
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    if !seat.disconnected {
+                        tracing::error!(%error, "X11 input release disconnected");
+                    }
+                    seat.disconnected = true;
+                    drop(seat);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 type Display = *mut c_void;
@@ -240,6 +318,24 @@ impl Screen {
         })
     }
 
+    fn watch_root(&self) -> io::Result<c_int> {
+        let fd = symbol!(
+            self.x,
+            c"XConnectionNumber",
+            unsafe extern "C" fn(Display) -> c_int
+        );
+        let select = symbol!(
+            self.x,
+            c"XSelectInput",
+            unsafe extern "C" fn(Display, Window, c_long) -> c_int
+        );
+        // StructureNotifyMask on the root reports framebuffer resizes.
+        unsafe {
+            select(self.d, self.root, 1 << 17);
+            Ok(fd(self.d))
+        }
+    }
+
     fn dimensions(&self) -> io::Result<(u32, u32)> {
         let geometry = symbol!(
             self.x,
@@ -291,6 +387,54 @@ pub(crate) fn screen_size() -> io::Result<(u32, u32)> {
     Screen::open()?.dimensions()
 }
 
+/// One display for a stream's lifetime. Dropping the future interrupts poll;
+/// the owning thread closes the display without blocking a Tokio worker.
+pub(crate) async fn screen_size_changed(initial: (u32, u32)) -> io::Result<(u32, u32)> {
+    struct Cancel(Arc<Wake>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.signal();
+        }
+    }
+    let wake = Arc::new(Wake::new()?);
+    let _cancel = Cancel(wake.clone());
+    tokio::task::spawn_blocking(move || {
+        let screen = Screen::open()?;
+        let fd = screen.watch_root()?;
+        let pending = symbol!(screen.x, c"XPending", unsafe extern "C" fn(Display) -> i32);
+        let next = symbol!(
+            screen.x,
+            c"XNextEvent",
+            unsafe extern "C" fn(Display, *mut c_long) -> i32
+        );
+        loop {
+            let current = screen.dimensions()?;
+            if current != initial {
+                return Ok(current);
+            }
+            let timeout = if unsafe { pending(screen.d) } == 0 {
+                -1
+            } else {
+                0
+            };
+            if wake.wait(fd, timeout)? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            for _ in 0..128 {
+                if unsafe { pending(screen.d) } == 0 {
+                    break;
+                }
+                let mut storage = [0 as c_long; 24];
+                unsafe {
+                    next(screen.d, storage.as_mut_ptr());
+                }
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 pub(crate) struct X11 {
     // Drop the display before unloading extensions with registered close hooks.
     screen: Screen,
@@ -330,6 +474,19 @@ unsafe impl Send for X11 {}
 
 impl X11 {
     pub(crate) fn open() -> io::Result<Self> {
+        let x = Self::connect()?;
+        let mut seat = Cleanup::lock();
+        if !seat.started {
+            thread::Builder::new()
+                .name("miocube-x11-release".into())
+                .spawn(Cleanup::run)?;
+            seat.started = true;
+        }
+        seat.ready()?;
+        Ok(x)
+    }
+
+    fn connect() -> io::Result<Self> {
         if session::session_kind() != SessionKind::X11 {
             return Err(io::Error::other(
                 probe().reason.unwrap_or_else(|| "需要 X11 会话".into()),
@@ -509,6 +666,8 @@ impl X11 {
     }
 
     pub(crate) fn place(&mut self, p: Point) -> io::Result<()> {
+        let seat = Cleanup::lock();
+        seat.ready()?;
         if unsafe { (self.warp)(self.screen.d, 0, self.screen.root, 0, 0, 0, 0, p.x, p.y) } == 0 {
             return Err(io::Error::other("X11 指针定位失败"));
         }
@@ -534,7 +693,7 @@ impl X11 {
         }
         self.grabbed = true;
         if let Err(e) = self.place(center) {
-            self.release_all();
+            let _ = self.release_all();
             return Err(e);
         }
         Ok(())
@@ -562,6 +721,63 @@ impl X11 {
     }
 
     pub(crate) fn inject(&mut self, input: Input) -> io::Result<()> {
+        let mut seat = Cleanup::lock();
+        seat.ready()?;
+        if let Input::Wheel { horizontal, delta } = input {
+            if delta == 0 {
+                return Ok(());
+            }
+            let code = match (horizontal, delta > 0) {
+                (false, true) => 4,
+                (false, false) => 5,
+                (true, false) => 6,
+                (true, true) => 7,
+            };
+            let result = (|| {
+                for _ in 0..(delta.unsigned_abs() / 120).clamp(1, 32) {
+                    self.wheel_button(code, true)?;
+                    if let Err(error) = self.wheel_button(code, false) {
+                        seat.failed(Release::Wheel(code));
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            })();
+            // The admission lock fences cleanup until all queued clicks (or
+            // the successful prefix on failure) reach this server barrier.
+            self.sync();
+            return result;
+        }
+        if let Err(error) = self.send(input) {
+            if self.owns_release(input) {
+                seat.failed(Release::Input(input));
+                record(&mut self.pressed, input);
+            }
+            return Err(error);
+        }
+        record(&mut self.pressed, input);
+        Ok(())
+    }
+
+    fn owns_release(&self, input: Input) -> bool {
+        match input {
+            Input::Key { key, down: false } => self.pressed.keys.contains(&key),
+            Input::Button {
+                button,
+                down: false,
+            } => self.pressed.buttons.contains(&button),
+            _ => false,
+        }
+    }
+
+    fn wheel_button(&self, code: c_uint, down: bool) -> io::Result<()> {
+        if unsafe { (self.button)(self.screen.d, code, down as i32, 0) } == 0 {
+            return Err(io::Error::other("X11 滚轮注入失败"));
+        }
+        Ok(())
+    }
+
+    fn send(&self, input: Input) -> io::Result<()> {
         let d = self.screen.d;
         let ok = match input {
             Input::Motion(p) => unsafe { (self.relative)(d, p.x, p.y, 0) },
@@ -579,38 +795,16 @@ impl X11 {
                     .0;
                 unsafe { (self.button)(d, code, down as i32, 0) }
             }
-            Input::Wheel { horizontal, delta } => {
-                if delta == 0 {
-                    return Ok(());
-                }
-                let code = match (horizontal, delta > 0) {
-                    (false, true) => 4,
-                    (false, false) => 5,
-                    (true, false) => 6,
-                    (true, true) => 7,
-                };
-                for _ in 0..(delta.unsigned_abs() / 120).clamp(1, 32) {
-                    if unsafe { (self.button)(d, code, 1, 0) } == 0
-                        || unsafe { (self.button)(d, code, 0, 0) } == 0
-                    {
-                        return Err(io::Error::other("X11 滚轮注入失败"));
-                    }
-                }
-                1
-            }
+            Input::Wheel { .. } => unreachable!("wheel clicks track their own release"),
         };
         if ok == 0 {
             return Err(io::Error::other("XTEST 输入注入失败"));
         }
-        record(&mut self.pressed, input);
         self.sync();
         Ok(())
     }
 
-    pub(crate) fn release_all(&mut self) {
-        for event in releases(&mut self.pressed) {
-            let _ = self.inject(event);
-        }
+    pub(crate) fn release_all(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.grabbed) {
             unsafe {
                 (self.ungrab_keyboard)(self.screen.d, 0);
@@ -618,12 +812,273 @@ impl X11 {
                 (self.sync)(self.screen.d, 1);
             }
         }
+        let mut seat = Cleanup::lock();
+        let mut held = std::mem::take(&mut self.pressed);
+        seat.transfer(&mut held, |up| self.send(up));
+        seat.ready()
     }
 }
 
 impl Drop for X11 {
     fn drop(&mut self) {
-        self.release_all();
+        let _ = self.release_all();
+    }
+}
+
+// Only this worker consumes events on its display. XSync(discard) during
+// a seat grab, or a cursor query on another thread, cannot steal a wake.
+#[repr(C)]
+struct XiMask {
+    device: c_int,
+    length: c_int,
+    mask: *mut u8,
+}
+
+#[repr(C)]
+struct Cookie {
+    kind: c_int,
+    serial: c_ulong,
+    synthetic: c_int,
+    display: Display,
+    extension: c_int,
+    event: c_int,
+    cookie: c_uint,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct RawMotion {
+    kind: c_int,
+    serial: c_ulong,
+    synthetic: c_int,
+    display: Display,
+    extension: c_int,
+    event: c_int,
+    time: c_ulong,
+    device: c_int,
+    source: c_int,
+    detail: c_int,
+    flags: c_int,
+    mask_len: c_int,
+    mask: *const u8,
+    values: *const f64,
+    raw: *const f64,
+}
+
+struct SeatEvents {
+    connection: X11,
+    fd: c_int,
+    opcode: c_int,
+    select: unsafe extern "C" fn(Display, Window, *mut XiMask, c_int) -> c_int,
+    get: unsafe extern "C" fn(Display, *mut Cookie) -> c_int,
+    free: unsafe extern "C" fn(Display, *mut Cookie),
+    raw: bool,
+}
+
+impl SeatEvents {
+    fn open() -> io::Result<Self> {
+        let connection = X11::connect()?;
+        let screen = &connection.screen;
+        let query = symbol!(
+            screen.x,
+            c"XQueryExtension",
+            unsafe extern "C" fn(
+                Display,
+                *const c_char,
+                *mut c_int,
+                *mut c_int,
+                *mut c_int,
+            ) -> c_int
+        );
+        let (mut opcode, mut first, mut error) = (0, 0, 0);
+        if unsafe {
+            query(
+                screen.d,
+                c"XInputExtension".as_ptr(),
+                &mut opcode,
+                &mut first,
+                &mut error,
+            )
+        } == 0
+        {
+            return Err(io::Error::other("XInput extension unavailable"));
+        }
+        let fd = screen.watch_root()?;
+        if let Some(randr) = &connection.randr {
+            let select = symbol!(
+                randr,
+                c"XRRSelectInput",
+                unsafe extern "C" fn(Display, Window, c_int)
+            );
+            unsafe {
+                select(screen.d, screen.root, 1 | 2 | 4);
+            }
+        }
+        connection.sync();
+        Ok(Self {
+            fd,
+            opcode,
+            select: symbol!(
+                connection._xi,
+                c"XISelectEvents",
+                unsafe extern "C" fn(Display, Window, *mut XiMask, c_int) -> c_int
+            ),
+            get: symbol!(
+                screen.x,
+                c"XGetEventData",
+                unsafe extern "C" fn(Display, *mut Cookie) -> c_int
+            ),
+            free: symbol!(
+                screen.x,
+                c"XFreeEventData",
+                unsafe extern "C" fn(Display, *mut Cookie)
+            ),
+            connection,
+            raw: false,
+        })
+    }
+
+    fn listen(&mut self, raw: bool) -> io::Result<()> {
+        if raw == self.raw {
+            return Ok(());
+        }
+        // XIAllMasterDevices, XI_RawMotion (bit 17).
+        let mut bits = [0, 0, if raw { 2 } else { 0 }];
+        let mut mask = XiMask {
+            device: 1,
+            length: 3,
+            mask: bits.as_mut_ptr(),
+        };
+        let screen = &self.connection.screen;
+        if unsafe { (self.select)(screen.d, screen.root, &mut mask, 1) } != 0 {
+            return Err(io::Error::other("XInput motion subscription failed"));
+        }
+        self.connection.sync();
+        self.raw = raw;
+        Ok(())
+    }
+
+    fn drain(&self) -> (Option<Point>, bool) {
+        let x = &self.connection;
+        let mut motion = None;
+        let mut changed = false;
+        for _ in 0..128 {
+            if unsafe { (x.pending)(x.screen.d) } == 0 {
+                break;
+            }
+            let mut storage = [0 as c_long; 24];
+            unsafe {
+                (x.next)(x.screen.d, storage.as_mut_ptr());
+            }
+            // SAFETY: XEvent is 24 longs; only a matching GenericEvent
+            // cookie with a successful get can be interpreted as XIRawEvent.
+            unsafe {
+                let kind = *storage.as_ptr().cast::<c_int>();
+                if kind != 35 {
+                    changed |= kind == 22 || kind >= 64;
+                    continue;
+                }
+                let cookie = &mut *storage.as_mut_ptr().cast::<Cookie>();
+                if cookie.extension != self.opcode
+                    || cookie.event != 17
+                    || cookie.synthetic != 0
+                    || (self.get)(x.screen.d, cookie) == 0
+                {
+                    continue;
+                }
+                if self.raw && !cookie.data.is_null() {
+                    let event = &*cookie.data.cast::<RawMotion>();
+                    if event.mask_len > 0 && !event.mask.is_null() && !event.raw.is_null() {
+                        let axes = *event.mask;
+                        let mut delta = Point::default();
+                        if axes & 1 != 0 {
+                            delta.x = direction(*event.raw);
+                        }
+                        if axes & 2 != 0 {
+                            delta.y = direction(*event.raw.add(usize::from(axes & 1)));
+                        }
+                        if delta != Point::default() {
+                            motion = Some(delta);
+                        }
+                    }
+                }
+                (self.free)(x.screen.d, cookie);
+            }
+        }
+        (motion, changed)
+    }
+
+    fn wait(&self, wake: &Wake, enabled: bool, grabbed: bool) -> io::Result<()> {
+        if enabled && unsafe { (self.connection.pending)(self.connection.screen.d) } > 0 {
+            return Ok(());
+        }
+        wake.wait(
+            if enabled { self.fd } else { -1 },
+            if grabbed { 5 } else { -1 },
+        )?;
+        Ok(())
+    }
+}
+
+impl Wake {
+    fn wait(&self, display_fd: c_int, timeout: c_int) -> io::Result<bool> {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: display_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if fds
+            .iter()
+            .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            let mut value = 0u64;
+            unsafe {
+                libc::read(fds[0].fd, (&mut value as *mut u64).cast(), 8);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn direction(value: f64) -> i32 {
+    i32::from(value > 0.0) - i32::from(value < 0.0)
+}
+
+struct Wake(OwnedFd);
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn signal(&self) {
+        let one = 1u64;
+        while unsafe { libc::write(self.0.as_raw_fd(), (&one as *const u64).cast(), 8) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
     }
 }
 
@@ -631,10 +1086,16 @@ impl Drop for X11 {
 struct EdgeTracker(Option<Point>);
 
 impl EdgeTracker {
-    fn sample(&mut self, monitors: &[Rect], at: Point) -> Option<Point> {
+    fn sample(&mut self, monitors: &[Rect], at: Point, raw: Point) -> Option<Point> {
         let previous = self.0.replace(at)?;
         let movement = at.relative_to(previous);
-        let step = Point::new(movement.x.signum(), movement.y.signum());
+        // Only a fresh raw report can push through a pinned boundary. Never
+        // extrapolate motion from an unchanged cursor on a timer or wake.
+        let step = if previous == at {
+            raw
+        } else {
+            Point::new(movement.x.signum(), movement.y.signum())
+        };
         let (edge, _, _) = leaving_edge(monitors, at, step)?;
         Some(edge.outward(1))
     }
@@ -651,6 +1112,7 @@ struct Route {
 
 struct Seat {
     x: X11,
+    stopping: bool,
     enabled: bool,
     route: Option<Route>,
     edge: EdgeTracker,
@@ -668,11 +1130,19 @@ impl Seat {
                 let _ = self.x.place(point);
             }
         }
-        self.x.release_all();
+        let _ = self.x.release_all();
         self.edge = EdgeTracker::default();
     }
 
-    fn sample(&mut self, queue: &CaptureQueue) -> io::Result<()> {
+    fn sample(
+        &mut self,
+        queue: &CaptureQueue,
+        raw: Option<Point>,
+        changed: bool,
+    ) -> io::Result<()> {
+        if Cleanup::lock().disconnected {
+            return Err(io::Error::other("X11 显示服务不可用"));
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -680,7 +1150,7 @@ impl Seat {
             self.release(None);
             return Ok(());
         }
-        if self.checked.elapsed() >= Duration::from_secs(1) {
+        if changed || (self.x.grabbed && self.checked.elapsed() >= Duration::from_secs(1)) {
             let monitors = self.x.monitors()?;
             self.checked = Instant::now();
             if self.monitors != monitors {
@@ -690,8 +1160,9 @@ impl Seat {
             }
         }
         let Some(route) = &mut self.route else {
+            let Some(raw) = raw else { return Ok(()) };
             let (cursor, mask) = self.x.pointer()?;
-            if let Some(delta) = self.edge.sample(&self.monitors, cursor) {
+            if let Some(delta) = self.edge.sample(&self.monitors, cursor, raw) {
                 queue.push(Capture::Motion {
                     cursor,
                     delta,
@@ -746,7 +1217,7 @@ impl Seat {
     }
 }
 
-pub(crate) struct LinuxInput(Arc<Mutex<Seat>>);
+pub(crate) struct LinuxInput(Arc<Mutex<Seat>>, Arc<Wake>);
 
 impl LinuxInput {
     pub(crate) fn start(queue: Arc<CaptureQueue>) -> io::Result<Self> {
@@ -754,6 +1225,7 @@ impl LinuxInput {
         let monitors = x.monitors()?;
         let seat = Arc::new(Mutex::new(Seat {
             x,
+            stopping: false,
             monitors,
             enabled: false,
             route: None,
@@ -761,22 +1233,49 @@ impl LinuxInput {
             checked: Instant::now(),
         }));
         let weak = Arc::downgrade(&seat);
+        let wake = Arc::new(Wake::new()?);
+        let signal = wake.clone();
+        let mut events = SeatEvents::open()?;
         thread::Builder::new()
             .name("miocube-x11-input".into())
             .spawn(move || {
                 while let Some(shared) = weak.upgrade() {
-                    let enabled = {
+                    let (enabled, grabbed) = {
                         let mut seat = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        if seat.sample(&queue).is_err() {
+                        if seat.stopping {
+                            return;
+                        }
+                        let local = seat.enabled && seat.route.is_none();
+                        let resuming = local && !events.raw;
+                        if events.listen(local).is_err() {
+                            seat.stopping = true;
+                            seat.release(Some(End::Disconnected));
+                            return;
+                        }
+                        let (raw, changed) = events.drain();
+                        if resuming {
+                            seat.edge.0 = seat.x.pointer().ok().map(|p| p.0);
+                        }
+                        if seat.sample(&queue, raw, changed || resuming).is_err() {
                             seat.release(Some(End::Disconnected));
                         }
-                        seat.enabled
+                        if local != (seat.enabled && seat.route.is_none()) {
+                            continue;
+                        }
+                        (seat.enabled, seat.x.grabbed)
                     };
                     drop(shared);
-                    thread::sleep(Duration::from_millis(if enabled { 5 } else { 100 }));
+                    if events.wait(&signal, enabled, grabbed).is_err() {
+                        if let Some(shared) = weak.upgrade() {
+                            let mut seat = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            seat.stopping = true;
+                            seat.release(Some(End::Disconnected));
+                        }
+                        return;
+                    }
                 }
             })?;
-        Ok(Self(seat))
+        Ok(Self(seat, wake))
     }
 
     fn seat(&self) -> MutexGuard<'_, Seat> {
@@ -787,12 +1286,15 @@ impl LinuxInput {
 impl Drop for LinuxInput {
     fn drop(&mut self) {
         self.capture(false);
+        self.seat().stopping = true;
+        self.1.signal();
     }
 }
 
 impl DesktopHost for LinuxInput {
     fn interactive(&self) -> bool {
-        self.seat().x.pointer().is_ok()
+        let seat = self.seat();
+        !seat.stopping && seat.x.pointer().is_ok()
     }
     fn monitors(&self) -> io::Result<Vec<Rect>> {
         self.seat().x.monitors()
@@ -807,6 +1309,7 @@ impl DesktopHost for LinuxInput {
     fn capture(&self, enabled: bool) {
         let mut seat = self.seat();
         seat.enabled = enabled;
+        self.1.signal();
         if !enabled {
             seat.release(Some(End::Disabled));
         }
@@ -814,7 +1317,13 @@ impl DesktopHost for LinuxInput {
 
     fn route(&self, generation: u64, stop: FocusStop, dragging: bool) -> bool {
         let mut seat = self.seat();
-        if dragging || !seat.enabled || seat.route.is_some() || stop.is_cancelled() {
+        if dragging
+            || seat.stopping
+            || Cleanup::lock().ready().is_err()
+            || !seat.enabled
+            || seat.route.is_some()
+            || stop.is_cancelled()
+        {
             return false;
         }
         let Ok((at, mask)) = seat.x.pointer() else {
@@ -827,6 +1336,7 @@ impl DesktopHost for LinuxInput {
         if mask & 0x1f00 != 0 || seat.x.grab(center).is_err() {
             return false;
         }
+        self.1.signal();
         seat.route = Some(Route {
             generation,
             stop,
@@ -850,9 +1360,15 @@ impl DesktopHost for LinuxInput {
 
     fn receive_route(&self, generation: u64, stop: FocusStop) -> bool {
         let mut seat = self.seat();
-        if !seat.enabled || seat.route.is_some() || stop.is_cancelled() {
+        if seat.stopping
+            || Cleanup::lock().ready().is_err()
+            || !seat.enabled
+            || seat.route.is_some()
+            || stop.is_cancelled()
+        {
             return false;
         }
+        self.1.signal();
         seat.route = Some(Route {
             generation,
             stop,
@@ -871,6 +1387,7 @@ impl DesktopHost for LinuxInput {
             .is_some_and(|r| r.generation == generation)
         {
             seat.release(None);
+            self.1.signal();
         }
     }
 
@@ -897,9 +1414,33 @@ impl DesktopHost for LinuxInput {
         seat.x.inject(event)
     }
 
+    fn inject_motion(&self, delta: Point) -> io::Result<Option<Point>> {
+        let seat = self.seat();
+        let cleanup = Cleanup::lock();
+        cleanup.ready()?;
+        if !seat
+            .route
+            .as_ref()
+            .is_some_and(|r| r.center.is_none() && !r.stop.is_cancelled())
+        {
+            return Err(io::Error::other("键鼠控制已结束"));
+        }
+        let x = &seat.x;
+        if unsafe { (x.relative)(x.screen.d, delta.x, delta.y, 0) } == 0 {
+            return Err(io::Error::other("XTEST 输入注入失败"));
+        }
+        // XQueryPointer is a round trip on the same connection, so it
+        // confirms the relative request without an intervening XSync.
+        x.pointer().map(|(at, _)| Some(at))
+    }
+
     fn release(&self, event: Input) {
         let mut seat = self.seat();
-        if seat.route.as_ref().is_some_and(|r| r.center.is_none()) {
+        if seat.route.as_ref().is_some_and(|r| r.center.is_none())
+            && (seat.x.owns_release(event) || matches!(event, Input::Key { down: true, .. }))
+        {
+            // Successful or queued ups are no longer in pressed. A fenced
+            // release still held here transfers in resume_local.
             let _ = seat.x.inject(event);
         }
     }
@@ -908,6 +1449,16 @@ impl DesktopHost for LinuxInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enable_and_stop_wakes_survive_parking_and_coalesce() -> io::Result<()> {
+        let wake = Wake::new()?;
+        wake.signal();
+        wake.signal();
+        assert!(wake.wait(-1, 0)?);
+        assert!(!wake.wait(-1, 0)?);
+        Ok(())
+    }
 
     #[test]
     fn physical_keys_round_trip() {
@@ -931,27 +1482,65 @@ mod tests {
         let monitors = [Rect::new(0, 0, 100, 100), Rect::new(100, 0, 200, 100)];
         let mut edge = EdgeTracker::default();
         for x in [98, 99, 100, 198] {
-            assert_eq!(edge.sample(&monitors, Point::new(x, 50)), None);
+            assert_eq!(
+                edge.sample(&monitors, Point::new(x, 50), Point::default()),
+                None
+            );
         }
         assert_eq!(
-            edge.sample(&monitors, Point::new(199, 50)),
+            edge.sample(&monitors, Point::new(199, 50), Point::default()),
             Some(Point::new(1, 0))
         );
-        assert_eq!(edge.sample(&monitors, Point::new(199, 50)), None);
-        assert_eq!(edge.sample(&monitors, Point::new(198, 50)), None);
+        let pinned = Point::new(199, 50);
+        assert_eq!(edge.sample(&monitors, pinned, Point::default()), None);
+        assert_eq!(edge.sample(&monitors, pinned, Point::new(-1, 0)), None);
+        let push = Point::new(1, 0);
+        assert_eq!(edge.sample(&monitors, pinned, push), Some(push));
+        assert_eq!(edge.sample(&monitors, Point::new(198, 50), push), None);
     }
 
     #[test]
-    fn revoke_only_lifts_outstanding_presses_once() {
+    fn failed_xtest_ups_fence_all_owners_until_the_suffix_drains() {
+        let mut seat = Cleanup::default();
         let mut held = HeldInput::default();
-        for (kind, code) in [(2, 38), (2, 37), (3, 38), (4, 1)] {
+        for (kind, code) in [(2, 38), (2, 37), (2, 37), (3, 38), (4, 1)] {
             record(&mut held, discrete(kind, code).unwrap());
         }
+        let button = discrete(5, 1).unwrap();
+        let ctrl = discrete(3, 37).unwrap();
+        let mut attempts = Vec::new();
+        seat.transfer(&mut held, |up| {
+            attempts.push(Release::Input(up));
+            Err(io::Error::other("XTEST button up"))
+        });
+        assert_eq!(attempts, [Release::Input(button)]);
+        drop(held);
+        assert!(seat.ready().is_err());
+        seat.failed(Release::Wheel(4));
+        assert!(!seat.pending.flush_in_order(|up| {
+            attempts.push(up);
+            if up == Release::Input(ctrl) {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(seat.ready().is_err());
+        assert!(seat.pending.flush_in_order(|up| {
+            attempts.push(up);
+            Ok::<_, ()>(())
+        }));
         assert_eq!(
-            releases(&mut held).collect::<Vec<_>>(),
-            [discrete(5, 1).unwrap(), discrete(3, 37).unwrap()]
+            attempts,
+            [
+                Release::Input(button),
+                Release::Input(button),
+                Release::Input(ctrl),
+                Release::Input(ctrl),
+                Release::Wheel(4)
+            ]
         );
-        assert_eq!(releases(&mut held).count(), 0);
+        seat.ready().unwrap();
     }
 
     #[test]

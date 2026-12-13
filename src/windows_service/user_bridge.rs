@@ -82,7 +82,7 @@ use crate::{
         ViewerVideo, cursor_sync::CursorUpdate,
     },
     desktop_stream_wire::{
-        AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings,
+        AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings, ViewerPresentation,
     },
     file_transfer::{FileError, FileFuture, FileSource, FileState},
     invitation_pairing::PairingInfo,
@@ -95,7 +95,7 @@ use crate::{
     native_clipboard::ClipboardCapabilityProbe,
     native_pairing::{NativePairing, PairingProfile, PairingReceipt},
     path_selection::MemberPathKind,
-    service_policy::{GuestInvitation, RuleStatus, Service, ServiceAccess},
+    service_policy::{GuestInvitation, Service, ServiceAccess},
     system_clipboard::ClipboardHost,
 };
 #[cfg(windows)]
@@ -522,7 +522,61 @@ struct ServiceNodeState {
 
 type InitialAdmission = oneshot::Receiver<Result<(), String>>;
 
+// Cache only idle projections, scoped to this node lifetime. Transport
+// diagnostics change independently of task revisions during active sends.
+struct IdleFileRows {
+    runtime: Weak<NativeClientRuntime>,
+    revision: (u64, u64),
+    shares: Vec<FileShareStatusDto>,
+    tasks: Vec<FileTaskStatusDto>,
+}
+
+#[derive(Default)]
+struct FileRowsCache(Mutex<Option<Arc<IdleFileRows>>>);
+
+impl FileRowsCache {
+    fn project(
+        &self,
+        runtime: &Arc<NativeClientRuntime>,
+    ) -> (Vec<FileShareStatusDto>, Vec<FileTaskStatusDto>) {
+        let files = &runtime.files;
+        let revision = files.share_revision();
+        let cached = self.0.lock().unwrap().clone();
+        if let Some(rows) = cached
+            && rows.revision == revision
+            && rows.runtime.ptr_eq(&Arc::downgrade(runtime))
+        {
+            return (rows.shares.clone(), rows.tasks.clone());
+        }
+        let shares: Vec<_> = files
+            .share_status()
+            .iter()
+            .map(FileShareStatusDto::from)
+            .collect();
+        let tasks: Vec<_> = files
+            .tasks
+            .status()
+            .iter()
+            .map(FileTaskStatusDto::from)
+            .collect();
+        let idle = tasks
+            .iter()
+            .all(|task| !task.state.active() && task.transport.is_none());
+        let next = (idle && files.share_revision() == revision).then(|| {
+            Arc::new(IdleFileRows {
+                runtime: Arc::downgrade(runtime),
+                revision,
+                shares: shares.clone(),
+                tasks: tasks.clone(),
+            })
+        });
+        *self.0.lock().unwrap() = next;
+        (shares, tasks)
+    }
+}
+
 struct ServiceNodeWork {
+    file_rows: Arc<FileRowsCache>,
     cancel: CancellationToken,
     _cancel_on_drop: tokio_util::sync::DropGuard,
     task: tokio::task::JoinHandle<()>,
@@ -574,6 +628,7 @@ impl ServiceNodeWork {
         });
         (
             Self {
+                file_rows: Arc::default(),
                 _cancel_on_drop: cancel.clone().drop_guard(),
                 cancel,
                 task,
@@ -777,7 +832,7 @@ struct ApprovedCompanionShare {
 impl Drop for ApprovedCompanionShare {
     fn drop(&mut self) {
         self.hub
-            .release_share_entry(self.share_id.clone(), self.entry);
+            .release_share_entry(std::mem::take(&mut self.share_id), self.entry);
     }
 }
 
@@ -1689,7 +1744,15 @@ impl ServiceNodeHost {
         &self,
         mut runtime: ServiceRuntimeSnapshot,
     ) -> Result<ServiceUiSnapshot, ClientError> {
-        let (client, pairing_active, pairing_code, last_error, opening_existing, suspended) = {
+        let (
+            client,
+            file_rows,
+            pairing_active,
+            pairing_code,
+            last_error,
+            opening_existing,
+            suspended,
+        ) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let client = self.active_client();
             let starting = guard.opening_existing || (client.is_none() && guard.onboarding_busy);
@@ -1704,6 +1767,11 @@ impl ServiceNodeHost {
             };
             (
                 client,
+                guard
+                    .node_work
+                    .as_ref()
+                    .map(|work| work.file_rows.clone())
+                    .unwrap_or_default(),
                 guard.pairing.is_some(),
                 code,
                 last_error,
@@ -1753,7 +1821,37 @@ impl ServiceNodeHost {
             .map(join_request_dto)
             .collect();
 
-        let service_status = client.service_status().await;
+        let local_rule = |policy: &crate::service_policy::RuleStatus| {
+            view.members
+                .iter()
+                .any(|peer| peer.current && peer.id == policy.provider)
+        };
+        let clipboard = {
+            let policy = client
+                .service_rule_status(Service::Clipboard)
+                .await
+                .ok()
+                .filter(local_rule);
+            let mut status = client.runtime().clipboard.status_with_capability().await;
+            if !self.collab_hub.clipboard_ready() {
+                status.enabled = false;
+                status.capability = companion_capability(false);
+            }
+            let peers = view
+                .members
+                .iter()
+                .filter(|peer| {
+                    !peer.current
+                        && policy
+                            .as_ref()
+                            .is_some_and(|p| p.rule.allows_member(peer.id))
+                })
+                .map(|peer| miocube_types::VerifyingKeyId::from_bytes(*peer.id.as_bytes()));
+            Some(ServiceClipboardSnapshot::new(
+                super::user_protocol::clipboard_status_dto(status),
+                peers,
+            ))
+        };
         let files = if ready {
             let targets = client
                 .file_targets()
@@ -1763,10 +1861,11 @@ impl ServiceNodeHost {
                 .map(|id| id.to_string())
                 .collect();
             let receiving = client.files_enabled();
-            let allowed_peers = service_status
-                .as_ref()
+            let allowed_peers = client
+                .service_rule_status(Service::Files)
+                .await
                 .ok()
-                .and_then(|status| local_service_policy(status, Service::Files).ok())
+                .filter(local_rule)
                 .map(|policy| {
                     view.members
                         .iter()
@@ -1775,16 +1874,7 @@ impl ServiceNodeHost {
                         .collect()
                 })
                 .unwrap_or_default();
-            let shares = client
-                .file_shares()
-                .iter()
-                .map(FileShareStatusDto::from)
-                .collect();
-            let tasks = client
-                .file_tasks()
-                .iter()
-                .map(FileTaskStatusDto::from)
-                .collect();
+            let (shares, tasks) = file_rows.project(&client.runtime());
             let receive_folder = Some(
                 self.file_data
                     .receive_folder()
@@ -1825,28 +1915,6 @@ impl ServiceNodeHost {
             &client.desktop_stream_status(),
             self.agent_hub.host_mute_enabled(),
         ));
-        let clipboard = match (service_status, client.clipboard_status().await) {
-            (Ok(mut service_status), Ok(mut clipboard_status)) => {
-                if !self.collab_hub.clipboard_ready() {
-                    clipboard_status["enabled"] = false.into();
-                    clipboard_status["capability"] = serde_json::json!(companion_capability(false));
-                    if let Some(services) = service_status["services"].as_array_mut() {
-                        for entry in services
-                            .iter_mut()
-                            .filter(|entry| entry["service"] == "clipboard")
-                        {
-                            entry["capable"] = false.into();
-                            entry["enabled"] = false.into();
-                        }
-                    }
-                }
-                Some(ServiceClipboardSnapshot {
-                    service_status,
-                    clipboard_status,
-                })
-            }
-            _ => None,
-        };
 
         if ready {
             runtime.features = Some(
@@ -1900,6 +1968,7 @@ impl ServiceNodeHost {
         let (host, snapshots) = ServiceClipboardHost::new(
             self.collab_hub.clone(),
             render_tx,
+            // Only attachment/eligibility changes signal refresh; renders use render_tx.
             wake.clone(),
             runtime.clipboard.render_outcome_callback(),
         );
@@ -2009,9 +2078,17 @@ impl ServiceNodeHost {
         if !client.file_targets().await?.contains(&endpoint) {
             return Err("该设备当前不可接收文件。".into());
         }
+        if owner.is_cancelled() {
+            return Err(IpcError::NoInteractiveCompanion.into());
+        }
         let approvals = self.approve_companion_share(peer, paths, owner).await?;
         let mut files = Vec::with_capacity(approvals.len());
         for approval in approvals {
+            // Every index already has an owner. Early return drops the tail
+            // into Conn #4's bounded return queue, including undescribed roots.
+            if owner.is_cancelled() {
+                return Err(IpcError::NoInteractiveCompanion.into());
+            }
             files.push(CompanionShareSource::describe(approval).await?);
         }
         for (index, (descriptor, source)) in files.into_iter().enumerate() {
@@ -2498,6 +2575,69 @@ impl ServiceNodeHost {
 }
 
 #[cfg(windows)]
+enum ReceiveTarget<'a> {
+    Sink(Box<dyn AsyncWrite + Unpin + Send>),
+    Path(&'a Path),
+}
+
+#[cfg(windows)]
+impl ServiceNodeHost {
+    async fn stage_cli_receipt(
+        &self,
+        task_id: &str,
+        receipt: &miocube_types::files::FileReceipt,
+        dest: ReceiveTarget<'_>,
+        cancel: CancellationToken,
+    ) -> Result<(), local_api::LocalApiError> {
+        self.require_file_data().map_err(|_| {
+            local_api::error(
+                ApiCode::NoInteractiveCompanion,
+                ERR_NO_INTERACTIVE_COMPANION,
+            )
+        })?;
+        let client = self
+            .active_client()
+            .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
+        let saved = client
+            .runtime()
+            .files
+            .saved_cli_file(task_id, receipt)
+            .ok_or_else(|| {
+                local_api::error(
+                    ApiCode::Conflict,
+                    "the file receipt does not match a completed receive task",
+                )
+            })?;
+        match dest {
+            ReceiveTarget::Sink(writer) => {
+                self.file_data
+                    .stage_saved_into(receipt, &saved, writer, cancel)
+                    .await
+            }
+            ReceiveTarget::Path(path) => {
+                self.file_data
+                    .stage_saved_file(receipt, &saved, path, cancel)
+                    .await
+            }
+        }
+        .map_err(|error| match error {
+            IpcError::NoInteractiveCompanion => local_api::error(
+                ApiCode::NoInteractiveCompanion,
+                ERR_NO_INTERACTIVE_COMPANION,
+            ),
+            IpcError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
+                local_api::error(ApiCode::Cancelled, "file staging was cancelled")
+            }
+            IpcError::Io(error) if error.kind() == io::ErrorKind::InvalidData => local_api::error(
+                ApiCode::Conflict,
+                "the saved file no longer matches its receipt",
+            ),
+            _ => local_api::error(ApiCode::Internal, "could not stage the saved file"),
+        })
+    }
+}
+
+#[cfg(windows)]
 impl LocalApiHostHooks for ServiceNodeHost {
     fn node(&self) -> LocalApiHostNode {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2550,24 +2690,20 @@ impl LocalApiHostHooks for ServiceNodeHost {
         })
     }
 
-    fn send_cli_staged_file<'a>(
+    fn stage_cli_receive_into<'a>(
         &'a self,
-        target: miocube_types::NodeId,
-        relative_name: &'a str,
-        staged_path: &'a Path,
-    ) -> Option<Pin<Box<dyn Future<Output = Result<String, local_api::LocalApiError>> + Send + 'a>>>
+        task_id: &'a str,
+        receipt: &'a miocube_types::files::FileReceipt,
+        dest: Box<dyn AsyncWrite + Unpin + Send>,
+        cancel: CancellationToken,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), local_api::LocalApiError>> + Send + 'a>>>
     {
-        Some(Box::pin(async move {
-            let client = self
-                .active_client()
-                .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
-            let peer = crate::protocol_types::endpoint_id(target)
-                .map_err(|_| local_api::error(ApiCode::InvalidArgument, "invalid peer endpoint"))?;
-            client
-                .send_staged_local_file(iroh::EndpointAddr::new(peer), relative_name, staged_path)
-                .await
-                .map_err(local_api::failed("could not start the peer file transfer"))
-        }))
+        Some(Box::pin(self.stage_cli_receipt(
+            task_id,
+            receipt,
+            ReceiveTarget::Sink(dest),
+            cancel,
+        )))
     }
 
     fn stage_cli_receive_file<'a>(
@@ -2578,46 +2714,12 @@ impl LocalApiHostHooks for ServiceNodeHost {
         cancel: CancellationToken,
     ) -> Option<Pin<Box<dyn Future<Output = Result<(), local_api::LocalApiError>> + Send + 'a>>>
     {
-        Some(Box::pin(async move {
-            self.require_file_data().map_err(|_| {
-                local_api::error(
-                    ApiCode::NoInteractiveCompanion,
-                    ERR_NO_INTERACTIVE_COMPANION,
-                )
-            })?;
-            let client = self
-                .active_client()
-                .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
-            let saved = client
-                .runtime()
-                .files
-                .saved_cli_file(task_id, receipt)
-                .ok_or_else(|| {
-                    local_api::error(
-                        ApiCode::Conflict,
-                        "the file receipt does not match a completed receive task",
-                    )
-                })?;
-            self.file_data
-                .stage_saved_file(receipt, &saved, dest, cancel)
-                .await
-                .map_err(|error| match error {
-                    IpcError::NoInteractiveCompanion => local_api::error(
-                        ApiCode::NoInteractiveCompanion,
-                        ERR_NO_INTERACTIVE_COMPANION,
-                    ),
-                    IpcError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        local_api::error(ApiCode::Cancelled, "file staging was cancelled")
-                    }
-                    IpcError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        local_api::error(
-                            ApiCode::Conflict,
-                            "the saved file no longer matches its receipt",
-                        )
-                    }
-                    _ => local_api::error(ApiCode::Internal, "could not stage the saved file"),
-                })
-        }))
+        Some(Box::pin(self.stage_cli_receipt(
+            task_id,
+            receipt,
+            ReceiveTarget::Path(dest),
+            cancel,
+        )))
     }
 
     fn files<'a>(&'a self, operation: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a> {
@@ -2704,26 +2806,6 @@ async fn service_access(client: &NativeClient) -> Result<Arc<ServiceAccess>, Cli
 
 fn service_scope(service: Service) -> Result<String, serde_json::Error> {
     serde_json::from_value(serde_json::to_value(service)?)
-}
-
-fn local_service_policy(
-    status: &serde_json::Value,
-    service: Service,
-) -> Result<RuleStatus, ClientError> {
-    let scope = service_scope(service)?;
-    let entry = status["services"]
-        .as_array()
-        .and_then(|services| {
-            services
-                .iter()
-                .find(|entry| entry["service"] == scope.as_str())
-        })
-        .ok_or(match service {
-            Service::Files => "找不到本机的文件权限",
-            Service::Clipboard => "找不到本机的剪贴板权限",
-            _ => "找不到本机的服务权限",
-        })?;
-    Ok(serde_json::from_value(entry["policy"].clone())?)
 }
 
 fn rpc_result<T>(result: Result<T, ClientError>) -> UserControlResponse {
@@ -2824,6 +2906,7 @@ impl UserControlBackend for ServiceNodeHost {
                     message: "viewer input requires a companion connection".into(),
                 },
                 request @ (UserControlRequest::VirtualNetworkStatus
+                | UserControlRequest::SubnetConflicts { .. }
                 | UserControlRequest::VirtualNetworkAcl { .. }
                 | UserControlRequest::SetVirtualNetworkEnabled { .. }
                 | UserControlRequest::AcceptSubnetRoute { .. }
@@ -5041,7 +5124,8 @@ impl UserBridgeHub {
             RequestKeyframe(u64, KeyframeReason),
             Input(u64, ViewerEvent),
         }
-        let (up_tx, mut up_rx) = mpsc::channel::<UpstreamViewerCmd>(64);
+        let (up_tx, mut up_rx) = mpsc::channel::<QueuedCommand<UpstreamViewerCmd>>(64);
+        let mut tail = PointerTail(None);
         let (up_keyframe_tx, mut up_keyframe_rx) = watch::channel(None::<(u64, KeyframeReason)>);
         let upstream_cancel = conn_cancel.clone();
         let upstream_egress = egress.clone();
@@ -5082,7 +5166,7 @@ impl UserBridgeHub {
                     }
                     cmd = up_rx.recv() => {
                         let Some(cmd) = cmd else { break None };
-                        match cmd {
+                        match cmd.take() {
                             UpstreamViewerCmd::UpdateSettings(settings) => {
                                 let res = tokio::select! {
                                     biased;
@@ -5193,6 +5277,7 @@ impl UserBridgeHub {
         }));
 
         let mut graceful_close = false;
+        let mut video_paused = false;
         let close_reason = loop {
             tokio::select! {
                 biased;
@@ -5243,7 +5328,11 @@ impl UserBridgeHub {
                 frame = reader.read_raw_frame(&mut read_half) => {
                     match frame {
                         Ok((FrameKind::ControlJson, payload)) => {
-                            let ViewerCommandEnvelope { geometry_generation, request: msg } = match serde_json::from_slice(&payload) {
+                            let ViewerCommandEnvelope {
+                                geometry_generation,
+                                request: mut msg,
+                                video_paused: visibility,
+                            } = match serde_json::from_slice(&payload) {
                                 Ok(msg) => msg,
                                 Err(err) => break Some(format!("invalid viewer control frame: {err}")),
                             };
@@ -5256,18 +5345,45 @@ impl UserBridgeHub {
                             ).is_err() {
                                 break Some("console session no longer active".to_owned());
                             }
+                            if let Some(paused) = visibility {
+                                tail.0 = None;
+                                match (paused, &mut msg) {
+                                    (true, UserViewerClientMessage::Input { event: ViewerEvent::ReleaseInput }) => {
+                                        egress.set_video_paused(true);
+                                    }
+                                    (false, UserViewerClientMessage::RequestKeyframe { media_epoch, reason: KeyframeReason::Explicit }) => {
+                                        if !egress.set_video_paused(false) {
+                                            continue;
+                                        }
+                                        *media_epoch = egress.current_media_epoch();
+                                    }
+                                    _ => break Some("invalid viewer visibility command".into()),
+                                }
+                                video_paused = paused;
+                            }
+                            if !matches!(msg, UserViewerClientMessage::Input { event: ViewerEvent::Pointer { .. } }) {
+                                tail.0 = None;
+                            }
+                            if video_paused {
+                                match &msg {
+                                    UserViewerClientMessage::RequestKeyframe { .. } => continue,
+                                    UserViewerClientMessage::Input { event }
+                                        if !matches!(event, ViewerEvent::ReleaseInput | ViewerEvent::KeepAlive) => continue,
+                                    _ => {}
+                                }
+                            }
                             match msg {
                                 UserViewerClientMessage::Close => {
                                     graceful_close = true;
                                     break None;
                                 }
                                 UserViewerClientMessage::UpdateSettings { settings } => {
-                                    if up_tx.try_send(UpstreamViewerCmd::UpdateSettings(settings)).is_err() {
+                                    if up_tx.try_send(QueuedCommand::Ordered(UpstreamViewerCmd::UpdateSettings(settings))).is_err() {
                                         break Some("upstream viewer control queue full".to_owned());
                                     }
                                 }
                                 UserViewerClientMessage::SetAudioEnabled { enabled } => {
-                                    if up_tx.try_send(UpstreamViewerCmd::SetAudioEnabled(enabled)).is_err() {
+                                    if up_tx.try_send(QueuedCommand::Ordered(UpstreamViewerCmd::SetAudioEnabled(enabled))).is_err() {
                                         break Some("upstream viewer control queue full".to_owned());
                                     }
                                 }
@@ -5276,10 +5392,10 @@ impl UserBridgeHub {
                                     reason,
                                 } => {
                                     if let Err(mpsc::error::TrySendError::Full(_)) =
-                                        up_tx.try_send(UpstreamViewerCmd::RequestKeyframe(
+                                        up_tx.try_send(QueuedCommand::Ordered(UpstreamViewerCmd::RequestKeyframe(
                                             media_epoch,
                                             reason,
-                                        ))
+                                        )))
                                     {
                                         // Preserve FIFO causal order with UpdateSettings/SetAudioEnabled/Input
                                         // when `up_tx` has room, and fall back to the coalesced watch slot
@@ -5291,13 +5407,14 @@ impl UserBridgeHub {
                                     if payload.len() > miocube_core::desktop_stream_wire::VIEWER_CONTROL_BYTES {
                                         break Some("oversized viewer input".into());
                                     }
-                                    let snapshot=event.is_snapshot();
-                                    if up_tx.try_send(UpstreamViewerCmd::Input(geometry_generation, event)).is_err() {
-                                        // Drop only coalescible pointer moves under upstream pressure;
-                                        // never silently lose key/button state transitions.
-                                        if !snapshot {
-                                            break Some("upstream viewer input queue full".to_owned());
-                                        }
+                                    let pointer = matches!(event, ViewerEvent::Pointer { .. })
+                                        .then_some(geometry_generation);
+                                    let cmd = UpstreamViewerCmd::Input(geometry_generation, event);
+                                    if let Some(queued) = tail.queue(pointer, cmd)
+                                        && up_tx.try_send(queued).is_err()
+                                    {
+                                        // Never inject a button with a silently lost position.
+                                        break Some("upstream viewer input queue full".to_owned());
                                     }
                                 }
                                 UserViewerClientMessage::Open { .. } => {
@@ -5384,6 +5501,8 @@ impl UserBridgeHub {
 // =============================================================================
 
 struct ViewerProxyEgressState {
+    presentation: ViewerPresentation,
+    awaiting_restore_idr: bool,
     closed: bool,
     close_receipt: Option<UserViewerServerMessage>,
     video_reset: Option<UserViewerServerMessage>,
@@ -5440,6 +5559,8 @@ impl ViewerProxyEgress {
     fn new(session: SessionScope, epochs: EpochScope, keyframe_needed: Arc<Notify>) -> Self {
         Self {
             state: Arc::new(Mutex::new(ViewerProxyEgressState {
+                presentation: ViewerPresentation::default(),
+                awaiting_restore_idr: false,
                 closed: false,
                 close_receipt: None,
                 video_reset: None,
@@ -5479,6 +5600,7 @@ impl ViewerProxyEgress {
         match &msg {
             UserViewerServerMessage::EpochReset { media_epoch, .. } => {
                 if s.media.reset_video(*media_epoch) {
+                    s.awaiting_restore_idr = false;
                     s.video_control.retain(|pending| {
                         !matches!(pending, UserViewerServerMessage::SequenceGap { media_epoch: epoch, .. }
                             if epoch < media_epoch)
@@ -5541,21 +5663,46 @@ impl ViewerProxyEgress {
         }
     }
 
+    // Discard the partial GOP on hide, without disturbing audio or barriers.
+    // Return true only on the edge that needs a fresh random access frame.
+    fn set_video_paused(&self, paused: bool) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if paused && !s.presentation.video_paused {
+            let epoch = s.media.media_epoch();
+            s.media.reset_video(epoch);
+        }
+        let next = ViewerPresentation {
+            video_paused: paused,
+            ..s.presentation
+        };
+        let restored = s.presentation.replace(next);
+        if paused || restored {
+            s.awaiting_restore_idr = restored;
+        }
+        restored
+    }
+
     fn push_video(&self, media_epoch: u64, frame: Frame) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed {
+        if s.closed || s.presentation.video_paused || media_epoch != s.media.media_epoch() {
             return;
         }
         let scope = TrackScope {
             session: s.media.session(),
             epoch: media_epoch,
         };
+        // The visibility edge already queued an explicit IDR request. Do
+        // not turn in-flight deltas into additional sequence-gap requests.
+        if s.awaiting_restore_idr && !frame.random_access {
+            return;
+        }
         let Ok(result) = s.media.push_video(VideoPacket {
             media: ScopedFrame { scope, frame },
             reconfigured: false,
         }) else {
             return;
         };
+        s.awaiting_restore_idr = false;
         drop(s);
         if result.request_keyframe {
             self.keyframe_needed.notify_one();
@@ -5606,7 +5753,9 @@ impl ViewerProxyEgress {
         {
             return Some(NextViewerOut::Frame(frame));
         }
-        s.media.pop().map(|item| match item {
+        let pending = s.media.take_next()?;
+        drop(s);
+        Some(match pending.encode() {
             MediaOut::Audio(frame) | MediaOut::Video(frame) => NextViewerOut::Frame(frame),
         })
     }
@@ -5664,7 +5813,21 @@ async fn write_control_reply(
         result: UserControlResponse::EncryptedBackup { envelope },
     } = message
     else {
-        return write_json_frame_with_timeout(writer, &message, WRITE_TIMEOUT).await;
+        let result = write_json_frame_with_timeout(writer, &message, WRITE_TIMEOUT).await;
+        // The bounded encoder rejects before writing any bytes. Keep the pipe
+        // usable for the next request; never retry a partial write.
+        if matches!(result, Err(IpcError::FrameTooLarge { .. }))
+            && let UserControlServerMessage::Response { request_id, .. } = message
+        {
+            let reply = UserControlServerMessage::Response {
+                request_id,
+                result: UserControlResponse::Error {
+                    message: "control response exceeds the IPC frame limit".into(),
+                },
+            };
+            return write_json_frame_with_timeout(writer, &reply, WRITE_TIMEOUT).await;
+        }
+        return result;
     };
     let length = envelope.len() as u64;
     if !archive::valid_length(length) {
@@ -6019,7 +6182,8 @@ impl UserControlClient {
         Self::connect_named_pipe_with_timeout(pipe_name, service_name, Duration::from_secs(3)).await
     }
 
-    /// Connects to the Windows User Pipe with timeout after authenticating
+    /// The timeout covers SCM checks, pipe retries and the Hello/Welcome exchange.
+    /// Connects to the Windows User Pipe after authenticating
     /// `GetNamedPipeServerProcessId` against SCM `QueryServiceStatusEx`.
     #[cfg(windows)]
     pub async fn connect_named_pipe_with_timeout(
@@ -6029,9 +6193,14 @@ impl UserControlClient {
     ) -> Result<Self, IpcError> {
         use super::ipc::{ServicePipeConnectError, connect_verified_service_pipe};
 
-        let (pipe, expected_pid) = connect_verified_service_pipe(service_name, pipe_name, timeout)
-            .await
-            .map_err(|error| match error {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let verified = tokio::time::timeout_at(
+            deadline,
+            connect_verified_service_pipe(service_name, pipe_name, timeout),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("control pipe connection"))?;
+        let (pipe, expected_pid) = verified.map_err(|error| match error {
                 ServicePipeConnectError::NotRunning(status) => IpcError::UnauthorizedClient(format!(
                     "service {service_name} is not active in SCM ({status:?}); refusing unauthenticated pipe"
                 )),
@@ -6042,8 +6211,12 @@ impl UserControlClient {
             })?;
         let pid = std::process::id();
         let session_id = current_windows_session_id().unwrap_or(0);
-        Self::connect_stream_checked(pipe, pid, session_id, Some((service_name, expected_pid)))
-            .await
+        tokio::time::timeout_at(
+            deadline,
+            Self::connect_stream_checked(pipe, pid, session_id, Some((service_name, expected_pid))),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("control pipe handshake"))?
     }
 
     pub fn service_name(&self) -> &str {
@@ -6387,7 +6560,8 @@ struct ProxyAudioInboxState {
     epoch: u64,
     reset: Option<ViewerAudioEvent>,
     host_state: Option<ViewerAudioEvent>,
-    frames: VecDeque<ScopedFrame<AudioFrame>>,
+    frames: VecDeque<(std::time::Instant, ScopedFrame<AudioFrame>)>,
+    discontinuity: bool,
 }
 
 /// Audio has its own lifecycle slots; a stalled audio consumer cannot stall
@@ -6406,6 +6580,7 @@ impl ProxyAudioInbox {
                 reset: None,
                 host_state: None,
                 frames: VecDeque::new(),
+                discontinuity: false,
             }),
             ready: Notify::new(),
         }
@@ -6418,6 +6593,7 @@ impl ProxyAudioInbox {
         }
         state.epoch = epoch;
         state.frames.clear();
+        state.discontinuity = false;
         state.reset = Some(event);
         drop(state);
         self.ready.notify_one();
@@ -6433,14 +6609,16 @@ impl ProxyAudioInbox {
     }
 
     fn push(&self, packet: ScopedFrame<AudioFrame>) {
+        let received = std::time::Instant::now();
         let mut state = self.state.lock().unwrap();
         if state.closed || packet.scope.epoch != state.epoch {
             return;
         }
         if state.frames.len() == MAX_PROXY_AUDIO_FRAMES {
             state.frames.pop_front();
+            state.discontinuity = true;
         }
-        state.frames.push_back(packet);
+        state.frames.push_back((received, packet));
         drop(state);
         self.ready.notify_one();
     }
@@ -6466,8 +6644,15 @@ impl ProxyAudioInbox {
                 if let Some(event) = state.reset.take().or_else(|| state.host_state.take()) {
                     return Some(AudioIn::Control(event));
                 }
-                if let Some(frame) = state.frames.pop_front() {
-                    return Some(AudioIn::Frame(frame));
+                while let Some((at, mut packet)) = state.frames.pop_front() {
+                    if at.elapsed() >= crate::desktop_stream::DEFAULT_AUDIO_BACKLOG_BUDGET {
+                        state.discontinuity = true;
+                        continue;
+                    }
+                    if std::mem::take(&mut state.discontinuity) {
+                        packet.frame.flags |= crate::desktop_stream_wire::AUDIO_FLAG_DISCONTINUITY;
+                    }
+                    return Some(AudioIn::Frame(packet));
                 }
             }
             ready.await;
@@ -6524,33 +6709,140 @@ impl ProxyAudioReceiver {
     }
 }
 
+// Each pipe direction has a single producer. Only the unconsumed queue
+// tail can change, and every non-pointer command seals the preceding slot.
+enum QueuedCommand<T> {
+    Ordered(T),
+    Pointer(Arc<Mutex<Option<T>>>),
+}
+
+impl<T> QueuedCommand<T> {
+    fn take(self) -> T {
+        match self {
+            Self::Ordered(cmd) => cmd,
+            Self::Pointer(slot) => slot.lock().unwrap().take().expect("single consumer"),
+        }
+    }
+}
+
+struct PointerTail<T>(Option<(u64, Arc<Mutex<Option<T>>>)>);
+
+impl<T> PointerTail<T> {
+    fn queue(&mut self, generation: Option<u64>, cmd: T) -> Option<QueuedCommand<T>> {
+        let Some(generation) = generation else {
+            self.0 = None;
+            return Some(QueuedCommand::Ordered(cmd));
+        };
+        if let Some((previous, slot)) = &self.0
+            && generation == *previous
+            && let Some(pending) = slot.lock().unwrap().as_mut()
+        {
+            *pending = cmd;
+            return None;
+        }
+        let slot = Arc::new(Mutex::new(Some(cmd)));
+        self.0 = Some((generation, slot.clone()));
+        Some(QueuedCommand::Pointer(slot))
+    }
+}
+
 /// Control & input sender on the User Companion side of Conn #2 (API-compatible
 /// with `ViewerInput` for `windows_player::play_attempt`).
 pub struct ProxyViewerInput {
     pub capabilities: InputCapabilities,
     current_epoch: Arc<AtomicU64>,
-    tx: mpsc::Sender<ViewerCommandEnvelope>,
+    tx: mpsc::Sender<QueuedCommand<ViewerCommandEnvelope>>,
+    tail: PointerTail<ViewerCommandEnvelope>,
+    receipt: Option<(u64, std::time::Instant, bool)>,
     close_receipt: Option<oneshot::Receiver<Option<String>>>,
     cancel: CancellationToken,
 }
 
 impl ProxyViewerInput {
     async fn send_msg(&mut self, msg: UserViewerClientMessage) -> io::Result<()> {
+        self.enqueue(msg, None).await
+    }
+
+    async fn enqueue(
+        &mut self,
+        msg: UserViewerClientMessage,
+        video_paused: Option<bool>,
+    ) -> io::Result<()> {
+        if self.tx.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "viewer proxy input channel closed",
+            ));
+        }
         let msg = ViewerCommandEnvelope {
+            video_paused,
             geometry_generation: self.current_epoch.load(Ordering::Acquire),
             request: msg,
         };
-        self.tx.send(msg).await.map_err(|_| {
+        let pointer = matches!(
+            msg.request,
+            UserViewerClientMessage::Input {
+                event: ViewerEvent::Pointer { .. },
+            }
+        )
+        .then_some(msg.geometry_generation);
+        let Some(queued) = self.tail.queue(pointer, msg) else {
+            return Ok(());
+        };
+        // If a capacity wait is cancelled the next move must not update a
+        // slot which was never queued.
+        let tail = self.tail.0.take();
+        self.tx.send(queued).await.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "viewer proxy input channel closed",
             )
-        })
+        })?;
+        self.tail.0 = tail;
+        Ok(())
+    }
+
+    /// Invoke on minimize/restore, not on ordinary focus changes. Legacy
+    /// proxies still see a release or an explicit keyframe request.
+    pub async fn set_video_paused(&mut self, paused: bool) -> io::Result<()> {
+        let request = if paused {
+            UserViewerClientMessage::Input {
+                event: ViewerEvent::ReleaseInput,
+            }
+        } else {
+            UserViewerClientMessage::RequestKeyframe {
+                media_epoch: self.current_epoch.load(Ordering::Acquire),
+                reason: KeyframeReason::Explicit,
+            }
+        };
+        self.enqueue(request, Some(paused)).await?;
+        self.receipt = None;
+        Ok(())
     }
 
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
+        let next = match &event {
+            ViewerEvent::Presented { media_epoch, .. } => {
+                if *media_epoch != self.current_epoch.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // The proxy has no grant echo. Allow one retry after the
+                // upstream grant wait; ReleaseInput or a new epoch rearms it.
+                let retry = self.receipt.filter(|(epoch, _, _)| epoch == media_epoch);
+                if retry
+                    .is_some_and(|(_, at, used)| used || at.elapsed() < Duration::from_millis(400))
+                {
+                    return Ok(());
+                }
+                Some((*media_epoch, std::time::Instant::now(), retry.is_some()))
+            }
+            ViewerEvent::ReleaseInput | ViewerEvent::SendCtrlAltDel => None,
+            _ => self.receipt,
+        };
         self.send_msg(UserViewerClientMessage::Input { event })
-            .await
+            .await?;
+        self.receipt = next;
+        Ok(())
     }
 
     pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
@@ -6779,7 +7071,7 @@ impl UserViewerClient {
             });
         }
         let (mut read_half, mut write_half) = tokio::io::split(stream);
-        let (in_tx, mut in_rx) = mpsc::channel::<ViewerCommandEnvelope>(128);
+        let (in_tx, mut in_rx) = mpsc::channel::<QueuedCommand<ViewerCommandEnvelope>>(128);
         let (close_tx, close_rx) = oneshot::channel();
         let (keyframe_tx, mut keyframe_rx) = watch::channel(None::<u64>);
         // Opened binds this dedicated pipe to a logical stream. Binary
@@ -6800,7 +7092,7 @@ impl UserViewerClient {
                     biased;
                     _ = writer_cancel.cancelled() => break,
                     item = in_rx.recv() => match item {
-                        Some(out) => out,
+                        Some(out) => out.take(),
                         None => break,
                     },
                     changed = keyframe_rx.changed() => {
@@ -6808,6 +7100,7 @@ impl UserViewerClient {
                         let epoch = *keyframe_rx.borrow_and_update();
                         if let Some(media_epoch) = epoch {
                             let request = ViewerCommandEnvelope {
+                                video_paused: None,
                                 geometry_generation: media_epoch,
                                 request: UserViewerClientMessage::RequestKeyframe {
                                     media_epoch,
@@ -6991,6 +7284,8 @@ impl UserViewerClient {
             capabilities: opened.inputs,
             current_epoch: video.current_epoch.clone(),
             tx: in_tx,
+            tail: PointerTail(None),
+            receipt: None,
             close_receipt: Some(close_rx),
             cancel,
         };
@@ -7364,6 +7659,8 @@ mod viewer_lifetime_and_audio_tests {
                 capabilities: InputCapabilities::WINDOWS,
                 current_epoch: Arc::new(AtomicU64::new(1)),
                 tx,
+                tail: PointerTail(None),
+                receipt: None,
                 close_receipt: None,
                 cancel,
             },
@@ -7388,6 +7685,193 @@ mod viewer_lifetime_and_audio_tests {
         assert!(!cancel.is_cancelled());
         drop(input);
         assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn hide_purges_fragments_and_restore_waits_for_one_idr() {
+        let keyframe = Arc::new(Notify::new());
+        let proxy = ViewerProxyEgress::new(
+            SessionScope { stream_id: 7 },
+            EpochScope {
+                media_epoch: 1,
+                audio_epoch: 1,
+            },
+            keyframe.clone(),
+        );
+        let send = |sequence, random_access| {
+            proxy.push_video(
+                1,
+                Frame {
+                    sequence,
+                    capture_us: 1,
+                    random_access,
+                    data: vec![5; 70_000],
+                },
+            )
+        };
+        send(1, true);
+        assert!(proxy.pop_next().is_some());
+        assert!(!proxy.set_video_paused(true));
+        send(2, true);
+        assert!(proxy.pop_next().is_none());
+        assert!(proxy.set_video_paused(false));
+        assert!(!proxy.set_video_paused(false));
+        send(3, false);
+        assert!(proxy.pop_next().is_none());
+        send(4, true);
+        assert!(proxy.pop_next().is_some());
+        use futures_util::FutureExt;
+        assert!(keyframe.notified().now_or_never().is_none());
+    }
+
+    #[test]
+    fn pointer_tail_stops_at_buttons_consumption_and_generation_changes() {
+        let mut tail = PointerTail(None);
+        let before = tail.queue(Some(1), 0).unwrap();
+        for pos in 1..=1000 {
+            assert!(tail.queue(Some(1), pos).is_none());
+        }
+        let edge = tail.queue(None, -1).unwrap();
+        let after = tail.queue(Some(1), 1001).unwrap();
+        let next = tail.queue(Some(2), 1002).unwrap();
+        assert_eq!(
+            [before.take(), edge.take(), after.take(), next.take()],
+            [1000, -1, 1001, 1002]
+        );
+        assert_eq!(tail.queue(Some(2), 1003).unwrap().take(), 1003);
+    }
+
+    #[tokio::test]
+    async fn proxy_receipt_retries_once_and_rearms_after_release_or_reset() {
+        let mut viewer = client(CancellationToken::new());
+        let input = &mut viewer.input;
+        let (tx, mut rx) = mpsc::channel(8);
+        input.tx = tx;
+        let present = ViewerEvent::Presented {
+            media_epoch: 1,
+            sequence: 10,
+        };
+        input.send(present.clone()).await.unwrap();
+        input.send(present.clone()).await.unwrap();
+        assert_eq!(rx.len(), 1);
+        input.receipt.as_mut().unwrap().1 -= Duration::from_secs(1);
+        input.send(present.clone()).await.unwrap();
+        input.receipt.as_mut().unwrap().1 -= Duration::from_secs(1);
+        input.send(present.clone()).await.unwrap();
+        assert_eq!(rx.len(), 2);
+        input.send(ViewerEvent::ReleaseInput).await.unwrap();
+        input.send(present.clone()).await.unwrap();
+        input.current_epoch.store(2, Ordering::Release);
+        input.send(present).await.unwrap();
+        input
+            .send(ViewerEvent::Presented {
+                media_epoch: 2,
+                sequence: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rx.len(), 5);
+        rx.close();
+    }
+
+    #[tokio::test]
+    async fn stale_proxy_audio_is_skipped_before_decode_with_one_discontinuity() {
+        let inbox = ProxyAudioInbox::new(1);
+        let packet = |seq| ScopedFrame {
+            scope: TrackScope {
+                session: SessionScope { stream_id: 7 },
+                epoch: 1,
+            },
+            frame: AudioFrame::opus(seq, 100, vec![1]),
+        };
+        inbox.push(packet(1));
+        inbox.state.lock().unwrap().frames[0].0 -= Duration::from_secs(1);
+        inbox.push(packet(2));
+        inbox.push(packet(3));
+        for seq in [2, 3] {
+            let Some(AudioIn::Frame(frame)) = inbox.next().await else {
+                panic!("missing audio")
+            };
+            let mut expected = packet(seq).frame;
+            if seq == 2 {
+                expected.flags |= crate::desktop_stream_wire::AUDIO_FLAG_DISCONTINUITY;
+            }
+            assert_eq!(frame.frame, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_and_full_conflict_page_leave_control_pipe_usable() {
+        use miocube_types::virtual_network::{
+            SUBNET_CONFLICT_PAGE_BYTES, SubnetAcceptMode, SubnetConflictQuery,
+            SubnetRouteBlockReason,
+        };
+        let query = SubnetConflictQuery {
+            revision: miocube_types::DigestId::from_bytes([7; 32]),
+            route_id: "main".into(),
+            mode: SubnetAcceptMode::BareIpv4,
+            reason: SubnetRouteBlockReason::RemoteOverlap,
+            offset: 0,
+        };
+        assert_eq!(
+            super::super::user_protocol::required_control_tier(
+                &UserControlRequest::SubnetConflicts {
+                    query: query.clone()
+                }
+            ),
+            miocube_types::host_ipc::LocalApiAccessTier::ReadOnly
+        );
+        let ids: Vec<_> = (0..2000).map(|id| format!("{id:064}")).collect();
+        let page = query
+            .page(query.revision, ids.iter().map(String::as_str))
+            .unwrap();
+        assert_eq!(page.next_offset, Some(page.conflicts.len()));
+        assert!(serde_json::to_vec(&page).unwrap().len() <= SUBNET_CONFLICT_PAGE_BYTES);
+
+        let (_, mut urgent) = mpsc::channel(1);
+        let mut bytes = Vec::new();
+        for (request_id, result) in [
+            (
+                1,
+                UserControlResponse::Message {
+                    message: "x".repeat(MAX_FRAME_BYTES),
+                },
+            ),
+            (
+                2,
+                UserControlResponse::SubnetConflicts { page: page.clone() },
+            ),
+            (3, UserControlResponse::Pong { seq: 42 }),
+        ] {
+            write_control_reply(
+                &mut bytes,
+                UserControlServerMessage::Response { request_id, result },
+                &mut urgent,
+            )
+            .await
+            .unwrap();
+        }
+        let mut source = bytes.as_slice();
+        let mut reader = FrameReader::new();
+        for id in 1..=3 {
+            let (kind, body) = reader.read_raw_frame(&mut source).await.unwrap();
+            assert_eq!(kind, FrameKind::ControlJson);
+            let UserControlServerMessage::Response { request_id, result } =
+                serde_json::from_slice(&body).unwrap()
+            else {
+                panic!("expected response")
+            };
+            assert_eq!(request_id, id);
+            match (id, result) {
+                (1, UserControlResponse::Error { .. })
+                | (3, UserControlResponse::Pong { seq: 42 }) => {}
+                (2, UserControlResponse::SubnetConflicts { page: received }) => {
+                    assert_eq!(received, page)
+                }
+                _ => panic!("unexpected response"),
+            }
+        }
+        assert!(source.is_empty());
     }
 
     #[tokio::test]

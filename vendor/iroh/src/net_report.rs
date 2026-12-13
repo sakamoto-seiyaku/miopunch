@@ -162,6 +162,9 @@ pub(crate) struct Client {
 #[cfg(not(wasm_browser))]
 #[derive(Debug, Default)]
 struct QadConns {
+    // Explicit observation-only maps still require fresh samples every round.
+    // Routine rounds may stop after two independent successes per family.
+    incremental_sample: bool,
     v4: Option<(RelayUrl, QadConn)>,
     v6: Option<(RelayUrl, QadConn)>,
 }
@@ -295,6 +298,11 @@ impl Client {
             tls_config: opts.tls_config,
             captive_portal_check: opts.user_config.captive_portal_check,
         }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn set_incremental_sample(&mut self, incremental: bool) {
+        self.qad_conns.incremental_sample = incremental;
     }
 
     /// Generates a [`Report`].

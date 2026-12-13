@@ -1763,6 +1763,21 @@ pub(crate) mod virtual_network {
     }
 
     fn subnet_routes_card(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> View {
+        let providers = computed(move || {
+            state.with(|snapshot| {
+                let labels = snapshot
+                    .devices
+                    .iter()
+                    .filter_map(|device| {
+                        Some((
+                            virtual_network_key(&device.id).ok()?,
+                            provider_device_label(device),
+                        ))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                (local_provider(snapshot), labels)
+            })
+        });
         let routes = computed(move || {
             state.with(|snapshot| {
                 snapshot
@@ -1813,6 +1828,8 @@ pub(crate) mod virtual_network {
         let label = signal(String::new());
         let backup_for = signal(String::new());
         let is_backup = signal(false);
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+        let wifi = computed(move || state.with(|snapshot| snapshot.wifi_selection));
         let can_advertise = computed(move || {
             show_advertise.get()
                 && tun_guidance.get().is_none()
@@ -1862,11 +1879,21 @@ pub(crate) mod virtual_network {
                                 state.with(|snapshot| {
                                     let status = snapshot.virtual_network.as_ref()?;
                                     Some((
-                                        local_provider(snapshot),
-                                        snapshot.devices.clone(),
+                                        providers.with(|(local, labels)| {
+                                            let names = route.with(|r| r.offers.iter().map(|offer| {
+                                                labels.get(&offer.provider).cloned().unwrap_or_else(|| short_node_id(&offer.provider.to_string()))
+                                            }).collect::<Vec<_>>());
+                                            (*local, names)
+                                        }),
+                                        snapshot.runtime_mode.is_service_attached(),
+                                        snapshot.conflict_page.as_ref().filter(|(q, _)| route.with(|r| r.route_id == q.route_id)).cloned(),
                                         #[cfg(target_os = "android")]
-                                        snapshot.virtual_network_runtime.clone(),
+                                        snapshot.virtual_network_runtime.as_ref().and_then(|runtime| {
+                                            route.with(|r| runtime.routes.get(&r.route_id).cloned())
+                                        }),
                                         RouteControls {
+                                            #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                                            selection: snapshot.wifi_selection,
                                             stale: snapshot.virtual_network_stale,
                                             can_manage_local: status.can_manage_local,
                                             can_confirm: cfg!(target_os = "android") && show_advertise.get()
@@ -1882,18 +1909,18 @@ pub(crate) mod virtual_network {
                             });
                             dynamic(move || {
                                 #[cfg(not(target_os = "android"))]
-                                let (local, devices, controls) = context.get()?;
+                                let ((local, names), attached, page, controls) = context.get()?;
                                 #[cfg(target_os = "android")]
-                                let (local, devices, runtime, controls) = context.get()?;
+                                let ((local, names), attached, page, installed, controls) = context.get()?;
                                 Some(route.with(|route| {
                                     subnet_route_row(
                                         route,
                                         local,
-                                        &devices,
+                                        &names,
+                                        attached,
+                                        page.as_ref(),
                                         #[cfg(target_os = "android")]
-                                        runtime.as_ref().and_then(|runtime| {
-                                            runtime.routes.get(&route.route_id)
-                                        }),
+                                        installed.as_ref(),
                                         controls,
                                         send.clone(),
                                         p,
@@ -1993,13 +2020,18 @@ pub(crate) mod virtual_network {
                                         .flex_1()
                                         .min_w(px(144.0))
                                     }))
-                                    .child(
+                                    .child(dynamic(move || {
+                                        let advertise = advertise.clone();
+                                        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                                        let selection = wifi.get();
                                         action_button_sm(
                                             if cfg!(target_os = "android") { "确认并宣告当前 Wi-Fi 网段" } else { "宣告网段" },
                                             ButtonVariant::Primary,
                                             p,
                                             move || {
                                                 advertise(Action::AdvertiseSubnetRoute {
+                                                    #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                                                    selection,
                                                     cidr: cidr.get_untracked().trim().to_owned(),
                                                     label: if is_backup.get_untracked() {
                                                         None
@@ -2020,8 +2052,8 @@ pub(crate) mod virtual_network {
                                                     || (is_backup.get()
                                                         && backup_for.with(|v| v.trim().is_empty()))
                                             },
-                                        ),
-                                    ),
+                                        )
+                                    })),
                             )
                             .child(dynamic(move || {
                                 cidr.with(|value| {
@@ -2167,7 +2199,10 @@ pub(crate) mod virtual_network {
         let mut notes = Vec::new();
         for mode in [SubnetAcceptMode::BareIpv4, SubnetAcceptMode::Via6] {
             for blocker in route.preflight(mode).blockers() {
-                let conflicts = blocker.conflicts.join("、");
+                let conflicts = blocker.detail.as_ref().map_or_else(
+                    || blocker.conflicts.join("、"),
+                    |summary| format!("共 {} 项", summary.count),
+                );
                 let note = match blocker.reason {
                     LocalOverlap if mode == SubnetAcceptMode::Via6 => format!(
                         "4via6 站点前缀 {} 与本机物理 IPv6 网段重叠：{}。",
@@ -2205,6 +2240,8 @@ pub(crate) mod virtual_network {
 
     #[derive(Clone, Copy, PartialEq)]
     struct RouteControls {
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+        selection: Option<miocube_native::native_client::WifiSelection>,
         can_confirm: bool,
         can_withdraw: bool,
         stale: bool,
@@ -2216,7 +2253,9 @@ pub(crate) mod virtual_network {
     fn subnet_route_row(
         route: &SubnetRouteViewDto,
         local: Option<VerifyingKeyId>,
-        devices: &[Device],
+        names: &[String],
+        attached: bool,
+        page: Option<&crate::node::ConflictDetail>,
         #[cfg(target_os = "android")] installed: Option<&SubnetRouteInstallability>,
         controls: RouteControls,
         send: Dispatch,
@@ -2297,11 +2336,11 @@ pub(crate) mod virtual_network {
                 }),
             )
             .child(text("提供者").text_size(px(12.0)).text_color(p.text_3))
-            .children(route.offers.iter().map(|offer| {
+            .children(route.offers.iter().zip(names).map(|(offer, name)| {
                 subnet_offer_row(
                     offer,
                     local,
-                    devices,
+                    name,
                     controls,
                     route.active_provider == Some(offer.provider),
                     send.clone(),
@@ -2313,6 +2352,10 @@ pub(crate) mod virtual_network {
                     .into_iter()
                     .filter(|_| has_remote_provider)
                     .map(|note| inline_note(note, Tone::Amber, p)),
+            )
+            .child(
+                (attached && has_remote_provider && !controls.stale)
+                    .then(|| conflict_details(route, page, send.clone(), p)),
             )
             .child(
                 button_row()
@@ -2347,6 +2390,59 @@ pub(crate) mod virtual_network {
             )
     }
 
+    fn conflict_details(
+        route: &SubnetRouteViewDto,
+        page: Option<&crate::node::ConflictDetail>,
+        send: Dispatch,
+        p: UiPalette,
+    ) -> View {
+        use miocube_types::virtual_network::SubnetConflictQuery;
+        let mut body = view().flex_col().min_w(px(0.0));
+        for mode in [SubnetAcceptMode::BareIpv4, SubnetAcceptMode::Via6] {
+            for blocker in route.preflight(mode).blockers() {
+                let Some(summary) = &blocker.detail else {
+                    continue;
+                };
+                let mut query = SubnetConflictQuery {
+                    revision: summary.revision,
+                    route_id: route.route_id.clone(),
+                    mode,
+                    reason: blocker.reason,
+                    offset: 0,
+                };
+                let mut action = "查看冲突";
+                if let Some((current, result)) = page
+                    && current.revision == query.revision
+                    && current.mode == mode
+                    && current.reason == query.reason
+                {
+                    body = body.child(text(result.conflicts.join("、")).text_size(px(12.0)));
+                    if let Some(offset) = result.next_offset {
+                        query.offset = offset;
+                        action = "下一页";
+                    } else if current.offset > 0 {
+                        action = "返回首页";
+                    } else {
+                        continue;
+                    }
+                }
+                let label = match mode {
+                    SubnetAcceptMode::BareIpv4 => "裸 IPv4",
+                    SubnetAcceptMode::Via6 => "4via6",
+                };
+                let dispatch = send.clone();
+                let title = format!("{label} · {action}（{} 项）", summary.count);
+                body = body.child(action_button_xs(
+                    &title,
+                    ButtonVariant::Ghost,
+                    p,
+                    move || dispatch(Action::SubnetConflicts(query.clone())),
+                ));
+            }
+        }
+        body
+    }
+
     fn provider_device_label(device: &Device) -> String {
         if device.own {
             "本机".to_owned()
@@ -2365,7 +2461,7 @@ pub(crate) mod virtual_network {
     fn subnet_offer_row(
         offer: &SubnetOfferDto,
         local: Option<VerifyingKeyId>,
-        devices: &[Device],
+        name: &str,
         controls: RouteControls,
         active: bool,
         send: Dispatch,
@@ -2382,7 +2478,7 @@ pub(crate) mod virtual_network {
         let withdraw = send.clone();
         let target = offer.backup_for_route_id.clone();
         button_row()
-            .child(text(provider_label(devices, offer.provider)).text_color(p.text_1))
+            .child(text(name.to_owned()).text_color(p.text_1))
             .child(badge(approval, tone, p))
             .child(matches!(offer.approval, Pending | Revoked).then(|| {
                 let intent = if let Some(id) = &target {
@@ -2440,6 +2536,8 @@ pub(crate) mod virtual_network {
                             p,
                             move || {
                                 confirm(Action::AdvertiseSubnetRoute {
+                                    #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                                    selection: controls.selection,
                                     cidr: cidr.clone(),
                                     label: label.clone(),
                                     backup_for: backup_for.clone(),

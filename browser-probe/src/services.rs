@@ -119,15 +119,23 @@ impl SavedNode {
         &self,
         incoming: &ServiceBundle,
     ) -> Result<(Self, Option<Arc<ManagementAuth>>, Option<std::io::Error>), JsValue> {
-        let result = self
+        let identical = self.records.iter().eq(incoming.management.iter());
+        if identical && incoming.services.is_empty() && !self.records.is_empty() {
+            return Ok((self.clone(), self.management_view()?, None));
+        }
+        let anchor = self.invitation()?.anchor;
+        let (records, auth, ledger, policy_error) = self
             .service_bundle()
-            .reconcile(self.invitation()?.anchor, incoming)
+            .reconcile_verified(anchor, incoming)
             .map_err(error)?;
         let mut next = self.clone();
-        next.records = result.bundle.management.into();
-        next.services = result.bundle.services.into();
+        if !next.records.iter().eq(records.iter()) {
+            next.records = records.into();
+            next.records.remember_verified(anchor, auth);
+        }
+        next.services = ledger.records().to_vec().into();
         let auth = next.verify()?;
-        Ok((next, auth, result.policy_error))
+        Ok((next, auth, policy_error))
     }
 
     pub(super) fn member_sync(
@@ -135,6 +143,9 @@ impl SavedNode {
         members: &[(VerifyingKey, Access)],
         mode: MemberSyncMode,
     ) -> MemberSync {
+        if mode == MemberSyncMode::Management {
+            return MemberSync::management(self.records.to_vec());
+        }
         MemberSync::new(
             self.service_bundle(),
             self.device_naming.names.for_members(members),
@@ -295,6 +306,18 @@ async fn retain_member_page(
     cancel: &tokio_util::sync::CancellationToken,
     records: crate::service_protocol::ManagementRecords,
 ) -> std::io::Result<()> {
+    retain_checked_page(gate, files, admitted, connection, cancel, records, None).await
+}
+
+async fn retain_checked_page(
+    gate: &BrowserGate,
+    files: &Rc<files::NetworkFiles>,
+    admitted: &MemberSyncAdmission,
+    connection: &Connection,
+    cancel: &tokio_util::sync::CancellationToken,
+    records: crate::service_protocol::ManagementRecords,
+    expected: Option<Arc<ManagementAuth>>,
+) -> std::io::Result<()> {
     let gate = gate.clone();
     let files = files.clone();
     let admitted = admitted.clone();
@@ -306,7 +329,15 @@ async fn retain_member_page(
     wasm_bindgen_futures::spawn_local(async move {
         let result = gate
             .update_history(|saved| {
-                if cancel.is_cancelled() || !admitted.is_current(saved, &connection)? {
+                if cancel.is_cancelled()
+                    || connection.close_reason().is_some()
+                    || !admitted.is_current(saved, &connection)?
+                    || (expected.is_some()
+                        && !Arc::ptr_eq(
+                            expected.as_ref().unwrap(),
+                            &saved.management_view()?.ok_or_else(rejected)?,
+                        ))
+                {
                     return Err(rejected());
                 }
                 *saved = saved.merge_records(records)?;
@@ -490,11 +521,41 @@ impl BrowserServices {
         wasm_bindgen_futures::spawn_local(async move {
             let service = owner.0.clone();
             let _owner = owner;
+            let mut changes = gate.subscribe();
             loop {
-                let tick = n0_future::time::sleep(Duration::from_secs(1)).fuse();
-                let stop = service.cancel.cancelled().fuse();
-                futures_util::pin_mut!(tick, stop);
-                futures_util::select_biased! { _ = stop => break, _ = tick => {} }
+                changes.borrow_and_update();
+                let now = crate::service_policy::now();
+                let next = gate.service_snapshot().ok().and_then(|saved| {
+                    let grant = saved
+                        .service_access()
+                        .ok()
+                        .and_then(|access| access.ledger.next_guest_expiry(now));
+                    let invitation = saved
+                        .local_guest_status()
+                        .ok()
+                        .flatten()
+                        .map(|status| status.scope.expires)
+                        .filter(|&at| at > now);
+                    grant.into_iter().chain(invitation).min()
+                });
+                // Keep wall-clock corrections prompt only while a signed
+                // deadline is outstanding. No per-second projection or scan.
+                let expiry = async {
+                    let Some(at) = next else {
+                        return std::future::pending::<()>().await;
+                    };
+                    while crate::service_policy::now() < at {
+                        n0_future::time::sleep(Duration::from_secs(1)).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = service.cancel.cancelled() => break,
+                    result = changes.changed() => {
+                        if result.is_err() { break; }
+                    }
+                    _ = expiry => (),
+                }
                 gate.refresh();
                 files.enforce_access();
             }
@@ -760,6 +821,97 @@ impl BrowserServices {
         .await
     }
 
+    /// Symmetric opt-in for an authenticated management-only stream. Do
+    /// not probe the legacy policy stream with an unsolicited revision.
+    pub(super) async fn sync_management_revision(
+        &self,
+        connection: &Connection,
+        gate: &BrowserGate,
+        files: &Rc<files::BrowserFiles>,
+        stream: &mut crate::data_stream::DataStream,
+        initiator: bool,
+        deadline: n0_future::time::Instant,
+    ) -> Result<(), JsValue> {
+        let scope = files.current();
+        let saved = gate.qualified_snapshot(connection).await?;
+        let base = saved.management_view()?.ok_or_else(rejected)?;
+        let admitted = MemberSyncAdmission::capture(&saved, &base, connection)?;
+        let exchange = async {
+            let hit = MemberSync::management_matches(stream, &base)
+                .await
+                .map_err(error)?;
+            let current = gate.qualified_snapshot(connection).await?;
+            let auth = current.management_view()?.ok_or_else(rejected)?;
+            if !Arc::ptr_eq(&auth, &base) || !admitted.is_current(&current, connection)? {
+                return Err(rejected());
+            }
+            if hit {
+                gate.refresh();
+                return Ok(());
+            }
+            if initiator {
+                MemberSync::write_management(stream, &saved.records)
+                    .await
+                    .map_err(error)?;
+            }
+            let delta = MemberSync::read_delta(stream, base, |page| {
+                retain_member_page(gate, &scope, &admitted, connection, &self.cancel, page)
+            })
+            .await
+            .map_err(error)?;
+            if delta.sync.mode() != MemberSyncMode::Management {
+                return Err(rejected());
+            }
+            // Paged additions were committed before their ACK. Never apply
+            // an unpaged extension over an independently changed authority.
+            let current = gate.qualified_snapshot(connection).await?;
+            let auth = current.management_view()?.ok_or_else(rejected)?;
+            if !admitted.is_current(&current, connection)? {
+                return Err(rejected());
+            }
+            if delta.matches_base(&auth) {
+                if !delta.sync.bundle.management.is_empty() {
+                    retain_checked_page(
+                        gate,
+                        &scope,
+                        &admitted,
+                        connection,
+                        &self.cancel,
+                        delta.sync.bundle.management,
+                        Some(auth),
+                    )
+                    .await
+                    .map_err(error)?;
+                }
+            } else if !delta
+                .sync
+                .bundle
+                .management
+                .iter()
+                .all(|(header, _)| auth.contains_operation(Hash::digest(header)))
+            {
+                return Err(rejected());
+            }
+            if !initiator {
+                let current = gate.qualified_snapshot(connection).await?;
+                if !admitted.is_current(&current, connection)? {
+                    return Err(rejected());
+                }
+                MemberSync::write_management(stream, &current.records)
+                    .await
+                    .map_err(error)?;
+            }
+            Ok(())
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(rejected()),
+            result = member_sync_wire(deadline, exchange) => result,
+        };
+        scope.enforce_access();
+        result
+    }
+
     async fn serve_policy(
         &self,
         connection: &Connection,
@@ -843,7 +995,11 @@ impl BrowserServices {
             let saved = gate.qualified_snapshot(connection).await?;
             let auth = saved.management_view()?.ok_or_else(rejected)?;
             (
-                saved.member_sync(&auth.nodes(), mode),
+                if mode == MemberSyncMode::Management {
+                    MemberSync::management(saved.records.to_vec())
+                } else {
+                    saved.member_sync(&auth.nodes(), mode)
+                },
                 MemberSyncAdmission::capture(&saved, &auth, connection)?,
                 auth,
             )

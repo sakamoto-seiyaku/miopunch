@@ -912,29 +912,72 @@ pub(super) fn load_qr_button(
     prefix: &'static str,
     p: UiPalette,
 ) -> AnyElement {
+    let busy = signal(false);
     action_button(
         "从二维码图片读取",
         ButtonVariant::Secondary,
         true,
         move || {
+            if busy.get_untracked() {
+                return;
+            }
+            busy.set(true);
+            let before = draft.get_untracked();
             spawn(async move {
                 let dialog = OpenDialog::files()
                     .filter(FileFilter::new("二维码图片", ["png", "jpg", "jpeg"]));
-                let path = match pick_paths(dialog).await {
+                let picked = pick_paths(dialog).await;
+                let path = match picked {
                     Ok(Some(paths)) => paths.into_iter().next(),
-                    Ok(None) => return,
+                    Ok(None) => None,
                     Err(_) => {
+                        busy.set(false);
                         error.set("无法打开图片选择窗口。".into());
                         return;
                     }
                 };
-                let decoded = path
-                    .and_then(|path| ::image::open(path).ok())
-                    .and_then(|image| {
-                        let gray = image.into_luma8();
+                let Some(path) = path else {
+                    busy.set(false);
+                    return;
+                };
+                let read = move || {
+                    let image = ::image::open(path).ok()?;
+                    let scan = |gray: ::image::GrayImage| {
                         decode(gray.width() as usize, gray.height() as usize, gray.as_raw())
-                    })
-                    .map(|value| received_link(&value));
+                            .map(|value| received_link(&value))
+                            .filter(|link| link.starts_with(prefix))
+                    };
+                    if image.width().max(image.height()) > 1600
+                        && let Some(link) = scan(image.thumbnail(1600, 1600).into_luma8())
+                    {
+                        return Some(link);
+                    }
+                    scan(image.into_luma8())
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let decoded = {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let result =
+                        std::thread::Builder::new()
+                            .name("miocube-qr".into())
+                            .spawn(move || {
+                                let _ = tx.send(read());
+                            });
+                    if result.is_err() {
+                        busy.set(false);
+                        error.set("无法启动二维码识别。".into());
+                        return;
+                    }
+                    rx.await.ok().flatten()
+                };
+                #[cfg(target_arch = "wasm32")]
+                let decoded = read();
+                busy.set(false);
+                // The NSH task is cancelled with its owner. Also respect
+                // a newer paste or scan in a still-mounted draft.
+                if draft.try_get().as_ref() != Some(&before) {
+                    return;
+                }
                 match decoded {
                     Some(link) if link.starts_with(prefix) => {
                         error.set(String::new());

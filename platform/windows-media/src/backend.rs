@@ -9,6 +9,7 @@ use crate::{
     qualify_encoder_session,
 };
 use std::{
+    borrow::Cow,
     ffi::{CStr, c_char, c_void},
     io,
     marker::PhantomData,
@@ -118,7 +119,7 @@ pub fn is_device_lost(error: &io::Error) -> bool {
 }
 
 /// Expected ABI version exported by `miocube_ffmpeg_bridge.dll`.
-pub const BRIDGE_ABI_VERSION: u32 = 6;
+pub const BRIDGE_ABI_VERSION: u32 = 8;
 
 /// Encoded 20 ms stereo Opus audio packet produced by [`OpusEncoder`].
 #[derive(Clone, Debug)]
@@ -190,12 +191,30 @@ impl HwBackend {
             .into_owned()
     }
 
-    /// Use the capture's exact device/LUID and the extracted RustDesk session
-    /// parameters. Conversion/scaling to encoder NV12 remains on the GPU.
+    /// Prefer the capture device, then try other hardware for this exact codec.
     pub fn open_encoder(
         &self,
         capture: &DesktopCapture,
         parameters: EncoderParameters,
+    ) -> io::Result<HwEncoder> {
+        self.open_encoder_on_adapter(capture, parameters, false)
+    }
+
+    /// Probe only the capture adapter. Try each negotiated codec in preference
+    /// order here before allowing cross-adapter fallback via open_encoder.
+    pub fn open_same_adapter_encoder(
+        &self,
+        capture: &DesktopCapture,
+        parameters: EncoderParameters,
+    ) -> io::Result<HwEncoder> {
+        self.open_encoder_on_adapter(capture, parameters, true)
+    }
+
+    fn open_encoder_on_adapter(
+        &self,
+        capture: &DesktopCapture,
+        parameters: EncoderParameters,
+        same_adapter_only: bool,
     ) -> io::Result<HwEncoder> {
         let mut raw = RawSessionInfo::default();
         let mut error = ErrorBuffer::default();
@@ -213,6 +232,7 @@ impl HwBackend {
                 parameters.vbv_buffer_bits,
                 parameters.gop,
                 parameters.min_qp,
+                i32::from(same_adapter_only),
                 &mut raw,
                 &mut pointer,
                 error.as_mut_ptr(),
@@ -417,37 +437,63 @@ impl HwEncoder {
         pts_ms: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<BackendPacket>> {
-        if frame.info().adapter.luid != self.capture_adapter_luid {
+        self.send_frame(Some(frame), pts_ms, force_keyframe, false)?
+            .ok_or_else(|| io::Error::other("unexpected pending synchronous encode"))
+    }
+
+    /// Submit one frame. None means a cross-adapter GPU copy is in flight.
+    /// Release the duplication frame immediately and drive poll_encode even
+    /// on a static desktop before submitting another frame or reconfiguring.
+    pub fn begin_encode(
+        &mut self,
+        frame: &CapturedFrame<'_>,
+        pts_ms: i64,
+        force_keyframe: bool,
+    ) -> io::Result<Option<Vec<BackendPacket>>> {
+        self.send_frame(Some(frame), pts_ms, force_keyframe, true)
+    }
+
+    /// None means still pending; Some (including empty) completes the input.
+    pub fn poll_encode(&mut self) -> io::Result<Option<Vec<BackendPacket>>> {
+        self.send_frame(None, 0, false, true)
+    }
+
+    fn send_frame(
+        &mut self,
+        frame: Option<&CapturedFrame<'_>>,
+        pts_ms: i64,
+        force_keyframe: bool,
+        nonblocking: bool,
+    ) -> io::Result<Option<Vec<BackendPacket>>> {
+        if frame.is_some_and(|f| f.info().adapter.luid != self.capture_adapter_luid) {
             return Err(io::Error::other(
                 "capture frame is from another adapter LUID",
             ));
         }
         let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
-        let mut status = unsafe {
-            (self.library.api().encoder_send)(
-                self.pointer.as_ptr(),
-                frame.texture().as_raw(),
+        let send = self.library.api().encoder_send;
+        let pointer = self.pointer.as_ptr();
+        let submit = |texture, error: &mut ErrorBuffer| unsafe {
+            send(
+                pointer,
+                texture,
                 pts_ms,
                 i32::from(force_keyframe),
+                i32::from(nonblocking),
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
+        let texture = frame.map_or(std::ptr::null_mut(), |f| f.texture().as_raw());
+        let mut status = submit(texture, &mut error);
+        if status == 2 {
+            return Ok(None);
+        }
         if status == 1 {
             self.receive_packets(&mut output)?;
-            // FFmpeg's send/receive contract permits retrying the same input
-            // after draining. A second EAGAIN indicates no API progress.
-            status = unsafe {
-                (self.library.api().encoder_send)(
-                    self.pointer.as_ptr(),
-                    frame.texture().as_raw(),
-                    pts_ms,
-                    i32::from(force_keyframe),
-                    error.as_mut_ptr(),
-                    error.len(),
-                )
-            };
+            // Retry the retained AVFrame without another GPU conversion.
+            status = submit(std::ptr::null_mut(), &mut error);
         }
         if status == 1 {
             return Err(io::Error::other(
@@ -458,7 +504,7 @@ impl HwEncoder {
             return Err(status_to_error(status, error));
         }
         self.receive_packets(&mut output)?;
-        Ok(output)
+        Ok(Some(output))
     }
 
     fn receive_packets(&mut self, output: &mut Vec<BackendPacket>) -> io::Result<()> {
@@ -474,20 +520,14 @@ impl HwEncoder {
                 )
             } {
                 0 => {
-                    let data = if !packet.data.is_null() && packet.size > 0 {
-                        let copy =
-                            unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
-                        unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
-                        copy
-                    } else {
-                        if !packet.data.is_null() {
-                            unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
-                        }
+                    if packet.data.is_null() || packet.size == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "hardware encoder returned an empty packet",
                         ));
-                    };
+                    }
+                    // Borrowed until the next receive; copy only into final Rust storage.
+                    let data = unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
                     output.push(BackendPacket {
                         data,
                         pts_ms: packet.pts_ms,
@@ -542,12 +582,8 @@ impl HwDecoder {
         if status == 1 {
             self.receive_frames(&mut output)?;
             status = unsafe {
-                (self.library.api().decoder_send)(
+                (self.library.api().decoder_retry)(
                     self.pointer.as_ptr(),
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    seq,
-                    pts_ms,
                     error.as_mut_ptr(),
                     error.len(),
                 )
@@ -714,12 +750,34 @@ impl HwPresenter {
         }
     }
 
-    /// Re-blit and present the last cached hardware frame (or opaque black if
-    /// no frame has been decoded yet), e.g. immediately after `WM_SIZE`.
-    pub fn present_last(&mut self, vsync: bool) -> io::Result<()> {
+    pub fn retire_candidate(&mut self) {
+        unsafe { (self.library.api().presenter_retire_candidate)(self.pointer.as_ptr()) }
+    }
+
+    /// The sequence is returned only when DXGI actually accepted the picture.
+    pub fn present_candidate(&mut self, vsync: bool) -> io::Result<Option<u64>> {
+        let mut result = RawPresentResult::default();
         let mut error = ErrorBuffer::default();
         let status = unsafe {
-            (self.library.api().presenter_present_last)(
+            (self.library.api().presenter_present_candidate)(
+                self.pointer.as_ptr(),
+                i32::from(vsync),
+                &mut result,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        Ok((result.presented != 0).then_some(result.seq))
+    }
+
+    /// Repaint the committed picture (or opaque black) without advancing playback.
+    pub fn repaint(&mut self, vsync: bool) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().presenter_repaint)(
                 self.pointer.as_ptr(),
                 i32::from(vsync),
                 error.as_mut_ptr(),
@@ -791,9 +849,46 @@ pub struct HwZeroCopyDecoder {
     _thread: PhantomData<Rc<()>>,
 }
 
+unsafe extern "C" fn release_packet(capacity: *mut c_void, data: *mut u8) {
+    // SAFETY: the callback receives the original Vec allocation and capacity
+    // exactly once, after all readers have released it. u8 needs no drop.
+    unsafe { drop(Vec::from_raw_parts(data, 0, capacity.addr())) };
+}
+
+fn padded_packet(mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    bytes
+        .try_reserve(HwZeroCopyDecoder::INPUT_PADDING)
+        .map_err(io::Error::other)?;
+    bytes.resize(bytes.len() + HwZeroCopyDecoder::INPUT_PADDING, 0);
+    Ok(bytes)
+}
+
 impl HwZeroCopyDecoder {
+    /// Reserve this much extra capacity when reading the AU. Keep len equal
+    /// to the payload length: decode_owned appends the required zero padding.
+    pub const INPUT_PADDING: usize = 64;
+
     pub fn info(&self) -> &HardwareSessionInfo {
         &self.info
+    }
+
+    /// Discard reference state and the uncommitted candidate on a transport
+    /// reset. Only reuse a healthy decoder with unchanged headers, dimensions,
+    /// rotation and surface. Resume at validated random access; reopen on error.
+    pub fn flush(&mut self, presenter: &mut HwPresenter) -> io::Result<()> {
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            (self.library.api().decoder_flush)(
+                self.pointer.as_ptr(),
+                presenter.pointer.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(status_to_error(status, error));
+        }
+        Ok(())
     }
 
     pub fn decode_and_present(
@@ -804,7 +899,7 @@ impl HwZeroCopyDecoder {
         pts_ms: i64,
         vsync: bool,
     ) -> io::Result<Vec<PresentedFrame>> {
-        self.decode_zero_copy(presenter, bytes, seq, pts_ms, true, vsync)
+        self.decode_zero_copy(presenter, Cow::Borrowed(bytes), seq, pts_ms, Some(vsync))
     }
 
     pub fn decode_only(
@@ -814,17 +909,29 @@ impl HwZeroCopyDecoder {
         seq: u64,
         pts_ms: i64,
     ) -> io::Result<Vec<PresentedFrame>> {
-        self.decode_zero_copy(presenter, bytes, seq, pts_ms, false, false)
+        self.decode_zero_copy(presenter, Cow::Borrowed(bytes), seq, pts_ms, None)
+    }
+
+    /// Transfer the AU to FFmpeg. None queues a candidate as in decode_only;
+    /// Some(vsync) presents immediately as in decode_and_present.
+    pub fn decode_owned(
+        &mut self,
+        presenter: &mut HwPresenter,
+        bytes: Vec<u8>,
+        seq: u64,
+        pts_ms: i64,
+        present_vsync: Option<bool>,
+    ) -> io::Result<Vec<PresentedFrame>> {
+        self.decode_zero_copy(presenter, Cow::Owned(bytes), seq, pts_ms, present_vsync)
     }
 
     fn decode_zero_copy(
         &mut self,
         presenter: &mut HwPresenter,
-        bytes: &[u8],
+        bytes: Cow<'_, [u8]>,
         seq: u64,
         pts_ms: i64,
-        present: bool,
-        vsync: bool,
+        present_vsync: Option<bool>,
     ) -> io::Result<Vec<PresentedFrame>> {
         if bytes.is_empty() {
             return Err(io::Error::new(
@@ -834,26 +941,48 @@ impl HwZeroCopyDecoder {
         }
         let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
-        let mut status = unsafe {
-            (self.library.api().decoder_send)(
-                self.pointer.as_ptr(),
-                bytes.as_ptr(),
-                bytes.len(),
-                seq,
-                pts_ms,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status == 1 {
-            self.receive_zero_copy(presenter, present, vsync, &mut output)?;
-            status = unsafe {
+        let present = present_vsync.is_some();
+        let vsync = present_vsync.unwrap_or(false);
+        let mut status = match bytes {
+            Cow::Borrowed(bytes) => unsafe {
                 (self.library.api().decoder_send)(
                     self.pointer.as_ptr(),
                     bytes.as_ptr(),
                     bytes.len(),
                     seq,
                     pts_ms,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            },
+            Cow::Owned(bytes) => {
+                let len = bytes.len();
+                let mut bytes = std::mem::ManuallyDrop::new(padded_packet(bytes)?);
+                // The opaque callback argument holds an integer, not a pointer
+                // to a second heap allocation.
+                let capacity = std::ptr::without_provenance_mut(bytes.capacity());
+                // SAFETY: padding is initialized and the allocation is kept
+                // alive until FFmpeg invokes release_packet exactly once.
+                unsafe {
+                    (self.library.api().decoder_send_owned)(
+                        self.pointer.as_ptr(),
+                        bytes.as_mut_ptr(),
+                        len,
+                        seq,
+                        pts_ms,
+                        release_packet,
+                        capacity,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
+            }
+        };
+        if status == 1 {
+            self.receive_zero_copy(presenter, present, vsync, &mut output)?;
+            status = unsafe {
+                (self.library.api().decoder_retry)(
+                    self.pointer.as_ptr(),
                     error.as_mut_ptr(),
                     error.len(),
                 )
@@ -1044,14 +1173,9 @@ impl OpusEncoder {
             } {
                 0 => {
                     let data = if packet.size > 0 && !packet.data.is_null() {
-                        let copy =
-                            unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
-                        unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
-                        copy
+                        // The encoder retains the AVPacket until the next receive.
+                        unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec()
                     } else {
-                        if !packet.data.is_null() {
-                            unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
-                        }
                         Vec::new()
                     };
                     output.push(OpusEncodedPacket {
@@ -1098,13 +1222,20 @@ impl OpusDecoder {
 
     /// Decode one non-empty Opus packet into interleaved 48 kHz stereo `f32` PCM.
     pub fn decode(&mut self, packet: &[u8]) -> io::Result<Vec<f32>> {
+        let mut output = Vec::new();
+        self.decode_into(packet, &mut output)?;
+        Ok(output)
+    }
+
+    /// Replace the caller's samples, retaining capacity between packets.
+    pub fn decode_into(&mut self, packet: &[u8], output: &mut Vec<f32>) -> io::Result<()> {
+        output.clear();
         if packet.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Opus decoder packet must be non-empty",
             ));
         }
-        let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
         let mut status = unsafe {
             (self.library.api().opus_decoder_send)(
@@ -1116,7 +1247,7 @@ impl OpusDecoder {
             )
         };
         if status == 1 {
-            self.receive_pcm(&mut output)?;
+            self.receive_pcm(output)?;
             status = unsafe {
                 (self.library.api().opus_decoder_send)(
                     self.pointer.as_ptr(),
@@ -1135,8 +1266,8 @@ impl OpusDecoder {
         if status != 0 {
             return Err(status_to_error(status, error));
         }
-        self.receive_pcm(&mut output)?;
-        Ok(output)
+        self.receive_pcm(output)?;
+        Ok(())
     }
 
     /// Flush internal decoder buffers when switching audio epochs.
@@ -1157,20 +1288,17 @@ impl OpusDecoder {
                 )
             } {
                 0 => {
-                    if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
-                        let Some(count) = pcm.samples_per_ch.checked_mul(pcm.channels as usize)
-                        else {
-                            unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+                    if pcm.samples_per_ch > 0 {
+                        if pcm.samples.is_null() || pcm.channels != self.channels {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "Opus decoded PCM sample count overflow",
+                                "invalid Opus PCM frame",
                             ));
-                        };
+                        }
+                        let count = pcm_sample_count(pcm.samples_per_ch, self.channels)?;
+                        // Borrowed from the decoder until the next receive.
                         let slice = unsafe { slice::from_raw_parts(pcm.samples, count) };
                         output.extend_from_slice(slice);
-                    }
-                    if !pcm.samples.is_null() {
-                        unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
                     }
                 }
                 1 => return Ok(()),
@@ -1236,6 +1364,19 @@ impl AudioResampler {
 
     /// Process interleaved 48 kHz stereo `f32` samples through the resampler.
     pub fn process(&mut self, input_interleaved_pcm: &[f32]) -> io::Result<Vec<f32>> {
+        let mut output = Vec::new();
+        self.process_into(input_interleaved_pcm, &mut output)?;
+        Ok(output)
+    }
+
+    /// Resample directly into reusable storage. Output length is the actual
+    /// interleaved sample count, including drift correction.
+    pub fn process_into(
+        &mut self,
+        input_interleaved_pcm: &[f32],
+        output: &mut Vec<f32>,
+    ) -> io::Result<()> {
+        output.clear();
         let channels = self.channels as usize;
         if !input_interleaved_pcm.len().is_multiple_of(channels) {
             return Err(io::Error::new(
@@ -1247,40 +1388,43 @@ impl AudioResampler {
             ));
         }
         if input_interleaved_pcm.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let samples_per_ch = input_interleaved_pcm.len() / channels;
-        let mut pcm = RawAudioPcm::default();
         let mut error = ErrorBuffer::default();
-        let status = unsafe {
-            (self.library.api().audio_resampler_process)(
-                self.pointer.as_ptr(),
-                input_interleaved_pcm.as_ptr(),
-                samples_per_ch,
-                &mut pcm,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if status != 0 {
-            return Err(status_to_error(status, error));
-        }
-        let result = if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
-            let Some(count) = pcm.samples_per_ch.checked_mul(pcm.channels as usize) else {
-                unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "audio resampler PCM sample count overflow",
-                ));
+        loop {
+            let mut pcm = RawAudioPcm {
+                samples: output.as_mut_ptr(),
+                samples_per_ch: output.capacity() / channels,
+                channels: self.channels,
+                sample_rate: self.sample_rate,
             };
-            unsafe { slice::from_raw_parts(pcm.samples, count) }.to_vec()
-        } else {
-            Vec::new()
-        };
-        if !pcm.samples.is_null() {
-            unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+            let status = unsafe {
+                (self.library.api().audio_resampler_process)(
+                    self.pointer.as_ptr(),
+                    input_interleaved_pcm.as_ptr(),
+                    samples_per_ch,
+                    &mut pcm,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            if status != 0 && status != 1 {
+                return Err(status_to_error(status, error));
+            }
+            let count = pcm_sample_count(pcm.samples_per_ch, self.channels)?;
+            if status == 1 && count > output.capacity() {
+                // Capacity query consumed no samples and did not advance swr.
+                output.try_reserve(count).map_err(io::Error::other)?;
+                continue;
+            }
+            if status != 0 || count > output.capacity() || pcm.channels != self.channels {
+                return Err(io::Error::other("invalid resampler output size"));
+            }
+            // SAFETY: ABI 8 writes exactly count packed floats on success.
+            unsafe { output.set_len(count) };
+            return Ok(());
         }
-        Ok(result)
     }
 
     /// Return the internal resampler delay in samples per channel at 48 kHz.
@@ -1293,6 +1437,13 @@ impl Drop for AudioResampler {
     fn drop(&mut self) {
         unsafe { (self.library.api().audio_resampler_close)(self.pointer.as_ptr()) };
     }
+}
+
+fn pcm_sample_count(frames: usize, channels: u32) -> io::Result<usize> {
+    frames
+        .checked_mul(channels as usize)
+        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PCM sample count overflow"))
 }
 
 fn status_to_error(status: i32, error: ErrorBuffer) -> io::Error {
@@ -1349,6 +1500,7 @@ type OpenEncoder = unsafe extern "C" fn(
     u32,
     i32,
     u32,
+    i32,
     *mut RawSessionInfo,
     *mut *mut c_void,
     *mut c_char,
@@ -1356,12 +1508,23 @@ type OpenEncoder = unsafe extern "C" fn(
 ) -> i32;
 type SetEncoderBitrate = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
 type SendEncoder =
-    unsafe extern "C" fn(*mut c_void, *mut c_void, i64, i32, *mut c_char, usize) -> i32;
+    unsafe extern "C" fn(*mut c_void, *mut c_void, i64, i32, i32, *mut c_char, usize) -> i32;
 type ReceiveEncoder = unsafe extern "C" fn(*mut c_void, *mut RawPacket, *mut c_char, usize) -> i32;
 type OpenDecoder =
     unsafe extern "C" fn(i32, *mut RawSessionInfo, *mut *mut c_void, *mut c_char, usize) -> i32;
 type SendDecoder =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, u64, i64, *mut c_char, usize) -> i32;
+type SendOwnedDecoder = unsafe extern "C" fn(
+    *mut c_void,
+    *mut u8,
+    usize,
+    u64,
+    i64,
+    unsafe extern "C" fn(*mut c_void, *mut u8),
+    *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
 type ReceiveDecoder = unsafe extern "C" fn(
     *mut c_void,
     *mut RawDecodedFrame,
@@ -1379,6 +1542,8 @@ type OpenPresenter = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type ResizePresenter = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
+type PresentCandidate =
+    unsafe extern "C" fn(*mut c_void, i32, *mut RawPresentResult, *mut c_char, usize) -> i32;
 type PresentFlagOp = unsafe extern "C" fn(*mut c_void, i32, *mut c_char, usize) -> i32;
 type RecoverPresenter =
     unsafe extern "C" fn(*mut c_void, u32, u32, *mut RawPresenterInfo, *mut c_char, usize) -> i32;
@@ -1444,12 +1609,17 @@ struct Api {
     encoder_close: CloseSession,
     decoder_open: OpenDecoder,
     decoder_send: SendDecoder,
+    decoder_send_owned: SendOwnedDecoder,
+    decoder_retry: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> i32,
+    decoder_flush: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_char, usize) -> i32,
     decoder_receive: ReceiveDecoder,
     decoder_close: CloseSession,
     presenter_open: OpenPresenter,
     presenter_resize: ResizePresenter,
     presenter_set_expected_size: ResizePresenter,
-    presenter_present_last: PresentFlagOp,
+    presenter_retire_candidate: CloseSession,
+    presenter_present_candidate: PresentCandidate,
+    presenter_repaint: PresentFlagOp,
     presenter_clear: PresentFlagOp,
     presenter_recover: RecoverPresenter,
     presenter_close: CloseSession,
@@ -1478,14 +1648,18 @@ impl Api {
             // Check the ABI before resolving or calling any version-specific entry point.
             let lookup = |name: &CStr| GetProcAddress(module, PCSTR(name.as_ptr().cast()));
             let abi: unsafe extern "C" fn() -> u32 = symbol(lookup, c"mio_ffmpeg_bridge_abi")?;
-            let actual_abi = abi();
-            if actual_abi != BRIDGE_ABI_VERSION {
-                return Err(io::Error::other(format!(
-                    "media bridge ABI does not match this adapter (expected {BRIDGE_ABI_VERSION}, got {actual_abi})"
-                )));
-            }
+            Self::validate_abi(abi())?;
             Self::resolve(lookup)
         }
+    }
+
+    fn validate_abi(actual: u32) -> io::Result<()> {
+        if actual != BRIDGE_ABI_VERSION {
+            return Err(io::Error::other(format!(
+                "media bridge ABI does not match this adapter (expected {BRIDGE_ABI_VERSION}, got {actual})"
+            )));
+        }
+        Ok(())
     }
 
     unsafe fn resolve(lookup: impl Fn(&CStr) -> FARPROC + Copy) -> io::Result<Self> {
@@ -1502,12 +1676,17 @@ impl Api {
                 encoder_close: symbol(lookup, c"mio_encoder_close")?,
                 decoder_open: symbol(lookup, c"mio_decoder_open")?,
                 decoder_send: symbol(lookup, c"mio_decoder_send")?,
+                decoder_send_owned: symbol(lookup, c"mio_decoder_send_owned")?,
+                decoder_retry: symbol(lookup, c"mio_decoder_retry")?,
+                decoder_flush: symbol(lookup, c"mio_decoder_flush")?,
                 decoder_receive: symbol(lookup, c"mio_decoder_receive")?,
                 decoder_close: symbol(lookup, c"mio_decoder_close")?,
                 presenter_open: symbol(lookup, c"mio_presenter_open")?,
                 presenter_resize: symbol(lookup, c"mio_presenter_resize")?,
                 presenter_set_expected_size: symbol(lookup, c"mio_presenter_set_expected_size")?,
-                presenter_present_last: symbol(lookup, c"mio_presenter_present_last")?,
+                presenter_retire_candidate: symbol(lookup, c"mio_presenter_retire_candidate")?,
+                presenter_present_candidate: symbol(lookup, c"mio_presenter_present_candidate")?,
+                presenter_repaint: symbol(lookup, c"mio_presenter_repaint")?,
                 presenter_clear: symbol(lookup, c"mio_presenter_clear")?,
                 presenter_recover: symbol(lookup, c"mio_presenter_recover")?,
                 presenter_close: symbol(lookup, c"mio_presenter_close")?,
@@ -1622,7 +1801,7 @@ impl RawSessionInfo {
 
 #[repr(C)]
 struct RawPacket {
-    data: *mut u8,
+    data: *const u8,
     size: usize,
     pts_ms: i64,
     key: i32,
@@ -1694,7 +1873,7 @@ struct RawPresentResult {
 
 #[repr(C)]
 struct RawAudioPacket {
-    data: *mut u8,
+    data: *const u8,
     size: usize,
     pts_samples: i64,
 }
@@ -1729,19 +1908,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_missing_crop_before_using_any_session_function() {
+    fn owned_packet_zeroes_spare_bytes_without_moving_the_payload() {
+        let mut bytes = vec![0xa5; 3 + HwZeroCopyDecoder::INPUT_PADDING];
+        bytes.truncate(3);
+        let data = bytes.as_mut_ptr();
+        let mut owner = std::mem::ManuallyDrop::new(padded_packet(bytes).unwrap());
+        assert_eq!(owner.as_ptr(), data.cast_const());
+        assert_eq!(&owner[..3], &[0xa5; 3]);
+        assert_eq!(&owner[3..], &[0; HwZeroCopyDecoder::INPUT_PADDING]);
+        let capacity = std::ptr::without_provenance_mut(owner.capacity());
+        unsafe { release_packet(capacity, owner.as_mut_ptr()) };
+    }
+
+    #[test]
+    fn interleaved_capacity_uses_actual_drift_corrected_frames() {
+        for frames in [0, 957, 960, 963] {
+            assert_eq!(pcm_sample_count(frames, 2).unwrap(), frames * 2);
+        }
+        assert!(pcm_sample_count(usize::MAX, 2).is_err());
+        assert!(pcm_sample_count(isize::MAX as usize / 4, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_old_or_incomplete_presentation_contract() {
+        assert!(Api::validate_abi(6).is_err());
+        assert!(Api::validate_abi(7).is_err());
+        Api::validate_abi(8).unwrap();
         unsafe extern "system" fn unused() -> isize {
             unreachable!()
         }
-        // SAFETY: resolve only fills the table; no function pointer is invoked.
-        let result = unsafe {
-            Api::resolve(|name| (name != c"mio_presenter_set_expected_size").then_some(unused))
-        };
-        let error = result.err().expect("crop is required");
-        assert_eq!(
-            error.to_string(),
-            "media bridge lacks mio_presenter_set_expected_size"
-        );
+        for missing in [
+            c"mio_presenter_set_expected_size",
+            c"mio_presenter_retire_candidate",
+            c"mio_presenter_present_candidate",
+            c"mio_presenter_repaint",
+            c"mio_decoder_send_owned",
+            c"mio_decoder_retry",
+            c"mio_decoder_flush",
+        ] {
+            // SAFETY: resolve only fills the table; no function pointer is invoked.
+            let result = unsafe { Api::resolve(|name| (name != missing).then_some(unused)) };
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                format!("media bridge lacks {}", missing.to_str().unwrap())
+            );
+        }
     }
 
     #[test]

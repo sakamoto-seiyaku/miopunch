@@ -1082,6 +1082,38 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.send_normal_datagram_wait(data, tag)
     }
 
+    /// Try admission without eviction. On pressure the first field returns
+    /// ownership. The second is the normal FIFO head at the same instant.
+    /// Pass None for high priority, or (tag, pending frame ceiling) for normal.
+    pub fn try_send_datagram_non_evicting(
+        &self,
+        data: Bytes,
+        normal: Option<(u64, std::num::NonZeroUsize)>,
+    ) -> Result<(Option<Bytes>, Option<u64>), SendDatagramError> {
+        self.inner.try_send_datagram_non_evicting(data, normal)
+    }
+
+    /// Wait under the same normal frame ceiling used for immediate admission.
+    pub fn send_normal_datagram_wait_bounded(
+        &self,
+        data: Bytes,
+        tag: u64,
+        max_pending: std::num::NonZeroUsize,
+    ) -> SendDatagram<'_> {
+        self.inner
+            .send_normal_datagram_wait_bounded(data, tag, max_pending)
+    }
+
+    /// FIFO head, frame count, charged bytes and wrapping packetized payload bytes.
+    pub fn normal_datagram_backlog(&self) -> (Option<u64>, usize, usize, u64) {
+        self.inner.normal_datagram_backlog()
+    }
+
+    /// Retract all queued normal fragments matching any supplied tag.
+    pub fn purge_datagrams_by_tags(&self, tags: &[u64]) -> usize {
+        self.inner.purge_datagrams_by_tags(tags)
+    }
+
     /// Remove only unpacketized normal datagrams with this exact tag.
     pub fn purge_datagrams_by_tag(&self, tag: u64) -> usize {
         self.inner.purge_datagrams_by_tag(tag)
@@ -1696,6 +1728,70 @@ mod tests {
         );
         info!("connected");
         Ok((relay, server, client, conn_client, conn_server))
+    }
+
+    #[cfg(all(not(wasm_browser), feature = "unstable-custom-transports"))]
+    #[tokio::test]
+    async fn selector_close_uses_the_observation_generation() -> Result {
+        use crate::endpoint::transports::{
+            ConnectionPathSelector, PathSelection, PathSelectionContext,
+        };
+        #[derive(Debug)]
+        struct Selector(tokio::sync::mpsc::UnboundedSender<usize>);
+        impl ConnectionPathSelector for Selector {
+            fn select(&self, _: &PathSelectionContext<'_>) -> PathSelection {
+                PathSelection::none()
+            }
+            fn connection_closed(&self, generation: usize) {
+                let _ = self.0.send(generation);
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .connection_path_selector(std::sync::Arc::new(Selector(tx)))
+            .bind()
+            .await?;
+        let (local, remote) = tokio::join!(client.connect(server.addr(), TEST_ALPN), async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let local = local.unwrap();
+        let generation = local.inner.observation_generation();
+        remote.close(0u32.into(), b"done");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap(),
+            Some(generation)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_normal_admission_and_bulk_recall() -> Result {
+        use std::num::NonZeroUsize;
+        let (_guard, _server, _client, conn, _peer) = connect_with_relay().await?;
+        let limit = NonZeroUsize::MIN;
+        let data = bytes::Bytes::from_static(b"packet");
+        let admit = |tag| {
+            conn.try_send_datagram_non_evicting(data.clone(), Some((tag, limit)))
+                .unwrap()
+        };
+        assert_eq!(admit(7), (None, Some(7)));
+        assert_eq!(admit(8), (Some(data.clone()), Some(7)));
+        assert_eq!(conn.normal_datagram_backlog().1, 1);
+        assert_eq!(conn.purge_datagrams_by_tags(&[6, 7, 7]), 1);
+        assert_eq!(conn.normal_datagram_backlog().0, None);
+        conn.send_normal_datagram_wait_bounded(data.clone(), 8, limit)
+            .await
+            .unwrap();
+        assert_eq!(conn.purge_datagrams_by_tag(8), 1);
+        Ok(())
     }
 
     #[tokio::test]

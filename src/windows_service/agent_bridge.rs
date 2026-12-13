@@ -7,7 +7,7 @@
 //! production and `tokio::io::duplex` in cross-platform automated tests.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     future::Future,
     io,
     pin::Pin,
@@ -47,9 +47,10 @@ use super::{
 use crate::{
     desktop_input::{Input, PhysicalKey, Point, Rect},
     desktop_stream::{
-        AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
-        DisplayTopology, HostControlItem, HostSession, HostStreamItem, SasDispatcher,
-        StreamSettings, VerifiedCapture, ViewerEvent, ViewerPrefsStore, cursor_sync::CursorUpdate,
+        AudioHostState, AudioResetReason, BacklogSignal, CaptureFrames, Codec, CtrlAltDelOutcome,
+        DesktopStreamHost, DisplayTopology, HostControlItem, HostSession, HostStreamItem,
+        SasDispatcher, StreamSettings, VerifiedCapture, ViewerEvent, ViewerPrefsStore,
+        cursor_sync::CursorUpdate,
     },
     desktop_stream_wire::KeyframeReason,
     native_desktop_input::{DesktopHost, DesktopInputEndReason, FocusStop, HeldInput},
@@ -162,12 +163,161 @@ struct StreamReadyInfo {
     topology: DisplayTopology,
 }
 
+#[derive(Default)]
+struct PendingVideo {
+    frames: VecDeque<(Instant, HostStreamItem)>,
+    configuration: Option<HostStreamItem>,
+    waiting: bool,
+    failure: Option<io::Error>,
+}
+
+impl PendingVideo {
+    fn retire(&mut self) {
+        while let Some((_, item)) = self.frames.pop_front() {
+            if let HostStreamItem::Reconfigured { .. } = item {
+                self.configuration = Some(item);
+            }
+        }
+    }
+
+    fn shed_dependents(&mut self) {
+        // The handshake and a pending reset cannot request another IDR until
+        // their first frame arrives. Keep just that independent anchor.
+        let keep = matches!(
+            self.frames.front(),
+            Some((_, HostStreamItem::Reconfigured { .. }))
+        ) || matches!(self.frames.front(), Some((_, HostStreamItem::Frame(frame))) if frame.random_access);
+        self.frames.truncate(usize::from(keep));
+        self.waiting = true;
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.waiting {
+            return false;
+        }
+        let oldest = self.frames.front().and_then(|(_, item)| match item {
+            HostStreamItem::Frame(f) if !f.random_access => self.frames.front(),
+            _ => self.frames.get(1),
+        });
+        if oldest
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(150))
+        {
+            self.shed_dependents();
+            return true;
+        }
+        false
+    }
+
+    fn push(&mut self, mut item: HostStreamItem, now: Instant) -> bool {
+        let idr = match &item {
+            HostStreamItem::Frame(frame) => frame.random_access,
+            HostStreamItem::Reconfigured { .. } => true,
+        };
+        if idr {
+            self.retire();
+            if let Some(mut pending) = self.configuration.take()
+                && let HostStreamItem::Reconfigured { first_frame, .. } = &mut pending
+                && let HostStreamItem::Frame(frame) = &mut item
+            {
+                std::mem::swap(first_frame, frame);
+                item = pending;
+            }
+            self.waiting = false;
+        } else if self.waiting {
+            return false;
+        } else if self.frames.len() == STREAM_FRAME_BUFFER {
+            self.shed_dependents();
+            return true;
+        } else if self.expire(now) {
+            return true;
+        }
+        self.frames.push_back((now, item));
+        false
+    }
+}
+
+struct VideoDelivery {
+    pending: Arc<Mutex<PendingVideo>>,
+    ready: mpsc::Sender<()>,
+    backlog: BacklogSignal,
+}
+
+pub(crate) struct VideoInbox {
+    pending: Arc<Mutex<PendingVideo>>,
+    ready: mpsc::Receiver<()>,
+    backlog: BacklogSignal,
+}
+
+fn video_mailbox(backlog: BacklogSignal) -> (VideoDelivery, VideoInbox) {
+    let pending = Arc::<Mutex<PendingVideo>>::default();
+    let (tx, rx) = mpsc::channel(1);
+    (
+        VideoDelivery {
+            pending: pending.clone(),
+            ready: tx,
+            backlog: backlog.clone(),
+        },
+        VideoInbox {
+            pending,
+            ready: rx,
+            backlog,
+        },
+    )
+}
+
+impl VideoDelivery {
+    fn push(&self, item: HostStreamItem) {
+        if self.pending.lock().unwrap().push(item, Instant::now()) {
+            self.backlog.signal();
+        }
+        let _ = self.ready.try_send(());
+    }
+
+    fn fail(&self, err: io::Error) {
+        // This terminal slot is independent of every picture and wake credit.
+        self.pending.lock().unwrap().failure = Some(err);
+        let _ = self.ready.try_send(());
+    }
+}
+
+impl VideoInbox {
+    pub(crate) async fn recv(&mut self) -> Option<io::Result<HostStreamItem>> {
+        loop {
+            {
+                let mut queue = self.pending.lock().unwrap();
+                if let Some(error) = queue.failure.take() {
+                    queue.frames.clear();
+                    self.ready.close();
+                    return Some(Err(error));
+                }
+                if queue.expire(Instant::now()) {
+                    self.backlog.signal();
+                }
+                if let Some((_, item)) = queue.frames.pop_front() {
+                    if queue.waiting {
+                        self.backlog.signal();
+                    }
+                    return Some(Ok(item));
+                }
+            }
+            self.ready.recv().await?;
+        }
+    }
+}
+
+impl CaptureFrames for VideoInbox {
+    async fn recv(&mut self) -> Option<io::Result<HostStreamItem>> {
+        VideoInbox::recv(self).await
+    }
+}
+
 struct ReadyAgentStream {
+    input_generation: Arc<AtomicU64>,
     stream_id: u64,
     ready: StreamReadyInfo,
     egress: PriorityEgressTx,
     bridge_cancel: CancellationToken,
-    frames_rx: mpsc::Receiver<io::Result<HostStreamItem>>,
+    frames_rx: VideoInbox,
     controls_rx: mpsc::Receiver<HostControlItem>,
     control_task: tokio::task::JoinHandle<()>,
     audio: Arc<AudioInbox<AgentAudioControl>>,
@@ -251,13 +401,13 @@ async fn pump_reliable_controls(
 }
 
 struct ActiveStreamBridge {
+    input_generation: Arc<AtomicU64>,
+    latest_reconfigure: Arc<AtomicU64>,
     inputs: crate::desktop_stream::InputCapabilities,
     session: SessionScope,
     agent_generation: u64,
     ready_tx: Option<oneshot::Sender<Result<StreamReadyInfo, io::Error>>>,
-    frames_tx: mpsc::Sender<io::Result<HostStreamItem>>,
-    // Reserve room for a terminal error even when video fills its backlog.
-    failure_tx: Option<mpsc::OwnedPermit<io::Result<HostStreamItem>>>,
+    frames_tx: VideoDelivery,
     displays_tx: watch::Sender<Option<DisplayTopology>>,
     cursor_slot: Arc<CoalescedCursorSlot>,
     audio: Arc<AudioInbox<AgentAudioControl>>,
@@ -273,8 +423,8 @@ impl ActiveStreamBridge {
         }
         if let Some(tx) = self.ready_tx.take() {
             let _ = tx.send(Err(err));
-        } else if let Some(permit) = self.failure_tx.take() {
-            drop(permit.send(Err(err)));
+        } else {
+            self.frames_tx.fail(err);
         }
         self.cancel.cancel();
     }
@@ -809,16 +959,26 @@ impl AgentBridgeHub {
         egress: &PriorityEgressTx,
         stream_id: u64,
         settings: StreamSettings,
+        candidates: &[Codec],
     ) -> bool {
         let _guard = self
             .host_mute_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let host_mute_enabled = self.current_host_mute_enabled_locked();
-        egress.send_p0_control(ControlMessage::StreamStart {
-            stream_id,
-            settings,
-            host_mute_enabled,
+        egress.send_p0_control(if candidates.len() == 1 {
+            ControlMessage::StreamStart {
+                stream_id,
+                settings,
+                host_mute_enabled,
+            }
+        } else {
+            ControlMessage::StreamStartOffer {
+                stream_id,
+                settings,
+                host_mute_enabled,
+                candidates: candidates.to_vec(),
+            }
         })
     }
 
@@ -1187,6 +1347,9 @@ impl AgentBridgeHub {
                             encoder_implementation,
                         ) {
                             Ok(capture) => {
+                                stream
+                                    .latest_reconfigure
+                                    .store(reconfigure_epoch, Ordering::Release);
                                 stream.pending_reconfigure = Some(PendingStreamReconfigure {
                                     reconfigure_epoch,
                                     capture,
@@ -1311,6 +1474,27 @@ impl AgentBridgeHub {
             },
             IpcFrame::Binary(bin) => match bin.channel {
                 BinaryChannelKind::VideoFrame => {
+                    // This pipe is the sole ordered reader. Allow input and
+                    // disconnects through both locks while assembling bytes.
+                    let mut reader = {
+                        let slot = self.active_stream.lock().unwrap();
+                        let Some(stream) = slot.as_ref().filter(|s| {
+                            s.agent_generation == generation && !s.cancel.is_cancelled()
+                        }) else {
+                            return false;
+                        };
+                        stream.media.clone()
+                    };
+                    drop(state);
+                    let packet = reader.video_owned(bin.payload);
+                    let current = self.active_agent.lock().unwrap_or_else(|e| e.into_inner());
+                    if !current
+                        .current
+                        .as_ref()
+                        .is_some_and(|agent| agent.generation == generation)
+                    {
+                        return false;
+                    }
                     let mut request_idr_stream: Option<u64> = None;
                     {
                         let mut slot = self.active_stream.lock().unwrap();
@@ -1318,7 +1502,10 @@ impl AgentBridgeHub {
                             && stream.agent_generation == generation
                             && !stream.cancel.is_cancelled()
                         {
-                            match stream.media.video(&bin.payload) {
+                            if !stream.media.same_video(&reader) {
+                                return false;
+                            }
+                            match packet {
                                 Ok(Some(video)) => {
                                     let video = video.media;
                                     let pending = stream.pending_reconfigure.as_ref();
@@ -1332,28 +1519,44 @@ impl AgentBridgeHub {
                                                 capture: reconf.capture.clone(),
                                                 first_frame: video.frame,
                                                 topology: reconf.topology.clone(),
-                                                on_epoch_switch: None,
+                                                on_epoch_switch: {
+                                                    let latest = stream.latest_reconfigure.clone();
+                                                    let generation =
+                                                        stream.input_generation.clone();
+                                                    let stream_id = stream.session.stream_id;
+                                                    let reconfigure_epoch =
+                                                        reconf.reconfigure_epoch;
+                                                    let egress = egress.clone();
+                                                    let cancel = stream.cancel.clone();
+                                                    Some(Box::new(move || {
+                                                        if cancel.is_cancelled()
+                                                            || latest.load(Ordering::Acquire)
+                                                                != reconfigure_epoch
+                                                        {
+                                                            return;
+                                                        }
+                                                        let input_generation = generation
+                                                            .fetch_add(1, Ordering::AcqRel)
+                                                            + 1;
+                                                        if !egress.send_p0_control(
+                                                            ControlMessage::StreamInputCommit {
+                                                                stream_id,
+                                                                reconfigure_epoch,
+                                                                input_generation,
+                                                            },
+                                                        ) {
+                                                            cancel.cancel();
+                                                        }
+                                                    }))
+                                                },
                                             }
                                         }
                                         // Don't deliver new-epoch deltas before their IDR.
                                         Some(_) => return false,
                                         None => HostStreamItem::Frame(video.frame),
                                     };
-                                    let is_reconf_delivery = pending.is_some();
-                                    match stream.frames_tx.try_send(Ok(item)) {
-                                        Ok(()) => {
-                                            if is_reconf_delivery {
-                                                stream.pending_reconfigure = None;
-                                            }
-                                        }
-                                        Err(mpsc::error::TrySendError::Full(_)) => {
-                                            // Keep pending_reconfigure sticky and re-arm an IDR
-                                            // keyframe back at the Agent on Service-side drops!
-                                            request_idr_stream =
-                                                Some(video.scope.session.stream_id);
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(_)) => {}
-                                    }
+                                    stream.frames_tx.push(item);
+                                    stream.pending_reconfigure = None;
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
@@ -1538,9 +1741,10 @@ impl AgentBridgeHub {
     /// its channels to the consumer. Cancellation while waiting is a clean exit.
     async fn start_stream(
         &self,
-        codec: Codec,
+        candidates: &[Codec],
         mut initial_settings: StreamSettings,
         parent: CancellationToken,
+        backlog: BacklogSignal,
     ) -> io::Result<Option<ReadyAgentStream>> {
         let Some((agent_generation, egress)) = self.active_egress_with_generation() else {
             return Err(io::Error::new(
@@ -1550,15 +1754,10 @@ impl AgentBridgeHub {
         };
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        initial_settings.codec = codec;
+        initial_settings.codec = candidates[0];
 
         let (ready_tx, ready_rx) = oneshot::channel();
-        let (frames_tx, frames_rx) =
-            mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER + 1);
-        let failure_tx = frames_tx
-            .clone()
-            .try_reserve_owned()
-            .expect("new stream channel");
+        let (frames_tx, frames_rx) = video_mailbox(backlog);
         let (controls_tx, controls_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
         let (displays_tx, displays_rx) = watch::channel(None);
         let cursor_slot = CoalescedCursorSlot::new();
@@ -1570,6 +1769,7 @@ impl AgentBridgeHub {
             STREAM_CONTROL_BUFFER,
         ));
         let bridge_cancel = parent.child_token();
+        let input_generation = Arc::new(AtomicU64::new(1));
 
         {
             let mut slot = self.active_stream.lock().unwrap();
@@ -1577,12 +1777,13 @@ impl AgentBridgeHub {
                 previous.cancel.cancel();
             }
             *slot = Some(ActiveStreamBridge {
+                input_generation: input_generation.clone(),
+                latest_reconfigure: Arc::default(),
                 inputs: Default::default(),
                 session: session_scope,
                 agent_generation,
                 ready_tx: Some(ready_tx),
                 frames_tx,
-                failure_tx: Some(failure_tx),
                 displays_tx,
                 cursor_slot: Arc::clone(&cursor_slot),
                 audio: Arc::clone(&audio),
@@ -1592,7 +1793,7 @@ impl AgentBridgeHub {
             });
         }
 
-        if !self.send_stream_start_serialized(&egress, stream_id, initial_settings) {
+        if !self.send_stream_start_serialized(&egress, stream_id, initial_settings, candidates) {
             self.cleanup_stream(stream_id);
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -1634,6 +1835,14 @@ impl AgentBridgeHub {
             }
         };
 
+        if !candidates.contains(&ready.capture.selected_codec()) {
+            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+            self.cleanup_stream(stream_id);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "agent chose unoffered codec",
+            ));
+        }
         let control_task = tokio::spawn(pump_reliable_controls(
             displays_rx,
             cursor_slot,
@@ -1642,6 +1851,7 @@ impl AgentBridgeHub {
         ));
 
         Ok(Some(ReadyAgentStream {
+            input_generation,
             stream_id,
             ready,
             egress,
@@ -1722,31 +1932,17 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let mut candidates = session
-                .offer()
-                .initial_codecs()
-                .to_vec()
-                .into_iter()
-                .peekable();
-            let stream = loop {
-                let codec = candidates.next().expect("validated nonempty codec offer");
-                session.select_codec(&[codec])?;
-                match self
-                    .hub
-                    .start_stream(codec, session.initial_settings(), session.cancellation())
-                    .await
-                {
-                    Err(e)
-                        if e.kind() == io::ErrorKind::Unsupported
-                            && candidates.peek().is_some()
-                            && !session.cancellation().is_cancelled() =>
-                    {
-                        continue;
-                    }
-                    result => break result?,
-                }
-            };
+            let stream = self
+                .hub
+                .start_stream(
+                    session.offer().initial_codecs(),
+                    session.initial_settings(),
+                    session.cancellation(),
+                    session.backlog_signal(),
+                )
+                .await?;
             let Some(ReadyAgentStream {
+                input_generation,
                 stream_id,
                 ready,
                 egress,
@@ -1759,6 +1955,7 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             else {
                 return Ok(());
             };
+            session.select_codec(&[ready.capture.selected_codec()])?;
             session.set_input_capabilities(ready.inputs);
             session.set_audio_capture(crate::desktop_stream::AudioCaptureKind::WindowsLoopback);
             session.set_displays(ready.topology);
@@ -1773,16 +1970,15 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                         biased;
                         _ = audio_cancel.cancelled() => break,
                         result = async {
-                            match audio.next().await {
-                                Some(AudioIn::Control(AgentAudioControl::State { state, host_muted })) => {
+                            match audio.next_timed().await {
+                                Some((_, AudioIn::Control(AgentAudioControl::State { state, host_muted }))) => {
                                     audio_sender.update_host_state(state, host_muted).await.map(|()| true)
                                 }
-                                Some(AudioIn::Control(AgentAudioControl::Reset(reason))) => {
+                                Some((_, AudioIn::Control(AgentAudioControl::Reset(reason)))) => {
                                     audio_sender.reset_epoch(reason).await.map(|_| true)
                                 }
-                                Some(AudioIn::Frame(packet)) => {
-                                    let _ = audio_sender.enqueue_frame(packet.frame);
-                                    Ok(true)
+                                Some((at, AudioIn::Frame(packet))) => {
+                                    audio_sender.enqueue_realtime_at(packet.frame, at).map(|()| true)
                                 }
                                 None => Ok(false),
                             }
@@ -1805,7 +2001,7 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             });
 
             let mut settings_rx = session.settings_updates();
-            let keyframe_flag = session.keyframe_request();
+            let mut recovery = session.recovery_epochs();
             let media_backlog_resets = session.media_backlog_resets();
             let mut telemetry = session.telemetry();
             let pump_egress = egress.clone();
@@ -1816,6 +2012,11 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                     stream_id,
                     enabled: last_audio_enabled,
                 });
+                let started = Instant::now();
+                let mut path = None;
+                let mut path_generation = 0u64;
+                let mut packet_loss_total = 0u64;
+                let mut base_delivery = 0;
                 let mut tick = tokio::time::interval(STREAM_TELEMETRY_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
@@ -1839,19 +2040,35 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                                 });
                             }
                         }
-                        _ = tick.tick() => {
-                            if keyframe_flag.swap(false, Ordering::AcqRel) {
+                        changed = recovery.changed() => {
+                            if changed.is_err() { break; }
+                            if recovery.borrow_and_update().is_some() {
                                 pump_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
                                     stream_id,
                                     reason: KeyframeReason::Explicit,
                                 });
                             }
+                        }
+                        _ = tick.tick() => {
                             let sample = telemetry.sample();
                             let backlog_resets = media_backlog_resets.load(Ordering::Acquire);
-                            pump_egress.send_p0_control(ControlMessage::StreamTelemetry {
+                            let current = (sample.path_id, sample.route);
+                            let delivered = telemetry.delivery_count();
+                            if path != Some(current) {
+                                path = Some(current);
+                                path_generation += 1;
+                                packet_loss_total = 0;
+                                base_delivery = delivered;
+                            } else {
+                                packet_loss_total = packet_loss_total.saturating_add(sample.packet_loss_delta);
+                            }
+                            pump_egress.send_p0_control(ControlMessage::StreamObservation {
                                 stream_id,
+                                path_generation,
+                                sample_ms: started.elapsed().as_millis() as u64,
+                                delivered_total: delivered.saturating_sub(base_delivery),
                                 rtt_ms: sample.rtt_ms,
-                                packet_loss_delta: sample.packet_loss_delta,
+                                packet_loss_total,
                                 route: sample.route,
                                 path_id: sample.path_id,
                                 backlog_resets,
@@ -1862,10 +2079,9 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             });
 
             let input_egress = egress.clone();
-            let input_generation = Arc::new(AtomicU64::new(1));
             let input_gen_cb = Arc::clone(&input_generation);
             let result = session
-                .serve_capture(ready.capture, frames_rx, Some(controls_rx), move |event| {
+                .serve_frame_source(ready.capture, frames_rx, Some(controls_rx), move |event| {
                     match event {
                         ViewerEvent::ReleaseInput => {
                             // P0 control priority with monotonic fence: overtakes video/audio
@@ -2672,7 +2888,7 @@ pub(crate) struct TestStreamHandle {
     pub stream_id: u64,
     pub capture: VerifiedCapture,
     pub topology: DisplayTopology,
-    pub video_rx: mpsc::Receiver<io::Result<HostStreamItem>>,
+    pub video_rx: VideoInbox,
     pub control_rx: mpsc::Receiver<HostControlItem>,
     pub audio_rx: mpsc::Receiver<TestAudioEvent>,
     input_generation: Arc<AtomicU64>,
@@ -2782,6 +2998,7 @@ impl AgentBridgeHub {
         settings: StreamSettings,
     ) -> io::Result<TestStreamHandle> {
         let Some(ReadyAgentStream {
+            input_generation,
             stream_id,
             ready,
             egress,
@@ -2791,7 +3008,12 @@ impl AgentBridgeHub {
             audio,
             ..
         }) = self
-            .start_stream(codec, settings, CancellationToken::new())
+            .start_stream(
+                &[codec],
+                settings,
+                CancellationToken::new(),
+                BacklogSignal::default(),
+            )
             .await?
         else {
             return Err(io::Error::new(
@@ -2838,7 +3060,7 @@ impl AgentBridgeHub {
             video_rx,
             control_rx,
             audio_rx: test_audio_rx,
-            input_generation: Arc::new(AtomicU64::new(1)),
+            input_generation,
             egress,
             hub: Arc::clone(self),
         })
@@ -2850,32 +3072,52 @@ mod generation_state_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn audio_control_backpressure_reserves_a_reset_and_fails_the_whole_stream_on_overflow() {
+    #[tokio::test]
+    async fn saturation_keeps_bootstrap_and_coalesces_until_new_idr() {
+        let signal = BacklogSignal::default();
+        let (tx, mut rx) = video_mailbox(signal.clone());
+        let push = |sequence, random_access| {
+            tx.push(HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: 0,
+                random_access,
+                data: vec![1],
+            }))
+        };
+        push(1, true);
+        for n in 2..=STREAM_FRAME_BUFFER as u64 + 1 {
+            push(n, false);
+        }
+        assert!(signal.take());
+        push(99, false);
+        assert!(!signal.take());
+        assert!(matches!(rx.recv().await, Some(Ok(HostStreamItem::Frame(f))) if f.sequence == 1));
+        assert!(signal.take());
+        push(100, true);
+        assert!(matches!(rx.recv().await, Some(Ok(HostStreamItem::Frame(f))) if f.sequence == 100));
+        assert!(!signal.take());
+    }
+
+    #[tokio::test]
+    async fn audio_control_backpressure_reserves_a_reset_and_fails_the_whole_stream_on_overflow() {
         let session = SessionScope { stream_id: 1 };
-        let (frames_tx, mut frames_rx) = mpsc::channel(2);
-        let failure_tx = frames_tx
-            .clone()
-            .try_reserve_owned()
-            .expect("new stream channel");
-        frames_tx
-            .try_send(Ok(HostStreamItem::Frame(
-                crate::desktop_stream_wire::Frame {
-                    sequence: 1,
-                    capture_us: 0,
-                    random_access: true,
-                    data: vec![1],
-                },
-            )))
-            .ok()
-            .expect("fill the video backlog");
+        let (frames_tx, mut frames_rx) = video_mailbox(BacklogSignal::default());
+        for sequence in 1..=STREAM_FRAME_BUFFER as u64 {
+            frames_tx.push(HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: 0,
+                random_access: sequence == 1,
+                data: vec![1],
+            }));
+        }
         let mut stream = ActiveStreamBridge {
+            input_generation: Arc::new(AtomicU64::new(1)),
+            latest_reconfigure: Arc::default(),
             inputs: Default::default(),
             session,
             agent_generation: 1,
             ready_tx: None,
             frames_tx,
-            failure_tx: Some(failure_tx),
             displays_tx: watch::channel(None).0,
             cursor_slot: CoalescedCursorSlot::new(),
             audio: Arc::new(AudioInbox::new(session, 0, 1, 1)),
@@ -2894,11 +3136,7 @@ mod generation_state_tests {
         stream.push_audio_control(AgentAudioControl::Reset(AudioResetReason::SendBacklog));
         assert_eq!(stream.media.next_audio_epoch(), 2);
         assert!(stream.cancel.is_cancelled());
-        assert!(matches!(
-            frames_rx.try_recv(),
-            Ok(Ok(HostStreamItem::Frame(_)))
-        ));
-        assert!(matches!(frames_rx.try_recv(), Ok(Err(err))
+        assert!(matches!(frames_rx.recv().await, Some(Err(err))
             if err.to_string() == "Desktop Agent audio control backlog exhausted"));
     }
 

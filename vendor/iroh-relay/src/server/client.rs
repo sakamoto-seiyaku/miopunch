@@ -216,12 +216,8 @@ impl Client {
         self.packet_queue.try_send(Packet { src, data })
     }
 
-    pub(super) fn try_send_peer_gone(
-        &self,
-        key: EndpointId,
-    ) -> Result<(), TrySendError<RelayToClientMsg>> {
-        self.message_queue
-            .try_send(RelayToClientMsg::EndpointGone(key))
+    pub(super) fn control_queue(&self) -> mpsc::Sender<RelayToClientMsg> {
+        self.message_queue.clone()
     }
 
     pub(super) fn try_send_health(
@@ -352,6 +348,37 @@ struct Actor<S> {
     metrics: Arc<Metrics>,
 }
 
+enum Traffic {
+    Inbound(Option<Result<ClientToRelayMsg, RelayRecvError>>),
+    Packet(Option<Packet>),
+    Control(Option<RelayToClientMsg>),
+}
+
+// Advance past the winner, not the initial preference. Even a permanently
+// pending third lane must not give either busy direction two successive turns.
+fn poll_turn<T>(
+    next: &mut usize,
+    mut poll: impl FnMut(usize) -> std::task::Poll<T>,
+) -> std::task::Poll<T> {
+    for offset in 0..3 {
+        let lane = (*next + offset) % 3;
+        if let std::task::Poll::Ready(item) = poll(lane) {
+            *next = (lane + 1) % 3;
+            return std::task::Poll::Ready(item);
+        }
+    }
+    std::task::Poll::Pending
+}
+
+#[test]
+fn ready_upload_cannot_starve_reverse_or_control() {
+    use std::task::Poll;
+    let mut next = 0;
+    for lane in [0, 1, 2, 0, 1, 2] {
+        assert_eq!(poll_turn(&mut next, Poll::Ready), Poll::Ready(lane));
+    }
+}
+
 impl<S> Actor<S>
 where
     S: BytesStreamSink,
@@ -390,6 +417,7 @@ where
         ping_interval.tick().await;
 
         let mut rate_limit_notified = false;
+        let mut next = 0;
 
         loop {
             tokio::select! {
@@ -412,28 +440,6 @@ where
                             .map_err(|err| e!(RunError::WriteFrame, err))?;
                     }
                 }
-                maybe_frame = self.stream.next() => {
-                    self
-                        .handle_frame(maybe_frame)
-                        .await?;
-                    // reset the ping interval, we just received a message
-                    ping_interval.reset();
-                }
-                // Second priority, sending regular packets
-                packet = self.packet_send_queue.recv() => {
-                    let packet = packet.ok_or_else(|| e!(RunError::HandleDropped))?;
-                    self.send_packet(packet)
-                        .await
-                        .map_err(|err| e!(RunError::PacketSend, err))?;
-                }
-                // Last priority, sending other message
-                message = self.message_send_queue.recv() => {
-                    let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
-                    trace!("send {message:?}");
-                    self.write_frame(message)
-                        .await
-                        .map_err(|err| e!(RunError::WriteFrame, err))?;
-                }
                 _ = self.ping_tracker.timeout() => {
                     trace!("pong timed out");
                     break;
@@ -446,6 +452,27 @@ where
                     self.write_frame(RelayToClientMsg::Ping(data))
                         .await
                         .map_err(|err| e!(RunError::WriteFrame, err))?;
+                }
+                traffic = std::future::poll_fn(|cx| {
+                    poll_turn(&mut next, |lane| match lane {
+                        0 => std::pin::pin!(self.stream.next()).poll(cx).map(Traffic::Inbound),
+                        1 => self.packet_send_queue.poll_recv(cx).map(Traffic::Packet),
+                        _ => self.message_send_queue.poll_recv(cx).map(Traffic::Control),
+                    })
+                }) => match traffic {
+                    Traffic::Inbound(frame) => {
+                        self.handle_frame(frame).await?;
+                        ping_interval.reset();
+                    }
+                    Traffic::Packet(Some(packet)) => self.send_packet(packet)
+                        .await.map_err(|err| e!(RunError::PacketSend, err))?,
+                    Traffic::Control(Some(message)) => {
+                        // A new sender generation may have registered since cleanup.
+                        if !matches!(&message, RelayToClientMsg::EndpointGone(id) if self.clients.connected(*id)) {
+                            self.write_frame(message).await.map_err(|err| e!(RunError::WriteFrame, err))?;
+                        }
+                    }
+                    _ => return Err(e!(RunError::HandleDropped)),
                 }
             }
 
@@ -537,6 +564,7 @@ where
                 }
                 self.metrics.bytes_recv.inc_by(packet_len as u64);
             }
+            ClientToRelayMsg::Prepared(_) => unreachable!("decoder emits datagrams"),
             ClientToRelayMsg::Ping(data) => {
                 self.metrics.got_ping.inc();
                 // TODO: add rate limiter

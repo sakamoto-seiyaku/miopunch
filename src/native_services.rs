@@ -17,7 +17,9 @@ use crate::{
         GuestInvitation, GuestStatus, LocalGuestStatus, Service, ServiceAccess, ServiceAction,
         ServiceRule,
     },
-    service_protocol::{MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle},
+    service_protocol::{
+        MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle, VerifiedMemberDelta,
+    },
 };
 use miocube_types::{
     DigestId,
@@ -70,6 +72,18 @@ impl Drop for PendingReceiver<'_> {
     }
 }
 
+async fn verify_policy<T: Send + 'static>(
+    verify: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, ClientError> {
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = WORKERS.acquire().await?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        verify()
+    })
+    .await??)
+}
+
 impl PolicyCommits {
     pub(crate) fn new(
         node: &Arc<Mutex<NativeNetwork>>,
@@ -97,28 +111,27 @@ impl PolicyCommits {
         services: &mut NativeServices,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
-        access: ServiceAccess,
+        access: Arc<ServiceAccess>,
     ) {
         if let Some(vn) = services
             .virtual_network
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            vn.notify_policy_changed(node, &access, services.guest.is_some());
+            vn.notify_shared_policy_changed(node, access.clone(), services.guest.is_some());
         }
         // Each service ledger write publishes here. Between writes only a new
         // committed management record or the wall clock can change access.
         let now = crate::service_policy::now();
         let next_expiry = access
             .ledger
-            .guests()
+            .next_guest_expiry(now)
             .into_iter()
-            .filter(|grant| !grant.ended && grant.guest.is_some() && grant.expires > now)
-            .map(|grant| grant.expires)
+            .chain(services.guest_expiry.filter(|expiry| *expiry > now))
             .min()
             .unwrap_or(u64::MAX);
         let published = PublishedAccess {
-            management_records: access.auth.headers().len(),
+            revision: access.auth.revision(),
             valid_at: now..next_expiry,
         };
         if let Some(terminal) = services
@@ -126,44 +139,52 @@ impl PolicyCommits {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            terminal.enforce_access(&access);
+            terminal.enforce_shared_access(access.clone());
         }
         if let Some(web) = services.web.as_ref().and_then(std::sync::Weak::upgrade) {
-            web.enforce_access(&access);
+            web.enforce_shared_access(access.clone());
         }
         if let Some(forwarding) = services
             .forwarding
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            forwarding.enforce_access(&access);
+            forwarding.enforce_shared_access(access.clone());
         }
         if let Some(clipboard) = services
             .clipboard
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            clipboard.enforce_access(&access);
+            clipboard.enforce_shared_access(access.clone());
         }
         if let Some(input) = services
             .desktop_input
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            input.enforce_access(&access);
+            input.enforce_shared_access(access.clone());
         }
         if let Some(stream) = services
             .desktop_stream
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            stream.enforce_access(&access);
+            stream.enforce_shared_access(access.clone());
         }
         // A bad local invitation must not prevent enforcement of a committed deny.
         if let Err(error) = services.observe_guest(node, &access) {
             tracing::warn!(%error, "could not sample local guest status");
         }
-        files.update_access(access);
+        files.update_shared_access(access);
+        if services
+            .published_access
+            .as_ref()
+            .map(|old| old.valid_at.end)
+            != Some(next_expiry)
+        {
+            services.expiry_changed.notify_one();
+        }
         services.published_access = Some(published);
     }
 
@@ -217,14 +238,41 @@ impl PolicyCommits {
             .await
     }
 
+    pub(crate) async fn wait_for_expiry(&self) {
+        let changed = self.services.lock().await.expiry_changed.clone();
+        let Some(delay) = self.refresh_delay().await else {
+            return changed.notified().await;
+        };
+        tokio::select! {
+            _ = changed.notified() => {},
+            _ = tokio::time::sleep(delay) => {},
+        }
+    }
+
+    async fn refresh_delay(&self) -> Option<std::time::Duration> {
+        let services = self.services.lock().await;
+        let deadline = services.published_access.as_ref()?.valid_at.end;
+        // Only nodes with guest state need a periodic wall-clock correction.
+        if deadline == u64::MAX
+            && services.guest.is_none()
+            && !services
+                .access_projection
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.access.ledger.next_guest_expiry(0).is_some())
+        {
+            return None;
+        }
+        let secs = deadline.saturating_sub(crate::service_policy::now()).min(1);
+        Some(std::time::Duration::from_secs(secs))
+    }
+
     pub(crate) async fn refresh_if_due(&self) -> Result<(), ClientError> {
         let node = self.node.lock().await;
         let mut services = self.services.lock().await;
         if services.access_refresh_due(&node) {
             services.refresh_access(&node, &self.files).await?;
-        } else {
-            // Unredeemed invitations have a deadline but no bound access to revoke.
-            services.local_guest_status(&node)?;
         }
         Ok(())
     }
@@ -247,15 +295,32 @@ impl PolicyCommits {
         // A rejected accompanying service head must never withhold a valid
         // management correction or the emergency revocations admitted with it.
         let current = services.snapshot(node).await?;
-        let result = current.reconcile(node.anchor, &bundle)?;
-        let (auth, ledger) = result.bundle.verify(node.anchor)?;
-        let additions = &result.bundle.management[current.management.len()..];
-        for (header, body) in additions {
-            if let Err(error) = node.ingest_management_record(header, body.as_deref()).await {
-                // Earlier records in this batch may already have taken effect.
+        let prefix = current.management.len();
+        let anchor = node.anchor;
+        let base = node.store.authorization_arc();
+        let (management, auth, ledger, policy_error) =
+            verify_policy(move || current.reconcile_verified(anchor, &bundle)).await?;
+        if !Arc::ptr_eq(&base, &node.store.authorization_arc()) {
+            return Err("management changed during reconciliation".into());
+        }
+        let additions = &management[prefix..];
+        if !additions.is_empty() {
+            if let Err(error) = node
+                .store
+                .apply_verified_history(&management, auth.clone())
+                .await
+            {
                 services.refresh_access(node, files).await?;
                 return Err(error.into());
             }
+            // A previously retained dependent can now revoke access. Do not
+            // install a ledger projected before that additional decision.
+            services.refresh_access(node, files).await?;
+            node.store.apply_ready().await?;
+        }
+        if node.store.authorization().revision() != auth.revision() {
+            services.refresh_access(node, files).await?;
+            return Err("authorization advanced during reconciliation".into());
         }
         let mut access = ServiceAccess {
             local: node.node_key.verifying_key(),
@@ -264,21 +329,14 @@ impl PolicyCommits {
         };
         let receipts = access.add_provider_receipts(&node.node_key);
         let next = if services.image.records != access.ledger.records() {
-            if !additions.is_empty() {
-                // Management has committed. Enforce it even if staging is
-                // cancelled, fails, or loses to another revocation.
-                services.refresh_access(node, files).await?;
-            }
             Some(access)
         } else {
-            Self::publish_access(services, node, files, access);
+            Self::publish_access(services, node, files, Arc::new(access));
             None
         };
-        let outcome = receipts.map_err(ClientError::from).and_then(|_| {
-            result
-                .policy_error
-                .map_or(Ok(()), |error| Err(error.into()))
-        });
+        let outcome = receipts
+            .map_err(ClientError::from)
+            .and_then(|_| policy_error.map_or(Ok(()), |error| Err(error.into())));
         Ok(PreparedPolicy { next, outcome })
     }
 
@@ -425,9 +483,10 @@ impl PolicyCommits {
         prepare: impl FnOnce() -> Result<Option<LocalPolicyEdit<'a>>, ClientError>,
     ) -> Result<(), ClientError> {
         let _writer = self.writer.lock().await;
-        let mut tx = PolicyWrite::lock(self).await;
-        if let Some(local) = prepare()? {
-            tx.save_fenced(None, local)?;
+        let tx = PolicyWrite::lock(self).await;
+        let local = prepare()?.map(LocalPolicyEdit::network).transpose()?;
+        if let Some(local) = local {
+            tx.save_network(None, local, |_| Ok(())).await?;
         }
         Ok(())
     }
@@ -447,21 +506,16 @@ impl PolicyCommits {
                 vn.require_policy_editor(&tx.node, &access, tx.services.guest.is_some())?;
                 let (actions, value) = edit(&tx.node, &access)?;
                 let (next, revision) = Self::sign_virtual_network(&tx.node, &access, actions)?;
-                // A local pin owns a synchronous host fence. Never suspend
-                // holding it: revocation also needs that host during publish.
-                let pending = match prepare_local(&value, revision)? {
-                    Some(local) => {
-                        tx.save_fenced(next, local)?;
-                        None
-                    }
-                    None => next,
+                let local = prepare_local(&value, revision)?
+                    .map(LocalPolicyEdit::network)
+                    .transpose()?;
+                let check = |tx: &PolicyWrite<'_>| {
+                    vn.require_policy_editor(&tx.node, &access, tx.services.guest.is_some())
                 };
-                if let Some(next) = pending {
-                    tx = tx
-                        .save_checked(next, |tx| {
-                            vn.require_policy_editor(&tx.node, &access, tx.services.guest.is_some())
-                        })
-                        .await?;
+                if let Some(local) = local {
+                    tx = tx.save_network(next, local, check).await?;
+                } else if let Some(next) = next {
+                    tx = tx.save_checked(next, check).await?;
                 }
                 if revision.is_some() {
                     tx.services.notify_service_sync();
@@ -566,6 +620,20 @@ impl PolicyCommits {
         Ok((Some(access), last_action))
     }
 
+    pub(crate) async fn edit_device_name(
+        &self,
+        edit: impl FnOnce(
+            &mut crate::device_name::DeviceNaming,
+            &p2panda_core::SigningKey,
+        ) -> std::io::Result<()>,
+    ) -> Result<(), ClientError> {
+        let _writer = self.writer.lock().await;
+        let tx = PolicyWrite::lock(self).await;
+        let mut next = tx.node.device_naming.clone();
+        edit(&mut next, &tx.node.node_key)?;
+        tx.save_names(next, |_| Ok(())).await.map(drop)
+    }
+
     pub(crate) async fn commit_forwarding(
         &self,
         forwarding: &crate::native_forwarding::NativeForwarding,
@@ -592,16 +660,18 @@ impl PolicyCommits {
                 let directory_sync = if let Some((before, next)) = candidate {
                     let policy = tx.policy;
                     let directory = tx.node.directory.clone();
+                    let storage = tx.services.storage.clone();
                     let path = directory.join(ServeConfig::FILE);
                     drop(tx);
-                    let (file, next) = tokio::task::spawn_blocking(move || {
-                        let file = crate::native_files::PrivateReplacement::stage(
-                            &path,
-                            &serde_json::to_vec(&next)?,
-                        )?;
-                        Ok::<_, ClientError>((file, next))
-                    })
-                    .await??;
+                    let (file, next) = storage
+                        .run(move || {
+                            let file = crate::native_files::PrivateReplacement::stage(
+                                &path,
+                                &serde_json::to_vec(&next)?,
+                            )?;
+                            Ok::<_, ClientError>((file, next))
+                        })
+                        .await??;
                     tx = PolicyWrite::lock(policy).await;
                     tx.require_current(&access)?;
                     forwarding.apply_serve_config(|current| {
@@ -616,7 +686,9 @@ impl PolicyCommits {
                     // serve.json is authoritative at rename. Keep revocations
                     // in force even if syncing or signing the projection fails.
                     drop(tx);
-                    let synced = crate::native_files::sync_directory(&directory);
+                    let synced = storage
+                        .run(move || crate::native_files::sync_directory(&directory))
+                        .await?;
                     tx = PolicyWrite::lock(policy).await;
                     synced
                 } else {
@@ -733,7 +805,8 @@ impl PolicyCommits {
 
 pub(crate) struct NativeServices {
     path: PathBuf,
-    image: PolicyImage,
+    image: Arc<PolicyImage>,
+    storage: Arc<crate::native_files::PrivateFileOwner>,
     policy_unverified: bool,
     #[cfg(feature = "miocube-test-hooks")]
     fail_next_local_replace: bool,
@@ -742,6 +815,10 @@ pub(crate) struct NativeServices {
     service_sync_notify: Option<Arc<Notify>>,
     access_projection: std::sync::Mutex<Option<AccessProjection>>,
     published_access: Option<PublishedAccess>,
+    expiry_changed: Arc<Notify>,
+    management_sync: Option<(Arc<crate::management_auth::ManagementAuth>, Arc<MemberSync>)>,
+    receipts_checked: std::sync::Weak<ServiceAccess>,
+    guest_expiry: Option<u64>,
     pub guest: Option<GuestInvitation>,
     // Scope validated at load, for the live activity inventory (no ACL read).
     guest_service: Option<Service>,
@@ -756,14 +833,13 @@ pub(crate) struct NativeServices {
 }
 
 struct PublishedAccess {
-    management_records: usize,
+    revision: Hash,
     valid_at: std::ops::Range<u64>,
 }
 
 struct AccessProjection {
     anchor: crate::management_auth::NetworkAnchor,
     local: VerifyingKey,
-    management_records: i64,
     access: Arc<ServiceAccess>,
 }
 
@@ -792,7 +868,7 @@ impl NativeServices {
         terminal: &Arc<crate::native_terminal::NativeTerminal>,
         desktop_input: &Arc<crate::native_desktop_input::NativeDesktopInput>,
         desktop_stream: &Arc<crate::desktop_stream::Provider>,
-        access: ServiceAccess,
+        access: impl Into<Arc<ServiceAccess>>,
     ) {
         // NativeClient attaches the runtimes before binding the endpoint.
         if let Some(config) = self.initial_serve.take() {
@@ -804,7 +880,7 @@ impl NativeServices {
         self.terminal = Some(Arc::downgrade(terminal));
         self.desktop_input = Some(Arc::downgrade(desktop_input));
         self.desktop_stream = Some(Arc::downgrade(desktop_stream));
-        PolicyCommits::publish_access(self, node, files, access);
+        PolicyCommits::publish_access(self, node, files, access.into());
     }
 
     pub(crate) async fn refresh_access(
@@ -812,7 +888,7 @@ impl NativeServices {
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
     ) -> Result<(), ClientError> {
-        let access = self.access(node).await?;
+        let access = self.access_shared(node)?;
         PolicyCommits::publish_access(self, node, files, access);
         Ok(())
     }
@@ -820,7 +896,7 @@ impl NativeServices {
     fn access_refresh_due(&self, node: &NativeNetwork) -> bool {
         let now = crate::service_policy::now();
         self.published_access.as_ref().is_none_or(|published| {
-            published.management_records != node.store.authorization().headers().len()
+            published.revision != node.store.authorization().revision()
                 || !published.valid_at.contains(&now)
         })
     }
@@ -841,7 +917,7 @@ impl NativeServices {
         files: &Arc<NativeFiles>,
     ) -> Result<(), ClientError> {
         let access = self.require_file_access(node)?;
-        PolicyCommits::publish_access(self, node, files, access.as_ref().clone());
+        PolicyCommits::publish_access(self, node, files, access);
         Ok(())
     }
 
@@ -855,18 +931,26 @@ impl NativeServices {
     ) -> Result<(), ClientError> {
         self.declare_desktop_input(node, files, desktop_input)
             .await?;
-        self.declare_files(node, files, false).await?;
+        self.declare_files(node, files, files.configured_enabled())
+            .await?;
         self.declare_clipboard(node, files, clipboard_read, false)
             .await?;
-        for (service, capable) in [
-            (Service::TcpForward, true),
-            (Service::UdpForward, true),
-            (Service::Web, true),
-            (Service::Terminal, false),
+        // The master switch alone is not consent to forward. An explicitly
+        // enabled target is required, and the per-peer ACL still applies.
+        let enabled = |protocol| {
+            self.initial_serve
+                .as_ref()
+                .is_some_and(|serve| serve.provider_enabled(protocol))
+        };
+        for (service, capable, active) in [
+            (Service::TcpForward, true, enabled(Protocol::Tcp)),
+            (Service::UdpForward, true, enabled(Protocol::Udp)),
+            (Service::Web, true, false),
+            (Service::Terminal, false, false),
         ] {
             if let Some(change) = self
                 .access_shared(node)?
-                .declaration_change(service, capable, false)
+                .declaration_change(service, capable, active)
             {
                 self.apply(node, files, change).await?;
             }
@@ -938,44 +1022,66 @@ impl NativeServices {
     }
 
     pub async fn load(node: &NativeNetwork) -> Result<Self, ClientError> {
-        let path = node.directory.join("services.records");
-        let image = PolicyImage::read(&path)?;
-        let guest = match std::fs::read(node.directory.join("services.guest-invitation")) {
-            Ok(bytes) => Some(GuestInvitation::decode(&bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        if guest.as_ref().is_some_and(|g| g.anchor != node.anchor) {
-            return Err("guest belongs to another network".into());
-        }
-        let state = Self {
-            path,
-            image,
-            policy_unverified: false,
-            #[cfg(feature = "miocube-test-hooks")]
-            fail_next_local_replace: false,
-            #[cfg(test)]
-            fault: Default::default(),
-            service_sync_notify: None,
-            access_projection: Default::default(),
-            published_access: None,
-            guest_service: guest
-                .as_ref()
-                .map(GuestInvitation::details)
-                .transpose()?
-                .map(|g| g.service),
-            guest,
-            clipboard: None,
-            initial_serve: Some(ServeConfig::load(&node.directory)?),
-            forwarding: None,
-            web: None,
-            terminal: None,
-            desktop_input: None,
-            desktop_stream: None,
-            virtual_network: None,
-        };
-        state.access_shared(node)?;
-        Ok(state)
+        let directory = node.directory.clone();
+        let auth = node.store.authorization_arc();
+        let local = node.node_key.verifying_key();
+        let anchor = node.anchor;
+        tokio::task::spawn_blocking(move || {
+            let path = directory.join("services.records");
+            let image = PolicyImage::read(&path)?;
+            let guest = match std::fs::read(directory.join("services.guest-invitation")) {
+                Ok(bytes) => Some(GuestInvitation::decode(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if guest.as_ref().is_some_and(|g| g.anchor != anchor) {
+                return Err("guest belongs to another network".into());
+            }
+            if image.records.len() > crate::service_policy::MAX_RECORDS {
+                return Err(crate::service_policy::PolicyError::History.into());
+            }
+            let ledger =
+                crate::service_policy::ServiceLedger::replay(anchor, &auth, &image.records)?;
+            let projection = AccessProjection {
+                local,
+                anchor,
+                access: Arc::new(ServiceAccess {
+                    local,
+                    auth: auth.as_ref().clone(),
+                    ledger,
+                }),
+            };
+            let guest_details = guest.as_ref().map(GuestInvitation::details).transpose()?;
+            let state = Self {
+                path,
+                image: Arc::new(image),
+                storage: Default::default(),
+                policy_unverified: false,
+                #[cfg(feature = "miocube-test-hooks")]
+                fail_next_local_replace: false,
+                #[cfg(test)]
+                fault: Default::default(),
+                service_sync_notify: None,
+                access_projection: std::sync::Mutex::new(Some(projection)),
+                published_access: None,
+                expiry_changed: Default::default(),
+                management_sync: None,
+                receipts_checked: Default::default(),
+                guest_expiry: guest_details.as_ref().map(|g| g.expires),
+                guest_service: guest_details.map(|g| g.service),
+                guest,
+                clipboard: None,
+                initial_serve: Some(ServeConfig::load(&directory)?),
+                forwarding: None,
+                web: None,
+                terminal: None,
+                desktop_input: None,
+                desktop_stream: None,
+                virtual_network: None,
+            };
+            Ok(state)
+        })
+        .await?
     }
     pub async fn snapshot(&self, node: &NativeNetwork) -> Result<ServiceBundle, ClientError> {
         self.require_verified_policy()?;
@@ -983,8 +1089,8 @@ impl NativeServices {
             .store
             .applied_records()
             .await?
-            .iter()
-            .map(|r| (r.header().to_vec(), r.body().map(Vec::from)))
+            .into_iter()
+            .map(|r| r.into_parts())
             .collect();
         Ok(ServiceBundle {
             management,
@@ -993,15 +1099,36 @@ impl NativeServices {
     }
 
     async fn member_sync(
-        &self,
+        &mut self,
         node: &NativeNetwork,
         mode: MemberSyncMode,
-    ) -> Result<MemberSync, ClientError> {
-        Ok(MemberSync::new(
+    ) -> Result<Arc<MemberSync>, ClientError> {
+        self.require_verified_policy()?;
+        if mode == MemberSyncMode::Management {
+            let base = node.store.authorization_arc();
+            if let Some((saved, sync)) = &self.management_sync
+                && Arc::ptr_eq(saved, &base)
+            {
+                return Ok(sync.clone());
+            }
+            let records = node.store.applied_records().await?;
+            if records.len() != base.headers().len() {
+                return Err("management publication in progress".into());
+            }
+            let sync = Arc::new(MemberSync::management(
+                records
+                    .into_iter()
+                    .map(|record| record.into_parts())
+                    .collect(),
+            ));
+            self.management_sync = Some((base, sync.clone()));
+            return Ok(sync);
+        }
+        Ok(Arc::new(MemberSync::new(
             self.snapshot(node).await?,
             node.device_naming.names.for_members(&node.store.nodes()),
             mode,
-        ))
+        )))
     }
 
     pub async fn access(&self, node: &NativeNetwork) -> Result<ServiceAccess, ClientError> {
@@ -1014,13 +1141,13 @@ impl NativeServices {
         &self,
         node: &NativeNetwork,
     ) -> Result<Arc<ServiceAccess>, ClientError> {
-        let (auth, management_records) = node.store.authorization_snapshot();
+        let auth = node.store.authorization();
         let local = node.node_key.verifying_key();
         let mut projection = self.access_projection.lock().unwrap();
         if let Some(saved) = projection.as_ref()
             && saved.anchor == node.anchor
             && saved.local == local
-            && saved.management_records == management_records
+            && saved.access.auth.revision() == auth.revision()
         {
             return Ok(saved.access.clone());
         }
@@ -1037,7 +1164,6 @@ impl NativeServices {
         *projection = Some(AccessProjection {
             anchor: node.anchor,
             local,
-            management_records,
             access: access.clone(),
         });
         Ok(access)
@@ -1084,14 +1210,14 @@ impl NativeServices {
 
     // Startup and callers holding borrowed node/ledger references cannot
     // release their caller's guards. Use the same atomic replacement here.
-    fn commit_locked<T>(
+    async fn commit_locked<T>(
         &mut self,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
         edit: PreparedPolicy<T>,
     ) -> Result<T, ClientError> {
         if let Some(next) = edit.next {
-            PolicyCommit::save_locked(self, node, files, next)?;
+            PolicyCommit::save_locked(self, node, files, next).await?;
             self.notify_service_sync();
         }
         edit.outcome
@@ -1104,7 +1230,7 @@ impl NativeServices {
         action: ServiceAction,
     ) -> Result<Hash, ClientError> {
         let edit = PolicyCommits::prepare_apply(self, node, action)?;
-        self.commit_locked(node, files, edit)
+        self.commit_locked(node, files, edit).await
     }
 
     pub(crate) async fn merge(
@@ -1114,7 +1240,7 @@ impl NativeServices {
         bundle: ServiceBundle,
     ) -> Result<(), ClientError> {
         let edit = PolicyCommits::prepare_remote(self, node, files, bundle).await?;
-        self.commit_locked(node, files, edit)
+        self.commit_locked(node, files, edit).await
     }
 }
 
@@ -1254,24 +1380,145 @@ impl PolicyWrite<'_> {
         Ok(self)
     }
 
-    async fn merge_member_sync(mut self, sync: MemberSync) -> Result<Self, ClientError> {
+    async fn merge_member_sync(
+        mut self,
+        delta: VerifiedMemberDelta,
+        admitted: &MemberSyncAdmission,
+        mode: MemberSyncMode,
+    ) -> Result<Self, ClientError> {
+        require_current_member_sync_access(&self.node, admitted)?;
+        self.services.require_verified_policy()?;
+        let current = self.node.store.authorization_arc();
+        if mode != delta.sync.mode() {
+            return Err("unexpected member sync mode".into());
+        }
+        if !delta.matches_base(&current) {
+            // A paged read advances the base itself, before each saved ACK.
+            // No unrelated writer, even with a similar count, can substitute.
+            if !Arc::ptr_eq(&current, &admitted.expected.lock().unwrap())
+                || current.headers() != delta.auth.headers()
+            {
+                return Err("management changed during policy exchange".into());
+            }
+        } else if !delta.sync.bundle.management.is_empty() {
+            self.node
+                .store
+                .apply_member_delta(&current, &delta.sync.bundle.management, delta.auth)
+                .await?;
+            // commit_view has already published the new authorization.
+        }
+        self.finish_member_sync(delta.sync, admitted).await
+    }
+
+    async fn finish_member_sync(
+        mut self,
+        sync: MemberSync,
+        admitted: &MemberSyncAdmission,
+    ) -> Result<Self, ClientError> {
+        if self.services.access_refresh_due(&self.node) {
+            self.services
+                .refresh_access(&self.node, &self.policy.files)
+                .await?;
+        }
+        require_current_member_sync_access(&self.node, admitted)?;
+        let base = self.access()?;
         let mode = sync.mode();
-        self = self.merge(sync.bundle).await?;
+        let incoming = sync.bundle.services;
+        let changed = mode == MemberSyncMode::Full
+            && !incoming.is_empty()
+            && incoming != base.ledger.records();
+        let checked = self
+            .services
+            .receipts_checked
+            .upgrade()
+            .is_some_and(|access| Arc::ptr_eq(&base, &access));
+        if changed || !checked {
+            let policy = self.policy;
+            let key = self.node.node_key.clone();
+            let anchor = self.node.anchor;
+            let snapshot = base.clone();
+            drop(self);
+            let (next, receipts, rejected) = verify_policy(move || {
+                let mut next = snapshot.as_ref().clone();
+                let rejected = if changed {
+                    let (ledger, error) =
+                        snapshot.ledger.reconcile(anchor, &snapshot.auth, &incoming);
+                    next.ledger = ledger;
+                    error
+                } else {
+                    None
+                };
+                let receipts = next.add_provider_receipts(&key);
+                Ok((next, receipts, rejected))
+            })
+            .await?;
+            self = Self::lock(policy).await;
+            self.require_current(&base)?;
+            require_current_member_sync_access(&self.node, admitted)?;
+            if next.ledger.records() != base.ledger.records() {
+                self = self
+                    .save_checked(next, |tx| {
+                        require_current_member_sync_access(&tx.node, admitted)
+                    })
+                    .await?;
+                self.services.notify_service_sync();
+            }
+            // A failed receipt must remain due, even after a partial commit.
+            receipts?;
+            self.services.receipts_checked = Arc::downgrade(&self.access()?);
+            if let Some(error) = rejected {
+                return Err(error.into());
+            }
+        }
         if mode == MemberSyncMode::Management {
             return Ok(self);
         }
-        let members = self.node.store.nodes();
-        self.node.update_device_names(|names| {
-            names.merge_members(&members, sync.device_names);
-            Ok(())
-        })?;
-        if let Some(vn) = self
-            .services
-            .virtual_network
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            vn.update_device_names(&self.node.device_naming.names);
+        let mut next = self.node.device_naming.clone();
+        next.names
+            .merge_members(&self.node.store.nodes(), sync.device_names);
+        self.save_names(next, |node| {
+            require_current_member_sync_access(node, admitted)
+        })
+        .await
+    }
+
+    async fn save_names(
+        mut self,
+        next: crate::device_name::DeviceNaming,
+        check: impl Fn(&NativeNetwork) -> Result<(), ClientError>,
+    ) -> Result<Self, ClientError> {
+        if next != self.node.device_naming {
+            let before = self.node.device_naming.clone();
+            let policy = self.policy;
+            let base = self.access()?;
+            let local = base.local;
+            let directory = self.node.directory.clone();
+            let path = directory.join(crate::native_network::DEVICE_NAMES);
+            let storage = self.services.storage.clone();
+            drop(self);
+            let (file, next) = storage
+                .run(move || {
+                    let file = crate::native_files::PrivateReplacement::stage(
+                        &path,
+                        &next.to_native_storage(local)?,
+                    )?;
+                    Ok::<_, ClientError>((file, next))
+                })
+                .await??;
+            self = Self::lock(policy).await;
+            self.require_current(&base)?;
+            check(&self.node)?;
+            if self.node.device_naming != before {
+                return Err("device names changed during preparation".into());
+            }
+            file.replace()?;
+            self.node.install_device_naming(next);
+            drop(self);
+            storage
+                .run(move || crate::native_files::sync_directory(&directory))
+                .await??;
+            self = Self::lock(policy).await;
+            check(&self.node)?;
         }
         Ok(self)
     }
@@ -1284,34 +1531,26 @@ pub(crate) async fn serve_policy(
     commits: tokio_util::task::TaskTracker,
 ) -> Result<(), ClientError> {
     let node = &policy.node;
-    let services = &policy.services;
     let result = async {
         let admitted = {
             let node = node.lock().await;
             member_sync_admission(&node, &connection)?
         };
-        let anchor = node.lock().await.anchor;
-        let (local, known) = {
-            let node = node.lock().await;
-            (
-                services.lock().await.snapshot(&node).await?.management,
-                node.store.authorization().clone(),
-            )
-        };
+        let known = admitted.expected.lock().unwrap().clone();
         let (mut stream, remote) = tokio::time::timeout_at(deadline, async {
             let mut stream = crate::data_stream::DataStream::accept(&connection).await?;
-            let remote = MemberSync::read_resuming(&mut stream, anchor, local, known, |page| {
+            let remote = MemberSync::read_delta(&mut stream, known, |page| {
                 retain_member_page(&policy, &admitted, &commits, page)
             })
             .await?;
             Ok::<_, std::io::Error>((stream, remote))
         })
         .await??;
-        let mode = remote.mode();
+        let mode = remote.sync.mode();
         let response = policy
             .commit(async |mut tx| {
                 require_current_member_sync_access(&tx.node, &admitted)?;
-                tx = tx.merge_member_sync(remote).await?;
+                tx = tx.merge_member_sync(remote, &admitted, mode).await?;
                 if mode == MemberSyncMode::Full {
                     tx = tx.refresh_local_declarations().await?;
                 }
@@ -1337,6 +1576,7 @@ pub(crate) async fn serve_policy(
 struct MemberSyncAdmission {
     proof: Arc<crate::admission_proof::BootstrapProof>,
     membership: MemberSyncMembership,
+    expected: Arc<std::sync::Mutex<Arc<crate::management_auth::ManagementAuth>>>,
 }
 
 fn member_sync_admission(
@@ -1353,7 +1593,11 @@ fn member_sync_admission(
         connection.remote_id(),
     )
     .ok_or("member synchronization access revoked")?;
-    Ok(MemberSyncAdmission { proof, membership })
+    Ok(MemberSyncAdmission {
+        proof,
+        membership,
+        expected: Arc::new(std::sync::Mutex::new(node.store.authorization_arc())),
+    })
 }
 
 fn require_current_member_sync_access(
@@ -1381,13 +1625,27 @@ async fn retain_member_page(
 ) -> std::io::Result<()> {
     let policy = policy.clone();
     let admitted = admitted.clone();
+    // The core ACK callback owns the bytes but not the reader's temporary
+    // projection. Recheck only this suffix off-worker, against the same Arc.
+    let base = admitted.expected.lock().unwrap().clone();
+    let snapshot = base.clone();
+    let (records, verified) = verify_policy(move || {
+        let mut auth = snapshot.as_ref().clone();
+        auth.replay_page(&records).map_err(std::io::Error::other)?;
+        Ok((records, Arc::new(auth)))
+    })
+    .await
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
     commits
         .spawn(async move {
             policy
                 .update_membership(async |node| {
                     require_current_member_sync_access(node, &admitted)?;
-                    node.store.apply_batch(&records).await?;
-                    node.refresh_authorization();
+                    node.store
+                        .apply_member_delta(&base, &records, verified)
+                        .await?;
+                    *admitted.expected.lock().unwrap() = node.store.authorization_arc();
+                    require_current_member_sync_access(node, &admitted)?;
                     Ok(())
                 })
                 .await
@@ -1397,6 +1655,82 @@ async fn retain_member_page(
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
+/// Only for peers that explicitly negotiated management summaries. The
+/// legacy policy stream still begins with a MemberSync, never a digest.
+pub(crate) async fn sync_management_summary(
+    connection: &iroh::endpoint::Connection,
+    stream: &mut crate::data_stream::DataStream,
+    policy: &Arc<PolicyCommits>,
+    requester: bool,
+    deadline: tokio::time::Instant,
+    commits: &tokio_util::task::TaskTracker,
+) -> Result<(), ClientError> {
+    let (admitted, base) = {
+        let node = policy.node.lock().await;
+        let admitted = member_sync_admission(&node, connection)?;
+        let base = admitted.expected.lock().unwrap().clone();
+        (admitted, base)
+    };
+    let matched =
+        tokio::time::timeout_at(deadline, MemberSync::management_matches(stream, &base)).await??;
+    if matched {
+        return policy
+            .commit(async |tx| {
+                tx.services.require_verified_policy()?;
+                if !Arc::ptr_eq(&base, &tx.node.store.authorization_arc()) {
+                    return Err("management changed during summary exchange".into());
+                }
+                tx.finish_member_sync(MemberSync::management(Vec::new()), &admitted)
+                    .await
+                    .map(drop)
+            })
+            .await;
+    }
+
+    // Freeze both directions before applying the other peer's suffix.
+    let history = {
+        let node = policy.node.lock().await;
+        require_current_member_sync_access(&node, &admitted)?;
+        let records = node.store.applied_records().await?;
+        if !Arc::ptr_eq(&base, &node.store.authorization_arc())
+            || records.len() != base.headers().len()
+        {
+            return Err("management changed during summary exchange".into());
+        }
+        miocube_core::applied_history::AppliedHistory::from(
+            records
+                .into_iter()
+                .map(|record| record.into_parts())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if requester {
+        tokio::time::timeout_at(deadline, MemberSync::write_management(stream, &history)).await??;
+    }
+    let remote = tokio::time::timeout_at(
+        deadline,
+        MemberSync::read_delta(stream, base, |page| {
+            retain_member_page(policy, &admitted, commits, page)
+        }),
+    )
+    .await??;
+    policy
+        .commit(async |tx| {
+            tx.merge_member_sync(remote, &admitted, MemberSyncMode::Management)
+                .await
+                .map(drop)
+        })
+        .await?;
+    if !requester {
+        {
+            let node = policy.node.lock().await;
+            require_current_member_sync_access(&node, &admitted)?;
+        }
+        tokio::time::timeout_at(deadline, MemberSync::write_management(stream, &history)).await??;
+    }
+    Ok(())
+}
+
 pub(crate) async fn sync_member(
     connection: &iroh::endpoint::Connection,
     policy: &Arc<PolicyCommits>,
@@ -1404,31 +1738,30 @@ pub(crate) async fn sync_member(
     deadline: tokio::time::Instant,
     commits: &tokio_util::task::TaskTracker,
 ) -> Result<(), ClientError> {
-    let (snapshot, admitted, known) = policy
+    let (snapshot, admitted) = policy
         .commit(async |mut tx| {
-            let admitted = member_sync_admission(&tx.node, connection)?;
             if mode == MemberSyncMode::Full {
                 tx = tx.refresh_local_declarations().await?;
             }
-            Ok((
-                tx.services.member_sync(&tx.node, mode).await?,
-                admitted,
-                tx.node.store.authorization().clone(),
-            ))
+            let admitted = member_sync_admission(&tx.node, connection)?;
+            Ok((tx.services.member_sync(&tx.node, mode).await?, admitted))
         })
         .await?;
-    let anchor = policy.node.lock().await.anchor;
-    let remote = tokio::time::timeout_at(
-        deadline,
-        snapshot.exchange_resuming(connection, anchor, known, |page| {
+    let known = admitted.expected.lock().unwrap().clone();
+    let remote = tokio::time::timeout_at(deadline, async {
+        let mut stream = crate::data_stream::DataStream::open(connection).await?;
+        snapshot.write_resuming(&mut stream).await?;
+        MemberSync::read_delta(&mut stream, known, |page| {
             retain_member_page(policy, &admitted, commits, page)
-        }),
-    )
+        })
+        .await
+    })
     .await??;
     policy
         .commit(async |tx| {
-            require_current_member_sync_access(&tx.node, &admitted)?;
-            tx.merge_member_sync(remote).await.map(drop)
+            tx.merge_member_sync(remote, &admitted, mode)
+                .await
+                .map(drop)
         })
         .await
 }
@@ -1608,8 +1941,13 @@ impl crate::native_client::NativeClientRuntime {
         guest_service: Option<Service>,
         clipboard_attached: bool,
         stream_supported: bool,
+        probe_capability: bool,
     ) -> BTreeMap<Service, LocalServiceState> {
-        let clipboard = self.clipboard.status_with_capability().await;
+        let clipboard = if !probe_capability && !self.clipboard.status().enabled {
+            self.clipboard.status()
+        } else {
+            self.clipboard.status_with_capability().await
+        };
         let (tcp_switch, tcp_active) = self.forwarding.provider_status(Protocol::Tcp);
         let (udp_switch, udp_active) = self.forwarding.provider_status(Protocol::Udp);
         let web = self.web.provider_enabled();
@@ -1644,7 +1982,7 @@ impl crate::native_client::NativeClientRuntime {
             ),
             (
                 Service::DesktopStream,
-                stream_supported,
+                stream_supported || stream.host_ready,
                 stream.enabled,
                 stream.host_ready && stream.enabled,
             ),
@@ -1921,7 +2259,7 @@ impl crate::native_client::NativeClient {
             (access, services.guest.clone(), scope.map(|g| g.service))
         };
         let states = runtime
-            .provider_states(guest_service, clipboard_attached, stream_supported)
+            .provider_states(guest_service, clipboard_attached, stream_supported, true)
             .await;
         Ok(LocalServiceSnapshot {
             access,
@@ -1935,7 +2273,7 @@ impl crate::native_client::NativeClient {
         let runtime = self.runtime();
         let guest_service = runtime.services.lock().await.guest_service;
         let mut active: Vec<_> = runtime
-            .provider_states(guest_service, true, cfg!(windows))
+            .provider_states(guest_service, true, false, false)
             .await
             .into_iter()
             .filter(|(_, state)| state.active)
@@ -1948,7 +2286,7 @@ impl crate::native_client::NativeClient {
     }
 
     pub async fn service_status(&self) -> Result<Value, ClientError> {
-        self.local_service_snapshot(true, cfg!(windows))
+        self.local_service_snapshot(true, false)
             .await?
             .legacy_status()
     }
@@ -2054,7 +2392,6 @@ impl crate::native_client::NativeClientRuntime {
             .resources
             .connect_data_attempt(address, crate::service_policy::POLICY_ALPN, class, deadline)
             .await?;
-        attempt.succeeded();
         let result = sync_member(
             &connection,
             &self.policy,
@@ -2064,6 +2401,12 @@ impl crate::native_client::NativeClientRuntime {
         )
         .await;
         connection.close(0u32.into(), b"service policy exchange ended");
+        match &result {
+            Ok(()) => attempt.succeeded(),
+            Err(error) => {
+                attempt.failed(error.to_string());
+            }
+        }
         result
     }
 }
@@ -2874,6 +3217,42 @@ mod projection_tests {
             .await
             .unwrap();
         assert_eq!(services.image.records, outgoing.services);
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn management_snapshot_reuses_the_exact_revision_without_services_or_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let mut services = NativeServices::load(&node).await.unwrap();
+        let before = node.store.original_read_queries.load(Ordering::Relaxed);
+        let first = services
+            .member_sync(&node, MemberSyncMode::Management)
+            .await
+            .unwrap();
+        assert!(first.bundle.services.is_empty());
+        assert!(first.device_names.is_empty());
+        let again = services
+            .member_sync(&node, MemberSyncMode::Management)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(
+            node.store.original_read_queries.load(Ordering::Relaxed),
+            before + 1
+        );
+        member_record(&mut node, SigningKey::generate().verifying_key(), false).await;
+        let next = services
+            .member_sync(&node, MemberSyncMode::Management)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(
+            next.bundle.management.len(),
+            first.bundle.management.len() + 1
+        );
         node.close().await;
     }
 

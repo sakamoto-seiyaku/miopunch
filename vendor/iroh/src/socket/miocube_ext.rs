@@ -450,7 +450,12 @@ impl EndpointInner {
             .network_bindings
             .lock()
             .expect("network bindings")
-            .capture(binding.ip(), &self.local_interfaces_watcher.clone().get())
+            .capture_route(
+                binding.ip(),
+                None,
+                &self.local_interfaces_watcher.clone().get(),
+                &self.sock.network_generation_changed,
+            )
     }
 
     #[cfg(not(wasm_browser))]
@@ -467,6 +472,7 @@ impl EndpointInner {
                 binding.ip(),
                 Some(destination),
                 &self.local_interfaces_watcher.clone().get(),
+                &self.sock.network_generation_changed,
             )
     }
 
@@ -892,8 +898,7 @@ impl EndpointInner {
     pub(crate) fn custom_mapped_addr(&self, route: &iroh_base::CustomAddr) -> SocketAddr {
         self.sock
             .mapped_addrs
-            .custom_addrs
-            .get(route)
+            .intern_custom(route)
             .private_socket_addr()
     }
 
@@ -2107,10 +2112,10 @@ impl Socket {
                         .recv_data_custom
                         .inc_by(noq_meta.len as _);
                     // Fill in the correct mapped address
-                    let mapped_addr = self.mapped_addrs.custom_addrs.get(remote);
+                    let mapped_addr = self.mapped_addrs.intern_custom(remote);
                     noq_meta.addr = mapped_addr.private_socket_addr();
                     if let Some(local) = recv_info.local() {
-                        let local_mapped = self.mapped_addrs.custom_addrs.get(local);
+                        let local_mapped = self.mapped_addrs.intern_custom(local);
                         noq_meta.dst_ip = Some(local_mapped.private_socket_addr().ip());
                     }
                 }

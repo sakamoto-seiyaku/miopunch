@@ -43,7 +43,6 @@ use super::{
     BacklogSignal, Codec, ConnectionTelemetry, CtrlAltDelOutcome, DesktopStreamHost,
     DisplayDescriptor, DisplayTopology, Frame, HostControlItem, HostDisplayMode, HostSession,
     HostStreamItem, SasDispatcher, SessionLease, StreamSettings, TargetFps, VerifiedCapture,
-    WindowsInputSession,
     cursor_sync::{CursorShape, CursorShapeDeduplicator, CursorShapeKind, CursorUpdate},
     display_routing::{DesktopRect, descriptor_name, pick_display},
     rate_control::{CongestionRateController, RateAction, TransportSample, tight_vbv_buffer_bits},
@@ -184,6 +183,19 @@ pub trait WindowsVideoEncoder {
         force_random_access: bool,
     ) -> io::Result<Vec<BackendPacket>>;
 
+    fn begin_encode(
+        &mut self,
+        frame: &CapturedFrame<'_>,
+        pts_ms: i64,
+        force: bool,
+    ) -> io::Result<Option<Vec<BackendPacket>>> {
+        self.encode(frame, pts_ms, force).map(Some)
+    }
+
+    fn poll_encode(&mut self) -> io::Result<Option<Vec<BackendPacket>>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Attempt an in-place bitrate and VBV update. Returns `Ok(true)` when the
     /// encoder applied the update live (NVENC/QSV), or `Ok(false)` when the
     /// caller should perform a fast same-device reopen (AMD AMF).
@@ -235,10 +247,8 @@ struct PendingReconfigure {
     capture: VerifiedCapture,
     /// Host displays to advertise together with the reconfigure (display switch).
     topology: Option<DisplayTopology>,
-    /// Deferred `ActiveMonitor` bounds to apply strictly after `HostSession`
-    /// completes its media epoch switch (`reset_media`) so remote input is never
-    /// mapped against the new monitor while the viewer is still on the old epoch.
-    monitor_bounds: Option<((i32, i32), u32, u32)>,
+    /// Bound to this capture, even if a later switch overtakes its IDR.
+    target: Option<(u64, DesktopRect)>,
 }
 
 fn validate_monitor_bounds(origin: (i32, i32), width: u32, height: u32) -> io::Result<()> {
@@ -526,11 +536,11 @@ impl DisplayHost {
         }
     }
 
-    /// Cheap hot-plug check: reports topology changes or loss of the active display.
+    /// Apply a completed hot-plug scan on the capture owner.
     /// Read-only on the already-bound desktop — never calls `SetThreadDesktop` while
     /// DXGI duplication / encoder are still alive.
-    fn poll(&mut self, active: &DisplayInfo) -> DisplayPoll {
-        let infos = match DesktopCapture::enumerate_displays() {
+    fn poll(&mut self, active: &DisplayInfo, result: io::Result<Vec<DisplayInfo>>) -> DisplayPoll {
+        let infos = match result {
             Ok(infos) => infos,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound || is_desktop_switch_error(&error) =>
@@ -655,6 +665,22 @@ impl CursorForwarder {
     }
 }
 
+fn capture_deadline(
+    previous: Instant,
+    captured: Instant,
+    period: Duration,
+    recovery: bool,
+    rebase: bool,
+) -> Instant {
+    if rebase || previous + period + period < captured {
+        captured + period
+    } else if recovery {
+        previous.min(captured + period)
+    } else {
+        (previous + period).min(captured + period)
+    }
+}
+
 fn open_capture(desktop: &Option<DesktopCapture>) -> io::Result<&DesktopCapture> {
     desktop
         .as_ref()
@@ -680,6 +706,7 @@ impl SasDispatcher for StandaloneSasDispatcher {
 /// Every viewing attempt opens new hardware and codec state.
 pub struct WindowsCaptureHost<F> {
     open_encoder: F,
+    open_local: Option<F>,
     evidence: Option<(PathBuf, AtomicU64)>,
     display_restore: Option<PathBuf>,
     audio_backend: Option<Arc<HwBackend>>,
@@ -693,6 +720,7 @@ impl<F> WindowsCaptureHost<F> {
     pub fn new(open_encoder: F) -> Self {
         Self {
             open_encoder,
+            open_local: None,
             evidence: None,
             display_restore: None,
             audio_backend: None,
@@ -701,6 +729,11 @@ impl<F> WindowsCaptureHost<F> {
             audio_exclude_pid_rx: None,
             sas_dispatcher: None,
         }
+    }
+
+    pub(super) fn with_local_encoder(mut self, open: F) -> Self {
+        self.open_local = Some(open);
+        self
     }
 
     /// Directory holding `desktop-stream-display-restore.json`, where the
@@ -755,6 +788,10 @@ impl<F> WindowsCaptureHost<F> {
 pub(crate) enum CaptureTelemetry {
     Direct(ConnectionTelemetry),
     Remote(watch::Receiver<TransportSample>),
+    Observed(
+        watch::Receiver<Option<super::rate_control::StreamObservation>>,
+        watch::Receiver<TransportSample>,
+    ),
 }
 
 impl CaptureTelemetry {
@@ -762,13 +799,31 @@ impl CaptureTelemetry {
         match self {
             Self::Direct(direct) => direct.route(),
             Self::Remote(rx) => rx.borrow().route,
+            Self::Observed(rx, legacy) => rx
+                .borrow()
+                .as_ref()
+                .map_or_else(|| legacy.borrow().route, |v| v.route),
         }
     }
 
-    fn sample(&mut self) -> TransportSample {
+    fn observe(&mut self, now: Instant, rate: &mut CongestionRateController) {
         match self {
-            Self::Direct(direct) => direct.sample(),
-            Self::Remote(rx) => *rx.borrow_and_update(),
+            Self::Direct(direct) => {
+                let (sample, drained) = direct.sample_with_drain();
+                rate.observe_delivery(now, sample, drained);
+            }
+            Self::Observed(rx, _) if rx.borrow().is_some() => {
+                if rx.has_changed().unwrap_or(false)
+                    && let Some(sample) = *rx.borrow_and_update()
+                {
+                    rate.observe_remote(now, sample);
+                }
+            }
+            Self::Remote(rx) | Self::Observed(_, rx) => {
+                if rx.has_changed().unwrap_or(false) {
+                    rate.on_transport_sample(now, *rx.borrow_and_update());
+                }
+            }
         }
     }
 }
@@ -809,6 +864,20 @@ pub(crate) struct SpawnedCapturePipeline {
 /// hardware NV12 encoding.
 pub(crate) fn spawn_capture_pipeline<F, E>(
     open: F,
+    inputs: CapturePipelineInputs,
+) -> io::Result<SpawnedCapturePipeline>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E> + Send + 'static,
+    E: WindowsVideoEncoder + 'static,
+{
+    let codec = inputs.initial_settings.codec;
+    spawn_offered_pipeline(open, None, vec![codec], inputs)
+}
+
+pub(crate) fn spawn_offered_pipeline<F, E>(
+    open: F,
+    local: Option<F>,
+    codecs: Vec<Codec>,
     inputs: CapturePipelineInputs,
 ) -> io::Result<SpawnedCapturePipeline>
 where
@@ -870,7 +939,7 @@ where
                 };
                 let mut desktop = Some(first_desktop);
                 let mut display = open_capture(&desktop)?.info().clone();
-                worker_monitor.set(display.origin, display.width, display.height)?;
+                worker_monitor.initialize(display.origin, display.width, display.height)?;
                 // Edge-triggered display request: stale ids repeated by later
                 // setting updates must not switch the display again.
                 let mut last_request = initial_settings.display_id.filter(|id| *id == display.id);
@@ -890,18 +959,9 @@ where
                     display.height,
                     initial_settings.resolution_cap,
                 )?;
-                let mut active_codec = initial_settings.codec;
-                let mut encoder_codec = media_codec(active_codec);
                 let clock = Instant::now();
-                let mut rate_ctrl = CongestionRateController::new(
-                    initial_settings,
-                    active_width,
-                    active_height,
-                    telemetry.route(),
-                    clock,
-                );
-                let open_validated =
-                    |desktop: &DesktopCapture,
+                let open_using = |factory: &F,
+                    desktop: &DesktopCapture,
                      target_codec: Codec,
                      width: u32,
                      height: u32,
@@ -916,7 +976,7 @@ where
                             bitrate_kbps,
                         )
                         .parameters()?;
-                        let encoder = open(desktop, params.clone()).map_err(|error| {
+                        let encoder = factory(desktop, params.clone()).map_err(|error| {
                             if is_recoverable_encoder_error(&error, &desktop_policy) {
                                 error
                             } else {
@@ -935,16 +995,35 @@ where
                         )?;
                         Ok((encoder, params, capture, in_place))
                     };
+                let open_validated = |desktop: &DesktopCapture, codec, width, height, fps, kbps| {
+                    open_using(&open, desktop, codec, width, height, fps, kbps)
+                };
+                // A failed codec does not invalidate this duplication. Prefer
+                // any qualified local codec to a cross-adapter staging copy.
+                let mut failure = None;
+                let mut selected = None;
+                'offer: for factory in local.iter().chain(std::iter::once(&open)) {
+                    for &codec in &codecs {
+                        if worker_cancel.is_cancelled() { return Ok(()) }
+                        let settings = StreamSettings { codec, ..initial_settings };
+                        let rate = CongestionRateController::new(settings, active_width, active_height, telemetry.route(), clock);
+                        match open_using(factory, open_capture(&desktop)?, codec, active_width, active_height,
+                            rate.effective_fps(), rate.target_bitrate_kbps()) {
+                            Ok(candidate) => {
+                                selected = Some((settings, rate, candidate));
+                                break 'offer;
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::Unsupported => failure = Some(error),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                let (chosen, mut rate_ctrl, (initial_encoder, initial_params, initial_capture, mut supports_in_place_bitrate)) =
+                    selected.ok_or_else(|| failure.unwrap_or_else(|| io::ErrorKind::Unsupported.into()))?;
+                applied_settings.codec = chosen.codec;
+                let mut active_codec = chosen.codec;
+                let mut encoder_codec = media_codec(active_codec);
                 let initial_fps = rate_ctrl.effective_fps();
-                let (initial_encoder, initial_params, initial_capture, mut supports_in_place_bitrate) =
-                    open_validated(
-                        open_capture(&desktop)?,
-                        active_codec,
-                        active_width,
-                        active_height,
-                        initial_fps,
-                        rate_ctrl.target_bitrate_kbps(),
-                    )?;
                 let mut encoder = Some(initial_encoder);
                 let mut active_fps = initial_fps;
                 let mut active_bitrate_kbps = initial_params.bitrate_kbps;
@@ -988,6 +1067,29 @@ where
                 let mut pending_reconfigure: Option<PendingReconfigure> = None;
                 let mut captures = evidence.as_ref().map(|_| Timeline::new());
                 let mut queue = evidence.as_ref().map(|_| Timeline::new());
+                // Keep one scan in flight, with its own desktop binding. A
+                // capture reopen invalidates both running and queued results.
+                let revision = Arc::new(AtomicU64::new(0));
+                let scan_revision = revision.clone();
+                let (scan_tx, scan_rx) = std::sync::mpsc::sync_channel::<(u64, String)>(1);
+                let (result_tx, result_rx) = std::sync::mpsc::channel();
+                let scanner = thread::Builder::new().name("miocube-display-scan".into()).spawn(move || {
+                    let mut binder = InputDesktopBinder::new(desktop_policy);
+                    while let Ok((expected, name)) = scan_rx.recv() {
+                        let scan = (|| {
+                            if scan_revision.load(Ordering::Acquire) != expected
+                                || binder.sync()?.desktop_name != name {
+                                return Ok(None);
+                            }
+                            let Some((version, infos)) = DesktopCapture::enumerate_displays_at_revision(&scan_revision)? else {
+                                return Ok(None);
+                            };
+                            Ok((version == expected && binder.sync()?.desktop_name == name).then_some(infos))
+                        })();
+                        if result_tx.send((expected, name, scan)).is_err() { break; }
+                    }
+                })?;
+                let mut scanning = false;
                 let run = (|| {
                     while !worker_cancel.is_cancelled() {
                         // 1. Apply live viewer UpdateSettings (codec / resolution / FPS / bitrate)
@@ -1035,6 +1137,9 @@ where
                             }
                         }
                         if let Some(request) = switch {
+                            revision.fetch_add(1, Ordering::AcqRel);
+                            pending_displays = None;
+                            let generation = worker_monitor.begin_switch();
                             if desktop_policy.allow_secure_desktops && transition_streak > 0 {
                                 let shift = transition_streak.saturating_sub(1).min(3);
                                 let backoff = Duration::from_millis((100u64 << shift).min(500));
@@ -1056,7 +1161,6 @@ where
                             // duplication must be released before SetThreadDesktop.
                             drop(encoder.take());
                             drop(desktop.take());
-                            worker_monitor.clear();
                             match desktop_binder.force_rebind() {
                                 Ok(_) => {
                                     if let Some(wake) = display_wake.as_ref() {
@@ -1140,11 +1244,7 @@ where
                             pending_reconfigure = Some(PendingReconfigure {
                                 capture: new_capture,
                                 topology: Some(topology),
-                                monitor_bounds: Some((
-                                    display.origin,
-                                    display.width,
-                                    display.height,
-                                )),
+                                target: Some((generation, DesktopRect::new(display.origin.0, display.origin.1, display.width, display.height))),
                             });
                             initial_frame = InitialFrameWaiter::new(Instant::now());
                             next = now;
@@ -1213,7 +1313,7 @@ where
                                 pending_reconfigure = Some(PendingReconfigure {
                                     capture: new_capture,
                                     topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                    monitor_bounds: prev.and_then(|p| p.monitor_bounds),
+                                    target: prev.and_then(|p| p.target),
                                 });
                                 next = now;
                             } else if next_kbps != active_bitrate_kbps {
@@ -1285,7 +1385,7 @@ where
                                     pending_reconfigure = Some(PendingReconfigure {
                                         capture: new_capture,
                                         topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                        monitor_bounds: prev.and_then(|p| p.monitor_bounds),
+                                        target: prev.and_then(|p| p.target),
                                     });
                                     next = now;
                                 }
@@ -1304,8 +1404,7 @@ where
                         }
                         if now.duration_since(last_telemetry) >= TELEMETRY_INTERVAL {
                             last_telemetry = now;
-                            let sample = telemetry.sample();
-                            rate_ctrl.on_transport_sample(now, sample);
+                            telemetry.observe(now, &mut rate_ctrl);
                             poll_rate_ctrl = true;
                         }
                         if poll_rate_ctrl {
@@ -1394,7 +1493,7 @@ where
                                     pending_reconfigure = Some(PendingReconfigure {
                                         capture: new_capture,
                                         topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                        monitor_bounds: prev.and_then(|p| p.monitor_bounds),
+                                        target: prev.and_then(|p| p.target),
                                     });
                                     next = now;
                                 }
@@ -1422,9 +1521,26 @@ where
                                 Err(_) => {}
                             }
                         }
-                        if now >= next_poll {
+                        if now >= next_poll && !scanning {
                             next_poll = now + DISPLAY_POLL_INTERVAL;
-                            match displays.poll(&display) {
+                            if let Some(name) = desktop_binder.current_name() {
+                                scan_tx.send((revision.load(Ordering::Acquire), name.to_owned()))
+                                    .map_err(|_| io::Error::other("display scanner stopped"))?;
+                                scanning = true;
+                            }
+                        }
+                        if scanning && let Ok((version, name, result)) = result_rx.try_recv() {
+                            scanning = false;
+                            if revision.load(Ordering::Acquire) != version
+                                || desktop_binder.current_name() != Some(name.as_str()) {
+                                continue;
+                            }
+                            let infos = match result {
+                                Ok(None) => continue,
+                                Ok(Some(infos)) => Ok(infos),
+                                Err(err) => Err(err),
+                            };
+                            match displays.poll(&display, infos) {
                                 DisplayPoll::Unchanged => {}
                                 DisplayPoll::ActiveGone => {
                                     display_lost = true;
@@ -1432,29 +1548,13 @@ where
                                     continue;
                                 }
                                 DisplayPoll::Changed(topology, fresh) => {
-                                    display.origin = fresh.origin;
+                                    if display.origin != fresh.origin {
+                                        // An origin move is a geometry change, not a list refresh.
+                                        display_lost = true;
+                                        continue;
+                                    }
                                     display.primary = fresh.primary;
                                     display.refresh_hz = fresh.refresh_hz;
-                                    validate_monitor_bounds(
-                                        display.origin,
-                                        display.width,
-                                        display.height,
-                                    )?;
-                                    if let Some(reconf) = pending_reconfigure.as_mut()
-                                        && reconf.monitor_bounds.is_some()
-                                    {
-                                        reconf.monitor_bounds = Some((
-                                            display.origin,
-                                            display.width,
-                                            display.height,
-                                        ));
-                                    } else {
-                                        worker_monitor.set(
-                                            display.origin,
-                                            display.width,
-                                            display.height,
-                                        )?;
-                                    }
                                     pending_displays = Some(topology);
                                 }
                             }
@@ -1484,7 +1584,13 @@ where
                             && down_stepping
                             && let Some(wait) = next.checked_duration_since(Instant::now())
                         {
-                            pacer.wait(wait);
+                            let mut remaining = wait.min(period);
+                            while !worker_cancel.is_cancelled() && !keyframe.load(Ordering::Acquire)
+                                && !settings_rx.has_changed().unwrap_or(false) {
+                                pacer.wait(remaining.min(Duration::from_millis(4)));
+                                let Some(left) = next.checked_duration_since(Instant::now()) else { break };
+                                remaining = left.min(period);
+                            }
                         }
                         if worker_cancel.is_cancelled() {
                             break;
@@ -1541,10 +1647,16 @@ where
                                 Err(error) => return Err(error),
                             }
                         } else {
-                            match capture.next_frame_with_initial(
-                                acquire_budget,
-                                initial_frame.accept_unchanged(),
-                            ) {
+                            let acquired = if initial_frame.accept_unchanged() {
+                                capture.next_frame_with_initial(acquire_budget, true)
+                            } else {
+                                let budget = MAX_IDLE_ACQUIRE_WAIT
+                                    .min(next_desktop_poll.saturating_duration_since(acquire_started))
+                                    .min(if scanning { MAX_IDLE_ACQUIRE_WAIT } else { next_poll.saturating_duration_since(acquire_started) })
+                                    .min((last_telemetry + TELEMETRY_INTERVAL).saturating_duration_since(acquire_started));
+                                capture.next_frame_change_driven(acquire_budget, budget)
+                            };
+                            match acquired {
                                 Ok(acquired) => acquired,
                                 Err(error)
                                     if desktop_policy
@@ -1618,21 +1730,9 @@ where
                             let _ = captured.finish();
                             break;
                         }
-                        // Keep the 30/60/120 FPS cadence anchored on the capture clock;
-                        // wake jitter must not accumulate across frames.
-                        if constant_fps && captured.is_repeat() {
-                            next += period;
-                            if next + period < captured.captured_at {
-                                next = captured.captured_at + period;
-                            }
-                        } else {
-                            next += period;
-                            if next + period < captured.captured_at
-                                || (constant_fps && active_fps.as_u32() == display_refresh_hz)
-                            {
-                                next = captured.captured_at + period;
-                            }
-                        }
+                        // An early recovery attempt consumes no future ordinary slot.
+                        next = capture_deadline(next, captured.captured_at, period, need_keyframe,
+                            constant_fps && !captured.is_repeat() && active_fps.as_u32() == display_refresh_hz);
                         let pts_ms =
                             i64::try_from(captured.captured_at.duration_since(clock).as_millis())
                                 .map_err(io::Error::other)?;
@@ -1640,32 +1740,40 @@ where
                         let had_keyframe_request = keyframe.swap(false, Ordering::AcqRel);
                         let force_random_access =
                             sequence == 0 || pending_reconfigure.is_some() || had_keyframe_request;
-                        let packets = match encoder
-                            .as_mut()
-                            .ok_or_else(|| io::Error::other("hardware encoder unavailable"))?
-                            .encode(&captured, pts_ms, force_random_access)
-                        {
-                            Ok(packets) => packets,
-                            Err(error) => {
-                                // Always release the acquired DXGI duplication frame before
-                                // rebinding or bubbling out, so the desktop duplication
-                                // handle does not remain stuck on an acquired frame.
-                                let _ = captured.finish();
-                                if is_recoverable_encoder_error(&error, &desktop_policy) {
-                                    record_recoverable_rebind(
-                                        error,
-                                        &desktop_policy,
-                                        &mut transition_streak,
-                                        &mut lost_streak,
-                                    )?;
-                                    if had_keyframe_request {
-                                        keyframe.store(true, Ordering::Release);
-                                    }
-                                    display_lost = true;
-                                    continue;
+                        let is_repeat = captured.is_repeat();
+                        let active = encoder.as_mut().ok_or_else(|| io::Error::other("hardware encoder unavailable"))?;
+                        let submitted = active.begin_encode(&captured, pts_ms, force_random_access);
+                        // begin has copied the source; never retain the duplication lease while polling.
+                        let released = captured.finish();
+                        let result = released.and(submitted).and_then(|mut pending| {
+                            loop {
+                                if let Some(packets) = pending { return Ok(packets); }
+                                if worker_cancel.is_cancelled() {
+                                    return Ok(Vec::new());
                                 }
-                                return Err(error);
+                                if encode_started.elapsed() >= Duration::from_secs(2) {
+                                    return Err(io::Error::new(io::ErrorKind::TimedOut, "GPU staging timed out"));
+                                }
+                                if !cursor.flush(&controls_tx) {
+                                    return Err(io::ErrorKind::BrokenPipe.into());
+                                }
+                                pacer.wait(Duration::from_millis(1));
+                                pending = active.poll_encode()?;
                             }
+                        });
+                        let packets = match result {
+                            Ok(packets) => {
+                                transition_streak = 0;
+                                packets
+                            }
+                            Err(error) if is_recoverable_encoder_error(&error, &desktop_policy)
+                                || desktop_policy.should_rebind_for_error(error.kind(), None) => {
+                                record_recoverable_rebind(error, &desktop_policy, &mut transition_streak, &mut lost_streak)?;
+                                if had_keyframe_request { keyframe.store(true, Ordering::Release); }
+                                display_lost = true;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
                         };
                         if let Some(captures) = &mut captures {
                             captures.record(CapturePoint {
@@ -1674,29 +1782,6 @@ where
                                 encode_call_us: micros(encode_started.elapsed()),
                                 output_packets: packets.len(),
                             });
-                        }
-                        let is_repeat = captured.is_repeat();
-                        match captured.finish() {
-                            Ok(()) => {
-                                transition_streak = 0;
-                            }
-                            Err(error)
-                                if desktop_policy.should_rebind_for_error(error.kind(), None) =>
-                            {
-                                // ReleaseFrame reports ACCESS_LOST on a desktop change too.
-                                record_recoverable_rebind(
-                                    error,
-                                    &desktop_policy,
-                                    &mut transition_streak,
-                                    &mut lost_streak,
-                                )?;
-                                if had_keyframe_request {
-                                    keyframe.store(true, Ordering::Release);
-                                }
-                                display_lost = true;
-                                continue;
-                            }
-                            Err(error) => return Err(error),
                         }
                         if packets.is_empty() {
                             if had_keyframe_request {
@@ -1730,11 +1815,11 @@ where
                                         pending_reconfigure = Some(reconf);
                                         continue;
                                     }
-                                    let on_epoch_switch = reconf.monitor_bounds.map(
-                                        |(origin, width, height)| {
+                                    let on_epoch_switch = reconf.target.map(
+                                        |(generation, rect)| {
                                             let monitor = worker_monitor.clone();
                                             Box::new(move || {
-                                                let _ = monitor.set(origin, width, height);
+                                                monitor.commit(generation, rect);
                                             })
                                                 as Box<dyn FnOnce() + Send + Sync>
                                         },
@@ -1799,6 +1884,9 @@ where
                                 return Ok(());
                             }
                             if enqueued {
+                                if force_random_access && emitted_random_access {
+                                    next = Instant::now() + period;
+                                }
                                 initial_frame.mark_emitted();
                             }
                             sequence = sequence.checked_add(1).ok_or_else(|| {
@@ -1824,6 +1912,8 @@ where
                 displays.restore();
                 drop(display_wake);
                 drop(desktop_binder);
+                drop(scan_tx);
+                let _ = scanner.join();
                 if let (Some(directory), Some(captures), Some(queue)) = (evidence, captures, queue)
                 {
                     let capture_written = captures.write(&directory.join("captured.json"));
@@ -1862,12 +1952,7 @@ where
         Box::pin(async move {
             let mut session = session;
             let desktop_policy = self.desktop_policy;
-            let mut candidates = session
-                .offer()
-                .initial_codecs()
-                .to_vec()
-                .into_iter()
-                .peekable();
+            let candidates = session.offer().initial_codecs().to_vec();
             let (
                 topology,
                 capture,
@@ -1877,9 +1962,7 @@ where
                 active_monitor,
                 cancel,
                 _stop_on_drop,
-            ) = loop {
-                let codec = candidates.next().expect("validated nonempty codec offer");
-                session.select_codec(&[codec])?;
+            ) = {
                 let initial_settings = session.initial_settings();
                 let open = self.open_encoder.clone();
                 let evidence = self
@@ -1897,8 +1980,10 @@ where
                     controls: controls_rx,
                     active_monitor,
                     worker_done,
-                } = spawn_capture_pipeline(
+                } = spawn_offered_pipeline(
                     open,
+                    self.open_local.clone(),
+                    candidates,
                     CapturePipelineInputs {
                         initial_settings,
                         evidence,
@@ -1915,7 +2000,8 @@ where
                 )?;
                 match await_capture_ready(&cancel, ready, worker_done).await {
                     Ok(((topology, capture), done)) => {
-                        break (
+                        session.select_codec(&[capture.codec])?;
+                        (
                             topology,
                             capture,
                             done,
@@ -1924,16 +2010,7 @@ where
                             active_monitor,
                             cancel,
                             stop_on_drop,
-                        );
-                    }
-                    // await_capture_ready has joined and retired this capture before
-                    // the next attempt can touch the display or the hardware slot.
-                    Err(e)
-                        if e.kind() == io::ErrorKind::Unsupported
-                            && candidates.peek().is_some()
-                            && !session.cancellation().is_cancelled() =>
-                    {
-                        continue;
+                        )
                     }
                     Err(e) => return Err(e),
                 }
@@ -1963,11 +2040,17 @@ where
                 )
             });
             let mut input =
-                WindowsInputSession::with_monitor_and_policy(active_monitor, desktop_policy);
+                super::windows_control::start_direct(active_monitor, desktop_policy, &session)?;
+            let mut input_done = input.completion();
+            let mut input_exit = None;
             let session_cancel = session.cancellation();
             let mut worker_exit = None;
             let result = tokio::select! {
                 biased;
+                finished = &mut input_done => {
+                    input_exit = Some(finished);
+                    Ok(())
+                }
                 worker = &mut worker_done_rx => {
                     worker_exit = Some(worker);
                     if session_cancel.is_cancelled() {
@@ -1983,7 +2066,7 @@ where
                     capture,
                     source,
                     Some(controls_rx),
-                    |event| input.apply(event),
+                    |event| input.enqueue(event),
                 ) => result,
             };
             cancel.cancel();
@@ -1993,7 +2076,12 @@ where
             // Release host input FIRST so stuck keys/buttons never wait on WASAPI
             // teardown, then join the audio thread off the async executor while
             // keeping the host session lease alive until speaker mute restores.
-            let released = input.release();
+            input.stop();
+            let released = match input_exit {
+                Some(result) => result,
+                None => input_done.await,
+            }
+            .map_err(io::Error::other)?;
             if let Some(audio_worker) = audio_worker {
                 audio_worker.stop_async().await;
             }
@@ -2014,6 +2102,20 @@ mod tests {
     use miocube_windows_media::{
         AdapterInfo, DeviceLostError, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA,
     };
+
+    #[test]
+    fn recovery_does_not_bank_ordinary_capture_periods() {
+        let start = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / 30.0);
+        let mut next = start + period;
+        for n in 1..=12 {
+            let acquired = start + period * n / 4;
+            next = capture_deadline(next, acquired, period, true, false);
+            assert!(next <= acquired + period);
+        }
+        let admitted = start + period * 3;
+        assert!(capture_deadline(next, admitted, period, false, false) <= admitted + period);
+    }
 
     #[test]
     fn only_matching_physical_hardware_sessions_can_publish_capture() {

@@ -3,9 +3,10 @@
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point},
     desktop_stream::{
-        Codec, DesktopStreamHost, DisplayDescriptor, DisplayTopology, Frame, HostSession,
-        HostStreamItem, InputCapabilities, MouseButton, Rotation, StreamSettings, TargetFps,
-        VerifiedCapture, VideoCaptureKind, ViewerCapabilities, ViewerEvent, effective_ceiling_kbps,
+        Codec, CongestionRateController, DesktopStreamHost, DirectInput, DisplayDescriptor,
+        DisplayTopology, Frame, HostControlItem, HostSession, HostStreamItem, InputCapabilities,
+        MouseButton, RateAction, Rotation, StreamSettings, TargetFps, VerifiedCapture,
+        VideoCaptureKind, ViewerCapabilities, ViewerEvent, effective_ceiling_kbps,
         encode_dimensions_for_cap,
     },
     desktop_stream_wire::{MAX_MEDIA_FRAME_BYTES, validate_first},
@@ -20,8 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, ChildStderr, ChildStdout, Command},
     sync::mpsc,
     time::timeout,
 };
@@ -151,42 +152,59 @@ pub async fn probe() -> io::Result<StreamSupport> {
     Ok(support)
 }
 
+// tee writes one framecrc descriptor BEFORE the matching Annex-B bytes.
+// Neither pipe needs another packet to delimit this one. Keep partial reads
+// in the owner so a settings/telemetry select cannot desynchronize the pipes.
 #[derive(Default)]
-struct AnnexB {
+struct PacketReader {
+    line: Vec<u8>,
     bytes: Vec<u8>,
-    scanned: usize,
-    aud: bool,
+    filled: usize,
+    pts: u64,
 }
 
-impl AnnexB {
-    // h264_metadata=aud=insert delimits access units even with sliced
-    // encoders. Keep split start codes, and never emit a partial final unit.
-    fn pop(&mut self) -> io::Result<Option<Vec<u8>>> {
-        while self.scanned + 4 <= self.bytes.len() {
-            let at = self.scanned;
-            self.scanned += 1;
-            if self.bytes[at..at + 3] != [0, 0, 1] || self.bytes[at + 3] & 31 != 9 {
+impl PacketReader {
+    async fn read(
+        &mut self,
+        index: &mut (impl tokio::io::AsyncBufRead + Unpin),
+        data: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> io::Result<(u64, Vec<u8>)> {
+        while self.bytes.is_empty() {
+            if index.read_until(b'\n', &mut self.line).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if self.line.starts_with(b"#") {
+                self.line.clear();
                 continue;
             }
-            if self.aud {
-                let split = if at > 0 && self.bytes[at - 1] == 0 {
-                    at - 1
-                } else {
-                    at
-                };
-                if split > MAX_MEDIA_FRAME_BYTES {
-                    return Err(invalid_frame());
-                }
-                let next = self.bytes.split_off(split);
-                self.scanned = at + 1 - split;
-                return Ok(Some(std::mem::replace(&mut self.bytes, next)));
+            let mut fields = std::str::from_utf8(&self.line)
+                .map_err(|_| invalid_frame())?
+                .split(',')
+                .map(str::trim);
+            if fields.next() != Some("0") {
+                return Err(invalid_frame());
             }
-            self.aud = true;
+            self.pts = fields
+                .nth(1)
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(invalid_frame)?;
+            let length = fields
+                .nth(1)
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| (1..=MAX_MEDIA_FRAME_BYTES).contains(n))
+                .ok_or_else(invalid_frame)?;
+            self.line.clear();
+            self.bytes.resize(length, 0);
         }
-        if self.bytes.len() > MAX_MEDIA_FRAME_BYTES + 4 {
-            return Err(invalid_frame());
+        while self.filled < self.bytes.len() {
+            let n = data.read(&mut self.bytes[self.filled..]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.filled += n;
         }
-        Ok(None)
+        self.filled = 0;
+        Ok((self.pts, std::mem::take(&mut self.bytes)))
     }
 }
 
@@ -220,12 +238,86 @@ fn pack(data: Vec<u8>, sequence: u64, capture_us: u64) -> io::Result<Frame> {
     Ok(frame)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CapturePlan {
+    source: (u32, u32),
+    size: (u32, u32),
+    fps: TargetFps,
+    kbps: u32,
+}
+
+impl CapturePlan {
+    fn new(settings: StreamSettings, source: (u32, u32)) -> io::Result<Self> {
+        if settings.codec != Codec::H264
+            || settings.display_id.is_some_and(|id| id != 1)
+            || settings.host_display_mode != crate::desktop_stream::HostDisplayMode::KeepHost
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Linux 仅支持 X11 根桌面 H.264，并保持主机显示模式",
+            ));
+        }
+        let size = encode_dimensions_for_cap(source.0, source.1, settings.resolution_cap)?;
+        Ok(Self {
+            source,
+            size,
+            fps: settings.target_fps,
+            kbps: effective_ceiling_kbps(settings, size.0, size.1, None),
+        })
+    }
+}
+
+// Keep the last working plan until the requested encoder has produced a
+// validated bootstrap. Settings can change again while FFmpeg is starting.
+struct CaptureSwitch<T> {
+    active: CapturePlan,
+    pending: Option<(CapturePlan, T)>,
+}
+
+impl<T> CaptureSwitch<T> {
+    fn request(
+        &mut self,
+        settings: StreamSettings,
+        start: impl FnOnce(CapturePlan) -> T,
+    ) -> io::Result<()> {
+        match CapturePlan::new(settings, self.active.source) {
+            Err(error) => {
+                self.pending = None;
+                return Err(error);
+            }
+            Ok(plan) if plan == self.active => self.pending = None,
+            Ok(plan)
+                if self
+                    .pending
+                    .as_ref()
+                    .is_none_or(|(waiting, _)| *waiting != plan) =>
+            {
+                self.pending = Some((plan, start(plan)));
+            }
+            Ok(_) => {}
+        }
+        Ok(())
+    }
+
+    fn complete<R>(&mut self, result: io::Result<R>) -> io::Result<R> {
+        let (plan, _) = self
+            .pending
+            .take()
+            .expect("only a pending capture can finish");
+        let replacement = result?;
+        self.active = plan;
+        Ok(replacement)
+    }
+}
+
 /// Real x11grab output. FFmpeg uses XCB shared memory when possible and
 /// ordinary GetImage otherwise. Dropping this owner terminates capture.
 pub struct LinuxCapture {
     process: Child,
     stdout: ChildStdout,
-    annex: AnnexB,
+    index: BufReader<ChildStderr>,
+    packet: PacketReader,
+    fps: u32,
     pub encoder: &'static str,
     pub source: (u32, u32),
     pub size: (u32, u32),
@@ -237,42 +329,30 @@ pub struct LinuxCapture {
 impl LinuxCapture {
     pub async fn open(settings: StreamSettings) -> io::Result<Self> {
         timeout(Duration::from_secs(7), async {
-            let support = probe().await?;
-            if let Some(reason) = support.reason {
+            if !session::session_kind().can_host_desktop_stream() {
                 return Err(io::Error::new(
-                    if support.screen.is_none() {
-                        io::ErrorKind::NotFound
-                    } else {
-                        io::ErrorKind::Unsupported
-                    },
-                    reason,
+                    io::ErrorKind::Unsupported,
+                    "需要原生 X11 图形会话",
                 ));
             }
-            let source = support.screen.ok_or(io::ErrorKind::NotFound)?;
-            Self::start(settings, source, &support.encoders).await
+            let source = tokio::task::spawn_blocking(screen_size)
+                .await
+                .map_err(io::Error::other)??;
+            Self::start(CapturePlan::new(settings, source)?, &ENCODERS).await
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "等待 Linux 桌面首帧超时"))?
     }
 
-    async fn start(
-        settings: StreamSettings,
-        source: (u32, u32),
-        encoders: &[&'static str],
-    ) -> io::Result<Self> {
-        if settings.codec != Codec::H264 || settings.display_id.is_some_and(|id| id != 1) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Linux 当前只提供 X11 根桌面 H.264",
-            ));
-        }
-        let (w, h) = encode_dimensions_for_cap(source.0, source.1, settings.resolution_cap)?;
-        let fps = settings.target_fps.as_u32();
-        let bitrate = format!("{}k", effective_ceiling_kbps(settings, w, h, None));
+    async fn start(plan: CapturePlan, encoders: &[&'static str]) -> io::Result<Self> {
+        let source = plan.source;
+        let (w, h) = plan.size;
+        let fps = plan.fps.as_u32();
+        let bitrate = format!("{}k", plan.kbps);
         let display = std::env::var_os("DISPLAY").ok_or(io::ErrorKind::NotFound)?;
         for &encoder in encoders {
             let mut cmd = Command::new("ffmpeg");
-            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+            cmd.args(["-nostdin", "-hide_banner", "-loglevel", "quiet"]);
             if encoder == "h264_vaapi" {
                 let device = "/dev/dri/renderD128";
                 if !std::path::Path::new(device).exists() {
@@ -292,6 +372,10 @@ impl LinuxCapture {
             .arg(&display)
             .args([
                 "-an",
+                "-map",
+                "0:v:0",
+                "-vsync",
+                "0",
                 "-c:v",
                 encoder,
                 "-bf",
@@ -303,10 +387,10 @@ impl LinuxCapture {
                 "-maxrate",
                 &bitrate,
                 "-bufsize",
-                &bitrate,
+                &crate::desktop_stream::tight_vbv_buffer_bits(plan.kbps, fps).to_string(),
             ]);
             let filter = match encoder {
-                "h264_vaapi" => format!("scale={w}:{h},format=nv12,hwupload"),
+                "h264_vaapi" => format!("format=bgra,hwupload,scale_vaapi=w={w}:h={h}:format=nv12"),
                 "h264_nvenc" => {
                     cmd.args(["-tune", "ull", "-zerolatency", "1"]);
                     format!("scale={w}:{h},format=yuv420p")
@@ -323,37 +407,37 @@ impl LinuxCapture {
                     format!("scale={w}:{h},format=yuv420p")
                 }
             };
+            let origin = Instant::now();
             let mut process = cmd
                 .args([
                     "-vf",
                     &filter,
-                    "-bsf:v",
-                    "h264_metadata=aud=insert",
-                    "-flush_packets",
-                    "1",
                     "-f",
-                    "h264",
-                    "pipe:1",
+                    "tee",
+                    "[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1",
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
             let stdout = process
                 .stdout
                 .take()
                 .ok_or_else(|| io::Error::other("无法读取 FFmpeg 输出"))?;
+            let index = BufReader::new(process.stderr.take().ok_or_else(invalid_frame)?);
             let mut capture = Self {
                 process,
                 stdout,
-                annex: AnnexB::default(),
+                index,
+                packet: PacketReader::default(),
+                fps,
                 encoder,
                 source,
                 size: (w, h),
                 first: None,
                 sequence: 0,
-                origin: Instant::now(),
+                origin,
             };
             if let Ok(Ok(frame)) = timeout(Duration::from_millis(1500), capture.next_frame()).await
             {
@@ -384,25 +468,13 @@ impl LinuxCapture {
         if let Some(frame) = self.first.take() {
             return Ok(frame);
         }
-        let mut buf = [0; 16384];
-        loop {
-            if let Some(data) = self.annex.pop()? {
-                self.sequence = self.sequence.checked_add(1).ok_or_else(invalid_frame)?;
-                return pack(
-                    data,
-                    self.sequence,
-                    self.origin.elapsed().as_micros() as u64,
-                );
-            }
-            let n = self.stdout.read(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "FFmpeg 桌面采集已结束",
-                ));
-            }
-            self.annex.bytes.extend_from_slice(&buf[..n]);
-        }
+        let (pts, data) = self.packet.read(&mut self.index, &mut self.stdout).await?;
+        self.sequence = self.sequence.checked_add(1).ok_or_else(invalid_frame)?;
+        pack(
+            data,
+            self.sequence,
+            pts.saturating_mul(1_000_000) / u64::from(self.fps),
+        )
     }
 }
 
@@ -424,9 +496,9 @@ struct Remainders {
 }
 
 impl Remainders {
-    fn release(&mut self, release_pressed: impl FnOnce()) {
-        release_pressed();
+    fn release(&mut self, release_pressed: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         *self = Self::default();
+        release_pressed()
     }
 }
 
@@ -439,10 +511,7 @@ struct Injector {
 impl Injector {
     fn event(&mut self, event: ViewerEvent) -> io::Result<()> {
         match event {
-            ViewerEvent::ReleaseInput => {
-                self.pending.release(|| self.x.release_all());
-                Ok(())
-            }
+            ViewerEvent::ReleaseInput => self.pending.release(|| self.x.release_all()),
             ViewerEvent::Pointer { x, y } => {
                 let scale = |value: u16, extent: u32| {
                     (u64::from(value) * u64::from(extent - 1) / 65535) as i32
@@ -510,7 +579,7 @@ impl LinuxDesktopStreamHost {
         let mut settings = session.settings_updates();
         let verified = capture.verified(initial.target_fps, self.source)?;
         let screen = capture.source;
-        session.set_displays(DisplayTopology {
+        let topology = DisplayTopology {
             displays: vec![DisplayDescriptor {
                 id: 1,
                 name: "X11 桌面".into(),
@@ -524,7 +593,8 @@ impl LinuxDesktopStreamHost {
             }],
             active_display_id: Some(1),
             mode_notice: None,
-        });
+        };
+        session.set_displays(topology.clone());
         let mut injector =
             if session.offer().inputs.intersection(X11_INPUTS) != InputCapabilities::default() {
                 tokio::task::spawn_blocking(X11::open)
@@ -547,68 +617,210 @@ impl LinuxDesktopStreamHost {
         let allowed = session.offer().inputs.intersection(granted);
         session.set_input_capabilities(granted);
         let (tx, rx) = mpsc::channel(2);
-        let serve = session.serve_capture(verified, rx, None, move |event| {
-            if !allowed.allows(&event) {
-                return Err(io::ErrorKind::PermissionDenied.into());
+        let (controls, control_rx) = mpsc::channel(4);
+        let mut recovery = session.recovery_epochs();
+        let backlog = session.backlog_signal();
+        let resets = session.media_backlog_resets();
+        let mut telemetry = session.telemetry();
+        let mut input = DirectInput::start(&session, move || {
+            move |event| {
+                let Some(event) = event else { return Ok(false) };
+                if event != ViewerEvent::ReleaseInput && !allowed.allows(&event) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                match &mut injector {
+                    Some(input) => input.event(event)?,
+                    None if event == ViewerEvent::ReleaseInput => (),
+                    None => return Err(io::ErrorKind::PermissionDenied.into()),
+                }
+                Ok(false)
             }
-            match &mut injector {
-                Some(input) => input.event(event),
-                None if event == ViewerEvent::ReleaseInput => Ok(()),
-                None => Err(io::ErrorKind::PermissionDenied.into()),
-            }
-        });
+        })?;
+        let mut input_done = input.completion();
+        let serve =
+            session.serve_capture(verified, rx, Some(control_rx), |event| input.enqueue(event));
         let feed = async {
-            let mut active = initial;
+            type Bootstrap = io::Result<(LinuxCapture, VerifiedCapture, Frame)>;
+            let mut switch = CaptureSwitch::<futures_util::future::BoxFuture<'_, Bootstrap>> {
+                active: CapturePlan::new(initial, screen)?,
+                pending: None,
+            };
+            let mut desired = switch.active;
+            let notice = |error: io::Error| {
+                controls.send(HostControlItem::Displays(DisplayTopology {
+                    mode_notice: Some(error.to_string()),
+                    ..topology.clone()
+                }))
+            };
             let mut sequence = 0u64;
-            let origin = Instant::now();
-            let mut geometry = tokio::time::interval(Duration::from_secs(1));
+            let origin = capture.origin;
+            let mut rate = CongestionRateController::new(
+                initial,
+                capture.size.0,
+                capture.size.1,
+                telemetry.route(),
+                origin,
+            );
+            let mut seen = 0;
+            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let start = |plan: CapturePlan,
+                         encoder: &'static str|
+             -> futures_util::future::BoxFuture<'_, Bootstrap> {
+                Box::pin(async move {
+                    let mut replacement = LinuxCapture::start(plan, &[encoder]).await?;
+                    let verified = replacement.verified(plan.fps, self.source)?;
+                    let first = replacement.next_frame().await?;
+                    Ok((replacement, verified, first))
+                })
+            };
+            let geometry = async {
+                crate::linux_desktop_input::screen_size_changed(screen).await?;
+                Err::<(), _>(io::Error::other("桌面尺寸已改变，请重新连接"))
+            };
+            tokio::pin!(geometry);
+            let mut dropping = false;
             loop {
                 let item = tokio::select! {
-                    _ = geometry.tick() => {
-                        if tokio::task::spawn_blocking(screen_size).await.map_err(io::Error::other)?? != screen {
-                            return Err(io::Error::other("桌面尺寸已改变，请重新连接"));
+                    biased;
+                    result = &mut geometry => return result,
+                    changed = recovery.changed() => {
+                        changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        if recovery.borrow_and_update().is_some() {
+                            dropping = true;
+                            if switch.pending.is_none() {
+                                let mut plan = switch.active;
+                                let current = resets.load(std::sync::atomic::Ordering::Acquire);
+                                if seen != current {
+                                    seen = current;
+                                    rate.on_backlog_reset(Instant::now());
+                                    plan.kbps = rate.target_bitrate_kbps();
+                                    plan.fps = rate.effective_fps();
+                                }
+                                switch.pending = Some((plan, start(plan, capture.encoder)));
+                            }
+                        }
+                        continue;
+                    }
+                    _ = tick.tick() => {
+                        let now = Instant::now();
+                        let current = resets.load(std::sync::atomic::Ordering::Acquire);
+                        if current != seen {
+                            seen = current;
+                            rate.on_backlog_reset(now);
+                        }
+                        let (sample, drained) = telemetry.sample_with_drain();
+                        rate.observe_delivery(now, sample, drained);
+                        if switch.pending.is_none()
+                            && let RateAction::ReopenEncoder { bitrate_kbps, fps, .. } = rate.poll_action(now, false)
+                        {
+                            let plan = CapturePlan { kbps: bitrate_kbps, fps, ..switch.active };
+                            switch.pending = Some((plan, start(plan, capture.encoder)));
                         }
                         continue;
                     }
                     changed = settings.changed() => {
                         changed.map_err(|_| io::ErrorKind::BrokenPipe)?;
                         let next = *settings.borrow_and_update();
-                        if next == active {
+                        // Audio-only updates must not undo an adapted bitrate
+                        // or cancel an in-flight recovery of the same plan.
+                        match CapturePlan::new(next, screen) {
+                            Ok(plan) if plan == desired => {}
+                            Ok(plan) => {
+                                desired = plan;
+                                switch.request(next, |plan| start(plan, capture.encoder))?;
+                                if plan == switch.active {
+                                    rate.on_settings_changed(Instant::now(), next, plan.size.0, plan.size.1, telemetry.route());
+                                }
+                            }
+                            Err(error) => {
+                                notice(error).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                            }
+                        }
+                        if dropping && switch.pending.is_none() {
+                            switch.pending = Some((switch.active, start(switch.active, capture.encoder)));
+                        }
+                        continue;
+                    }
+                    result = async {
+                        let (_, start) = switch.pending.as_mut().unwrap();
+                        start.await
+                    }, if switch.pending.is_some() => {
+                        if settings.has_changed().map_err(|_| io::ErrorKind::BrokenPipe)? {
+                            switch.pending = None;
+                            desired = CapturePlan::new(rate.settings(), screen)?;
                             continue;
                         }
-                        active = next;
-                        capture.process.kill().await?;
-                        *capture = LinuxCapture::start(next, screen, &[capture.encoder]).await?;
-                        let verified = capture.verified(next.target_fps, self.source)?;
-                        let mut first_frame = capture.next_frame().await?;
-                        sequence += 1;
-                        first_frame.sequence = sequence;
-                        first_frame.capture_us = origin.elapsed().as_micros() as u64;
-                        HostStreamItem::Reconfigured {
-                            capture: verified,
-                            first_frame,
-                            topology: None,
-                            on_epoch_switch: None,
+                        let old = switch.active;
+                        match switch.complete(result) {
+                            Err(error) => {
+                                desired = CapturePlan::new(rate.settings(), screen)?;
+                                dropping = false;
+                                notice(error).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                continue;
+                            }
+                            Ok((replacement, verified, mut first_frame)) => {
+                                *capture = replacement;
+                                let plan = switch.active;
+                                let now = Instant::now();
+                                if CapturePlan::new(*settings.borrow(), screen).ok() == Some(plan) {
+                                    rate.on_settings_changed(now, *settings.borrow(), plan.size.0, plan.size.1, telemetry.route());
+                                }
+                                rate.mark_applied(now, plan.kbps, plan.fps);
+                                dropping = false;
+                                sequence += 1;
+                                first_frame.sequence = sequence;
+                                first_frame.capture_us += capture.origin.duration_since(origin).as_micros() as u64;
+                                if old.size == plan.size && old.fps == plan.fps {
+                                    HostStreamItem::Frame(first_frame)
+                                } else {
+                                    HostStreamItem::Reconfigured {
+                                        capture: verified,
+                                        first_frame,
+                                        topology: Some(topology.clone()),
+                                        on_epoch_switch: None,
+                                    }
+                                }
+                            }
                         }
                     }
                     frame = capture.next_frame() => {
                         let mut frame = frame?;
                         sequence += 1;
                         frame.sequence = sequence;
-                        frame.capture_us = origin.elapsed().as_micros() as u64;
+                        frame.capture_us += capture.origin.duration_since(origin).as_micros() as u64;
+                        if dropping && !frame.random_access { continue; }
+                        dropping = false;
                         HostStreamItem::Frame(frame)
                     }
                 };
+                if matches!(&item, HostStreamItem::Frame(frame) if !frame.random_access) {
+                    match tx.try_send(Ok(item)) {
+                        Ok(()) => (),
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            dropping = true;
+                            backlog.signal();
+                            rate.on_backlog_reset(Instant::now());
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                    }
+                    continue;
+                }
                 tx.send(Ok(item))
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
+            finished = &mut input_done => return finished.map_err(io::Error::other)?,
             result = serve => result,
             result = feed => result,
-        }
+        };
+        input.stop();
+        result.and(input_done.await.map_err(io::Error::other)?)
     }
 }
 
@@ -625,11 +837,7 @@ impl DesktopStreamHost for LinuxDesktopStreamHost {
                 _ = cancel.cancelled() => return Ok(()),
                 result = LinuxCapture::open(session.initial_settings()) => result?,
             };
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Ok(()),
-                result = self.run(session, &mut capture) => result,
-            };
+            let result = self.run(session, &mut capture).await;
             // Dropping run releases held X11 input before waiting for FFmpeg to exit.
             let _ = capture.process.kill().await;
             result
@@ -640,6 +848,54 @@ impl DesktopStreamHost for LinuxDesktopStreamHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_effective_supported_video_changes_replace_capture() {
+        use crate::desktop_stream::EncodeResolutionCap;
+        let mut settings = StreamSettings::with_codec(Codec::H264);
+        let active = CapturePlan::new(settings, (1920, 1080)).unwrap();
+        let mut switch = CaptureSwitch {
+            active,
+            pending: None,
+        };
+        settings.audio_enabled = false;
+        settings.constant_fps = true;
+        settings.display_id = Some(1);
+        settings.client_monitor_size = Some((2560, 1440));
+        settings.resolution_cap = EncodeResolutionCap::P1440;
+        switch
+            .request(settings, |_| panic!("no effective change"))
+            .unwrap();
+        assert!(switch.pending.is_none());
+        settings.resolution_cap = EncodeResolutionCap::P720;
+        switch.request(settings, |plan| plan.size).unwrap();
+        assert_eq!(switch.pending.unwrap().1, (1280, 720));
+        switch
+            .request(settings, |_| panic!("already starting"))
+            .unwrap();
+        assert!(switch.complete::<()>(Err(invalid_frame())).is_err());
+        assert_eq!(switch.active, active);
+        assert!(switch.pending.is_none());
+        switch.request(settings, |plan| plan.size).unwrap();
+        settings.codec = Codec::Hevc;
+        assert!(switch.request(settings, |_| unreachable!()).is_err());
+        assert!(switch.pending.is_none());
+        settings.codec = Codec::H264;
+        settings.display_id = Some(2);
+        assert!(switch.request(settings, |_| unreachable!()).is_err());
+        settings.display_id = None;
+        settings.host_display_mode = crate::desktop_stream::HostDisplayMode::UseClient;
+        assert!(switch.request(settings, |_| unreachable!()).is_err());
+        assert_eq!(switch.active, active);
+        settings.host_display_mode = crate::desktop_stream::HostDisplayMode::KeepHost;
+        settings.target_fps = TargetFps::Fps30;
+        settings.max_bitrate = crate::desktop_stream::MaxBitrate::Mbps5;
+        switch.request(settings, |plan| plan.size).unwrap();
+        switch.complete(Ok(())).unwrap();
+        assert_eq!(switch.active.size, (1280, 720));
+        assert_eq!(switch.active.fps, TargetFps::Fps30);
+        assert_eq!(switch.active.kbps, 5000);
+    }
 
     #[test]
     fn x11_host_uses_a_valid_linux_capture_source() {
@@ -691,28 +947,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fragmented_access_units_require_bootstrap_and_do_not_mix_frames() {
+    #[tokio::test]
+    async fn one_packet_needs_no_following_aud() {
         let first = [
             0, 0, 0, 1, 9, 16, 0, 0, 1, 103, 1, 0, 0, 1, 104, 1, 0, 0, 1, 101, 1,
         ];
         let second = [0, 0, 1, 9, 16, 0, 0, 1, 65, 2];
-        let mut parser = AnnexB::default();
-        let mut count = 0;
-        for b in first.into_iter().chain(second).chain([0, 0, 0, 1, 9]) {
-            parser.bytes.push(b);
-            if let Some(unit) = parser.pop().unwrap() {
-                count += 1;
-                let frame = pack(unit, count, 10).unwrap();
-                assert_eq!(frame.random_access, count == 1);
-                if count == 1 {
-                    assert_eq!(frame.data, first);
-                } else {
-                    assert_eq!(frame.data, second);
-                }
-            }
-        }
-        assert_eq!(count, 2);
+        let mut parser = PacketReader::default();
+        let index = format!("#tb 0: 1/60\n0, 0, 0, 1, {}, 0x1234\n", first.len());
+        let mut descriptor = index.as_bytes();
+        let (pts, data) = parser
+            .read(&mut descriptor, &mut first.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(pts, 0);
+        assert_eq!(pack(data, 1, 10).unwrap().data, first);
         assert!(pack(second.to_vec(), 1, 1).is_err());
         assert!(pack(vec![0, 0, 1, 101, 1], 1, 1).is_err());
     }
@@ -723,7 +972,14 @@ mod tests {
         let mut released = false;
         assert_eq!(pending.motion[0].take(32768), 0);
         assert_eq!(pending.wheel[1].take(-32768), 0);
-        pending.release(|| released = true);
+        assert!(
+            pending
+                .release(|| {
+                    released = true;
+                    Err(io::Error::other("pending"))
+                })
+                .is_err()
+        );
         assert!(released);
         assert_eq!(pending.motion[0].take(32768), 0);
         assert_eq!(pending.motion[0].take(32768), 1);

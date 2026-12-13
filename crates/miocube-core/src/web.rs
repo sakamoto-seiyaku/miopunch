@@ -109,31 +109,30 @@ impl ResponseSlot {
         )
     }
 
+    /// Move bounded chunks directly to a binary adapter. None means pending;
+    /// terminal events retain the same owner-join fence as the JSON adapter.
+    pub async fn read_event(&self) -> Result<Option<ResponseEvent>, String> {
+        let event = match self.events.lock().unwrap().try_recv() {
+            Ok(event) => event,
+            Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => ResponseEvent::Failed,
+        };
+        if matches!(event, ResponseEvent::Finished | ResponseEvent::Failed) {
+            self.join().await?;
+        }
+        Ok(Some(event))
+    }
+
     /// The boolean tells the adapter to retire this completed/failed handle.
     pub async fn read(&self) -> (bool, Result<serde_json::Value, String>) {
-        let event = self.events.lock().unwrap().try_recv();
-        let (terminal, result) = match event {
-            Ok(event) => {
-                let terminal = matches!(event, ResponseEvent::Finished | ResponseEvent::Failed);
-                (
-                    terminal,
-                    Ok(serde_json::json!({"pending":false,"event":event})),
-                )
-            }
-            Err(mpsc::error::TryRecvError::Empty) => {
-                (false, Ok(serde_json::json!({"pending":true})))
-            }
-            Err(mpsc::error::TryRecvError::Disconnected) => (
-                true,
-                Ok(serde_json::json!({"pending":false,"event":ResponseEvent::Failed})),
+        match self.read_event().await {
+            Ok(Some(event)) => (
+                matches!(event, ResponseEvent::Finished | ResponseEvent::Failed),
+                Ok(serde_json::json!({"pending":false,"event":event})),
             ),
-        };
-        if terminal {
-            if let Err(failure) = self.join().await {
-                return (false, Err(failure));
-            }
+            Ok(None) => (false, Ok(serde_json::json!({"pending":true}))),
+            Err(error) => (false, Err(error)),
         }
-        (terminal, result)
     }
 
     pub fn finish(&self) {
@@ -544,6 +543,25 @@ mod body_base64 {
 mod socket_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn binary_preview_moves_the_queued_chunk_without_json() {
+        let (slot, sender) = ResponseSlot::new(CancellationToken::new());
+        assert!(slot.read_event().await.unwrap().is_none());
+        let body = vec![0, 0xff, 0x80];
+        let ptr = body.as_ptr();
+        assert!(sender.try_send(ResponseEvent::Chunk { body }).is_ok());
+        let Some(ResponseEvent::Chunk { body }) = slot.read_event().await.unwrap() else {
+            panic!("expected raw chunk")
+        };
+        assert_eq!(body.as_ptr(), ptr);
+        drop(sender);
+        slot.finish();
+        assert!(matches!(
+            slot.read_event().await.unwrap(),
+            Some(ResponseEvent::Failed)
+        ));
+    }
 
     // Length-prefixed close, code 1000, no reason.
     const CLOSE: &[u8] = &[0, 0, 0, 3, 8, 3, 232];

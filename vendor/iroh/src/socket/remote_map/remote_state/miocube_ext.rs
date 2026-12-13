@@ -5,6 +5,27 @@ use netwatch::interfaces::is_excluded_virtual_ip;
 #[cfg(not(wasm_browser))]
 use netwatch::interfaces::virtual_network_exclusion_epoch;
 
+fn sampling_window(interval: Duration, business: bool) -> Duration {
+    // Keep the active deadline. Standby may skip one tick only while
+    // authenticated return evidence is still inside the selector's horizon.
+    if business {
+        interval
+    } else {
+        (interval + interval / 2).min(crate::socket::HEARTBEAT_INTERVAL)
+    }
+}
+
+#[test]
+fn standby_sampling_stays_inside_health_and_keepalive_deadlines() {
+    let tick = Duration::from_secs(1);
+    assert_eq!(sampling_window(tick, true), tick);
+    assert_eq!(sampling_window(tick, false), Duration::from_millis(1500));
+    assert_eq!(
+        sampling_window(5 * tick, false),
+        crate::socket::HEARTBEAT_INTERVAL
+    );
+}
+
 fn excluded_remote_path(path: &transports::PathBinding) -> bool {
     matches!(&path.address, transports::FourTuple::Ip { remote, local }
         if is_excluded_virtual_ip(remote.ip()) || local.is_some_and(is_excluded_virtual_ip))
@@ -1228,6 +1249,11 @@ impl RemoteStateActor {
     /// Refresh only live, qualified paths in existing connections. QUIC retains
     /// its own path/connection timeouts and reports final failure to callers.
     pub(super) fn reevaluate_paths(&mut self) {
+        let now = Instant::now();
+        let window = self
+            .state
+            .reevaluation_interval
+            .unwrap_or(MEMBER_REEVALUATION_INTERVAL);
         for state in self.connections.values().filter(|state| {
             state.purpose != ConnectionPurpose::Control
                 && (self.state.reevaluation_interval.is_some() || state.member_paths.is_some())
@@ -1241,6 +1267,28 @@ impl RemoteStateActor {
                     if state.may_select(address)
                         && let Some(path) = conn.path(*id)
                     {
+                        if let Some(member) = &state.member_paths
+                            && !state.suspect_paths.contains_key(id)
+                        {
+                            let stats = path.stats();
+                            let sample = sampling_window(window, member.policy.business_active());
+                            if stats.pto_count == 0
+                                && member.has_current_ack(*id, &stats)
+                                && stats.acknowledgment.is_some_and(|ack| {
+                                    now.saturating_duration_since(ack.sent_at.into()) < sample
+                                })
+                                && state
+                                    .recent_binding_evidence(
+                                        address,
+                                        path.return_evidence(),
+                                        now,
+                                        sample,
+                                    )
+                                    .is_some()
+                            {
+                                continue;
+                            }
+                        }
                         let _ = path.ping();
                     }
                 }
@@ -2621,6 +2669,7 @@ impl RemoteStateActor {
             .entry(conn_id)
             .insert_entry(ConnectionState {
                 connection_id: conn_id.0,
+                observation_generation: conn.observation_generation(),
                 mapped_addrs: self.state.mapped_addrs.clone(),
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
@@ -2785,6 +2834,9 @@ impl RemoteStateActor {
         let mut abandoned_remotes = Vec::new();
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
+            if let Some(selector) = &self.state.connection_path_selector {
+                selector.connection_closed(conn_state.observation_generation);
+            }
             for binding in conn_state.paths.values() {
                 let remote = binding.remote();
                 if !abandoned_remotes.contains(&remote) {

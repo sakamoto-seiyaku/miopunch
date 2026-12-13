@@ -1,6 +1,6 @@
 //! Mapping-sensitive work is serialized on its actual local interface.
-use crate::socket::binding_scope::BindingScope;
 use super::{Endpoint, EndpointId, Instant, time};
+use crate::socket::binding_scope::BindingScope;
 use std::{
     collections::HashMap,
     io,
@@ -69,7 +69,11 @@ impl MemberPunching {
             binding: None,
         }
     }
-    pub(crate) fn with_binding(mut self, binding: SocketAddr, validity: crate::socket::ObservationValidity) -> Self {
+    pub(crate) fn with_binding(
+        mut self,
+        binding: SocketAddr,
+        validity: crate::socket::ObservationValidity,
+    ) -> Self {
         self.binding = Some((binding, validity));
         self
     }
@@ -95,9 +99,15 @@ impl MemberPunching {
 impl Pool {
     #[cfg(feature = "miocube-test-hooks")]
     pub(super) fn tcp_held(&self, peer: EndpointId, ipv6: bool) -> bool {
-        self.active.lock().expect("physical punching pool").iter().any(|(scope, owner)| {
-            scope.is_tcp() && scope.is_ipv6() == ipv6 && owner.upgrade().is_some_and(|owner| owner.peer == peer)
-        })
+        self.active
+            .lock()
+            .expect("physical punching pool")
+            .iter()
+            .any(|(scope, owner)| {
+                scope.is_tcp()
+                    && scope.is_ipv6() == ipv6
+                    && owner.upgrade().is_some_and(|owner| owner.peer == peer)
+            })
     }
 
     pub(crate) fn new(changed: watch::Sender<()>) -> Self {
@@ -106,7 +116,11 @@ impl Pool {
             changed,
         }
     }
-    pub(crate) fn try_acquire(&self, scope: BindingScope, peer: EndpointId) -> Option<MemberPunching> {
+    pub(crate) fn try_acquire(
+        &self,
+        scope: BindingScope,
+        peer: EndpointId,
+    ) -> Option<MemberPunching> {
         let mut active = self.active.lock().expect("physical punching pool");
         let owner = if let Some(owner) = active.get(&scope).and_then(Weak::upgrade) {
             if owner.peer != peer {

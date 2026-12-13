@@ -33,11 +33,22 @@ impl SavedRoute {
         now >= self.observed_at && now - self.observed_at <= RECENT_SECONDS
     }
 }
+// Timestamps can lag the live view by at most one renewal interval plus
+// the maintenance cadence. Route and verification changes bypass the delay.
+const RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Default)]
+struct Persistence {
+    dirty_since: Option<std::time::Instant>,
+    urgent: bool,
+}
+
 pub(crate) struct MemberContacts {
     file: PathBuf,
     gate: AdmissionGate,
     config: ResourceConfig,
     saved: Mutex<BTreeMap<EndpointId, SavedContact>>,
+    persistence: Mutex<Persistence>,
 }
 impl MemberContacts {
     #[cfg(test)]
@@ -52,7 +63,7 @@ impl MemberContacts {
         let store = self.clone();
         let (entered, waiting) = std::sync::mpsc::sync_channel(0);
         let writer = std::thread::spawn(move || {
-            // A flush keeps this same serialization lock until publication.
+            // Inject contention at in-memory publication, never during disk I/O.
             let _writing = store.saved.lock().unwrap();
             entered.send(()).unwrap();
             std::thread::sleep(duration);
@@ -76,15 +87,23 @@ impl MemberContacts {
         self: &Arc<Self>,
         peer: EndpointId,
     ) -> io::Result<Vec<(TransportAddr, MemberDialSource)>> {
-        self.blocking(move |store| {
-            store.refresh()?;
-            Ok(if store.gate.member_contact_allowed(peer) {
-                store.saved_candidates(peer)
-            } else {
-                Vec::new()
-            })
+        // A contended publication must remain cancellable on a current-thread runtime.
+        let entry = match self.saved.try_lock() {
+            Ok(saved) => Some(saved.get(&peer).cloned()),
+            Err(_) => None,
+        };
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                self.blocking(move |store| Ok(store.saved.lock().unwrap().get(&peer).cloned()))
+                    .await?
+            }
+        };
+        Ok(if self.gate.member_contact_allowed(peer) {
+            self.routes_for(entry.as_ref())
+        } else {
+            Vec::new()
         })
-        .await
     }
     pub(crate) async fn observe_async(self: &Arc<Self>, connection: &Connection) -> io::Result<()> {
         let connection = connection.clone();
@@ -161,6 +180,7 @@ impl MemberContacts {
             file,
             gate,
             config,
+            persistence: Mutex::default(),
             saved: Mutex::new(saved.into_iter().map(|s| (s.id, s)).collect()),
         })
     }
@@ -248,40 +268,65 @@ impl MemberContacts {
         &self,
         observations: impl IntoIterator<Item = (EndpointId, Vec<SavedRoute>)>,
     ) -> io::Result<()> {
-        let mut observations = observations
-            .into_iter()
-            .filter(|(_, routes)| !routes.is_empty())
-            .peekable();
-        if observations.peek().is_none() {
-            return Ok(());
-        }
+        let mut disk = self.persistence.lock().unwrap();
         let now = crate::service_policy::now();
-        let mut saved = self.saved.lock().unwrap();
-        let mut next = None;
-        for (id, routes) in observations {
-            let current = next.as_ref().unwrap_or(&*saved);
-            let Some(entry) = Self::updated_contact(current.get(&id), id, routes, now) else {
-                continue;
-            };
-            let next = next.get_or_insert_with(|| saved.clone());
-            if next.len() >= MAX_PEERS && !next.contains_key(&id) {
-                let oldest = *next
-                    .iter()
-                    .min_by_key(|(_, s)| s.routes.iter().map(|r| r.observed_at).max().unwrap_or(0))
-                    .unwrap()
-                    .0;
-                next.remove(&oldest);
+        {
+            let mut saved = self.saved.lock().unwrap();
+            for (id, routes) in observations {
+                if routes.is_empty() {
+                    continue;
+                }
+                let current = saved.get(&id);
+                let Some(entry) = Self::updated_contact(current, id, routes, now) else {
+                    continue;
+                };
+                disk.dirty_since.get_or_insert_with(std::time::Instant::now);
+                disk.urgent |= current.is_none_or(|old| {
+                    old.routes.len() != entry.routes.len()
+                        || entry.routes.iter().any(|new| {
+                            !old.routes.iter().any(|prior| {
+                                prior.address == new.address && prior.verified == new.verified
+                            })
+                        })
+                });
+                if saved.len() >= MAX_PEERS && !saved.contains_key(&id) {
+                    let oldest = *saved
+                        .iter()
+                        .min_by_key(|(_, s)| {
+                            s.routes.iter().map(|r| r.observed_at).max().unwrap_or(0)
+                        })
+                        .unwrap()
+                        .0;
+                    saved.remove(&oldest);
+                }
+                saved.insert(id, entry);
             }
-            next.insert(id, entry);
         }
-        if let Some(next) = next {
-            let bytes =
-                serde_json::to_vec(&next.values().collect::<Vec<_>>()).map_err(io::Error::other)?;
-            crate::native_files::write_private_atomic(&self.file, &bytes)?;
-            *saved = next;
+        if disk.urgent
+            || disk
+                .dirty_since
+                .is_some_and(|at| at.elapsed() >= RENEW_INTERVAL)
+        {
+            self.flush(&mut disk)?;
         }
         Ok(())
     }
+
+    fn flush(&self, disk: &mut Persistence) -> io::Result<()> {
+        if disk.dirty_since.is_some() {
+            let image: Vec<_> = self.saved.lock().unwrap().values().cloned().collect();
+            let bytes = serde_json::to_vec(&image).map_err(io::Error::other)?;
+            crate::native_files::write_private_atomic(&self.file, &bytes)?;
+            *disk = Persistence::default();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_async(self: &Arc<Self>) -> io::Result<()> {
+        self.blocking(|store| store.flush(&mut store.persistence.lock().unwrap()))
+            .await
+    }
+
     fn updated_contact(
         current: Option<&SavedContact>,
         id: EndpointId,
@@ -348,8 +393,12 @@ impl MemberContacts {
     }
 
     fn saved_candidates(&self, peer: EndpointId) -> Vec<(TransportAddr, MemberDialSource)> {
-        let saved = self.saved.lock().unwrap();
-        let Some(entry) = saved.get(&peer) else {
+        let entry = self.saved.lock().unwrap().get(&peer).cloned();
+        self.routes_for(entry.as_ref())
+    }
+
+    fn routes_for(&self, entry: Option<&SavedContact>) -> Vec<(TransportAddr, MemberDialSource)> {
+        let Some(entry) = entry else {
             return Vec::new();
         };
         let now = crate::service_policy::now();
@@ -385,7 +434,10 @@ impl miocube_core::connection_coordinator::MemberContactBook for MemberContacts 
         self: Arc<Self>,
         peer: EndpointId,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = io::Result<Vec<(TransportAddr, MemberDialSource)>>> + Send>,
+        Box<
+            dyn std::future::Future<Output = io::Result<Vec<(TransportAddr, MemberDialSource)>>>
+                + Send,
+        >,
     > {
         Box::pin(async move { MemberContacts::candidates(&self, peer).await })
     }
@@ -514,6 +566,27 @@ mod tests {
                 Err(error) => panic!("watching contact publication: {error}"),
             }
         }
+        // A newer ACK on the same verified route is visible immediately,
+        // but only the explicit flush should replace the durable image.
+        let id = peers[0].address().id;
+        let mut route = contacts.saved.lock().unwrap()[&id].routes[0].clone();
+        let image = std::fs::read(&contacts.file).unwrap();
+        route.observed_at += 1;
+        contacts
+            .record_observations([(id, vec![route.clone()])])
+            .unwrap();
+        assert!(contacts.saved.lock().unwrap()[&id].routes.contains(&route));
+        assert_eq!(std::fs::read(&contacts.file).unwrap(), image);
+        let contacts = Arc::new(contacts);
+        contacts.flush_async().await.unwrap();
+        let written: Vec<SavedContact> =
+            serde_json::from_slice(&std::fs::read(&contacts.file).unwrap()).unwrap();
+        assert!(
+            written
+                .iter()
+                .any(|entry| entry.id == id && entry.routes.contains(&route))
+        );
+
         for peer in peers {
             peer.close().await.unwrap();
         }

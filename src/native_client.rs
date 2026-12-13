@@ -84,6 +84,62 @@ pub use iroh::{EndpointId, endpoint::MemberAcquisition};
 pub use miocube_types::host_ipc::RecoveryExportOrigin;
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
+
+/// Keep the reservation in the blocking closure: a dropped waiter cannot
+/// release memory credit while Argon2 is still running.
+pub(crate) static SECRET_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(crate) async fn secret_job<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, ClientError> + Send + 'static,
+) -> Result<T, ClientError> {
+    let permit = SECRET_WORKER.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await?
+}
+
+/// Local consent for one Wi-Fi inventory. Never serialized or persisted.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WifiSelection(u64);
+
+#[cfg(any(target_os = "android", test))]
+impl WifiSelection {
+    fn observe(before: u64, after: u64) -> Option<Self> {
+        (before == after).then_some(Self(before))
+    }
+
+    /// advertise_offer captures its immutable pin synchronously on first poll.
+    /// Hold the policy commit's node lock across that poll only: even a
+    /// synchronously completed probe cannot publish before the second check.
+    async fn publish<T, N>(
+        selection: Option<Self>,
+        epoch: impl Fn() -> u64,
+        node: &Mutex<N>,
+        offer: impl Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        use std::{future::poll_fn, task::Poll};
+        let changed = "Wi-Fi 已变更，请刷新后重新确认网段。";
+        let selected = selection.ok_or(changed)?;
+        let guard = node.lock().await;
+        if selected.0 != epoch() {
+            return Err(changed.into());
+        }
+        let mut offer = std::pin::pin!(offer);
+        let first = poll_fn(|cx| Poll::Ready(offer.as_mut().poll(cx))).await;
+        if selected.0 != epoch() {
+            return Err(changed.into());
+        }
+        drop(guard);
+        match first {
+            Poll::Ready(result) => result,
+            Poll::Pending => offer.await,
+        }
+    }
+}
+
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
 
 pub(crate) fn allocate_service_handle(ids: &AtomicU64) -> Result<u64, ClientError> {
@@ -266,8 +322,7 @@ impl NativeHostCapabilities {
         config: crate::resources::ResourceConfig,
         alias: Option<&DeviceAlias>,
     ) -> Result<NativeClient, ClientError> {
-        let node = NativeNetwork::create_named(path, alias).await?;
-        node.save_resource_configuration(&config)?;
+        let node = NativeNetwork::create_configured(path.as_ref(), alias, config).await?;
         NativeClient::start_with_host(node, bind, self).await
     }
 
@@ -280,9 +335,14 @@ impl NativeHostCapabilities {
         alias: Option<&DeviceAlias>,
     ) -> Result<NativeClient, ClientError> {
         let config = crate::client_contact::import_contact(local, invitation.bootstrap())?;
-        let node = NativeNetwork::join_named(path, invitation.material()?, alias).await?;
-        node.save_resource_configuration(&config)?;
-        crate::client_contact::save_invitation(&node, invitation)?;
+        let node = NativeNetwork::join_from_pairing(
+            path,
+            invitation,
+            &p2panda_core::SigningKey::generate(),
+            &config,
+            alias,
+        )
+        .await?;
         NativeClient::start_with_host(node, bind, self).await
     }
 
@@ -295,12 +355,13 @@ impl NativeHostCapabilities {
         let ordinary = invitation.ordinary_contact()?;
         let config =
             crate::client_contact::import_contact(Default::default(), ordinary.bootstrap())?;
-        let node = NativeNetwork::join(path, ordinary.material()?).await?;
-        node.save_resource_configuration(&config)?;
-        crate::native_files::write_private(
-            &node.directory.join("services.guest-invitation"),
-            &invitation.encode()?,
-        )?;
+        let node = NativeNetwork::join_guest_configured(
+            path,
+            ordinary.material()?,
+            config,
+            invitation.encode()?,
+        )
+        .await?;
         NativeClient::start_with_host(node, bind, self).await
     }
 
@@ -665,8 +726,11 @@ impl NativeClientRuntime {
             guest,
             host.file_storage.clone(),
         )?);
-        let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(
+        #[cfg(target_os = "linux")]
+        services.restore_linux_receiver(&node, &files).await?;
+        let desktop_input = crate::native_desktop_input::NativeDesktopInput::open_with_switch(
             node.directory.join("desktop-input.json"),
+            services.loaded_desktop_input_switch(),
         )?;
         let desktop_stream = Arc::new(crate::desktop_stream::Provider::default());
         let clipboard = crate::native_clipboard::NativeClipboard::new(
@@ -684,7 +748,7 @@ impl NativeClientRuntime {
                 clipboard.idle_capability().await.read,
             )
             .await?;
-        let access = services.access(&node).await?;
+        let access = services.access_shared(&node)?;
         let web = crate::native_web::NativeWeb::new(
             node.admission_gate().clone(),
             service_handles.clone(),
@@ -694,15 +758,17 @@ impl NativeClientRuntime {
             forwarding.channel_budget.clone(),
             service_handles.clone(),
         );
-        let virtual_network = crate::virtual_network::NativeVirtualNetwork::open(
+        let virtual_network = crate::virtual_network::NativeVirtualNetwork::open_with_settings(
             &node,
-            &access,
+            access.clone(),
             services.guest.is_some(),
             host.windows_service,
+            services.loaded_virtual_network_settings(),
         )?;
         let virtual_network_owner =
             crate::virtual_network::VirtualNetworkOwner(virtual_network.clone());
-        services.attach_virtual_network(Arc::downgrade(&virtual_network));
+        node.naming_listener = Arc::downgrade(&virtual_network);
+        services.attach_virtual_network(node.naming_listener.clone());
         services.attach_runtimes(
             &node,
             &files,
@@ -728,6 +794,8 @@ impl NativeClientRuntime {
         resources.install_member_repair();
         let policy = Arc::new(PolicyCommits::new(&shared_node, &services, &files));
         virtual_network.attach_control(&policy, &resources);
+        // Android publishes the matching host through android_vpn_host_ready.
+        #[cfg(not(target_os = "android"))]
         virtual_network.start();
         resources.endpoint().set_alpns(
             vec![
@@ -862,31 +930,38 @@ impl NativeClientRuntime {
                     let node = node.clone();
                     let policy = policy.clone();
                     let files = files.clone();
-                    let member_contacts = member_contacts.clone();
                     background.spawn(async move {
                         let mut changes = node.lock().await.store.changes.subscribe();
-                        let mut expiry = tokio::time::interval(Duration::from_secs(1));
-                        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
-                            let ticked = tokio::select! {
-                                _ = expiry.tick() => true,
-                                changed = changes.changed() => {
-                                    if changed.is_err() { break; }
-                                    false
-                                }
-                            };
                             if let Err(error) = policy.refresh_if_due().await {
                                 tracing::warn!(%error, "could not refresh service access");
                                 files.enforce_access();
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                continue;
                             }
-                            if ticked {
-                                if let Some(contacts) = &member_contacts
-                                    && let Err(error) = contacts.refresh_async().await
-                                {
-                                    eprintln!("could not save verified member paths: {error}");
-                                }
-                                files.expire_partials().await;
+                            tokio::select! {
+                                _ = policy.wait_for_expiry() => {},
+                                changed = changes.changed() => if changed.is_err() { break },
                             }
+                        }
+                    });
+                }
+                if let Some(contacts) = member_contacts.clone() {
+                    background.spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            if let Err(error) = contacts.refresh_async().await {
+                                tracing::warn!(%error, "could not save verified member paths");
+                            }
+                        }
+                    });
+                }
+                {
+                    let files = files.clone();
+                    background.spawn(async move {
+                        loop {
+                            files.wait_for_partial_expiry().await;
+                            files.expire_partials().await;
                         }
                     });
                 }
@@ -894,24 +969,30 @@ impl NativeClientRuntime {
                     let files = files.clone();
                     let resources = resources.clone();
                     background.spawn(async move {
-                        let mut check = tokio::time::interval(Duration::from_secs(10));
-                        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
-                            check.tick().await;
+                            files.wait_for_reconciliation().await;
                             files.reconcile_receives(&resources).await;
                         }
                     });
                 }
                 let mut standby = crate::member_standby::MemberStandby::new(&resources);
-                let mut standby_tick = tokio::time::interval(Duration::from_secs(1));
+                let mut eligibility = node.lock().await.store.changes.subscribe();
                 loop {
+                    let next = standby.next_due().filter(|_| {
+                        recovery_saved.load(Ordering::Acquire)
+                            && replacement_ready.load(Ordering::Acquire)
+                    });
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
                             mount_member_session(&member_sessions, &members, &resources, &connection);
                         }
-                        _ = standby_tick.tick() => {
+                        changed = eligibility.changed() => {
+                            if changed.is_err() { break; }
+                            standby.eligibility_changed();
+                        }
+                        _ = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now)), if next.is_some() => {
                             if recovery_saved.load(Ordering::Acquire) && replacement_ready.load(Ordering::Acquire) {
                                 standby.schedule(&resources, &gate);
                             }
@@ -1290,13 +1371,45 @@ impl NativeClient {
 
 impl NativeClient {
     pub async fn virtual_network_status(&self) -> VirtualNetworkStatusDto {
+        self.runtime().virtual_network.status()
+    }
+
+    /// Android's registry epoch brackets the state-locked candidate read. Never
+    /// associate candidates from an interrupted read with the replacement Wi-Fi.
+    #[cfg(target_os = "android")]
+    pub async fn android_subnet_inventory(
+        &self,
+    ) -> (VirtualNetworkStatusDto, Option<WifiSelection>) {
+        use crate::virtual_network::tun::android::wifi_epoch;
+        let before = wifi_epoch();
+        let mut status = self.virtual_network_status().await;
+        let selection = WifiSelection::observe(before, wifi_epoch())
+            .filter(|_| !status.local_physical_subnets.is_empty());
+        if selection.is_none() {
+            status.local_physical_subnets.clear();
+        }
+        (status, selection)
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn advertise_selected_subnet(
+        &self,
+        selection: Option<WifiSelection>,
+        cidr: String,
+        label: Option<String>,
+        backup_for: Option<String>,
+    ) -> Result<miocube_types::DigestId, ClientError> {
+        use crate::virtual_network::tun::android::wifi_epoch;
         let runtime = self.runtime();
-        let node = runtime.node.lock().await;
-        runtime
-            .virtual_network
-            .update_device_names(&node.device_naming.names);
-        drop(node);
-        runtime.virtual_network.status()
+        WifiSelection::publish(
+            selection,
+            wifi_epoch,
+            &runtime.node,
+            runtime
+                .virtual_network
+                .advertise_offer(cidr, label, None, backup_for),
+        )
+        .await
     }
 
     pub async fn set_virtual_network_enabled(
@@ -1349,6 +1462,33 @@ impl NativeClient {
             .virtual_network
             .claim_ip_salt(ipv4_salt, ipv6_salt)
             .await
+    }
+
+    pub(crate) fn resolve_virtual_network_peer(
+        &self,
+        selector: &miocube_types::host_ipc::LocalApiPeerSelector,
+    ) -> Result<miocube_types::VerifyingKeyId, miocube_types::host_ipc::LocalApiErrorCode> {
+        self.runtime().virtual_network.resolve_peer(selector)
+    }
+
+    pub(crate) fn resolve_virtual_network_offer(
+        &self,
+        selector: &miocube_types::host_ipc::LocalApiOfferSelector,
+        provider: Option<miocube_types::VerifyingKeyId>,
+    ) -> Result<miocube_types::DigestId, miocube_types::host_ipc::LocalApiErrorCode> {
+        self.runtime()
+            .virtual_network
+            .resolve_offer(selector, provider)
+    }
+
+    pub(crate) fn subnet_conflicts(
+        &self,
+        query: &miocube_types::virtual_network::SubnetConflictQuery,
+    ) -> Result<
+        miocube_types::virtual_network::SubnetConflictPage,
+        miocube_types::host_ipc::LocalApiErrorCode,
+    > {
+        self.runtime().virtual_network.subnet_conflicts(query)
     }
 
     pub async fn list_virtual_network_routes(
@@ -1649,8 +1789,10 @@ impl NativeClient {
         let alias = DeviceAlias::new(display_name)?;
         let _transition = self.migration.transition.lock().await;
         let client_runtime = self.runtime();
-        let mut node = client_runtime.node.lock().await;
-        node.set_device_alias(&alias)?;
+        client_runtime
+            .policy
+            .edit_device_name(|naming, key| naming.set_alias(key, &alias))
+            .await?;
         client_runtime.notify_service_sync();
         Ok(())
     }
@@ -1660,8 +1802,10 @@ impl NativeClient {
         let name = host_device_name().ok_or("system device name unavailable")?;
         let _transition = self.migration.transition.lock().await;
         let client_runtime = self.runtime();
-        let mut node = client_runtime.node.lock().await;
-        node.use_system_device_name(&name)?;
+        client_runtime
+            .policy
+            .edit_device_name(|naming, key| naming.set_system_name(key, &name))
+            .await?;
         client_runtime.notify_service_sync();
         Ok(())
     }
@@ -1877,7 +2021,17 @@ impl NativeClient {
         let _transition = self.migration.transition.lock().await;
         let bytes = serde_json::to_vec(&folder)?;
         let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
-        crate::native_files::replace_private_contents(&self.file_receive_preference, &bytes)?;
+        let preference = self.file_receive_preference.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::native_files::replace_private_contents(&preference, &bytes)
+        })
+        .await??;
+        #[cfg(target_os = "linux")]
+        self.runtime()
+            .policy
+            .move_linux_receiver(directory.clone())
+            .await?;
+        #[cfg(not(target_os = "linux"))]
         self.runtime()
             .files
             .set_receive_directory(directory.clone());
@@ -1903,7 +2057,27 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        client_runtime.policy.enable_file_receiver(directory).await
+        let result = client_runtime
+            .policy
+            .enable_file_receiver(directory.clone())
+            .await;
+        // Linux restores the receiver before the host can repeat its opt-in.
+        // Keep policy checks and reject attempts to change folders via enable.
+        #[cfg(target_os = "linux")]
+        if let Err(error) = &result
+            && error.downcast_ref::<crate::file_transfer::FileError>()
+                == Some(&crate::file_transfer::FileError::Busy)
+            && !client_runtime.files.has_external_backend()
+        {
+            let crate::native_file_transfer::ReceiveDirectory::Fixed(path) = directory;
+            if let Ok(path) = tokio::fs::canonicalize(path).await
+                && client_runtime.files.enabled()
+                && client_runtime.files.receive_directory()? == Some(path)
+            {
+                return Ok(());
+            }
+        }
+        result
     }
 }
 
@@ -1979,24 +2153,19 @@ impl NativeClient {
             .await
     }
 
-    #[cfg(windows)]
-    pub(crate) async fn send_staged_local_file(
+    pub(crate) async fn start_sealed_file(
         &self,
-        target: EndpointAddr,
-        relative_name: &str,
-        staged_path: &Path,
+        peer: iroh::EndpointId,
+        name: String,
+        upload: crate::spool_file::SealedUpload,
     ) -> Result<String, ClientError> {
-        let selection = FileSelection::open(staged_path).await?;
-        // The private spool handle is retained by the job. No source path is
-        // sent to the interactive backend or retained in the user-file journal.
-        self.send_file_source(
-            target,
-            relative_name.to_owned(),
-            selection.size,
-            selection.source,
-            None,
-        )
-        .await
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.start_sealed_file(
+            runtime.resources.clone(),
+            EndpointAddr::new(peer),
+            name,
+            upload,
+        )?)
     }
 
     pub(crate) async fn start_companion_share(
@@ -2073,6 +2242,20 @@ impl NativeClient {
 
     pub fn cancel_file_share(&self, id: u64) -> Result<bool, ClientError> {
         Ok(self.runtime().files.cancel_share(id)?)
+    }
+
+    pub fn received_files(&self) -> (u64, Vec<FileTaskStatus>) {
+        let runtime = self.runtime();
+        let tasks = &runtime.files.tasks;
+        (tasks.receipt_revision(), tasks.received_files())
+    }
+
+    pub async fn file_receipts_changed_since(&self, revision: u64) -> Option<u64> {
+        let runtime = self.runtime();
+        tokio::select! {
+            _ = runtime.cancel.cancelled() => None,
+            next = runtime.files.tasks.receipt_changed_since(revision) => Some(next),
+        }
     }
 
     pub fn file_tasks(&self) -> Vec<FileTaskStatus> {
@@ -2741,9 +2924,16 @@ impl NativeClientRuntime {
         let clipboard_stop = self.disable_clipboard().await;
         self.clipboard.close().await;
         self.files.close().await;
-        let service_stop = self.policy.file_receiver_closed().await;
+        // Stopping a Linux host is not an explicit change of its saved receiver.
+        #[cfg(target_os = "linux")]
+        self.policy.invalidate_file_receiver();
+        #[cfg(not(target_os = "linux"))]
+        let receiver_stop = self.policy.file_receiver_closed().await;
         let contacts_stop = if let Some(contacts) = &self.resources.member_contacts {
-            contacts.refresh_async().await
+            match contacts.refresh_async().await {
+                Ok(()) => contacts.flush_async().await,
+                Err(error) => Err(error),
+            }
         } else {
             Ok(())
         };
@@ -2758,11 +2948,12 @@ impl NativeClientRuntime {
             .into_inner()
             .close()
             .await;
-        service_stop?;
         clipboard_stop?;
         web_stop?;
         forwarding_stop?;
         terminal_stop?;
+        #[cfg(not(target_os = "linux"))]
+        receiver_stop?;
         contacts_stop?;
         Ok(())
     }
@@ -2896,7 +3087,9 @@ impl NativeClient {
         passphrase: &str,
     ) -> Result<(String, RecoveryExportOrigin), ClientError> {
         let (card, origin) = self.prepare_recovery_export().await?;
-        Ok((card.export_encrypted(passphrase)?, origin))
+        let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
+        let text = secret_job(move || Ok(card.export_encrypted(&passphrase)?)).await?;
+        Ok((text, origin))
     }
 
     /// The file adapter calls this only after the final destination was written.
@@ -2906,8 +3099,9 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let _transition = self.migration.transition.lock().await;
         let runtime = self.runtime();
-        let node = runtime.node.lock().await;
-        runtime.record_recovery_file_delivery(&node, origin)
+        let node = runtime.node.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || runtime.record_recovery_file_delivery(&node, origin))
+            .await?
     }
 }
 
@@ -2960,21 +3154,23 @@ impl NativeClient {
         password: Option<&str>,
         destination: Option<&Path>,
     ) -> Result<String, ClientError> {
-        let client_runtime = self.runtime();
-        let node = client_runtime.node.lock().await;
-        let credential = node.saved_genesis_credential()?;
-        let state = recovery_state(&node)?.ok_or("no genesis credential")?;
-        let card = credential.recovery_card();
-        let text = card.export(password)?;
-        if let Some(path) = destination {
-            crate::native_network::write_private(path, text.as_bytes())?;
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            crate::native_files::sync_directory(parent)?;
-        }
-        state.record_export(&node)?;
+        let (card, origin) = self.prepare_recovery_export().await?;
+        let password = zeroize::Zeroizing::new(password.unwrap_or_default().to_owned());
+        let destination = destination.map(Path::to_owned);
+        let text = secret_job(move || {
+            let text = card.export_encrypted(&password)?;
+            if let Some(path) = destination {
+                crate::native_network::write_private(&path, text.as_bytes())?;
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                crate::native_files::sync_directory(parent)?;
+            }
+            Ok(text)
+        })
+        .await?;
+        self.record_recovery_file_delivery(origin).await?;
         Ok(text)
     }
 
@@ -2985,9 +3181,10 @@ impl NativeClient {
         &self,
         password: Option<&str>,
     ) -> Result<String, ClientError> {
-        Ok(Self::recovery_card_for_render(&self.runtime())
+        Ok(self
+            .prepare_recovery_file(password.unwrap_or_default())
             .await?
-            .export(password)?)
+            .0)
     }
 
     /// Render a plaintext paper card in memory after explicit confirmation.
@@ -3003,10 +3200,13 @@ impl NativeClient {
     async fn recovery_card_for_render(
         runtime: &NativeClientRuntime,
     ) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
-        let node = runtime.node.lock().await;
-        let credential = node.saved_genesis_credential()?;
-        let _ = recovery_state(&node)?.ok_or("no genesis credential")?;
-        Ok(credential.recovery_card())
+        let node = runtime.node.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let credential = node.saved_genesis_credential()?;
+            let _ = recovery_state(&node)?.ok_or("no genesis credential")?;
+            Ok(credential.recovery_card())
+        })
+        .await?
     }
 
     /// Records that the recovery card has been durably written by an external
@@ -3046,17 +3246,35 @@ async fn sync_virtual_network_edits(
     use crate::service_protocol::MemberSyncMode;
     use futures_util::{StreamExt, stream};
 
+    let (_, gate) = members
+        .resources
+        .member_fusion
+        .as_ref()
+        .expect("native client member owner");
     let mut retry = Vec::new();
     loop {
-        tokio::select! {
-            biased;
-            _ = members.virtual_network.signed_edit() => {
-                let (_, gate) = members.resources.member_fusion.as_ref().expect("native client member owner");
-                retry = gate.member_contact_peers();
-            }
-            _ = tokio::time::sleep(Duration::from_secs(4)), if !retry.is_empty() => {}
+        if retry.is_empty() {
+            members.virtual_network.signed_edit().await;
+            retry = gate.member_contact_peers();
         }
-        retry = stream::iter(retry.into_iter())
+        let (waiting, mut resets) = members.resources.background_contact_schedule();
+        let (blocked, ready): (Vec<_>, Vec<_>) = retry
+            .into_iter()
+            .partition(|peer| waiting.contains_key(peer));
+        if ready.is_empty() {
+            retry = blocked;
+            if retry.is_empty() {
+                continue;
+            }
+            let at = retry.iter().filter_map(|peer| waiting[peer]).min();
+            tokio::select! {
+                _ = members.virtual_network.signed_edit() => retry = gate.member_contact_peers(),
+                _ = tokio::time::sleep_until(at.unwrap_or_else(std::time::Instant::now).into()), if at.is_some() => {},
+                _ = resets.changed() => {},
+            }
+            continue;
+        }
+        let failed = stream::iter(ready)
             .map(|peer| {
                 let members = &members;
                 let policy = &policy;
@@ -3106,8 +3324,17 @@ async fn sync_virtual_network_edits(
             })
             .buffer_unordered(4)
             .filter_map(std::future::ready)
-            .collect()
+            .collect::<Vec<_>>()
             .await;
+        retry = blocked;
+        retry.extend(failed);
+        if !retry.is_empty() {
+            // Configuration errors may not allocate a budget entry.
+            tokio::select! {
+                _ = members.virtual_network.signed_edit() => retry = gate.member_contact_peers(),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+            }
+        }
     }
 }
 
@@ -3129,13 +3356,19 @@ async fn sync_member_management(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = None;
     let mut check_removal = std::collections::BTreeSet::new();
+    let mut revision = None;
+    let mut eligible = std::collections::BTreeSet::new();
     loop {
         ticks.tick().await;
         if !recovery_saved.load(Ordering::Acquire) || !replacement_ready.load(Ordering::Acquire) {
             continue;
         }
-        let peers = gate.member_contact_peers();
-        if peers.is_empty() {
+        if let Some((current, peers)) = gate.member_contact_snapshot(revision) {
+            revision = Some(current);
+            eligible = peers;
+            check_removal.retain(|peer| eligible.contains(peer));
+        }
+        if eligible.is_empty() {
             let _ = crate::native_device_management::deliver_departure(
                 &members.node,
                 &resources,
@@ -3144,10 +3377,11 @@ async fn sync_member_management(
             .await;
             continue;
         }
-        check_removal.retain(|peer| peers.contains(peer));
-        let peers = peers
-            .into_iter()
-            .filter(|peer| resources.contact_ready(*peer, ContactClass::Background));
+        let (waiting, _) = resources.background_contact_schedule();
+        let peers = eligible
+            .iter()
+            .copied()
+            .filter(|peer| !waiting.contains_key(peer));
         let Some(peer) = next_member_sync_peer(peers, last) else {
             continue;
         };
@@ -3347,6 +3581,60 @@ mod tests {
     use std::net::Ipv6Addr;
 
     #[tokio::test]
+    async fn wifi_selection_cannot_follow_an_identical_prefix_to_another_network() {
+        use std::{
+            cell::Cell,
+            task::{Context, Waker},
+        };
+        let epoch = Cell::new(1);
+        let read = || epoch.get();
+        let selected = WifiSelection::observe(1, 1);
+        assert_eq!(WifiSelection::observe(1, 2), None);
+        let node = Mutex::new(Vec::new());
+        let announce = async |swap: bool| {
+            let pin = read();
+            if swap {
+                epoch.set(pin + 1);
+            }
+            node.lock().await.push(("192.168.1.0/24", pin));
+            Ok(())
+        };
+        assert!(
+            WifiSelection::publish(None, read, &node, announce(false))
+                .await
+                .is_err()
+        );
+        let write = node.lock().await;
+        let mut queued = std::pin::pin!(WifiSelection::publish(
+            selected,
+            read,
+            &node,
+            announce(false)
+        ));
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        epoch.set(2);
+        drop(write);
+        assert!(queued.await.is_err());
+        let current = WifiSelection::observe(2, 2);
+        assert!(
+            WifiSelection::publish(current, read, &node, announce(true))
+                .await
+                .is_err()
+        );
+        assert!(node.lock().await.is_empty());
+        let fresh = WifiSelection::observe(3, 3);
+        WifiSelection::publish(fresh, read, &node, announce(false))
+            .await
+            .unwrap();
+        assert_eq!(*node.lock().await, [("192.168.1.0/24", 3)]);
+    }
+
+    #[tokio::test]
     async fn device_alias_migrates_legacy_names_and_persists_the_user_choice() {
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("node");
@@ -3388,6 +3676,64 @@ mod tests {
             .unwrap();
         assert_eq!(node.device_naming.names.name(id), Some("LAPTOP-FINAL"));
         node.close().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn files_survive_restart_but_disable_and_default_deny_stick() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("node");
+        let inbox = work.path().join("inbox");
+        let resources = ResourceConfig {
+            replacement: Some(Vec::new()),
+            lan_discovery: crate::resources::LanDiscovery::Disabled,
+            ..Default::default()
+        };
+        let client = NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, resources)
+            .await
+            .unwrap();
+        client
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        assert!(!client.runtime().files.enabled());
+        for protocol in [
+            crate::forwarding::Protocol::Tcp,
+            crate::forwarding::Protocol::Udp,
+        ] {
+            assert!(!client.runtime().forwarding.provider_enabled(protocol));
+        }
+        std::fs::create_dir(&inbox).unwrap();
+        client
+            .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(inbox.clone()))
+            .await
+            .unwrap();
+        assert!(!client.files_enabled());
+        client.enable_files(&inbox).await.unwrap();
+        client.close().await.unwrap();
+        let client = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(client.runtime().files.enabled());
+        client.enable_preferred_files().await.unwrap();
+        client.enable_files(&inbox).await.unwrap();
+        let conflict = client.enable_files(work.path()).await.unwrap_err();
+        assert_eq!(
+            conflict.downcast_ref::<crate::file_transfer::FileError>(),
+            Some(&crate::file_transfer::FileError::Busy)
+        );
+        assert_eq!(
+            client.file_receive_folder().unwrap().1,
+            inbox.canonicalize().unwrap()
+        );
+        client.disable_files().await.unwrap();
+        client.close().await.unwrap();
+        let client = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(!client.runtime().files.enabled());
+        client.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3738,6 +4084,11 @@ mod tests {
             tcp_direct_disabled: true,
             lan_discovery: crate::resources::LanDiscovery::Disabled,
             port_mapping: crate::resources::PortMapping::Disabled,
+            // Ping must initiate the member session, not reuse a standby dial.
+            maintenance: crate::maintenance_policy::MaintenancePolicy {
+                standby_member_limit: Some(0),
+                ..Default::default()
+            },
             ..ResourceConfig::default()
         };
         let provider = NativeClient::create_with_resources(
@@ -3752,21 +4103,8 @@ mod tests {
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
-        let invitation = provider
+        let mut invitation = provider
             .issue_precode(crate::service_policy::now() + 300, Some(1))
-            .await
-            .unwrap();
-        let path = dir.path().join("consumer");
-        let consumer =
-            NativeClient::join_with_resources(&path, &invitation, Ipv4Addr::LOCALHOST, resources)
-                .await
-                .unwrap();
-        assert_eq!(
-            consumer.request_admission(&invitation).await.unwrap(),
-            AdmissionStage::Complete
-        );
-        consumer.close().await.unwrap();
-        let consumer = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
         let bound = provider
@@ -3780,6 +4118,22 @@ mod tests {
         let actual = std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, bound.port()));
         let peer = provider.address().id;
         let target = EndpointAddr::new(peer).with_ip_addr(actual);
+        // Reopening retains verified contacts. Do not seed an IPv4 alternative
+        // during admission when testing the first data path over IPv6.
+        invitation.address = target.clone();
+        let path = dir.path().join("consumer");
+        let consumer =
+            NativeClient::join_with_resources(&path, &invitation, Ipv4Addr::LOCALHOST, resources)
+                .await
+                .unwrap();
+        assert_eq!(
+            consumer.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::Complete
+        );
+        consumer.close().await.unwrap();
+        let consumer = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(5), consumer.ping(target.clone()))
             .await
             .unwrap()

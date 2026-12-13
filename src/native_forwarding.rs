@@ -276,7 +276,7 @@ impl ServeConfig {
 
 #[derive(Default)]
 struct State {
-    access: Option<ServiceAccess>,
+    access: Option<Arc<ServiceAccess>>,
     serve: ServeConfig,
     listeners: BTreeMap<u64, Listener>,
     flows: BTreeMap<u64, Flow>,
@@ -492,6 +492,9 @@ impl NativeForwarding {
         }))
     }
     pub fn enforce_access(&self, access: &ServiceAccess) {
+        self.enforce_shared_access(Arc::new(access.clone()));
+    }
+    pub(crate) fn enforce_shared_access(&self, access: Arc<ServiceAccess>) {
         {
             let mut state = self.state.lock().unwrap();
             state.access = Some(access.clone());
@@ -1266,6 +1269,14 @@ async fn udp_bridge(
     }
 }
 
+fn enqueue_datagram(sender: &tokio::sync::mpsc::Sender<Vec<u8>>, bytes: &[u8]) -> bool {
+    let Ok(permit) = sender.try_reserve() else {
+        return false;
+    };
+    permit.send(bytes.to_vec());
+    true
+}
+
 async fn udp_consumer(
     socket: Arc<UdpSocket>,
     source: SocketAddr,
@@ -1277,6 +1288,7 @@ async fn udp_consumer(
     let activity = UdpActivity::new(Instant::now());
     let upload = async {
         write.write_chunk(&first).await?;
+        drop(first);
         activity.record(Instant::now());
         while let Some(bytes) = pending.recv().await {
             write.write_chunk(&bytes).await?;
@@ -1550,6 +1562,27 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.forwarding.status()
     }
+
+    /// Wait until this listener is no longer running, without consuming its join
+    /// handle. The lease owner still calls stop_forwarding to reap the worker.
+    pub(crate) async fn wait_forwarding_stopped(&self, id: &str) -> Result<(), ClientError> {
+        let id = id.parse::<u64>()?;
+        let stopped = self
+            .runtime()
+            .forwarding
+            .state
+            .lock()
+            .unwrap()
+            .listeners
+            .get(&id)
+            .filter(|listener| listener.active())
+            .map(|listener| listener.cancel.clone());
+        if let Some(stopped) = stopped {
+            stopped.cancelled().await;
+        }
+        Ok(())
+    }
+
     pub async fn stop_forwarding(&self, id: &str) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         let _setup = client_runtime.forwarding.setup.lock().await;
@@ -1586,9 +1619,12 @@ impl NativeClient {
             }
         }
         let cancel = CancellationToken::new();
-        let socket = match protocol {
+        let mut socket = match protocol {
             Protocol::Tcp => BoundSocket::Tcp(TcpListener::bind(bind).await?),
-            Protocol::Udp => BoundSocket::Udp(Arc::new(UdpSocket::bind(bind).await?)),
+            Protocol::Udp => BoundSocket::Udp {
+                socket: Arc::new(UdpSocket::bind(bind).await?),
+                scratch: vec![0; UDP_RECEIVE_BYTES],
+            },
         };
         let listen = socket.local_addr()?;
         let resources = client_runtime.resources.clone();
@@ -1601,7 +1637,10 @@ impl NativeClient {
             return Err("forward unavailable or denied".into());
         }
         let id = allocate_service_handle(&client_runtime.forwarding.handles)?;
+        // Also wake observers if the worker is aborted before its first poll.
+        let stop_on_exit = cancel.clone().drop_guard();
         let join = tokio::spawn(async move {
+            let _stop_on_exit = stop_on_exit;
             let mut tasks = JoinSet::new();
             let mut udp_peers = BTreeMap::<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>::new();
             loop {
@@ -1611,24 +1650,24 @@ impl NativeClient {
                     result = tasks.join_next(), if !tasks.is_empty() => { if let Some(Ok(Some(peer))) = result { udp_peers.remove(&peer); } },
                     result = socket.accept() => {
                         let Ok(input) = result else { break };
-                        let mut pending = None;
                         let input = match input {
-                            Input::DroppedDatagram => {
+                            Accepted::DroppedDatagram => {
                                 worker_counters.lock().unwrap().dropped_datagrams += 1;
                                 continue;
                             },
-                            Input::Udp(socket, source, payload) => {
+                            Accepted::Udp(socket, source, payload) => {
                                 if let Some(sender) = udp_peers.get(&source) {
-                                    if sender.try_send(payload).is_err() { worker_counters.lock().unwrap().dropped_datagrams += 1; }
+                                    if !enqueue_datagram(sender, payload) {
+                                        worker_counters.lock().unwrap().dropped_datagrams += 1;
+                                    }
                                     continue;
                                 }
                                 if tasks.len() >= MAX_FLOWS { worker_counters.lock().unwrap().dropped_datagrams += 1; continue; }
                                 let (sender, receiver) = tokio::sync::mpsc::channel(16);
                                 udp_peers.insert(source, sender);
-                                pending = Some(receiver);
-                                Input::Udp(socket, source, payload)
+                                Input::Udp(socket.clone(), source, payload.to_vec(), receiver)
                             },
-                            Input::Tcp(socket) => {
+                            Accepted::Tcp(socket) => {
                                 if tasks.len() >= MAX_FLOWS { worker_counters.lock().unwrap().failed += 1; continue; }
                                 Input::Tcp(socket)
                             },
@@ -1637,7 +1676,7 @@ impl NativeClient {
                         let runtime = runtime.clone(); let resources = resources.clone(); let address = address.clone(); let cancel = child_cancel.child_token();
                         let counters = worker_counters.clone();
                         tasks.spawn(async move {
-                            let source = match &input { Input::Udp(_, source, _) => Some(*source), _ => None };
+                            let source = match &input { Input::Udp(_, source, ..) => Some(*source), _ => None };
                             let mut original = None;
                             let result = async {
                                 let owner = runtime.claim(peer, protocol, target, None, cancel.clone())?;
@@ -1664,10 +1703,9 @@ impl NativeClient {
                                                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
                                                 tcp_bridge(socket, stream).await
                                             }
-                                            Input::DroppedDatagram => Err("oversized datagram reached a flow".into()),
-                                            Input::Udp(socket, source, payload) => {
+                                            Input::Udp(socket, source, payload, pending) => {
                                                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
-                                                udp_consumer(socket, source, payload, pending.ok_or("missing datagram queue")?, stream).await
+                                                udp_consumer(socket, source, payload, pending, stream).await
                                             }
                                         }
                                     } => result,
@@ -1716,30 +1754,40 @@ impl NativeClient {
 }
 enum BoundSocket {
     Tcp(TcpListener),
-    Udp(Arc<UdpSocket>),
+    Udp {
+        socket: Arc<UdpSocket>,
+        scratch: Vec<u8>,
+    },
+}
+enum Accepted<'a> {
+    Tcp(TcpStream),
+    Udp(&'a Arc<UdpSocket>, SocketAddr, &'a [u8]),
+    DroppedDatagram,
 }
 enum Input {
     Tcp(TcpStream),
-    Udp(Arc<UdpSocket>, SocketAddr, Vec<u8>),
-    DroppedDatagram,
+    Udp(
+        Arc<UdpSocket>,
+        SocketAddr,
+        Vec<u8>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ),
 }
 impl BoundSocket {
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         match self {
             Self::Tcp(s) => s.local_addr(),
-            Self::Udp(s) => s.local_addr(),
+            Self::Udp { socket, .. } => socket.local_addr(),
         }
     }
-    async fn accept(&self) -> std::io::Result<Input> {
+    async fn accept(&mut self) -> std::io::Result<Accepted<'_>> {
         match self {
-            Self::Tcp(s) => Ok(Input::Tcp(s.accept().await?.0)),
-            Self::Udp(s) => {
-                let mut payload = vec![0u8; UDP_RECEIVE_BYTES];
-                let Some((count, peer)) = receive_udp_datagram(s, &mut payload).await? else {
-                    return Ok(Input::DroppedDatagram);
+            Self::Tcp(s) => Ok(Accepted::Tcp(s.accept().await?.0)),
+            Self::Udp { socket, scratch } => {
+                let Some((count, peer)) = receive_udp_datagram(socket, scratch).await? else {
+                    return Ok(Accepted::DroppedDatagram);
                 };
-                payload.truncate(count);
-                Ok(Input::Udp(s.clone(), peer, payload))
+                Ok(Accepted::Udp(socket, peer, &scratch[..count]))
             }
         }
     }
@@ -1849,6 +1897,7 @@ mod tests {
         provider.set_serve_whitelist(allowed.clone()).await?;
 
         let mut listens = Vec::new();
+        let mut listener_ids = Vec::new();
         for addr in [target_addr, unaffected_addr] {
             let result = consumer
                 .start_forwarding(
@@ -1859,6 +1908,7 @@ mod tests {
                 )
                 .await?;
             listens.push(result["listen"].as_str().unwrap().parse::<SocketAddr>()?);
+            listener_ids.push(result["id"].as_str().unwrap().to_owned());
         }
         let (mut other_app, mut other_socket) =
             established_forward(listens[1], &unaffected).await?;
@@ -1934,6 +1984,17 @@ mod tests {
             .authorize_target(peer, unaffected_addr, Protocol::Tcp.into())?;
         assert_forward_denied(&consumer, &provider, &unaffected).await?;
         assert_udp_removal_interrupts_exchange(&provider, &consumer, provider_id, peer).await?;
+        {
+            let first = consumer.wait_forwarding_stopped(&listener_ids[0]);
+            let second = consumer.wait_forwarding_stopped(&listener_ids[1]);
+            tokio::pin!(first, second);
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            consumer.stop_forwarding(&listener_ids[0]).await?;
+            tokio::time::timeout(Duration::from_secs(1), first).await??;
+            assert!(futures_util::poll!(&mut second).is_pending());
+            consumer.wait_forwarding_stopped(&listener_ids[0]).await?;
+        }
         consumer.close().await?;
         provider.close().await?;
         Ok(())
@@ -2059,6 +2120,43 @@ mod tests {
             ),
             Ok(_) => false,
         });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_listener_reuses_scratch_and_queues_only_admitted_bytes() -> Result<(), ClientError>
+    {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target = socket.local_addr()?;
+        let mut listener = BoundSocket::Udp {
+            socket: Arc::new(socket),
+            scratch: vec![0; UDP_RECEIVE_BYTES],
+        };
+        let source = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let (sender, mut pending) = tokio::sync::mpsc::channel(2);
+        let mut allocation = None;
+        for (bytes, admitted) in [(b"first".as_slice(), true), (b"", true), (b"full", false)] {
+            source.send_to(bytes, target).await?;
+            let Accepted::Udp(_, peer, payload) =
+                tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??
+            else {
+                panic!("expected UDP datagram");
+            };
+            assert_eq!(peer, source.local_addr()?);
+            assert_eq!(payload, bytes);
+            assert_eq!(
+                payload.as_ptr(),
+                *allocation.get_or_insert(payload.as_ptr())
+            );
+            assert_eq!(enqueue_datagram(&sender, payload), admitted);
+        }
+        let first = pending.try_recv()?;
+        assert_eq!(first.as_slice(), b"first");
+        assert_eq!(first.capacity(), first.len());
+        assert_eq!(pending.try_recv()?.capacity(), 0);
+        assert!(pending.try_recv().is_err());
+        drop(pending);
+        assert!(!enqueue_datagram(&sender, b"closed"));
         Ok(())
     }
 

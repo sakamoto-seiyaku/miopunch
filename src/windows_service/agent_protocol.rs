@@ -35,8 +35,8 @@ use super::{
         MAX_FRAME_BYTES, write_frame_with_timeout,
     },
     media_mux::{
-        ControlQueue, EpochScope, MediaEgress, MediaOut, MediaWire, ScopedFrame, SessionScope,
-        TrackScope,
+        ControlQueue, EpochScope, MediaEgress, MediaWire, PendingMedia, ScopedFrame, SessionScope,
+        TrackScope, VideoFragments,
     },
 };
 use crate::{
@@ -932,6 +932,7 @@ fn is_p0_release(frame: &IpcFrame) -> bool {
     match frame {
         IpcFrame::Control(
             ControlMessage::StreamInputRelease { .. }
+            | ControlMessage::StreamInputCommit { .. }
             | ControlMessage::DesktopInputRelease { .. }
             | ControlMessage::DesktopInputResumeLocal { .. }
             | ControlMessage::StreamStop { .. }
@@ -956,7 +957,8 @@ fn p0_coalescing_key(frame: &IpcFrame) -> Option<(u8, u64)> {
     match frame {
         IpcFrame::Control(message) => match message {
             ControlMessage::StreamUpdateSettings { stream_id, .. } => Some((0, *stream_id)),
-            ControlMessage::StreamTelemetry { stream_id, .. } => Some((1, *stream_id)),
+            ControlMessage::StreamTelemetry { stream_id, .. }
+            | ControlMessage::StreamObservation { stream_id, .. } => Some((1, *stream_id)),
             ControlMessage::StreamDisplaysChanged { stream_id, .. } => Some((2, *stream_id)),
             ControlMessage::StreamAudioState { stream_id, .. } => Some((3, *stream_id)),
             ControlMessage::StreamAudioEnabled { stream_id, .. } => Some((4, *stream_id)),
@@ -1021,7 +1023,7 @@ impl PriorityEgressTx {
     }
 
     /// Returns false and closes the queue if its corresponding capacity is exhausted.
-    pub fn send_p0_frame(&self, frame: IpcFrame) -> bool {
+    pub fn send_p0_frame(&self, mut frame: IpcFrame) -> bool {
         let mut q = self
             .shared
             .queues
@@ -1031,8 +1033,31 @@ impl PriorityEgressTx {
             return false;
         }
         if let Some(key) = p0_coalescing_key(&frame) {
-            q.p0_control
-                .retain(|old| p0_coalescing_key(old) != Some(key));
+            q.p0_control.retain(|old| {
+                if p0_coalescing_key(old) != Some(key) {
+                    return true;
+                }
+                if let (
+                    IpcFrame::Control(ControlMessage::StreamTelemetry {
+                        route,
+                        path_id,
+                        packet_loss_delta,
+                        ..
+                    }),
+                    IpcFrame::Control(ControlMessage::StreamTelemetry {
+                        route: prior_route,
+                        path_id: prior_path,
+                        packet_loss_delta: lost,
+                        ..
+                    }),
+                ) = (&mut frame, old)
+                    && *route == *prior_route
+                    && *path_id == *prior_path
+                {
+                    *packet_loss_delta = packet_loss_delta.saturating_add(*lost);
+                }
+                false
+            });
         }
         if let Some(media) = q.media.as_mut() {
             match &frame {
@@ -1366,8 +1391,28 @@ impl PriorityEgressTx {
     }
 }
 
+enum PendingOutput {
+    Frame(IpcFrame),
+    Fragment(VideoFragments),
+}
+
+impl PendingOutput {
+    fn encode(self) -> IpcFrame {
+        match self {
+            Self::Frame(frame) => frame,
+            Self::Fragment(fragment) => fragment.encode(),
+        }
+    }
+}
+
 impl PriorityEgressRx {
+    #[cfg(test)]
     fn pop_next(&self) -> Option<(PriorityLane, IpcFrame)> {
+        self.take_next()
+            .map(|(lane, pending)| (lane, pending.encode()))
+    }
+
+    fn take_next(&self) -> Option<(PriorityLane, PendingOutput)> {
         let mut q = self
             .shared
             .queues
@@ -1376,12 +1421,12 @@ impl PriorityEgressRx {
 
         // P0: Control / Release / Disconnect — strictly first.
         if let Some(frame) = q.p0_control.pop() {
-            return Some((PriorityLane::P0, frame));
+            return Some((PriorityLane::P0, PendingOutput::Frame(frame)));
         }
 
         // P1: Reliable discrete inputs first, then coalesced pointer/motion/cursor updates.
         if let Some(frame) = q.p1_reliable.pop_front() {
-            return Some((PriorityLane::P1, frame));
+            return Some((PriorityLane::P1, PendingOutput::Frame(frame)));
         }
         if let Some((stream_id, input_generation, x, y)) = q.p1_stream_pointer.take() {
             let frame = encode_input_packet(&AgentInputPacket::StreamViewer {
@@ -1389,7 +1434,7 @@ impl PriorityEgressRx {
                 input_generation,
                 event: StreamInputWireEvent::Pointer { x, y },
             });
-            return Some((PriorityLane::P1, frame));
+            return Some((PriorityLane::P1, PendingOutput::Frame(frame)));
         }
         if let Some((cursor, delta, left_held)) = q.p1_captured_motion.take() {
             let frame = encode_input_packet(&AgentInputPacket::DesktopCapturedMotion {
@@ -1397,20 +1442,27 @@ impl PriorityEgressRx {
                 delta,
                 left_held,
             });
-            return Some((PriorityLane::P1, frame));
+            return Some((PriorityLane::P1, PendingOutput::Frame(frame)));
         }
         if let Some(echo) = q.p1_cursor_echo.take() {
-            return Some((PriorityLane::P1, IpcFrame::Control(echo)));
+            return Some((
+                PriorityLane::P1,
+                PendingOutput::Frame(IpcFrame::Control(echo)),
+            ));
         }
         if let Some(cursor_update) = q.p1_cursor_update.take()
             && let Ok(frame) = encode_cursor_update(&cursor_update)
         {
-            return Some((PriorityLane::P1, frame));
+            return Some((PriorityLane::P1, PendingOutput::Frame(frame)));
         }
 
-        match q.media.as_mut()?.pop()? {
-            MediaOut::Audio(frame) => Some((PriorityLane::P2, frame)),
-            MediaOut::Video(frame) => Some((PriorityLane::P3, frame)),
+        let descriptor = q.media.as_mut()?.take_next()?;
+        drop(q);
+        match descriptor {
+            PendingMedia::Audio(frame) => Some((PriorityLane::P2, PendingOutput::Frame(frame))),
+            PendingMedia::Video(fragment) => {
+                Some((PriorityLane::P3, PendingOutput::Fragment(fragment)))
+            }
         }
     }
 
@@ -1424,15 +1476,15 @@ impl PriorityEgressRx {
 
     /// Dequeues the highest-priority pending frame, or returns `None` once closed and empty.
     pub async fn recv(&mut self) -> Option<IpcFrame> {
-        self.recv_with_lane().await.map(|(_, frame)| frame)
+        self.recv_with_lane().await.map(|(_, frame)| frame.encode())
     }
 
-    async fn recv_with_lane(&mut self) -> Option<(PriorityLane, IpcFrame)> {
+    async fn recv_with_lane(&mut self) -> Option<(PriorityLane, PendingOutput)> {
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(item) = self.pop_next() {
+            if let Some(item) = self.take_next() {
                 return Some(item);
             }
             if self.is_closed() {
@@ -1487,7 +1539,22 @@ impl PriorityEgressRx {
             let Some((lane, frame)) = next else {
                 return Ok(());
             };
-            write_frame_with_timeout(&mut writer, &frame, write_timeout).await?;
+            match frame {
+                PendingOutput::Frame(frame) => {
+                    write_frame_with_timeout(&mut writer, &frame, write_timeout).await?
+                }
+                PendingOutput::Fragment(fragment) => {
+                    let (header, chunk) = fragment.parts();
+                    super::ipc::write_binary_parts_with_timeout(
+                        &mut writer,
+                        BinaryChannelKind::VideoFrame,
+                        &header,
+                        chunk,
+                        write_timeout,
+                    )
+                    .await?;
+                }
+            }
             match lane {
                 PriorityLane::P0 => {
                     self.shared.p0_sent.fetch_add(1, Ordering::Relaxed);
@@ -1606,8 +1673,13 @@ mod priority_queue_tests {
             stream_id: 1,
             input_generation: 2
         }));
+        assert!(tx.send_p0_control(ControlMessage::StreamInputCommit {
+            stream_id: 1,
+            reconfigure_epoch: 1,
+            input_generation: 3,
+        }));
         let q = tx.shared.queues.lock().unwrap();
-        assert_eq!(q.p0_control.len(), P0_CONTROL_CAPACITY + 1);
+        assert_eq!(q.p0_control.len(), P0_CONTROL_CAPACITY + 2);
     }
 
     #[test]

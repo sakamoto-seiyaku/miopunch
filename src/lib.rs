@@ -98,6 +98,8 @@ mod native_member_services;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod netcheck;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod peer_selection;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod spool_file;
 #[cfg(unix)]
 pub mod unix_local_api;

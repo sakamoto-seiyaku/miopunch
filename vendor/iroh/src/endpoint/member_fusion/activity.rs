@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::{
-    Arc, Connection, Duration, Instant, Mutex, SendStream, Weak, io, time, watch,
-};
+use super::{Arc, Connection, Duration, Instant, Mutex, SendStream, Weak, io, time, watch};
 
 #[cfg(not(wasm_browser))]
 use super::udp;
@@ -19,7 +17,19 @@ pub enum MemberRetention {
 }
 
 #[derive(Default, Debug)]
-pub(super) struct StandbyPool(Mutex<Vec<Weak<Activity>>>);
+pub(super) struct StandbyPool(Mutex<HashMap<usize, Weak<Activity>>>);
+
+// The weak pointer keeps its allocation (and therefore the key) unique
+// until removed. All membership changes take the pool before activity.
+#[cfg(not(wasm_browser))]
+const VN_IDLE: Duration = Duration::from_secs(5);
+
+#[cfg(all(test, not(wasm_browser), with_crypto_provider))]
+impl StandbyPool {
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
 
 #[derive(Debug)]
 pub(in crate::endpoint) struct Activity {
@@ -30,6 +40,8 @@ pub(in crate::endpoint) struct Activity {
     planner: Arc<udp::Planner>,
     standby: Option<(Arc<StandbyPool>, usize, Connection)>,
     path_activity: watch::Sender<bool>,
+    #[cfg(not(wasm_browser))]
+    vn_started: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -41,6 +53,8 @@ struct ActivityState {
     used: bool,
     handoff: bool,
     ended: bool,
+    enrolled: bool,
+    vn_until: Option<Instant>,
 }
 
 /// A paired service's identifier is scoped to its initiator on this connection.
@@ -71,6 +85,8 @@ impl Activity {
                 used: false,
                 handoff: true,
                 ended: false,
+                enrolled: false,
+                vn_until: None,
             }),
             business: watch::Sender::default(),
             concurrent_business: watch::Sender::default(),
@@ -78,6 +94,8 @@ impl Activity {
             planner,
             standby,
             path_activity: watch::Sender::default(),
+            #[cfg(not(wasm_browser))]
+            vn_started: tokio::sync::Notify::new(),
         }
     }
 
@@ -101,7 +119,11 @@ impl Activity {
     pub(super) fn test_business_holders(&self) -> (usize, usize) {
         let state = self.state.lock().expect("member activity lock");
         let carriers = state.holders - state.channels.len()
-            + state.channels.values().map(|group| group.count).sum::<usize>();
+            + state
+                .channels
+                .values()
+                .map(|group| group.count)
+                .sum::<usize>();
         (state.holders, carriers)
     }
 
@@ -150,14 +172,83 @@ impl Activity {
         }
     }
 
+    fn unlink(&self) {
+        let Some((pool, _, _)) = &self.standby else {
+            return;
+        };
+        let mut members = pool.0.lock().expect("member standby pool");
+        let mut state = self.state.lock().expect("member activity lock");
+        // A concurrent final release may already have re-enrolled us.
+        if state.ended || state.holders != 0 || state.vn_until.is_some() {
+            members.remove(&(self as *const Self as usize));
+            state.enrolled = false;
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn record_vn_activity(&self) {
+        if self
+            .standby
+            .as_ref()
+            .is_none_or(|(_, limit, _)| *limit == usize::MAX)
+        {
+            return;
+        }
+        let mut state = self.state.lock().expect("member activity lock");
+        if !state.ended && state.vn_until.replace(Instant::now() + VN_IDLE).is_none() {
+            drop(state);
+            self.unlink();
+            self.vn_started.notify_one();
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn clear_vn_activity(self: &Arc<Self>) {
+        let was_active = self
+            .state
+            .lock()
+            .expect("member activity lock")
+            .vn_until
+            .take()
+            .is_some();
+        if was_active {
+            self.offer_standby();
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    async fn expire_vn(self: &Arc<Self>) {
+        loop {
+            self.vn_started.notified().await;
+            loop {
+                let deadline = self.state.lock().expect("member activity lock").vn_until;
+                let Some(deadline) = deadline else { break };
+                time::sleep_until(deadline).await;
+                let mut state = self.state.lock().expect("member activity lock");
+                if state.vn_until == Some(deadline) {
+                    state.vn_until = None;
+                    drop(state);
+                    self.offer_standby();
+                    break;
+                }
+            }
+        }
+    }
+
     pub(super) fn end(&self) {
         let mut state = self.state.lock().expect("member activity lock");
         state.ended = true;
         state.channels.clear();
         self.set_business_holders(0, &mut state);
+        state.vn_until = None;
+        drop(state);
+        self.unlink();
     }
 
-    pub(super) fn lease_maintenance(self: &Arc<Self>, send: &SendStream) -> io::Result<Option<ActivityLease>> {
+    pub(super) fn lease_maintenance(
+        self: &Arc<Self>,
+        send: &SendStream,
+    ) -> io::Result<Option<ActivityLease>> {
         if self.standby.is_none() {
             return Ok(None);
         }
@@ -168,10 +259,14 @@ impl Activity {
         state.handoff = false;
         state.checks += 1;
         #[cfg(not(wasm_browser))]
-        let kind = ActivityLeaseKind::Maintenance(tokio::runtime::Handle::current(), send.control());
+        let kind =
+            ActivityLeaseKind::Maintenance(tokio::runtime::Handle::current(), send.control());
         #[cfg(wasm_browser)]
         let kind = ActivityLeaseKind::Maintenance(send.control());
-        Ok(Some(ActivityLease { activity: self.clone(), kind }))
+        Ok(Some(ActivityLease {
+            activity: self.clone(),
+            kind,
+        }))
     }
 
     pub(super) fn lease_business(
@@ -183,16 +278,27 @@ impl Activity {
         if state.ended {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let key = channel.map(|(service, id)| ChannelKey { service, id, initiator: send.id().initiator() });
+        let key = channel.map(|(service, id)| ChannelKey {
+            service,
+            id,
+            initiator: send.id().initiator(),
+        });
         let existing = key.and_then(|key| state.channels.get_mut(&key));
         let new_business = if let Some(holders) = existing {
-            send.mark_business_carrier(holders.first).map_err(io::Error::other)?;
+            send.mark_business_carrier(holders.first)
+                .map_err(io::Error::other)?;
             holders.count += 1;
             false
         } else {
             send.mark_business().map_err(io::Error::other)?;
             if let Some(key) = key {
-                state.channels.insert(key, ChannelHolders { first: send.id(), count: 1 });
+                state.channels.insert(
+                    key,
+                    ChannelHolders {
+                        first: send.id(),
+                        count: 1,
+                    },
+                );
             }
             true
         };
@@ -200,13 +306,25 @@ impl Activity {
         if new_business {
             self.set_business_holders(state.holders + 1, &mut state);
         }
+        let unlink = state.enrolled;
+        drop(state);
+        if unlink {
+            self.unlink();
+        }
         Ok(ActivityLease {
             activity: self.clone(),
-            kind: ActivityLeaseKind::Business { carrier: send.control(), channel: key },
+            kind: ActivityLeaseKind::Business {
+                carrier: send.control(),
+                channel: key,
+            },
         })
     }
 
-    fn finish_business(self: &Arc<Self>, carrier: &noq::StreamControl, channel: Option<ChannelKey>) {
+    fn finish_business(
+        self: &Arc<Self>,
+        carrier: &noq::StreamControl,
+        channel: Option<ChannelKey>,
+    ) {
         let mut state = self.state.lock().expect("member activity lock");
         carrier.release_business();
         if state.ended {
@@ -237,8 +355,18 @@ impl Activity {
         let MemberRetention::IdleTimeout(budget) = retention else {
             // An overflow dial has time to deliver its first stream. Abandoned
             // handoffs must eventually release their transport as well.
+            #[cfg(not(wasm_browser))]
+            let mut expiration = std::pin::pin!(self.expire_vn());
+            #[cfg(not(wasm_browser))]
+            tokio::select! {
+                _ = time::sleep(handoff_timeout) => {},
+                _ = &mut expiration => unreachable!(),
+            }
+            #[cfg(wasm_browser)]
             time::sleep(handoff_timeout).await;
             self.finish_handoff();
+            #[cfg(not(wasm_browser))]
+            expiration.await;
             return std::future::pending().await;
         };
         let mut changed = self.business_activity();
@@ -270,31 +398,25 @@ impl Activity {
         };
         let mut members = pool.0.lock().expect("member standby pool");
         let mut state = self.state.lock().expect("member activity lock");
-        if state.ended || state.holders != 0 {
+        if state.ended || state.holders != 0 || state.vn_until.is_some() || state.enrolled {
             return;
         }
-        let mut enrolled = false;
-        members.retain(|entry| {
-            let Some(other) = entry.upgrade() else {
-                return false;
-            };
-            if Arc::ptr_eq(self, &other) {
-                enrolled = true;
-                return true;
-            }
-            let other = other.state.lock().expect("member activity lock");
-            !other.ended && other.holders == 0
-        });
-        if enrolled {
-            return;
+        if members.len() >= *limit {
+            members.retain(|_, entry| {
+                let Some(other) = entry.upgrade() else {
+                    return false;
+                };
+                let mut other = other.state.lock().expect("member activity lock");
+                other.enrolled = !other.ended && other.holders == 0 && other.vn_until.is_none();
+                other.enrolled
+            });
         }
         if members.len() == *limit && state.used {
             // Maintenance never updates idle_since. Prefer evicting a peer used
             // only for checks, then the least recently used business peer.
             let oldest = members
                 .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
+                .filter_map(|(&i, entry)| {
                     let other = entry.upgrade()?;
                     let other = other.state.lock().expect("member activity lock");
                     Some(((other.used, other.idle_since), i))
@@ -303,14 +425,16 @@ impl Activity {
             if let Some((rank, index)) = oldest
                 && (state.used, state.idle_since) > rank
             {
-                if let Some(other) = members.swap_remove(index).upgrade() {
+                if let Some(other) = members.remove(&index).and_then(|entry| entry.upgrade()) {
                     let mut victim = other.state.lock().expect("member activity lock");
+                    victim.enrolled = false;
                     other.release_overflow(&mut victim);
                 }
             }
         }
         if members.len() < *limit {
-            members.push(Arc::downgrade(self));
+            members.insert(Arc::as_ptr(self) as usize, Arc::downgrade(self));
+            state.enrolled = true;
             self.path_activity.send_if_modified(|eligible| {
                 let changed = !*eligible;
                 *eligible = true;
@@ -322,7 +446,7 @@ impl Activity {
     }
 
     fn release_overflow(&self, state: &mut ActivityState) {
-        if state.holders != 0 || state.ended {
+        if state.holders != 0 || state.ended || state.vn_until.is_some() {
             return;
         }
         self.path_activity.send_if_modified(|eligible| {
@@ -341,8 +465,12 @@ impl Activity {
     }
 
     fn finish_check(self: &Arc<Self>) {
-        self.state.lock().expect("member activity lock").checks -= 1;
-        self.offer_standby();
+        let mut state = self.state.lock().expect("member activity lock");
+        state.checks -= 1;
+        if !state.enrolled && !state.ended && state.holders == 0 && state.vn_until.is_none() {
+            drop(state);
+            self.offer_standby();
+        }
     }
 
     fn finish_handoff(self: &Arc<Self>) {
@@ -359,7 +487,10 @@ pub(super) struct ActivityLease {
 
 #[derive(Debug)]
 enum ActivityLeaseKind {
-    Business { carrier: noq::StreamControl, channel: Option<ChannelKey> },
+    Business {
+        carrier: noq::StreamControl,
+        channel: Option<ChannelKey>,
+    },
     #[cfg(not(wasm_browser))]
     Maintenance(tokio::runtime::Handle, noq::StreamControl),
     #[cfg(wasm_browser)]

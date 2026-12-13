@@ -83,7 +83,8 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let (credential, mut search) = {
-            let node = client_runtime.node.lock().await;
+            let mut node = client_runtime.node.lock().await;
+            node.resume_rotation_activation().await?;
             let progress = node
                 .rotation_progress()
                 .await?
@@ -200,33 +201,53 @@ async fn push_rotations(
     let mut rotation = None;
     let mut completed = BTreeSet::new();
     let mut last = None;
+    let mut last_collector = None;
+    let mut collection_due = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut retry = true;
     loop {
         tokio::select! {
-            _ = ticks.tick() => {},
-            _ = changes.changed() => {},
+            _ = ticks.tick(), if retry => {},
+            changed = changes.changed() => if changed.is_err() { break },
         }
+        retry = true;
         if !recovery_saved.load(Ordering::Acquire) || !replacement_ready.load(Ordering::Acquire) {
+            retry = false;
             continue;
         }
-        let (progress, candidates) = {
-            let mut node = node.lock().await;
-            let Ok(Some((progress, candidates))) = node.rotation_delivery_plan().await else {
+        let collect = tokio::time::Instant::now() >= collection_due;
+        let plan = node.lock().await.rotation_targets(collect).await;
+        let (hash, progress, candidates) = match plan {
+            Err(_) => continue,
+            Ok(None) => {
+                retry = false;
                 continue;
-            };
-            (progress, candidates)
+            }
+            Ok(Some(plan)) => plan,
         };
-        if rotation != Some(progress.id) {
-            rotation = Some(progress.id);
+        if rotation != Some(hash) {
+            rotation = Some(hash);
             completed.clear();
             last = None;
+            last_collector = None;
+            collection_due = tokio::time::Instant::now() + Duration::from_secs(60);
+        }
+        if collect {
+            collection_due = tokio::time::Instant::now() + Duration::from_secs(60);
+        } else {
+            retry = candidates.keys().any(|peer| !completed.contains(peer));
         }
         let peers = candidates.keys().copied().filter(|peer| {
             !completed.contains(peer) && resources.contact_ready(*peer, ContactClass::Rotation)
         });
-        let Some(peer) = next_member_sync_peer(peers, last) else {
+        let cursor = if collect {
+            &mut last_collector
+        } else {
+            &mut last
+        };
+        let Some(peer) = next_member_sync_peer(peers, *cursor) else {
             continue;
         };
-        last = Some(peer);
+        *cursor = Some(peer);
         let alpn = candidates[&peer];
         let Ok((connection, attempt)) = resources
             .connect_control_attempt(EndpointAddr::new(peer), alpn, ContactClass::Rotation)
@@ -261,17 +282,21 @@ async fn reconcile_rotations(
     let mut ticks = rotation_ticks(resources);
     let mut changes = node.lock().await.store.changes.subscribe();
     let mut last = None;
+    let mut retry = true;
     loop {
         tokio::select! {
-            _ = ticks.tick() => {},
-            _ = changes.changed() => {},
+            _ = ticks.tick(), if retry => {},
+            changed = changes.changed() => if changed.is_err() { break },
         }
         if !recovery_saved.load(Ordering::Acquire) || !replacement_ready.load(Ordering::Acquire) {
+            retry = false;
             continue;
         }
+        retry = true;
         let Ok(plan) = node.lock().await.rotation_reconciliation_plan(true).await else {
             continue;
         };
+        retry = !plan.is_empty();
         let peers = plan
             .keys()
             .copied()
@@ -343,37 +368,45 @@ pub(crate) async fn commit_when_ready(
 ) {
     let mut ticks = rotation_ticks(&resources);
     let mut changes = node.lock().await.store.changes.subscribe();
+    let mut retry = true;
     loop {
         tokio::select! {
-            _ = ticks.tick() => {},
-            _ = changes.changed() => {},
+            _ = ticks.tick(), if retry => {},
+            changed = changes.changed() => if changed.is_err() { break },
             _ = confirmation.wake.notified() => {},
         }
         let mut node = node.lock().await;
         let mut pending = confirmation.pending.lock().await;
-        commit_pending(&mut node, &mut pending).await;
+        retry = commit_pending(&mut node, &mut pending).await;
     }
 }
 
 async fn commit_pending(
     node: &mut NativeNetwork,
     pending: &mut Option<([u8; 16], ManagementSession)>,
-) {
+) -> bool {
+    // Recipients retry a failed activation without a second confirmation.
+    if node.resume_rotation_activation().await.is_err() {
+        return true;
+    }
     let Some((id, session)) = pending.as_mut() else {
-        return;
+        return false;
     };
     let Ok(Some(progress)) = node.rotation_progress().await else {
-        return;
+        return true;
     };
     if *id != progress.id || progress.stage == RotationStage::Complete {
         *pending = None;
-        return;
+        return false;
     }
-    if progress.retained.len() == progress.acknowledged.len()
-        && node.finish_admission_rotation(session).await.is_ok()
-    {
-        *pending = None;
+    if progress.retained.len() != progress.acknowledged.len() {
+        return false;
     }
+    if node.finish_admission_rotation(session).await.is_err() {
+        return true;
+    }
+    *pending = None;
+    false
 }
 
 fn rotation_ticks(resources: &ResourceEndpoint) -> tokio::time::Interval {
@@ -388,6 +421,73 @@ mod tests {
     use super::*;
     use crate::daily_management::ManagementAction;
     use p2panda_core::SigningKey;
+
+    #[tokio::test]
+    async fn failed_publication_and_final_clear_retry_without_new_consent() {
+        use crate::management_store::StoreError;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let mut node = NativeNetwork::create(&path).await.unwrap();
+        let mut session = node.begin_management_session();
+        let credential = node.saved_genesis_credential().unwrap();
+        let start = node
+            .begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        let mut pending = Some((start.id, session));
+        let target = path.join("admission.material");
+        std::fs::create_dir(&target).unwrap();
+        commit_pending(&mut node, &mut pending).await;
+        assert!(pending.is_some());
+        assert_eq!(node.scope.secret_generation(), 0);
+        let decision: Vec<u8> = sqlx::query_scalar("SELECT completion FROM admission_rotations")
+            .fetch_one(&node.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            node.rotation_progress().await.unwrap().unwrap().stage,
+            RotationStage::Distributing
+        );
+        let mut daily = node.begin_management_session();
+        let add = ManagementAction::AddMember(SigningKey::generate().verifying_key());
+        assert!(matches!(
+            node.manage(&mut daily, add).await,
+            Err(ManagementError::Store(StoreError::AdmissionPaused))
+        ));
+
+        std::fs::remove_dir(&target).unwrap();
+        sqlx::query(
+            "CREATE TRIGGER interrupt_clear BEFORE DELETE ON admission_rotation_activation
+                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+        )
+        .execute(&node.store.pool)
+        .await
+        .unwrap();
+        commit_pending(&mut node, &mut pending).await;
+        assert!(pending.is_some());
+        assert_eq!(node.scope.secret_generation(), start.generation);
+        assert!(matches!(
+            node.store.ensure_admissions_open().await,
+            Err(StoreError::AdmissionPaused)
+        ));
+        sqlx::query("DROP TRIGGER interrupt_clear")
+            .execute(&node.store.pool)
+            .await
+            .unwrap();
+        commit_pending(&mut node, &mut pending).await;
+        assert!(pending.is_none());
+        assert_eq!(
+            node.rotation_progress().await.unwrap().unwrap().stage,
+            RotationStage::Complete
+        );
+        let retried: Vec<u8> = sqlx::query_scalar("SELECT completion FROM admission_rotations")
+            .fetch_one(&node.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(retried, decision);
+        node.manage(&mut daily, add).await.unwrap();
+        node.close().await;
+    }
 
     #[tokio::test]
     async fn confirmed_rotation_can_commit_after_more_than_sixty_seconds() {

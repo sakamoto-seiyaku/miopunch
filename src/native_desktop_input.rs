@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use std::collections::VecDeque;
 
 use iroh::EndpointAddr;
@@ -51,6 +51,7 @@ const GRANT_INTERVAL: Duration = Duration::from_millis(200);
 const INPUT_FRESHNESS: Duration = Duration::from_millis(600);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 const STANDBY_INTERVAL: Duration = Duration::from_secs(1);
+const QUIET_STANDBY_INTERVAL: Duration = Duration::from_secs(10);
 const MOTION_STALL_WINDOW: Duration = Duration::from_millis(150);
 const ESCAPE_KEY: PhysicalKey = PhysicalKey {
     page: 7,
@@ -257,6 +258,8 @@ enum Request {
     },
     Standby {
         layout: DesktopLayoutVersion,
+        #[serde(default, skip_serializing_if = "disabled")]
+        quiet: bool,
     },
     EnterSelection {
         gesture: u64,
@@ -285,10 +288,15 @@ enum Reply {
         monitors: Option<Vec<Rect>>,
         #[serde(default, skip_serializing_if = "disabled")]
         motion_datagrams: bool,
+        #[serde(default, skip_serializing_if = "disabled")]
+        prepared: bool,
     },
     Rejected,
     Declined(DesktopInputIssue),
     Standby,
+    QuietStandby {
+        monitors: Vec<Rect>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -359,14 +367,22 @@ enum Event {
     },
 }
 
-#[cfg(any(windows, test))]
-#[derive(Default)]
-pub(crate) struct PendingReleaseQueue {
-    events: VecDeque<Input>,
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) struct PendingReleaseQueue<T = Input> {
+    events: VecDeque<T>,
 }
 
-#[cfg(any(windows, test))]
-impl PendingReleaseQueue {
+#[cfg(any(windows, target_os = "linux", test))]
+impl<T> Default for PendingReleaseQueue<T> {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl<T: Copy> PendingReleaseQueue<T> {
     pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
@@ -376,8 +392,8 @@ impl PendingReleaseQueue {
     /// if `event` was queued (meaning retry scheduling is needed).
     pub(crate) fn release_or_queue<E>(
         &mut self,
-        event: Input,
-        mut inject: impl FnMut(Input) -> Result<(), E>,
+        event: T,
+        mut inject: impl FnMut(T) -> Result<(), E>,
     ) -> bool {
         if !self.events.is_empty() {
             self.events.push_back(event);
@@ -393,10 +409,7 @@ impl PendingReleaseQueue {
     /// Attempts to inject queued events strictly in FIFO order, stopping at the
     /// first error and retaining the remaining ordered suffix. Returns `true`
     /// when the queue is completely drained.
-    pub(crate) fn flush_in_order<E>(
-        &mut self,
-        mut inject: impl FnMut(Input) -> Result<(), E>,
-    ) -> bool {
+    pub(crate) fn flush_in_order<E>(&mut self, mut inject: impl FnMut(T) -> Result<(), E>) -> bool {
         while let Some(&event) = self.events.front() {
             if inject(event).is_err() {
                 break;
@@ -417,7 +430,11 @@ pub(crate) struct HeldInput {
 impl HeldInput {
     // Only release presses previously injected by this receiver. A press
     // made during the pause never becomes a fresh click or keystroke.
-    fn releases(&self, keys: &BTreeSet<PhysicalKey>, buttons: &BTreeSet<Button>) -> Vec<Input> {
+    pub(crate) fn releases(
+        &self,
+        keys: &BTreeSet<PhysicalKey>,
+        buttons: &BTreeSet<Button>,
+    ) -> Vec<Input> {
         buttons
             .difference(&self.buttons)
             .map(|button| Input::Button {
@@ -533,6 +550,23 @@ impl CaptureQueue {
         ) && let Some(arm) = state.armed_edge.take()
         {
             arm.cancel();
+        }
+        #[cfg(windows)]
+        if let Capture::Motion {
+            cursor,
+            delta,
+            left_held,
+        } = &event
+            && let Some(Capture::Motion {
+                cursor: prior,
+                delta: previous,
+                left_held: held,
+            }) = state.events.back()
+            && cursor == prior
+            && held == left_held
+            && (delta.x.signum(), delta.y.signum()) == (previous.x.signum(), previous.y.signum())
+        {
+            return true;
         }
         if state.events.len() == 256 {
             if event.is_motion() {
@@ -670,6 +704,12 @@ pub(crate) trait DesktopHost: Send + Sync {
     fn place(&self, point: Point) -> io::Result<()>;
     /// Motion carries relative hardware deltas; the host applies its pointer policy.
     fn inject(&self, event: Input) -> io::Result<()>;
+    /// A platform may use its physical readback as the injection barrier.
+    /// None means the owner must still query the actual cursor.
+    fn inject_motion(&self, delta: Point) -> io::Result<Option<Point>> {
+        self.inject(Input::Motion(delta))?;
+        Ok(None)
+    }
     fn release(&self, event: Input);
 }
 
@@ -862,7 +902,7 @@ struct State {
     armed_drag: Option<ArmedDrag>,
     #[cfg(any(windows, test))]
     drag: Option<DragGesture>,
-    access: Option<ServiceAccess>,
+    access: Option<Arc<ServiceAccess>>,
     focus: Option<Focus>,
     next_generation: u64,
     runtime: std::sync::Weak<crate::native_client::NativeClientRuntime>,
@@ -878,12 +918,20 @@ struct State {
     displays: BTreeMap<VerifyingKey, Vec<Rect>>,
     observed_layout_revision: u64,
     layout_acks: BTreeSet<VerifyingKey>,
+    layout_sync_pending: bool,
     handoff_issue: Option<(VerifyingKey, DesktopInputIssue)>,
 }
 
 pub(crate) struct NativeDesktopInput {
     path: PathBuf,
     state: Mutex<State>,
+    layout_writer: crate::native_files::PrivateFileOwner,
+    #[cfg(test)]
+    before_layout_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    layout_changed: tokio::sync::Notify,
+    standby_changed: tokio::sync::Notify,
+    #[cfg(any(windows, target_os = "linux"))]
+    installation: Arc<tokio::sync::Mutex<()>>,
     stop: CancellationToken,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -930,19 +978,35 @@ impl Drop for DesktopInputOwner {
 
 impl NativeDesktopInput {
     pub(crate) fn open(path: PathBuf) -> Result<Arc<Self>, ClientError> {
+        let enabled = path
+            .parent()
+            .map(crate::native_services::NativeServices::desktop_input_switch)
+            .transpose()?
+            .flatten();
+        Self::open_with_switch(path, enabled)
+    }
+
+    pub(crate) fn open_with_switch(
+        path: PathBuf,
+        enabled: Option<bool>,
+    ) -> Result<Arc<Self>, ClientError> {
         let mut settings: Settings = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
             Err(error) => return Err(error.into()),
         };
-        if let Some(directory) = path.parent()
-            && let Some(enabled) =
-                crate::native_services::NativeServices::desktop_input_switch(directory)?
-        {
+        if let Some(enabled) = enabled {
             settings.enabled = enabled;
         }
         Ok(Arc::new(Self {
             path,
+            layout_writer: Default::default(),
+            #[cfg(test)]
+            before_layout_sync: Default::default(),
+            layout_changed: Default::default(),
+            standby_changed: Default::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            installation: Default::default(),
             state: Mutex::new(State {
                 settings,
                 parked_host: None,
@@ -973,6 +1037,7 @@ impl NativeDesktopInput {
                 displays: BTreeMap::new(),
                 observed_layout_revision: 0,
                 layout_acks: BTreeSet::new(),
+                layout_sync_pending: false,
                 handoff_issue: None,
             }),
             stop: CancellationToken::new(),
@@ -1134,12 +1199,16 @@ impl NativeDesktopInput {
     }
 
     fn remember_display(&self, peer: VerifyingKey, monitors: &[Rect]) {
-        if valid_monitors(monitors) {
-            self.state
-                .lock()
-                .unwrap()
-                .displays
-                .insert(peer, monitors.to_vec());
+        if !valid_monitors(monitors) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state
+            .access
+            .as_ref()
+            .is_some_and(|access| member_pair(access, peer))
+        {
+            state.displays.insert(peer, monitors.to_vec());
         }
     }
 
@@ -1207,6 +1276,11 @@ impl NativeDesktopInput {
     }
 
     pub(crate) fn enforce_access(&self, access: &ServiceAccess) {
+        self.enforce_shared_access(Arc::new(access.clone()));
+    }
+
+    pub(crate) fn enforce_shared_access(&self, shared: Arc<ServiceAccess>) {
+        let access = shared.as_ref();
         let mut state = self.state.lock().unwrap();
         let revoked = state.focus.as_ref().is_some_and(|focus| {
             !desktop_declared(access, access.local)
@@ -1235,7 +1309,25 @@ impl NativeDesktopInput {
             }
             revoked || drag_revoked
         };
-        state.access = Some(access.clone());
+        state.displays.retain(|&peer, _| member_pair(access, peer));
+        state.layout_acks.retain(|&peer| member_pair(access, peer));
+        state.standby.retain(|&peer, link| {
+            let keep = permitted(access, peer, Direction::Outgoing);
+            if !keep {
+                link.cancel.cancel();
+            }
+            keep
+        });
+        state.inbound_standby.retain(|&peer, cancel| {
+            let keep = permitted(access, peer, Direction::Incoming);
+            if !keep {
+                cancel.cancel();
+            }
+            keep
+        });
+        state.access = Some(shared);
+        self.standby_changed.notify_one();
+        self.layout_changed.notify_one();
         if revoked {
             Self::end_focus(state, DesktopInputEndReason::PeerRevoked);
         }
@@ -1245,6 +1337,8 @@ impl NativeDesktopInput {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_suspended(&self, suspended: bool) {
         let mut state = self.state.lock().unwrap();
+        self.standby_changed.notify_one();
+        self.layout_changed.notify_one();
         if suspended && state.host.is_some() {
             Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
             for (_, link) in std::mem::take(&mut state.standby) {
@@ -1285,6 +1379,7 @@ impl NativeDesktopInput {
             enabled,
             move || {
                 state.settings.enabled = enabled;
+                self.standby_changed.notify_one();
                 state.handoff_issue = None;
                 if !enabled {
                     Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
@@ -1298,15 +1393,69 @@ impl NativeDesktopInput {
         ))
     }
 
-    fn save(&self, state: &mut State, settings: Settings) -> Result<(), ClientError> {
-        crate::native_files::write_private_atomic(&self.path, &serde_json::to_vec(&settings)?)?;
-        if state.settings.layout.as_ref().map(SavedLayout::version)
-            != settings.layout.as_ref().map(SavedLayout::version)
+    // Called only inside layout_writer. Neither staging, replacement nor the
+    // durability fence owns the focus lock. The last check before replacement
+    // is the admission point; subsequent policy changes still govern all use.
+    fn publish_layout(
+        &self,
+        layout: SavedLayout,
+        expected: Option<DesktopLayoutVersion>,
+        inbound: bool,
+    ) -> Result<(), ClientError> {
+        let settings = Settings {
+            enabled: false,
+            layout: Some(layout),
+        };
+        let candidate = crate::native_files::PrivateReplacement::stage(
+            &self.path,
+            &serde_json::to_vec(&settings)?,
+        )?;
+        let layout = settings.layout.unwrap();
         {
-            state.layout_acks.clear();
+            let state = self.state.lock().unwrap();
+            let access = state.access.as_ref().ok_or("desktop input unavailable")?;
+            if self.stop.is_cancelled()
+                || state.host.is_none()
+                || state.settings.layout.as_ref().map(SavedLayout::version) != expected
+                || (!inbound
+                    && (access.local != layout.author
+                        || state.observed_layout_revision >= layout.revision))
+                || (inbound && !member_pair(access, layout.author))
+                || layout.arrangement.desktop(access.local).is_none()
+                || layout
+                    .arrangement
+                    .placements()
+                    .iter()
+                    .any(|p| !access.member(p.node))
+            {
+                return Err("desktop arrangement or membership changed".into());
+            }
         }
-        state.settings.layout = settings.layout;
+        candidate.replace()?;
+        #[cfg(test)]
+        if let Some(wait) = self.before_layout_sync.lock().unwrap().take() {
+            wait();
+        }
+        // A failed directory sync can still leave the new name visible. Keep
+        // live revision ordering consistent with disk but do not acknowledge it.
+        let sync = crate::native_files::sync_directory(
+            self.path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        );
+        let mut state = self.state.lock().unwrap();
+        state.settings.layout = Some(layout);
+        state.layout_sync_pending = sync.is_err();
+        state.layout_acks.clear();
+        for (_, cancel) in std::mem::take(&mut state.inbound_standby) {
+            cancel.cancel();
+        }
         state.handoff_issue = None;
+        Self::end_focus(state, DesktopInputEndReason::LayoutChanged);
+        self.layout_changed.notify_one();
+        self.standby_changed.notify_one();
+        sync?;
         Ok(())
     }
 
@@ -1345,10 +1494,11 @@ impl NativeDesktopInput {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    fn install(
+    async fn install(
         self: &Arc<Self>,
         runtime: &Arc<crate::native_client::NativeClientRuntime>,
     ) -> Result<(), ClientError> {
+        let guard = self.installation.clone().lock_owned().await;
         {
             let state = self.state.lock().unwrap();
             if state.host.is_some() || state.parked_host.is_some() {
@@ -1359,11 +1509,22 @@ impl NativeDesktopInput {
             }
         }
         let captured = Arc::new(CaptureQueue::default());
+        let events = captured.clone();
+        let startup = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let host = crate::linux_desktop_input::LinuxInput::start(events);
+            #[cfg(windows)]
+            let host = crate::windows_desktop_input::WindowsInput::start(events);
+            // Cancellation must not free the installation slot beneath setup.
+            (guard, host)
+        });
+        let (_guard, host) = tokio::select! {
+            _ = self.stop.cancelled() => return Err("desktop input host is closed".into()),
+            result = startup => result?,
+        };
+        let host = Arc::new(host?);
         #[cfg(target_os = "linux")]
         {
-            let host = Arc::new(crate::linux_desktop_input::LinuxInput::start(
-                captured.clone(),
-            )?);
             let mut state = self.state.lock().unwrap();
             if state.host.is_some() || state.parked_host.is_some() {
                 return Ok(());
@@ -1386,9 +1547,6 @@ impl NativeDesktopInput {
         }
         #[cfg(windows)]
         {
-            let host = Arc::new(crate::windows_desktop_input::WindowsInput::start(
-                captured.clone(),
-            )?);
             self.install_with_hosts(runtime, captured, host.clone(), Some(host))
         }
     }
@@ -1491,7 +1649,7 @@ impl NativeDesktopInput {
         })
     }
 
-    fn host_and_access(&self) -> Result<(Arc<dyn DesktopHost>, ServiceAccess), ClientError> {
+    fn host_and_access(&self) -> Result<(Arc<dyn DesktopHost>, Arc<ServiceAccess>), ClientError> {
         let state = self.state.lock().unwrap();
         let host = state
             .host
@@ -1567,7 +1725,7 @@ impl NativeDesktopInput {
     }
 
     async fn arrange(
-        &self,
+        self: &Arc<Self>,
         resources: &ResourceEndpoint,
         peer: VerifyingKey,
         edge: Edge,
@@ -1604,7 +1762,7 @@ impl NativeDesktopInput {
     }
 
     async fn save_arrangement(
-        &self,
+        self: &Arc<Self>,
         resources: &ResourceEndpoint,
         expected: Option<DesktopLayoutVersion>,
         arrangement: Arrangement,
@@ -1648,6 +1806,18 @@ impl NativeDesktopInput {
         if !compatible {
             return Err("保存多设备布局前，请让布局内的设备上线并升级 MioCube。".into());
         }
+        let owner = self.clone();
+        self.layout_writer
+            .run(move || owner.commit_local(expected, arrangement, revisions))
+            .await?
+    }
+
+    fn commit_local(
+        &self,
+        expected: Option<DesktopLayoutVersion>,
+        arrangement: Arrangement,
+        revisions: Vec<Option<u64>>,
+    ) -> Result<DesktopLayoutVersion, ClientError> {
         let mut state = self.state.lock().unwrap();
         state.observed_layout_revision = revisions
             .into_iter()
@@ -1676,20 +1846,28 @@ impl NativeDesktopInput {
             .checked_add(1)
             .ok_or("desktop arrangement revision exhausted")?;
         let committed = (revision, access.local);
-        let settings = Settings {
-            enabled: state.settings.enabled,
-            layout: Some(SavedLayout {
-                revision,
-                author: access.local,
-                arrangement,
-            }),
+        let layout = SavedLayout {
+            revision,
+            author: access.local,
+            arrangement,
         };
-        self.save(&mut state, settings)?;
-        Self::end_focus(state, DesktopInputEndReason::LayoutChanged);
+        drop(state);
+        self.publish_layout(layout, expected, false)?;
         Ok(committed)
     }
 
-    fn accept_layout(
+    async fn accept_layout(
+        self: &Arc<Self>,
+        peer: VerifyingKey,
+        layout: SavedLayout,
+    ) -> Result<Reply, ClientError> {
+        let owner = self.clone();
+        self.layout_writer
+            .run(move || owner.commit_inbound(peer, layout))
+            .await?
+    }
+
+    fn commit_inbound(
         &self,
         peer: VerifyingKey,
         mut layout: SavedLayout,
@@ -1721,18 +1899,40 @@ impl NativeDesktopInput {
                 if current.version() == layout.version()
                     && current.arrangement == layout.arrangement
                 {
+                    if state.layout_sync_pending {
+                        drop(state);
+                        crate::native_files::sync_directory(
+                            self.path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| std::path::Path::new(".")),
+                        )?;
+                        state = self.state.lock().unwrap();
+                        state.layout_sync_pending = false;
+                        self.layout_changed.notify_one();
+                        if self.stop.is_cancelled()
+                            || state.host.is_none()
+                            || !state.access.as_ref().is_some_and(|access| {
+                                member_pair(access, peer)
+                                    && layout
+                                        .arrangement
+                                        .placements()
+                                        .iter()
+                                        .all(|p| access.member(p.node))
+                            })
+                        {
+                            return Err("desktop arrangement or membership changed".into());
+                        }
+                    }
                     Reply::Arranged
                 } else {
                     Reply::LayoutTooOld(current.revision)
                 },
             );
         }
-        let settings = Settings {
-            enabled: state.settings.enabled,
-            layout: Some(layout),
-        };
-        self.save(&mut state, settings)?;
-        Self::end_focus(state, DesktopInputEndReason::LayoutChanged);
+        let expected = state.settings.layout.as_ref().map(SavedLayout::version);
+        drop(state);
+        self.publish_layout(layout, expected, true)?;
         Ok(Reply::Arranged)
     }
 
@@ -1741,104 +1941,133 @@ impl NativeDesktopInput {
         self: Arc<Self>,
         runtime: std::sync::Weak<crate::native_client::NativeClientRuntime>,
     ) {
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
-        let mut layout_version = None;
-        let mut policy_version = None;
+        let mut revision = None;
         let mut synchronized = BTreeSet::new();
+        let mut retry = true;
         loop {
+            let expiry = {
+                let state = self.state.lock().unwrap();
+                !state.released.is_empty()
+            };
             tokio::select! {
                 _ = self.stop.cancelled() => return,
-                _ = tick.tick() => {},
+                _ = self.layout_changed.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(3)), if retry || expiry => {},
             }
-            let context = {
+            retry = false;
+            let (version, jobs) = {
                 let mut state = self.state.lock().unwrap();
-                // Only the request to claim a release is time-bounded. File hashing
-                // and delivery run separately after that request takes the source.
                 state.released.retain(|_, f| f.held_or_recent());
-                state.access.as_ref().and_then(|access| {
-                    if state.host.is_none() || !access.member(access.local) {
-                        return None;
-                    }
-                    let layout = state.settings.layout.as_ref()?.clone();
-                    let peers: Vec<_> = layout
-                        .arrangement
-                        .placements()
-                        .iter()
-                        .map(|p| p.node)
-                        .filter(|peer| member_pair(access, *peer))
-                        .collect();
-                    let policy = (
-                        access
-                            .ledger
-                            .declaration(access.local, SERVICE)
-                            .map(|value| value.revision),
-                        access.ledger.rule(access.local, SERVICE).revision,
-                    );
-                    Some((
-                        access.local,
-                        layout,
-                        peers,
-                        policy,
-                        state.layout_acks.clone(),
-                    ))
-                })
-            };
-            let Some((local, layout, peers, policy, acknowledged)) = context else {
-                continue;
-            };
-            if layout_version != Some(layout.version()) {
-                layout_version = Some(layout.version());
-                synchronized.clear();
-            }
-            if policy_version != Some(policy) {
-                policy_version = Some(policy);
-                synchronized.clear();
-            }
-            for peer in peers {
-                let Some(runtime) = runtime.upgrade() else {
-                    return;
+                let (Some(access), Some(layout)) = (&state.access, &state.settings.layout) else {
+                    continue;
                 };
-                if layout.author == local && !acknowledged.contains(&peer) {
-                    let deliver = async {
-                        let mut session = connect(&runtime.resources, peer).await?;
-                        session
-                            .write_control(&Request::Arrange(layout.clone()))
-                            .await?;
-                        Ok::<_, ClientError>(session.read_control::<Reply>().await?)
-                    };
-                    tokio::select! {
-                        _ = self.stop.cancelled() => return,
-                        delivered = tokio::time::timeout(Duration::from_secs(4), deliver) => {
-                            if let Ok(Ok(reply)) = delivered {
-                                let mut state = self.state.lock().unwrap();
+                if state.host.is_none() || !access.member(access.local) || state.layout_sync_pending
+                {
+                    continue;
+                }
+                let current = (
+                    layout.version(),
+                    access
+                        .ledger
+                        .declaration(access.local, SERVICE)
+                        .map(|d| d.revision),
+                    access.ledger.rule(access.local, SERVICE).revision,
+                );
+                if revision != Some(current) {
+                    revision = Some(current);
+                    synchronized.clear();
+                }
+                synchronized.retain(|peer| member_pair(access, *peer));
+                let jobs = layout
+                    .arrangement
+                    .placements()
+                    .iter()
+                    .filter_map(|placement| {
+                        let peer = placement.node;
+                        if !member_pair(access, peer) {
+                            return None;
+                        }
+                        let delivery = (layout.author == access.local
+                            && !state.layout_acks.contains(&peer))
+                        .then(|| Request::Arrange(layout.clone()));
+                        let sync = !synchronized.contains(&peer);
+                        (delivery.is_some() || sync).then_some((peer, delivery, sync))
+                    })
+                    .collect::<Vec<_>>();
+                (layout.version(), jobs)
+            };
+            if jobs.is_empty() {
+                continue;
+            }
+            let Some(active) = runtime.upgrade() else {
+                return;
+            };
+            let runtime = &active;
+            let owner = &self;
+            // Each placement appears once. Record each response immediately,
+            // even while another participant is still connecting.
+            let batch = futures_util::future::join_all(jobs.into_iter().map(
+                |(peer, request, sync)| async move {
+                    let mut acknowledged = request.is_none();
+                    if let Some(request) = request {
+                        let deliver = async {
+                            let mut session = connect(&runtime.resources, peer).await?;
+                            session.write_control(&request).await?;
+                            Ok::<_, ClientError>(session.read_control::<Reply>().await?)
+                        };
+                        if let Ok(Ok(reply)) =
+                            tokio::time::timeout(Duration::from_secs(4), deliver).await
+                        {
+                            let mut state = owner.state.lock().unwrap();
+                            if state.settings.layout.as_ref().map(SavedLayout::version)
+                                == Some(version)
+                                && state.access.as_ref().is_some_and(|a| member_pair(a, peer))
+                            {
                                 match reply {
                                     Reply::LayoutTooOld(revision) => {
                                         state.observed_layout_revision =
                                             state.observed_layout_revision.max(revision);
                                     }
-                                    Reply::Arranged if state.settings.layout.as_ref()
-                                        .is_some_and(|current| current.version() == layout.version()) =>
-                                    {
+                                    Reply::Arranged => {
                                         state.layout_acks.insert(peer);
+                                        acknowledged = true;
                                     }
                                     _ => {}
                                 }
                             }
                         }
                     }
-                }
-                if !synchronized.contains(&peer)
-                    && let Ok(address) = member_address(peer)
-                {
-                    let sync = runtime
-                        .sync_full_services(address, crate::resources::ContactClass::Background);
-                    tokio::select! {
-                        _ = self.stop.cancelled() => return,
-                        synced = sync => {
-                            if synced.is_ok() {
+                    let synced = if sync && let Ok(address) = member_address(peer) {
+                        runtime
+                            .sync_full_services(address, crate::resources::ContactClass::Background)
+                            .await
+                            .is_ok()
+                    } else {
+                        !sync
+                    };
+                    (peer, acknowledged, synced)
+                },
+            ));
+            tokio::pin!(batch);
+            loop {
+                tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    _ = self.layout_changed.notified() => {
+                        let state = self.state.lock().unwrap();
+                        if state.host.is_none() || state.settings.layout.as_ref().map(SavedLayout::version) != Some(version) {
+                            self.layout_changed.notify_one();
+                            break;
+                        }
+                        retry = true;
+                    }
+                    results = &mut batch => {
+                        for (peer, acknowledged, synced) in results {
+                            retry |= !acknowledged || !synced;
+                            if synced {
                                 synchronized.insert(peer);
                             }
                         }
+                        break;
                     }
                 }
             }
@@ -1850,11 +2079,14 @@ impl NativeDesktopInput {
         let mut tick = tokio::time::interval(STANDBY_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut connections = tokio::task::JoinSet::new();
+        let mut geometry = None;
+        let mut adjacent = Vec::new();
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => return,
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 _ = tick.tick() => {},
+                _ = self.standby_changed.notified() => {},
             }
             let mut state = self.state.lock().unwrap();
             let wanted = (|| {
@@ -1863,34 +2095,48 @@ impl NativeDesktopInput {
                 }
                 let access = state.access.as_ref()?;
                 let layout = state.settings.layout.as_ref()?;
-                let peers = layout
-                    .arrangement
-                    .placements()
-                    .iter()
-                    .filter_map(|placement| {
-                        let peer = placement.node;
-                        ([Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
-                            .into_iter()
-                            .any(|edge| layout.arrangement.shares_side(access.local, peer, edge))
-                            && permitted(access, peer, Direction::Outgoing))
-                        .then_some(peer)
-                    })
-                    .collect::<BTreeSet<_>>();
-                Some((layout.version(), peers))
+                let key = (layout.version(), access.local);
+                if geometry != Some(key) {
+                    geometry = Some(key);
+                    adjacent.clear();
+                    adjacent.extend(
+                        layout
+                            .arrangement
+                            .placements()
+                            .iter()
+                            .map(|p| p.node)
+                            .filter(|&peer| {
+                                [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+                                    .into_iter()
+                                    .any(|edge| {
+                                        layout.arrangement.shares_side(access.local, peer, edge)
+                                    })
+                            }),
+                    );
+                }
+                // Access can expire with wall time even without a publication.
+                Some((layout.version(), access.clone()))
             })();
             state.standby.retain(|peer, link| {
-                let keep = wanted.as_ref().is_some_and(|(version, peers)| {
-                    *version == link.version && peers.contains(peer)
+                let keep = wanted.as_ref().is_some_and(|(version, access)| {
+                    *version == link.version
+                        && adjacent.contains(peer)
+                        && permitted(access, *peer, Direction::Outgoing)
                 });
                 if !keep {
                     link.cancel.cancel();
                 }
                 keep
             });
-            let Some((version, peers)) = wanted else {
+            let Some((version, access)) = wanted else {
                 continue;
             };
-            for peer in peers {
+            for &peer in &adjacent {
+                if state.standby.contains_key(&peer)
+                    || !permitted(&access, peer, Direction::Outgoing)
+                {
+                    continue;
+                }
                 state.standby.entry(peer).or_insert_with(|| {
                     let cancel = self.stop.child_token();
                     connections.spawn(self.clone().standby_stream(
@@ -1926,7 +2172,9 @@ impl NativeDesktopInput {
             .as_ref()
             .is_some_and(|current| current.version() == version)
         {
-            state.layout_acks.remove(&peer);
+            if state.layout_acks.remove(&peer) {
+                self.layout_changed.notify_one();
+            }
         }
     }
 
@@ -1939,19 +2187,28 @@ impl NativeDesktopInput {
         cancel: CancellationToken,
     ) {
         let exchange = async {
-            let mut stream = tokio::time::timeout(FOCUS_TIMEOUT, async {
+            let (mut stream, interval) = tokio::time::timeout(FOCUS_TIMEOUT, async {
                 let mut stream = connect(&resources, peer).await?;
-                stream.write_control(&Request::Standby { layout }).await?;
+                stream
+                    .write_control(&Request::Standby {
+                        layout,
+                        quiet: true,
+                    })
+                    .await?;
                 let reply: Reply = stream.read_control().await?;
-                match reply {
-                    Reply::Standby => {}
+                let interval = match reply {
+                    Reply::Standby => STANDBY_INTERVAL,
+                    Reply::QuietStandby { monitors } => {
+                        self.remember_display(peer, &monitors);
+                        QUIET_STANDBY_INTERVAL
+                    }
                     Reply::Declined(DesktopInputIssue::LayoutChanged) => {
                         self.clear_layout_ack_if_current(peer, layout, &cancel);
                         return Err(DesktopInputIssue::LayoutChanged.into());
                     }
                     _ => return Err(DesktopInputIssue::Unavailable.into()),
-                }
-                Ok::<_, ClientError>(stream)
+                };
+                Ok::<_, ClientError>((stream, interval))
             })
             .await??;
             {
@@ -1962,7 +2219,10 @@ impl NativeDesktopInput {
                 state.standby.get_mut(&peer).expect("current standby").ready = true;
             }
             loop {
-                tokio::time::sleep(STANDBY_INTERVAL).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {},
+                    _ = stream.read_control::<()>() => return Err("standby stream ended".into()),
+                }
                 tokio::time::timeout(FOCUS_TIMEOUT, async {
                     stream.write_control(&()).await?;
                     stream.read_control::<()>().await
@@ -2132,7 +2392,7 @@ impl NativeDesktopInput {
                     state
                         .host
                         .clone()
-                        .zip(state.settings.layout.clone())
+                        .zip(state.settings.layout.as_ref().map(SavedLayout::version))
                         .zip(state.access.as_ref().map(|access| access.local))
                 } else {
                     if state.armed_drag.is_some() {
@@ -2140,7 +2400,7 @@ impl NativeDesktopInput {
                     }
                     None
                 };
-                let Some(((host, layout), local)) = context else {
+                let Some(((host, version), local)) = context else {
                     continue;
                 };
                 let monitors = host.monitor_snapshot();
@@ -2201,7 +2461,24 @@ impl NativeDesktopInput {
                 let Some((edge, point)) = boundary else {
                     continue;
                 };
-                (layout, local, point, edge, monitors, held, source, arm)
+                let Some(layout) = state
+                    .settings
+                    .layout
+                    .as_ref()
+                    .filter(|l| l.version() == version)
+                else {
+                    continue;
+                };
+                (
+                    layout.clone(),
+                    local,
+                    point,
+                    edge,
+                    monitors,
+                    held,
+                    source,
+                    arm,
+                )
             };
             let delta = edge.outward(2);
             let approach = Approach {
@@ -2286,13 +2563,22 @@ impl NativeDesktopInput {
                 let service_drag = self.state.lock().unwrap().drag_stream_adapter.is_some();
                 let file = match source {
                     FileDragSource::LocalPaths(paths) if !service_drag => {
+                        if drag_metadata_budget(&paths).is_err() || live.is_cancelled() {
+                            continue;
+                        }
+                        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let opened = tokio::select! {
                             biased;
                             _ = cancelled_if_present(&arm) => {
+                                cancelled.store(true, std::sync::atomic::Ordering::Release);
                                 self.clear_drag_edge();
                                 continue;
                             }
-                            opened = OwnedFileSelection::open(paths) => opened,
+                            _ = live.cancelled() => {
+                                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                                continue;
+                            }
+                            opened = OwnedFileSelection::open_cancellable(paths, cancelled.clone()) => opened,
                         };
                         let Ok(file) = opened else {
                             continue;
@@ -2550,14 +2836,21 @@ impl NativeDesktopInput {
                     None => Reply::Rejected,
                 }
             }
-            Request::Standby { layout } => match self.register_inbound_standby(peer, layout) {
+            Request::Standby { layout, quiet } => match self.register_inbound_standby(peer, layout)
+            {
                 Ok(standby) => {
                     let exchange = async {
-                        tokio::time::timeout(WRITE_BUDGET, stream.write_control(&Reply::Standby))
-                            .await??;
+                        let (reply, interval) = if quiet {
+                            let (host, _) = self.host_and_access()?;
+                            let monitors = host.monitor_snapshot().to_vec();
+                            (Reply::QuietStandby { monitors }, QUIET_STANDBY_INTERVAL)
+                        } else {
+                            (Reply::Standby, STANDBY_INTERVAL)
+                        };
+                        tokio::time::timeout(WRITE_BUDGET, stream.write_control(&reply)).await??;
                         loop {
                             let ping = tokio::time::timeout(
-                                STANDBY_INTERVAL + FOCUS_TIMEOUT,
+                                interval + FOCUS_TIMEOUT,
                                 stream.read_control::<()>(),
                             )
                             .await;
@@ -2612,7 +2905,10 @@ impl NativeDesktopInput {
                     Reply::Rejected
                 }
             }
-            Request::Arrange(layout) => self.accept_layout(peer, layout).unwrap_or(Reply::Rejected),
+            Request::Arrange(layout) => self
+                .accept_layout(peer, layout)
+                .await
+                .unwrap_or(Reply::Rejected),
             Request::Enter {
                 gesture,
                 edge,
@@ -2774,7 +3070,32 @@ fn handoff_issue(error: &ClientError) -> DesktopInputIssue {
 
 // Multi-item metadata uses bounded stream records; filenames and sizes are
 // allowed during hover, file contents and destination paths are not.
-const SELECTION_METADATA_LIMIT: usize = 1024 * 1024;
+pub(crate) const SELECTION_METADATA_LIMIT: usize = 1024 * 1024;
+
+// Required JSON fields with one-digit size/count and no escaping. A file's
+// null tree count, longer numbers and escaped names can only use more space.
+#[cfg(any(windows, test))]
+pub(crate) fn drag_root_minimum(name: &str) -> usize {
+    br#"{"id":"","name":"","size":0,"tree_entries":0}"#.len() + 32 + name.len()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn drag_metadata_budget(paths: &[PathBuf]) -> io::Result<usize> {
+    let count = paths.len();
+    let remaining = SELECTION_METADATA_LIMIT
+        .checked_sub(br#"{"items":[]}"#.len() + count.saturating_sub(1))
+        .filter(|_| count != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    paths.iter().try_fold(remaining, |remaining, path| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        remaining
+            .checked_sub(drag_root_minimum(name))
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    })
+}
 
 #[cfg(any(windows, test))]
 async fn drop_request(
@@ -3107,12 +3428,15 @@ async fn prepare_focus(
                 focus,
                 monitors,
                 motion_datagrams,
-            } if confirmed == gesture => Ok::<_, ClientError>((focus, monitors, motion_datagrams)),
+                prepared,
+            } if confirmed == gesture => {
+                Ok::<_, ClientError>((focus, monitors, motion_datagrams, prepared))
+            }
             Reply::Declined(issue) => Err(issue.into()),
             _ => Err(Unavailable.into()),
         }
     };
-    let (focus, monitors, motion_datagrams) =
+    let (focus, monitors, motion_datagrams, prepared) =
         tokio::time::timeout(FOCUS_TIMEOUT, exchange).await??;
     #[cfg(all(target_os = "linux", not(test)))]
     if motion_datagrams {
@@ -3127,12 +3451,14 @@ async fn prepare_focus(
         None => return Err(DisplayChanged.into()),
     };
     let (mut send, mut recv) = stream.split();
-    write(&mut send, &Event::Begin { focus }, cancel).await?;
-    if !matches!(
-        tokio::time::timeout(FOCUS_TIMEOUT, read(&mut recv)).await??,
-        Event::Ready { focus: ready } if ready == focus
-    ) {
-        return Err(Unavailable.into());
+    if !prepared || !modern || selection.is_some() {
+        write(&mut send, &Event::Begin { focus }, cancel).await?;
+        if !matches!(
+            tokio::time::timeout(FOCUS_TIMEOUT, read(&mut recv)).await??,
+            Event::Ready { focus: ready } if ready == focus
+        ) {
+            return Err(Unavailable.into());
+        }
     }
     Ok(PreparedFocus {
         send,
@@ -3462,6 +3788,10 @@ impl Lease {
         let mut requested = None;
         let can_switch = modern && self.layout.arrangement.placements().len() > 2 && file.is_none();
         loop {
+            #[cfg(any(windows, test))]
+            let checkpoint = motion.checkpoint_at.filter(|_| !paused);
+            #[cfg(all(target_os = "linux", not(test)))]
+            let checkpoint: Option<tokio::time::Instant> = None;
             let next = tokio::select! {
                 biased;
                 _ = self.stop.token.cancelled() => break,
@@ -3472,6 +3802,15 @@ impl Lease {
                 _ = report.tick() => {
                     #[cfg(any(windows, test))]
                     motion.tick();
+                    continue;
+                },
+                _ = async { tokio::time::sleep_until(checkpoint.unwrap()).await }, if checkpoint.is_some() => {
+                    #[cfg(any(windows, test))]
+                    if confirmed.elapsed() < INPUT_FRESHNESS {
+                        motion.flush_fence(&mut send, (focus, grant), &self.stop.token).await?;
+                    } else {
+                        paused = true;
+                    }
                     continue;
                 },
                 event = read(&mut recv) => {
@@ -3726,6 +4065,7 @@ impl Lease {
                                 drag.cancel.cancel();
                             }
                             let id = descriptor.id().to_owned();
+                            self.owner.layout_changed.notify_one();
                             state.released.insert(
                                 id.clone(),
                                 ReleasedSelection {
@@ -3847,6 +4187,7 @@ impl Lease {
                 focus,
                 monitors: approach.as_ref().map(|_| monitors.clone()),
                 motion_datagrams: inbox.is_some(),
+                prepared: approach.is_some() && file.is_none(),
             })
             .await?;
         let (mut send, mut recv) = stream.split();
@@ -3854,10 +4195,18 @@ impl Lease {
             _ = self.stop.token.cancelled() => return Ok(()),
             received = tokio::time::timeout(FOCUS_TIMEOUT, read(&mut recv)) => received??,
         };
-        if !matches!(first, Event::Begin { focus: started } if started == focus) {
-            return Err("desktop input focus was not started".into());
-        }
-        let round_trip = sent_accept.elapsed();
+        // The acceptance already binds this focus to the exact monitor
+        // snapshot. Legacy senders still echo Begin; OLE always requires it.
+        let early_commit = match first {
+            Event::Commit { focus: id, point }
+                if id == focus && approach.is_some() && file.is_none() =>
+            {
+                Some(point)
+            }
+            Event::Begin { focus: id } if id == focus => None,
+            _ => return Err("desktop input focus was not started".into()),
+        };
+        let round_trip = sent_accept.elapsed().min(FOCUS_TIMEOUT);
         let dragging = file.is_some();
         #[cfg(not(any(windows, test)))]
         if dragging {
@@ -3982,22 +4331,19 @@ impl Lease {
             None
         };
         if let Some(approach) = &mut approach {
-            write(&mut send, &Event::Ready { focus }, &self.stop.token).await?;
-            let commit = tokio::select! {
-                _ = self.stop.token.cancelled() => return Ok(()),
-                event = tokio::time::timeout(FOCUS_TIMEOUT, read_event(&mut recv)) => event??,
+            approach.point = if let Some(point) = early_commit {
+                point
+            } else {
+                write(&mut send, &Event::Ready { focus }, &self.stop.token).await?;
+                let commit = tokio::select! {
+                    _ = self.stop.token.cancelled() => return Ok(()),
+                    event = tokio::time::timeout(FOCUS_TIMEOUT, read_event(&mut recv)) => event??,
+                };
+                match commit {
+                    Some(Event::Commit { focus: id, point }) if id == focus => point,
+                    _ => return Ok(()),
+                }
             };
-            let Some(Event::Commit {
-                focus: committed,
-                point,
-            }) = commit
-            else {
-                return Ok(());
-            };
-            if committed != focus {
-                return Ok(());
-            }
-            approach.point = point;
             let result = (|| {
                 if self.host.monitors()?.as_slice() != monitors {
                     return Err(DesktopInputIssue::DisplayChanged.into());
@@ -4267,7 +4613,7 @@ impl Lease {
             };
             if delta != Point::default() {
                 let (before, at, attempted, key_held, button_held) =
-                    self.move_pointer(monitors, delta, &mut perf)?;
+                    self.move_pointer(monitors, delta, &mut perf).await?;
                 let step = Point::new(delta.x.signum(), delta.y.signum());
                 if input.is_some()
                     || before != at
@@ -4428,31 +4774,45 @@ impl Lease {
         Ok(self.host.place(at)?)
     }
 
-    fn move_pointer(
+    async fn move_pointer(
         &self,
         monitors: &[Rect],
         delta: Point,
         perf: &mut perf::Rx,
     ) -> Result<(Point, Point, Option<Edge>, bool, bool), ClientError> {
-        let before = self.host.cursor()?;
-        // Only injection must be serialized with release. Cursor queries and
-        // edge detection need not hold up the desktop-input state lock.
-        let (key_held, button_held, started) = {
-            let state = self.owner.state.lock().unwrap();
-            if self.stop.token.is_cancelled() {
-                return Err("desktop control ended".into());
-            }
-            let pressed = &state.focus.as_ref().expect("focus owned by lease").pressed;
-            let started = Instant::now();
-            self.host.inject(Input::Motion(delta))?;
-            (
-                !pressed.keys.is_empty(),
-                !pressed.buttons.is_empty(),
-                started,
-            )
-        };
+        let host = self.host.clone();
+        let owner = self.owner.clone();
+        let generation = self.generation;
+        let stop = self.stop.clone();
+        // One batch per focus. Do not let a delayed worker submit to the
+        // next generation, or let a click overtake physical confirmation.
+        let (before, after, key_held, button_held, started) =
+            tokio::task::spawn_blocking(move || {
+                let before = host.cursor()?;
+                let (key_held, button_held, started, position) = {
+                    let state = owner.state.lock().unwrap();
+                    let focus = state
+                        .focus
+                        .as_ref()
+                        .filter(|f| f.generation == generation && !stop.token.is_cancelled())
+                        .ok_or("desktop control ended")?;
+                    let started = Instant::now();
+                    let position = host.inject_motion(delta)?;
+                    (
+                        !focus.pressed.keys.is_empty(),
+                        !focus.pressed.buttons.is_empty(),
+                        started,
+                        position,
+                    )
+                };
+                let after = match position {
+                    Some(at) => at,
+                    None => host.cursor()?,
+                };
+                Ok::<_, ClientError>((before, after, key_held, button_held, started))
+            })
+            .await??;
         perf.injected(started);
-        let after = self.host.cursor()?;
         if self.stop.token.is_cancelled() {
             return Err("desktop control ended".into());
         }
@@ -4654,7 +5014,7 @@ impl NativeClient {
     pub async fn install_desktop_input(&self) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
-        runtime.desktop_input.install(&runtime)?;
+        runtime.desktop_input.install(&runtime).await?;
         runtime
             .policy
             .commit_desktop_input(&runtime.desktop_input, None)

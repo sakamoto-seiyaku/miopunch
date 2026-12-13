@@ -15,7 +15,7 @@ const SPOOL_PREFIX: &str = ".miocube-spool-";
 const SPOOL_SUFFIX: &str = ".tmp";
 
 // Sequential clipboard reads don't use this budget. Only disk-backed staging does.
-pub(crate) const MAX_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SPOOL_BYTES: u64 = miocube_types::host_ipc::LOCAL_API_MAX_FILE_BYTES;
 const MAX_ACTIVE_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) static SPOOL_BUDGET: SpoolBudget =
     SpoolBudget::new(MAX_SPOOL_BYTES, MAX_ACTIVE_SPOOL_BYTES);
@@ -118,6 +118,7 @@ pub struct SpoolFile {
     path: Option<PathBuf>,
     #[cfg(windows)]
     lifetime: Lifetime,
+    cursor: Option<u64>,
     written_len: u64,
     reservation: SpoolReservation,
 }
@@ -179,6 +180,7 @@ impl SpoolFile {
             path,
             #[cfg(windows)]
             lifetime: Lifetime::Named,
+            cursor: None,
             written_len: 0,
             reservation: SpoolReservation::default(),
         }
@@ -210,7 +212,18 @@ impl SpoolFile {
     /// abandons its in-memory window.
     #[cfg(any(windows, test))]
     pub(crate) fn rewind(&mut self) -> io::Result<()> {
-        self.file_mut().rewind()
+        self.cursor = None;
+        self.file_mut().rewind()?;
+        self.cursor = Some(0);
+        Ok(())
+    }
+
+    // Take the cursor before I/O: even a partial failure forces the next seek.
+    fn position(&mut self, offset: u64) -> io::Result<()> {
+        if self.cursor.take() != Some(offset) {
+            self.file_mut().seek(SeekFrom::Start(offset))?;
+        }
+        Ok(())
     }
 
     /// Appends at the end of the populated range regardless of previous reads.
@@ -223,7 +236,7 @@ impl SpoolFile {
         // A previous failed write may still have a charged partial tail.
         let previous_len = self.reservation.len;
         self.reservation.grow_to(end)?;
-        if let Err(error) = self.file_mut().seek(SeekFrom::Start(offset)) {
+        if let Err(error) = self.position(offset) {
             self.reservation.release_to(previous_len);
             return Err(error);
         }
@@ -240,6 +253,7 @@ impl SpoolFile {
             }
             return Err(error);
         }
+        self.cursor = Some(end);
         self.written_len = end;
         Ok(())
     }
@@ -250,9 +264,10 @@ impl SpoolFile {
         if len == 0 {
             return Ok(0);
         }
-        let file = self.file_mut();
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(&mut output[..len])
+        self.position(offset)?;
+        let count = self.file_mut().read(&mut output[..len])?;
+        self.cursor = Some(offset + count as u64);
+        Ok(count)
     }
 
     pub fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<()> {
@@ -262,9 +277,10 @@ impl SpoolFile {
         if output.len() as u64 > self.written_len.saturating_sub(offset) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let file = self.file_mut();
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(output)
+        self.position(offset)?;
+        self.file_mut().read_exact(output)?;
+        self.cursor = Some(offset + output.len() as u64);
+        Ok(())
     }
 
     /// Syncs the populated bytes and publishes them with one atomic rename.
@@ -304,6 +320,89 @@ impl SpoolFile {
 
     fn file_mut(&mut self) -> &mut File {
         self.file.as_mut().expect("spool is open")
+    }
+}
+
+/// Private staging with no externally supplied handle or path. Only append
+/// advances the digest; sealing consumes the sole writer.
+pub(crate) struct UploadSpool {
+    spool: SpoolFile,
+    digest: sha2::Sha256,
+}
+
+pub(crate) struct SealedUpload {
+    spool: SpoolFile,
+    digest: String,
+}
+
+impl UploadSpool {
+    pub(crate) fn create(root: &Path, budget: &'static SpoolBudget) -> io::Result<Self> {
+        #[cfg(windows)]
+        let mut spool = SpoolFile::create_windows_in(root, Lifetime::DeleteOnClose)?;
+        #[cfg(not(windows))]
+        let mut spool = {
+            let mut file = SpoolFile::create_in(root)?;
+            fs::remove_file(file.path().expect("named private spool"))?;
+            file.path = None;
+            file
+        };
+        spool.reservation.budget = budget;
+        Ok(Self {
+            spool,
+            digest: Default::default(),
+        })
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        use sha2::Digest;
+        self.spool.append(bytes)?;
+        self.digest.update(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn seal(mut self, len: u64, sha256: &str) -> io::Result<SealedUpload> {
+        use sha2::Digest;
+        let digest = hex::encode(self.digest.finalize());
+        if self.spool.written_len != len
+            || self.spool.file_mut().metadata()?.len() != len
+            || digest != sha256
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(SealedUpload {
+            spool: self.spool,
+            digest,
+        })
+    }
+}
+
+impl SealedUpload {
+    pub(crate) fn metadata(&self) -> (u64, &str) {
+        (self.spool.written_len, &self.digest)
+    }
+
+    pub(crate) fn into_reader(self) -> SpoolFile {
+        self.spool
+    }
+
+    /// Independent download readback on the same handle and reservation.
+    pub(crate) fn verify(mut self) -> io::Result<SpoolFile> {
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::default();
+        let mut buf = zeroize::Zeroizing::new(vec![0; 256 * 1024]);
+        let mut offset = 0;
+        while offset < self.spool.written_len {
+            let count = self.spool.read_at(offset, &mut buf)?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            digest.update(&buf[..count]);
+            offset += count as u64;
+        }
+        if hex::encode(digest.finalize()) != self.digest {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(self.spool)
     }
 }
 
@@ -395,6 +494,26 @@ pub(crate) fn is_spool_name(name: &std::ffi::OsStr) -> bool {
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::Barrier, thread};
+
+    #[test]
+    fn sealed_readback_keeps_one_charge_and_checks_the_declaration() {
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut upload = UploadSpool::create(dir.path(), &BUDGET).unwrap();
+        upload.append(b"ab").unwrap();
+        upload.append(b"cd").unwrap();
+        use sha2::Digest;
+        let hash = hex::encode(sha2::Sha256::digest(b"abcd"));
+        let sealed = upload.seal(4, &hash).unwrap();
+        assert_eq!(sealed.metadata(), (4, hash.as_str()));
+        let spool = sealed.verify().unwrap();
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 4);
+        drop(spool);
+        let mut upload = UploadSpool::create(dir.path(), &BUDGET).unwrap();
+        upload.append(b"abce").unwrap();
+        assert!(upload.seal(4, &hash).is_err());
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn four_maximum_files_fit_the_production_limits_exactly() {

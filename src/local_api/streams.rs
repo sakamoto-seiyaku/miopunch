@@ -9,10 +9,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     file_transfer::{self, FileError, FileFuture, FileSource, FileState},
-    local_frame::{BinaryChannelKind, write_raw_frame},
-    spool_file::{
-        MAX_SPOOL_BYTES, SPOOL_BUDGET, SpoolBudget, SpoolFile, SpoolLimit, SpoolReservation,
-    },
+    local_frame::{BinaryChannelKind, BinaryFrame, BinaryPayload},
+    spool_file::{SpoolBudget, SpoolFile, SpoolLimit, SpoolReservation, UploadSpool},
     terminal::{self, TerminalInput, TerminalOutput, TerminalRequest},
 };
 
@@ -139,6 +137,10 @@ pub mod archive {
 }
 
 const FILE_CHUNK: usize = 64 * 1024;
+const BATCH_FRAMES: usize = 16;
+type InputData = BinaryPayload<Zeroizing<Vec<u8>>>;
+type ReadBatch = VecDeque<Zeroizing<Vec<u8>>>;
+
 const HOST_FILE_PREFIX: &str = ".localapi-file-";
 static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -147,6 +149,18 @@ async fn disk_permit() -> tokio::sync::SemaphorePermit<'static> {
         .acquire()
         .await
         .expect("static disk worker pool")
+}
+
+async fn disk_job<T: Send + 'static>(
+    job: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    let permit = disk_permit().await;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| error(Code::Internal, "file staging worker stopped"))?
 }
 
 pub(super) struct NativeStream {
@@ -257,10 +271,7 @@ fn staging_io(err: io::Error) -> Failure {
 }
 
 impl Staged {
-    fn create(dir: &Path) -> io::Result<Self> {
-        SpoolFile::create_in(dir).map(Self::from)
-    }
-
+    #[cfg(test)]
     pub(super) async fn append(&self, bytes: Zeroizing<Vec<u8>>) -> ApiResult<()> {
         let spool = self.0.clone();
         let permit = disk_permit().await;
@@ -273,43 +284,25 @@ impl Staged {
         .map_err(staging_io)
     }
 
-    pub(super) async fn into_host_path(self, dir: &Path) -> ApiResult<HostFile> {
-        let dir = dir.to_owned();
-        let permit = disk_permit().await;
-        tokio::task::spawn_blocking(move || -> ApiResult<HostFile> {
-            let _permit = permit;
-            let mut file = HostFile::create(&dir, SpoolReservation::default())?;
-            // SpoolFile's Windows handle is exclusive. Commit into private
-            // host storage so the hook can open the path after the handle closes.
-            let spool = Arc::into_inner(self.0)
-                .expect("an upload spool has one owner before handoff")
-                .into_inner()
-                .unwrap();
-            file._reservation = spool
-                .commit_with_reservation(&file.path)
-                .map_err(|_| error(Code::Internal, "could not hand off the staged upload"))?;
-            Ok(file)
-        })
-        .await
-        .map_err(|_| error(Code::Internal, "file staging worker stopped"))?
-    }
-
     fn spawn_read(
         &self,
         permit: tokio::sync::SemaphorePermit<'static>,
         offset: u64,
         length: usize,
-    ) -> tokio::task::JoinHandle<Result<Vec<u8>, FileError>> {
+    ) -> tokio::task::JoinHandle<ApiResult<ReadBatch>> {
         let spool = self.0.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut bytes = vec![0; length];
-            spool
-                .lock()
-                .unwrap()
-                .read_exact_at(offset, &mut bytes)
-                .map_err(|_| FileError::SourceFailed)?;
-            Ok(bytes)
+            let mut spool = spool.lock().unwrap();
+            let mut frames = VecDeque::with_capacity(length.div_ceil(FILE_CHUNK));
+            for start in (0..length).step_by(FILE_CHUNK) {
+                let mut bytes = Zeroizing::new(vec![0; FILE_CHUNK.min(length - start)]);
+                spool
+                    .read_exact_at(offset + start as u64, &mut bytes)
+                    .map_err(staging_io)?;
+                frames.push_back(bytes);
+            }
+            Ok(frames)
         })
     }
 }
@@ -317,9 +310,18 @@ impl Staged {
 impl FileSource for Staged {
     fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            self.spawn_read(disk_permit().await, offset, length)
-                .await
-                .map_err(|_| FileError::SourceFailed)?
+            let source = self.0.clone();
+            disk_job(move || {
+                let mut bytes = vec![0; length];
+                source
+                    .lock()
+                    .unwrap()
+                    .read_exact_at(offset, &mut bytes)
+                    .map_err(staging_io)?;
+                Ok(bytes)
+            })
+            .await
+            .map_err(|_| FileError::SourceFailed)
         })
     }
 }
@@ -333,6 +335,7 @@ pub(super) struct HostFile {
 impl HostFile {
     fn create(parent: &Path, reservation: SpoolReservation) -> ApiResult<Self> {
         let directory = parent.join(format!("{HOST_FILE_PREFIX}{:032x}", rand::random::<u128>()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -449,25 +452,55 @@ enum UploadTarget {
         peer: NodeId,
         name: String,
         expected: String,
-        digest: Sha256,
     },
     Resume {
         task_id: String,
     },
 }
 
+enum UploadWriter {
+    New(UploadSpool),
+    Resume(SpoolFile),
+}
+
 struct Upload {
-    source: Option<Staged>,
+    source: Option<UploadWriter>,
+    pending: Vec<InputData>,
     target: UploadTarget,
     size: u64,
     received: u64,
+}
+
+impl Upload {
+    async fn flush_batch(&mut self) -> ApiResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut source = self.source.take().expect("upload spool");
+        let frames = std::mem::take(&mut self.pending);
+        self.source = Some(
+            disk_job(move || {
+                for frame in frames {
+                    match &mut source {
+                        UploadWriter::New(spool) => spool.append(frame.payload()),
+                        UploadWriter::Resume(spool) => spool.append(frame.payload()),
+                    }
+                    .map_err(staging_io)?;
+                }
+                Ok(source)
+            })
+            .await?,
+        );
+        Ok(())
+    }
 }
 
 struct Download {
     source: Staged,
     receipt: FileReceipt,
     sent: u64,
-    read: Option<tokio::task::JoinHandle<Result<Vec<u8>, FileError>>>,
+    read: Option<tokio::task::JoinHandle<ApiResult<ReadBatch>>>,
+    ready: ReadBatch,
 }
 
 enum Resource {
@@ -480,9 +513,8 @@ enum Resource {
     SendingFile {
         owner: NativeStream,
         new_offer: Option<file_transfer::FileOffer>,
-        reported: Option<u64>,
+        reported: Option<(u64, tokio::time::Instant)>,
         outcome: Option<LocalApiUploadOutcome>,
-        _host_file: Option<HostFile>,
     },
     Download(Download),
 }
@@ -571,24 +603,28 @@ impl Resource {
         match self {
             Self::Terminal(session) => session.next_output().await,
             Self::Download(download) => {
-                let len = (download.receipt.size - download.sent).min(FILE_CHUNK as u64) as usize;
-                if len == 0 {
+                if download.sent == download.receipt.size {
                     return Ok(Output::Complete(None));
                 }
-                // A control frame may win select! while this read is pending.
-                // Keep its handle and do not start a second read for the same bytes.
-                if download.read.is_none() {
-                    let permit = disk_permit().await;
-                    download.read = Some(download.source.spawn_read(permit, download.sent, len));
+                if download.ready.is_empty() {
+                    // A control frame may win select! Keep the same job and
+                    // its wiping owners until the batch is fully consumed.
+                    if download.read.is_none() {
+                        let len = (download.receipt.size - download.sent)
+                            .min((FILE_CHUNK * BATCH_FRAMES) as u64)
+                            as usize;
+                        let permit = disk_permit().await;
+                        download.read =
+                            Some(download.source.spawn_read(permit, download.sent, len));
+                    }
+                    let read = download.read.as_mut().expect("pending download read").await;
+                    download.read = None;
+                    download.ready =
+                        read.map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
                 }
-                let read = download.read.as_mut().expect("pending download read").await;
-                download.read = None;
-                let bytes = read
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| error(Code::Internal, "could not read staged file data"))?;
+                let mut bytes = download.ready.pop_front().expect("nonempty read batch");
                 download.sent += bytes.len() as u64;
-                Ok(Output::Bytes(bytes))
+                Ok(Output::Bytes(std::mem::take(&mut *bytes)))
             }
             Self::SendingFile {
                 owner,
@@ -598,6 +634,7 @@ impl Resource {
                 ..
             } => loop {
                 let runtime = owner.client.runtime();
+                let revision = runtime.files.tasks.revision();
                 let Some(task) = runtime.files.tasks.status_for(owner.id()) else {
                     *outcome = Some(LocalApiUploadOutcome::Unconfirmed {
                         detail: "File transfer task disappeared.".into(),
@@ -608,43 +645,43 @@ impl Resource {
                     *outcome = Some(upload_outcome(task, new_offer.as_ref()));
                     return Ok(Output::Complete(None));
                 }
-                if *reported != Some(task.bytes) {
-                    *reported = Some(task.bytes);
-                    return Ok(Output::Progress {
-                        completed: task.bytes,
-                        total: task.size,
-                    });
+                let now = tokio::time::Instant::now();
+                let changed = runtime.files.tasks.changed_since(revision);
+                if let Some((bytes, deadline)) = *reported {
+                    if bytes == task.bytes {
+                        changed.await;
+                        continue;
+                    }
+                    if now < deadline {
+                        tokio::select! {
+                            _ = changed => {}
+                            _ = tokio::time::sleep_until(deadline) => {}
+                        }
+                        continue;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                *reported = Some((task.bytes, now + Duration::from_millis(300)));
+                return Ok(Output::Progress {
+                    completed: task.bytes,
+                    total: task.size,
+                });
             },
-            Self::Forward { owner, .. } => loop {
-                let status = owner.client.forwarding_status();
-                let running =
-                    status["listeners"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|listener| {
-                            listener["id"].as_str() == Some(owner.id())
-                                && listener["running"] == true
-                        });
-                if !running {
-                    return Ok(Output::Complete(None));
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            },
+            Self::Forward { owner, .. } => {
+                owner
+                    .client
+                    .wait_forwarding_stopped(owner.id())
+                    .await
+                    .map_err(failed("could not observe foreground forward"))?;
+                Ok(Output::Complete(None))
+            }
             Self::Upload(_) => std::future::pending().await,
         }
     }
 
-    async fn input(
-        &mut self,
-        bytes: Zeroizing<Vec<u8>>,
-        client: &Arc<NativeClient>,
-        server: &LocalApiServer,
-    ) -> ApiResult<()> {
+    async fn input(&mut self, frame: InputData, client: &Arc<NativeClient>) -> ApiResult<()> {
+        let bytes = frame.payload();
         match self {
-            Self::Upload(_) if bytes.is_empty() => self.finish_upload(client, server).await,
+            Self::Upload(_) if bytes.is_empty() => self.finish_upload(client).await,
             // Older clients may still send an empty trailer, even though
             // sending now starts as soon as the declared byte count is met.
             Self::SendingFile { .. } if bytes.is_empty() => Ok(()),
@@ -654,18 +691,13 @@ impl Resource {
                     .checked_add(bytes.len() as u64)
                     .filter(|&received| received <= upload.size)
                     .ok_or_else(|| invalid("upload exceeded its declared size"))?;
-                if let UploadTarget::Send { digest, .. } = &mut upload.target {
-                    digest.update(&*bytes);
+                upload.pending.push(frame);
+                if upload.pending.len() == BATCH_FRAMES && received < upload.size {
+                    upload.flush_batch().await?;
                 }
-                upload
-                    .source
-                    .as_ref()
-                    .expect("upload spool")
-                    .append(bytes)
-                    .await?;
                 upload.received = received;
                 if received == upload.size {
-                    self.finish_upload(client, server).await?;
+                    self.finish_upload(client).await?;
                 }
                 Ok(())
             }
@@ -675,38 +707,50 @@ impl Resource {
         }
     }
 
-    async fn finish_upload(
-        &mut self,
-        client: &Arc<NativeClient>,
-        server: &LocalApiServer,
-    ) -> ApiResult<()> {
+    async fn finish_upload(&mut self, client: &Arc<NativeClient>) -> ApiResult<()> {
         let Self::Upload(upload) = self else {
             return Err(invalid("stream is not accepting an upload"));
         };
         if upload.received != upload.size {
             return Err(invalid("upload length does not match the declared file"));
         }
+        upload.flush_batch().await?;
         let source = upload.source.take().expect("upload spool");
-        let (id, new_offer, host_file) = match &mut upload.target {
+        let (id, new_offer) = match &mut upload.target {
             UploadTarget::Resume { task_id } => {
+                let UploadWriter::Resume(spool) = source else {
+                    unreachable!("resume uses ordinary staging")
+                };
                 client
-                    .continue_file_from_source(task_id, upload.size, source)
+                    .continue_file_from_source(task_id, upload.size, Staged::from(spool))
                     .await
                     .map_err(failed("could not resume the file transfer"))?;
-                (std::mem::take(task_id), None, None)
+                (std::mem::take(task_id), None)
             }
             UploadTarget::Send {
                 peer,
                 name,
                 expected,
-                digest,
             } => {
-                if hex::encode(std::mem::take(digest).finalize()) != *expected {
-                    return Err(invalid("upload SHA-256 does not match the declared file"));
-                }
-                let (id, host_file) = server
-                    .start_new_upload(client, *peer, name, upload.size, source)
-                    .await?;
+                let UploadWriter::New(spool) = source else {
+                    unreachable!("new sends own a private upload spool")
+                };
+                let size = upload.size;
+                let declaration = expected.clone();
+                let sealed = disk_job(move || {
+                    spool.seal(size, &declaration).map_err(|err| {
+                        if err.kind() == io::ErrorKind::InvalidData {
+                            invalid("upload SHA-256 does not match the declared file")
+                        } else {
+                            staging_io(err)
+                        }
+                    })
+                })
+                .await?;
+                let id = client
+                    .start_sealed_file(commands::endpoint(*peer)?, name.clone(), sealed)
+                    .await
+                    .map_err(failed("could not start the peer file transfer"))?;
                 let offer = file_transfer::FileOffer {
                     id: id.clone(),
                     name: std::mem::take(name),
@@ -715,7 +759,7 @@ impl Resource {
                     selected_destination: false,
                     tree_entries: None,
                 };
-                (id, Some(offer), host_file)
+                (id, Some(offer))
             }
         };
         *self = Self::SendingFile {
@@ -723,7 +767,6 @@ impl Resource {
             new_offer,
             reported: None,
             outcome: None,
-            _host_file: host_file,
         };
         Ok(())
     }
@@ -788,8 +831,8 @@ const COMMAND_RUNNER: &str = concat!(
     r#"encoded=; while IFS= read -r line && [ "$line" != . ]; do encoded+="$line"; done; "#,
     r#"command=$(printf %s "$encoded" | base64 -d; printf .); unset encoded; "#,
     r#"stdin_records() { while IFS= read -r line && [ "$line" != . ]; do "#,
-    r#"printf %s "$line" | base64 -d || return; done; }; "#,
-    r#"exec 3<&0; /bin/sh -c "${command%.}" < <(stdin_records <&3) 3<&-; "#,
+    r#"printf %s "$line" || return; done; }; "#,
+    r#"exec 3<&0; /bin/sh -c "${command%.}" < <(stdin_records <&3 | base64 -d) 3<&-; "#,
     r#"status=$?; printf '\036%s:%s\037' "$1" "$status"; "#,
     // Keep the tmux pane alive until LocalAPI acknowledges the exit by ending it.
     "exec /bin/sleep infinity",
@@ -810,6 +853,25 @@ async fn terminal_records(client: &NativeClient, id: &str, bytes: &[u8]) -> ApiR
         send_terminal_input(client, id, TerminalInput::Bytes { data: line }).await?;
     }
     Ok(())
+}
+
+// The PTY record boundary is not a base64 boundary. Carry at most two
+// bytes into the next input, so only the EOF record can introduce padding.
+#[derive(Default)]
+struct CommandInput {
+    tail: Zeroizing<Vec<u8>>,
+}
+
+impl CommandInput {
+    fn push(&mut self, data: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut complete = Zeroizing::new(Vec::with_capacity(self.tail.len() + data.len()));
+        complete.extend_from_slice(&self.tail);
+        complete.extend_from_slice(data);
+        let end = complete.len() / 3 * 3;
+        self.tail = Zeroizing::new(complete[end..].to_vec());
+        complete.truncate(end);
+        complete
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -883,29 +945,25 @@ struct TerminalSession {
 
 impl TerminalSession {
     async fn read(&self) -> ApiResult<Option<Vec<u8>>> {
+        use crate::native_terminal::TerminalRead;
         loop {
-            let value = self
+            match self
                 .owner
                 .client
-                .read_terminal(self.owner.id(), Duration::from_secs(5))
+                .read_terminal_output(self.owner.id(), Duration::from_secs(5))
                 .await
-                .map_err(failed("remote terminal ended"))?;
-            if let Some(message) = value.get("message") {
-                let output: TerminalOutput = serde_json::from_value(message.clone())
-                    .map_err(|_| error(Code::Internal, "invalid terminal output"))?;
-                return Ok(match output {
-                    TerminalOutput::Bytes { data } => Some(data),
-                    TerminalOutput::Detached => None,
-                });
-            }
-            if value["pending"] != true {
-                if value["failed"] == true {
+                .map_err(failed("remote terminal ended"))?
+            {
+                TerminalRead::Pending => continue,
+                TerminalRead::Message(TerminalOutput::Bytes { data }) => return Ok(Some(data)),
+                TerminalRead::Message(TerminalOutput::Detached)
+                | TerminalRead::Ended { failed: false } => return Ok(None),
+                TerminalRead::Ended { failed: true } => {
                     return Err(error(
                         Code::Conflict,
                         "remote terminal ended before detaching",
                     ));
                 }
-                return Ok(None);
             }
         }
     }
@@ -989,10 +1047,12 @@ impl TerminalSession {
         }
     }
 
-    fn stdin_eof(&self) -> InputWrite {
+    fn stdin_eof(&self, carry: &mut CommandInput) -> InputWrite {
         let client = self.owner.client.clone();
         let id = self.owner.id().to_owned();
+        let tail = std::mem::take(&mut carry.tail);
         Box::pin(async move {
+            terminal_records(&client, &id, &tail).await?;
             send_terminal_input(
                 &client,
                 &id,
@@ -1004,24 +1064,22 @@ impl TerminalSession {
         })
     }
 
-    fn input(&self, bytes: Zeroizing<Vec<u8>>) -> InputWrite {
+    fn write(&self, message: TerminalInput) -> InputWrite {
         let client = self.owner.client.clone();
         let id = self.owner.id().to_owned();
-        let one_shot = self.command.is_some();
-        Box::pin(async move {
-            if one_shot {
-                terminal_records(&client, &id, &bytes).await
-            } else {
-                send_terminal_input(
-                    &client,
-                    &id,
-                    TerminalInput::Bytes {
-                        data: bytes.to_vec(),
-                    },
-                )
-                .await
-            }
-        })
+        Box::pin(async move { send_terminal_input(&client, &id, message).await })
+    }
+
+    fn input(&self, bytes: &[u8], carry: &mut CommandInput) -> InputWrite {
+        if self.command.is_none() {
+            return self.write(TerminalInput::Bytes {
+                data: bytes.to_vec(),
+            });
+        }
+        let client = self.owner.client.clone();
+        let id = self.owner.id().to_owned();
+        let complete = carry.push(bytes);
+        Box::pin(async move { terminal_records(&client, &id, &complete).await })
     }
 }
 
@@ -1150,7 +1208,7 @@ impl LocalApiServer {
                 session.opened();
             }
             if matches!(&resource, Resource::Upload(upload) if upload.size == 0)
-                && let Err(Failure(code, _)) = resource.finish_upload(&active.client, self).await
+                && let Err(Failure(code, _)) = resource.finish_upload(&active.client).await
             {
                 return Ok(StreamEnd::error(code));
             }
@@ -1160,9 +1218,12 @@ impl LocalApiServer {
             // Keep at most one terminal write outstanding while still
             // draining remote output. An EOF record goes behind any data.
             let mut stdin_closed = transport_eof;
+            let mut carry = CommandInput::default();
+            let mut resize_id = None;
+            let mut queued = None;
             let mut input = match &resource {
                 Resource::Terminal(session) if stdin_closed && session.command.is_some() => {
-                    Some(session.stdin_eof())
+                    Some(session.stdin_eof(&mut carry))
                 }
                 _ => None,
             };
@@ -1185,10 +1246,36 @@ impl LocalApiServer {
                     _ = &mut revoked => return Ok(StreamEnd::error(Code::PermissionDenied)),
                     written = wait_input(&mut input), if input.is_some() => {
                         input = None;
-                        if let Err(Failure(code, _)) = written { return Ok(StreamEnd::error(code)); }
+                        if let Some(id) = resize_id.take() {
+                            let reply = written.map(|()| Response::Ok).unwrap_or_else(Response::from);
+                            respond(stream, id, reply).await?;
+                        } else if let Err(Failure(code, _)) = written {
+                            return Ok(StreamEnd::error(code));
+                        }
                     }
-                    frame = next_input_frame(stream, reader, transport_eof), if input.is_none() => {
-                        let (kind, payload) = match frame? {
+                    frame = async {
+                        match queued.take() {
+                            Some(frame) => Ok(frame),
+                            None => next_input_frame(stream, reader, transport_eof).await,
+                        }
+                    }, if input.is_none() || queued.is_none() => {
+                        let frame = frame?;
+                        // One lookahead slot lets an interactive close interrupt a
+                        // blocked write. Never reorder bytes, resize or command EOF.
+                        if input.is_some() {
+                            let close = match &frame {
+                                InputFrame::Disconnected => return Ok(StreamEnd::Disconnect),
+                                InputFrame::Eof => !accept_half_close,
+                                InputFrame::Record(FrameKind::ControlJson, raw) if !accept_half_close =>
+                                    matches!(decode_envelope(raw)?.request, Request::StreamClose { stream_id: target } if target == stream_id),
+                                _ => false,
+                            };
+                            if !close {
+                                queued = Some(frame);
+                                continue;
+                            }
+                        }
+                        let (kind, payload) = match frame {
                             InputFrame::Record(kind, payload) => (kind, payload),
                             InputFrame::Disconnected => return Ok(StreamEnd::Disconnect),
                             InputFrame::Eof => {
@@ -1197,7 +1284,7 @@ impl LocalApiServer {
                                     Resource::Terminal(session) if session.command.is_some() => {
                                         if !stdin_closed {
                                             stdin_closed = true;
-                                            input = Some(session.stdin_eof());
+                                            input = Some(session.stdin_eof(&mut carry));
                                         }
                                         continue;
                                     }
@@ -1207,24 +1294,32 @@ impl LocalApiServer {
                                 }
                             }
                         };
-                        let current = authenticate(stream, self.state.read().await.operator.as_deref())?;
-                        let current_tier = self.effective_tier(&current).await;
-                        if current.caller_id != opener.caller_id || current_tier == ReadOnly {
+                        let (operator, epoch) = tokio::select! {
+                            biased;
+                            _ = active.cancel.cancelled() => return Ok(StreamEnd::error(Code::Cancelled)),
+                            _ = &mut revoked => return Ok(StreamEnd::error(Code::PermissionDenied)),
+                            snapshot = self.admission_snapshot() => snapshot,
+                        };
+                        let current = authenticate(stream, operator.as_deref())?;
+                        let current_tier = self.admission_tier(&current, operator.as_deref()).await;
+                        if current.caller_id != opener.caller_id || current_tier == ReadOnly
+                            || (tier == Operator && operator_epoch.is_cancelled())
+                            || (current_tier == Operator && epoch.is_cancelled())
+                        {
                             return Ok(StreamEnd::error(Code::PermissionDenied));
                         }
                         match kind {
                             FrameKind::BinaryPayload => {
-                                if payload.first().copied() != Some(BinaryChannelKind::LocalApiStream as u8) {
+                                let frame = BinaryFrame::decode_owned(payload)?;
+                                if frame.channel != BinaryChannelKind::LocalApiStream {
                                     return Err(protocol("unexpected LocalAPI binary channel"));
                                 }
-                                let bytes = Zeroizing::new(payload[1..].to_vec());
-                                drop(payload);
                                 if let Resource::Terminal(session) = &resource {
-                                    if stdin_closed || bytes.len() > terminal::MAX_BYTES {
+                                    if stdin_closed || frame.payload().len() > terminal::MAX_BYTES {
                                         return Ok(StreamEnd::error(Code::InvalidArgument));
                                     }
-                                    input = Some(session.input(bytes));
-                                } else if let Err(Failure(code, _)) = resource.input(bytes, &active.client, self).await {
+                                    input = Some(session.input(frame.payload(), &mut carry));
+                                } else if let Err(Failure(code, _)) = resource.input(frame, &active.client).await {
                                     return Ok(StreamEnd::error(code));
                                 }
                             }
@@ -1238,7 +1333,11 @@ impl LocalApiServer {
                                 let result = match (&grant.request, &mut resource) {
                                     (Request::StreamResize { stream_id: target, cols, rows }, Resource::Terminal(session)) if *target == stream_id => {
                                         match terminal::validate_size(*cols, *rows) {
-                                            Ok(()) => terminal_input(&session.owner, TerminalInput::Resize { columns: *cols, rows: *rows }).await,
+                                            Ok(()) => {
+                                                resize_id = Some(request_id);
+                                                input = Some(session.write(TerminalInput::Resize { columns: *cols, rows: *rows }));
+                                                continue;
+                                            }
                                             Err(_) => Err(invalid("invalid terminal size")),
                                         }
                                     }
@@ -1247,12 +1346,12 @@ impl LocalApiServer {
                                     {
                                         if !stdin_closed {
                                             stdin_closed = true;
-                                            input = Some(session.stdin_eof());
+                                            input = Some(session.stdin_eof(&mut carry));
                                         }
                                         Ok(())
                                     }
                                     (Request::StreamClose { stream_id: target }, Resource::Upload(_)) if *target == stream_id => {
-                                        resource.finish_upload(&active.client, self).await
+                                        resource.finish_upload(&active.client).await
                                     }
                                     (Request::StreamClose { stream_id: target }, Resource::Download(_) | Resource::SendingFile { .. }) if *target == stream_id => {
                                         respond(stream, request_id, Response::Ok).await?;
@@ -1287,6 +1386,11 @@ impl LocalApiServer {
         let result: Result<StreamEnd, IpcError> = tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(StreamEnd::Disconnect),
+            // Also cover waits inside a pump branch (disk permits, reads and
+            // socket writes). A partial wire record cannot be followed by an
+            // error frame; retire the transport and release its native owner.
+            _ = active.cancel.cancelled() => Ok(StreamEnd::Disconnect),
+            _ = operator_epoch.cancelled(), if tier == Operator => Ok(StreamEnd::Disconnect),
             result = pump => result,
         };
         let graceful = matches!(&result, Ok(StreamEnd::Closed { error: None, .. }));
@@ -1337,50 +1441,22 @@ impl LocalApiServer {
             .flatten()
     }
 
-    async fn start_new_upload(
-        &self,
-        client: &NativeClient,
-        peer: NodeId,
-        name: &str,
-        size: u64,
-        source: Staged,
-    ) -> ApiResult<(String, Option<HostFile>)> {
-        if let Some(hooks) = self.managed_file_hooks() {
-            let staged = source
-                .into_host_path(&self.file_staging_directory()?)
-                .await?;
-            let id = hooks
-                .send_cli_staged_file(peer, name, &staged.path)
-                .ok_or_else(|| {
-                    error(
-                        Code::Unsupported,
-                        "the host does not support CLI file uploads",
-                    )
-                })?
-                .await?;
-            Ok((id, Some(staged)))
-        } else {
-            let id = client
-                .start_file(commands::endpoint(peer)?, name.to_owned(), size, source)
-                .await
-                .map_err(failed("could not start the peer file transfer"))?;
-            Ok((id, None))
-        }
-    }
-
     async fn prepare_upload(&self, target: UploadTarget, size: u64) -> ApiResult<Resource> {
         let dir = self.file_staging_directory()?;
-        let permit = disk_permit().await;
-        let source = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            Staged::create(&dir)
+        let budget = self.spool_budget;
+        let new = matches!(target, UploadTarget::Send { .. });
+        let source = disk_job(move || {
+            if new {
+                UploadSpool::create(&dir, budget).map(UploadWriter::New)
+            } else {
+                SpoolFile::create_in_with_budget(&dir, budget).map(UploadWriter::Resume)
+            }
+            .map_err(staging_io)
         })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| error(Code::Internal, "could not allocate file staging"))?;
+        .await?;
         Ok(Resource::Upload(Upload {
             source: Some(source),
+            pending: Vec::new(),
             target,
             size,
             received: 0,
@@ -1475,7 +1551,7 @@ impl LocalApiServer {
             }
             LocalApiStreamSpec::FileSend { total_bytes, .. }
             | LocalApiStreamSpec::FileResume { total_bytes, .. }
-                if *total_bytes > MAX_SPOOL_BYTES =>
+                if !local_api_file_fits(*total_bytes) =>
             {
                 Err(staging_limit(&SpoolLimit::PerFile))
             }
@@ -1496,7 +1572,6 @@ impl LocalApiServer {
                         peer: commands::resolve(client, peer).await?,
                         name: relative_name.clone(),
                         expected: sha256_hex.clone(),
-                        digest: Sha256::new(),
                     },
                     *total_bytes,
                 )
@@ -1547,7 +1622,7 @@ impl LocalApiServer {
                     .receipt
                     .as_ref()
                     .ok_or_else(|| error(Code::Conflict, "receive task has no file receipt"))?;
-                if task.directory || receipt.size > MAX_SPOOL_BYTES {
+                if task.directory || !local_api_file_fits(receipt.size) {
                     return Err(invalid(
                         "only regular completed files within the staging limit can be streamed",
                     ));
@@ -1558,18 +1633,42 @@ impl LocalApiServer {
                 {
                     return Err(error(Code::Conflict, "invalid saved file receipt"));
                 }
+                let budget = self.spool_budget;
                 let host_file = if let Some(hooks) = self.managed_file_hooks() {
+                    let hook_cancel = cancel.child_token();
+                    let _stop_hook = hook_cancel.clone().drop_guard();
+                    let (writer, reader) = tokio::io::duplex(FILE_CHUNK);
+                    if let Some(write) = hooks.stage_cli_receive_into(
+                        task_id,
+                        receipt,
+                        Box::new(writer),
+                        hook_cancel.clone(),
+                    ) {
+                        let collect = collect_receive(
+                            reader,
+                            self.file_staging_directory()?,
+                            receipt,
+                            budget,
+                        );
+                        let ((), source) = tokio::try_join!(write, collect)?;
+                        return Ok(Resource::Download(Download {
+                            source,
+                            receipt: receipt.clone(),
+                            sent: 0,
+                            read: None,
+                            ready: VecDeque::new(),
+                        }));
+                    }
+                    // Legacy hook: two distinct objects require two charges.
                     let dir = self.file_staging_directory()?;
                     let size = receipt.size;
                     let permit = disk_permit().await;
                     let file = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        HostFile::for_receive(&dir, size, &SPOOL_BUDGET)
+                        HostFile::for_receive(&dir, size, budget)
                     })
                     .await
                     .map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
-                    let hook_cancel = cancel.child_token();
-                    let _stop_hook = hook_cancel.clone().drop_guard();
                     hooks
                         .stage_cli_receive_file(task_id, receipt, &file.path, hook_cancel)
                         .ok_or_else(|| {
@@ -1602,7 +1701,7 @@ impl LocalApiServer {
                 let source = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _host_file = host_file;
-                    stage_receive(&dir, &path, &expected, copy_cancel, &SPOOL_BUDGET)
+                    stage_receive(&dir, &path, &expected, copy_cancel, budget)
                 })
                 .await
                 .map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
@@ -1611,10 +1710,54 @@ impl LocalApiServer {
                     receipt,
                     sent: 0,
                     read: None,
+                    ready: VecDeque::new(),
                 }))
             }
         }
     }
+}
+
+async fn collect_receive(
+    mut reader: tokio::io::DuplexStream,
+    dir: PathBuf,
+    receipt: &FileReceipt,
+    budget: &'static SpoolBudget,
+) -> ApiResult<Staged> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mismatch = || error(Code::Conflict, "saved file does not match the receipt");
+    let mut spool = disk_job(move || UploadSpool::create(&dir, budget).map_err(staging_io)).await?;
+    let mut remaining = receipt.size;
+    while remaining > 0 {
+        let len = remaining.min((FILE_CHUNK * BATCH_FRAMES) as u64) as usize;
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        reader
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|_| mismatch())?;
+        spool = disk_job(move || {
+            spool.append(&bytes).map_err(staging_io)?;
+            Ok(spool)
+        })
+        .await?;
+        remaining -= len as u64;
+    }
+    if reader.read(&mut [0]).await.map_err(staging_io)? != 0 {
+        return Err(mismatch());
+    }
+    let size = receipt.size;
+    let expected = receipt.sha256.clone();
+    disk_job(move || {
+        spool
+            .seal(size, &expected)
+            .and_then(|sealed| sealed.verify())
+            .map(Staged::from)
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => mismatch(),
+                _ => staging_io(err),
+            })
+    })
+    .await
 }
 
 pub(super) fn stage_receive(
@@ -1748,15 +1891,13 @@ async fn send_binary<S: AsyncWrite + Unpin>(
     bytes: Vec<u8>,
 ) -> Result<(), IpcError> {
     let bytes = Zeroizing::new(bytes);
-    let mut record = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
-    record.push(BinaryChannelKind::LocalApiStream as u8);
-    record.extend_from_slice(&bytes);
-    tokio::time::timeout(
+    local_frame::write_binary_frame_with_timeout(
+        stream,
+        BinaryChannelKind::LocalApiStream,
+        &bytes,
         WRITE_TIMEOUT,
-        write_raw_frame(stream, FrameKind::BinaryPayload, &record),
     )
     .await
-    .map_err(|_| IpcError::Timeout("LocalAPI binary frame write"))?
 }
 
 #[cfg(test)]
@@ -1811,6 +1952,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_shot_stdin_uses_one_decoder_across_irregular_reads() {
+        let data: Vec<_> = (0..1_048_577).map(|i| i as u8).collect();
+        let mut carry = CommandInput::default();
+        let mut encoded = String::new();
+        let mut rest = data.as_slice();
+        for len in [1, 2, 767, 768, 769, 16_384].into_iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (input, next) = rest.split_at(len.min(rest.len()));
+            rest = next;
+            for chunk in carry.push(input).chunks(768) {
+                let record = STANDARD.encode(chunk);
+                assert!(record.len() <= 1024 && !record.contains('='));
+                encoded.push_str(&record);
+            }
+        }
+        encoded.push_str(&STANDARD.encode(&*carry.tail));
+        assert_eq!(STANDARD.decode(encoded).unwrap(), data);
+        assert_eq!(COMMAND_RUNNER.matches("base64 -d").count(), 2);
+        assert!(COMMAND_RUNNER.contains("stdin_records <&3 | base64 -d"));
+    }
+
+    #[test]
     fn one_shot_filters_split_status_markers_without_dropping_stdout() {
         let mut output = CommandOutput::new("nonce");
         assert_eq!(
@@ -1836,7 +2001,7 @@ mod tests {
     async fn an_interrupted_download_poll_keeps_the_same_disk_job() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"contents";
-        let source = Staged::create(dir.path()).unwrap();
+        let source = Staged::from(SpoolFile::create_in(dir.path()).unwrap());
         source.append(Zeroizing::new(bytes.to_vec())).await.unwrap();
 
         let (locked, lock_acquired) = tokio::sync::oneshot::channel();
@@ -1859,6 +2024,7 @@ mod tests {
             },
             sent: 0,
             read: None,
+            ready: VecDeque::new(),
         });
         let mut ids = Vec::new();
         for _ in 0..2 {

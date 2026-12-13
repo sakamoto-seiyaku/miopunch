@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -28,7 +29,9 @@ from cargo_cache import (
 )
 
 import frozen_build
-from pin_artifact import create_artifact_directory, pin_artifact
+from pin_artifact import (
+    DEFAULT_KEEP_RUNS, create_artifact_directory, directory_is_active, pin_artifact, prune_runs,
+)
 
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
@@ -40,6 +43,7 @@ PROBE_DEMO_FEATURES = ("rtc-probe", "probe-demo")
 NSH = Path("platform/nsh-onboarding")
 UI_STEM = "miocube_ui"
 WEB_ASSETS = ("index.html", "manifest.webmanifest", "miocube_web_host.js")
+RECOVERY_WORKER = "miocube_recovery_worker.js"
 MIME = {".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html",
         ".webmanifest": "application/manifest+json", ".json": "application/json", ".ts": "text/plain"}
 
@@ -379,9 +383,18 @@ def build_incremental(args):
             return report["exit"]
 
 
+def web_assets():
+    # A module worker resolves its SDK import relative to the host, not
+    # inside pkg/. A host referencing a missing worker must fail packaging.
+    web = ROOT / NSH / "web"
+    if (web / RECOVERY_WORKER).is_file() or RECOVERY_WORKER in (web / "miocube_web_host.js").read_text():
+        return (*WEB_ASSETS, RECOVERY_WORKER)
+    return WEB_ASSETS
+
+
 def web_inputs():
     names = input_paths() | {(NSH / name).as_posix() for name in ("Cargo.toml", "Cargo.lock")}
-    names.update((NSH / "web" / name).as_posix() for name in WEB_ASSETS)
+    names.update((NSH / "web" / name).as_posix() for name in web_assets())
     names.update(path.relative_to(ROOT).as_posix() for path in (ROOT / NSH / "src").rglob("*")
                  if path.is_file())
     return names
@@ -426,7 +439,7 @@ def assemble_web_app(site, ui, player, sdk, stamp, profile):
         else:
             shutil.copyfile(ui / name, destination)
     shutil.copyfile(player, site / "nsh.js")
-    for name in WEB_ASSETS:
+    for name in web_assets():
         shutil.copyfile(ROOT / NSH / "web" / name, site / name)
     for name in stamp["artifacts"]:
         destination = site / "pkg" / name
@@ -445,6 +458,33 @@ def assemble_web_app(site, ui, player, sdk, stamp, profile):
                "artifacts": artifacts, "mime": types, "version": manifest_digest(artifacts)}
     (site / "release.json").write_text(json.dumps(release, indent=2) + "\n")
     return release
+
+
+def pin_web_app(site, release, active):
+    store = ROOT / ".artifacts"
+    runs = store / "runs"
+    bundle = runs / f"web-app-{time.time_ns()}-{os.getpid()}"
+    create_artifact_directory(bundle, active, store=store)
+    try:
+        # Publish only complete releases. Per-file global GC would evict other platforms.
+        staged = bundle / ".staged"
+        for name in (*release["artifacts"], "release.json"):
+            pin_artifact(site / name, staged / name, store=store, keep_runs=None)
+        verify_manifest(file_manifest(staged), release["artifacts"] | {"release.json": sha(site / "release.json")})
+        staged.rename(bundle / "web-app")
+    except (OSError, RuntimeError, ValueError):
+        shutil.rmtree(bundle)
+        raise
+    with (store / ".pin.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        older = sorted((run for run in runs.glob("web-app-*")
+                        if re.fullmatch(r"web-app-\d+-\d+", run.name) and run != bundle
+                        and run.is_dir() and not run.is_symlink() and not directory_is_active(run)),
+                       key=lambda run: int(run.name.split("-")[2]), reverse=True)
+        for run in older[DEFAULT_KEEP_RUNS - 1:]:
+            shutil.rmtree(run)
+    prune_runs(store=store, keep_runs=-1)
+    return bundle / "web-app"
 
 
 def build_web_app(args):
@@ -504,7 +544,9 @@ def build_web_app(args):
                 release = assemble_web_app(staged, generated, players.pop(), sdk, stamp, profile)
                 frozen_build.validate_inputs(ROOT, expected, web_inputs())
                 staged.replace(output / "web-app")
-                report.update(exit=0, webApp=str(output / "web-app"), version=release["version"])
+                pinned = pin_web_app(output / "web-app", release, active)
+                report.update(exit=0, webApp=str(pinned), receiptWebApp=str(output / "web-app"),
+                              version=release["version"])
         except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, ValueError) as error:
             report["reason"] = str(error)
         finally:

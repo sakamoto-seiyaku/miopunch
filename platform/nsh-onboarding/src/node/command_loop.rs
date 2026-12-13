@@ -4,7 +4,30 @@
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct NodeEpoch(u64);
+pub(crate) struct NodeEpoch(u64);
+
+impl NodeEpoch {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    pub(crate) fn share_owner(self) -> [u8; 16] {
+        // The receiver is a singleton. Its incarnation must not repeat on
+        // process restart, even when the new node has the same epoch.
+        static OWNER: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+        let mut id = *OWNER.get_or_init(|| {
+            windows::core::GUID::new()
+                .expect("Windows share owner GUID")
+                .to_u128()
+                .to_le_bytes()
+        });
+        for (byte, epoch) in id.iter_mut().zip(self.0.to_le_bytes()) {
+            *byte ^= epoch;
+        }
+        id
+    }
+
+    pub(super) fn advance(&mut self) {
+        self.0 += 1;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ticket {
@@ -25,6 +48,7 @@ pub(super) enum Class<K> {
 pub(super) trait Command {
     type Key: Eq;
     fn class(&self) -> Class<Self::Key>;
+    fn reject(self);
 }
 
 pub(super) enum Dispatch<A> {
@@ -79,6 +103,7 @@ impl<A: Command> CommandLoop<A> {
 
     pub(super) fn submit(&mut self, epoch: NodeEpoch, action: A) -> bool {
         if !self.accepting || epoch != self.epoch {
+            action.reject();
             return false;
         }
         let class = action.class();
@@ -132,9 +157,11 @@ impl<A: Command> CommandLoop<A> {
     // Forget queued intents and outstanding notifications, not the remote
     // effects of requests already delivered. Never replay them on a new node.
     pub(super) fn advance_epoch(&mut self) {
-        self.epoch.0 += 1;
+        self.epoch.advance();
         self.running.clear();
-        self.queue.clear();
+        for (_, action) in self.queue.drain(..) {
+            action.reject();
+        }
     }
 
     pub(super) fn request_shutdown(&mut self) {
@@ -162,6 +189,7 @@ mod tests {
 
     impl Command for Intent {
         type Key = u8;
+        fn reject(self) {}
 
         fn class(&self) -> Class<u8> {
             match self {

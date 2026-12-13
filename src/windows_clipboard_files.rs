@@ -163,7 +163,7 @@ impl ClipboardFileData {
                     hresult = error.code().0 as u32
                 );
             })?;
-            return Ok(cached);
+            return self.entry.apply_retained(|| Ok(cached)).map_err(failed);
         }
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         let (reply, result) = oneshot::channel();
@@ -679,6 +679,7 @@ impl ClipboardFileStream {
                 let limit = (count - total).min(scratch.len() as u32) as usize;
                 let transfer = transfer.as_mut().expect("transfer started");
                 transfer.access.check().map_err(io::Error::other)?;
+                reader.retain_skipped_prefix(temporary_backing);
                 let length = reader.read(
                     &mut scratch[..limit],
                     transfer,
