@@ -82,25 +82,22 @@ async fn control_mailbox_visibility_preserves_pending_cursor_shape_and_clear() {
         hotspot_y: 0,
         data: vec![1, 2, 3, 4],
     };
-    mailbox.push_control(HostControl::cursor(CursorUpdate::new(
-        true,
-        Some(shape.clone()),
-    )));
-    mailbox.push_control(HostControl::cursor(CursorUpdate::new(false, None)));
+    mailbox.push_control(wire::cursor(CursorUpdate::new(true, Some(shape.clone()))));
+    mailbox.push_control(wire::cursor(CursorUpdate::new(false, None)));
     assert_eq!(
         mailbox.recv().await.unwrap().unwrap(),
-        HostControl::cursor(CursorUpdate::new(false, Some(shape)))
+        wire::cursor(CursorUpdate::new(false, Some(shape)))
     );
 
-    mailbox.push_control(HostControl::cursor(CursorUpdate {
+    mailbox.push_control(wire::cursor(CursorUpdate {
         visible: false,
         shape: None,
         clear_shape: true,
     }));
-    mailbox.push_control(HostControl::cursor(CursorUpdate::new(true, None)));
+    mailbox.push_control(wire::cursor(CursorUpdate::new(true, None)));
     assert_eq!(
         mailbox.recv().await.unwrap().unwrap(),
-        HostControl::cursor(CursorUpdate {
+        wire::cursor(CursorUpdate {
             visible: true,
             shape: None,
             clear_shape: true
@@ -173,112 +170,64 @@ fn desktop_stream_motion_fence_rejects_unready_wrong_session_and_stale_sequences
         .as_bytes();
     let (motion_tx, mut motion_rx) = mpsc::channel(8);
     let fence = MotionFence::new(peer, 42, motion_tx);
-    // Input is fenced before first frame + Presented.
-    assert!(!fence.is_input_ready());
+    let stamp = InputStamp::new(42, 1, 1);
+    let point = InputPacket {
+        stamp,
+        seq: 1,
+        barrier: 0,
+        event: ViewerEvent::Pointer { x: 100, y: 200 },
+    };
+    assert!(!fence.on_datagram(peer, point.clone()));
+    assert_eq!(fence.mark_presented(1, 10), None);
+    fence.mark_sent(1, 10);
+    assert_eq!(fence.mark_presented(2, 10), None);
+    assert_eq!(fence.mark_presented(1, 11), None);
+    assert_eq!(fence.mark_presented(1, 10), Some(stamp));
+    assert!(!fence.on_datagram(other_peer, point.clone()));
     assert!(!fence.on_datagram(
         peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 1,
-            x: 100,
-            y: 200,
-        },
+        InputPacket {
+            stamp: InputStamp::new(43, 1, 1),
+            ..point.clone()
+        }
     ));
-
-    fence.mark_first_frame_sent(1);
-    assert!(!fence.is_input_ready());
-    // Wrong epoch Presented is ignored.
-    assert!(!fence.mark_presented(2));
-    assert!(!fence.is_input_ready());
-    // Matching epoch opens the fence.
-    assert!(fence.mark_presented(1));
-    assert!(fence.is_input_ready());
-
-    // Wrong peer or wrong session_id is dropped.
-    assert!(!fence.on_datagram(
-        other_peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 1,
-            x: 100,
-            y: 200,
-        },
-    ));
-    assert!(!fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 99,
-            motion_seq: 1,
-            x: 100,
-            y: 200,
-        },
-    ));
-    // Valid monotonic sequence accepted; duplicate/older dropped.
-    assert!(fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 5,
-            x: 100,
-            y: 200,
-        },
-    ));
-    assert_eq!(motion_rx.try_recv().ok(), Some((100, 200)));
-    assert!(!fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 5,
-            x: 101,
-            y: 201,
-        },
-    ));
-    assert!(!fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 3,
-            x: 102,
-            y: 202,
-        },
-    ));
-    assert!(fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 6,
-            x: 103,
-            y: 203,
-        },
-    ));
-    assert_eq!(motion_rx.try_recv().ok(), Some((103, 203)));
-
-    // Media reset immediately re-fences input until epoch 2 first frame + Presented.
+    assert!(fence.on_datagram(peer, point.clone()));
+    let received = motion_rx.try_recv().unwrap();
+    assert_eq!(received, point);
+    assert!(
+        fence
+            .accept(&received, InputCapabilities::WINDOWS, false)
+            .unwrap()
+    );
+    assert!(!fence.on_datagram(peer, point.clone()));
+    let queued = InputPacket {
+        seq: 2,
+        ..point.clone()
+    };
+    assert!(fence.on_datagram(peer, queued.clone()));
     fence.begin_reset(2);
-    assert!(!fence.is_input_ready());
-    assert!(!fence.on_datagram(
-        peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 7,
-            x: 104,
-            y: 204,
-        },
-    ));
-    assert!(!fence.mark_presented(1));
-    fence.mark_first_frame_sent(2);
-    assert!(fence.mark_presented(2));
-    assert!(fence.is_input_ready());
+    assert!(fence.grant().is_none());
+    assert_eq!(fence.mark_presented(1, 10), None);
+    fence.mark_sent(2, 12);
+    let next = InputStamp::new(42, 2, 2);
+    assert_eq!(fence.mark_presented(2, 12), Some(next));
+    assert!(
+        !fence
+            .accept(
+                &motion_rx.try_recv().unwrap(),
+                InputCapabilities::WINDOWS,
+                false
+            )
+            .unwrap()
+    );
+    assert!(!fence.on_datagram(peer, queued));
     assert!(fence.on_datagram(
         peer,
-        PointerDatagram {
-            session_id: 42,
-            motion_seq: 8,
-            x: 105,
-            y: 205,
-        },
+        InputPacket {
+            stamp: next,
+            ..point
+        }
     ));
-    assert_eq!(motion_rx.try_recv().ok(), Some((105, 205)));
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -304,9 +253,10 @@ impl Drop for Release {
 impl DesktopStreamHost for TestHost {
     fn serve(
         &self,
-        codec: Codec,
-        session: HostSession,
+        mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
+        let codec = session.initial_settings().codec;
         Box::pin(async move {
             let _release = Release(self.events.clone());
             self.events.send(Observed::Started(codec)).unwrap();
@@ -488,10 +438,10 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             })
             .await
             .unwrap();
-        controls.send(key).await.unwrap();
+        controls.send(key.clone()).await.unwrap();
         assert_eq!(
             observation(&mut events).await,
-            Observed::Input(key),
+            Observed::Input(key.clone()),
             "early input must not be replayed"
         );
         // Pointer motion via b"DS" datagram (or fallback) arrives after Presented.
@@ -513,6 +463,10 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
         if simulate_outage {
             interrupt.notify_one();
             assert!(video.next().await.is_err(), "interrupted epoch must retire");
+            assert_eq!(
+                observation(&mut events).await,
+                Observed::Input(ViewerEvent::ReleaseInput)
+            );
             assert_eq!(observation(&mut events).await, Observed::Released);
             slot.restart();
             assert_eq!(slot.image(slot.generation).as_deref().copied(), previous);
@@ -522,6 +476,10 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
             host.set_desktop_stream_member_allowed(viewer_key, false)
                 .await
                 .unwrap();
+            assert_eq!(
+                observation(&mut events).await,
+                Observed::Input(ViewerEvent::ReleaseInput)
+            );
             assert_eq!(observation(&mut events).await, Observed::Released);
             assert_eq!(
                 stream_issue_from_io(&video.next().await.unwrap_err()),
@@ -614,13 +572,17 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
         usage: 4,
         down: true,
     };
-    input.send(held_key).await.unwrap();
+    input.send(held_key.clone()).await.unwrap();
     assert_eq!(observation(&mut events).await, Observed::Input(held_key));
 
     // Turning master toggle OFF immediately disconnects active viewer, releases held input, AND preserves allowlist.
     host.set_desktop_stream_host_enabled(false, None)
         .await
         .unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(ViewerEvent::ReleaseInput)
+    );
     assert_eq!(observation(&mut events).await, Observed::Released);
     assert_eq!(
         stream_issue_from_io(&video.next().await.unwrap_err()),
@@ -701,9 +663,10 @@ struct ResettableTestHost {
 impl DesktopStreamHost for ResettableTestHost {
     fn serve(
         &self,
-        codec: Codec,
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
+        let codec = session.initial_settings().codec;
         let frames = self.frames_rx.lock().unwrap().take().unwrap();
         let keyframe_tx = self.keyframe_out.lock().unwrap().take();
         let budget = self.backlog_budget;
@@ -816,8 +779,11 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         usage: 4,
         down: true,
     };
-    controls.send(key1).await.unwrap();
-    assert_eq!(observation(&mut events).await, Observed::Input(key1));
+    controls.send(key1.clone()).await.unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Input(key1.clone())
+    );
 
     // Scenario A: Viewer requests a keyframe -> host resets media stream to epoch 2,
     // raises keyframe_flag, drops stale non-IDR frames, and opens a fresh media stream
@@ -852,14 +818,14 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         "media reset must immediately release held controls on the host"
     );
 
-    // Late key-UP sent while epoch 2 is fenced must STILL pass through,
-    // while new key-DOWN (usage 9) is dropped and never replayed.
+    // Once the owner has released, neither stale ups nor new presses cross the fence.
     let key1_up = ViewerEvent::Key {
         usage: 4,
         down: false,
     };
-    controls.send(key1_up).await.unwrap();
-    assert_eq!(observation(&mut events).await, Observed::Input(key1_up));
+    controls.send(key1_up.clone()).await.unwrap();
+    assert!(controls.input_stamp().is_none());
+    assert!(events.try_recv().is_err());
     controls
         .send(ViewerEvent::Key {
             usage: 9,
@@ -917,7 +883,7 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         usage: 6,
         down: true,
     };
-    controls.send(key2).await.unwrap();
+    controls.send(key2.clone()).await.unwrap();
     assert_eq!(
         observation(&mut events).await,
         Observed::Input(key2),
@@ -994,9 +960,10 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         })
         .await
         .unwrap();
-    controls.send(key1).await.unwrap();
-    controls.send(key1_up).await.unwrap();
-    assert_eq!(observation(&mut events).await, Observed::Input(key1_up));
+    controls.send(key1.clone()).await.unwrap();
+    controls.send(key1_up.clone()).await.unwrap();
+    assert!(controls.input_stamp().is_none());
+    assert!(events.try_recv().is_err());
     controls
         .send(ViewerEvent::Presented {
             media_epoch: 3,
@@ -1008,7 +975,7 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         button: MouseButton::Left,
         down: true,
     };
-    controls.send(held_button).await.unwrap();
+    controls.send(held_button.clone()).await.unwrap();
     assert_eq!(observation(&mut events).await, Observed::Input(held_button));
 
     // Scenario C: Genuine time-based backlog write-stall (consecutive sequence numbers,
@@ -1120,9 +1087,9 @@ struct MediaFirstHost {
 impl DesktopStreamHost for MediaFirstHost {
     fn serve(
         &self,
-        codec: Codec,
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let codec = session.initial_settings().codec;
         let frames = self.frames.lock().unwrap().take().unwrap();
         let (forward, rx) = mpsc::channel(8);
         let held = std::mem::replace(&mut session.control_out_rx, rx);
@@ -1208,17 +1175,12 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         .await
         .unwrap();
     // The control writer cannot send the reset until we forward it below.
-    assert_eq!(
-        view.next_event().await.unwrap(),
-        ViewerMediaEvent::EpochReset {
-            media_epoch: 2,
-            reason: Some(MediaResetReason::SettingsChanged),
-            codec: Codec::Hevc,
-            encoder_name: None,
-            width: 1280,
-            height: 720,
-        }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), view.next_event())
+            .await
+            .is_err()
     );
+    assert_eq!(view.media_epoch(), 1);
     let reset = tokio::time::timeout(VIDEO_IDLE, async {
         loop {
             let msg = held.recv().await.unwrap();
@@ -1238,13 +1200,22 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
         }
     ));
     forward.send(reset).await.unwrap();
+    assert_eq!(
+        view.next_event().await.unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 2,
+            reason: Some(MediaResetReason::SettingsChanged),
+            codec: Codec::Hevc,
+            encoder_name: Some("custom-hevc".into()),
+            width: 1280,
+            height: 720,
+        }
+    );
+
     // A cursor record on the same ordered control stream witnesses delivery
     // of the late reset. Neither it nor the IDR may be preceded by a second reset.
     let cursor = CursorUpdate::new(false, None);
-    forward
-        .send(HostControl::cursor(cursor.clone()))
-        .await
-        .unwrap();
+    forward.send(wire::cursor(cursor.clone())).await.unwrap();
     let mut events = [
         view.next_event().await.unwrap(),
         view.next_event().await.unwrap(),
@@ -1265,8 +1236,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
 
     assert_eq!(view.encoder_name(), Some("custom-hevc"));
 
-    // A media-only replacement starts directly with its IDR, without a reason
-    // tag or any control record. Reading the tag must not eat its length prefix.
+    // A replacement may omit its binary reason tag but still needs reliable metadata.
     let header = MediaHeader {
         session_id: view.session_id(),
         media_epoch: 3,
@@ -1288,11 +1258,29 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
     wire::write_media_frame(&mut bare.writer, &first)
         .await
         .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), view.next_event())
+            .await
+            .is_err()
+    );
+    forward
+        .send(HostControl::MediaReset {
+            media_epoch: 3,
+            geometry_generation: 3,
+            rotation: Rotation::R90,
+            reason: MediaResetReason::SettingsChanged,
+            codec: Codec::Hevc,
+            encoder_name: None,
+            width: 1280,
+            height: 720,
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         view.next_event().await.unwrap(),
         ViewerMediaEvent::EpochReset {
             media_epoch: 3,
-            reason: None,
+            reason: Some(MediaResetReason::SettingsChanged),
             ..
         }
     ));
@@ -1303,6 +1291,7 @@ async fn replacement_video_before_settings_control_delivers_one_reset_and_the_en
             frame: first
         }
     );
+    assert_eq!(view.parts().0.rotation(), Rotation::R90);
     drop(bare);
 
     drop(view);
@@ -1395,6 +1384,8 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
     assert_eq!(
         rx.try_recv().unwrap(),
         HostControl::MediaReset {
+            geometry_generation: 3,
+            rotation: Rotation::R0,
             media_epoch: 3,
             reason: MediaResetReason::SettingsChanged,
             codec: Codec::Hevc,
@@ -1405,7 +1396,7 @@ async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enq
     );
     assert_eq!(video.first_frame_deadline, None);
     assert!(!keyframe_requested.load(Ordering::Acquire));
-    assert!(!fence.mark_presented(3));
+    assert!(fence.mark_presented(3, 10).is_none());
 
     rx.close();
     assert!(!video.advance(settings(&frame, &callbacks)).await.unwrap());
@@ -1427,9 +1418,9 @@ impl Drop for NotifyDrop {
 impl DesktopStreamHost for NamedEncoderHost {
     fn serve(
         &self,
-        codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let codec = session.initial_settings().codec;
         let implementation = *self.implementation.lock().unwrap();
         let released = self.released.clone();
         Box::pin(async move {
@@ -1534,9 +1525,9 @@ struct ControlDecoupledTestHost {
 impl DesktopStreamHost for ControlDecoupledTestHost {
     fn serve(
         &self,
-        codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let codec = session.initial_settings().codec;
         let frames = self.frames_rx.lock().unwrap().take().unwrap();
         let controls = self.controls_rx.lock().unwrap().take().unwrap();
         let started = self.started.lock().unwrap().take();

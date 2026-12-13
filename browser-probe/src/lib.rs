@@ -13,8 +13,6 @@ use miocube_core::business_channel;
 #[cfg(target_arch = "wasm32")]
 use miocube_core::connection_budget;
 #[cfg(target_arch = "wasm32")]
-use miocube_core::maintenance_policy;
-#[cfg(target_arch = "wasm32")]
 pub use miocube_core::connection_coordinator;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::control_protocol;
@@ -25,6 +23,8 @@ pub use miocube_core::custody_protocol;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::data_stream;
 #[cfg(target_arch = "wasm32")]
+pub use miocube_core::desktop_stream_wire;
+#[cfg(target_arch = "wasm32")]
 pub use miocube_core::device_operation;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::device_protocol;
@@ -33,31 +33,33 @@ pub use miocube_core::file_transfer;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::forwarding;
 #[cfg(target_arch = "wasm32")]
-pub use miocube_core::web;
-#[cfg(target_arch = "wasm32")]
-pub use miocube_core::terminal;
+use miocube_core::maintenance_policy;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::node_backup;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::node_control_backup;
 #[cfg(target_arch = "wasm32")]
+pub use miocube_core::terminal;
+#[cfg(target_arch = "wasm32")]
+pub use miocube_core::web;
+#[cfg(target_arch = "wasm32")]
 mod rtc_capability;
-#[cfg(target_arch = "wasm32")]
-pub use miocube_core::service_policy;
-#[cfg(target_arch = "wasm32")]
-pub use miocube_core::service_protocol;
-#[cfg(target_arch = "wasm32")]
-use miocube_core::admission_request_wire;
-#[cfg(target_arch = "wasm32")]
-use miocube_core::admission_history_wire;
-#[cfg(target_arch = "wasm32")]
-use miocube_core::device_name;
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
 use iroh_base::{PublicKey, RelayUrl, SecretKey};
+#[cfg(target_arch = "wasm32")]
+use miocube_core::admission_history_wire;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::admission_request_wire;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::device_name;
+#[cfg(target_arch = "wasm32")]
+pub use miocube_core::service_policy;
+#[cfg(target_arch = "wasm32")]
+pub use miocube_core::service_protocol;
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]
 use p2panda_core::SigningKey;
@@ -65,11 +67,11 @@ use p2panda_core::SigningKey;
 use wasm_bindgen::prelude::*;
 
 // Use the native verifier and admission proof unchanged on the browser platform.
-#[cfg(target_arch = "wasm32")]
-use miocube_core::admission_rotation_wire;
 #[allow(dead_code)] // The browser uses the client qualification from this shared module.
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::admission_proof;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::admission_rotation_wire;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::client_invitation;
 #[cfg(target_arch = "wasm32")]
@@ -88,13 +90,13 @@ use miocube_core::migration_progress;
 #[cfg(target_arch = "wasm32")]
 mod member_data;
 #[cfg(target_arch = "wasm32")]
-use miocube_core::member_data_wire;
-#[cfg(target_arch = "wasm32")]
 use miocube_core::endpoint_crypto;
 #[cfg(target_arch = "wasm32")]
-use miocube_core::shared_member_relay;
+use miocube_core::member_data_wire;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::member_path_protocol;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::shared_member_relay;
 #[cfg(target_arch = "wasm32")]
 mod network;
 #[cfg(target_arch = "wasm32")]
@@ -159,10 +161,12 @@ impl BrowserNode {
         }
         let allowed_relay = relay_url.clone();
         let endpoint = endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
-            .relay_resource_policy(iroh::endpoint::RelayResourcePolicy::new(move |url, usage| {
-                matches!(usage, iroh::endpoint::RelayResourceUse::DataRelay)
-                    && config_contract::same_origin(url.as_str(), allowed_relay.as_str())
-            }))
+            .relay_resource_policy(iroh::endpoint::RelayResourcePolicy::new(
+                move |url, usage| {
+                    matches!(usage, iroh::endpoint::RelayResourceUse::DataRelay)
+                        && config_contract::same_origin(url.as_str(), allowed_relay.as_str())
+                },
+            ))
             .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .secret_key(key)
             .relay_mode(RelayMode::custom([relay_url.clone()]))
@@ -205,9 +209,9 @@ use miocube_core::management_record;
 use miocube_core::replica_snapshot;
 
 #[cfg(target_arch = "wasm32")]
-use miocube_core::admission_request_id;
-#[cfg(target_arch = "wasm32")]
 pub use miocube_core::admission_progress;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::admission_request_id;
 
 #[cfg(target_arch = "wasm32")]
 use miocube_core::management_action;
@@ -241,8 +245,8 @@ mod saved_services;
 use miocube_core::pending_management;
 
 #[cfg(target_arch = "wasm32")]
-use miocube_core::member_service;
-#[cfg(target_arch = "wasm32")]
 use miocube_core::channel_stream;
 #[cfg(target_arch = "wasm32")]
 use miocube_core::member_message;
+#[cfg(target_arch = "wasm32")]
+use miocube_core::member_service;

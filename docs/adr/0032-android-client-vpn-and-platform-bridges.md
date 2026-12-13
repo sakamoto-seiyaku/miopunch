@@ -1,4 +1,4 @@
-# 0032 · Android 原生宿主持有节点，VPN 仅作成员和子网消费端
+# 0032 · Android 原生宿主持有节点，单 VPN 支持成员、4via6 与 Wi-Fi 子网提供
 
 2026-12-11。延续 [ADR 0022](0022-native-shell-ux.md)：工作台使用 NSH 原生后端，Android 服务、Activity 和系统桥接只用 Kotlin，不引入 WebView、Electron 或 Java 宿主代码。
 
@@ -10,7 +10,7 @@
 
 ## 只把明确接受的流量送入 VPN
 
-Android 使用确定性 IPv4 `/32`、IPv6 `/128` VIP 参与 L1，按需安装对端主机路由。L3 只消费已批准且本机接受的 4via6 站点 `/96`。私有 JNI 保留结构化路由意图；Rust 与 Kotlin 分别校验 L1 单播主机路由及 L3 的规范 `/96`（活动地址池 ULA `/48`、`0x4601`、非零 `site_id`），拒绝普通 IPv6 `/96` 和用途、地址族、前缀不符的组合。与 [ADR 0029](0029-virtual-network-l1-tun-and-l3-subnet-routing.md) 的 Windows 相同，Android 无法保证物理前缀优先（`guarantees_physical_precedence = false`）；即使当前无重叠，也不安装裸 IPv4 子网路由。不发布 LAN、不执行 SNAT，不安装 `0.0.0.0/0` 或 `::/0`。
+Android 使用确定性 IPv4 `/32`、IPv6 `/128` VIP 参与 L1，按需安装对端主机路由。L3 消费端只接受已批准且本机接受的 4via6 站点 `/96`。私有 JNI 保留结构化路由意图；Rust 与 Kotlin 分别校验 L1 单播主机路由及 L3 的规范 `/96`（活动地址池 ULA `/48`、`0x4601`、非零 `site_id`），拒绝普通 IPv6 `/96` 和用途、地址族、前缀不符的组合。与 [ADR 0029](0029-virtual-network-l1-tun-and-l3-subnet-routing.md) 的 Windows 相同，Android 无法保证物理前缀优先（`guarantees_physical_precedence = false`）；即使当前无重叠，也不安装裸 IPv4 子网路由。本机发布的 LAN 不写入 VPN，也不安装 `0.0.0.0/0` 或 `::/0`。
 
 Guest 在成员会话能力协商、策略校验和数据面入口三层均被拒绝。Android 在调用 `VpnService.prepare()` 前就拒绝 Guest，服务入口也复核成员资格；Guest 不会看到 VPN 授权对话框。每次建立接口前必须调用 `VpnService.Builder.addDisallowedApplication(packageName)`，让内核把 MioCube 自身流量排除在 VPN 之外；无法排除就不建立。外层 `netwatch`／`iroh` 同时从地址发现和候选拨号中排除自身 TUN 和整个活动地址池。
 
@@ -26,7 +26,17 @@ VIP 或路由变化时以新租约应用整份配置并唤醒 TUN 读写，不�
 - **系统撤权**：`onRevoke()` 立即关闭当前租约的数据面，保留启用偏好并报告 `Revoked`，等待用户重新授权。
 - **随宿主停止**：结束当前租约，不更改启用偏好，也不把停止标成撤权。
 
-`ConnectivityManager` 向 Android `netwatch` 发布网络和链路快照或使其失效，区分有效的空网络与快照不可用。当前活跃节点据此刷新虚拟组网的重叠判断，并异步触发 iroh `Endpoint::network_change()` 与 TCP 载体刷新；不持虚拟组网锁，不在 Kotlin 主线程等待。物理前缀只用于重叠检查，不作为 Android 可提供的子网。
+`ConnectivityManager` 向 Android `netwatch` 发布网络和链路快照或使其失效，区分有效的空网络与快照不可用。当前活跃节点据此刷新虚拟组网的重叠判断，并异步触发 iroh `Endpoint::network_change()` 与 TCP 载体刷新；不持虚拟组网锁，不在 Kotlin 主线程等待。完整物理前缀用于重叠检查，包含经网关路由，不能据此推断可发布网段。
+
+## 普通 UID 通过单个 VPN 提供直连 Wi-Fi 子网
+
+按接口名汇总链路前单独记录物理候选。只收 Wi-Fi、`NOT_VPN` 且不含 VPN transport 的网络，要求正 ifindex、真实 IPv4 `LinkAddress` 和同接口、无网关、非默认的直连路由。按地址和前缀长度求网段，只允许 RFC 1918 私网；不要求它是默认网络或通过互联网验证。等优先级的不同网络不能靠接口名或 SSID 猜选。
+
+`HostService` 可以合并普通链路刷新，不能合并掉物理身份的断点。进程级 Wi-Fi 回调在 `onAvailable` 和 `onLost` 单调推进代次；丢失先使该绑定失效，再读新清单。每个候选携带精确的 `networkHandle` 和 `network_generation`。即使接口名、索引、CIDR、源 IP 和复用的 handle 全相同，旧授权也不跨代：撤销就绪和收发句柄、取消 SNAT 流与待发回包。签名 offer 可保留，物理确认只在本进程有效；新网络或进程重启后必须由本机重新确认。相同网络和绑定的 DHCP 续租不撤流。
+
+提供端须有本机 IPv4 VIP 和活动 VPN 租约。Rust 在连接前同步借出新 socket；Kotlin 用 [ParcelFileDescriptor.fromFd](https://developer.android.com/reference/android/os/ParcelFileDescriptor#fromFd(int)) 复制，依次调用匹配网络的 [Network.bindSocket](https://developer.android.com/reference/android/net/Network#bindSocket(java.io.FileDescriptor))、当前 [VpnService.protect](https://developer.android.com/reference/android/net/VpnService#protect(int))，关闭副本并复核两种代次。Rust 复核后绑定源 IPv4，再连接或发送；原 fd 不转移，裸 fd 不跨异步边界，不按进程选网。VPN 的 `lease_generation`（即 `vpn_lease_generation`）约束保护权限，物理代次约束网络身份，`session_generation` 约束成员流与回包，三者互不替代。
+
+单个 offer 无法协商协议子集，因此独立探测 TCP、UDP 和 ICMP Echo 的实际建套接字与绑定能力。Echo 使用 `AF_INET/SOCK_DGRAM/IPPROTO_ICMP`，校验来源、类型、线上 ID、序号、载荷和校验和后恢复成员 ID。系统拒绝局域网访问、VPN 未就绪和 Wi-Fi 不可用要区分报告，不解释为成员 ACL 拒绝。禁止降级到 RAW、默认网络或第二个 VPN；前台服务不承诺熄屏持续可达。
 
 ## 剪贴板与文件
 

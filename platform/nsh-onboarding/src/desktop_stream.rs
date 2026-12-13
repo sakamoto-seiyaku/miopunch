@@ -445,6 +445,8 @@ fn format_viewer_audio_line(playback: &ViewerStatus, debug: bool) -> Option<Stri
     }
     let mut parts = Vec::new();
     match playback.audio_state {
+        AudioHostState::AndroidPlaybackCapture => parts.push("音频：Android 播放捕获".to_owned()),
+        AudioHostState::LinuxPipeWire => parts.push("音频：PipeWire".to_owned()),
         AudioHostState::ProcessLoopback => {
             parts.push(if playback.host_muted {
                 "音频：系统采音（主机已静音）".to_owned()

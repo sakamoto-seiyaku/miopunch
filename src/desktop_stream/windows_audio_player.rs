@@ -84,7 +84,7 @@ impl ViewerAudioSource {
 
 const OUTPUT_FIFO_MAX_SAMPLES: usize = 4 * AUDIO_FRAME_INTERLEAVED_SAMPLES;
 const WASAPI_WAIT_TIMEOUT: Duration = Duration::from_millis(10);
-const MUTED_IDLE_WAIT: Duration = Duration::from_millis(20);
+const MUTED_IDLE_WAIT: Duration = Duration::from_millis(super::audio_engine::AUDIO_FRAME_MS as u64);
 const RETRY_OPEN_INTERVAL: Duration = Duration::from_secs(2);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const RENDER_STALL_TIMEOUT: Duration = Duration::from_millis(1500);

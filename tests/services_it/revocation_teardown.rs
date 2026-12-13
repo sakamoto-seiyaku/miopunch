@@ -1,6 +1,5 @@
 //! Live transport revocation checks. Each fixture owns its relay and clients.
 use crate::common::{grant_member_forward, grant_member_service, spawn_local_relay_config};
-use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
 use miocube_native::{
     clipboard::{ClipboardError, Format},
     desktop_stream::{
@@ -22,6 +21,7 @@ use miocube_native::{
         user_bridge::{UserBridgeHub, UserControlClient},
     },
 };
+use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
 use std::{
     future::Future,
     io,
@@ -1193,7 +1193,6 @@ fn frame(sequence: u64) -> io::Result<HostStreamItem> {
 impl DesktopStreamHost for VideoFeed {
     fn serve(
         &self,
-        _codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {

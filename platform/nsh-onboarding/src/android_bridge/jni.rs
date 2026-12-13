@@ -130,6 +130,10 @@ pub(crate) fn back_availability_changed(view_id: i32, can_consume_back: bool) {
     }
 }
 
+// Keep the viewer reservation across Activity pauses, not just while focused.
+#[cfg(feature = "host-runtime")]
+static VIEWER_HANDLE: AtomicI64 = AtomicI64::new(0);
+
 pub(crate) fn open_stream_viewer(
     session_handle: i64,
     peer_label: &str,
@@ -137,6 +141,13 @@ pub(crate) fn open_stream_viewer(
     width: i32,
     height: i32,
 ) -> Result<(), String> {
+    #[cfg(feature = "host-runtime")]
+    {
+        VIEWER_HANDLE.store(session_handle, Ordering::Release);
+        if crate::android_stream_host::busy() {
+            return Err("请先结束本机屏幕共享。".into());
+        }
+    }
     let opened = with_bridge(|env, class| {
         let label = env.new_string(peer_label)?;
         env.call_static_method(
@@ -358,6 +369,8 @@ fn close_vpn(generation: u64) -> Result<(), String> {
 #[cfg(feature = "host-runtime")]
 #[derive(Clone, Debug)]
 struct VpnInventory {
+    wifi_epoch: u64,
+    physical_subnets: Vec<miocube_native::virtual_network::tun::ExitCandidate>,
     pub physical_prefixes: Vec<(std::net::IpAddr, u8)>,
     pub overlay_prefixes: Vec<(String, std::net::IpAddr, u8)>,
     pub local_ips: Vec<std::net::IpAddr>,
@@ -412,6 +425,58 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
                 .parse()
                 .map_err(|_| "Invalid local address")?,
         );
+    }
+    // Never reconstruct a Network from links aggregated by interface name.
+    let wifi_epoch = value["wifi_epoch"].as_u64().ok_or("Missing Wi-Fi epoch")?;
+    let mut physical_subnets = Vec::new();
+    for item in items("wifi_subnets")? {
+        use miocube_native::virtual_network::tun::{
+            AndroidExitBinding, ExitCandidate, PhysicalSubnetInfo,
+        };
+        let positive = |key: &str| {
+            item[key]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("Invalid Wi-Fi {key}"))
+        };
+        let network_generation = positive("network_generation")?;
+        let network_handle = item["network_handle"]
+            .as_i64()
+            .filter(|h| *h != 0)
+            .ok_or("Invalid Wi-Fi handle")? as u64;
+        let (ip, len) = prefix(
+            item["ip"].as_str().ok_or("Missing Wi-Fi address")?,
+            positive("prefix")?,
+        )?;
+        let IpAddr::V4(local_ip) = ip else {
+            return Err("Expected IPv4 Wi-Fi address".into());
+        };
+        if network_generation > wifi_epoch || !local_ips.contains(&ip) {
+            return Err("Inconsistent Wi-Fi inventory".into());
+        }
+        let physical = PhysicalSubnetInfo {
+            cidr: format!("{ip}/{len}")
+                .parse()
+                .map_err(|_| "Invalid Wi-Fi network")?,
+            interface_name: item["name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Missing Wi-Fi interface")?
+                .into(),
+            interface_index: positive("index")?
+                .try_into()
+                .map_err(|_| "Invalid Wi-Fi index")?,
+            local_ip,
+            on_link: true,
+            metric: 0,
+        };
+        physical_subnets.push(ExitCandidate {
+            physical,
+            android: Some(AndroidExitBinding {
+                network_handle,
+                network_generation,
+            }),
+        });
     }
     let mut links = std::collections::BTreeMap::new();
     for item in items("interfaces")? {
@@ -472,6 +537,8 @@ fn parse_inventory(json: &str) -> Result<VpnInventory, String> {
         ))
     };
     Ok(VpnInventory {
+        wifi_epoch,
+        physical_subnets,
         physical_prefixes,
         overlay_prefixes,
         local_ips,
@@ -635,6 +702,8 @@ mod host {
                 .collect::<io::Result<_>>()?;
             Ok(Self {
                 physical_prefixes,
+                wifi_epoch: inv.wifi_epoch,
+                physical_subnets: inv.physical_subnets,
                 overlay_prefixes: inv.overlay_prefixes,
                 local_ips: inv.local_ips,
             })
@@ -682,6 +751,46 @@ mod host {
         fn close_tun(&self, generation: u64) -> io::Result<()> {
             close_vpn(generation).map_err(io::Error::other)
         }
+        fn bind_lan_socket(
+            &self,
+            fd: std::os::fd::BorrowedFd<'_>,
+            network: miocube_native::virtual_network::tun::AndroidExitBinding,
+            vpn_lease_generation: u64,
+        ) -> io::Result<()> {
+            use std::os::fd::AsRawFd;
+            let status = with_bridge(|env, class| {
+                env.call_static_method(
+                    class,
+                    "bindLanSocket",
+                    "(IJJJ)I",
+                    &[
+                        JValue::Int(fd.as_raw_fd()),
+                        JValue::Long(network.network_handle as jlong),
+                        JValue::Long(network.network_generation as jlong),
+                        JValue::Long(vpn_lease_generation as jlong),
+                    ],
+                )?
+                .i()
+            })
+            .map_err(io::Error::other)?;
+            match status {
+                0 => Ok(()),
+                1 => Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "Wi-Fi 已断开或更换",
+                )),
+                2 => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Android VPN 尚未就绪",
+                )),
+                3 => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "系统拒绝局域网访问或 VPN 套接字保护",
+                )),
+                _ => Err(io::Error::other("无法绑定 Wi-Fi 套接字")),
+            }
+        }
+
         fn network_inventory(&self) -> io::Result<AndroidNetworkInventory> {
             read_network_inventory()
                 .map_err(|error| io::Error::new(io::ErrorKind::WouldBlock, error))?
@@ -994,6 +1103,7 @@ mod host {
                         client.android_restore_vpn_authorization_required();
                     }
                     client.set_virtual_network_service_mode(false);
+                    crate::node::backend::restore_android_stream(&client).await;
                     // Android's SystemDownloads has no filesystem path. A corrupt
                     // preference is a real error; don't silently replace it.
                     if let Err(error) = client.file_receive_folder() {
@@ -1077,6 +1187,7 @@ mod host {
     }
 
     fn retire(host: Host) -> Result<(), String> {
+        crate::android_stream_host::stop_active();
         PICKS.lock().unwrap().clear();
         suspend_data_plane();
         host.client.android_stop_clipboard_session();
@@ -1481,6 +1592,27 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeOnWifiChanged(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    epoch: jlong,
+) {
+    jni_boundary(&mut env, (), |_| {
+        #[cfg(not(feature = "host-runtime"))]
+        let _ = (handle, epoch);
+        #[cfg(feature = "host-runtime")]
+        if epoch > 0 {
+            miocube_native::virtual_network::tun::android::on_wifi_changed(
+                handle as u64,
+                epoch as u64,
+            );
+        }
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeOnNetworkChanged(
     mut env: JNIEnv,
     _: JClass,
@@ -1810,4 +1942,260 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         // Unclaimed results drop their staging file here.
         Ok(())
     });
+}
+
+#[cfg(feature = "host-runtime")]
+pub(crate) use projection::*;
+
+#[cfg(feature = "host-runtime")]
+mod projection {
+    use super::*;
+    use crate::android_stream_host as host;
+
+    pub(crate) fn projection_codecs() -> Result<i32, String> {
+        with_bridge(|env, class| env.call_static_method(class, "hostCodecs", "()I", &[])?.i())
+    }
+
+    pub(crate) fn projection_options() -> Result<(), String> {
+        with_bridge(|env, class| {
+            env.call_static_method(class, "hostOptions", "()V", &[])?
+                .v()
+        })
+    }
+
+    pub(crate) fn start_projection(id: i64, plan: [i32; 5], audio: bool) -> Result<(), String> {
+        if SESSIONS
+            .get(VIEWER_HANDLE.load(Ordering::Acquire))
+            .is_some()
+        {
+            return Err("请先结束本机的远程观看。".into());
+        }
+        let peer = running_client()
+            .and_then(|client| client.desktop_stream_status().viewer)
+            .ok_or("当前没有已授权的观看设备。")?;
+        with_bridge(|env, class| {
+            let label = env.new_string(peer.to_string())?;
+            env.call_static_method(
+                class,
+                "startProjection",
+                "(JIIIIIZLjava/lang/String;)V",
+                &[
+                    JValue::Long(id),
+                    JValue::Int(plan[0]),
+                    JValue::Int(plan[1]),
+                    JValue::Int(plan[2]),
+                    JValue::Int(plan[3]),
+                    JValue::Int(plan[4]),
+                    JValue::Bool(java_bool(audio)),
+                    JValue::Object(label.as_ref()),
+                ],
+            )?
+            .v()
+        })
+    }
+
+    pub(crate) fn update_projection(id: i64, plan: [i32; 5], audio: bool) -> Result<(), String> {
+        with_bridge(|env, class| {
+            env.call_static_method(
+                class,
+                "updateProjection",
+                "(JIIIIIZ)V",
+                &[
+                    JValue::Long(id),
+                    JValue::Int(plan[0]),
+                    JValue::Int(plan[1]),
+                    JValue::Int(plan[2]),
+                    JValue::Int(plan[3]),
+                    JValue::Int(plan[4]),
+                    JValue::Bool(java_bool(audio)),
+                ],
+            )?
+            .v()
+        })
+    }
+
+    pub(crate) fn projection_keyframe(id: i64) -> Result<(), String> {
+        with_bridge(|env, class| {
+            env.call_static_method(class, "hostKeyframe", "(J)V", &[JValue::Long(id)])?
+                .v()
+        })
+    }
+
+    pub(crate) fn stop_projection(id: i64) {
+        if let Err(error) = with_bridge(|env, class| {
+            env.call_static_method(class, "stopProjection", "(J)V", &[JValue::Long(id)])?
+                .v()
+        }) {
+            eprintln!("停止屏幕共享失败：{error}");
+        }
+    }
+
+    pub(crate) fn projection_control(id: i64) -> bool {
+        with_bridge(|env, class| {
+            env.call_static_method(class, "hostControl", "(J)Z", &[JValue::Long(id)])?
+                .z()
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn projection_input(id: i64, json: &str) -> bool {
+        with_bridge(|env, class| {
+            let event = env.new_string(json)?;
+            env.call_static_method(
+                class,
+                "hostInput",
+                "(JLjava/lang/String;)Z",
+                &[JValue::Long(id), JValue::Object(event.as_ref())],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionCurrent(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |_| Ok(java_bool(host::is_current(id))))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionConsent(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        granted: jboolean,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |_| {
+            Ok(java_bool(host::consent(id, granted == JNI_TRUE)))
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionGeometry(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        codec: jint,
+        width: jint,
+        height: jint,
+        fps: jint,
+        rotation: jint,
+        encoder: JString,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(name) = nullable_string(env, &encoder)? else {
+                return Ok(JNI_FALSE);
+            };
+            Ok(java_bool(host::geometry(
+                id,
+                [codec, width, height, fps, rotation],
+                name,
+            )))
+        })
+    }
+
+    // Kotlin lends a direct buffer starting at offset zero until this call returns.
+    fn payload(
+        env: &JNIEnv,
+        buffer: &JByteBuffer,
+        len: jint,
+        limit: usize,
+    ) -> JniResult<Option<Vec<u8>>> {
+        if buffer.is_null() || len <= 0 || len as usize > limit {
+            return Ok(None);
+        }
+        let size = len as usize;
+        if size > env.get_direct_buffer_capacity(buffer)? {
+            return Ok(None);
+        }
+        let ptr = env.get_direct_buffer_address(buffer)?;
+        // SAFETY: size is bounded by the direct allocation; no address escapes JNI.
+        Ok(Some(
+            unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec(),
+        ))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionVideo(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        pts: jlong,
+        key: jboolean,
+        buffer: JByteBuffer,
+        len: jint,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(data) = payload(env, &buffer, len, 4 * 1024 * 1024)? else {
+                return Ok(JNI_FALSE);
+            };
+            Ok(java_bool(host::video(
+                id,
+                pts as u64,
+                key == JNI_TRUE,
+                data,
+            )))
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionAudio(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        seq: jint,
+        pts: jlong,
+        buffer: JByteBuffer,
+        len: jint,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let limit = miocube_native::desktop_stream::MAX_AUDIO_FRAME_BYTES;
+            let Some(data) = payload(env, &buffer, len, limit)? else {
+                return Ok(JNI_FALSE);
+            };
+            Ok(java_bool(host::audio(id, seq as u32, pts as u64, data)))
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionSound(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        active: jboolean,
+    ) {
+        jni_boundary(&mut env, (), |_| {
+            host::audio_state(id, active == JNI_TRUE);
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionInputLost(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+    ) {
+        jni_boundary(&mut env, (), |_| {
+            host::input_lost(id);
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_nativeProjectionStopped(
+        mut env: JNIEnv,
+        _: JClass,
+        id: jlong,
+        reason: JString,
+    ) {
+        jni_boundary(&mut env, (), |env| {
+            let reason = nullable_string(env, &reason)?.unwrap_or_default();
+            host::stopped(id, reason);
+            Ok(())
+        });
+    }
 }

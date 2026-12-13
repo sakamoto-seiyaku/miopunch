@@ -7,7 +7,7 @@ use crate::{
 };
 use bytes::Bytes;
 use p2panda_core::VerifyingKey;
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), any(test, not(target_os = "linux"))))]
 use std::path::PathBuf;
 use std::{
     collections::HashMap,
@@ -680,9 +680,12 @@ pub use windows::copy_local_only_secret_text;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{RelayHost, capability, current_capability};
 
-#[cfg(all(not(target_os = "windows"), not(test)))]
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) use crate::linux_clipboard::RelayHost;
+
+#[cfg(all(not(any(target_os = "windows", target_os = "linux")), not(test)))]
 pub(crate) struct RelayHost;
-#[cfg(all(not(target_os = "windows"), not(test)))]
+#[cfg(all(not(any(target_os = "windows", target_os = "linux")), not(test)))]
 impl RelayHost {
     #[cfg(not(target_os = "android"))]
     pub fn start(
@@ -2267,12 +2270,23 @@ pub(crate) fn capability() -> ClipboardCapability {
             ..ClipboardCapability::available("android")
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        crate::linux_clipboard::capability()
+    }
+    #[cfg(not(any(target_os = "android", all(target_os = "linux", not(test)))))]
     ClipboardCapability::unavailable(std::env::consts::OS, "delayed_clipboard_unavailable")
 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) async fn current_capability() -> ClipboardCapability {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        tokio::task::spawn_blocking(capability)
+            .await
+            .unwrap_or_else(|_| ClipboardCapability::unavailable("linux", "probe_failed"))
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
     std::future::ready(capability()).await
 }
 
@@ -2514,13 +2528,36 @@ impl LocalClipboardHost {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let (host, changes) = RelayHost::start(requests, wake, rendered)?;
+            let started = RelayHost::start(requests, wake, rendered);
+            // A missing session cannot offer any delayed format. Keep the
+            // detailed probe reason in current_capability(), not the API code.
+            #[cfg(all(target_os = "linux", not(test)))]
+            let started = started.map_err(|error| match error {
+                ClipboardError::Unavailable => ClipboardError::Unsupported,
+                other => other,
+            });
+            let (host, changes) = started?;
             Ok((Self::new(host), changes))
         }
     }
 }
 
 impl ClipboardHost for LocalClipboardHost {
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn is_available(&self) -> bool {
+        self.inner.unavailable_reason().is_none()
+    }
+
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        self.inner.unavailable_reason()
+    }
+
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn capability(&self) -> ClipboardCapability {
+        self.inner.capability()
+    }
+
     fn observed(&self) -> Snapshot {
         self.inner.observed()
     }

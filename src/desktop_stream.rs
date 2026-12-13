@@ -4,11 +4,9 @@
 //! Channels:
 //! 1. Control stream (`MemberService::DesktopStream`, QUIC priority 2): versioned
 //!    handshake, `Presented`, `RequestKeyframe`, `MediaReset`, `AudioReset`,
-//!    `AudioState`, reliable discrete inputs, `PointerFallback`, `ReleaseInput`,
-//!    `KeepAlive`, `Error`.
-//! 2. Pointer-motion `DATAGRAM` (`b"DS"`): 18-byte binary packets with monotonic
-//!    `motion_seq`, stale drop, active `session_id` + `input_ready` gate, and
-//!    automatic control-stream fallback.
+//!    audio state, reliable input, leases and session heartbeat.
+//! 2. Versioned DS absolute motion / touch snapshots fenced by the last
+//!    reliable input sequence, with control-stream fallback.
 //! 3. Resettable audio stream (`MemberService::DesktopStreamAudio`, QUIC
 //!    priority 1): host-opened per `audio_epoch` stream carrying 16-byte header
 //!    + framed Opus packets / silence heartbeats; reset on send backlog (`150 ms`)
@@ -51,9 +49,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     data_stream::{DataReader, DataStream, DataWriter},
     desktop_stream_wire::{
-        self as wire, ClientHello, HostControl, HostHandshake, HostReady, MEDIA_RESET_BACKLOG,
+        self as wire, HostControl, HostHandshake, HostReady, MEDIA_RESET_BACKLOG,
         MEDIA_RESET_KEYFRAME, MEDIA_RESET_SETTINGS, MEDIA_RESET_STOPPED, MediaHeader,
-        POINTER_DATAGRAM_BYTES, ViewerControl,
+        ViewerControl,
     },
     native_client::{ClientError, NativeClient},
     native_member_services::{MemberService, ServiceDatagramSender, ServiceTransport},
@@ -64,12 +62,13 @@ use crate::{
 
 pub use crate::desktop_stream_wire::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AUDIO_RESET_BACKLOG,
-    AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioFrame,
-    AudioHostState, AudioResetReason, AudioStreamHeader, Codec, CtrlAltDelOutcome,
-    DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame, HostDisplayMode,
-    KeyframeReason, MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton,
-    PROTOCOL_VERSION, PointerDatagram, StreamIssue, StreamSettings, TargetFps,
-    encode_dimensions_for_cap,
+    AUDIO_RESET_DEVICE_CHANGED, AUDIO_RESET_DISABLED, AUDIO_RESET_STOPPED, AudioCaptureKind,
+    AudioFrame, AudioHostState, AudioResetReason, AudioStreamHeader, ClientHello, Codec,
+    CtrlAltDelOutcome, DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame,
+    HostDisplayMode, InputCapabilities, InputPacket, InputSequence, InputStamp, KeyframeReason,
+    MAX_AUDIO_FRAME_BYTES, MaxBitrate, MediaResetReason, MouseButton, PROTOCOL_VERSION,
+    PointerDatagram, Rotation, ServerReady, StreamIssue, StreamSettings, TargetFps, TextCommit,
+    TouchContact, TouchFrame, TouchPhase, TouchTool, VideoCaptureKind, encode_dimensions_for_cap,
 };
 
 pub mod audio_engine;
@@ -123,6 +122,8 @@ mod windows_evidence;
 mod windows_media;
 #[cfg(windows)]
 mod windows_player;
+#[cfg(windows)]
+pub(crate) mod windows_stream_injector;
 #[cfg(windows)]
 pub mod windows_view;
 #[cfg(windows)]
@@ -425,7 +426,6 @@ impl SasDispatcher for HostSasAdapter {
 pub trait DesktopStreamHost: Send + Sync {
     fn serve(
         &self,
-        codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
 
@@ -437,94 +437,146 @@ pub trait DesktopStreamHost: Send + Sync {
     }
 }
 
+const INPUT_LEASE: Duration = Duration::from_secs(1);
+
 struct MotionFenceState {
-    peer_bytes: [u8; 32],
-    session_id: u64,
     current_epoch: u64,
-    first_frame_sent: bool,
-    input_ready: bool,
-    last_motion_seq: u32,
-    motion_tx: mpsc::Sender<(u16, u16)>,
+    sent: Option<(u64, u64)>,
+    input_epoch: u64,
+    grant: Option<InputStamp>,
+    chain: InputSequence,
 }
 
 struct MotionFence {
+    peer_bytes: [u8; 32],
+    session_id: u64,
+    motion_tx: mpsc::Sender<InputPacket>,
     inner: Mutex<MotionFenceState>,
 }
 
-#[inline]
-fn is_motion_seq_newer(seq: u32, last: u32) -> bool {
-    if last == 0 {
-        return seq != 0;
-    }
-    // Viewer pointer sequence wraps u32::MAX -> 1 (skipping 0); advance by 1
-    // across the skipped 0 slot when computing RFC-1982 half-space distance.
-    let delta = if seq < last {
-        seq.wrapping_sub(last).wrapping_sub(1)
-    } else {
-        seq.wrapping_sub(last)
-    };
-    delta > 0 && delta < (1u32 << 31)
-}
-
 impl MotionFence {
-    fn new(peer_bytes: [u8; 32], session_id: u64, motion_tx: mpsc::Sender<(u16, u16)>) -> Self {
+    fn new(peer_bytes: [u8; 32], session_id: u64, motion_tx: mpsc::Sender<InputPacket>) -> Self {
         Self {
+            peer_bytes,
+            session_id,
+            motion_tx,
             inner: Mutex::new(MotionFenceState {
-                peer_bytes,
-                session_id,
                 current_epoch: 1,
-                first_frame_sent: false,
-                input_ready: false,
-                last_motion_seq: 0,
-                motion_tx,
+                sent: None,
+                input_epoch: 0,
+                grant: None,
+                chain: InputSequence::default(),
             }),
         }
     }
 
-    fn on_datagram(&self, peer_bytes: [u8; 32], packet: PointerDatagram) -> bool {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if state.peer_bytes != peer_bytes
-            || state.session_id != packet.session_id
-            || !state.input_ready
-            || packet.motion_seq == 0
-            || !is_motion_seq_newer(packet.motion_seq, state.last_motion_seq)
-        {
-            return false;
-        }
-        state.last_motion_seq = packet.motion_seq;
-        let _ = state.motion_tx.try_send((packet.x, packet.y));
-        true
+    fn on_datagram(&self, peer_bytes: [u8; 32], packet: InputPacket) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        peer_bytes == self.peer_bytes
+            && state.grant == Some(packet.stamp)
+            && state.chain.can_queue_snapshot(&packet)
+            && self.motion_tx.try_send(packet).is_ok()
     }
 
-    fn mark_first_frame_sent(&self, epoch: u64) {
+    fn mark_sent(&self, epoch: u64, sequence: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.current_epoch == epoch {
-            state.first_frame_sent = true;
+            let first = state.sent.map_or(sequence, |(first, _)| first);
+            state.sent = Some((first, sequence));
         }
     }
 
-    fn mark_presented(&self, epoch: u64) -> bool {
+    fn mark_presented(&self, epoch: u64, sequence: u64) -> Option<InputStamp> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if state.current_epoch == epoch && state.first_frame_sent {
-            state.input_ready = true;
-            true
-        } else {
-            false
+        let (first, last) = state.sent?;
+        if state.current_epoch != epoch
+            || !(first..=last).contains(&sequence)
+            || state.grant.is_some()
+        {
+            return None;
         }
+        state.input_epoch = state.input_epoch.checked_add(1)?;
+        let stamp = InputStamp::new(self.session_id, epoch, state.input_epoch);
+        state.grant = Some(stamp);
+        Some(stamp)
+    }
+
+    fn accept(
+        &self,
+        packet: &InputPacket,
+        caps: InputCapabilities,
+        reliable: bool,
+    ) -> io::Result<bool> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stamp) = state.grant else {
+            return Ok(false);
+        };
+        state.chain.accept(stamp, caps, packet, reliable)
+    }
+
+    fn grant(&self) -> Option<InputStamp> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).grant
+    }
+
+    fn revoke(&self) -> Option<InputStamp> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.chain = InputSequence::default();
+        state.grant.take()
     }
 
     fn begin_reset(&self, new_epoch: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.current_epoch = new_epoch;
-        state.first_frame_sent = false;
-        state.input_ready = false;
+        state.sent = None;
+        state.grant = None;
+        state.chain = InputSequence::default();
     }
+}
 
-    fn is_input_ready(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .input_ready
+/// Also runs if a provider drops the serving future during an outage.
+struct InputOwner<F: FnMut(ViewerEvent) -> io::Result<()>> {
+    sink: F,
+    dirty: bool,
+    held: HeldControls,
+    touching: bool,
+}
+impl<F: FnMut(ViewerEvent) -> io::Result<()>> InputOwner<F> {
+    fn apply(&mut self, event: ViewerEvent) -> io::Result<()> {
+        if matches!(
+            event,
+            ViewerEvent::TouchFrame(_)
+                | ViewerEvent::Key { down: true, .. }
+                | ViewerEvent::Button { down: true, .. }
+                | ViewerEvent::RelativePointer { .. }
+                | ViewerEvent::Wheel { .. }
+        ) {
+            self.dirty = true;
+        }
+        match &event {
+            ViewerEvent::TouchFrame(f) => {
+                self.touching = f
+                    .contacts
+                    .iter()
+                    .any(|c| matches!(c.phase, TouchPhase::Move | TouchPhase::Down))
+            }
+            ViewerEvent::Key { .. } | ViewerEvent::Button { .. } => self.held.record(event.clone()),
+            _ => {}
+        }
+        (self.sink)(event)
+    }
+    fn release(&mut self) -> io::Result<()> {
+        (self.sink)(ViewerEvent::ReleaseInput)?;
+        self.held = HeldControls::default();
+        self.touching = false;
+        self.dirty = false;
+        Ok(())
+    }
+}
+impl<F: FnMut(ViewerEvent) -> io::Result<()>> Drop for InputOwner<F> {
+    fn drop(&mut self) {
+        if self.dirty {
+            let _ = self.release();
+        }
     }
 }
 
@@ -654,6 +706,8 @@ pub struct VerifiedCapture {
     width: u32,
     height: u32,
     fps: Option<TargetFps>,
+    video_capture: VideoCaptureKind,
+    rotation: Rotation,
     encoder_name: Option<String>,
 }
 
@@ -671,8 +725,60 @@ impl VerifiedCapture {
             width,
             height,
             fps,
+            video_capture: VideoCaptureKind::Dxgi,
+            rotation: Rotation::R0,
             encoder_name,
         })
+    }
+
+    /// Called by the Android adapter only after successful hardware configuration.
+    pub fn android(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: TargetFps,
+        source: VideoCaptureKind,
+        rotation: Rotation,
+        encoder_name: Option<String>,
+    ) -> io::Result<Self> {
+        if !matches!(
+            source,
+            VideoCaptureKind::MediaProjection | VideoCaptureKind::ShizukuMirror
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not an Android capture source",
+            ));
+        }
+        let mut capture = Self::new(codec, width, height, Some(fps), encoder_name)?;
+        capture.video_capture = source;
+        capture.rotation = rotation;
+        Ok(capture)
+    }
+
+    /// Called after the Linux adapter has verified the encoder's first keyframe.
+    pub fn linux(
+        codec: Codec,
+        width: u32,
+        height: u32,
+        fps: TargetFps,
+        capture: VideoCaptureKind,
+        rotation: Rotation,
+        encoder_name: Option<String>,
+    ) -> io::Result<Self> {
+        if !matches!(
+            capture,
+            VideoCaptureKind::LinuxPipeWire | VideoCaptureKind::LinuxX11
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a Linux capture source",
+            ));
+        }
+        let mut verified = Self::new(codec, width, height, Some(fps), encoder_name)?;
+        verified.video_capture = capture;
+        verified.rotation = rotation;
+        Ok(verified)
     }
 
     /// The local Desktop Agent qualifies the hardware before reporting
@@ -762,7 +868,9 @@ pub struct HostSession {
     connection: MemberConnection,
     classify: PathClassifier,
     session_id: u64,
-    codec: Codec,
+    offer: ClientHello,
+    granted: InputCapabilities,
+    audio_capture: AudioCaptureKind,
     initial_settings: StreamSettings,
     settings_tx: watch::Sender<StreamSettings>,
     cancel: CancellationToken,
@@ -770,7 +878,7 @@ pub struct HostSession {
     ready_tx: watch::Sender<bool>,
     encoder: Arc<Mutex<Option<VerifiedCapture>>>,
     motion_fence: Arc<MotionFence>,
-    motion_rx: mpsc::Receiver<(u16, u16)>,
+    motion_rx: mpsc::Receiver<InputPacket>,
     keyframe_requested: Arc<AtomicBool>,
     backlog_signal: BacklogSignal,
     media_backlog_resets: Arc<AtomicU64>,
@@ -792,6 +900,9 @@ impl HostSession {
 
     /// Initial host audio capability and local-mute state advertised in `HostReady`.
     pub fn set_initial_audio_state(&mut self, state: AudioHostState, host_muted: bool) {
+        if state.active() {
+            self.audio_capture = state.capture_kind();
+        }
         self.initial_audio_state = state;
         self.initial_host_muted = host_muted;
         *self.audio_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((state, host_muted));
@@ -801,13 +912,12 @@ impl HostSession {
     /// `(session_id, audio_epoch)` on the shared member QUIC connection (`priority = 1`).
     /// Must be called before consuming `self` in `serve_*`.
     pub fn audio_sender(&self) -> AudioStreamSender {
-        let initial_epoch = if self.initial_audio_state != AudioHostState::Unavailable
-            && self.initial_settings.audio_enabled
-        {
-            1
-        } else {
-            0
-        };
+        let initial_epoch =
+            if self.initial_audio_state.active() && self.initial_settings.audio_enabled {
+                1
+            } else {
+                0
+            };
         AudioStreamSender::new(
             self.connection.clone(),
             self.session_id,
@@ -828,6 +938,26 @@ impl HostSession {
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    pub fn offer(&self) -> &ClientHello {
+        &self.offer
+    }
+
+    pub fn select_codec(&mut self, available: &[Codec]) -> io::Result<Codec> {
+        let codec = self.offer.select_codec(available)?;
+        self.initial_settings.codec = codec;
+        self.settings_tx.send_replace(self.initial_settings);
+        Ok(codec)
+    }
+
+    pub fn set_audio_capture(&mut self, kind: AudioCaptureKind) {
+        self.audio_capture = kind;
+    }
+
+    /// Hosts are view-only until the adapter declares its actual injection support.
+    pub fn set_input_capabilities(&mut self, caps: InputCapabilities) {
+        self.granted = self.offer.inputs.intersection(caps);
     }
 
     pub fn initial_settings(&self) -> StreamSettings {
@@ -879,7 +1009,7 @@ impl HostSession {
         frames: mpsc::Receiver<io::Result<Frame>>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        let capture = VerifiedCapture::fixture(self.codec, 1920, 1080, None);
+        let capture = VerifiedCapture::fixture(self.initial_settings.codec, 1920, 1080, None);
         self.serve_capture(capture, frames, None, input).await
     }
 
@@ -890,10 +1020,10 @@ impl HostSession {
         initial: VerifiedCapture,
         mut frames: mpsc::Receiver<io::Result<impl Into<HostStreamItem>>>,
         mut controls: Option<mpsc::Receiver<HostControlItem>>,
-        mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
+        input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
         let _session_done_guard = self.session_done.clone().drop_guard();
-        if initial.codec != self.codec {
+        if initial.codec != self.initial_settings.codec {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "capture codec differs from the requested codec",
@@ -951,7 +1081,7 @@ impl HostSession {
             }
         };
         wire::validate_first(capture.codec, &first_frame)?;
-        if capture.codec != self.codec {
+        if capture.codec != self.initial_settings.codec {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "capture changed codec before the handshake",
@@ -959,19 +1089,27 @@ impl HostSession {
         }
         *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture.clone());
 
-        let (ready_audio_state, ready_audio_epoch, ready_host_muted) =
-            if self.initial_audio_state == AudioHostState::Unavailable {
-                (AudioHostState::Unavailable, 0, self.initial_host_muted)
-            } else if !self.initial_settings.audio_enabled {
-                // Report actual host mute state honestly even when viewer starts with audio disabled.
-                (AudioHostState::DisabledByViewer, 0, self.initial_host_muted)
-            } else {
-                (self.initial_audio_state, 1, self.initial_host_muted)
-            };
+        let (ready_audio_state, ready_audio_epoch, ready_host_muted) = if self.initial_audio_state
+            == AudioHostState::Unavailable
+            || !self.offer.opus_48k_stereo
+        {
+            (AudioHostState::Unavailable, 0, self.initial_host_muted)
+        } else if !self.initial_settings.audio_enabled {
+            // Report actual host mute state honestly even when viewer starts with audio disabled.
+            (AudioHostState::DisabledByViewer, 0, self.initial_host_muted)
+        } else {
+            (self.initial_audio_state, 1, self.initial_host_muted)
+        };
         let handshake = HostHandshake::Ready(HostReady {
             version: PROTOCOL_VERSION,
             session_id: self.session_id,
             media_epoch: 1,
+            geometry_generation: 1,
+            rotation: capture.rotation,
+            video_capture: capture.video_capture,
+            audio_capture: self.audio_capture,
+            inputs: self.granted,
+            datagrams: self.offer.datagrams,
             codec: capture.codec,
             encoder_name: capture.encoder_name,
             width: capture.width,
@@ -998,7 +1136,7 @@ impl HostSession {
             }
         }
         if let Some(update) = pending_cursor.take() {
-            let cursor_control = HostControl::cursor(update);
+            let cursor_control = wire::cursor(update);
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Ok(()),
@@ -1067,7 +1205,7 @@ impl HostSession {
         if let Some(cb) = on_initial_epoch_switch.take() {
             cb();
         }
-        self.motion_fence.mark_first_frame_sent(1);
+        self.motion_fence.mark_sent(1, first_frame.sequence);
 
         let (reset_tx, mut reset_rx) = mpsc::channel::<(u64, MediaResetReason)>(8);
         let release_notify = Arc::new(tokio::sync::Notify::new());
@@ -1085,28 +1223,32 @@ impl HostSession {
         let mut control_rx = self.control_rx;
         let mut motion_rx = self.motion_rx;
 
-        fn apply_input<H: FnMut(ViewerEvent) -> io::Result<()>>(
-            input: &mut H,
-            event: ViewerEvent,
-        ) -> io::Result<()> {
-            match input(event) {
-                Ok(()) => Ok(()),
-                // Transient desktop-switch unavailability must not terminate the QUIC stream.
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
-                Err(error) => Err(error),
-            }
-        }
-
+        let replies = self.control_out_tx.clone();
+        let caps = self.granted;
+        let offer = self.offer;
+        let mut owner = InputOwner {
+            sink: input,
+            dirty: false,
+            held: HeldControls::default(),
+            touching: false,
+        };
         let control_loop = async {
+            let mut lease_deadline = None;
             let mut deadline = Instant::now() + CONTROL_IDLE;
-            let result: io::Result<()> = loop {
+            let result: io::Result<()> = async { loop {
                 tokio::select! {
                     biased;
                     _ = control_cancel.cancelled() => break Ok(()),
                     _ = control_done.cancelled() => break Ok(()),
                     _ = control_release.notified() => {
-                        if let Err(error) = apply_input(&mut input, ViewerEvent::ReleaseInput) {
-                            break Err(error);
+                        lease_deadline = None;
+                        owner.release()?;
+                    }
+                    _ = tokio::time::sleep_until(lease_deadline.unwrap_or_else(Instant::now)), if lease_deadline.is_some() => {
+                        lease_deadline = None;
+                        if let Some(stamp) = control_fence.revoke() {
+                            owner.release()?;
+                            replies.try_input_reply(HostControl::Released { stamp })?;
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -1117,9 +1259,11 @@ impl HostSession {
                     }
                     incoming = control_rx.read_control_or_end::<ViewerControl>() => match incoming {
                         Ok(None) => break Ok(()),
-                        Ok(Some(ViewerControl::Presented { media_epoch, .. })) => {
+                        Ok(Some(ViewerControl::Presented { media_epoch, sequence })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
-                            let _ = control_fence.mark_presented(media_epoch);
+                            if let Some(stamp) = control_fence.mark_presented(media_epoch, sequence) {
+                                replies.try_input_reply(HostControl::InputGranted { stamp, caps })?;
+                            }
                         }
                         Ok(Some(ViewerControl::RequestKeyframe { media_epoch, .. })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
@@ -1138,6 +1282,9 @@ impl HostSession {
                         })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
                             if let Some(codec) = codec {
+                                if !offer.codecs.contains(&codec) {
+                                    break Err(io::Error::new(io::ErrorKind::InvalidData, "unoffered desktop codec"));
+                                }
                                 current_settings.codec = codec;
                             }
                             if let Some(resolution_cap) = resolution_cap {
@@ -1162,58 +1309,37 @@ impl HostSession {
                                 current_settings.constant_fps = constant_fps;
                             }
                             if let Some(audio_enabled) = audio_enabled {
-                                current_settings.audio_enabled = audio_enabled;
+                                current_settings.audio_enabled = audio_enabled && offer.opus_48k_stereo;
                             }
                             settings_tx.send_replace(current_settings);
                         }
-                        Ok(Some(ViewerControl::PointerFallback { x, y })) => {
+                        Ok(Some(ViewerControl::LeasePulse { stamp })) => {
                             deadline = Instant::now() + CONTROL_IDLE;
-                            if control_fence.is_input_ready() {
-                                if let Err(error) =
-                                    apply_input(&mut input, ViewerEvent::Pointer { x, y })
-                                {
-                                    break Err(error);
+                            if control_fence.grant() == Some(stamp) && lease_deadline.is_some() {
+                                lease_deadline = Some(Instant::now() + INPUT_LEASE);
+                            }
+                        }
+                        Ok(Some(ViewerControl::Input(packet))) => {
+                            deadline = Instant::now() + CONTROL_IDLE;
+                            if !control_fence.accept(&packet, caps, true)? {
+                                continue;
+                            }
+                            if packet.event == ViewerEvent::ReleaseInput {
+                                control_fence.revoke();
+                                lease_deadline = None;
+                                owner.release()?;
+                                replies.try_input_reply(HostControl::Released { stamp: packet.stamp })?;
+                                continue;
+                            }
+                            if packet.event != ViewerEvent::SendCtrlAltDel {
+                                owner.apply(packet.event)?;
+                                if !owner.touching && owner.held.is_empty() {
+                                    lease_deadline = None;
+                                } else if lease_deadline.is_none() {
+                                    lease_deadline = Some(Instant::now() + INPUT_LEASE);
                                 }
+                                continue;
                             }
-                        }
-                        Ok(Some(ViewerControl::Button { button, down })) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
-                            if !down || control_fence.is_input_ready() {
-                                if let Err(error) =
-                                    apply_input(&mut input, ViewerEvent::Button { button, down })
-                                {
-                                    break Err(error);
-                                }
-                            }
-                        }
-                        Ok(Some(ViewerControl::Key { usage, down })) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
-                            if !down || control_fence.is_input_ready() {
-                                if let Err(error) =
-                                    apply_input(&mut input, ViewerEvent::Key { usage, down })
-                                {
-                                    break Err(error);
-                                }
-                            }
-                        }
-                        Ok(Some(ViewerControl::Wheel { delta })) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
-                            if control_fence.is_input_ready() {
-                                if let Err(error) =
-                                    apply_input(&mut input, ViewerEvent::Wheel { delta })
-                                {
-                                    break Err(error);
-                                }
-                            }
-                        }
-                        Ok(Some(ViewerControl::ReleaseInput)) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
-                            if let Err(error) = apply_input(&mut input, ViewerEvent::ReleaseInput) {
-                                break Err(error);
-                            }
-                        }
-                        Ok(Some(ViewerControl::SendCtrlAltDel)) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
                             // Enforce single in-flight SAS dispatch + 500ms cooldown per session
                             // so rapid repeats cannot spawn unbounded blocking work.
                             if let Some(guard) = sas_gate.try_acquire(Instant::now()) {
@@ -1274,23 +1400,19 @@ impl HostSession {
                         }
                         Err(error) => break Err(remote_stream_error(error)),
                     },
-                    motion = motion_rx.recv() => match motion {
-                        Some((x, y)) => {
-                            deadline = Instant::now() + CONTROL_IDLE;
-                            if control_fence.is_input_ready() {
-                                if let Err(error) =
-                                    apply_input(&mut input, ViewerEvent::Pointer { x, y })
-                                {
-                                    break Err(error);
-                                }
-                            }
+                    motion = motion_rx.recv(), if offer.datagrams => match motion {
+                        Some(packet) if control_fence.accept(&packet, caps, false)? => {
+                            owner.apply(packet.event)?;
                         }
-                        None => break Ok(()),
+                        Some(_)=>{}
+                        None=>break Ok(()),
                     },
                 }
-            };
+            }}.await;
+            control_fence.revoke();
+            let cleanup = if owner.dirty { owner.release() } else { Ok(()) };
             control_done.cancel();
-            result
+            result.and(cleanup)
         };
 
         let media_cancel = self.cancel.clone();
@@ -1411,7 +1533,7 @@ impl HostSession {
                         }
                         control = recv_control(&mut controls) => {
                             let message = match control {
-                                Some(HostControlItem::Cursor(update)) => HostControl::cursor(update),
+                                Some(HostControlItem::Cursor(update)) => wire::cursor(update),
                                 Some(HostControlItem::Displays(topology)) => displays_control(&topology),
                                 None => {
                                     controls = None;
@@ -1435,6 +1557,9 @@ impl HostSession {
                                     topology: reconfigured_topology,
                                     on_epoch_switch,
                                 } => {
+                                    if !offer.codecs.contains(&capture.codec) {
+                                        break Err(io::Error::new(io::ErrorKind::InvalidData, "unoffered replacement codec"));
+                                    }
                                     if !video.advance(VideoTransition::UseFirstFrame {
                                         capture,
                                         first_frame: &first_frame,
@@ -1461,6 +1586,9 @@ impl HostSession {
                                     }
                                 }
                                 HostStreamItem::Frame(frame) => {
+                                    if video.last_sequence.is_some_and(|last| frame.sequence <= last) {
+                                        break Err(io::Error::new(io::ErrorKind::InvalidData,"non-monotonic desktop video sequence"));
+                                    }
                                     if video.first_frame_deadline.is_none()
                                         && let Some(prev) = video.last_sequence
                                         && frame.sequence > prev.saturating_add(1)
@@ -1525,6 +1653,7 @@ impl HostSession {
                                     };
                                     match outcome {
                                         WriteOutcome::Written => {
+                                            video.fence.mark_sent(video.header.media_epoch,frame.sequence);
                                             video.last_sequence = Some(frame.sequence);
                                         }
                                         WriteOutcome::ProducerBacklog | WriteOutcome::NetworkBacklog => {
@@ -1621,7 +1750,11 @@ impl VideoGeneration<'_> {
         if let Some(mut old) = self.writer.take() {
             old.reset(reset_code(reason));
         }
-        self.header.media_epoch = self.header.media_epoch.saturating_add(1);
+        self.header.media_epoch = self
+            .header
+            .media_epoch
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("desktop media epoch exhausted"))?;
         self.reset_reason = Some(reason);
         self.fence.begin_reset(self.header.media_epoch);
         self.release.notify_one();
@@ -1630,18 +1763,20 @@ impl VideoGeneration<'_> {
         }
         self.first_frame_deadline = wait_for_keyframe.then(|| Instant::now() + OPEN_TIMEOUT);
         self.last_sequence = None;
+        let encoder = self
+            .encoder_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let reset = HostControl::MediaReset {
+            geometry_generation: self.header.media_epoch,
+            rotation: encoder.as_ref().map(|c| c.rotation).unwrap_or_default(),
             media_epoch: self.header.media_epoch,
             reason,
             codec: self.header.codec,
             width: self.header.width,
             height: self.header.height,
-            encoder_name: self
-                .encoder_status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|capture| capture.encoder_name.clone()),
+            encoder_name: encoder.and_then(|c| c.encoder_name),
         };
         let queued = self.control.send(self.cancel, self.done, reset).await?;
         if queued && let Some(callback) = on_epoch_switch {
@@ -1692,7 +1827,8 @@ impl VideoGeneration<'_> {
         self.writer = Some(fresh);
         self.first_frame_deadline = None;
         self.last_sequence = Some(frame.sequence);
-        self.fence.mark_first_frame_sent(self.header.media_epoch);
+        self.fence
+            .mark_sent(self.header.media_epoch, frame.sequence);
         Ok(true)
     }
 }
@@ -1884,19 +2020,7 @@ impl MediaStreamReader {
             self.header_read += n;
         }
         if self.payload.is_none() {
-            let length = u32::from_be_bytes(self.header[..4].try_into().unwrap()) as usize;
-            if !(1..=wire::MAX_MEDIA_FRAME_BYTES).contains(&length) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "desktop frame length out of range",
-                ));
-            }
-            if self.header[20] > 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid desktop frame header",
-                ));
-            }
+            let (_, _, _, length) = Frame::decode_header(&self.header)?;
             self.payload = Some(vec![0u8; length]);
         }
         let payload = self.payload.as_mut().expect("payload initialized");
@@ -1924,6 +2048,7 @@ impl MediaStreamReader {
 }
 
 pub struct Viewer {
+    ready: ServerReady,
     session_id: u64,
     media_epoch: u64,
     audio_epoch: u64,
@@ -1938,6 +2063,9 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn ready(&self) -> &ServerReady {
+        &self.ready
+    }
     /// Host displays advertised in `HostReady` (live updates arrive as
     /// `ViewerMediaEvent::DisplaysUpdated`).
     pub fn displays(&self) -> &DisplayTopology {
@@ -2077,7 +2205,9 @@ impl VideoControlMailbox {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.activity = true;
         match control {
-            HostControl::KeepAlive
+            HostControl::InputGranted { .. }
+            | HostControl::Released { .. }
+            | HostControl::KeepAlive
             | HostControl::AudioReset { .. }
             | HostControl::AudioState { .. } => {}
             msg @ HostControl::MediaReset { media_epoch, .. } => {
@@ -2162,7 +2292,7 @@ impl VideoControlMailbox {
                 }
                 if let Some(msg) = guard.cursor.take() {
                     guard.activity = false;
-                    return Some(Ok(HostControl::cursor(msg)));
+                    return Some(Ok(wire::cursor(msg)));
                 }
                 if let Some(msg) = guard.ctrl_alt_del_result.take() {
                     guard.activity = false;
@@ -2241,6 +2371,9 @@ pub struct ViewerVideo {
     media_rx: mpsc::Receiver<IncomingMedia>,
     audio_cancel_error: Arc<Mutex<Option<io::ErrorKind>>>,
     current_media: Option<MediaStreamReader>,
+    pending_media: Option<IncomingMedia>,
+    codecs: Vec<Codec>,
+    rotation: Rotation,
     active_epoch: Arc<AtomicU64>,
     codec: Codec,
     encoder_name: Option<String>,
@@ -2257,6 +2390,10 @@ impl ViewerVideo {
     /// Latest host display topology known to this viewer.
     pub fn displays(&self) -> &DisplayTopology {
         &self.displays
+    }
+
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
     }
 
     pub fn current_media_epoch(&self) -> u64 {
@@ -2323,7 +2460,7 @@ impl ViewerVideo {
                     };
                     match control {
                         Ok(HostControl::MediaReset {
-                            media_epoch,
+                            geometry_generation, rotation, media_epoch,
                             reason,
                             codec,
                             encoder_name,
@@ -2331,6 +2468,9 @@ impl ViewerVideo {
                             height,
                         }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
+                            if !self.codecs.contains(&codec) || geometry_generation != media_epoch || media_epoch == 0 {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid desktop reset plan"));
+                            }
                             let current = self.current_media_epoch();
                             if media_epoch == current {
                                 // Video can win the race with its reset. Only the diagnostic
@@ -2342,16 +2482,29 @@ impl ViewerVideo {
                                 if let Some(mut old) = self.current_media.take() {
                                     old.stop(MEDIA_RESET_STOPPED);
                                 }
-                                self.active_epoch.store(media_epoch, Ordering::Relaxed);
+                                self.rotation = rotation;
+                                self.active_epoch.store(media_epoch, Ordering::Release);
                                 self.codec = codec;
                                 self.encoder_name = encoder_name;
                                 self.width = width;
                                 self.height = height;
                                 self.frame_chain = VideoFrameChain::new(Instant::now());
+                                if self.pending_media.as_ref().is_some_and(|m| m.header.media_epoch <= media_epoch) {
+                                    let mut pending = self.pending_media.take().unwrap();
+                                    if pending.header.media_epoch == media_epoch {
+                                        if pending.reason.is_some_and(|r| r != reason) {
+                                            return Err(io::Error::new(io::ErrorKind::InvalidData, "mismatched media reset reason"));
+                                        }
+                                        self.check_format(pending.header.codec, pending.header.width, pending.header.height)?;
+                                        self.current_media = Some(pending.stream);
+                                    } else {
+                                        pending.stream.stop(MEDIA_RESET_STOPPED);
+                                    }
+                                }
                                 return Ok(self.epoch_reset(Some(reason)));
                             }
                         }
-                        Ok(HostControl::KeepAlive)
+                        Ok(HostControl::InputGranted{..}) | Ok(HostControl::Released{..}) | Ok(HostControl::KeepAlive)
                         | Ok(HostControl::AudioReset { .. })
                         | Ok(HostControl::AudioState { .. }) => {
                             deadline = Instant::now() + VIDEO_IDLE;
@@ -2407,16 +2560,12 @@ impl ViewerVideo {
                         continue;
                     }
                     if header.media_epoch > current {
-                        if let Some(mut old) = self.current_media.replace(incoming.stream) {
-                            old.stop(MEDIA_RESET_STOPPED);
+                        if self.pending_media.as_ref().is_some_and(|m|m.header.media_epoch>=header.media_epoch){
+                            incoming.stream.stop(MEDIA_RESET_STOPPED);
+                        }else if let Some(mut old)=self.pending_media.replace(incoming){
+                            old.stream.stop(MEDIA_RESET_STOPPED);
                         }
-                        self.active_epoch.store(header.media_epoch, Ordering::Relaxed);
-                        self.codec = header.codec;
-                        self.encoder_name = None;
-                        self.width = header.width;
-                        self.height = header.height;
-                        self.frame_chain = VideoFrameChain::new(Instant::now());
-                        return Ok(self.epoch_reset(incoming.reason));
+                        continue;
                     }
                     // Ready or MediaReset already announced this epoch. Attaching
                     // its reader must not reset the decoder or consume the IDR.
@@ -2475,15 +2624,45 @@ impl ViewerVideo {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ViewerCapabilities {
+    pub codecs: Vec<Codec>,
+    pub strict_codec: bool,
+    pub inputs: InputCapabilities,
+    pub opus_48k_stereo: bool,
+    pub datagrams: bool,
+}
+
+impl ViewerCapabilities {
+    pub fn desktop(preferred: Codec) -> Self {
+        let mut codecs = vec![preferred];
+        codecs.extend(
+            [Codec::H264, Codec::Hevc, Codec::Av1]
+                .into_iter()
+                .filter(|c| *c != preferred),
+        );
+        Self {
+            codecs,
+            strict_codec: true,
+            inputs: InputCapabilities::WINDOWS,
+            opus_48k_stereo: true,
+            datagrams: true,
+        }
+    }
+}
+
 pub struct ViewerInput {
     control_tx: DataWriter,
     datagrams: Option<ServiceDatagramSender>,
     viewer_audio_enabled: watch::Sender<bool>,
     audio_slot: Arc<audio_session::LatestAudioSlot>,
-    session_id: u64,
-    motion_seq: u32,
+    grant: watch::Receiver<Option<InputStamp>>,
+    stamp: Option<InputStamp>,
+    caps: InputCapabilities,
+    seq: u64,
+    barrier: u64,
     active_epoch: Arc<AtomicU64>,
-    presented_epoch: Option<u64>,
+    last_pointer: Option<(u16, u16)>,
 }
 
 impl ViewerInput {
@@ -2495,18 +2674,27 @@ impl ViewerInput {
         self.datagrams = None;
     }
 
-    pub fn send_raw_pointer_datagram(&self, packet: PointerDatagram) -> io::Result<()> {
-        let Some(datagrams) = &self.datagrams else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
-        datagrams.send(&packet.encode())
+    pub fn capabilities(&self) -> InputCapabilities {
+        self.caps
+    }
+
+    pub fn input_stamp(&self) -> Option<InputStamp> {
+        if self.grant.has_changed().is_err() {
+            return None;
+        }
+        self.stamp.filter(|s| {
+            s.media_epoch == self.active_epoch.load(Ordering::Acquire)
+                && Some(*s) == *self.grant.borrow()
+        })
+    }
+
+    pub fn next_input_seq(&self) -> Option<u64> {
+        self.input_stamp()?;
+        self.seq.checked_add(1)
     }
 
     pub async fn send_pointer_fallback(&mut self, x: u16, y: u16) -> io::Result<()> {
-        self.control_tx
-            .write_control(&ViewerControl::PointerFallback { x, y })
-            .await
-            .map_err(remote_stream_error)
+        self.send_input(ViewerEvent::Pointer { x, y }, false).await
     }
 
     pub async fn request_keyframe(
@@ -2575,35 +2763,14 @@ impl ViewerInput {
     }
 
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
-        match event {
-            ViewerEvent::Pointer { x, y } => {
-                // A datagram sent before Presented can arrive after it on the host.
-                if self.presented_epoch != Some(self.active_epoch.load(Ordering::Relaxed)) {
-                    return Ok(());
-                }
-                if let Some(datagrams) = &self.datagrams {
-                    let seq = self.motion_seq.wrapping_add(1).max(1);
-                    self.motion_seq = seq;
-                    let packet = PointerDatagram {
-                        session_id: self.session_id,
-                        motion_seq: seq,
-                        x,
-                        y,
-                    };
-                    if datagrams.send(&packet.encode()).is_ok() {
-                        return Ok(());
-                    }
-                    self.datagrams = None;
-                }
-                self.control_tx
-                    .write_control(&ViewerControl::PointerFallback { x, y })
-                    .await
-                    .map_err(remote_stream_error)
-            }
+        let control = match event {
             ViewerEvent::Presented {
                 media_epoch,
                 sequence,
             } => {
+                if media_epoch != self.active_epoch.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 self.control_tx
                     .write_control(&ViewerControl::Presented {
                         media_epoch,
@@ -2611,51 +2778,118 @@ impl ViewerInput {
                     })
                     .await
                     .map_err(remote_stream_error)?;
-                self.presented_epoch = Some(media_epoch);
-                Ok(())
+                if self.input_stamp().is_none() {
+                    // Never queue a user event waiting for a future grant.
+                    let grant = self
+                        .grant
+                        .wait_for(|s| s.is_some_and(|s| s.media_epoch == media_epoch));
+                    if let Ok(Ok(new)) =
+                        tokio::time::timeout(Duration::from_millis(400), grant).await
+                    {
+                        if self.stamp != *new {
+                            self.stamp = *new;
+                            self.seq = 0;
+                            self.barrier = 0;
+                            self.last_pointer = None;
+                        }
+                    }
+                }
+                return Ok(());
             }
             ViewerEvent::RequestKeyframe {
                 media_epoch,
                 reason,
-            } => self
-                .control_tx
-                .write_control(&ViewerControl::RequestKeyframe {
-                    media_epoch,
-                    reason,
-                })
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::Button { button, down } => self
-                .control_tx
-                .write_control(&ViewerControl::Button { button, down })
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::Key { usage, down } => self
-                .control_tx
-                .write_control(&ViewerControl::Key { usage, down })
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::Wheel { delta } => self
-                .control_tx
-                .write_control(&ViewerControl::Wheel { delta })
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::ReleaseInput => self
-                .control_tx
-                .write_control(&ViewerControl::ReleaseInput)
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::SendCtrlAltDel => self
-                .control_tx
-                .write_control(&ViewerControl::SendCtrlAltDel)
-                .await
-                .map_err(remote_stream_error),
-            ViewerEvent::KeepAlive => self
-                .control_tx
-                .write_control(&ViewerControl::KeepAlive)
-                .await
-                .map_err(remote_stream_error),
+            } => ViewerControl::RequestKeyframe {
+                media_epoch,
+                reason,
+            },
+            ViewerEvent::KeepAlive => match self.input_stamp() {
+                Some(stamp) => ViewerControl::LeasePulse { stamp },
+                None => ViewerControl::KeepAlive,
+            },
+            other => {
+                if matches!(other, ViewerEvent::Button { .. })
+                    && let Some((x, y)) = self.last_pointer.take()
+                {
+                    self.send_pointer_fallback(x, y).await?;
+                }
+                return self.send_input(other, true).await;
+            }
+        };
+        self.control_tx
+            .write_control(&control)
+            .await
+            .map_err(remote_stream_error)
+    }
+
+    async fn send_input(&mut self, event: ViewerEvent, allow_ds: bool) -> io::Result<()> {
+        let Some(stamp) = self.input_stamp() else {
+            return Ok(());
+        };
+        if !self.caps.allows(&event) {
+            return Ok(());
         }
+        let seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("input sequence exhausted"))?;
+        match &event {
+            ViewerEvent::TouchFrame(f)
+                if f.geometry_generation != stamp.geometry_generation || f.seq != seq =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stale touch frame",
+                ));
+            }
+            ViewerEvent::TextCommit(t)
+                if t.geometry_generation != stamp.geometry_generation || !t.is_valid() =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid text commit",
+                ));
+            }
+            _ => {}
+        }
+        let release = event == ViewerEvent::ReleaseInput;
+        let packet = InputPacket {
+            stamp,
+            seq,
+            barrier: self.barrier,
+            event,
+        };
+        // Only the wire encoder can confirm a snapshot is datagram-safe.
+        if allow_ds
+            && let Some(ds) = &self.datagrams
+            && packet.event.is_snapshot()
+            && let Some(bytes) = packet.encode_datagram()
+        {
+            if ds.send(&bytes).is_ok() {
+                self.seq = seq;
+                if let ViewerEvent::Pointer { x, y } = packet.event {
+                    self.last_pointer = Some((x, y));
+                }
+                return Ok(());
+            }
+            self.datagrams = None;
+        }
+        self.control_tx
+            .write_control(&ViewerControl::Input(packet))
+            .await
+            .map_err(remote_stream_error)?;
+        self.seq = seq;
+        self.barrier = seq;
+        self.last_pointer = None;
+        if release {
+            self.stamp = None;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(400),
+                self.grant.wait_for(|s| *s != Some(stamp)),
+            )
+            .await;
+        }
+        Ok(())
     }
 }
 
@@ -2953,7 +3187,7 @@ impl Provider {
     }
 
     pub(crate) fn receive_datagram(&self, peer_id: EndpointId, packet: Bytes) {
-        let Some(parsed) = PointerDatagram::decode(&packet) else {
+        let Some(parsed) = InputPacket::decode_datagram(&packet) else {
             return;
         };
         let fence = {
@@ -3138,9 +3372,12 @@ impl Provider {
         let request = async {
             let data = transport.stream(false).await?;
             let (mut control_tx, mut control_rx) = data.split();
-            let hello: ClientHello =
-                tokio::time::timeout(OPEN_TIMEOUT, control_rx.read_control()).await??;
-            if hello.version != PROTOCOL_VERSION || hello.session_id == 0 {
+            let mut hello: ClientHello = tokio::time::timeout(
+                OPEN_TIMEOUT,
+                control_rx.read_control_limited(wire::HELLO_BYTES),
+            )
+            .await??;
+            if hello.validate().is_err() {
                 let _ = control_tx
                     .write_control(&HostHandshake::Rejected {
                         issue: StreamIssue::InvalidMedia,
@@ -3152,6 +3389,7 @@ impl Provider {
                     "desktop stream protocol is not supported by this host",
                 ));
             }
+            hello.datagrams &= transport.datagrams(wire::MAX_DATAGRAM_BYTES).is_some();
             let (motion_tx, motion_rx) = mpsc::channel(64);
             let motion_fence = Arc::new(MotionFence::new(
                 *transport.remote_id().as_bytes(),
@@ -3164,7 +3402,7 @@ impl Provider {
                     active.motion_fence = Some(motion_fence.clone());
                 }
             }
-            let initial_settings = hello.stream_settings();
+            let initial_settings = hello.settings;
             let (settings_tx, _settings_rx) = watch::channel(initial_settings);
             let (ready_tx, _ready_rx) = watch::channel(false);
             let (control_out_tx, control_out_rx) = mpsc::channel(64);
@@ -3177,7 +3415,9 @@ impl Provider {
                 connection,
                 classify: Arc::new(resources.member_path_classifier()),
                 session_id: hello.session_id,
-                codec: hello.codec,
+                granted: InputCapabilities::default(),
+                audio_capture: AudioCaptureKind::None,
+                offer: hello,
                 initial_settings,
                 settings_tx,
                 cancel: cancel.clone(),
@@ -3207,7 +3447,7 @@ impl Provider {
         };
         let result = match request {
             Ok(session) => {
-                let run = host.provider.serve(session.codec, session);
+                let run = host.provider.serve(session);
                 tokio::pin!(run);
                 tokio::select! {
                     biased;
@@ -3441,6 +3681,20 @@ impl NativeClient {
         target: EndpointAddr,
         settings: StreamSettings,
     ) -> Result<Viewer, ClientError> {
+        self.open_desktop_stream_with_capabilities_at(
+            target,
+            settings,
+            ViewerCapabilities::desktop(settings.codec),
+        )
+        .await
+    }
+
+    pub async fn open_desktop_stream_with_capabilities_at(
+        &self,
+        target: EndpointAddr,
+        settings: StreamSettings,
+        capabilities: ViewerCapabilities,
+    ) -> Result<Viewer, ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
         let peer_key = VerifyingKey::from_bytes(target.id.as_bytes())?;
@@ -3456,26 +3710,24 @@ impl NativeClient {
             .resources
             .connect_service(target, MemberService::DesktopStream)
             .await?;
-        let datagrams = transport.datagrams(POINTER_DATAGRAM_BYTES);
+        let mut datagrams = transport.datagrams(wire::MAX_DATAGRAM_BYTES);
         let data = transport.stream(true).await?;
         let (mut control_tx, mut control_rx) = data.split();
 
         let hello = ClientHello {
             version: PROTOCOL_VERSION,
             session_id,
-            codec: settings.codec,
-            resolution_cap: settings.resolution_cap,
-            target_fps: settings.target_fps,
-            max_bitrate: settings.max_bitrate,
-            host_display_mode: settings.host_display_mode,
-            display_id: settings.display_id,
-            client_monitor_size: settings.client_monitor_size,
-            constant_fps: settings.constant_fps,
-            audio_enabled: settings.audio_enabled,
+            settings,
+            codecs: capabilities.codecs,
+            strict_codec: capabilities.strict_codec,
+            inputs: capabilities.inputs,
+            opus_48k_stereo: capabilities.opus_48k_stereo,
+            datagrams: capabilities.datagrams && datagrams.is_some(),
         };
+        hello.validate()?;
         let ready = tokio::time::timeout(OPEN_TIMEOUT, async {
             control_tx
-                .write_control(&hello)
+                .write_control_limited(&hello, wire::HELLO_BYTES)
                 .await
                 .map_err(remote_stream_error)?;
             let response: HostHandshake = control_rx
@@ -3484,7 +3736,7 @@ impl NativeClient {
                 .map_err(remote_stream_error)?;
             match response {
                 HostHandshake::Ready(ready) => {
-                    wire::validate_host_ready(session_id, settings.codec, &ready)?;
+                    hello.validate_ready(&ready)?;
                     Ok::<_, io::Error>(ready)
                 }
                 HostHandshake::Rejected { issue, detail } => Err(issue_to_io(issue, detail)),
@@ -3497,6 +3749,11 @@ impl NativeClient {
             active_display_id: ready.active_display_id,
             mode_notice: ready.mode_notice.clone(),
         };
+        if !ready.datagrams {
+            datagrams = None;
+        }
+        let (grant_tx, grant) = watch::channel(None);
+        let caps = ready.inputs;
         let video_control_mailbox = VideoControlMailbox::new();
         let audio_control = Arc::new(audio_session::AudioControlMailbox::default());
         let (viewer_audio_enabled_tx, viewer_audio_enabled_rx) =
@@ -3528,6 +3785,43 @@ impl NativeClient {
                         res = control_rx.read_control_limited::<HostControl>(wire::HOST_CONTROL_BYTES) => res,
                     };
                     match incoming {
+                        Ok(HostControl::InputGranted {
+                            stamp,
+                            caps: granted,
+                        }) => {
+                            if stamp.session_id != session_id || !stamp.valid() || granted != caps {
+                                demux_audio_cancel.cancel();
+                                demux_video_mailbox.push_error(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "invalid desktop input grant",
+                                ));
+                                break;
+                            }
+                            grant_tx.send_replace(Some(stamp));
+                            demux_video_mailbox.note_activity();
+                        }
+                        Ok(HostControl::Released { stamp }) => {
+                            grant_tx.send_if_modified(|s| {
+                                if *s == Some(stamp) {
+                                    *s = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            demux_video_mailbox.note_activity();
+                        }
+                        Ok(reset @ HostControl::MediaReset { media_epoch, .. }) => {
+                            grant_tx.send_if_modified(|s| {
+                                if s.is_some_and(|stamp| stamp.media_epoch < media_epoch) {
+                                    *s = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            demux_video_mailbox.push_control(reset);
+                        }
                         Ok(HostControl::AudioReset {
                             audio_epoch,
                             reason,
@@ -3601,9 +3895,12 @@ impl NativeClient {
             media_rx,
             audio_cancel_error,
             current_media: None,
+            pending_media: None,
+            codecs: hello.codecs,
+            rotation: ready.rotation,
             active_epoch: active_epoch.clone(),
             codec: ready.codec,
-            encoder_name: ready.encoder_name,
+            encoder_name: ready.encoder_name.clone(),
             width: ready.width,
             height: ready.height,
             frame_chain: VideoFrameChain::new(Instant::now()),
@@ -3617,10 +3914,13 @@ impl NativeClient {
             datagrams,
             viewer_audio_enabled: viewer_audio_enabled_tx,
             audio_slot,
-            session_id,
-            motion_seq: 0,
+            grant,
+            stamp: None,
+            caps,
+            seq: 0,
+            barrier: 0,
             active_epoch,
-            presented_epoch: None,
+            last_pointer: None,
         };
         Ok(Viewer {
             session_id,
@@ -3628,6 +3928,7 @@ impl NativeClient {
             audio_epoch: ready.audio_epoch,
             audio_state: ready.audio_state,
             host_muted: ready.host_muted,
+            ready,
             video,
             input,
             audio: Some(audio),
@@ -3732,7 +4033,6 @@ mod ctrl_alt_del_tests {
     impl DesktopStreamHost for DummyHost {
         fn serve(
             &self,
-            _codec: Codec,
             _session: HostSession,
         ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
             Box::pin(async { Ok(()) })
@@ -3819,106 +4119,5 @@ mod ctrl_alt_del_tests {
             gate.try_acquire(t0 + Duration::from_millis(500)).is_some(),
             "acquire after cooldown and completion must succeed"
         );
-    }
-
-    #[test]
-    fn motion_fence_handles_u32_motion_seq_wraparound_and_epoch_reset() {
-        let peer = [7u8; 32];
-        let (tx, mut rx) = mpsc::channel(8);
-        let fence = MotionFence::new(peer, 42, tx);
-
-        // Input rejected until epoch 1 first frame is sent and presented.
-        assert!(!fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: 1,
-                x: 10,
-                y: 20,
-            },
-        ));
-        fence.mark_first_frame_sent(1);
-        assert!(fence.mark_presented(1));
-
-        // Sequence 0 is always invalid.
-        assert!(!fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: 0,
-                x: 1,
-                y: 2,
-            },
-        ));
-
-        // Wraparound u32::MAX -> 1 -> 2 must be accepted while duplicates and
-        // stale pre-wrap packets are rejected.
-        assert!(fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: u32::MAX - 1,
-                x: 100,
-                y: 200,
-            },
-        ));
-        assert!(fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: u32::MAX,
-                x: 101,
-                y: 201,
-            },
-        ));
-        assert!(fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: 1,
-                x: 102,
-                y: 202,
-            },
-        ));
-        assert!(!fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: 1,
-                x: 999,
-                y: 999,
-            },
-        ));
-        assert!(!fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: u32::MAX,
-                x: 999,
-                y: 999,
-            },
-        ));
-        assert!(fence.on_datagram(
-            peer,
-            PointerDatagram {
-                session_id: 42,
-                motion_seq: 2,
-                x: 103,
-                y: 203,
-            },
-        ));
-        assert_eq!(rx.try_recv().ok(), Some((100, 200)));
-        assert_eq!(rx.try_recv().ok(), Some((101, 201)));
-        assert_eq!(rx.try_recv().ok(), Some((102, 202)));
-        assert_eq!(rx.try_recv().ok(), Some((103, 203)));
-
-        // Epoch reset closes the input fence until epoch 2 is sent and presented.
-        fence.begin_reset(2);
-        assert!(!fence.is_input_ready());
-        assert!(!fence.mark_presented(1));
-        assert!(!fence.mark_presented(2));
-        fence.mark_first_frame_sent(2);
-        assert!(fence.mark_presented(2));
-        assert!(fence.is_input_ready());
     }
 }

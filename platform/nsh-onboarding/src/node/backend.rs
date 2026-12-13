@@ -15,6 +15,8 @@ use crate::links;
 #[cfg(any(windows, target_os = "android", test))]
 use crate::shares;
 
+#[cfg(target_os = "linux")]
+use miocube_native::desktop_stream::DesktopStreamHost;
 #[cfg(test)]
 use miocube_native::native_client::ClientStatus;
 use miocube_native::{
@@ -70,6 +72,60 @@ pub(crate) use file_selection::{FileController, SelectionDone};
 
 mod service_ipc;
 mod standalone_api;
+
+// The production module is Android-only; exercise its lease on Linux too.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "../android_stream_host.rs"]
+mod android_stream_host;
+
+#[cfg(target_os = "android")]
+fn android_stream_provider() -> Arc<dyn miocube_native::desktop_stream::DesktopStreamHost> {
+    Arc::new(crate::android_stream_host::AndroidDesktopStreamHost)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) async fn restore_android_stream(client: &NativeClient) {
+    let status = client.desktop_stream_status();
+    if status.enabled
+        && !status.host_ready
+        && let Err(error) = client
+            .restore_desktop_stream_host(android_stream_provider())
+            .await
+    {
+        eprintln!("恢复 Android 屏幕共享失败：{error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_stream_provider() -> Result<Arc<dyn DesktopStreamHost>, ClientError> {
+    use miocube_native::{
+        linux_desktop_session::{SessionKind, session_kind},
+        linux_desktop_stream::LinuxDesktopStreamHost,
+    };
+
+    // Only inspect the session environment here. X11 and FFmpeg open on viewer admission.
+    if session_kind() != SessionKind::X11 {
+        return Err("Linux 屏幕共享需要原生 X11 图形会话".into());
+    }
+    Ok(Arc::new(LinuxDesktopStreamHost::new()?))
+}
+
+#[cfg(target_os = "linux")]
+async fn set_linux_stream_enabled(client: &NativeClient, enabled: bool) -> Result<(), ClientError> {
+    let host = enabled.then(linux_stream_provider).transpose()?;
+    client.set_desktop_stream_host_enabled(enabled, host).await
+}
+
+#[cfg(target_os = "linux")]
+async fn restore_linux_stream(client: &NativeClient) -> Result<(), ClientError> {
+    let status = client.desktop_stream_status();
+    if status.enabled && !status.host_ready {
+        client
+            .restore_desktop_stream_host(linux_stream_provider()?)
+            .await?;
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -1289,6 +1345,25 @@ impl JobHost {
                     } => {
                         client.set_desktop_input_enabled(enabled).await?;
                     }
+                    #[cfg(target_os = "linux")]
+                    UserControlRequest::SetLocalServiceEnabled {
+                        service: AclService::DesktopStream,
+                        enabled,
+                    } => {
+                        set_linux_stream_enabled(&client, enabled).await?;
+                    }
+                    #[cfg(target_os = "android")]
+                    UserControlRequest::SetLocalServiceEnabled {
+                        service: AclService::DesktopStream,
+                        enabled,
+                    } => {
+                        client
+                            .set_desktop_stream_host_enabled(
+                                enabled,
+                                enabled.then(android_stream_provider),
+                            )
+                            .await?;
+                    }
                     UserControlRequest::SetLocalServicePeerRule {
                         service: AclService::DesktopInput,
                         peer,
@@ -1435,7 +1510,11 @@ impl Controller {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn set_client(&mut self, client: NativeClient) {
+    async fn set_client(&mut self, client: NativeClient) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = restore_linux_stream(&client).await {
+            eprintln!("恢复 Linux 屏幕共享失败：{error}");
+        }
         self.attach_client(Arc::new(client));
     }
 
@@ -1799,7 +1878,7 @@ impl Controller {
         self.invitation = std::fs::read(self.path.join("client.invitation"))
             .ok()
             .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
-        self.set_client(client);
+        self.set_client(client).await;
         Ok(())
     }
 
@@ -2734,6 +2813,8 @@ impl Controller {
 }
 
 struct VirtualWork {
+    #[cfg(target_os = "android")]
+    wifi_epoch: u64,
     action: Action,
     operation: &'static str,
     updating: bool,
@@ -2792,6 +2873,8 @@ impl VirtualWork {
             state.provider_acl.remote
         };
         Ok(Self {
+            #[cfg(target_os = "android")]
+            wifi_epoch: miocube_native::virtual_network::tun::android::wifi_epoch(),
             action,
             operation,
             updating,
@@ -2815,6 +2898,8 @@ impl NodeBackend<'_> {
 
     async fn run_virtual(&self, work: VirtualWork) -> Result<VirtualOutcome, ClientError> {
         let VirtualWork {
+            #[cfg(target_os = "android")]
+            wifi_epoch,
             action,
             operation,
             updating,
@@ -2841,7 +2926,18 @@ impl NodeBackend<'_> {
                 }
             }
             Action::AdvertiseSubnetRoute { .. } => {
-                return Err("Android 客户端仅作为虚拟组网消费端，不支持宣告本地子网。".into());
+                let NodeBackend::Standalone(client) = self else {
+                    return Err("MioCube 节点未运行。".into());
+                };
+                if !client.android_vpn_member() {
+                    return Err("仅网络成员可宣告 Wi-Fi 网段。".into());
+                }
+                if !client.android_virtual_network_runtime().running {
+                    return Err("请先授权并启用 Android VPN。".into());
+                }
+                if wifi_epoch != miocube_native::virtual_network::tun::android::wifi_epoch() {
+                    return Err("Wi-Fi 已变更，请刷新后重新确认网段。".into());
+                }
             }
             Action::AcceptSubnetRoute {
                 mode: miocube_types::virtual_network::SubnetAcceptMode::BareIpv4,
@@ -3004,6 +3100,12 @@ impl Controller {
         action: crate::desktop_stream::Action,
     ) -> Result<(), ClientError> {
         // Non-Windows tests can exercise host commands over a duplex control pipe.
+        #[cfg(target_os = "linux")]
+        if !self.is_service_attached()
+            && let crate::desktop_stream::Action::HostEnabled(enabled) = &action
+        {
+            return set_linux_stream_enabled(self.client()?, *enabled).await;
+        }
         if self.is_service_attached()
             && let Some(request) = stream_host_request(&action)
         {
@@ -3240,7 +3342,7 @@ impl Controller {
             Ok(client) => {
                 #[cfg(not(target_os = "android"))]
                 {
-                    self.set_client(client);
+                    self.set_client(client).await;
                     Ok(())
                 }
                 #[cfg(target_os = "android")]
@@ -3289,7 +3391,7 @@ impl Controller {
                 }
                 #[cfg(not(target_os = "android"))]
                 {
-                    self.set_client(client);
+                    self.set_client(client).await;
                     self.invitation = Some(invitation);
                 }
                 Ok::<_, ClientError>(())
@@ -3444,7 +3546,15 @@ impl Controller {
             None
         };
         let host_features = if stage == Stage::Ready {
-            Some(host_features::read_host_features(&client, &self.path, true, cfg!(windows)).await)
+            Some(
+                host_features::read_host_features(
+                    &client,
+                    &self.path,
+                    true,
+                    cfg!(any(windows, target_os = "android")),
+                )
+                .await,
+            )
         } else {
             None
         };
@@ -5066,7 +5176,7 @@ mod tests {
             ActiveClient::default(),
             selection_tx,
         );
-        node.set_client(client);
+        node.set_client(client).await;
         let path = base.join("card.txt");
         async fn prepare(
             node: &mut Controller,

@@ -1,0 +1,68 @@
+# MioCube Windows x64 安装器
+
+在 Linux 仓库根目录执行。先用现有 NSH 构建入口得到一份完整的 Windows 包，取其 JSON 回执的 `bundle` 路径。日常双机回归用 `--debug`，终验时改为 `--release`。
+
+```sh
+rtk proxy python3 scripts/build_nsh_windows.py --debug
+rtk proxy python3 scripts/build_windows_installer.py --bundle <bundle目录> --version 1.2.3
+```
+
+版本采用三个十进制整数（各 0–65535，不加前导零）。安装器使用这个版本作升级比较和系统登记；打包时应选取同版构建。输入包括 `MioCube-Onboarding.exe`、`miocube.exe`、`wintun.dll`、`WINTUN-LICENSE.txt` 和整个 `media-runtime/`，其中必须有桥接 DLL 和四个 FFmpeg DLL。打包器拒绝链接、Windows 重名和不安全的路径。机器安装不包含外部分享身份包、MSIX 或分享 Shell DLL，不启用开发者模式。
+
+`/usr/bin/makensis` 生成 `.artifacts/runs/win-installer-*/MioCube-Setup-1.2.3-x64.exe`。同目录的 `manifest.json` 记录载荷相对路径、字节数和 SHA-256，`build.json` 与标准输出记录编译器版本、产物路径、大小、SHA-256 和文件表。沿用仓库产物缓存和最近 3 份运行目录的轮转规则。清单校验文件完整性，不提供发布者认证；当前阶段只分发可信构建机交付的测试件。
+
+## 安装、修复和卸载
+
+在 Windows 11 x64 上运行安装器并接受 UAC。默认目录为 `%ProgramFiles%\MioCube`。再次运行同版包可修复；较新版执行就地升级，较旧版默认拒绝。已有安装请沿用原目录。静默示例（cmd）：
+
+```bat
+MioCube-Setup-1.2.3-x64.exe /S
+MioCube-Setup-1.2.3-x64.exe /S /D=C:\Program Files\MioCube-Lab
+"%ProgramFiles%\MioCube\Uninstall.exe" /S
+```
+
+第二行是另选目录的示例，不能与第一行并装。`/D=` 放在最后，完整路径不加引号。只接受 64 位 Program Files 下的直接子目录 `MioCube` 或 `MioCube-*`。现有服务必须是相同受管安装的 LocalSystem 服务；外部开发部署、无法验证的旧宿主、重解析点及程序目录中的陌生文件会阻止接管。先由原部署流程处理冲突，不要直接删除机器数据。
+
+升级会短暂停机。请先结束传输和串流；若其他登录会话的伴随进程未退出，请从对应托盘退出再试。安装完成页可选择以交互用户启动，找不到非提升的 Shell 令牌时请自行从开始菜单打开。新终端用 `where miocube` 检查 PATH。
+
+卸载默认保留 `%ProgramData%\MioCube` 的受保护机器身份。**仅在明确要丢弃身份时**勾选「同时删除本机身份和配置」，或执行：
+
+```bat
+"%ProgramFiles%\MioCube\Uninstall.exe" /S /PURGE_IDENTITY
+```
+
+清除在卸载提交后执行，只清理已识别的本机状态。已收文件、未知文件和非空的无关目录保留。清除本机身份不会替你在网络上撤销该节点。
+
+## 中断恢复与返回码
+
+NSIS 只负责提升、向导、解包和生成卸载器。临时 `miocube.exe internal-installer apply` 从 `--payload-dir` 读取清单，并从它的同级读取 NSIS 生成的 `Uninstall.exe`。`apply` 和 `uninstall` 都要求 `--install-dir` 及 `--data-dir`。机器操作使用系统自带的 64 位 Windows PowerShell、CIM、任务计划和 SCM；服务登记、修复、注销由正式路径的宿主执行。
+
+事务助手在 `%ProgramFiles%\MioCube.install` 持久化日志、恢复程序和同卷暂存/备份，通过 SYSTEM 启动任务 `MioCube Installer Recovery` 在异常重启后恢复，成功清理后解除任务。`Staging` 丢弃暂存，`Applying`、`Rollback` 或 `RecoveryNeeded` 恢复旧目录与服务，`Verified` 完成提交，`Committed` 只完成待清理项。不要手动清空事务目录。需要手动恢复时，在提升的 cmd 中执行：
+
+```bat
+"%ProgramFiles%\MioCube.install\recover.exe" internal-installer recover
+```
+
+| 退出码 | 操作 |
+| --- | --- |
+| 0 | 已完成 |
+| 3010 | 已提交，有延迟清理；重启后再操作 |
+| 1 | 操作失败，已回滚；检查日志、占用及服务状态 |
+| 2 | 参数或预检拒绝；检查目录、版本、清单及服务归属 |
+| 4 | 恢复或清理尚未完成；保留备份，排除冲突后运行恢复入口 |
+
+NSIS 默认卸载会自复制并交给子进程。自动化若需取得实际事务返回码，先把 `Uninstall.exe` 复制到独立受保护的临时目录，再等待该副本执行 `/S _?=C:\Program Files\MioCube`（目标改成实际目录，`_?=` 最后且不加引号），不要直接用原目录的卸载器加 `_?=` 锁住程序目录。
+
+## 主线程验证
+
+```sh
+rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline -p miocube-native -p miocube-cli --lib
+rtk proxy python3 scripts/build_nsh_windows.py --check
+rtk proxy python3 -m unittest scripts/test_windows_installer.py
+```
+
+Python 测试使用模拟载荷和真正的 makensis，检查 PE、DPI 声明及 JSON 回执。再用实际 NSH 包构建相邻两个版本，在两台测试机分别检查：
+
+- 交互和静默新装后确认 64 位卸载登记、开始菜单、机器 PATH 和托盘的普通用户令牌。运行 `miocube status --service-name MioCubeHostService --json`，要求 `snapshot.host_mode=windows_service`；未配置时为 `stage=unconfigured`、退出码 3。
+- 配置后记录节点 ID。验证升级、同版修复、拒绝降级、默认卸载后重装；在线时要求退出码 0、节点 ID 不变。另一台保留服务停止和原启动类型，安装后仍停止，人工启动后对比节点 ID。
+- 用可丢弃的测试身份验证明确清除和已收文件保留。中断测试分别覆盖替换前后、注册后、健康核验前、已验证未清理；检查恢复后的文件清单、服务运行与启动类型、PATH 类型及条目归属。

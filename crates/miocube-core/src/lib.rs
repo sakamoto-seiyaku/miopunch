@@ -20,6 +20,7 @@ pub mod control_protocol;
 pub mod credential_custody;
 pub mod custody_protocol;
 pub mod data_stream;
+pub mod desktop_stream_wire;
 pub mod device_name;
 pub mod device_operation;
 pub mod device_protocol;

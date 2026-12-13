@@ -67,7 +67,6 @@ struct AudioTestHost {
 impl DesktopStreamHost for AudioTestHost {
     fn serve(
         &self,
-        _codec: Codec,
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
@@ -116,7 +115,7 @@ impl Drop for DropSignal {
     }
 }
 
-async fn setup_admitted_pair() -> (
+pub(super) async fn setup_admitted_pair() -> (
     tempfile::TempDir,
     NativeClient,
     NativeClient,
@@ -181,7 +180,7 @@ async fn next_audio_only(audio: &mut AudioStreamReceiver) -> ViewerAudioEvent {
 
 #[tokio::test]
 async fn audio_stream_decoupled_from_video_resets_toggles_and_revocation() {
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(DEFAULT_AUDIO_BACKLOG_BUDGET, Duration::from_millis(150));
     let (_root, host, viewer, mut rule, granted) = setup_admitted_pair().await;
     let provider = VerifyingKey::from_bytes(host.address().id.as_bytes()).unwrap();
@@ -202,6 +201,10 @@ async fn audio_stream_decoupled_from_video_resets_toggles_and_revocation() {
         .open_desktop_stream_with_settings_at(host.address(), StreamSettings::default())
         .await
         .unwrap();
+    assert_eq!(
+        view.ready().audio_capture,
+        miocube_native::desktop_stream::AudioCaptureKind::WindowsLoopback
+    );
     assert_eq!(view.audio_state(), AudioHostState::ProcessLoopback);
     assert!(view.host_muted());
     assert_eq!(view.encoder_name(), Some("custom-av1"));

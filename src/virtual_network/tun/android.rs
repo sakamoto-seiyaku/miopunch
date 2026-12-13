@@ -3,8 +3,8 @@
 use std::{
     future::poll_fn,
     io,
-    net::IpAddr,
-    os::fd::OwnedFd,
+    net::{IpAddr, Ipv4Addr},
+    os::fd::{BorrowedFd, OwnedFd},
     sync::{
         Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,10 +21,11 @@ use tokio::{
     task::spawn_blocking,
 };
 
+use super::super::lan_forward::{LanInterfaceBinding, SnatFlowMeta};
 use super::{
-    BoxFuture, HostNetworkInventory, MIOCUBE_TUN_MTU, TunAddressConfig, TunApplied, TunConfig,
-    TunDesired, TunDriver, TunError, TunIdentity, TunRoute, TunRouteIntent, bump_roaming, closed,
-    register_fd,
+    AndroidExitBinding, BoxFuture, ExitCandidate, HostNetworkInventory, MIOCUBE_TUN_MTU,
+    TunAddressConfig, TunApplied, TunConfig, TunDesired, TunDriver, TunError, TunIdentity,
+    TunRoute, TunRouteIntent, bump_roaming, closed, register_fd,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +47,38 @@ pub struct AndroidTunLease {
 /// One NetworkCallback snapshot, excluding MioCube's own VPN.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AndroidNetworkInventory {
+    pub wifi_epoch: u64,
+    pub physical_subnets: Vec<ExitCandidate>,
     pub physical_prefixes: Vec<TunRoute>,
     pub overlay_prefixes: Vec<(String, IpAddr, u8)>,
     pub local_ips: Vec<IpAddr>,
+}
+
+impl AndroidNetworkInventory {
+    fn validated(mut self) -> Self {
+        use super::Ipv4Cidr;
+        let private = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+            .map(|range| range.parse::<Ipv4Cidr>().unwrap());
+        self.physical_subnets.retain(|candidate| {
+            let nic = &candidate.physical;
+            let prefix = nic.cidr;
+            let overlay_conflict = self.overlay_prefixes.iter().any(|(_, ip, len)| {
+                let IpAddr::V4(ip) = ip else { return false };
+                Ipv4Cidr::new(*ip, *len).is_ok_and(|overlay| overlay.overlaps(&prefix))
+            });
+            private.iter().any(|range| prefix.is_subnet_of(range))
+                && !overlay_conflict
+                && nic.on_link
+                && !nic.interface_name.is_empty()
+                && nic.interface_index > 0
+                && prefix.contains_unicast_host(nic.local_ip)
+                && self.local_ips.contains(&IpAddr::V4(nic.local_ip))
+                && candidate.android.is_some_and(|id| {
+                    id.network_handle != 0 && (1..=self.wifi_epoch).contains(&id.network_generation)
+                })
+        });
+        self
+    }
 }
 
 pub trait AndroidVpnHost: Send + Sync {
@@ -59,6 +89,14 @@ pub trait AndroidVpnHost: Send + Sync {
     /// Release service-side state. Safe before establishment and after onRevoke.
     fn close_tun(&self, lease_generation: u64) -> io::Result<()>;
     fn network_inventory(&self) -> io::Result<AndroidNetworkInventory>;
+    /// Synchronously select the exact Network, protect the socket and recheck
+    /// both lifetimes. The descriptor must not escape this call.
+    fn bind_lan_socket(
+        &self,
+        fd: BorrowedFd<'_>,
+        network: AndroidExitBinding,
+        vpn_lease_generation: u64,
+    ) -> io::Result<()>;
 }
 
 #[derive(Default)]
@@ -66,6 +104,8 @@ struct Registry {
     host: Option<Arc<dyn AndroidVpnHost>>,
     active: Weak<Shared>,
     inventory: Option<AndroidNetworkInventory>,
+    wifi_epoch: u64,
+    exits: Weak<super::super::NativeVirtualNetwork>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
@@ -98,21 +138,137 @@ fn active_owner() -> Option<Arc<Shared>> {
     REGISTRY.lock().unwrap().active.upgrade()
 }
 
+pub(in crate::virtual_network) fn watch_exits(owner: Weak<super::super::NativeVirtualNetwork>) {
+    REGISTRY.lock().unwrap().exits = owner;
+}
+
+fn exit_owner() -> Option<Arc<super::super::NativeVirtualNetwork>> {
+    REGISTRY.lock().unwrap().exits.upgrade()
+}
+
+fn fence_exits() {
+    if let Some(owner) = exit_owner() {
+        owner.fence_android_exits();
+    }
+}
+
+/// Fence a local offer command while it waits for the Android worker.
+pub fn wifi_epoch() -> u64 {
+    REGISTRY.lock().unwrap().wifi_epoch
+}
+
+/// HostService batches snapshots. Fence loss separately, before a replacement
+/// with the same handle can be included in the next inventory.
+pub fn on_wifi_changed(handle: u64, epoch: u64) {
+    {
+        let mut registry = REGISTRY.lock().unwrap();
+        if epoch < registry.wifi_epoch {
+            return;
+        }
+        registry.wifi_epoch = epoch;
+        if let Some(snapshot) = &mut registry.inventory {
+            snapshot.physical_subnets.retain(|entry| {
+                entry
+                    .android
+                    .is_some_and(|id| id.network_handle != handle || id.network_generation >= epoch)
+            });
+        }
+    }
+    fence_exits();
+    bump_roaming(&ROAMING);
+}
+
+pub(in crate::virtual_network) fn binding_failed(
+    pin: &LanInterfaceBinding,
+    flow: &SnatFlowMeta,
+    reason: &io::Error,
+) {
+    if let Some(owner) = exit_owner() {
+        owner.android_binding_failed(pin, flow, reason);
+    }
+}
+
+fn active_lease() -> Option<(Arc<Shared>, u64)> {
+    let owner = active_owner()?;
+    let generation = {
+        let state = owner.io.lock().unwrap();
+        if state.rebuilding || state.packet.is_none() {
+            return None;
+        }
+        state.generation?
+    };
+    Some((owner, generation))
+}
+
+pub(in crate::virtual_network) fn current_binding(
+    pin: &LanInterfaceBinding,
+    dst: Option<Ipv4Addr>,
+) -> bool {
+    active_lease().is_some()
+        && REGISTRY
+            .lock()
+            .unwrap()
+            .inventory
+            .as_ref()
+            .is_some_and(|snapshot| {
+                pin.android.is_some()
+                    && dst.is_none_or(|ip| !snapshot.local_ips.contains(&IpAddr::V4(ip)))
+                    && snapshot
+                        .physical_subnets
+                        .iter()
+                        .any(|entry| pin.matches(entry))
+            })
+}
+
+pub(in crate::virtual_network) fn bind_socket(
+    fd: BorrowedFd<'_>,
+    pin: &LanInterfaceBinding,
+) -> io::Result<()> {
+    let unavailable = || io::Error::new(io::ErrorKind::NotConnected, "Android VPN 尚未就绪");
+    let (owner, generation) = active_lease().ok_or_else(unavailable)?;
+    let network = pin
+        .android
+        .filter(|_| current_binding(pin, None))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Wi-Fi 已变更，请重新确认网段",
+            )
+        })?;
+    owner.host.bind_lan_socket(fd, network, generation)?;
+    if active_lease().is_none_or(|(_, live)| live != generation) {
+        return Err(unavailable());
+    }
+    if !current_binding(pin, None) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "Wi-Fi 已变更，请重新确认网段",
+        ));
+    }
+    Ok(())
+}
+
 pub fn on_vpn_revoked(generation: u64) {
-    if let Some(shared) = active_owner() {
-        shared.stop(Some(generation), true);
+    if let Some(shared) = active_owner()
+        && shared.stop(Some(generation), true)
+    {
+        fence_exits();
     }
 }
 
 pub fn on_vpn_destroyed(generation: u64) {
-    if let Some(shared) = active_owner() {
-        shared.stop(Some(generation), false);
+    if let Some(shared) = active_owner()
+        && shared.stop(Some(generation), false)
+    {
+        fence_exits();
     }
 }
 
 pub fn suspend_data_plane() {
-    if let Some(shared) = active_owner() {
-        shared.stop(None, false);
+    if let Some(shared) = active_owner()
+        && shared.stop(None, false)
+    {
+        fence_exits();
     }
 }
 
@@ -139,7 +295,18 @@ pub fn update_interface_identity(generation: u64, name: String, index: u32) {
 /// None invalidates the snapshot: the next inventory read queries the host.
 pub fn notify_android_network_changed(inventory: Option<AndroidNetworkInventory>) {
     let mut registry = REGISTRY.lock().unwrap();
-    registry.inventory = inventory;
+    if inventory
+        .as_ref()
+        .is_some_and(|s| s.wifi_epoch < registry.wifi_epoch)
+    {
+        return;
+    }
+    if let Some(snapshot) = &inventory {
+        registry.wifi_epoch = snapshot.wifi_epoch;
+    }
+    registry.inventory = inventory.map(AndroidNetworkInventory::validated);
+    drop(registry);
+    fence_exits();
     bump_roaming(&ROAMING);
 }
 
@@ -163,7 +330,11 @@ fn network_inventory() -> io::Result<AndroidNetworkInventory> {
     loop {
         let (host, generation) = {
             let registry = REGISTRY.lock().unwrap();
-            if let Some(snapshot) = &registry.inventory {
+            if let Some(snapshot) = registry
+                .inventory
+                .as_ref()
+                .filter(|s| s.wifi_epoch >= registry.wifi_epoch)
+            {
                 return Ok(snapshot.clone());
             }
             (registry.host()?, *ROAMING.borrow())
@@ -173,10 +344,21 @@ fn network_inventory() -> io::Result<AndroidNetworkInventory> {
         let result = host.network_inventory();
         let mut registry = REGISTRY.lock().unwrap();
         if generation == *ROAMING.borrow() {
-            if let Some(snapshot) = &registry.inventory {
+            if let Some(snapshot) = registry
+                .inventory
+                .as_ref()
+                .filter(|s| s.wifi_epoch >= registry.wifi_epoch)
+            {
                 return Ok(snapshot.clone());
             }
-            let snapshot = result?;
+            let snapshot = result?.validated();
+            if snapshot.wifi_epoch < registry.wifi_epoch {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Wi-Fi inventory superseded",
+                ));
+            }
+            registry.wifi_epoch = snapshot.wifi_epoch;
             registry.inventory = Some(snapshot.clone());
             return Ok(snapshot);
         }
@@ -193,9 +375,10 @@ pub(in crate::virtual_network) fn cached_inventory() -> io::Result<Vec<(String, 
         .ok_or_else(|| io::Error::other("Android network inventory unavailable"))
 }
 
-pub(super) fn inventory() -> io::Result<HostNetworkInventory> {
+pub(in crate::virtual_network) fn inventory() -> io::Result<HostNetworkInventory> {
     let snapshot = network_inventory()?;
     Ok(HostNetworkInventory {
+        physical_subnets: snapshot.physical_subnets,
         physical_prefixes: snapshot.physical_prefixes,
         overlay_prefixes: snapshot.overlay_prefixes,
         local_ips: snapshot.local_ips,
@@ -322,11 +505,11 @@ impl Shared {
         }
     }
 
-    fn stop(&self, generation: Option<u64>, revoked: bool) {
+    fn stop(&self, generation: Option<u64>, revoked: bool) -> bool {
         // Do not wait for establish/Java while holding the packet lock.
         let mut state = self.io.lock().unwrap();
-        if generation.is_some() && (state.generation != generation || *self.shutdown.borrow()) {
-            return;
+        if *self.shutdown.borrow() || (generation.is_some() && state.generation != generation) {
+            return false;
         }
         if revoked {
             self.revoked.store(true, Ordering::Release);
@@ -335,6 +518,7 @@ impl Shared {
         state.packet.take();
         self.shutdown.send_replace(true);
         bump_roaming(&ROAMING);
+        true
     }
 
     fn retire_slot(&self, control: &mut Control) -> io::Result<()> {
@@ -348,6 +532,7 @@ impl Shared {
         }
         control.applied_spec = None;
         if let Some(generation) = control.retiring_generation {
+            fence_exits();
             self.host.close_tun(generation)?;
             control.retiring_generation = None;
         }
@@ -631,7 +816,7 @@ mod tests {
     };
     use tokio::{sync::oneshot, time::timeout};
 
-    // Both lifecycle tests install a process-wide VpnService.
+    // Lifecycle tests share the process-wide VpnService registry.
     static HOST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
     fn active_generation() -> u64 {
@@ -684,6 +869,8 @@ mod tests {
         builds: AtomicU32,
         closes: AtomicU32,
         fail_close: AtomicBool,
+        deny_lan: AtomicBool,
+        lose_on_bind: AtomicBool,
         last_close: AtomicU64,
         peer: Mutex<Option<UnixStream>>,
         inventory: Mutex<AndroidNetworkInventory>,
@@ -734,6 +921,24 @@ mod tests {
             Ok(())
         }
 
+        fn bind_lan_socket(
+            &self,
+            fd: BorrowedFd<'_>,
+            network: AndroidExitBinding,
+            vpn_lease_generation: u64,
+        ) -> io::Result<()> {
+            assert_eq!(vpn_lease_generation, active_generation());
+            assert_eq!(network.network_handle, 42);
+            let _flags = fcntl_getfl(fd)?;
+            if self.lose_on_bind.swap(false, Ordering::Relaxed) {
+                on_wifi_changed(network.network_handle, network.network_generation + 1);
+            }
+            if self.deny_lan.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+
         fn network_inventory(&self) -> io::Result<AndroidNetworkInventory> {
             Ok(self.inventory.lock().unwrap().clone())
         }
@@ -777,6 +982,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wifi_candidates_and_borrowed_socket_are_fenced_by_network_and_vpn() {
+        use std::os::fd::AsFd;
+        let _host = HOST_LOCK.lock().await;
+        clear_revocation();
+        let host = Arc::new(MockHost::default());
+        register_android_vpn_host(host.clone());
+        let tun = AndroidTun::open(TunConfig::default()).unwrap();
+        let network = AndroidExitBinding {
+            network_handle: 42,
+            network_generation: 7,
+        };
+        let physical = super::super::PhysicalSubnetInfo {
+            cidr: "192.168.4.156/24".parse().unwrap(),
+            interface_name: "wlan0".into(),
+            interface_index: 15,
+            local_ip: "192.168.4.156".parse().unwrap(),
+            on_link: true,
+            metric: 0,
+        };
+        let candidate = ExitCandidate {
+            physical: physical.clone(),
+            android: Some(network),
+        };
+        let mut gateway = candidate.clone();
+        gateway.physical.on_link = false;
+        let mut no_index = candidate.clone();
+        no_index.physical.interface_index = 0;
+        let mut public = candidate.clone();
+        public.physical.cidr = "203.0.113.0/24".parse().unwrap();
+        public.physical.local_ip = "203.0.113.1".parse().unwrap();
+        let snapshot = AndroidNetworkInventory {
+            wifi_epoch: 7,
+            physical_subnets: vec![candidate.clone(), gateway, no_index, public.clone()],
+            physical_prefixes: vec![TunRoute::V4(physical.cidr)],
+            local_ips: vec![physical.local_ip.into(), public.physical.local_ip.into()],
+            ..Default::default()
+        };
+        let mut conflict = snapshot.clone();
+        conflict
+            .overlay_prefixes
+            .push(("other".into(), physical.local_ip.into(), 25));
+        assert!(conflict.validated().physical_subnets.is_empty());
+        notify_android_network_changed(Some(snapshot.clone()));
+        let probed = super::super::probe_host_network_inventory().unwrap();
+        assert_eq!(probed.physical_subnets, [candidate]);
+        assert_eq!(
+            probed.physical_subnets,
+            tun.host_network_inventory().unwrap().physical_subnets
+        );
+        let pin = LanInterfaceBinding {
+            local_ip: physical.local_ip,
+            interface_name: physical.interface_name,
+            interface_index: physical.interface_index,
+            subnet: physical.cidr,
+            android: Some(network),
+        };
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let bind = || bind_socket(socket.as_fd(), &pin);
+        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::NotConnected);
+        tun.apply_config(desired(1)).await.unwrap();
+        bind().unwrap();
+        host.deny_lan.store(true, Ordering::Relaxed);
+        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        host.deny_lan.store(false, Ordering::Relaxed);
+        host.lose_on_bind.store(true, Ordering::Relaxed);
+        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::AddrNotAvailable);
+        notify_android_network_changed(Some(snapshot));
+        assert!(!current_binding(&pin, None));
+        assert!(socket.local_addr().is_ok());
+        tun.close().await.unwrap();
+        REGISTRY.lock().unwrap().wifi_epoch = 0;
+    }
+
+    #[tokio::test]
     async fn stale_revoke_cannot_close_pending_or_active_generation() {
         let _host = HOST_LOCK.lock().await;
         timeout(Duration::from_secs(5), async {
@@ -785,16 +1064,18 @@ mod tests {
             register_android_vpn_host(host.clone());
             let tun = Arc::new(AndroidTun::open(TunConfig::default()).unwrap());
             assert!(!tun.guarantees_physical_precedence());
-            let error = crate::virtual_network::subnet_exit::SubnetExitProvider::platform()
-                .probe_advertisable_exits()
-                .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(
+                crate::virtual_network::subnet_exit::SubnetExitProvider::platform()
+                    .probe_advertisable_exits()
+                    .is_ok()
+            );
             assert_eq!(host.builds.load(Ordering::Relaxed), 0);
             let mut roaming = tun.subscribe_roaming().unwrap();
             let snapshot = AndroidNetworkInventory {
                 physical_prefixes: vec![TunRoute::V4("192.168.1.0/24".parse().unwrap())],
                 overlay_prefixes: vec![("other".into(), "fd01::".parse().unwrap(), 64)],
                 local_ips: vec!["192.168.1.2".parse().unwrap()],
+                ..Default::default()
             };
             notify_android_network_changed(Some(snapshot.clone()));
             roaming.changed().await.unwrap();

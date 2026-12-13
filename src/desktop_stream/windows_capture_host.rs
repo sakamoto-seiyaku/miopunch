@@ -1857,46 +1857,91 @@ where
 
     fn serve(
         &self,
-        codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let mut initial_settings = session.initial_settings();
-            initial_settings.codec = codec;
-            let open = self.open_encoder.clone();
-            let evidence = self
-                .evidence
-                .as_ref()
-                .map(|(root, next)| attempt_directory(root, next.fetch_add(1, Ordering::Relaxed)))
-                .transpose()?;
-            let cancel = session.cancellation().child_token();
-            let _stop_on_drop = cancel.clone().drop_guard();
-            let desktop_policy = self.desktop_policy;
-            let SpawnedCapturePipeline {
-                ready,
-                frames: source,
-                controls: controls_rx,
-                active_monitor,
-                worker_done,
-            } = spawn_capture_pipeline(
-                open,
-                CapturePipelineInputs {
-                    initial_settings,
-                    evidence,
-                    display_restore: self.display_restore.clone(),
-                    desktop_policy,
-                    cancel: cancel.clone(),
-                    keyframe: session.keyframe_request(),
-                    backlog: session.backlog_signal(),
-                    media_backlog_resets: session.media_backlog_resets(),
-                    settings_rx: session.settings_updates(),
-                    telemetry: CaptureTelemetry::Direct(session.telemetry()),
-                    session_lease: Some(session.lease.clone()),
-                },
-            )?;
-            let ((topology, capture), mut worker_done_rx) =
-                await_capture_ready(&cancel, ready, worker_done).await?;
             let mut session = session;
+            let desktop_policy = self.desktop_policy;
+            let mut candidates = session
+                .offer()
+                .initial_codecs()
+                .to_vec()
+                .into_iter()
+                .peekable();
+            let (
+                topology,
+                capture,
+                mut worker_done_rx,
+                source,
+                controls_rx,
+                active_monitor,
+                cancel,
+                _stop_on_drop,
+            ) = loop {
+                let codec = candidates.next().expect("validated nonempty codec offer");
+                session.select_codec(&[codec])?;
+                let initial_settings = session.initial_settings();
+                let open = self.open_encoder.clone();
+                let evidence = self
+                    .evidence
+                    .as_ref()
+                    .map(|(root, next)| {
+                        attempt_directory(root, next.fetch_add(1, Ordering::Relaxed))
+                    })
+                    .transpose()?;
+                let cancel = session.cancellation().child_token();
+                let stop_on_drop = cancel.clone().drop_guard();
+                let SpawnedCapturePipeline {
+                    ready,
+                    frames: source,
+                    controls: controls_rx,
+                    active_monitor,
+                    worker_done,
+                } = spawn_capture_pipeline(
+                    open,
+                    CapturePipelineInputs {
+                        initial_settings,
+                        evidence,
+                        display_restore: self.display_restore.clone(),
+                        desktop_policy,
+                        cancel: cancel.clone(),
+                        keyframe: session.keyframe_request(),
+                        backlog: session.backlog_signal(),
+                        media_backlog_resets: session.media_backlog_resets(),
+                        settings_rx: session.settings_updates(),
+                        telemetry: CaptureTelemetry::Direct(session.telemetry()),
+                        session_lease: Some(session.lease.clone()),
+                    },
+                )?;
+                match await_capture_ready(&cancel, ready, worker_done).await {
+                    Ok(((topology, capture), done)) => {
+                        break (
+                            topology,
+                            capture,
+                            done,
+                            source,
+                            controls_rx,
+                            active_monitor,
+                            cancel,
+                            stop_on_drop,
+                        );
+                    }
+                    // await_capture_ready has joined and retired this capture before
+                    // the next attempt can touch the display or the hardware slot.
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Unsupported
+                            && candidates.peek().is_some()
+                            && !session.cancellation().is_cancelled() =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            session.set_input_capabilities(super::InputCapabilities::WINDOWS);
+            if self.audio_backend.is_some() {
+                session.set_audio_capture(windows_audio_host::CAPTURE_KIND);
+            }
             session.set_displays(topology);
             // Never block video/input startup waiting for WASAPI initialization:
             // publish provisional audio state immediately and let the dedicated

@@ -62,6 +62,8 @@ pub enum MouseButton {
     Left,
     Middle,
     Right,
+    X1,
+    X2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -274,6 +276,8 @@ pub enum AudioHostState {
     ProcessLoopback,
     /// Active via endpoint loopback fallback (local host speaker mute unavailable).
     EndpointLoopbackNoMute,
+    AndroidPlaybackCapture,
+    LinuxPipeWire,
     /// Paused because viewer disabled audio (`audio_enabled == false`).
     DisabledByViewer,
 }
@@ -373,14 +377,211 @@ impl Codec {
     }
 }
 
+/// Strict decimal JSON: a JS number cannot represent an arbitrary session/epoch.
+pub mod decimal {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let value = s.parse::<u64>().map_err(D::Error::custom)?;
+        if s != value.to_string() {
+            return Err(D::Error::custom("expected canonical decimal u64"));
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCaptureKind {
+    WindowsLoopback,
+    AndroidPlaybackCapture,
+    LinuxPipeWire,
+    #[default]
+    None,
+}
+
+impl AudioHostState {
+    pub fn capture_kind(self) -> AudioCaptureKind {
+        match self {
+            Self::ProcessLoopback | Self::EndpointLoopbackNoMute => {
+                AudioCaptureKind::WindowsLoopback
+            }
+            Self::AndroidPlaybackCapture => AudioCaptureKind::AndroidPlaybackCapture,
+            Self::LinuxPipeWire => AudioCaptureKind::LinuxPipeWire,
+            Self::DisabledByViewer | Self::Unavailable => AudioCaptureKind::None,
+        }
+    }
+
+    pub fn active(self) -> bool {
+        self.capture_kind() != AudioCaptureKind::None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCaptureKind {
+    Dxgi,
+    MediaProjection,
+    ShizukuMirror,
+    LinuxPipeWire,
+    LinuxX11,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rotation {
+    #[default]
+    R0,
+    R90,
+    R180,
+    R270,
+}
+
+pub const MAX_CONTACTS: u8 = 10;
+pub const MAX_TEXT_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputCapabilities {
+    pub absolute_pointer: bool,
+    pub keyboard: bool,
+    pub native_touch: bool,
+    pub max_contacts: u8,
+    pub relative_pointer: bool,
+    pub extended_mouse_buttons: bool,
+    pub horizontal_scroll: bool,
+    pub text_commit: bool,
+    pub sas: bool,
+}
+
+impl InputCapabilities {
+    pub const WINDOWS: Self = Self {
+        absolute_pointer: true,
+        keyboard: true,
+        native_touch: true,
+        max_contacts: MAX_CONTACTS,
+        relative_pointer: true,
+        extended_mouse_buttons: true,
+        horizontal_scroll: true,
+        text_commit: true,
+        sas: true,
+    };
+
+    /// Capability check for a stamped input. Session controls use a separate lane.
+    pub fn allows(self, event: &ViewerEvent) -> bool {
+        let mouse = self.absolute_pointer || self.relative_pointer;
+        match event {
+            ViewerEvent::Pointer { .. } => self.absolute_pointer,
+            ViewerEvent::Button { button, .. } => {
+                mouse
+                    && (self.extended_mouse_buttons
+                        || !matches!(button, MouseButton::X1 | MouseButton::X2))
+            }
+            ViewerEvent::Wheel { delta_x, .. } => {
+                mouse && (*delta_x == 0 || self.horizontal_scroll)
+            }
+            ViewerEvent::RelativePointer { .. } => self.relative_pointer,
+            ViewerEvent::Key { .. } => self.keyboard,
+            ViewerEvent::SendCtrlAltDel => self.sas,
+            ViewerEvent::ReleaseInput => true,
+            ViewerEvent::TextCommit(_) => self.text_commit,
+            ViewerEvent::TouchFrame(f) => {
+                self.native_touch && f.contacts.len() <= usize::from(self.max_contacts)
+            }
+            ViewerEvent::Presented { .. }
+            | ViewerEvent::RequestKeyframe { .. }
+            | ViewerEvent::KeepAlive => false,
+        }
+    }
+
+    pub fn intersection(self, other: Self) -> Self {
+        let limit = self.max_contacts.min(other.max_contacts).min(MAX_CONTACTS);
+        let native_touch = self.native_touch && other.native_touch && limit > 0;
+        Self {
+            absolute_pointer: self.absolute_pointer && other.absolute_pointer,
+            keyboard: self.keyboard && other.keyboard,
+            native_touch,
+            max_contacts: if native_touch { limit } else { 0 },
+            relative_pointer: self.relative_pointer && other.relative_pointer,
+            extended_mouse_buttons: self.extended_mouse_buttons && other.extended_mouse_buttons,
+            horizontal_scroll: self.horizontal_scroll && other.horizontal_scroll,
+            text_commit: self.text_commit && other.text_commit,
+            sas: self.sas && other.sas,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchTool {
+    Finger,
+    Stylus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TouchContact {
+    pub pointer_id: u8,
+    pub phase: TouchPhase,
+    pub x: u16,
+    pub y: u16,
+    pub tool: TouchTool,
+    pub pressure: Option<u16>,
+}
+
+/// Full snapshot in down order. Up includes the departing contact; cancel covers all contacts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TouchFrame {
+    #[serde(with = "decimal")]
+    pub geometry_generation: u64,
+    #[serde(with = "decimal")]
+    pub seq: u64,
+    #[serde(with = "decimal")]
+    pub gesture_id: u64,
+    #[serde(with = "decimal")]
+    pub sample_us: u64,
+    pub contacts: Vec<TouchContact>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TextCommit {
+    #[serde(with = "decimal")]
+    pub geometry_generation: u64,
+    #[serde(with = "decimal")]
+    pub tx: u64,
+    pub text: String,
+}
+
+impl TextCommit {
+    pub fn is_valid(&self) -> bool {
+        self.geometry_generation != 0
+            && self.tx != 0
+            && (1..=MAX_TEXT_BYTES).contains(&self.text.len())
+            && !self.text.contains('\0')
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ViewerEvent {
     Presented {
+        #[serde(with = "decimal")]
         media_epoch: u64,
+        #[serde(with = "decimal")]
         sequence: u64,
     },
     RequestKeyframe {
+        #[serde(with = "decimal")]
         media_epoch: u64,
         reason: KeyframeReason,
     },
@@ -396,12 +597,40 @@ pub enum ViewerEvent {
         usage: u16,
         down: bool,
     },
+    /// Signed Q16.16 notches (positive right/up).
     Wheel {
-        delta: i16,
+        delta_x: i32,
+        delta_y: i32,
     },
+    /// Signed Q16.16 device counts.
+    RelativePointer {
+        dx: i32,
+        dy: i32,
+    },
+    TouchFrame(TouchFrame),
+    TextCommit(TextCommit),
     ReleaseInput,
     SendCtrlAltDel,
     KeepAlive,
+}
+
+impl ViewerEvent {
+    pub fn wheel_units(x: i16, y: i16) -> Self {
+        let notch = |units: i16| (i64::from(units) * 65536 / 120) as i32;
+        Self::Wheel {
+            delta_x: notch(x),
+            delta_y: notch(y),
+        }
+    }
+    pub fn is_snapshot(&self) -> bool {
+        match self {
+            Self::Pointer { .. } => true,
+            Self::TouchFrame(f) => {
+                !f.contacts.is_empty() && f.contacts.iter().all(|c| c.phase == TouchPhase::Move)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub type IssueTime = std::time::Instant;
@@ -678,6 +907,24 @@ impl Default for ViewerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_capture_kinds_round_trip_with_stable_wire_names() {
+        for (kind, name) in [
+            (VideoCaptureKind::Dxgi, "dxgi"),
+            (VideoCaptureKind::MediaProjection, "media_projection"),
+            (VideoCaptureKind::ShizukuMirror, "shizuku_mirror"),
+            (VideoCaptureKind::LinuxPipeWire, "linux_pipe_wire"),
+            (VideoCaptureKind::LinuxX11, "linux_x11"),
+        ] {
+            let json = serde_json::to_value(kind).unwrap();
+            assert_eq!(json, name);
+            assert_eq!(
+                serde_json::from_value::<VideoCaptureKind>(json).unwrap(),
+                kind
+            );
+        }
+    }
 
     #[test]
     fn volume_clamps_at_each_step_boundary() {

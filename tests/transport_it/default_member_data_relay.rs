@@ -240,7 +240,6 @@ struct TelemetryHost(mpsc::Sender<ConnectionTelemetry>);
 impl DesktopStreamHost for TelemetryHost {
     fn serve(
         &self,
-        _codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {

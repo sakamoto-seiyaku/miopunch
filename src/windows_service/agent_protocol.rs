@@ -74,6 +74,7 @@ const INPUT_TAG_STREAM_BUTTON: u8 = 2;
 const INPUT_TAG_STREAM_KEY: u8 = 3;
 const INPUT_TAG_STREAM_WHEEL: u8 = 4;
 const INPUT_TAG_STREAM_RELEASE: u8 = 5;
+const INPUT_TAG_STREAM_EXTENDED: u8 = 6;
 
 const INPUT_TAG_DESKTOP_INJECT_MOTION: u8 = 10;
 const INPUT_TAG_DESKTOP_INJECT_KEY: u8 = 11;
@@ -94,6 +95,14 @@ const INPUT_TAG_FEEDBACK: u8 = 30;
 /// focus generation and motion sequence identify the specific operation.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum AgentInputFeedback {
+    UnsupportedCapture {
+        stream_id: u64,
+        message: String,
+    },
+    StreamCapabilities {
+        stream_id: u64,
+        inputs: crate::desktop_stream::InputCapabilities,
+    },
     Route {
         generation: u64,
         result: Result<(), InputFailure>,
@@ -155,7 +164,7 @@ pub struct AgentCursorUpdate {
 }
 
 /// Binary desktop-input & stream-input event carried on `BinaryChannelKind::DesktopInputEvent`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AgentInputPacket {
     /// Service -> Agent: DesktopStream viewer input event fenced by `input_generation`.
     StreamViewer {
@@ -186,12 +195,15 @@ pub enum AgentInputPacket {
 }
 
 /// Subset of [`ViewerEvent`] forwarded from Service -> Agent for session input injection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamInputWireEvent {
     Pointer { x: u16, y: u16 },
     Button { button: MouseButton, down: bool },
     Key { usage: u16, down: bool },
-    Wheel { delta: i16 },
+    Wheel { delta_x: i32, delta_y: i32 },
+    RelativePointer { dx: i32, dy: i32 },
+    TouchFrame(crate::desktop_stream::TouchFrame),
+    TextCommit(crate::desktop_stream::TextCommit),
     ReleaseInput,
 }
 
@@ -201,7 +213,10 @@ impl StreamInputWireEvent {
             ViewerEvent::Pointer { x, y } => Some(Self::Pointer { x, y }),
             ViewerEvent::Button { button, down } => Some(Self::Button { button, down }),
             ViewerEvent::Key { usage, down } => Some(Self::Key { usage, down }),
-            ViewerEvent::Wheel { delta } => Some(Self::Wheel { delta }),
+            ViewerEvent::Wheel { delta_x, delta_y } => Some(Self::Wheel { delta_x, delta_y }),
+            ViewerEvent::RelativePointer { dx, dy } => Some(Self::RelativePointer { dx, dy }),
+            ViewerEvent::TouchFrame(f) => Some(Self::TouchFrame(f)),
+            ViewerEvent::TextCommit(t) => Some(Self::TextCommit(t)),
             ViewerEvent::ReleaseInput => Some(Self::ReleaseInput),
             ViewerEvent::Presented { .. }
             | ViewerEvent::RequestKeyframe { .. }
@@ -215,7 +230,10 @@ impl StreamInputWireEvent {
             Self::Pointer { x, y } => ViewerEvent::Pointer { x, y },
             Self::Button { button, down } => ViewerEvent::Button { button, down },
             Self::Key { usage, down } => ViewerEvent::Key { usage, down },
-            Self::Wheel { delta } => ViewerEvent::Wheel { delta },
+            Self::Wheel { delta_x, delta_y } => ViewerEvent::Wheel { delta_x, delta_y },
+            Self::RelativePointer { dx, dy } => ViewerEvent::RelativePointer { dx, dy },
+            Self::TouchFrame(f) => ViewerEvent::TouchFrame(f),
+            Self::TextCommit(t) => ViewerEvent::TextCommit(t),
             Self::ReleaseInput => ViewerEvent::ReleaseInput,
         }
     }
@@ -297,6 +315,8 @@ fn encode_mouse_button(button: MouseButton) -> u8 {
         MouseButton::Left => 0,
         MouseButton::Right => 1,
         MouseButton::Middle => 2,
+        MouseButton::X1 => 3,
+        MouseButton::X2 => 4,
     }
 }
 
@@ -305,6 +325,8 @@ fn decode_mouse_button(raw: u8) -> Result<MouseButton, IpcError> {
         0 => Ok(MouseButton::Left),
         1 => Ok(MouseButton::Right),
         2 => Ok(MouseButton::Middle),
+        3 => Ok(MouseButton::X1),
+        4 => Ok(MouseButton::X2),
         other => Err(IpcError::ProtocolViolation(format!(
             "invalid stream MouseButton code {other}"
         ))),
@@ -451,7 +473,7 @@ pub fn encode_input_packet(packet: &AgentInputPacket) -> IpcFrame {
         AgentInputPacket::StreamViewer {
             stream_id,
             input_generation,
-            event,
+            ref event,
         } => match event {
             StreamInputWireEvent::Pointer { x, y } => {
                 payload.push(INPUT_TAG_STREAM_POINTER);
@@ -464,21 +486,31 @@ pub fn encode_input_packet(packet: &AgentInputPacket) -> IpcFrame {
                 payload.push(INPUT_TAG_STREAM_BUTTON);
                 payload.extend_from_slice(&stream_id.to_le_bytes());
                 payload.extend_from_slice(&input_generation.to_le_bytes());
-                payload.push(encode_mouse_button(button));
-                payload.push(u8::from(down));
+                payload.push(encode_mouse_button(*button));
+                payload.push(u8::from(*down));
             }
             StreamInputWireEvent::Key { usage, down } => {
                 payload.push(INPUT_TAG_STREAM_KEY);
                 payload.extend_from_slice(&stream_id.to_le_bytes());
                 payload.extend_from_slice(&input_generation.to_le_bytes());
                 payload.extend_from_slice(&usage.to_le_bytes());
-                payload.push(u8::from(down));
+                payload.push(u8::from(*down));
             }
-            StreamInputWireEvent::Wheel { delta } => {
+            StreamInputWireEvent::Wheel { delta_x, delta_y } => {
                 payload.push(INPUT_TAG_STREAM_WHEEL);
                 payload.extend_from_slice(&stream_id.to_le_bytes());
                 payload.extend_from_slice(&input_generation.to_le_bytes());
-                payload.extend_from_slice(&delta.to_le_bytes());
+                payload.extend_from_slice(&delta_x.to_le_bytes());
+                payload.extend_from_slice(&delta_y.to_le_bytes());
+            }
+            StreamInputWireEvent::RelativePointer { .. }
+            | StreamInputWireEvent::TouchFrame(_)
+            | StreamInputWireEvent::TextCommit(_) => {
+                payload.push(INPUT_TAG_STREAM_EXTENDED);
+                payload.extend_from_slice(&stream_id.to_le_bytes());
+                payload.extend_from_slice(&input_generation.to_le_bytes());
+                serde_json::to_writer(&mut payload, &event.clone().into_viewer_event())
+                    .expect("serializable viewer input");
             }
             StreamInputWireEvent::ReleaseInput => {
                 payload.push(INPUT_TAG_STREAM_RELEASE);
@@ -621,13 +653,45 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                 down: decode_bool(body[18], "stream_key.down")?,
             },
         }),
-        INPUT_TAG_STREAM_WHEEL if body.len() == 18 => Ok(AgentInputPacket::StreamViewer {
+        INPUT_TAG_STREAM_WHEEL if body.len() == 24 => Ok(AgentInputPacket::StreamViewer {
             stream_id: u64::from_le_bytes(body[0..8].try_into().unwrap()),
             input_generation: u64::from_le_bytes(body[8..16].try_into().unwrap()),
             event: StreamInputWireEvent::Wheel {
-                delta: i16::from_le_bytes(body[16..18].try_into().unwrap()),
+                delta_x: i32::from_le_bytes(body[16..20].try_into().unwrap()),
+                delta_y: i32::from_le_bytes(body[20..24].try_into().unwrap()),
             },
         }),
+        INPUT_TAG_STREAM_EXTENDED
+            if (17..=16 + miocube_core::desktop_stream_wire::VIEWER_CONTROL_BYTES)
+                .contains(&body.len()) =>
+        {
+            let event: ViewerEvent = serde_json::from_slice(&body[16..])
+                .map_err(|_| IpcError::ProtocolViolation("malformed stream input".into()))?;
+            let event = match event {
+                ViewerEvent::RelativePointer { dx, dy } => {
+                    StreamInputWireEvent::RelativePointer { dx, dy }
+                }
+                ViewerEvent::TouchFrame(f)
+                    if f.geometry_generation != 0
+                        && f.seq != 0
+                        && (1..=usize::from(miocube_types::desktop_stream::MAX_CONTACTS))
+                            .contains(&f.contacts.len()) =>
+                {
+                    StreamInputWireEvent::TouchFrame(f)
+                }
+                ViewerEvent::TextCommit(t) if t.is_valid() => StreamInputWireEvent::TextCommit(t),
+                _ => {
+                    return Err(IpcError::ProtocolViolation(
+                        "invalid extended stream input".into(),
+                    ));
+                }
+            };
+            Ok(AgentInputPacket::StreamViewer {
+                stream_id: u64::from_le_bytes(body[..8].try_into().unwrap()),
+                input_generation: u64::from_le_bytes(body[8..16].try_into().unwrap()),
+                event,
+            })
+        }
         INPUT_TAG_STREAM_RELEASE if body.len() == 16 => Ok(AgentInputPacket::StreamViewer {
             stream_id: u64::from_le_bytes(body[0..8].try_into().unwrap()),
             input_generation: u64::from_le_bytes(body[8..16].try_into().unwrap()),

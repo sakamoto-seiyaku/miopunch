@@ -734,3 +734,31 @@ mod tests {
         assert_eq!(MemberLinks::try_from(dto).unwrap(), links);
     }
 }
+
+/// Conn #2 negotiates stream capabilities independently of the control RPC schema.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ViewerOpen {
+    pub version: u16,
+    pub capabilities: crate::desktop_stream::ViewerCapabilities,
+    #[serde(flatten)]
+    pub request: UserViewerClientMessage,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ViewerOpened {
+    pub version: u16,
+    pub inputs: crate::desktop_stream::InputCapabilities,
+    pub rotation: crate::desktop_stream::Rotation,
+    pub video_capture: crate::desktop_stream::VideoCaptureKind,
+    pub audio_capture: crate::desktop_stream::AudioCaptureKind,
+    #[serde(flatten)]
+    pub response: UserViewerServerMessage,
+}
+
+/// Captured when the companion queues the command, not when the pipe drains.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ViewerCommandEnvelope {
+    pub geometry_generation: u64,
+    #[serde(flatten)]
+    pub request: UserViewerClientMessage,
+}

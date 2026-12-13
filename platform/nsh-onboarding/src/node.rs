@@ -36,10 +36,21 @@ mod command_loop;
 use command_loop::{Class, Command, CommandLoop, Dispatch, NodeEpoch, Ticket};
 #[cfg(feature = "host-runtime")]
 mod runtime;
+#[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+mod web_backend;
 #[cfg(all(test, feature = "host-runtime"))]
 pub(crate) use backend::stage_from_status;
-#[cfg(feature = "host-runtime")]
+#[cfg(all(target_os = "linux", feature = "host-runtime"))]
+pub mod linux_companion;
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+pub use linux::worker;
+#[cfg(all(
+    feature = "host-runtime",
+    not(all(target_os = "linux", feature = "linux-gui"))
+))]
 pub use runtime::worker;
+#[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+pub use web_backend::worker;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Device {
@@ -101,6 +112,21 @@ impl RuntimeMode {
     }
 
     pub fn summary_line(&self) -> String {
+        #[cfg(all(target_os = "linux", feature = "host-runtime"))]
+        if let Self::ServiceAttached {
+            service_name,
+            pipe_connected,
+            ..
+        } = self
+            && service_name == "miocube (UDS)"
+        {
+            return if *pipe_connected {
+                "运行模式：Linux 伴随模式，已连接本机 miocube 守护进程"
+            } else {
+                "运行模式：Linux 伴随模式，正在等待原守护进程"
+            }
+            .into();
+        }
         match self {
             Self::Standalone => "运行模式：独立模式".into(),
             Self::ServiceAttached {
@@ -250,6 +276,8 @@ pub(crate) async fn read_android_boot(
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) web: serde_json::Value,
     #[cfg(any(target_os = "android", test))]
     pub(crate) virtual_network_runtime:
         Option<miocube_types::virtual_network::VirtualNetworkRuntimeDto>,
@@ -340,7 +368,9 @@ impl Snapshot {
     }
 
     pub(crate) fn desktop_exit_blocker(&self) -> Option<&'static str> {
-        if !self.runtime_mode.is_service_attached() {
+        if !self.runtime_mode.is_service_attached()
+            || self.runtime_mode.service_name() == Some("miocube (UDS)")
+        {
             return None;
         }
         match self.service_access_tier {
@@ -517,6 +547,8 @@ pub enum RecoveryFileOrigin {
 
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    Web(&'static str, serde_json::Value),
     PauseNetwork,
     ResumeNetwork,
     #[cfg(target_os = "android")]
@@ -899,13 +931,19 @@ impl<T> Driver<T> {
     }
 }
 
-#[cfg(not(feature = "host-runtime"))]
+#[cfg(not(any(
+    feature = "host-runtime",
+    all(target_arch = "wasm32", feature = "web-host")
+)))]
 pub use local::worker;
 
 #[cfg(not(feature = "host-runtime"))]
 pub(crate) mod local {
     use super::*;
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     use nsh_core::prelude::spawn;
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    use wasm_bindgen_futures::spawn_local as spawn;
 
     static WORKER: OnceLock<Worker> = OnceLock::new();
 
@@ -1067,5 +1105,541 @@ pub(crate) mod local {
         sender.send(Action::Quit(done)).unwrap();
         assert!(task.as_mut().poll(&mut cx).is_ready());
         assert_eq!(reply.try_recv().unwrap(), Ok(()));
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+pub(super) mod linux {
+    use super::{
+        Action, Device, LocalApiAccessTier as Tier, NetcheckState, RuntimeMode, Snapshot, Stage,
+        SubnetAcceptMode, Worker,
+        linux_companion::{Companion, Launch},
+        runtime,
+    };
+    use miocube_native::{client_host::HostLease, unix_local_api::companion::discover};
+    use miocube_types::host_ipc::{
+        ConfigEdit, GuestPhase, LocalApiPendingAction as Pending, LocalApiRequest as Request,
+        LocalApiResponse as Response, LocalApiStage as Phase, MemberRoleDto,
+    };
+    use std::{
+        ffi::OsString,
+        io,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::sync::{
+        Notify,
+        mpsc::{UnboundedReceiver, unbounded_channel},
+    };
+
+    pub(crate) struct LaunchOptions {
+        pub base: PathBuf,
+        socket: Option<PathBuf>,
+        standalone: bool,
+    }
+
+    impl LaunchOptions {
+        pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, &'static str> {
+            let (mut base, mut socket, mut standalone) = (None, None, false);
+            while let Some(arg) = args.next() {
+                let target = match arg.to_str() {
+                    Some("--standalone") if !standalone => {
+                        standalone = true;
+                        continue;
+                    }
+                    Some("--data-dir") if base.is_none() => &mut base,
+                    Some("--socket-path") if socket.is_none() => &mut socket,
+                    Some(url)
+                        if url.starts_with("miocube://")
+                            || url.starts_with("miocube-onboarding://") =>
+                    {
+                        continue;
+                    }
+                    _ => {
+                        return Err(
+                            "用法：MioCube-Onboarding [--standalone | --socket-path 路径] [--data-dir 目录]",
+                        );
+                    }
+                };
+                let path = args
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or("请提供路径")?;
+                *target = Some(std::path::absolute(path).map_err(|_| "无法解析路径")?);
+            }
+            if standalone && socket.is_some() {
+                return Err("--standalone 与 --socket-path 不能同时使用");
+            }
+            let base = base
+                .or_else(|| std::env::home_dir().map(|p| p.join(".local/share/miocube")))
+                .ok_or("请指定 --data-dir")?;
+            Ok(Self {
+                base,
+                socket,
+                standalone,
+            })
+        }
+    }
+
+    pub(crate) static OPTIONS: OnceLock<LaunchOptions> = OnceLock::new();
+    static EXIT: Notify = Notify::const_new();
+    static DONE: AtomicBool = AtomicBool::new(false);
+    pub fn request_exit() {
+        EXIT.notify_one();
+    }
+    pub fn exit_ready() -> bool {
+        DONE.load(Ordering::Acquire)
+    }
+
+    type View = Arc<Mutex<Snapshot>>;
+
+    fn publish(view: &View, snapshot: Snapshot) {
+        *view.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
+    pub fn worker(base: PathBuf) -> &'static Worker {
+        static WORKER: OnceLock<Worker> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (sender, receiver) = unbounded_channel();
+            let state = View::default();
+            let view = state.clone();
+            let failed = state.clone();
+            let thread = std::thread::Builder::new()
+                .name("miocube-linux".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(run(base, receiver, view)),
+                        Err(error) => publish(&failed, disconnected(error)),
+                    }
+                });
+            if let Err(error) = thread {
+                publish(&state, disconnected(error));
+            }
+            Worker { sender, state }
+        })
+    }
+
+    fn mode(connected: bool) -> RuntimeMode {
+        RuntimeMode::ServiceAttached {
+            service_name: "miocube (UDS)".into(),
+            pipe_connected: connected,
+            agent_active: false,
+            agent_session_id: None,
+        }
+    }
+
+    fn disconnected(error: io::Error) -> Snapshot {
+        Snapshot {
+            stage: Stage::Unavailable,
+            runtime_mode: mode(false),
+            message: format!(
+                "无法连接本机守护进程，未另启节点：{}",
+                crate::sanitize_diagnostic_text(&error.to_string())
+            ),
+            ..Default::default()
+        }
+    }
+
+    async fn resolve(base: &std::path::Path, managed: bool) -> io::Result<Launch> {
+        let options = OPTIONS.get();
+        let standalone = options.is_some_and(|o| o.standalone);
+        let explicit = options.and_then(|o| o.socket.as_deref());
+        let default = std::env::home_dir().map(|p| p.join(".local/share/miocube"));
+        if explicit.is_some() {
+            return Launch::resolve(explicit, standalone).await;
+        }
+        let local = base.join("localapi.sock");
+        let custom = default.as_deref() != Some(base);
+        let local_present = || match local.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        if custom && local_present()? {
+            return Launch::resolve(Some(&local), standalone).await;
+        }
+        if managed {
+            // Once discovery failed we may reattach, but never take a lease
+            // just because a socket disappeared between two polls.
+            let (link, _) = discover(None).await?.ok_or(io::ErrorKind::NotConnected)?;
+            return Launch::resolve(Some(link.path()), standalone).await;
+        }
+        if !custom {
+            return Launch::resolve(None, standalone).await;
+        }
+        if let Some((link, _)) = discover(None).await? {
+            return Launch::resolve(Some(link.path()), standalone).await;
+        }
+        // The supervisor leases the profile just like the daemon; the existing
+        // standalone worker separately owns base/node for the entire session.
+        let lease = HostLease::acquire(base).map_err(|e| io::Error::other(e.to_string()))?;
+        if local_present()? || discover(None).await?.is_some() {
+            return Err(io::Error::other("启动期间检测到守护进程"));
+        }
+        Ok(Launch::Standalone(lease))
+    }
+
+    async fn run(base: PathBuf, mut rx: UnboundedReceiver<Action>, view: View) {
+        let base = OPTIONS.get().map_or(base, |o| o.base.clone());
+        let mut managed = false;
+        let mut attached = loop {
+            let result = tokio::select! {
+                _ = EXIT.notified() => { DONE.store(true,Ordering::Release); return; },
+                result = resolve(&base, managed) => result,
+            };
+            match result {
+                Ok(Launch::Attached(companion)) => break companion,
+                Ok(Launch::Standalone(lease)) => {
+                    match miocube_native::check_linux_desktop_profile(lease.directory()) {
+                        Ok(()) => {
+                            standalone(lease, rx, view).await;
+                            return;
+                        }
+                        Err(error) => {
+                            managed = true;
+                            publish(&view, disconnected(error));
+                        }
+                    }
+                }
+                Err(error) => {
+                    managed = true;
+                    publish(&view, disconnected(error));
+                }
+            }
+            tokio::select! {
+                _ = EXIT.notified() => { DONE.store(true,Ordering::Release); return; },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
+            while rx.try_recv().is_ok() {}
+        };
+        let mut clock = tokio::time::interval(Duration::from_secs(2));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = attached.generation;
+        let mut snapshot = project(&attached);
+        publish(&view, snapshot.clone());
+        loop {
+            let action = tokio::select! {
+                biased;
+                _ = EXIT.notified() => break,
+                _ = clock.tick() => None,
+                action = rx.recv() => match action {Some(a)=>Some(a),None=>break},
+            };
+            if let Some(Action::RefreshVirtualNetworkAcl { provider }) = &action {
+                snapshot.provider_acl.begin_read(*provider);
+            }
+            let update = async {
+                let result = match action {
+                    Some(a) => Some(dispatch(&mut attached, a).await),
+                    None => None,
+                };
+                let refresh = attached.refresh().await;
+                (result, refresh)
+            };
+            let (result, refresh) = tokio::select! {
+                biased;
+                _ = EXIT.notified() => break,
+                outcome = update => outcome,
+            };
+            if let Err(error) = refresh {
+                snapshot = disconnected(error);
+                while rx.try_recv().is_ok() {}
+            } else {
+                let mut next = project(&attached);
+                if previous == attached.generation {
+                    next.code = snapshot.code;
+                    next.netcheck = snapshot.netcheck;
+                    next.provider_acl = snapshot.provider_acl;
+                    if result.is_none() {
+                        next.message = snapshot.message;
+                    }
+                } else {
+                    previous = attached.generation;
+                    while rx.try_recv().is_ok() {}
+                }
+                match result {
+                    Some(Ok(Response::PairingStarted { pairing_text }))
+                        if next.stage == Stage::Pairing =>
+                    {
+                        next.code = pairing_text.as_str().into()
+                    }
+                    Some(Ok(Response::Invitation { invitation_text }))
+                        if next.stage == Stage::Ready =>
+                    {
+                        next.code = invitation_text.as_str().into()
+                    }
+                    Some(Ok(Response::VirtualNetworkAcl { snapshot: rules }))
+                        if next.acl_view().selected() == Some(rules.provider) =>
+                    {
+                        next.provider_acl.rules = Some(rules);
+                        next.provider_acl.freshness = super::AclFreshness::Current;
+                    }
+                    Some(Ok(Response::Netcheck { report })) => {
+                        next.netcheck = NetcheckState::Ready(report)
+                    }
+                    Some(Ok(Response::Error { message, .. })) | Some(Err(message)) => {
+                        next.message = crate::sanitize_diagnostic_text(&message)
+                    }
+                    _ => {}
+                }
+                snapshot = next;
+            }
+            publish(&view, snapshot.clone());
+        }
+        let _ = attached.exit(|| Ok(()));
+        DONE.store(true, Ordering::Release);
+    }
+
+    async fn standalone(lease: HostLease, mut rx: UnboundedReceiver<Action>, view: View) {
+        let owner = runtime::worker(lease.directory().to_owned());
+        let mut clock = tokio::time::interval(Duration::from_millis(150));
+        let mut closing = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = EXIT.notified() => {
+                    closing = true;
+                    let stage = owner.state.lock().unwrap_or_else(|e|e.into_inner()).stage.clone();
+                    match stage {
+                        Stage::New | Stage::Down | Stage::Unavailable => break,
+                        Stage::Pairing => {let _ = owner.sender.send(Action::CancelPair);}
+                        _ => {let _ = owner.sender.send(Action::PauseNetwork);}
+                    }
+                }
+                _ = clock.tick() => {
+                    let snapshot = owner.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if closing && matches!(snapshot.stage,Stage::Down | Stage::New | Stage::Unavailable) { break; }
+                    if snapshot.last_error.is_some() {closing = false;}
+                    publish(&view,snapshot);
+                }
+                action = rx.recv(), if !closing => {
+                    let Some(action) = action else {break};
+                    if owner.sender.send(action).is_err() {break;}
+                }
+            }
+        }
+        DONE.store(true, Ordering::Release);
+    }
+
+    fn project(companion: &Companion) -> Snapshot {
+        let Some(view) = companion.view() else {
+            return disconnected(io::ErrorKind::NotConnected.into());
+        };
+        let status = &view.status;
+        let stage = match status.stage {
+            Phase::Unconfigured => Stage::New,
+            Phase::Starting => Stage::Starting,
+            Phase::Pairing => Stage::Pairing,
+            Phase::Contacting => Stage::Contacting,
+            Phase::WaitingApproval => Stage::AwaitingApproval,
+            Phase::Joining => Stage::Saving,
+            Phase::Rejected => Stage::Rejected,
+            Phase::Running
+                if status.pending_actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        Pending::RecoveryCardExport | Pending::ConfirmRecoveryCard
+                    )
+                }) =>
+            {
+                Stage::Recovery
+            }
+            Phase::Running => match status.guest_phase {
+                Some(GuestPhase::Pending) => Stage::Contacting,
+                Some(GuestPhase::Ended | GuestPhase::Expired) => Stage::GuestEnded,
+                _ => Stage::Ready,
+            },
+            Phase::Down => Stage::Down,
+            Phase::Removed => Stage::Removed,
+            Phase::RestoringAuthorization => Stage::RestoringAuthorization,
+        };
+        let mut devices = Vec::new();
+        if let Some(id) = status.node_id {
+            devices.push(Device {
+                id: id.to_string(),
+                display_name: status.alias.clone(),
+                own: true,
+                administrator: false,
+            });
+        }
+        devices.extend(view.peers.iter().map(|peer| Device {
+            id: peer.node_id.to_string(),
+            display_name: peer.alias.clone(),
+            own: false,
+            administrator: peer.role == MemberRoleDto::Administrator,
+        }));
+        Snapshot {
+            runtime_mode: mode(true),
+            service_access_tier: Some(status.access_tier),
+            network_paused: stage == Stage::Down,
+            stage,
+            guest_mode: status.guest_phase.is_some(),
+            display_name: status.alias.clone(),
+            devices,
+            has_device_alias: status.alias.is_some(),
+            host_features: view
+                .forwards
+                .as_ref()
+                .map(|entries| super::HostFeaturesSnapshot {
+                    forward_rules: Some(entries.clone()),
+                    ..Default::default()
+                }),
+            virtual_network: view.virtual_network.clone(),
+            message: companion.hint().unwrap_or_default().into(),
+            ..Default::default()
+        }
+    }
+
+    async fn dispatch(companion: &mut Companion, action: Action) -> Result<Response, String> {
+        use Action::*;
+        let tier = companion
+            .view()
+            .ok_or("连接已断开，请等待原服务恢复")?
+            .status
+            .access_tier;
+        let alias = |value: String| (!value.is_empty()).then_some(value);
+        let request = match action {
+            Retry | RefreshVirtualNetwork => Request::Status,
+            RunNetcheck => Request::Netcheck,
+            RefreshVirtualNetworkAcl { provider } => Request::VirtualNetworkAcl { provider },
+            PauseNetwork => Request::Down,
+            ResumeNetwork => Request::Up,
+            SaveAlias(alias) => Request::SetConfig(ConfigEdit::SetAlias { alias }),
+            Create(name) => Request::Init { alias: alias(name) },
+            Join {
+                invitation,
+                alias: name,
+                precode,
+            } => Request::Join {
+                credential: invitation,
+                alias: alias(name),
+                precode,
+            },
+            Pair(name) => Request::PairStart { alias: alias(name) },
+            CancelPair => Request::PairCancel,
+            RecoverySaved => Request::AcknowledgeRecoverySaved,
+            Invite => Request::InviteOneTime,
+            Decide(applicant, request_id, true) => Request::ApproveRequest {
+                applicant,
+                request_id,
+            },
+            Decide(applicant, request_id, false) => Request::RejectRequest {
+                applicant,
+                request_id,
+            },
+            ClipboardEnabled(enabled) => Request::AclSetService {
+                service: "clipboard".into(),
+                enabled,
+            },
+            ClipboardAccess(peer, allowed) => Request::AclSetPeerRule {
+                service: "clipboard".into(),
+                peer,
+                allowed,
+            },
+            SetLocalServiceEnabled { service, enabled } => Request::AclSetService {
+                service: service.as_str().into(),
+                enabled,
+            },
+            SetLocalServicePeerRule {
+                service,
+                peer,
+                allowed,
+            } => Request::AclSetPeerRule {
+                service: service.as_str().into(),
+                peer: peer.to_string(),
+                allowed,
+            },
+            AddServeRule {
+                target,
+                label,
+                allowed_peers,
+            } => Request::ServeAdd {
+                target,
+                label,
+                allowed_peers: allowed_peers.into_iter().map(|p| p.to_string()).collect(),
+            },
+            StartForward {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => Request::ForwardAddBg {
+                peer: peer.to_string(),
+                bind_addr,
+                target,
+                protocol: protocol.as_str().into(),
+            },
+            StopForward { id } => Request::ForwardRemove { id },
+            SetVirtualNetworkEnabled(enabled) => Request::SetVirtualNetworkEnabled { enabled },
+            SetVirtualNetworkPool {
+                ipv4_cidr,
+                ipv6_ula,
+            } => Request::SetVirtualNetworkPool {
+                ipv4_cidr,
+                ula_prefix: ipv6_ula,
+            },
+            AdvertiseSubnetRoute {
+                cidr,
+                label,
+                backup_for,
+            } => Request::AdvertiseSubnetRoute {
+                prefix: cidr,
+                label,
+                route_id: None,
+                backup_for_route_id: backup_for,
+            },
+            WithdrawSubnetRoute { offer_id } => Request::WithdrawSubnetRoute { offer_id },
+            ApproveSubnetRoute {
+                offer_id,
+                route_id,
+                priority,
+            } => Request::ApproveSubnetRoute {
+                offer_id,
+                approve_as_backup_for: route_id,
+                priority,
+            },
+            RevokeSubnetRoute { offer_id } => Request::RevokeSubnetRoute { offer_id },
+            AcceptSubnetRoute {
+                route_id,
+                mode,
+                preferred_provider: None,
+            } => Request::AcceptSubnetRoute {
+                route_id,
+                enabled: true,
+                via6: mode == SubnetAcceptMode::Via6,
+            },
+            UnacceptSubnetRoute { route_id } => Request::AcceptSubnetRoute {
+                route_id,
+                enabled: false,
+                via6: false,
+            },
+            _ => return Err("本机守护进程的 LocalAPI 不支持此操作，请使用 miocube CLI。".into()),
+        };
+        match (&request, tier) {
+            (Request::Status | Request::Netcheck | Request::VirtualNetworkAcl { .. }, _) => {}
+            (_, Tier::ReadOnly) => return Err("仅可查看诊断信息，需要本机操作员权限。".into()),
+            (
+                Request::Init { .. }
+                | Request::Join { .. }
+                | Request::PairStart { .. }
+                | Request::AcknowledgeRecoverySaved
+                | Request::SetVirtualNetworkPool { .. }
+                | Request::ApproveSubnetRoute { .. }
+                | Request::RevokeSubnetRoute { .. },
+                Tier::Operator,
+            ) => return Err("此操作需要本机管理员权限。".into()),
+            _ => {}
+        }
+        companion
+            .dispatch(companion.generation, request)
+            .await
+            .map_err(|_| "连接或权限已变化，请刷新后重试。".into())
     }
 }

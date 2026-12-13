@@ -843,3 +843,518 @@ mod tests {
         );
     }
 }
+
+/// Release-level transaction, separate from the host's idempotent SCM plan.
+pub mod release {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        io::{self, Error, Result},
+        path::Path,
+    };
+
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+
+    pub const HOST: &str = "MioCube-Onboarding.exe";
+    pub const CLI: &str = "miocube.exe";
+    pub const MANIFEST: &str = "manifest.json";
+    pub const UNINSTALL: &str = "Uninstall.exe";
+    const ROOT_FILES: [&str; 4] = [HOST, CLI, "wintun.dll", "WINTUN-LICENSE.txt"];
+    const MEDIA: [&str; 5] = [
+        "media-runtime/miocube_ffmpeg_bridge.dll",
+        "media-runtime/avcodec-62.dll",
+        "media-runtime/avutil-60.dll",
+        "media-runtime/swscale-9.dll",
+        "media-runtime/swresample-6.dll",
+    ];
+
+    #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct ReleaseFile {
+        pub path: String,
+        pub size: u64,
+        pub sha256: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct ReleaseManifest {
+        pub version: String,
+        pub arch: String,
+        pub files: Vec<ReleaseFile>,
+    }
+
+    fn version(value: &str) -> Result<[u16; 3]> {
+        let mut parts = value.split('.');
+        let mut numbers = [0; 3];
+        for number in &mut numbers {
+            let part = parts.next().unwrap_or_default();
+            *number = part.parse().map_err(Error::other)?;
+            if number.to_string() != part {
+                return Err(Error::other("non-canonical version"));
+            }
+        }
+        if parts.next().is_some() {
+            return Err(Error::other("expected major.minor.patch"));
+        }
+        Ok(numbers)
+    }
+
+    pub fn safe_component(part: &str) -> bool {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        !part.is_empty()
+            && !part.ends_with(['.', ' '])
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_+(). -".contains(&c))
+            && !matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+            && !(stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit()
+                && (stem.starts_with("COM") || stem.starts_with("LPT")))
+    }
+
+    pub fn reject_link(path: &Path) -> Result<fs::Metadata> {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(Error::other(format!("reparse point: {}", path.display())));
+            }
+        }
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(Error::other(format!(
+                "not a regular object: {}",
+                path.display()
+            )));
+        }
+        Ok(metadata)
+    }
+
+    pub fn digest(path: &Path) -> Result<String> {
+        let mut hash = Sha256::new();
+        io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    impl ReleaseManifest {
+        pub fn read(root: &Path) -> Result<Self> {
+            reject_link(root)?;
+            let file = root.join(MANIFEST);
+            reject_link(&file)?;
+            let manifest: Self = serde_json::from_slice(&fs::read(file)?)?;
+            manifest.validate()?;
+            Ok(manifest)
+        }
+
+        pub fn validate(&self) -> Result<()> {
+            version(&self.version)?;
+            if self.arch != "x64" {
+                return Err(Error::other("expected x64 package"));
+            }
+            let mut seen = BTreeSet::new();
+            for entry in &self.files {
+                let name = entry.path.as_str();
+                if !(ROOT_FILES.contains(&name) || name.starts_with("media-runtime/"))
+                    || !name.split('/').all(safe_component)
+                    || !seen.insert(name.to_ascii_lowercase())
+                    || entry.size == 0
+                    || entry.sha256.len() != 64
+                    || !entry
+                        .sha256
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                {
+                    return Err(Error::other(format!("invalid manifest entry: {name}")));
+                }
+            }
+            for name in ROOT_FILES.into_iter().chain(MEDIA) {
+                if !self.files.iter().any(|entry| entry.path == name) {
+                    return Err(Error::other(format!("required file missing: {name}")));
+                }
+            }
+            Ok(())
+        }
+
+        /// A repair may replace missing or damaged files, but never adopt
+        /// unrelated files. Walk the actual tree before opening nested paths.
+        pub fn inventory(&self, root: &Path, installed: bool) -> Result<Vec<ReleaseFile>> {
+            self.validate()?;
+            reject_link(root)?;
+            let mut files = Vec::new();
+            let mut pending = vec![root.to_owned()];
+            while let Some(dir) = pending.pop() {
+                for item in fs::read_dir(dir)? {
+                    let path = item?.path();
+                    let metadata = reject_link(&path)?;
+                    let name = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if metadata.is_dir()
+                        && self
+                            .files
+                            .iter()
+                            .any(|e| e.path.starts_with(&format!("{name}/")))
+                    {
+                        pending.push(path);
+                    } else if metadata.is_file()
+                        && (name == MANIFEST
+                            || (installed && name == UNINSTALL)
+                            || self.files.iter().any(|e| e.path == name))
+                    {
+                        files.push(ReleaseFile {
+                            path: name,
+                            size: metadata.len(),
+                            sha256: digest(&path)?,
+                        });
+                    } else {
+                        return Err(Error::other(format!("unmanaged release object: {name}")));
+                    }
+                }
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            Ok(files)
+        }
+
+        pub fn verify(&self, root: &Path, installed: bool) -> Result<()> {
+            let files = self.inventory(root, installed)?;
+            if self != &Self::read(root)?
+                || !self.files.iter().all(|entry| files.contains(entry))
+                || (installed
+                    && !files
+                        .iter()
+                        .any(|entry| entry.path == UNINSTALL && entry.size > 0))
+            {
+                return Err(Error::other("release inventory or SHA-256 mismatch"));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum InstallMode {
+        FreshInstall,
+        Upgrade { from_version: String },
+        RepairSameVersion,
+        ReinstallKeepingData,
+        BlockedDowngrade,
+        BlockedUntrustedPath,
+    }
+
+    pub fn install_mode(
+        old: Option<&str>,
+        new: &str,
+        data_exists: bool,
+        trusted: bool,
+        allow_downgrade: bool,
+    ) -> Result<InstallMode> {
+        use InstallMode::*;
+        let target = version(new)?;
+        Ok(match old {
+            _ if !trusted => BlockedUntrustedPath,
+            None if data_exists => ReinstallKeepingData,
+            None => FreshInstall,
+            Some(from) if version(from)? == target => RepairSameVersion,
+            Some(from) if version(from)? > target && !allow_downgrade => BlockedDowngrade,
+            Some(from) => Upgrade {
+                from_version: from.into(),
+            },
+        })
+    }
+
+    pub fn verify_status(exit: i32, status: &serde_json::Value, node: Option<&str>) -> bool {
+        let snapshot = &status["snapshot"];
+        status["status"] == "status"
+            && snapshot["host_mode"] == "windows_service"
+            && match node {
+                Some(id) => {
+                    exit == 0
+                        && snapshot["stage"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s != "unconfigured")
+                        && snapshot["node_id"] == id
+                }
+                None => {
+                    exit == 3
+                        && snapshot["stage"] == "unconfigured"
+                        && snapshot["node_id"].is_null()
+                }
+            }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    pub enum Phase {
+        Staging,
+        Applying,
+        Verified,
+        Committed,
+        Rollback,
+        RecoveryNeeded,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Step {
+        Stage,
+        Stop,
+        Switch,
+        Register,
+        Health,
+        Integrate,
+        Commit,
+        Restore,
+        Cleanup,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum FileRollback {
+        KeepOriginal,
+        RemoveNew,
+        RestoreBackup { discard_new: bool },
+    }
+
+    /// Same-volume renames make presence of the backup authoritative, even
+    /// when power was lost between moving the old tree and publishing the new.
+    pub fn file_rollback(had_target: bool, backup: bool, target: bool) -> Result<FileRollback> {
+        use FileRollback::*;
+        match (had_target, backup, target) {
+            (true, true, discard_new) => Ok(RestoreBackup { discard_new }),
+            (false, false, true) => Ok(RemoveNew),
+            (true, false, true) | (false, false, false) => Ok(KeepOriginal),
+            _ => Err(Error::other("inconsistent rollback inventory")),
+        }
+    }
+
+    /// The caller persists the next phase before performing its side effects.
+    /// A step is also the injection boundary for I/O failures or power loss.
+    impl Phase {
+        pub fn next(self, step: Step) -> Result<Self> {
+            use Phase::*;
+            use Step::*;
+            match (self, step) {
+                (Staging, Stage) => Ok(Applying),
+                (Applying, Stop | Switch | Register | Health) => Ok(Applying),
+                (Applying, Integrate) => Ok(Verified),
+                (Verified, Commit) => Ok(Committed),
+                (Applying | Rollback | RecoveryNeeded, Restore) => Ok(Rollback),
+                (Staging | Committed | Rollback, Cleanup) => Ok(self),
+                _ => Err(Error::other("invalid installer transition")),
+            }
+        }
+
+        pub fn recovery(self) -> Step {
+            match self {
+                Self::Staging | Self::Committed => Step::Cleanup,
+                Self::Verified => Step::Commit,
+                Self::Applying | Self::Rollback | Self::RecoveryNeeded => Step::Restore,
+            }
+        }
+
+        pub fn may_purge(self, uninstall: bool, requested: bool, owned: bool) -> bool {
+            self == Self::Committed && uninstall && requested && owned
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn create_transaction_directory(path: &Path) -> Result<()> {
+        super::super::create_protected_directory(path).map(drop)
+    }
+
+    #[cfg(windows)]
+    pub fn create_transaction_file(path: &Path) -> Result<fs::File> {
+        super::super::create_protected_file(path)
+    }
+
+    #[cfg(windows)]
+    pub fn publish(from: &Path, to: &Path, replace: bool) -> Result<()> {
+        crate::native_files::move_windows(from, to, replace)
+    }
+
+    #[cfg(windows)]
+    pub fn pin_machine_profile(data: &Path) -> Result<impl Drop> {
+        let config = super::ServiceConfig::new(None, Some(data.into())).map_err(Error::other)?;
+        super::super::prepare_machine_data(&config).map_err(Error::other)
+    }
+
+    /// Return only the public ID. Never pass key material to the installer.
+    #[cfg(windows)]
+    pub fn offline_node_id(data: &Path) -> Result<Option<String>> {
+        use crate::local_api::{NodeDirectory, resolve_node_directory};
+        use crate::native_network::CredentialFile;
+        use miocube_types::NodeId;
+        use p2panda_core::SigningKey;
+
+        if !data.try_exists()? {
+            return Ok(None);
+        }
+        let _guard = pin_machine_profile(data)?;
+        let NodeDirectory::Existing { node_dir } = resolve_node_directory(data)? else {
+            return Ok(None);
+        };
+        if !node_dir.join("management.sqlite").is_file()
+            || fs::metadata(node_dir.join("network.anchor"))?.len() != 64
+        {
+            return Err(Error::other("incomplete offline node state"));
+        }
+        let key = CredentialFile::NodeKey
+            .read(&node_dir)
+            .map_err(|e| Error::other(e.to_string()))?;
+        let public = SigningKey::from_bytes(&*key).verifying_key();
+        Ok(Some(NodeId::from_bytes(*public.as_bytes()).to_string()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn modes_compare_numbers_not_strings() {
+            use InstallMode::*;
+            let mode =
+                |old, data, trusted| install_mode(old, "1.10.0", data, trusted, false).unwrap();
+            assert_eq!(mode(None, false, true), FreshInstall);
+            assert_eq!(mode(None, true, true), ReinstallKeepingData);
+            assert_eq!(mode(Some("1.10.0"), true, true), RepairSameVersion);
+            assert_eq!(mode(Some("1.11.0"), true, true), BlockedDowngrade);
+            assert_eq!(mode(Some("1.9.9"), true, false), BlockedUntrustedPath);
+            assert_eq!(
+                mode(Some("1.9.9"), true, true),
+                Upgrade {
+                    from_version: "1.9.9".into()
+                }
+            );
+            assert!(install_mode(None, "1.02.3", false, true, false).is_err());
+        }
+
+        #[test]
+        fn every_crash_boundary_and_purge_policy() {
+            use Phase::*;
+            use Step::*;
+            let mut phase = Staging;
+            assert_eq!(phase.recovery(), Cleanup);
+            for step in [Stage, Stop, Switch, Register, Health, Integrate, Commit] {
+                phase = phase.next(step).unwrap();
+                let saved: Phase =
+                    serde_json::from_str(&serde_json::to_string(&phase).unwrap()).unwrap();
+                match step {
+                    Integrate => assert_eq!(saved.recovery(), Commit),
+                    Commit => assert_eq!(saved.recovery(), Cleanup),
+                    _ => {
+                        assert_eq!(saved.recovery(), Restore);
+                        let undo = saved.next(Restore).unwrap();
+                        assert_eq!(undo.recovery(), Restore);
+                        assert_eq!(RecoveryNeeded.next(Restore).unwrap(), Rollback);
+                    }
+                }
+                assert_eq!(phase.may_purge(true, true, true), phase == Committed);
+                assert!(!phase.may_purge(true, false, true));
+                assert!(!phase.may_purge(true, true, false));
+                assert!(!phase.may_purge(false, true, true));
+            }
+            assert!(Staging.next(Commit).is_err());
+            assert!(Committed.next(Restore).is_err());
+        }
+
+        #[test]
+        fn rollback_is_replayable_at_both_directory_renames() {
+            use FileRollback::*;
+            assert_eq!(file_rollback(true, false, true).unwrap(), KeepOriginal);
+            assert_eq!(
+                file_rollback(true, true, false).unwrap(),
+                RestoreBackup { discard_new: false }
+            );
+            assert_eq!(
+                file_rollback(true, true, true).unwrap(),
+                RestoreBackup { discard_new: true }
+            );
+            assert_eq!(file_rollback(false, false, true).unwrap(), RemoveNew);
+            assert_eq!(file_rollback(false, false, false).unwrap(), KeepOriginal);
+            assert!(file_rollback(true, false, false).is_err());
+            assert!(file_rollback(false, true, true).is_err());
+        }
+
+        #[test]
+        fn unconfigured_is_not_a_healthy_upgrade() {
+            let mut status = serde_json::json!({"status":"status","snapshot":{
+                "host_mode":"windows_service","stage":"unconfigured","node_id":null
+            }});
+            assert!(verify_status(3, &status, None));
+            assert!(!verify_status(3, &status, Some("old")));
+            status["snapshot"]["stage"] = "online".into();
+            status["snapshot"]["node_id"] = "old".into();
+            assert!(verify_status(0, &status, Some("old")));
+            assert!(!verify_status(0, &status, Some("different")));
+            status["snapshot"]["host_mode"] = "standalone".into();
+            assert!(!verify_status(0, &status, Some("old")));
+        }
+
+        #[test]
+        fn payload_covers_nested_media_and_detects_same_size_corruption() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            fs::create_dir_all(root.join("media-runtime/licenses")).unwrap();
+            let nested = "media-runtime/licenses/notice.txt";
+            let mut manifest = ReleaseManifest {
+                version: "1.0.0".into(),
+                arch: "x64".into(),
+                files: Vec::new(),
+            };
+            for name in ROOT_FILES.into_iter().chain(MEDIA).chain([nested]) {
+                fs::write(root.join(name), b"abc").unwrap();
+                manifest.files.push(ReleaseFile {
+                    path: name.into(),
+                    size: 3,
+                    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        .into(),
+                });
+            }
+            fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            manifest.verify(root, false).unwrap();
+            fs::write(root.join(nested), b"abd").unwrap();
+            assert!(manifest.verify(root, false).is_err());
+            fs::write(root.join(nested), b"abc").unwrap();
+            fs::write(root.join("media-runtime/extra.dll"), b"abc").unwrap();
+            assert!(manifest.verify(root, false).is_err());
+        }
+
+        #[test]
+        fn reject_traversal_duplicates_incomplete_media_and_bad_hashes() {
+            let mut manifest = ReleaseManifest {
+                version: "1.0.0".into(),
+                arch: "x64".into(),
+                files: ROOT_FILES
+                    .into_iter()
+                    .chain(MEDIA)
+                    .map(|name| ReleaseFile {
+                        path: name.into(),
+                        size: 1,
+                        sha256: "ab".repeat(32),
+                    })
+                    .collect(),
+            };
+            manifest.validate().unwrap();
+            let mut file = manifest.files.pop().unwrap();
+            assert!(manifest.validate().is_err());
+            manifest.files.push(file.clone());
+            for bad in [
+                "media-runtime/../host",
+                "media-runtime/aux.txt",
+                "media-runtime/AVUTIL-60.DLL",
+                "media-runtime/x:ads",
+            ] {
+                file.path = bad.into();
+                manifest.files.push(file.clone());
+                assert!(manifest.validate().is_err());
+                manifest.files.pop();
+            }
+            manifest.files[0].sha256 = "no".into();
+            assert!(manifest.validate().is_err());
+        }
+    }
+}

@@ -191,6 +191,15 @@ impl AgentDesktopEvents {
         topology: DisplayTopology,
     ) -> bool {
         let (codec, width, height, encoder_implementation) = capture.into_agent_parts();
+        if !self
+            .egress
+            .send_input_feedback(AgentInputFeedback::StreamCapabilities {
+                stream_id,
+                inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
+            })
+        {
+            return false;
+        }
         self.egress.send_p0_control(ControlMessage::StreamReady {
             stream_id,
             codec,
@@ -587,7 +596,16 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
                         Err(err) => {
                             drop(self.retire());
                             if !cancelled {
-                                self.events.send_stream_failed(stream_id, err.to_string());
+                                if err.kind() == io::ErrorKind::Unsupported {
+                                    self.events.egress().send_input_feedback(
+                                        AgentInputFeedback::UnsupportedCapture {
+                                            stream_id,
+                                            message: err.to_string(),
+                                        },
+                                    );
+                                } else {
+                                    self.events.send_stream_failed(stream_id, err.to_string());
+                                }
                             }
                             continue;
                         }
@@ -620,7 +638,10 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
             handle,
         }) = self.matching(stream_id).map(|s| &mut s.worker)
         {
-            *input_generation = generation.max(*input_generation);
+            if generation <= *input_generation {
+                return;
+            }
+            *input_generation = generation;
             if let Err(err) = handle.release_inputs() {
                 self.fail_input(stream_id, format!("stream input release failed: {err}"))
                     .await;
@@ -633,16 +654,11 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
             input_generation,
             handle,
         }) = self.matching(stream_id).map(|s| &mut s.worker)
-            && generation >= *input_generation
+            && generation == *input_generation
             && let Err(err) = handle.apply_viewer_event(event)
         {
-            if err.kind() == io::ErrorKind::WouldBlock {
-                // The input queue already fenced the burst and scheduled its release.
-                warn!(stream_id, %err, "stream input queue saturated; released held inputs and dropped burst");
-            } else {
-                self.fail_input(stream_id, format!("stream input apply failed: {err}"))
-                    .await;
-            }
+            self.fail_input(stream_id, format!("stream input apply failed: {err}"))
+                .await;
         }
     }
 
@@ -1653,13 +1669,14 @@ mod windows_backend {
     use tokio_util::sync::CancellationToken;
 
     use crate::{
-        desktop_input::{Button, Input, PhysicalKey, Point, Rect},
+        desktop_input::{Input, PhysicalKey, Point, Rect},
         desktop_stream::{
             AudioFrame, AudioHostSink, AudioHostState, AudioResetReason, BacklogSignal,
             CapturePipelineInputs, CaptureTelemetry, DisplayTopology, HostAudioWorker,
-            HostControlItem, HostStreamItem, MouseButton, SpawnedCapturePipeline, ViewerEvent,
-            WindowsMedia, display_routing::DesktopRect, spawn_capture_pipeline,
-            start_host_audio_with_sink,
+            HostControlItem, HostStreamItem, SpawnedCapturePipeline, ViewerEvent, WindowsMedia,
+            display_routing::DesktopRect,
+            spawn_capture_pipeline, start_host_audio_with_sink,
+            windows_stream_injector::{self, StreamInjector},
         },
         native_desktop_input::{
             Capture, CaptureQueue, DesktopHost, DesktopInputEndReason, FocusStop, HeldInput,
@@ -1842,6 +1859,7 @@ mod windows_backend {
         event: ViewerEvent,
         display: Option<DesktopRect>,
         journal: &mut InputJournal,
+        injector: &mut StreamInjector,
     ) -> io::Result<()> {
         let input = match event {
             ViewerEvent::Pointer { x, y } => {
@@ -1869,31 +1887,26 @@ mod windows_backend {
                 Input::Key { key, down }
             }
             ViewerEvent::Button { button, down } => {
-                let button = match button {
-                    MouseButton::Left => Button::Left,
-                    MouseButton::Middle => Button::Middle,
-                    MouseButton::Right => Button::Right,
-                };
+                let button = windows_stream_injector::button(button);
                 if journal.held.buttons.contains(&button) == down {
                     return Ok(());
                 }
                 Input::Button { button, down }
             }
-            ViewerEvent::Wheel { delta } => {
+            ViewerEvent::Wheel { .. }
+            | ViewerEvent::RelativePointer { .. }
+            | ViewerEvent::TouchFrame(_)
+            | ViewerEvent::TextCommit(_) => {
                 ensure_active_desktop(desktop)?;
-                return inject_event(
-                    marker,
-                    Input::Wheel {
-                        horizontal: false,
-                        delta,
-                    },
-                );
+                return injector.apply(marker, &event, display);
             }
             ViewerEvent::ReleaseInput => {
-                return journal.release_all(|input| {
+                let cancel = injector.release();
+                let release = journal.release_all(|input| {
                     ensure_active_desktop(desktop)?;
                     inject_event(marker, input)
                 });
+                return cancel.and(release);
             }
             _ => return Ok(()),
         };
@@ -1954,7 +1967,7 @@ mod windows_backend {
                 return StreamInputCmd::Apply(generation, event);
             }
             let (next, timeout) = ready
-                .wait_timeout(state, super::SNAPSHOT_POLL_INTERVAL)
+                .wait_timeout(state, std::time::Duration::from_millis(40))
                 .unwrap_or_else(|e| e.into_inner());
             state = next;
             if timeout.timed_out() {
@@ -2251,6 +2264,7 @@ mod windows_backend {
                         let mut last_status = None;
                         let mut desktop: Option<String> = None;
                         let mut release_pending = false;
+                        let mut injector = StreamInjector::default();
                         let mut cmd = StreamInputCmd::Poll;
                         loop {
                             if !matches!(cmd, StreamInputCmd::Apply(generation, _) if generation < worker_input_fence.load(Ordering::Acquire)) {
@@ -2264,23 +2278,30 @@ mod windows_backend {
                                     let mut holds = worker_holds.lock().unwrap();
                                     if changed || release_pending || matches!(cmd, StreamInputCmd::Release | StreamInputCmd::Shutdown) {
                                         operation = "release stream input";
+                                        let cancel = injector.release();
                                         holds.release_all(|input| {
                                             ensure_active_desktop(&current)?;
                                             inject_event(marker, input)
                                         })?;
+                                        cancel?;
                                         release_pending = false;
                                     }
                                     if changed {
                                         return Err(desktop_changed());
                                     }
-                                    if let StreamInputCmd::Apply(_, event) = cmd {
+                                    injector.refresh(*worker_target.lock().unwrap())?;
+                                    if let StreamInputCmd::Apply(generation, ref event) = cmd {
+                                        if generation != worker_input_fence.load(Ordering::Acquire) {
+                                            return Ok(());
+                                        }
                                         operation = "apply stream input";
                                         let target = *worker_target.lock().unwrap();
-                                        stream_input(&current, marker, event, target, &mut holds)?;
+                                        stream_input(&current, marker, event.clone(), target, &mut holds, &mut injector)?;
                                     }
                                     Ok(())
                                 })();
                                 if result.is_err() {
+                                    let _ = injector.release();
                                     // Never replay a queued press/click across
                                     // a switch. Retry only ups that we own.
                                     let (lock, _) = &*worker_input_queue;

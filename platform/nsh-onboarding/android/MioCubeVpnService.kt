@@ -9,11 +9,14 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import org.json.JSONArray
@@ -250,6 +253,70 @@ class MioCubeVpnService : VpnService() {
             }
         }
 
+        // Process lifetime, just like NativeAndroidBridge. HostService coalesces
+        // changes, which cannot distinguish loss and reuse of the same netId.
+        private data class Wifi(val network: Network, val generation: Long)
+        private val wifi = mutableMapOf<Long, Wifi>()
+        private var wifiEpoch = 0L
+
+        internal fun observeWifi(context: Context) {
+            val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = change(network, true)
+                override fun onLost(network: Network) = change(network, false)
+
+                private fun change(network: Network, available: Boolean) {
+                    val handle = network.networkHandle
+                    val epoch = synchronized(wifi) {
+                        wifiEpoch = Math.incrementExact(wifiEpoch)
+                        if (available) wifi[handle] = Wifi(network, wifiEpoch)
+                        else wifi.remove(handle)
+                        wifiEpoch
+                    }
+                    NativeAndroidBridge.nativeOnWifiChanged(handle, epoch)
+                }
+            })
+        }
+
+        // 0 success, 1 Wi-Fi lost, 2 VPN not ready, 3 access denied, 4 I/O error.
+        internal fun bindLanSocket(fd: Int, handle: Long, generation: Long, lease: Long): Int {
+            val selected = synchronized(wifi) {
+                wifi[handle]?.takeIf { it.generation == generation }
+            } ?: return 1
+            val slot = current?.takeIf {
+                it.generation == lease && it.established && !it.closing
+            } ?: return 2
+            val service = slot.service ?: return 2
+            return try {
+                // fromFd duplicates; use closes only the duplicate. Rust owns fd throughout.
+                ParcelFileDescriptor.fromFd(fd).use { copy ->
+                    selected.network.bindSocket(copy.fileDescriptor)
+                    if (!service.protect(copy.fd)) {
+                        return if (current !== slot || slot.closing || !isPrepared(service)) 2 else 3
+                    }
+                }
+                when {
+                    current !== slot || slot.closing -> 2
+                    synchronized(wifi) { wifi[handle] !== selected } -> 1
+                    else -> 0
+                }
+            } catch (_: SecurityException) {
+                3
+            } catch (failure: Exception) {
+                Log.w(TAG, "Cannot bind LAN socket", failure)
+                val cause = failure.cause as? android.system.ErrnoException
+                when {
+                    synchronized(wifi) { wifi[handle] !== selected } -> 1
+                    current !== slot || slot.closing -> 2
+                    cause?.errno == OsConstants.EACCES || cause?.errno == OsConstants.EPERM -> 3
+                    else -> 4
+                }
+            }
+        }
+
         private fun LinkProperties.hasVip(vips: Set<InetAddress>): Boolean =
             vips.isNotEmpty() && vips.all { vip -> linkAddresses.any { it.address == vip } }
 
@@ -267,6 +334,8 @@ class MioCubeVpnService : VpnService() {
         fun readNetworkInventoryJson(context: Context): String {
             val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
             val own = current
+            val (epoch, networks) = synchronized(wifi) { wifiEpoch to wifi.toMap() }
+            val candidates = JSONArray()
             val active = cm.activeNetwork
             val physical = linkedSetOf<String>()
             val overlay = linkedSetOf<Triple<String, String, Int>>()
@@ -292,10 +361,13 @@ class MioCubeVpnService : VpnService() {
                     }
                     continue
                 }
-                if (!isOverlay && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                val notVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                val selected = networks[network.networkHandle]?.takeIf {
+                    !isOverlay && notVpn && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                }
                 val addresses = JSONArray()
                 fun prefix(ip: InetAddress, length: Int) {
-                    if (length <= 0 || ip.isLoopbackAddress) return
+                    if (length <= 0 || ip.isLoopbackAddress || (!isOverlay && !notVpn)) return
                     val base = networkAddress(ip, length)
                     if (isOverlay) overlay.add(Triple(iface, base, length)) else physical.add("$base/$length")
                 }
@@ -306,7 +378,22 @@ class MioCubeVpnService : VpnService() {
                     local.add(address)
                     addresses.put(JSONObject().put("ip", address).put("prefix", link.prefixLength))
                     prefix(ip, link.prefixLength)
+                    if (selected != null && ifindex != null && ip is Inet4Address &&
+                        link.prefixLength > 0 && props.routes.any { route ->
+                            route.`interface` == iface && !route.isDefaultRoute &&
+                                route.gateway?.isAnyLocalAddress != false &&
+                                route.destination.prefixLength == link.prefixLength &&
+                                route.matches(ip) &&
+                                (Build.VERSION.SDK_INT < 33 || route.type == android.net.RouteInfo.RTN_UNICAST)
+                        }
+                    ) {
+                        candidates.put(JSONObject().put("name", iface).put("index", ifindex)
+                            .put("ip", address).put("prefix", link.prefixLength)
+                            .put("network_handle", network.networkHandle)
+                            .put("network_generation", selected.generation))
+                    }
                 }
+                if (!isOverlay && !notVpn) continue
                 for (route in props.routes) prefix(route.destination.address, route.destination.prefixLength)
                 interfaces.put(JSONObject()
                     .put("name", iface).put("index", ifindex ?: JSONObject.NULL)
@@ -314,6 +401,7 @@ class MioCubeVpnService : VpnService() {
                     .put("addresses", addresses))
             }
             return JSONObject().put("physical_prefixes", JSONArray(physical)).put("local_ips", JSONArray(local))
+                .put("wifi_epoch", epoch).put("wifi_subnets", candidates)
                 .put("interfaces", interfaces).put("vpn_identity", identity ?: JSONObject.NULL)
                 .put("overlay_prefixes", JSONArray(overlay.map { (iface, ip, prefix) ->
                     JSONObject().put("iface", iface).put("ip", ip).put("prefix", prefix)

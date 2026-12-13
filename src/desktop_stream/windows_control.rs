@@ -11,14 +11,17 @@ use miocube_windows_media::{
 };
 
 use crate::{
-    desktop_input::{Button, Input, PhysicalKey, Point, Rect},
+    desktop_input::{Input, PhysicalKey, Point, Rect},
     windows_desktop_input::{
         inject_desktop_point, inject_event, interactive_for_policy, monitor_rects,
     },
 };
 
 use super::{
-    MouseButton, ViewerEvent, display_routing::DesktopRect, viewer_input::HeldControls,
+    ViewerEvent,
+    display_routing::DesktopRect,
+    viewer_input::HeldControls,
+    windows_stream_injector::{self, StreamInjector},
 };
 
 pub(super) const STREAM_INPUT_MARKER: usize = 0x4d49_4f53;
@@ -179,6 +182,7 @@ struct WorkerState {
     policy: DesktopSwitchPolicy,
     binder: InputDesktopBinder,
     held: HeldControls,
+    injector: StreamInjector,
     pending_releases: Vec<ViewerEvent>,
     last_sync: Option<Instant>,
 }
@@ -190,6 +194,7 @@ impl WorkerState {
             policy,
             binder: InputDesktopBinder::new(policy),
             held: HeldControls::default(),
+            injector: StreamInjector::default(),
             pending_releases: Vec::new(),
             last_sync: None,
         }
@@ -224,7 +229,7 @@ impl WorkerState {
     }
 
     fn queue_pending_release(&mut self, event: ViewerEvent) {
-        self.held.record(event);
+        self.held.record(event.clone());
         if !self.pending_releases.contains(&event) {
             self.pending_releases.push(event);
         }
@@ -238,13 +243,16 @@ impl WorkerState {
                 }
             }
             ViewerEvent::Key { down: false, .. } | ViewerEvent::Button { down: false, .. } => {
-                if self.held.contains(event) {
+                if self.held.contains(event.clone()) {
                     self.queue_pending_release(event);
                 }
             }
             // Discard stale pointer/motion/wheel/press events during desktop transitions.
             ViewerEvent::Pointer { .. }
             | ViewerEvent::Wheel { .. }
+            | ViewerEvent::TouchFrame(_)
+            | ViewerEvent::TextCommit(_)
+            | ViewerEvent::RelativePointer { .. }
             | ViewerEvent::Key { down: true, .. }
             | ViewerEvent::Button { down: true, .. }
             | ViewerEvent::Presented { .. }
@@ -261,9 +269,11 @@ impl WorkerState {
         let queued = std::mem::take(&mut self.pending_releases);
         let mut iter = queued.into_iter();
         while let Some(event) = iter.next() {
-            let input = control_event_to_input(event);
+            let input = control_event_to_input(event.clone());
             if let Err(err) = self.run_with_rebind(|| inject_event(STREAM_INPUT_MARKER, input)) {
-                if self.policy.allow_secure_desktops || is_transient_desktop_error(self.policy, &err) {
+                if self.policy.allow_secure_desktops
+                    || is_transient_desktop_error(self.policy, &err)
+                {
                     self.pending_releases.push(event);
                     self.pending_releases.extend(iter);
                     break;
@@ -281,6 +291,9 @@ impl WorkerState {
                 | ViewerEvent::KeepAlive
         ) {
             return Ok(());
+        }
+        if event == ViewerEvent::ReleaseInput {
+            return self.release();
         }
         self.sync_if_due();
         if !interactive_for_policy(self.policy) {
@@ -304,9 +317,7 @@ impl WorkerState {
                 };
                 let (right, bottom) = active.edges().expect("validated monitor bounds");
                 let target = Rect::new(active.x, active.y, right, bottom);
-                let (px, py) = active
-                    .map_pointer(x, y)
-                    .expect("validated monitor bounds");
+                let (px, py) = active.map_pointer(x, y).expect("validated monitor bounds");
                 let point = Point::new(px, py);
                 let result = (|| {
                     let monitors = monitor_rects()?;
@@ -332,33 +343,24 @@ impl WorkerState {
                 }
             }
             ViewerEvent::Key { down, .. } => {
-                if down || self.held.contains(event) {
+                if down || self.held.contains(event.clone()) {
                     self.inject_control(event)?;
                 }
                 Ok(())
             }
             ViewerEvent::Button { down, .. } => {
-                if self.held.contains(event) != down {
+                if self.held.contains(event.clone()) != down {
                     self.inject_control(event)?;
                 }
                 Ok(())
             }
-            ViewerEvent::Wheel { delta } => match inject_event(
-                STREAM_INPUT_MARKER,
-                Input::Wheel {
-                    horizontal: false,
-                    delta,
-                },
-            ) {
-                Ok(()) => Ok(()),
-                Err(_) if self.policy.allow_secure_desktops => {
-                    // Rebind and drop stale wheel input without ending the session.
-                    let _ = self.binder.force_rebind();
-                    self.last_sync = Some(Instant::now());
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            },
+            ViewerEvent::Wheel { .. }
+            | ViewerEvent::RelativePointer { .. }
+            | ViewerEvent::TextCommit(_)
+            | ViewerEvent::TouchFrame(_) => {
+                self.injector
+                    .apply(STREAM_INPUT_MARKER, &event, self.monitor.get())
+            }
             ViewerEvent::ReleaseInput => self.release(),
             ViewerEvent::Presented { .. }
             | ViewerEvent::RequestKeyframe { .. }
@@ -368,7 +370,7 @@ impl WorkerState {
     }
 
     fn inject_control(&mut self, event: ViewerEvent) -> io::Result<()> {
-        let input = control_event_to_input(event);
+        let input = control_event_to_input(event.clone());
         let is_release = matches!(
             event,
             ViewerEvent::Key { down: false, .. } | ViewerEvent::Button { down: false, .. }
@@ -380,7 +382,7 @@ impl WorkerState {
         };
         match result {
             Ok(()) => {
-                self.held.record(event);
+                self.held.record(event.clone());
                 Ok(())
             }
             Err(_) if self.policy.allow_secure_desktops => {
@@ -402,7 +404,7 @@ impl WorkerState {
             self.last_sync = Some(Instant::now());
         }
         self.flush_pending_releases();
-        let mut failure = None;
+        let mut failure = self.injector.release().err();
         for event in self.held.releases() {
             if let Err(error) = self.inject_control(event) {
                 failure = Some(error);
@@ -419,11 +421,7 @@ fn control_event_to_input(event: ViewerEvent) -> Input {
             down,
         },
         ViewerEvent::Button { button, down } => Input::Button {
-            button: match button {
-                MouseButton::Left => Button::Left,
-                MouseButton::Middle => Button::Middle,
-                MouseButton::Right => Button::Right,
-            },
+            button: windows_stream_injector::button(button),
             down,
         },
         _ => unreachable!("not a held control"),
@@ -436,7 +434,17 @@ fn run_stream_input_worker(
     rx: std_mpsc::Receiver<StreamInputCmd>,
 ) {
     let mut state = WorkerState::new(monitor, policy);
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let cmd = match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+            Ok(cmd) => cmd,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if state.injector.refresh(state.monitor.get()).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
         match cmd {
             StreamInputCmd::Apply(event, ack) => {
                 let res = state.apply(event);

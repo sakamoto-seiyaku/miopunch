@@ -290,6 +290,8 @@ pub fn format_host_audio_status(
     host_muted: bool,
 ) -> Option<&'static str> {
     match state? {
+        AudioHostState::AndroidPlaybackCapture => Some("音频：Android 播放捕获"),
+        AudioHostState::LinuxPipeWire => Some("音频：PipeWire"),
         AudioHostState::ProcessLoopback if host_muted => Some("音频：系统采音（已静音本机）"),
         AudioHostState::ProcessLoopback => Some("音频：系统采音（本机未静音）"),
         AudioHostState::EndpointLoopbackNoMute => Some("音频：兼容回环（不静音本机）"),
@@ -1007,6 +1009,8 @@ fn format_overlay_audio_segment(status: &ViewerStatus) -> Option<String> {
     }
     let mut parts = Vec::new();
     match status.audio_state {
+        AudioHostState::AndroidPlaybackCapture => parts.push("音频：Android 播放捕获".to_owned()),
+        AudioHostState::LinuxPipeWire => parts.push("音频：PipeWire".to_owned()),
         AudioHostState::ProcessLoopback => {
             if status.audio_bitrate_kbps > 0 {
                 parts.push(format!("音频 {}k", status.audio_bitrate_kbps));

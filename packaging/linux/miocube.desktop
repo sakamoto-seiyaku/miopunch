@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MioCube
+Comment=Manage your MioCube network and desktop services
+Comment[zh_CN]=管理 MioCube 网络与桌面服务
+Exec=MioCube-Onboarding
+TryExec=MioCube-Onboarding
+Icon=miocube
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupNotify=false

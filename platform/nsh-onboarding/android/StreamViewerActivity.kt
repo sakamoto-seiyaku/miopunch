@@ -4,8 +4,6 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -28,67 +26,136 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.nio.ByteBuffer
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Suppress("DEPRECATION")
-class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
+class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardware.input.InputManager.InputDeviceListener {
     private var handle = 0L
     private var decoder: StreamDecoder? = null
     private val main = Handler(Looper.getMainLooper())
     private lateinit var screen: SurfaceView
     private lateinit var viewport: FrameLayout
     private lateinit var controls: FrameLayout
-    private lateinit var hud: TextView
-    private lateinit var rotateButton: TextView
-    private lateinit var peer: String
+    private lateinit var hud: StreamHudOverlay
+    private lateinit var editor: StreamImeInput
+    private lateinit var hardware: StreamHardwarePointer
+    private lateinit var pad: StreamOnScreenTouchpad
+    private lateinit var trackpad: StreamTouchTrackpad
+    private lateinit var cursor: TextView
+    private lateinit var adjustment: View
+    private var toolbar: View? = null
+    private var player: StreamAudioPlayer? = null
+    private var audioFailed = false
+    private var muted = false
+    private var resolution = 1080
+    private var fps = 60
+    private var peer = ""
     private var videoWidth = 0
     private var videoHeight = 0
     private var videoCodec = 0
+    private var rotation = 0
     private var displayedEpoch = 0L
     private var renderedFrames = 0
     private var hudSince = 0L
     private var resumed = false
+    private var imeVisible = false
+    private var caps = StreamCaps(0)
+    private var mode = StreamMode.DirectTouch
+    private var touching = false
+    private var cursorVisible = true
+    private var predicting = false
+    private var hotspotX = 0
+    private var hotspotY = 0
+    private var cursorX = 0.5
+    private var cursorY = 0.5
+    private val preferences by lazy { getSharedPreferences("stream", MODE_PRIVATE) }
+    private val tuning by lazy {
+        PadTuning(preferences.getInt("pointerPercent", 100), preferences.getInt("scrollPercent", 100))
+    }
+    private val devices by lazy { getSystemService(INPUT_SERVICE) as android.hardware.input.InputManager }
+    private val physical = mutableSetOf<Triple<Int, Int, Int>>()
+    private val keys = StreamKeys { usage, down -> control(KEY, usage, if (down) 1 else 0) }
+    private val native = StreamNativeMultiTouch { gesture, sample, contacts ->
+        nativeTouch(handle, gesture, sample, contacts)
+    }
+    private var flushPending = false
+    private val flush = Runnable {
+        flushPending = false
+        native.flush(SystemClock.uptimeMillis())
+    }
+    private val buttons = IntArray(5)
+    private val sink: StreamSink = object : StreamSink {
+        override fun relative(dx: Double, dy: Double) {
+            if (!caps.relative) return
+            control(RELATIVE, fixed(dx), fixed(dy))
+            cursorX = (cursorX + dx / videoWidth.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+            cursorY = (cursorY + dy / videoHeight.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+            showCursor()
+        }
+        override fun wheel(horizontal: Double, vertical: Double) {
+            control(WHEEL, if (caps.horizontal) fixed(horizontal) else 0, fixed(vertical))
+        }
+        override fun button(button: StreamButton, down: Boolean) {
+            val i = button.ordinal
+            if (i >= 3 && !caps.extended) return
+            if (down) {
+                if (buttons[i]++ == 0) control(BUTTON, i, 1)
+            } else if (buttons[i] > 0 && --buttons[i] == 0) control(BUTTON, i, 0)
+        }
+        override fun keyboard() = toggleIme()
+    }
+    private val direct = ClassicPointer(main, sink, ::point)
 
-    private enum class Gesture { IDLE, SINGLE, DRAG, TWO, TWO_SCROLL, TWO_LIFT, CANCELLED }
+    external fun nativePresented(handle: Long, epoch: Long, sequence: Long)
+    external fun nativeKeyframe(handle: Long, epoch: Long, reason: Int)
+    external fun nativeClose(handle: Long)
+    external fun nativeError(handle: Long): String?
+    external fun nativeVideo(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
+    private external fun nativeOffer(handle: Long, mask: Int)
+    private external fun nativeCaps(handle: Long): Int
+    private external fun nativeControl(handle: Long, kind: Int, a: Int, b: Int)
+    private external fun nativeText(handle: Long, text: String)
+    private external fun nativeTouch(handle: Long, gesture: Long, sample: Long, contacts: IntArray)
+    private external fun nativeAudio(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
 
-    private var gesture = Gesture.IDLE
-    private var contactTime = 0L
-    private var contactX = 0f
-    private var contactY = 0f
-    private var twoX = 0f
-    private var twoY = 0f
-    private var scrollY = 0f
-    private var cursorX = 32768
-    private var cursorY = 32768
-    private var dragPressed = false
-    private var touchSlop = 0
-    private val physical = BooleanArray(256)
-    private val sticky = BooleanArray(256)
-    private val stickyButtons = mutableMapOf<Int, TextView>()
-
-    private val hold = Runnable {
-        if (gesture == Gesture.SINGLE && canSendInput()) beginDrag(contactX, contactY)
+    private fun control(kind: Int, a: Int = 0, b: Int = 0) {
+        if (handle != 0L) nativeControl(handle, kind, a, b)
     }
 
-    private val tickHud = object : Runnable {
+    private fun fixed(value: Double) = if (value.isFinite()) (value * 65536).roundToInt() else 0
+
+    private val tick = object : Runnable {
         override fun run() {
-            if (hud.visibility != View.VISIBLE || !resumed) return
+            if (!resumed || isFinishing) return
             val now = SystemClock.elapsedRealtime()
-            val fps = (renderedFrames * 1000.0 / (now - hudSince).coerceAtLeast(1)).roundToInt()
+            val rate = (renderedFrames * 1000.0 / (now - hudSince).coerceAtLeast(1)).roundToInt()
             renderedFrames = 0
             hudSince = now
             val codec = when (videoCodec) {
                 CODEC_H264 -> "H.264"
                 CODEC_HEVC -> "HEVC"
+                CODEC_AV1 -> "AV1"
                 else -> "—"
             }
-            hud.text = "${peer.ifBlank { "MioCube" }}\n$fps FPS  ·  $codec  ·  ${videoWidth}×$videoHeight\nEpoch ${java.lang.Long.toUnsignedString(displayedEpoch)}"
+            val flags = nativeCaps(handle)
+            val state = when {
+                displayedEpoch == 0L -> "等待画面"
+                flags and 32768 == 0 -> "等待控制授权"
+                !StreamMode.entries.any(caps::supports) -> "仅观看"
+                else -> mode.title
+            }
+            val sound = when {
+                !caps.audio || audioFailed -> "无 Opus 解码"
+                muted -> "已静音"
+                flags and 16384 != 0 -> "Opus"
+                else -> "无音频"
+            }
+            hud.status("${peer.ifBlank { "MioCube" }} · $state\n$codec 硬解 · ${videoWidth}×$videoHeight · $rate FPS · $sound")
+            resumeControl()
+            if (canPoint()) hardware.resume()
             main.postDelayed(this, 1000)
         }
     }
@@ -97,50 +164,119 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(state)
         handle = intent.getLongExtra(EXTRA_HANDLE, 0)
         peer = intent.getStringExtra(EXTRA_PEER).orEmpty()
-        videoCodec = intent.getIntExtra(EXTRA_CODEC, 0)
-        videoWidth = intent.getIntExtra(EXTRA_WIDTH, 0)
-        videoHeight = intent.getIntExtra(EXTRA_HEIGHT, 0)
         if (handle == 0L) {
             finish()
             return
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         buildScreen()
         enterFullscreen()
+        devices.registerInputDeviceListener(this, main)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) { back() }
+        }
+        val id = handle
         decoder = StreamDecoder(
-            handle, main,
-            onFormat = { codec, width, height ->
+            this, id, main, offer = { mask ->
+                main.post {
+                    if (mask and 16 != 0) resolution = 720
+                    if (mask and 32 != 0) fps = 30
+                }
+                nativeOffer(id, mask)
+            },
+            onFormat = { codec, width, height, degrees ->
                 videoCodec = codec
                 videoWidth = width
                 videoHeight = height
+                rotation = degrees
                 fitSurface()
+                if (toolbar == null) negotiated(id)
             },
+            onCursor = ::updateCursor,
             onPresented = { epoch ->
+                val first = displayedEpoch != epoch
                 displayedEpoch = epoch
+                if (first) resumeControl()
                 renderedFrames++
             },
             onSyncLost = {
                 displayedEpoch = 0
+                renderedFrames = 0
                 releaseAllInputs()
             },
             onEnded = { message ->
                 if (!isFinishing && !isDestroyed) {
-                    if (message != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    if (message != null) notice(message)
                     finish()
                 }
             },
         ).also { it.start() }
     }
 
+    private fun negotiated(id: Long) {
+        caps = StreamCaps(nativeCaps(id))
+        val saved = preferences.getString("mode.$peer", null)
+        val preferred = StreamMode.entries.find { it.name == saved }
+            ?: if (caps.android && caps.contacts > 0) StreamMode.NativeMultiTouch else StreamMode.DirectTouch
+        mode = preferred.takeIf(caps::supports) ?: StreamMode.entries.firstOrNull(caps::supports)
+            ?: StreamMode.DirectTouch
+        if (!caps.supports(mode)) notice("对方未提供触屏或鼠标控制")
+        else if (preferred != mode) notice("对方不支持${preferred.title}，已切换为${mode.title}")
+        if (caps.windows && caps.keyboard && caps.relative && Build.VERSION.SDK_INT >= 34) {
+            hardware.three = preferences.getBoolean("three", false)
+            hardware.four = preferences.getBoolean("four", false)
+        }
+        pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
+        toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
+        if (caps.audio) {
+            player = StreamAudioPlayer(this, { bytes, meta -> nativeAudio(id, bytes, meta) },
+                { control(AUDIO, if (it) 1 else 0) }, {
+                    audioFailed = true
+                    notice("无法播放串流音频，已静音")
+                    hud.refresh()
+                }).also { it.start() }
+            listen()
+        }
+        hud.refresh()
+    }
+
     private fun buildScreen() {
         viewport = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        screen = SurfaceView(this).apply {
+        val config = ViewConfiguration.get(this)
+        val metrics = resources.displayMetrics
+        fun density(dpi: Float) = (dpi.takeIf { it.isFinite() && it > 0 } ?: (metrics.density * 160)) / 25.4
+        screen = object : SurfaceView(this) {
+            override fun onPointerCaptureChange(hasCapture: Boolean) {
+                super.onPointerCaptureChange(hasCapture)
+                hardware.changed(hasCapture)
+            }
+        }.apply {
+            isFocusableInTouchMode = true
             holder.addCallback(this@StreamViewerActivity)
             contentDescription = "远程桌面"
-            setOnTouchListener { _, event -> handleTouch(event) }
+            setOnTouchListener { _, e -> hardware.event(e, false) || touch(e) }
+            setOnGenericMotionListener { _, e -> hardware.event(e, false) }
+            setOnHoverListener { _, e -> hardware.event(e, false) }
+            setOnCapturedPointerListener { _, e -> hardware.event(e, true) }
         }
+        hardware = StreamHardwarePointer(screen, sink, keys, tuning, ::canPoint, ::point, ::notice)
+        trackpad = StreamTouchTrackpad(PadMotion(sink, density(metrics.xdpi), density(metrics.ydpi),
+            config.scaledHorizontalScrollFactor.toDouble().coerceAtLeast(1.0),
+            config.scaledVerticalScrollFactor.toDouble().coerceAtLeast(1.0),
+            hardware.speed, tuning), config.scaledTouchSlop.toFloat())
         viewport.addView(screen, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        cursor = TextView(this).apply {
+            text = "↖"
+            setTextColor(Color.WHITE)
+            textSize = 21f
+            setShadowLayer(4f, 1f, 1f, Color.BLACK)
+            visibility = View.GONE
+        }
+        viewport.addView(cursor, FrameLayout.LayoutParams(-2, -2))
+        adjustment = buildAdjustment()
+        viewport.addView(adjustment, FrameLayout.LayoutParams(-1, -1))
         viewport.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
             if (r - l != oldR - oldL || b - t != oldB - oldT) {
                 releaseAllInputs()
@@ -152,124 +288,293 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
         viewport.addView(controls, FrameLayout.LayoutParams(-1, -1))
         controls.setOnApplyWindowInsetsListener { view, insets ->
             val cutout = if (Build.VERSION.SDK_INT >= 28) insets.displayCutout else null
-            val gestures = if (Build.VERSION.SDK_INT >= 29) insets.mandatorySystemGestureInsets else null
+            val gestures = if (Build.VERSION.SDK_INT >= 29) insets.systemGestureInsets else null
+            val ime = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+            if (Build.VERSION.SDK_INT >= 30) {
+                val visible = insets.isVisible(WindowInsets.Type.ime())
+                if (imeVisible && !visible && editor.editing) {
+                    editor.hide()
+                    screen.requestFocus()
+                }
+                imeVisible = visible
+            }
             view.setPadding(
-                maxOf(cutout?.safeInsetLeft ?: 0, gestures?.left ?: 0) + dp(12),
-                maxOf(cutout?.safeInsetTop ?: 0, gestures?.top ?: 0) + dp(12),
-                maxOf(cutout?.safeInsetRight ?: 0, gestures?.right ?: 0) + dp(12),
-                maxOf(cutout?.safeInsetBottom ?: 0, gestures?.bottom ?: 0) + dp(12),
+                maxOf(cutout?.safeInsetLeft ?: 0, gestures?.left ?: 0) + streamDp(8),
+                maxOf(cutout?.safeInsetTop ?: 0, gestures?.top ?: 0) + streamDp(8),
+                maxOf(cutout?.safeInsetRight ?: 0, gestures?.right ?: 0) + streamDp(8),
+                maxOf(cutout?.safeInsetBottom ?: 0, gestures?.bottom ?: 0, ime) + streamDp(8)
             )
             insets
         }
-        buildToolbar()
+        editor = StreamImeInput(this, keys, ::canType) { nativeText(handle, it) }
+        controls.addView(editor, FrameLayout.LayoutParams(1, 1))
+        pad = StreamOnScreenTouchpad(controls, sink, ::canPoint) { trackpad.route(it) }
+        hud = StreamHudOverlay(controls, { opened ->
+            if (opened) {
+                releaseAllInputs()
+                toolbar?.visibility = View.GONE
+            } else screen.post {
+                resumeControl()
+                if (canPoint()) hardware.resume()
+            }
+        }, ::toggleIme, ::shortcuts) { menu() }
         setContentView(viewport)
+        screen.requestFocus()
+    }
+
+    private fun StreamHudOverlay.menu() {
+        for (choice in StreamMode.entries) {
+            val ok = caps.supports(choice)
+            val label = when {
+                !ok -> "${choice.title} · 对方未提供"
+                choice == StreamMode.NativeMultiTouch -> "${choice.title} · ${caps.contacts} 指"
+                else -> choice.title
+            }
+            option(label, ok, ok && mode == choice) {
+                mode = choice
+                preferences.edit().putString("mode.$peer", mode.name).apply()
+                pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
+                adjustment.visibility = View.GONE
+            }
+        }
+        option(if (caps.text) "打开输入法" else "对方不支持文本提交", caps.text) { toggleIme() }
+        option("快捷键", caps.keyboard || caps.sas) { shortcuts() }
+        option("捕获鼠标", caps.relative, hardware.capture) { hardware.capture = !hardware.capture }
+        if (caps.relative) {
+            slider("指针速度", tuning.pointerPercent, 200) {
+                tuning.pointerPercent = it
+                preferences.edit().putInt("pointerPercent", it).apply()
+            }
+            slider("滚动速度", tuning.scrollPercent, 400) {
+                tuning.scrollPercent = it
+                preferences.edit().putInt("scrollPercent", it).apply()
+            }
+        }
+        if (caps.windows && caps.keyboard && caps.relative) {
+            val available = Build.VERSION.SDK_INT >= 34
+            val suffix = if (hardware.supportsRaw) "原始触点" else "仅系统转交 · 原始需 Android 17"
+            option("三指切窗 · $suffix", available, hardware.three) {
+                hardware.three = !hardware.three
+                preferences.edit().putBoolean("three", hardware.three).apply()
+            }
+            option("四指桌面 · $suffix", available, hardware.four) {
+                hardware.four = !hardware.four
+                preferences.edit().putBoolean("four", hardware.four).apply()
+            }
+        }
+        option("切换横竖屏") {
+            requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        option("自动旋转") { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER }
+        option(if (adjustment.visibility == View.VISIBLE) "结束调整" else "本机调整画面") {
+            adjustment.visibility = if (adjustment.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        option(if (muted) "打开声音" else "静音", caps.audio && !audioFailed) {
+            muted = !muted
+            listen()
+        }
+        player?.takeUnless { audioFailed }?.let { audio -> slider("播放音量", (audio.volume * 100).roundToInt(), 100, 1, 0) { audio.volume = it / 100f } }
+        option("清晰度上限 · ${if (resolution == 2160) "原始" else "${resolution}p"}", videoCodec != 0) {
+            val supported = listOf(720, 1080, 1440, 2160).filter { decoder?.supports(videoCodec, it, fps) == true }
+            resolution = supported.firstOrNull { it > resolution } ?: supported.firstOrNull() ?: resolution
+            control(QUALITY, resolution, fps)
+            notice(if (resolution == 2160) "原始分辨率" else "清晰度上限 ${resolution}p")
+        }
+        option("目标帧率 · $fps FPS", videoCodec != 0) {
+            val supported = listOf(30, 60, 120).filter { decoder?.supports(videoCodec, resolution, it) == true }
+            fps = supported.firstOrNull { it > fps } ?: supported.firstOrNull() ?: fps
+            control(QUALITY, resolution, fps)
+            notice("目标帧率 $fps FPS")
+        }
+        option("断开连接") { finish() }
+    }
+
+    private fun buildAdjustment(): View {
+        var zoom = 1f
+        fun transform(x: Float, y: Float) {
+            val mx = ((screen.width * zoom - viewport.width) / 2).coerceAtLeast(0f)
+            val my = ((screen.height * zoom - viewport.height) / 2).coerceAtLeast(0f)
+            screen.scaleX = zoom
+            screen.scaleY = zoom
+            screen.translationX = x.coerceIn(-mx, mx)
+            screen.translationY = y.coerceIn(-my, my)
+        }
+        val scale = android.view.ScaleGestureDetector(this, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
+                zoom = (zoom * detector.scaleFactor).coerceIn(1f, 4f)
+                transform(screen.translationX, screen.translationY)
+                return true
+            }
+        })
+        val pan = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                zoom = 1f
+                transform(0f, 0f)
+                return true
+            }
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (!scale.isInProgress && e2.pointerCount == 1) transform(screen.translationX - dx, screen.translationY - dy)
+                return true
+            }
+        })
+        return View(this).apply {
+            visibility = View.GONE
+            setOnTouchListener { _, event ->
+                scale.onTouchEvent(event)
+                pan.onTouchEvent(event)
+                true
+            }
+        }
     }
 
     private fun fitSurface() {
-        if (videoWidth <= 0 || videoHeight <= 0 || viewport.width <= 0 || viewport.height <= 0) return
-        val scale = minOf(viewport.width.toDouble() / videoWidth, viewport.height.toDouble() / videoHeight)
-        val width = (videoWidth * scale).roundToInt().coerceIn(1, viewport.width)
-        val height = (videoHeight * scale).roundToInt().coerceIn(1, viewport.height)
+        val rect = StreamViewport.fit(viewport.width, viewport.height, videoWidth, videoHeight, rotation)
+        if (rect.width == 0) return
         val params = screen.layoutParams
-        if (params.width != width || params.height != height) {
-            params.width = width
-            params.height = height
+        if (params.width != rect.width || params.height != rect.height) {
+            params.width = rect.width
+            params.height = rect.height
             screen.layoutParams = params
         }
     }
 
-    private fun buildToolbar() {
-        hud = TextView(this).apply {
-            visibility = View.GONE
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = panel(0xe3222830.toInt())
-        }
-        controls.addView(hud, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
-        val row = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), 0, dp(4), 0)
-        }
-        val scroller = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            visibility = View.GONE
-            background = panel(0xef20252e.toInt())
-            addView(row)
-        }
-        val dock = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.END }
-        controls.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.END))
-        dock.addView(scroller, LinearLayout.LayoutParams(0, -2, 1f))
-        val toggle = button("⌨", "远程键盘工具栏") {
-            val expanded = scroller.visibility != View.VISIBLE
-            scroller.visibility = if (expanded) View.VISIBLE else View.GONE
-            isSelected = expanded
-        }.apply { background = panel(0xef20252e.toInt()) }
-        dock.addView(toggle, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+    private fun ownsFrame() = handle != 0L && resumed && hasWindowFocus() && !isFinishing &&
+        !hud.expanded && decoder?.hasPresentedFrame == true && displayedEpoch != 0L
 
-        fun key(label: String, usage: Int) = row.addView(button(label) { tapKey(usage) })
-        fun modifier(label: String, usage: Int) {
-            val view = button(label) { toggleModifier(usage) }
-            stickyButtons[usage] = view
-            row.addView(view)
+    private fun resumeControl() {
+        if (ownsFrame()) control(RESUME)
+    }
+
+    private fun canType() = ownsFrame() && nativeCaps(handle) and 32768 != 0
+
+    private fun canPoint() = canType() && !editor.editing && adjustment.visibility != View.VISIBLE
+
+    private fun map(x: Float, y: Float, held: Boolean) =
+        StreamViewport(0, 0, screen.width, screen.height, rotation).map(x, y, held)
+
+    private fun point(x: Float, y: Float, reliable: Boolean): Boolean {
+        if (!caps.absolute) return false
+        val p = map(x, y, touching || buttons.any { it != 0 }) ?: return false
+        cursorX = p.x / 65535.0
+        cursorY = p.y / 65535.0
+        control(if (reliable) POSITION else MOTION, p.x, p.y)
+        if (touching) showCursor() else {
+            predicting = false
+            cursor.visibility = View.GONE
         }
-        key("Esc", 0x29)
-        key("Tab", 0x2b)
-        modifier("Ctrl", 0xe0)
-        modifier("Alt", 0xe2)
-        modifier("Win", 0xe3)
-        key("↑", 0x52)
-        key("↓", 0x51)
-        key("←", 0x50)
-        key("→", 0x4f)
-        row.addView(button("Right-Click", "在当前指针位置右击") {
-            if (canSendInput()) click(MOUSE_RIGHT)
-        })
-        rotateButton = button("Rotate", "切换横竖屏") {
-            releaseAllInputs()
-            requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        return true
+    }
+
+    private fun updateCursor(visible: Boolean, change: Boolean, bitmap: android.graphics.Bitmap?, x: Int, y: Int) {
+        cursorVisible = visible
+        if (change) {
+            cursor.text = if (bitmap == null) "↖" else ""
+            cursor.background = bitmap?.let { android.graphics.drawable.BitmapDrawable(resources, it) }
+            cursor.layoutParams = cursor.layoutParams.apply {
+                width = bitmap?.width ?: -2
+                height = bitmap?.height ?: -2
             }
-        }.apply { isSelected = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
-        row.addView(rotateButton)
-        row.addView(button("HUD", "显示串流统计") {
-            isSelected = hud.visibility != View.VISIBLE
-            hud.visibility = if (isSelected) View.VISIBLE else View.GONE
-            refreshHud()
-        })
-        row.addView(button("Disconnect", "断开远程桌面") { finish() }.apply {
-            setTextColor(0xffffb4a9.toInt())
-        })
-    }
-
-    private fun button(label: String, description: String = label, action: TextView.() -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            textSize = 14f
-            contentDescription = description
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            minWidth = dp(44)
-            minHeight = dp(48)
-            setPadding(dp(10), 0, dp(10), 0)
-            isFocusable = true
-            setOnClickListener { action() }
+            hotspotX = if (bitmap == null) 0 else x
+            hotspotY = if (bitmap == null) 0 else y
         }
-
-    private fun panel(color: Int) = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(12).toFloat()
+        if (!visible) cursor.visibility = View.GONE else if (predicting) showCursor()
     }
 
-    private fun refreshHud() {
-        main.removeCallbacks(tickHud)
-        renderedFrames = 0
-        hudSince = SystemClock.elapsedRealtime()
-        if (hud.visibility == View.VISIBLE && resumed) main.postDelayed(tickHud, 500)
+    private fun showCursor() {
+        if (mode == StreamMode.NativeMultiTouch || !caps.windows || !canPoint()) return
+        predicting = true
+        if (!cursorVisible) return
+        val u = when (rotation) { 90 -> 1 - cursorY; 180 -> 1 - cursorX; 270 -> cursorY; else -> cursorX }
+        val v = when (rotation) { 90 -> cursorX; 180 -> 1 - cursorY; 270 -> 1 - cursorX; else -> cursorY }
+        cursor.x = screen.x + ((u - 0.5) * screen.scaleX + 0.5).toFloat() * screen.width - hotspotX
+        cursor.y = screen.y + ((v - 0.5) * screen.scaleY + 0.5).toFloat() * screen.height - hotspotY
+        cursor.visibility = View.VISIBLE
     }
+
+    private fun touch(e: MotionEvent): Boolean {
+        if (e.cancelled()) {
+            cancelFingers()
+            return true
+        }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            touching = canPoint() && caps.supports(mode) && map(e.x, e.y, false) != null
+        }
+        if (!touching) return true
+        if (!canPoint()) {
+            cancelFingers()
+            return true
+        }
+        when (mode) {
+            StreamMode.DirectTouch -> direct.event(e)
+            StreamMode.TouchTrackpad -> trackpad.route(e)
+            StreamMode.OnScreenTouchpad -> Unit
+            StreamMode.NativeMultiTouch -> {
+                val index = e.actionIndex
+                val id = e.getPointerId(index)
+                for (i in 0 until e.pointerCount) {
+                    map(e.getX(i), e.getY(i), true)?.let { native.position(e.getPointerId(i), it) }
+                }
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                        map(e.getX(index), e.getY(index), false)?.let { native.down(id, it, e.eventTime, caps.contacts) }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> native.up(id, e.eventTime)
+                    MotionEvent.ACTION_MOVE -> if (!flushPending) {
+                        flushPending = true
+                        screen.postOnAnimation(flush)
+                    }
+                }
+            }
+        }
+        if (e.actionMasked == MotionEvent.ACTION_UP) touching = false
+        return true
+    }
+
+    private fun cancelFingers() {
+        touching = false
+        screen.removeCallbacks(flush)
+        flushPending = false
+        native.cancel(SystemClock.uptimeMillis())
+        trackpad.cancel()
+        pad.cancel()
+        direct.cancel()
+    }
+
+    private fun toggleIme() {
+        if (editor.editing) {
+            editor.hide()
+            screen.requestFocus()
+            return
+        }
+        if (!caps.text) {
+            notice("对方不支持文本提交，请使用实体键盘或快捷键")
+            shortcuts()
+            return
+        }
+        releaseAllInputs()
+        editor.show()
+    }
+
+    private fun shortcuts() {
+        toolbar?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+    }
+
+    private fun listen() { player?.listen(resumed && hasWindowFocus() && !muted && !isFinishing) }
+
+    private fun notice(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+
+    private fun back() {
+        when {
+            hud.expanded -> hud.close()
+            editor.editing -> toggleIme()
+            toolbar?.visibility == View.VISIBLE -> shortcuts()
+            adjustment.visibility == View.VISIBLE -> adjustment.visibility = View.GONE
+            else -> finish()
+        }
+    }
+
+    override fun onBackPressed() = back()
 
     private fun enterFullscreen() {
         if (Build.VERSION.SDK_INT >= 30) {
@@ -290,30 +595,27 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
         super.onConfigurationChanged(config)
         releaseAllInputs()
         enterFullscreen()
-        if (!::viewport.isInitialized) return
-        rotateButton.isSelected = config.orientation == Configuration.ORIENTATION_LANDSCAPE
-        fitSurface()
-        viewport.post { fitSurface() }
+        if (::viewport.isInitialized) viewport.post { fitSurface() }
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
         NativeAndroidBridge.attach(this)
-        if (::hud.isInitialized) refreshHud()
+        if (::hud.isInitialized) {
+            hudSince = SystemClock.elapsedRealtime()
+            main.post(tick)
+            listen()
+        }
     }
 
     override fun onPause() {
         resumed = false
-        main.removeCallbacks(tickHud)
+        main.removeCallbacks(tick)
         releaseAllInputs()
+        listen()
         NativeAndroidBridge.detach(this)
         super.onPause()
-    }
-
-    override fun onStop() {
-        releaseAllInputs()
-        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -325,6 +627,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
             NativeAndroidBridge.detach(this)
             releaseAllInputs()
         }
+        listen()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -346,15 +649,18 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun finish() {
         releaseAllInputs()
+        player?.close()
         decoder?.close()
         super.finish()
     }
 
     override fun onDestroy() {
         releaseAllInputs()
+        player?.close()
+        if (::screen.isInitialized) devices.unregisterInputDeviceListener(this)
         val active = decoder
         if (active != null) active.close()
-        else if (handle != 0L) NativeAndroidBridge.nativeStreamClose(handle)
+        else if (handle != 0L) nativeClose(handle)
         decoder = null
         handle = 0
         main.removeCallbacksAndMessages(null)
@@ -362,148 +668,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
         super.onDestroy()
     }
 
-    private fun canSendInput(): Boolean =
-        handle != 0L && resumed && hasWindowFocus() && decoder?.hasPresentedFrame == true
-
-    private fun handleTouch(event: MotionEvent): Boolean {
-        if (!canSendInput()) return false
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                if (event.x !in 0f..screen.width.toFloat() || event.y !in 0f..screen.height.toFloat()) return false
-                gesture = Gesture.SINGLE
-                contactTime = event.eventTime
-                contactX = event.x
-                contactY = event.y
-                main.postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                main.removeCallbacks(hold)
-                if (event.pointerCount == 2 && gesture == Gesture.SINGLE) {
-                    gesture = Gesture.TWO
-                    contactTime = event.eventTime
-                    twoX = (event.getX(0) + event.getX(1)) * 0.5f
-                    twoY = (event.getY(0) + event.getY(1)) * 0.5f
-                    scrollY = twoY
-                } else {
-                    endDrag()
-                    gesture = Gesture.CANCELLED
-                }
-            }
-            MotionEvent.ACTION_MOVE -> when (gesture) {
-                Gesture.SINGLE -> if (abs(contactX - event.x) > touchSlop || abs(contactY - event.y) > touchSlop) {
-                    main.removeCallbacks(hold)
-                    beginDrag(contactX, contactY)
-                    movePointer(event.x, event.y, false)
-                }
-                Gesture.DRAG -> movePointer(event.x, event.y, false)
-                Gesture.TWO, Gesture.TWO_SCROLL -> if (event.pointerCount == 2) {
-                    val x = (event.getX(0) + event.getX(1)) * 0.5f
-                    val y = (event.getY(0) + event.getY(1)) * 0.5f
-                    if (abs(y - twoY) > touchSlop) gesture = Gesture.TWO_SCROLL
-                    if (gesture == Gesture.TWO_SCROLL) {
-                        val step = dp(24).coerceAtLeast(1)
-                        val notches = ((y - scrollY) / step).toInt().coerceIn(-16, 16)
-                        if (notches != 0) {
-                            NativeAndroidBridge.nativeStreamSendWheel(handle, 0, notches * 120)
-                            scrollY += notches * step
-                        }
-                    } else if (abs(x - twoX) > touchSlop) {
-                        gesture = Gesture.CANCELLED
-                    }
-                }
-                Gesture.TWO_LIFT -> if (abs(contactX - event.x) > touchSlop || abs(contactY - event.y) > touchSlop) {
-                    gesture = Gesture.CANCELLED
-                }
-                else -> Unit
-            }
-            MotionEvent.ACTION_POINTER_UP -> {
-                if (gesture == Gesture.TWO && event.pointerCount == 2) {
-                    val remaining = 1 - event.actionIndex
-                    contactX = event.getX(remaining)
-                    contactY = event.getY(remaining)
-                    gesture = Gesture.TWO_LIFT
-                } else {
-                    endDrag()
-                    gesture = Gesture.CANCELLED
-                }
-            }
-            MotionEvent.ACTION_UP -> {
-                main.removeCallbacks(hold)
-                when (gesture) {
-                    Gesture.SINGLE -> {
-                        setCursor(event.x, event.y)
-                        click(MOUSE_LEFT)
-                    }
-                    Gesture.DRAG -> {
-                        setCursor(event.x, event.y)
-                        endDrag()
-                    }
-                    Gesture.TWO_LIFT -> if (event.eventTime - contactTime <= ViewConfiguration.getLongPressTimeout()) {
-                        setCursor(twoX, twoY)
-                        click(MOUSE_RIGHT)
-                    }
-                    else -> Unit
-                }
-                gesture = Gesture.IDLE
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                main.removeCallbacks(hold)
-                endDrag()
-                gesture = Gesture.IDLE
-            }
-        }
-        return true
-    }
-
-    private fun beginDrag(x: Float, y: Float) {
-        movePointer(x, y, true)
-        NativeAndroidBridge.nativeStreamSendMouseButton(handle, MOUSE_LEFT, true, cursorX, cursorY)
-        dragPressed = true
-        gesture = Gesture.DRAG
-    }
-
-    private fun endDrag() {
-        if (!dragPressed) return
-        dragPressed = false
-        NativeAndroidBridge.nativeStreamSendPointer(handle, cursorX, cursorY, true)
-        NativeAndroidBridge.nativeStreamSendMouseButton(handle, MOUSE_LEFT, false, cursorX, cursorY)
-    }
-
-    private fun click(button: Int) {
-        NativeAndroidBridge.nativeStreamSendPointer(handle, cursorX, cursorY, true)
-        NativeAndroidBridge.nativeStreamSendMouseButton(handle, button, true, cursorX, cursorY)
-        NativeAndroidBridge.nativeStreamSendMouseButton(handle, button, false, cursorX, cursorY)
-    }
-
-    private fun setCursor(x: Float, y: Float) {
-        cursorX = (x / (screen.width - 1).coerceAtLeast(1) * 65535f).roundToInt().coerceIn(0, 65535)
-        cursorY = (y / (screen.height - 1).coerceAtLeast(1) * 65535f).roundToInt().coerceIn(0, 65535)
-    }
-
-    private fun movePointer(x: Float, y: Float, reliable: Boolean) {
-        setCursor(x, y)
-        NativeAndroidBridge.nativeStreamSendPointer(handle, cursorX, cursorY, reliable)
-    }
-
-    private fun tapKey(usage: Int) {
-        if (!canSendInput() || physical[usage] || sticky[usage]) return
-        NativeAndroidBridge.nativeStreamSendKey(handle, usage, true)
-        NativeAndroidBridge.nativeStreamSendKey(handle, usage, false)
-    }
-
-    private fun toggleModifier(usage: Int) {
-        if (!canSendInput()) return
-        val hold = !sticky[usage]
-        sticky[usage] = hold
-        if (!physical[usage]) NativeAndroidBridge.nativeStreamSendKey(handle, usage, hold)
-        styleModifier(usage)
-    }
-
-    private fun styleModifier(usage: Int) {
-        stickyButtons[usage]?.apply {
-            isSelected = sticky[usage]
-            setTextColor(if (isSelected) 0xff81ddc5.toInt() else Color.WHITE)
-            contentDescription = "$text，${if (isSelected) "已锁定" else "未锁定"}"
+    override fun onInputDeviceAdded(deviceId: Int) {}
+    override fun onInputDeviceChanged(deviceId: Int) {}
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        hardware.remove(deviceId)
+        physical.filter { it.first == deviceId }.forEach {
+            keys.lift(it)
+            physical.remove(it)
         }
     }
 
@@ -513,32 +684,56 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
     override fun dispatchKeyShortcutEvent(event: KeyEvent): Boolean =
         sendHardwareKey(event) || super.dispatchKeyShortcutEvent(event)
 
-    private fun sendHardwareKey(event: KeyEvent): Boolean {
-        val usage = hidUsage(event.keyCode)
-        if (!canSendInput() || usage == 0) return false
-        val down = when (event.action) {
-            KeyEvent.ACTION_DOWN -> true
-            KeyEvent.ACTION_UP -> false
-            else -> return false
+    private var escape = false
+    private fun sendHardwareKey(e: KeyEvent): Boolean {
+        if (e.keyCode == KeyEvent.KEYCODE_Z && escape) {
+            if (e.action == KeyEvent.ACTION_UP) escape = false
+            return true
         }
-        if (physical[usage] != down) {
-            physical[usage] = down
-            if (!sticky[usage]) NativeAndroidBridge.nativeStreamSendKey(handle, usage, down)
+        if (!::hud.isInitialized || e.device?.isVirtual != false ||
+            e.device?.keyboardType != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
+            !e.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD) ||
+            e.action == KeyEvent.ACTION_MULTIPLE) return false
+        if (e.keyCode == KeyEvent.KEYCODE_Z && e.isCtrlPressed && e.isShiftPressed && e.isAltPressed &&
+            e.action == KeyEvent.ACTION_DOWN && (hardware.capture || hardware.three || hardware.four)) {
+            escape = true
+            hardware.capture = false
+            hardware.three = false
+            hardware.four = false
+            preferences.edit().putBoolean("three", false).putBoolean("four", false).apply()
+            releaseAllInputs()
+            notice("已退出鼠标捕获和触控板手势")
+            return true
+        }
+        if (!caps.keyboard || !canType() || editor.editing) return false
+        val owner = Triple(e.deviceId, e.scanCode, e.keyCode)
+        if (e.action == KeyEvent.ACTION_UP) {
+            if (!physical.remove(owner)) return false
+            keys.lift(owner)
+            return true
+        }
+        val usage = physicalUsage(e.scanCode, e.keyCode)
+        if (usage == 0) return false
+        if (e.repeatCount == 0 && physical.add(owner)) {
+            hardware.endSwipe(false)
+            keys.press(owner, usage)
         }
         return true
     }
 
     private fun releaseAllInputs() {
-        main.removeCallbacks(hold)
-        gesture = Gesture.IDLE
-        dragPressed = false
-        physical.fill(false)
-        sticky.fill(false)
-        for (usage in stickyButtons.keys) styleModifier(usage)
-        if (handle != 0L) NativeAndroidBridge.nativeStreamReleaseInput(handle)
+        if (!::hud.isInitialized) return
+        cancelFingers()
+        hardware.pause()
+        editor.hide()
+        physical.clear()
+        keys.reset()
+        buttons.fill(0)
+        predicting = false
+        cursor.visibility = View.GONE
+        control(RELEASE)
+        screen.post { resumeControl() }
     }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     companion object {
         internal const val EXTRA_HANDLE = "sessionHandle"
@@ -547,13 +742,137 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback {
         internal const val EXTRA_WIDTH = "width"
         internal const val EXTRA_HEIGHT = "height"
 
-        // JNI numeric IDs. The reliable v2 control lane serializes mouse buttons by name.
-        private const val MOUSE_LEFT = 0
-        private const val MOUSE_RIGHT = 1
+        private const val RELATIVE = 1
+        private const val WHEEL = 2
+        private const val BUTTON = 3
+        private const val SAS = 4
+        private const val QUALITY = 5
+        private const val AUDIO = 6
+        private const val MOTION = 7
+        private const val POSITION = 8
+        private const val KEY = 9
+        private const val RELEASE = 10
+        private const val RESUME = 11
     }
 }
 
-private fun hidUsage(code: Int): Int = when (code) {
+/** A2 absolute mouse: the second finger scrolls at the first finger's anchor. */
+private class ClassicPointer(
+    private val main: Handler,
+    private val sink: StreamSink,
+    private val point: (Float, Float, Boolean) -> Boolean
+) {
+    private var first = Finger(-1, 0f, 0f)
+    private var last: Finger? = null
+    private var lifted = 0L
+    private var repeat = false
+    private var second = -1
+    private var y = 0f
+    private var count = 0
+    private var thirdAt = 0L
+    private var held: StreamButton? = null
+    private val confirm = Runnable { press() }
+    private val release = Runnable { lift() }
+    private val right = Runnable {
+        lift()
+        held = StreamButton.Right
+        sink.button(StreamButton.Right, true)
+    }
+
+    private fun press() {
+        if (held != null) return
+        if (!repeat) point(first.x, first.y, true)
+        sink.button(StreamButton.Left, true)
+        held = StreamButton.Left
+    }
+
+    private fun lift() {
+        held?.let { sink.button(it, false) }
+        held = null
+    }
+
+    private fun stop() {
+        main.removeCallbacks(confirm)
+        main.removeCallbacks(right)
+        main.removeCallbacks(release)
+        lift()
+    }
+
+    fun cancel() {
+        stop()
+        last = null
+        count = 0
+        second = -1
+    }
+
+    fun event(e: MotionEvent) {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                stop()
+                first = Finger(e.getPointerId(0), e.x, e.y)
+                repeat = e.eventTime - lifted in 0..250L && (last?.distance(first) ?: Float.MAX_VALUE) <= 60
+                last = null
+                count = 1
+                main.postAtTime(confirm, e.eventTime + 100)
+                main.postAtTime(right, e.eventTime + 650)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                stop()
+                count = maxOf(count, e.pointerCount)
+                if (count == 2) {
+                    val i = e.findPointerIndex(first.id)
+                    if (i < 0) return cancel()
+                    point(e.getX(i), e.getY(i), true)
+                    second = e.getPointerId(e.actionIndex)
+                    y = e.getY(e.actionIndex)
+                } else if (count == 3) thirdAt = e.eventTime
+            }
+            MotionEvent.ACTION_MOVE -> e.samples { points, _ ->
+                if (count == 1) {
+                    val p = points.first()
+                    val distance = p.distance(first)
+                    if (distance > 30) main.removeCallbacks(right)
+                    if (distance > 20 || held != null) {
+                        press()
+                        point(p.x, p.y, false)
+                    }
+                } else if (count == 2 && points.size == 2) {
+                    points.find { it.id == second }?.let {
+                        if (it.y != y) sink.wheel(0.0, (it.y - y) * 3.0 / 120)
+                        y = it.y
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                main.removeCallbacks(confirm)
+                main.removeCallbacks(right)
+                if (count == 1) {
+                    if (held == null) {
+                        press()
+                        main.postDelayed(release, 100)
+                    } else lift()
+                    last = Finger(first.id, e.x, e.y)
+                    lifted = e.eventTime
+                } else if (count == 3 && e.eventTime - thirdAt in 0 until 300L) sink.keyboard()
+                count = 0
+            }
+        }
+    }
+}
+
+// Linux evdev positions on external alphabetic keyboards; preserve layout-independent HID.
+private fun physicalUsage(scan: Int, code: Int): Int {
+    val positions = when (scan) {
+        in 16..25 -> "qwertyuiop"[scan - 16]
+        in 30..38 -> "asdfghjkl"[scan - 30]
+        in 44..50 -> "zxcvbnm"[scan - 44]
+        else -> null
+    }
+    return if (positions != null && code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z)
+        4 + (positions - 'a') else hidUsage(code)
+}
+
+internal fun hidUsage(code: Int): Int = when (code) {
     in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x04 + code - KeyEvent.KEYCODE_A
     in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> 0x1e + code - KeyEvent.KEYCODE_1
     in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x3a + code - KeyEvent.KEYCODE_F1
@@ -626,10 +945,13 @@ private fun interface FramePresented {
  */
 @Suppress("DEPRECATION")
 private class StreamDecoder(
+    private val viewer: StreamViewerActivity,
     private val handle: Long,
     private val main: Handler,
-    private val onFormat: (Int, Int, Int) -> Unit,
+    private val offer: (Int) -> Unit,
+    private val onFormat: (Int, Int, Int, Int) -> Unit,
     private val onPresented: FramePresented,
+    private val onCursor: (Boolean, Boolean, android.graphics.Bitmap?, Int, Int) -> Unit,
     private val onSyncLost: () -> Unit,
     private val onEnded: (String?) -> Unit,
 ) {
@@ -658,6 +980,7 @@ private class StreamDecoder(
     private var inputBuffers: Array<out ByteBuffer?>? = null
     private var epoch = 0L
     private var formatCodec = 0
+    private var rotation = 0
     private var width = 0
     private var height = 0
     private var lastPts = -1L
@@ -695,7 +1018,7 @@ private class StreamDecoder(
     private fun closeNative() {
         // Rust removes the handle and wakes poll; it does not join the transport or decoder.
         try {
-            NativeAndroidBridge.nativeStreamClose(handle)
+            viewer.nativeClose(handle)
         } catch (e: LinkageError) {
             Log.e(TAG, "Cannot close native stream", e)
         }
@@ -703,6 +1026,7 @@ private class StreamDecoder(
 
     private fun decode() {
         try {
+            offer(codecOffer())
             pump()
         } catch (e: UnsupportedVideo) {
             Log.w(TAG, "Unsupported video format", e)
@@ -750,11 +1074,14 @@ private class StreamDecoder(
             }
             if (closing) return
             payload.clear()
-            val event = NativeAndroidBridge.nativeStreamPollEvent(handle, payload, meta)
+            val event = viewer.nativeVideo(handle, payload, meta)
             if (closing) return
             when (event) {
                 EVENT_CLOSED -> { end(null); return }
-                EVENT_ERROR -> { end("远程桌面连接中断。"); return }
+                EVENT_ERROR -> {
+                    end(viewer.nativeError(handle) ?: "远程桌面连接中断。")
+                    return
+                }
             }
 
             val current = refreshTarget()
@@ -770,7 +1097,7 @@ private class StreamDecoder(
                     // Reuse the one direct buffer. Do not retain deltas or grow a second mailbox.
                     EVENT_VIDEO -> if (current != null && isCurrent(current)) video(current)
                     EVENT_EPOCH_RESET -> beginEpoch()
-                    EVENT_AUDIO, EVENT_AUDIO_RESET -> Unit // Phase 1A is a video-only viewer.
+                    EVENT_CURSOR -> cursor()
                     else -> { end("远程桌面发出了无法识别的事件。"); return }
                 }
                 if (current != null && isCurrent(current)) checkOutputProgress(current)
@@ -787,23 +1114,68 @@ private class StreamDecoder(
         }
     }
 
+    // Rust validated shape bounds, pitch and hotspot before publishing this latest-value slot.
+    private fun cursor() {
+        val visible = meta[0] != 0L
+        val kind = meta[1].toInt()
+        val x = meta[5].toInt()
+        val y = meta[6].toInt()
+        val bitmap = if (kind > 0) {
+            val w = meta[2].toInt()
+            val h = meta[3].toInt()
+            val pitch = meta[4].toInt()
+            fun byte(i: Int) = payload.get(i).toInt() and 255
+            val pixels = IntArray(w * h) { i ->
+                val row = i / w * pitch
+                val col = i % w
+                if (kind == 3) {
+                    val mask = 128 ushr (col % 8)
+                    val andBit = byte(row + col / 8) and mask != 0
+                    val xorBit = byte(row + h * pitch + col / 8) and mask != 0
+                    // Surface pixels aren't CPU-readable. Represent inverted bits with white.
+                    if (xorBit) Color.WHITE else if (andBit) Color.TRANSPARENT else Color.BLACK
+                } else {
+                    val at = row + col * 4
+                    val alpha = byte(at + 3)
+                    val rgb = Color.rgb(byte(at + 2), byte(at + 1), byte(at))
+                    when {
+                        kind == 1 -> (alpha shl 24) or (rgb and 0xffffff)
+                        alpha != 0 && rgb == Color.BLACK -> Color.TRANSPARENT
+                        else -> rgb
+                    }
+                }
+            }
+            android.graphics.Bitmap.createBitmap(pixels, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        } else null
+        main.post { if (!closing) onCursor(visible, kind != 0, bitmap, x, y) }
+    }
+
     // The Rust mailbox publishes the initial format and every replacement before its frames.
     private fun beginEpoch() {
         val next = meta[0]
         if (next == 0L || java.lang.Long.compareUnsigned(next, epoch) <= 0) return
         val codecId = meta[4].toInt()
-        if (codecId !in CODEC_H264..CODEC_HEVC || meta[5] !in 2L..1920L || meta[6] !in 2L..1080L) {
+        val frameWidth = meta[5]
+        val frameHeight = meta[6]
+        if (codecId !in CODEC_H264..CODEC_AV1 ||
+            minOf(frameWidth, frameHeight) !in 2L..2160L ||
+            maxOf(frameWidth, frameHeight) > 3840L ||
+            frameWidth % 2L != 0L || frameHeight % 2L != 0L
+        ) {
             throw UnsupportedVideo()
         }
-        val newWidth = meta[5].toInt()
-        val newHeight = meta[6].toInt()
-        val changed = codecId != formatCodec || newWidth != width || newHeight != height
+        val newWidth = frameWidth.toInt()
+        val newHeight = frameHeight.toInt()
+        val degrees = meta[1].toInt()
+        if (degrees !in listOf(0, 90, 180, 270)) throw UnsupportedVideo()
+        val changed = codecId != formatCodec || newWidth != width || newHeight != height || degrees != rotation
+        rotation = degrees
         epoch = next
         formatCodec = codecId
         width = newWidth
         height = newHeight
         resetDecoder()
-        if (changed) main.post { if (!closing) onFormat(codecId, newWidth, newHeight) }
+        if (changed) main.post { if (!closing) onFormat(codecId, newWidth, newHeight, degrees) }
     }
 
     private fun video(current: Target) {
@@ -864,11 +1236,13 @@ private class StreamDecoder(
         val mime = when (formatCodec) {
             CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
             CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            CODEC_AV1 -> throw UnsupportedVideo()
+            CODEC_AV1 -> "video/av01"
             else -> throw UnsupportedVideo()
         }
         val format = MediaFormat.createVideoFormat(mime, width, height)
-        if (!setAnnexBConfig(format, formatCodec, payload)) return false
+        // AV1 random access frames already contain the in-band sequence header OBU.
+        if (formatCodec != CODEC_AV1 && !setAnnexBConfig(format, formatCodec, payload)) return false
+        format.setInteger(MediaFormat.KEY_ROTATION, rotation)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_FRAME_BYTES)
         for (info in codecs) {
             if (!isCurrent(current)) return false
@@ -877,7 +1251,7 @@ private class StreamDecoder(
                 Log.w(TAG, "Skipping ${info.name}: no hardware decoding for $mime")
                 continue
             }
-            val caps = info.getCapabilitiesForType(mime)
+            val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
             if (caps.videoCapabilities?.isSizeSupported(width, height) != true) {
                 Log.w(TAG, "Skipping ${info.name}: unsupported $mime ${width}x$height")
                 continue
@@ -964,7 +1338,7 @@ private class StreamDecoder(
             shownSequence = pending.sequences[slot]
             hasPresentedFrame = true
         }
-        NativeAndroidBridge.nativeStreamReportPresented(handle, shownEpoch, shownSequence)
+        viewer.nativePresented(handle, shownEpoch, shownSequence)
         onPresented.onPresented(shownEpoch)
     }
 
@@ -1021,7 +1395,7 @@ private class StreamDecoder(
         if (epoch == 0L || closing || (lastRequestedEpoch == epoch && now - lastRequestAt < KEYFRAME_INTERVAL_MS)) return
         lastRequestedEpoch = epoch
         lastRequestAt = now
-        NativeAndroidBridge.nativeStreamRequestKeyframe(handle, epoch, reason)
+        viewer.nativeKeyframe(handle, epoch, reason)
     }
 
     private fun end(message: String?) {
@@ -1031,6 +1405,50 @@ private class StreamDecoder(
         // Native close cancels input and the transport task releases the host's pressed state.
         main.post { onEnded(message) }
         closeNative()
+    }
+
+    // Published before the offer; the main thread only reads the immutable result.
+    @Volatile private var profiles = emptySet<Triple<Int, Int, Int>>()
+
+    fun supports(codec: Int, height: Int, fps: Int) = Triple(codec, height, fps) in profiles
+
+    private fun codecOffer(): Int {
+        val supported = mutableSetOf<Triple<Int, Int, Int>>()
+        var audio = 0
+        for (info in codecs) {
+            if (info.isEncoder) continue
+            for (mime in info.supportedTypes) {
+                val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
+                if (mime.equals(MediaFormat.MIMETYPE_AUDIO_OPUS, true)) {
+                    if (caps.audioCapabilities?.let {
+                            it.maxInputChannelCount >= 2 && it.isSampleRateSupported(48000)
+                        } == true) audio = 8
+                    continue
+                }
+                val id = when (mime.lowercase()) {
+                    MediaFormat.MIMETYPE_VIDEO_AVC -> CODEC_H264
+                    MediaFormat.MIMETYPE_VIDEO_HEVC -> CODEC_HEVC
+                    "video/av01" -> CODEC_AV1
+                    else -> continue
+                }
+                if (!isHardware(info)) continue
+                val video = caps.videoCapabilities ?: continue
+                for (h in listOf(720, 1080, 1440, 2160)) for (rate in listOf(30, 60, 120)) {
+                    if (runCatching { video.areSizeAndRateSupported(h * 16 / 9, h, rate.toDouble()) }.getOrDefault(false)) {
+                        supported.add(Triple(id, h, rate))
+                    }
+                }
+            }
+        }
+        profiles = supported
+        for ((h, rate) in listOf(1080 to 60, 1080 to 30, 720 to 60, 720 to 30)) {
+            var mask = 0
+            for (codec in CODEC_H264..CODEC_AV1) {
+                if (supports(codec, h, rate)) mask = mask or (1 shl (codec - 1))
+            }
+            if (mask != 0) return mask or audio or (if (h == 720) 16 else 0) or (if (rate == 30) 32 else 0)
+        }
+        return 0
     }
 
     private fun isHardware(info: MediaCodecInfo): Boolean =
@@ -1049,11 +1467,10 @@ private class StreamDecoder(
         const val EVENT_TIMEOUT = 0
         const val EVENT_VIDEO = 1
         const val EVENT_EPOCH_RESET = 2
-        const val EVENT_AUDIO = 3
-        const val EVENT_AUDIO_RESET = 4
+        const val EVENT_CURSOR = 7
         const val EVENT_CLOSED = 5
         const val EVENT_ERROR = 6
-        // JNI numeric IDs follow KeyframeReason declaration order; v2 serializes names.
+        // JNI numeric IDs follow KeyframeReason declaration order; v3 serializes names.
         const val REASON_DECODER_ERROR = 1
         const val REASON_EXPLICIT = 3
         const val KEYFRAME_INTERVAL_MS = 450L
@@ -1130,7 +1547,7 @@ private fun setAnnexBConfig(format: MediaFormat, codec: Int, bytes: ByteBuffer):
                 offsets[index] = body
                 lengths[index] = end - body
             }
-            if ((avc && type == 5) || (!avc && type in 16..23)) randomAccess = true
+            if ((avc && type == 5) || (!avc && type in 19..20)) randomAccess = true
         }
         start = next
     }

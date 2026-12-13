@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 from cargo_cache import (
     GIB,
@@ -35,6 +37,11 @@ WASM_STEM = "miocube_browser"
 FROZEN_STEM = "compiled"
 DELIVERY_FEATURES = ("rtc-probe",)
 PROBE_DEMO_FEATURES = ("rtc-probe", "probe-demo")
+NSH = Path("platform/nsh-onboarding")
+UI_STEM = "miocube_ui"
+WEB_ASSETS = ("index.html", "manifest.webmanifest", "miocube_web_host.js")
+MIME = {".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html",
+        ".webmanifest": "application/manifest+json", ".json": "application/json", ".ts": "text/plain"}
 
 
 def default_bindgen():
@@ -372,6 +379,140 @@ def build_incremental(args):
             return report["exit"]
 
 
+def web_inputs():
+    names = input_paths() | {(NSH / name).as_posix() for name in ("Cargo.toml", "Cargo.lock")}
+    names.update((NSH / "web" / name).as_posix() for name in WEB_ASSETS)
+    names.update(path.relative_to(ROOT).as_posix() for path in (ROOT / NSH / "src").rglob("*")
+                 if path.is_file())
+    return names
+
+
+def check_web_versions():
+    for path in (ROOT / "Cargo.lock", ROOT / NSH / "Cargo.lock"):
+        packages = tomllib.loads(path.read_text())["package"]
+        versions = {p["version"] for p in packages if p["name"] == "wasm-bindgen"}
+        if versions != {WASM_BINDGEN_VERSION}:
+            raise RuntimeError(f"{path}: expected wasm-bindgen {WASM_BINDGEN_VERSION}, got {versions}")
+
+
+def adapt_nsh_glue(source):
+    """Mirror nsh-cli v0.6.1 bindgen::adapt; the player supplies NSH imports."""
+    for hook in ("__wbg_get_imports", "__wbg_finalize_init"):
+        if f"function {hook}(" not in source:
+            raise RuntimeError(f"unrecognized wasm-bindgen glue: missing {hook}")
+    lines = []
+    for line in source.splitlines():
+        foreign = re.fullmatch(r"""import \* as (\w+) from ["'](?:nsh|env)["'];?""", line.strip())
+        if foreign:
+            line = f"const {foreign[1]} = {{}};"
+        elif re.match(r"""^\s*(?:import\s+|(?:import|export|}).*?\sfrom\s+)["'](?!\./)""", line):
+            raise RuntimeError(f"unsupported import in NSH glue: {line}")
+        lines.append(line)
+    lines.append("export { __wbg_get_imports as __nsh_imports, __wbg_finalize_init as __nsh_finalize };")
+    return "\n".join(lines) + "\n"
+
+
+def assemble_web_app(site, ui, player, sdk, stamp, profile):
+    if (stamp["bindgen"] != f"wasm-bindgen {WASM_BINDGEN_VERSION}"
+            or stamp["profile"] != profile or stamp["features"] != list(DELIVERY_FEATURES)):
+        raise RuntimeError("SDK and NSH delivery versions, profile or features differ")
+    files = package_checksums(ui, UI_STEM)["artifacts"]
+    site.mkdir()
+    for name in files:
+        destination = site / name
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        if name == f"{UI_STEM}.js":
+            destination.write_text(adapt_nsh_glue((ui / name).read_text()))
+        else:
+            shutil.copyfile(ui / name, destination)
+    shutil.copyfile(player, site / "nsh.js")
+    for name in WEB_ASSETS:
+        shutil.copyfile(ROOT / NSH / "web" / name, site / name)
+    for name in stamp["artifacts"]:
+        destination = site / "pkg" / name
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(sdk / name, destination)
+    verify_package(site / "pkg", stamp, WASM_STEM)
+    artifacts = file_manifest(site)
+    types = {}
+    for name in artifacts:
+        suffix = Path(name).suffix
+        if suffix not in MIME:
+            raise RuntimeError(f"no delivery MIME for {name}")
+        types[name] = MIME[suffix]
+    types["release.json"] = MIME[".json"]
+    release = {"bindgen": stamp["bindgen"], "profile": profile, "sdkSHA256": stamp["packageSHA256"],
+               "artifacts": artifacts, "mime": types, "version": manifest_digest(artifacts)}
+    (site / "release.json").write_text(json.dumps(release, indent=2) + "\n")
+    return release
+
+
+def build_web_app(args):
+    ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
+    check_web_versions()
+    # Keep the canonical SDK publication path and its lease. Revalidate under
+    # the UI lease: another builder may have replaced pkg between the two.
+    sdk_args = argparse.Namespace(**vars(args))
+    sdk_args.output = None
+    if build_incremental(sdk_args):
+        return 1
+    sdk = ROOT / "browser-probe/pkg"
+    target = (ROOT / "target").resolve()
+    profile = "release" if args.release else "debug"
+    bindgen = args.wasm_bindgen.resolve()
+    arguments = ["rustc", "--locked", "--offline", "--manifest-path", str(ROOT / NSH / "Cargo.toml"),
+                 "--lib", "--crate-type", "cdylib", "--no-default-features", "--features", "web-host",
+                 "--target", WASM_TARGET]
+    if args.release:
+        arguments.append("--release")
+    if args.jobs:
+        arguments.extend(["--jobs", str(args.jobs)])
+    env = build_environment(target)
+    env.setdefault("CC_wasm32_unknown_unknown", "clang")
+    env.setdefault("AR_wasm32_unknown_unknown", "llvm-ar")
+    maximum = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
+    with cache_lease(target, max_cache=maximum), ExitStack() as active:
+        if args.output:
+            output = args.output.resolve()
+            create_artifact_directory(output, active, store=ROOT / ".artifacts")
+        else:
+            output = allocate_receipt_directory(label="web-app", active=active)
+        expected = {name: sha(ROOT / name) for name in sorted(web_inputs())}
+        (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
+        status = check_stamp(sdk, bindgen, args.wasm_bindgen_sha, profile)
+        if not status["fresh"]:
+            raise RuntimeError(status["reason"])
+        stamp = json.loads((sdk / ".stamp.json").read_text())
+        report = {"profile": profile, "exit": 1, "receipt": str(output), "bindgen": stamp["bindgen"]}
+        try:
+            artifacts = frozen_build.run_cargo(ROOT, output, arguments, env, report)
+            # Use exactly the player paired with the locked Rust backend.
+            players = {Path(a["manifest_path"]).parent / "web/nsh.js" for a in artifacts
+                       if a["target"]["name"] == "nsh_platform_web"}
+            modules = {Path(name) for a in artifacts if a["target"]["name"] == "miocube_onboarding"
+                       for name in a["filenames"] if name.endswith(".wasm")}
+            if len(players) != 1 or len(modules) != 1:
+                raise RuntimeError("expected one NSH player and one onboarding cdylib")
+            with tempfile.TemporaryDirectory(dir=output) as temp:
+                generated = Path(temp) / "generated"
+                staged = Path(temp) / "web-app"
+                command = ["rtk", "proxy", str(bindgen), "--target", "web", "--out-name", UI_STEM,
+                           "--out-dir", str(generated), str(modules.pop())]
+                report["bindgenCommand"] = command
+                with (output / "bindgen.log").open("w") as log:
+                    subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+                release = assemble_web_app(staged, generated, players.pop(), sdk, stamp, profile)
+                frozen_build.validate_inputs(ROOT, expected, web_inputs())
+                staged.replace(output / "web-app")
+                report.update(exit=0, webApp=str(output / "web-app"), version=release["version"])
+        except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, ValueError) as error:
+            report["reason"] = str(error)
+        finally:
+            (output / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))
+        return report["exit"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, help="frozen source digest manifest")
@@ -384,6 +525,8 @@ def main():
     parser.add_argument("--pkg", type=Path, help="package directory to verify with --check-stamp")
     mode.add_argument("--if-needed", action="store_true", help="build only when the package is stale")
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--with-web-app", action="store_true",
+                        help="also build the NSH Rust workbench and assemble a deployable web-app/")
     parser.add_argument(
         "--probe-demo",
         action="store_true",
@@ -393,6 +536,8 @@ def main():
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--allow-worktree-build", action="store_true")
     args = parser.parse_args()
+    if args.with_web_app and (args.inputs or args.check_stamp or args.probe_demo):
+        parser.error("--with-web-app requires the incremental delivery SDK, not --inputs, --check-stamp or --probe-demo")
     if args.pkg is not None and not args.check_stamp:
         parser.error("--pkg requires --check-stamp")
     if args.inputs is not None:
@@ -413,8 +558,8 @@ def main():
     if args.max_cache_gib is not None and not 0 < args.max_cache_gib < float("inf"):
         parser.error("--max-cache-gib must be finite and positive")
     try:
-        return build_incremental(args)
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        return build_web_app(args) if args.with_web_app else build_incremental(args)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(json.dumps({"fresh": False, "rebuilt": False, "reason": str(error)}))
         return 1
 

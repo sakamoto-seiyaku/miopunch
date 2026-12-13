@@ -34,6 +34,7 @@ use super::{
 
 /// Host Opus target bitrate (48 kHz stereo, 20 ms low-delay frames, 128 kbps per spec).
 pub const HOST_AUDIO_OPUS_BITRATE_BPS: u32 = AUDIO_DEFAULT_BITRATE_BPS;
+pub(super) const CAPTURE_KIND: super::AudioCaptureKind = super::AudioCaptureKind::WindowsLoopback;
 
 const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_millis(25);
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(200);

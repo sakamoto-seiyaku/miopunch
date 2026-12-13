@@ -18,7 +18,7 @@ Longbridge NSH 是唯一工作台壳，不引入 WebView、Electron 或 Tauri。
     - 退出应用不改变节点连接：L1 TUN、L3 子网路由、`serve`／`forward`、`ssh`、`miocube` CLI 和节点 P2P 继续运行。要断开或重连节点，使用免 UAC 的「暂停节点（断开连接）」或「恢复节点（重新连接）」；启动、停止后台服务则需管理员权限。界面清晰区分「系统服务模式」与「单进程模式」。
   - **单进程调试回退（未安装服务或 `--standalone`）**：仍可在登录用户会话内单进程托管节点，关窗入托盘、明确退出停止节点，供免提权调试与自动化测试使用（不具备锁屏／UAC 穿透与开机登录前在线能力）。
 
-- **Linux 桌面**：关窗后继续运行同一个原生节点，重新打开界面接回现有节点和任务，明确退出应用才停止。默认在用户登录后静默启动并联网、不弹主窗口，设置中可关闭自启。
+- **Linux 桌面**：`MioCube-Onboarding` 通过 NSH 的 GTK4 后端打开工作台。关窗最小化，重新打开接回原有节点和任务。明确退出时，伴随模式只断开界面，独立模式停止本进程持有的节点。登录自启的产品要求是默认静默联网、不弹主窗口，设置中可关闭自启。
 
 - **Linux 无界面宿主**：`miocube daemon` 在前台持有节点和 LocalAPI，由 [systemd 单元](../../../packaging/systemd/miocube.service)以 `miocube:miocube` 托管。随包单元使用 `/var/lib/miocube` 与 `/run/miocube/localapi.sock`，启用组网所需的 `CAP_NET_ADMIN`，不依赖桌面登录或 Keyring。MIOPUNCH-273 退役了旧 `headless_host` JSON-lines 验证壳和 Legacy Android 宿主。
 
@@ -32,6 +32,21 @@ Longbridge NSH 是唯一工作台壳，不引入 WebView、Electron 或 Tauri。
 浏览器可从默认地址使用，也可自托管；未指定域名或托管商。站点不因分发页面而获得成员或中转资格。清除存储且无备份时，不能假装持有旧身份。存储、页面代码信任及可能被暂停的风险在相应操作处提醒，不增加浏览器专属的审批条件。
 
 F58 与原生端共用[成员协议、可靠通道与主动待命](../network/session.md#浏览器与原生端的共同成员协议)。资源许可按同源节点配置、分别约束用途；页面在线时按同一成员资格和预算主动待命，不要求先发生业务。
+
+## Linux 桌面：节点归属与桌面能力
+
+**先连接本机守护进程。** 默认依次探测 `$XDG_RUNTIME_DIR/miocube/localapi.sock`、`/run/miocube/localapi.sock`、`~/.local/share/miocube/localapi.sock`。指定 `--data-dir` 时先检查该目录中的 `localapi.sock`；`--socket-path` 只连接指定端点。通过 UDS 校验目录、socket 属主和内核对端凭证后，界面按 LocalAPI 返回的 UID 权限显示状态和操作。只读用户也可退出界面。连接中断后清除原快照，只重连原端点，不重放操作、不另建身份。暂停节点是单独的授权操作。
+
+**仅在没有守护进程时独立运行。** 未发现服务、残留端点或其他持有者时，桌面进程先锁定用户配置目录，再交由原生工作线程独占其中的 `node` 目录。`--standalone` 与 `--socket-path` 互斥，不抢占现有服务。检查失败、权限不足、已有服务未启动或旧式平铺身份均不能作为新建节点的依据。
+
+- [F60 跨屏键鼠](../services/input.md)：原生 X11 使用 XInput2、XTEST 和可用的 RandR 几何；只在已授权的共享物理边沿接力。抓取后以中心复位产生相对位移，按左 Ctrl + 左 Alt + Esc 可强制返回。断连、撤权、关闭和布局变化均须解除抓取并释放已注入的键和按钮。Linux 不提供跨屏文件拖放。
+- [桌面串流](../services/stream.md)：X11 根桌面由 FFmpeg `x11grab` 采集，依次尝试 VAAPI、NVENC 和软件 libx264。收到带 SPS、PPS 的 H.264 IDR 才能确认编码可用。输入只协商实际可注入的鼠标和物理键盘；不声明触控、文本提交或安全注意序列。观看端的解码探测不代表窗口已能播放。v3 需单独标识 X11 来源，不能以 DXGI 或 PipeWire 代替。
+- Wayland 分别探测 InputCapture、RemoteDesktop、ScreenCast 和 PipeWire；发现接口不等于获得授权。未取得相应会话时禁用接力与采集，不把 XWayland 当成完整桌面。无显示服务时仍可使用 daemon 和 CLI；[剪贴板](../services/clipboard.md)报告 `linux_no_display`，启用请求返回 `clipboard_format_unsupported`。
+- 伴随模式下，UDS 连接只授予相应的节点操作。键鼠与视频还需独立的桌面会话通道，不能因连接了 daemon 就声明这些服务可用。
+
+### Linux 交付包
+
+用 `rtk proxy python3 scripts/build_nsh_linux.py --release --with-gui --format all` 生成含 GTK4 客户端、桌面入口、图标和 `miocube` 的 `.tar.gz` 与 `.deb`。构建端需有 pkg-config 和 GTK ≥ 4.14 开发包；脚本通过 `linux-gui` 启用 NSH Linux 后端。无图形依赖时改用 `--headless`（默认），同一 `miocube` 可执行文件提供 daemon 和 CLI。只需一种格式时选择 `--format tar` 或 `--format deb`。压缩包附安装、卸载脚本和用户级服务单元；Debian 包安装到 `/usr`，按实际动态链接生成运行依赖。
 
 ## Android 紧凑导航与返回
 

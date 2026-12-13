@@ -314,6 +314,119 @@ mod android_vpn {
     }
 
     #[tokio::test]
+    async fn wifi_roam_fences_same_address_flows_without_touching_via6_consumption() {
+        use miocube_native::virtual_network::tun::{AndroidExitBinding, ExitCandidate};
+        with_nodes(Admission::Member, async |a, b| {
+            let wifi = |network_generation| ExitCandidate {
+                physical: PhysicalSubnetInfo {
+                    interface_name: "wlan0".into(),
+                    ..lan_subnet(Ipv4Addr::new(198, 18, 0, 20))
+                },
+                android: Some(AndroidExitBinding {
+                    network_handle: 42,
+                    network_generation,
+                }),
+            };
+            let (tun, host) = InMemoryTun::new(TunConfig::default());
+            tun.set_guarantees_physical_precedence(false);
+            host.set_exit_candidates(vec![wifi(1)]).unwrap();
+            b.install_test_virtual_network_tun(Arc::new(tun), true)
+                .await;
+            let mesh = Mesh::start_with_tuns(a, b, install_tun(a, true).await, host).await;
+            let (vip, _) = mesh.ready(DEFAULT_POOL).await;
+            let approved = mesh.approve_lan().await;
+            mesh.l3_allow().await;
+            let route = mesh.accept_lan(SubnetAcceptMode::Via6).await;
+            // B provides one site and consumes a different site with the same IPv4 prefix.
+            a.advertise_virtual_network_route(LAN_PREFIX.into(), None, Some("other".into()))
+                .await
+                .unwrap();
+            let remote = a
+                .approve_virtual_network_route("other".into(), mesh.a_id)
+                .await
+                .unwrap();
+            b.sync_services(a.address()).await.unwrap();
+            b.accept_virtual_network_route("other".into(), SubnetAcceptMode::Via6, None)
+                .await
+                .unwrap();
+            let site = TunRoute::V6(remote.via6_prefix.parse().unwrap());
+            assert!(mesh.b_tun.installed_routes().contains(&site));
+            assert!(!mesh.b_tun.installed_routes().contains(&lan_route()));
+            let status = b.virtual_network_status().await;
+            assert_eq!(status.local_physical_subnets, [LAN_PREFIX]);
+            let mapped = encode_via6(
+                &VirtualNetworkPool {
+                    ipv4: status.pool.ipv4_cidr.parse().unwrap(),
+                    ipv6_ula: status.pool.ipv6_ula_cidr.parse().unwrap(),
+                },
+                approved.site_id,
+                LAN,
+            );
+            let lan = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+            let port = lan.local_addr().unwrap().port();
+            let send = |src| {
+                mesh.a_tun
+                    .inject_outbound(udp_packet(
+                        vip.v6.into(),
+                        mapped.into(),
+                        (src, port),
+                        b"request",
+                    ))
+                    .unwrap()
+            };
+            let mut buf = [0; 32];
+            send(24010);
+            let (_, original) = within(PACKET, "original LAN socket", lan.recv_from(&mut buf))
+                .await
+                .unwrap();
+            mesh.b_tun.set_exit_candidates(vec![wifi(1)]).unwrap();
+            send(24010);
+            let (_, renewed) = within(PACKET, "renewed LAN socket", lan.recv_from(&mut buf))
+                .await
+                .unwrap();
+            assert_eq!(original, renewed);
+            mesh.b_tun.set_exit_candidates(vec![wifi(2)]).unwrap();
+            within(TEARDOWN, "same-address Wi-Fi revocation", async {
+                loop {
+                    let status = b.virtual_network_status().await;
+                    let local = status.routes.iter().find(|r| r.route_id == ROUTE).unwrap();
+                    if status.active_snat_flows == 0 && !local.offers[0].provider_online {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(mesh.b_tun.installed_routes().contains(&site));
+            lan.send_to(b"late", original).await.unwrap();
+            send(24011);
+            no_lan_udp(&lan, &mesh.a_tun, "old reply or unconfirmed network").await;
+            let confirmed = b
+                .advertise_virtual_network_route(LAN_PREFIX.into(), None, Some(ROUTE.into()))
+                .await
+                .unwrap();
+            assert_eq!(confirmed.offers[0].offer_id, approved.offers[0].offer_id);
+            assert!(confirmed.offers[0].provider_online);
+            let offline = a
+                .list_virtual_network_routes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.route_id == route.route_id)
+                .unwrap();
+            mesh.await_provider(offline).await;
+            udp_echo(
+                &lan,
+                &mesh.a_tun,
+                udp_packet(vip.v6.into(), mapped.into(), (24012, port), b"fresh"),
+                b"fresh",
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn notification_stop_commits_only_for_the_active_lease() {
         with_owned_nodes(Admission::Member, async |owner, peer, dir| {
             let saved_enabled = || {
@@ -971,7 +1084,7 @@ async fn triple_guest_rejection_blocks_tun_and_ignores_vn() {
         let a_tun = install_tun(a, false).await;
         assert!(a.set_virtual_network_enabled(true).await.unwrap().running);
         let guest_id = guest.status().await.node.node_id;
-        let guest_tun = install_tun(guest, false).await;
+        let guest_tun = install_tun(guest, true).await;
         assert!(
             !guest_tun.is_open(),
             "reconciliation left the Guest TUN open"
@@ -994,6 +1107,8 @@ async fn triple_guest_rejection_blocks_tun_and_ignores_vn() {
         assert_eq!(guest_status.local_ipv4, None);
         assert_eq!(guest_status.local_ipv6, None);
         assert!(guest_status.routes.is_empty());
+        assert!(!guest_status.can_manage_local);
+        assert!(guest_status.local_physical_subnets.is_empty());
         assert_eq!(
             guest_tun.configured_addresses(),
             TunAddressConfig::default()

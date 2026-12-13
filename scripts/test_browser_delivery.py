@@ -185,6 +185,58 @@ class BrowserDeliveryTests(unittest.TestCase):
     def stamp(self, features=builder.DELIVERY_FEATURES):
         return stamp_package(self.pkg, self.bindgen, features)
 
+    def test_web_app_inventory_and_player_glue(self):
+        source = builder.NSH / "web"
+        shutil.copytree(ROOT / source, self.root / source)
+        ui = self.root / "ui"
+        generate(ui, builder.UI_STEM)
+        glue = (b'import * as import1 from "nsh"\n'
+                b"import * as import2 from 'env';\n"
+                b"import { dispatch } from './miocube_web_host.js';\n"
+                b"function __wbg_get_imports() {}\nfunction __wbg_finalize_init(instance, module) {}\n")
+        write(ui / "miocube_ui.js", glue)
+        player = self.root / "nsh.js"
+        write(player, b"export function createPlayer() {}\n")
+        site = self.output / "web-app"
+        self.output.mkdir(parents=True)
+        stamp = self.stamp()
+        builder.assemble_web_app(site, ui, player, self.pkg, stamp, "release")
+        release = json.loads((site / "release.json").read_text())
+        files = inventory(site)
+        self.assertEqual(set(files), set(release["mime"]))
+        files.pop("release.json")
+        self.assertEqual(files, release["artifacts"])
+        self.assertEqual(package_digest(files), release["version"])
+        self.assertEqual(set(files), {"index.html", "manifest.webmanifest", "miocube_web_host.js", "nsh.js",
+                                      *inventory(ui), *("pkg/" + name for name in stamp["artifacts"])})
+        self.assertEqual(inventory(site / "pkg"), stamp["artifacts"])
+        self.assertEqual(release["sdkSHA256"], stamp["packageSHA256"])
+        self.assertEqual(release["mime"]["manifest.webmanifest"], "application/manifest+json")
+        for name in ("miocube_ui_bg.wasm", "pkg/miocube_browser_bg.wasm"):
+            self.assertEqual(release["mime"][name], "application/wasm")
+        for name in ("miocube_web_host.js", "miocube_ui.js", "nsh.js", "pkg/snippets/sdk/src/storage.js"):
+            self.assertEqual(release["mime"][name], "text/javascript")
+        adapted = (site / "miocube_ui.js").read_text()
+        for part in ("const import1 = {};", "const import2 = {};", "./miocube_web_host.js",
+                     "__wbg_get_imports as __nsh_imports", "__wbg_finalize_init as __nsh_finalize"):
+            self.assertIn(part, adapted)
+        for bad in ("", "import { x } from 'bare';\n" + glue.decode()):
+            with self.assertRaises(RuntimeError):
+                builder.adapt_nsh_glue(bad)
+
+    def test_web_app_requires_one_bindgen_version_and_delivery_profile(self):
+        for path in (Path("Cargo.lock"), builder.NSH / "Cargo.lock"):
+            write(self.root / path, (ROOT / path).read_bytes())
+        builder.check_web_versions()
+        write(self.root / builder.NSH / "Cargo.lock", b'[[package]]\nname="wasm-bindgen"\nversion="0.2.128"\n')
+        with self.assertRaisesRegex(RuntimeError, "wasm-bindgen"):
+            builder.check_web_versions()
+        stamp = self.stamp()
+        for mismatch in ({"bindgen": "wasm-bindgen 0.2.128"}, {"profile": "debug"},
+                         {"features": list(builder.PROBE_DEMO_FEATURES)}):
+            with self.assertRaisesRegex(RuntimeError, "delivery versions"):
+                builder.assemble_web_app(self.output, self.root, self.root, self.pkg, stamp | mismatch, "release")
+
     def freeze_inputs(self):
         names = builder.input_paths()
         self.assertTrue({"scripts/frozen_build.py", "scripts/linux-mold-linker.sh",

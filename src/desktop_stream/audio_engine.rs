@@ -16,18 +16,11 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-/// Fixed desktop-stream audio sample rate (Hz).
-pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
-/// Fixed desktop-stream stereo channel count.
-pub const AUDIO_CHANNELS: usize = 2;
-/// Fixed 20 ms Opus frame duration in milliseconds.
-pub const AUDIO_FRAME_MS: u32 = 20;
-/// Fixed 20 ms Opus frame size in samples per channel (`48_000 * 0.020`).
-pub const AUDIO_FRAME_SAMPLES_PER_CH: usize = 960;
-/// Fixed 20 ms Opus frame size in interleaved stereo `f32` samples (`960 * 2`).
+pub use miocube_core::desktop_stream_wire::{
+    AUDIO_CHANNELS, AUDIO_DEFAULT_BITRATE_BPS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES_PER_CH,
+    AUDIO_SAMPLE_RATE,
+};
 pub const AUDIO_FRAME_INTERLEAVED_SAMPLES: usize = AUDIO_FRAME_SAMPLES_PER_CH * AUDIO_CHANNELS;
-/// Default stereo Opus target bitrate (bps).
-pub const AUDIO_DEFAULT_BITRATE_BPS: u32 = 128_000;
 /// 5 ms soft fade / cross-fade duration in samples per channel (`48_000 * 0.005`).
 pub const AUDIO_FADE_SAMPLES_PER_CH: usize = 240;
 /// 5 ms viewer volume / mute ramp duration in samples per channel (`48_000 * 0.005`).
@@ -351,8 +344,7 @@ impl AdaptiveJitterBuffer {
                     } else {
                         let w = frame_idx as f32 / AUDIO_FADE_SAMPLES_PER_CH as f32;
                         let inv_w = 1.0 - w;
-                        self.samples[base] =
-                            pre_append_tail[0] * inv_w + self.samples[base] * w;
+                        self.samples[base] = pre_append_tail[0] * inv_w + self.samples[base] * w;
                         self.samples[base + 1] =
                             pre_append_tail[1] * inv_w + self.samples[base + 1] * w;
                     }
@@ -593,7 +585,8 @@ impl AdaptiveJitterBuffer {
     }
 
     fn update_jitter_estimate(&mut self, seq: u64, frame_samples_per_ch: usize, arrival_us: u64) {
-        if let (Some(prev_us), Some(prev_seq)) = (self.last_audio_arrival_us, self.last_admitted_seq)
+        if let (Some(prev_us), Some(prev_seq)) =
+            (self.last_audio_arrival_us, self.last_admitted_seq)
         {
             if seq == prev_seq.wrapping_add(1) {
                 let expected_us =
@@ -863,8 +856,10 @@ impl ClockDriftController {
     /// Creates a drift controller with an evaluation period clamped to `[1 s, 2 s]`.
     pub fn with_interval_us(sample_interval_us: u64) -> Self {
         Self {
-            sample_interval_us: sample_interval_us
-                .clamp(DRIFT_DEFAULT_SAMPLE_INTERVAL_US, DRIFT_MAX_SAMPLE_INTERVAL_US),
+            sample_interval_us: sample_interval_us.clamp(
+                DRIFT_DEFAULT_SAMPLE_INTERVAL_US,
+                DRIFT_MAX_SAMPLE_INTERVAL_US,
+            ),
             deadband_samples: DRIFT_DEADBAND_SAMPLES,
             alpha: DRIFT_EWMA_ALPHA,
             ewma_error_samples: 0.0,
@@ -1267,8 +1262,9 @@ impl SilenceTracker {
             if self.consecutive_silent >= self.enter_duration {
                 let overshoot = self.consecutive_silent.saturating_sub(self.enter_duration);
                 self.in_silence = true;
-                self.since_last_heartbeat =
-                    Duration::from_nanos((overshoot.as_nanos() % self.heartbeat_duration.as_nanos()) as u64);
+                self.since_last_heartbeat = Duration::from_nanos(
+                    (overshoot.as_nanos() % self.heartbeat_duration.as_nanos()) as u64,
+                );
                 return SilenceDecision::Heartbeat;
             }
             return if has_frame_to_encode {
@@ -1432,7 +1428,10 @@ mod tests {
         // Giant single incoming slice (500 ms) must also stay strictly bounded at 160 ms.
         let huge = vec![0.5f32; 24_000 * AUDIO_CHANNELS];
         let outcome = jb.push_audio(100, &huge, 500_000);
-        assert_eq!(outcome.buffered_samples_per_ch, JITTER_HARD_MAX_SAMPLES_PER_CH);
+        assert_eq!(
+            outcome.buffered_samples_per_ch,
+            JITTER_HARD_MAX_SAMPLES_PER_CH
+        );
         assert_eq!(jb.samples.capacity(), initial_cap);
     }
 
@@ -1451,7 +1450,10 @@ mod tests {
         // Buffer is now empty -> next pop triggers underrun with 240-sample linear fade-out!
         assert_eq!(jb.pop(&mut out), PopMode::Underrun);
         assert_eq!(jb.stats().underrun_count, 1);
-        assert_eq!(jb.target_fill_samples_per_ch(), 3 * AUDIO_FRAME_SAMPLES_PER_CH);
+        assert_eq!(
+            jb.target_fill_samples_per_ch(),
+            3 * AUDIO_FRAME_SAMPLES_PER_CH
+        );
 
         assert!((out[0] - 239.0 / 240.0).abs() < 1e-5);
         assert!((out[1] + 239.0 / 240.0).abs() < 1e-5);
@@ -1560,7 +1562,10 @@ mod tests {
         let tone = constant_frame(0.5, 0.5);
 
         // Admit seq u64::MAX - 1 and u64::MAX, then wrap to 0 and 1.
-        assert!(jb.push_audio_in_epoch(1, u64::MAX - 1, &tone, 20_000).admitted);
+        assert!(
+            jb.push_audio_in_epoch(1, u64::MAX - 1, &tone, 20_000)
+                .admitted
+        );
         assert!(jb.push_audio_in_epoch(1, u64::MAX, &tone, 40_000).admitted);
         assert!(jb.push_audio_in_epoch(1, 0, &tone, 60_000).admitted);
         assert!(jb.push_audio_in_epoch(1, 1, &tone, 80_000).admitted);
@@ -1572,9 +1577,18 @@ mod tests {
         assert_eq!(jb.buffered_samples_per_ch(), before);
 
         // Stale heartbeat (seq=0 or seq=1 or epoch=0) must NOT flip active playback into silence!
-        assert!(!jb.push_silent_heartbeat_in_epoch(1, 0, 960, 100_000).admitted);
-        assert!(!jb.push_silent_heartbeat_in_epoch(1, 1, 960, 100_000).admitted);
-        assert!(!jb.push_silent_heartbeat_in_epoch(0, 999, 960, 100_000).admitted);
+        assert!(
+            !jb.push_silent_heartbeat_in_epoch(1, 0, 960, 100_000)
+                .admitted
+        );
+        assert!(
+            !jb.push_silent_heartbeat_in_epoch(1, 1, 960, 100_000)
+                .admitted
+        );
+        assert!(
+            !jb.push_silent_heartbeat_in_epoch(0, 999, 960, 100_000)
+                .admitted
+        );
         assert!(!jb.is_in_silent_mode());
         assert_eq!(jb.stats().dropped_stale_seq_count, 5);
 
@@ -1598,7 +1612,10 @@ mod tests {
 
         let mut out = vec![0.0; AUDIO_FRAME_INTERLEAVED_SAMPLES];
         assert_eq!(jb.pop(&mut out), PopMode::Audio);
-        assert!(out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            out.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         assert_eq!(out[0], 0.0);
         assert_eq!(out[1], 0.0);
         assert_eq!(out[2], 0.0);
@@ -1645,15 +1662,9 @@ mod tests {
         let two_sec_min = two_sec.evaluate_window(250.0);
         assert_eq!(two_sec_min.compensation_distance, 96_000);
         assert!((-288..=-96).contains(&two_sec_min.sample_delta));
-        assert_eq!(
-            two_sec.evaluate_window(10_000.0).as_tuple(),
-            (-288, 96_000)
-        );
+        assert_eq!(two_sec.evaluate_window(10_000.0).as_tuple(), (-288, 96_000));
         two_sec.reset();
-        assert_eq!(
-            two_sec.evaluate_window(-10_000.0).as_tuple(),
-            (288, 96_000)
-        );
+        assert_eq!(two_sec.evaluate_window(-10_000.0).as_tuple(), (288, 96_000));
 
         // Returning into deadband resets compensation to (0, 0).
         let mut settle = ClockDriftController::new();
@@ -1696,7 +1707,10 @@ mod tests {
         assert_eq!(PlaybackVolume::from_percent(25), PlaybackVolume::Percent25);
         assert_eq!(PlaybackVolume::from_percent(50), PlaybackVolume::Percent50);
         assert_eq!(PlaybackVolume::from_percent(75), PlaybackVolume::Percent75);
-        assert_eq!(PlaybackVolume::from_percent(100), PlaybackVolume::Percent100);
+        assert_eq!(
+            PlaybackVolume::from_percent(100),
+            PlaybackVolume::Percent100
+        );
 
         let mut ramp = VolumeRamp::new(PlaybackVolume::Percent100);
         ramp.set_volume(PlaybackVolume::Percent50);
@@ -1760,11 +1774,20 @@ mod tests {
         // 1. Redundant / older begin_epoch(epoch) must NOT reopen sequence admission.
         let mut jb = AdaptiveJitterBuffer::new();
         jb.begin_epoch(7);
-        assert!(jb.push_audio_in_epoch(7, 10, &constant_frame(0.5, 0.5), 0).admitted);
-        assert!(jb.push_audio_in_epoch(7, 11, &constant_frame(0.5, 0.5), 20_000).admitted);
+        assert!(
+            jb.push_audio_in_epoch(7, 10, &constant_frame(0.5, 0.5), 0)
+                .admitted
+        );
+        assert!(
+            jb.push_audio_in_epoch(7, 11, &constant_frame(0.5, 0.5), 20_000)
+                .admitted
+        );
         jb.begin_epoch(7);
         jb.begin_epoch(6);
-        assert!(!jb.push_audio_in_epoch(7, 10, &constant_frame(0.5, 0.5), 40_000).admitted);
+        assert!(
+            !jb.push_audio_in_epoch(7, 10, &constant_frame(0.5, 0.5), 40_000)
+                .admitted
+        );
         assert!(
             !jb.push_silent_heartbeat_in_epoch(7, 11, AUDIO_FRAME_SAMPLES_PER_CH, 40_000)
                 .admitted
@@ -1779,7 +1802,10 @@ mod tests {
         assert_eq!(jb_full.pop(&mut out), PopMode::Audio);
         // Push one more frame so buffer is back at target_fill (1920 samples/ch).
         jb_full.push_audio_in_epoch(1, 2, &constant_frame(0.8, 0.8), 40_000);
-        assert_eq!(jb_full.buffered_samples_per_ch(), jb_full.target_fill_samples_per_ch());
+        assert_eq!(
+            jb_full.buffered_samples_per_ch(),
+            jb_full.target_fill_samples_per_ch()
+        );
         // Heartbeat 1 arrives while queue is full (room == 0).
         assert!(
             jb_full

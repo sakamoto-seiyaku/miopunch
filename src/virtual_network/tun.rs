@@ -126,6 +126,28 @@ pub struct PhysicalSubnetInfo {
     pub metric: u32,
 }
 
+/// Process-local identity. A kernel network handle may be reused after onLost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AndroidExitBinding {
+    pub network_handle: u64,
+    pub network_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitCandidate {
+    pub physical: PhysicalSubnetInfo,
+    pub android: Option<AndroidExitBinding>,
+}
+
+impl From<PhysicalSubnetInfo> for ExitCandidate {
+    fn from(physical: PhysicalSubnetInfo) -> Self {
+        Self {
+            physical,
+            android: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunIdentity {
     pub name: String,
@@ -210,6 +232,8 @@ pub trait TunDriver: Send + Sync {
 
 #[derive(Debug)]
 pub struct HostNetworkInventory {
+    /// Physical exit candidates before interface-name aggregation.
+    pub physical_subnets: Vec<ExitCandidate>,
     /// Physical connected and routed prefixes of either family, for overlap checks.
     pub physical_prefixes: Vec<TunRoute>,
     /// Connected and routed prefixes of non-MioCube overlays (name, network, prefix length).
@@ -272,6 +296,10 @@ pub fn probe_host_network_inventory() -> Result<HostNetworkInventory, TunError> 
 #[cfg(any(target_os = "linux", windows))]
 fn inventory_from_links(links: HostInterfaces) -> HostNetworkInventory {
     HostNetworkInventory {
+        physical_subnets: physical_subnets(&links)
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         physical_prefixes: physical_prefixes(&links),
         overlay_prefixes: overlay_interface_prefixes(&links),
         local_ips: local_interface_ips(links).into_iter().collect(),
@@ -597,7 +625,7 @@ struct MemoryTun {
     outbound_ready: Notify,
     inbound_ready: Notify,
     physical_precedence: AtomicBool,
-    interfaces: Arc<Mutex<Vec<PhysicalSubnetInfo>>>,
+    interfaces: Arc<Mutex<Vec<ExitCandidate>>>,
 }
 
 struct MemoryState {
@@ -691,7 +719,7 @@ impl InMemoryTun {
     }
 
     #[cfg(any(test, feature = "miocube-test-hooks"))]
-    pub(super) fn interfaces(&self) -> Arc<Mutex<Vec<PhysicalSubnetInfo>>> {
+    pub(super) fn interfaces(&self) -> Arc<Mutex<Vec<ExitCandidate>>> {
         self.shared.interfaces.clone()
     }
 
@@ -744,6 +772,10 @@ impl InMemoryTunController {
     }
 
     pub fn set_physical_subnets(&self, subnets: Vec<PhysicalSubnetInfo>) -> io::Result<()> {
+        self.set_exit_candidates(subnets.into_iter().map(Into::into).collect())
+    }
+
+    pub fn set_exit_candidates(&self, subnets: Vec<ExitCandidate>) -> io::Result<()> {
         let roaming = {
             let mut state = self.shared.state.lock().unwrap();
             let state = state.as_mut().ok_or_else(closed)?;
@@ -812,9 +844,16 @@ impl TunDriver for InMemoryTun {
         state.as_ref().ok_or_else(closed)?;
         let physical = self.shared.interfaces.lock().unwrap();
         Ok(HostNetworkInventory {
-            physical_prefixes: physical.iter().map(|s| TunRoute::V4(s.cidr)).collect(),
+            physical_subnets: physical.clone(),
+            physical_prefixes: physical
+                .iter()
+                .map(|s| TunRoute::V4(s.physical.cidr))
+                .collect(),
             overlay_prefixes: Vec::new(),
-            local_ips: physical.iter().map(|s| IpAddr::V4(s.local_ip)).collect(),
+            local_ips: physical
+                .iter()
+                .map(|s| IpAddr::V4(s.physical.local_ip))
+                .collect(),
         })
     }
 
@@ -916,6 +955,7 @@ mod tests {
             interface_index: link.index,
             local_ip: Ipv4Addr::LOCALHOST,
             subnet: "127.0.0.0/8".parse().unwrap(),
+            android: None,
         };
         probe_binding(&pin).unwrap();
         pin.interface_index = 0;
@@ -1140,7 +1180,10 @@ mod tests {
         roaming.changed().await.unwrap();
         assert_eq!(*roaming.borrow_and_update(), 1);
         let snapshot = tun.host_network_inventory().unwrap();
-        assert_eq!(*tun.interfaces().lock().unwrap(), [physical]);
+        assert_eq!(
+            *tun.interfaces().lock().unwrap(),
+            [ExitCandidate::from(physical)]
+        );
         assert_eq!(snapshot.physical_prefixes, [TunRoute::V4(cidr)]);
         assert_eq!(snapshot.local_ips, [IpAddr::V4(ip)]);
         assert!(snapshot.overlay_prefixes.is_empty());

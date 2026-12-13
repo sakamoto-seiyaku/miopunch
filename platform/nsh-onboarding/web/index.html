@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fb">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: http: wss: ws:; img-src 'self' data: blob:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>MioCube</title>
+  <link rel="icon" href="data:,">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <style>
+    html, body, #app { margin: 0; height: 100%; overflow: hidden; background: #f5f7fb; }
+    body, button, input { font: 14px system-ui, sans-serif; color: #233451; }
+    #startup { position: fixed; inset: 45% 8% auto; text-align: center; }
+    dialog { width: min(600px, 85vw); border: 0; border-radius: 14px; padding: 22px; }
+    dialog::backdrop { background: #15203866; }
+    dialog button { padding: 7px 14px; border: 0; border-radius: 7px; cursor: pointer; }
+    #secret { box-sizing: border-box; padding: 10px; width: 100%; margin: 14px 0; }
+    #picker label { display: grid; gap: 16px; padding: 24px; border: 2px dashed #9bb2d7; border-radius: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
+    #picker input { max-width: 100%; }
+    #picker button { margin-right: 8px; }
+    #preview { width: 90vw; }
+    iframe { display: block; width: 100%; height: 70vh; border: none; margin-top: 12px; }
+    #desktop-stream-viewer {
+      position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+      padding: 0; margin: 0; border-radius: 0; overflow: hidden; background: #070a10; color: white;
+    }
+    #desktop-surface { width: 100%; height: 100%; background: #070a10; }
+    #desktop-canvas { display: block; width: 100%; height: 100%; object-fit: contain; touch-action: none; outline: none; }
+    #desktop-controls {
+      position: absolute; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px;
+      width: max-content; max-width: calc(100% - 32px); padding: 6px; border-radius: 12px;
+      background: #192434ed; border: 1px solid #ffffff30; box-shadow: 0 5px 25px #0005;
+      transition: opacity 180ms ease;
+    }
+    #desktop-controls.idle:not(:focus-within):not(:hover) { opacity: 0; pointer-events: none; }
+    #desktop-controls :is(button, select) { color: white; background: #35435a; font: inherit; padding: 7px 9px; border: none; border-radius: 6px; }
+    #desktop-controls button:hover, #desktop-controls [aria-pressed=true] { background: #356bd3; }
+    #desktop-controls button:disabled { opacity: .6; cursor: default; }
+    #desktop-controls #disconnect { background: #ae3445; }
+    #desktop-stats { padding: 0 7px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    #desktop-notice { position: absolute; top: 65%; left: 50%; transform: translateX(-50%); pointer-events: none;
+      background: #192434eb; border-radius: 9px; padding: 10px 16px; text-align: center; }
+    #desktop-notice:empty { display: none; }
+    #desktop-ime { position: absolute; left: 25%; bottom: 12%; width: 50%; box-sizing: border-box;
+      font: 16px system-ui; padding: 10px; border: 2px solid #558cff; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <main id="app"></main>
+  <div id="startup" role="status">正在启动 MioCube…</div>
+  <dialog id="picker" aria-labelledby="purpose">
+    <label>
+      <strong id="purpose"></strong>
+      选择或拖入一个文件
+      <input type="file" id="file">
+    </label>
+    <button id="submit-file" disabled>确定</button>
+    <button data-close>取消</button>
+  </dialog>
+  <dialog id="share" aria-label="分享邀请">
+    请仅通过可信渠道发给受邀人。关闭后将清除此处的链接。
+    <input id="secret" readonly aria-label="邀请链接">
+    <button id="copy">复制链接</button>
+    <button data-close>完成</button>
+  </dialog>
+  <dialog id="preview" aria-label="隔离的内网网页">
+    <button data-close>关闭</button>
+    <span id="response"></span>
+    <iframe sandbox referrerpolicy="no-referrer" title="内网 Web 静态预览"></iframe>
+  </dialog>
+  <dialog id="desktop-stream-viewer" aria-label="桌面串流">
+    <div id="desktop-surface">
+      <canvas id="desktop-canvas" tabindex="0" aria-label="远程桌面"></canvas>
+      <div id="desktop-controls" role="group" aria-label="观看控制">
+        <output id="desktop-stats">正在连接…</output>
+        <select id="resolution" aria-label="分辨率上限">
+          <option value="original">原始分辨率</option><option value="p1440">1440p</option>
+          <option value="p1080">1080p</option><option value="p720">720p</option>
+        </select>
+        <select id="fps" aria-label="目标帧率">
+          <option value="fps30">30 FPS</option><option value="fps60" selected>60 FPS</option><option value="fps120">120 FPS</option>
+        </select>
+        <button id="keyframe">请求关键帧</button>
+        <button id="sound">开启声音</button>
+        <button id="ime-toggle">中文输入</button>
+        <button id="lock-pointer">锁定指针</button>
+        <button id="fullscreen">全屏</button>
+        <button id="minimize">工作台</button>
+        <button id="disconnect">断开返回</button>
+      </div>
+      <input id="desktop-ime" hidden aria-label="输入法提交文字" placeholder="选词后发送，按 Esc 退出" autocomplete="off" spellcheck="false">
+      <div id="desktop-notice" role="status"></div>
+    </div>
+  </dialog>
+  <script type="module" src="./miocube_web_host.js"></script>
+</body>
+</html>

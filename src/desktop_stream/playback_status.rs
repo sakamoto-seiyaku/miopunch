@@ -26,6 +26,10 @@ struct Playback {
 pub struct PlaybackStatus(Arc<Mutex<Playback>>);
 
 impl PlaybackStatus {
+    pub fn audio_capture_kind(&self) -> super::AudioCaptureKind {
+        self.0.lock().unwrap().status.audio_state.capture_kind()
+    }
+
     pub fn snapshot(&self) -> ViewerStatus {
         let now = Instant::now();
         let mut state = self.0.lock().unwrap();

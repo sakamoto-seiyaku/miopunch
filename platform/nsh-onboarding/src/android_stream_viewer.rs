@@ -1,4 +1,4 @@
-//! Android's bounded decoder mailbox and adapter to the v2 desktop viewer.
+//! Android's bounded decoder mailbox and adapter to the v3 desktop viewer.
 use miocube_types::desktop_stream::Codec;
 use std::collections::VecDeque;
 
@@ -10,6 +10,8 @@ const AUDIO_RESET: i32 = 4;
 pub(crate) const CLOSED: i32 = 5;
 #[cfg(any(target_os = "android", all(test, feature = "host-runtime")))]
 pub(crate) const ERROR: i32 = 6;
+#[cfg(target_os = "android")]
+const CURSOR: i32 = 7;
 const VIDEO_LIMIT: usize = 8;
 const AUDIO_LIMIT: usize = 4;
 
@@ -19,13 +21,14 @@ struct VideoFormat {
     codec: Codec,
     width: u32,
     height: u32,
+    rotation: i64,
 }
 
 impl VideoFormat {
     fn meta(self) -> [i64; 8] {
         [
             self.epoch as i64,
-            0,
+            self.rotation,
             0,
             0,
             self.codec as i64,
@@ -82,6 +85,7 @@ impl Event {
 #[derive(Default)]
 struct Mailbox {
     events: VecDeque<Event>,
+    cursor: Option<Event>,
     video_epoch: u64,
     waiting_for_keyframe: bool,
 }
@@ -142,12 +146,17 @@ mod transport {
     use super::*;
     #[cfg(target_os = "android")]
     use crate::android_bridge;
+    #[cfg(target_os = "android")]
+    use miocube_native::desktop_stream::{
+        InputCapabilities, InputStamp, Rotation, TargetFps, TextCommit, TouchContact, TouchFrame,
+        TouchPhase, TouchTool, VideoCaptureKind, ViewerCapabilities,
+    };
     use miocube_native::desktop_stream::{KeyframeReason, MouseButton, ViewerEvent};
     #[cfg(target_os = "android")]
     use miocube_native::{
         desktop_stream::{
-            AudioStreamReceiver, EncodeResolutionCap, StreamIssue, StreamSettings, Viewer,
-            ViewerAudioEvent, ViewerInput, ViewerMediaEvent, ViewerVideo, stream_issue_from_error,
+            AudioStreamReceiver, EncodeResolutionCap, StreamSettings, Viewer, ViewerAudioEvent,
+            ViewerInput, ViewerMediaEvent, ViewerVideo,
         },
         native_client::{EndpointId, NativeClient},
     };
@@ -170,7 +179,7 @@ mod transport {
     const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
     const KEYFRAME_INTERVAL: Duration = Duration::from_millis(400);
     #[cfg(target_os = "android")]
-    const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
     #[cfg(target_os = "android")]
     pub(crate) const POLL_TIMEOUT: Duration = Duration::from_millis(12);
 
@@ -210,21 +219,9 @@ mod transport {
     }
 
     impl AndroidStreamSessionManager {
-        #[cfg(target_os = "android")]
-        pub(crate) fn start(self: &Arc<Self>, viewer: Viewer) -> Result<i64, String> {
-            let (width, height) = viewer.frame_size();
-            let format = VideoFormat {
-                epoch: viewer.initial_media_epoch(),
-                codec: viewer.codec(),
-                width,
-                height,
-            };
-            self.start_session(format, |session| tokio::spawn(session.run(viewer)))
-        }
-
         fn start_session(
             self: &Arc<Self>,
-            format: VideoFormat,
+            format: Option<VideoFormat>,
             spawn: impl FnOnce(Arc<AndroidStreamSession>) -> JoinHandle<()>,
         ) -> Result<i64, String> {
             let mut sessions = self.sessions.lock().unwrap();
@@ -330,6 +327,10 @@ mod transport {
 
     enum Input {
         Event(ViewerEvent),
+        #[cfg(target_os = "android")]
+        Settings(StreamSettings),
+        #[cfg(target_os = "android")]
+        Audio(bool),
         ReliablePointer(u16, u16),
         Click {
             x: u16,
@@ -339,15 +340,56 @@ mod transport {
         },
     }
 
+    fn merge_delta(last: &mut ViewerEvent, next: &ViewerEvent) -> bool {
+        use ViewerEvent::{RelativePointer, Wheel};
+        let (x, y, a, b) = match (last, next) {
+            (RelativePointer { dx, dy }, RelativePointer { dx: a, dy: b }) => (dx, dy, a, b),
+            (
+                Wheel { delta_x, delta_y },
+                Wheel {
+                    delta_x: a,
+                    delta_y: b,
+                },
+            ) => (delta_x, delta_y, a, b),
+            _ => return false,
+        };
+        if x.signum() != a.signum() || y.signum() != b.signum() {
+            return false;
+        }
+        let (Some(dx), Some(dy)) = (x.checked_add(*a), y.checked_add(*b)) else {
+            return false;
+        };
+        *x = dx;
+        *y = dy;
+        true
+    }
+
     #[derive(Default)]
     struct State {
         mailbox: Mailbox,
+        audio: Mailbox,
+        #[cfg(target_os = "android")]
+        offer: Option<tokio::sync::oneshot::Sender<i32>>,
+        #[cfg(target_os = "android")]
+        capabilities: i32,
+        #[cfg(target_os = "android")]
+        audio_active: bool,
+        #[cfg(target_os = "android")]
+        settings: Option<StreamSettings>,
+        #[cfg(target_os = "android")]
+        update: Option<StreamSettings>,
+        #[cfg(target_os = "android")]
+        audio_toggle: Option<bool>,
+        #[cfg(target_os = "android")]
+        touch: Option<TouchFrame>,
         terminal: Option<i32>,
         last_error: Option<String>,
         inputs: VecDeque<Input>,
         motion: Option<(u16, u16)>,
         presented: Option<(u64, u64)>,
         highest_presented: Option<u64>,
+        input_granted: bool,
+        suspended: bool,
         keyframe: Option<(u64, KeyframeReason)>,
         last_keyframe: Option<(u64, Instant)>,
     }
@@ -357,6 +399,7 @@ mod transport {
         manager: Weak<AndroidStreamSessionManager>,
         state: Mutex<State>,
         decoder_ready: Condvar,
+        audio_ready: Condvar,
         input_ready: Notify,
         stopping: Notify,
     }
@@ -365,15 +408,18 @@ mod transport {
         fn new(
             handle: i64,
             manager: Weak<AndroidStreamSessionManager>,
-            format: VideoFormat,
+            format: Option<VideoFormat>,
         ) -> Self {
             let mut state = State::default();
-            state.mailbox.reset_video(format);
+            if let Some(format) = format {
+                state.mailbox.reset_video(format);
+            }
             Self {
                 handle,
                 manager,
                 state: Mutex::new(state),
                 decoder_ready: Condvar::new(),
+                audio_ready: Condvar::new(),
                 input_ready: Notify::new(),
                 stopping: Notify::new(),
             }
@@ -384,14 +430,21 @@ mod transport {
             let (mut state, _) = self
                 .decoder_ready
                 .wait_timeout_while(state, timeout, |state| {
-                    state.terminal.is_none() && state.mailbox.events.is_empty()
+                    state.terminal.is_none()
+                        && state.mailbox.events.is_empty()
+                        && state.mailbox.cursor.is_none()
                 })
                 .unwrap();
             if let Some(code) = state.terminal {
                 // Sticky until close/eviction; a repeated poll never waits or reads another handle.
                 return code;
             }
-            let Some(event) = state.mailbox.events.pop_front() else {
+            let Some(event) = state
+                .mailbox
+                .cursor
+                .take()
+                .or_else(|| state.mailbox.events.pop_front())
+            else {
                 return TIMEOUT;
             };
             // The one decoder thread owns its queue order and the destination buffer.
@@ -436,6 +489,8 @@ mod transport {
                         state.last_error = Some(error);
                     }
                     state.mailbox.events.clear();
+                    state.mailbox.cursor = None;
+                    state.audio.events.clear();
                     state.inputs.clear();
                     state.motion = None;
                     state.presented = None;
@@ -443,6 +498,7 @@ mod transport {
                 }
             }
             self.decoder_ready.notify_all();
+            self.audio_ready.notify_all();
             self.stopping.notify_one();
             self.input_ready.notify_one();
         }
@@ -454,7 +510,9 @@ mod transport {
                 && state.highest_presented.is_none_or(|old| sequence > old)
             {
                 state.highest_presented = Some(sequence);
-                state.presented = Some((epoch, sequence));
+                if !state.suspended {
+                    state.presented = Some((epoch, sequence));
+                }
                 self.input_ready.notify_one();
             }
         }
@@ -477,10 +535,39 @@ mod transport {
 
         fn send_reliable(&self, input: Input) {
             let mut state = self.state.lock().unwrap();
-            if state.terminal.is_some() {
+            if state.terminal.is_some() || !state.input_granted {
                 return;
             }
-            if state.inputs.len() == INPUT_LIMIT {
+            if matches!(input, Input::Event(ViewerEvent::ReleaseInput)) {
+                state.input_granted = false;
+            }
+            #[cfg(target_os = "android")]
+            if matches!(
+                input,
+                Input::Event(ViewerEvent::TouchFrame(_) | ViewerEvent::ReleaseInput)
+            ) {
+                state.touch = None;
+            }
+            if matches!(
+                input,
+                Input::Event(
+                    ViewerEvent::Button { .. }
+                        | ViewerEvent::Wheel { .. }
+                        | ViewerEvent::RelativePointer { .. }
+                        | ViewerEvent::Key { .. }
+                )
+            ) && let Some((x, y)) = state.motion.take()
+            {
+                state.inputs.push_back(Input::ReliablePointer(x, y));
+            }
+            // Coalesce only adjacent, same-direction deltas; preserve reversals and edges.
+            if let (Some(Input::Event(last)), Input::Event(next)) =
+                (state.inputs.back_mut(), &input)
+                && merge_delta(last, next)
+            {
+                return;
+            }
+            if state.inputs.len() >= INPUT_LIMIT {
                 drop(state);
                 // Never silently drop a key/button up event and strand pressed input.
                 self.finish(Some("远程桌面输入积压，已释放控制。".into()));
@@ -503,7 +590,7 @@ mod transport {
                 self.send_reliable(Input::ReliablePointer(x, y));
             } else {
                 let mut state = self.state.lock().unwrap();
-                if state.terminal.is_none() {
+                if state.terminal.is_none() && state.input_granted {
                     state.motion = Some((x, y));
                     self.input_ready.notify_one();
                 }
@@ -514,10 +601,12 @@ mod transport {
             self.send_reliable(Input::Click { x, y, button, down });
         }
 
-        pub(crate) fn send_wheel(&self, _delta_x: i32, delta_y: i16) {
-            // v2 carries vertical wheel units only; Kotlin sends 120 per notch.
-            if delta_y != 0 {
-                self.send_reliable(Input::Event(ViewerEvent::Wheel { delta: delta_y }));
+        pub(crate) fn send_wheel(&self, delta_x: i32, delta_y: i16) {
+            if delta_x != 0 || delta_y != 0 {
+                self.send_reliable(Input::Event(ViewerEvent::wheel_units(
+                    delta_x.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+                    delta_y,
+                )));
             }
         }
 
@@ -526,18 +615,59 @@ mod transport {
         }
 
         pub(crate) fn release_input(&self) {
+            {
+                let mut state = self.state.lock().unwrap();
+                state.suspended = true;
+                state.presented = None;
+            }
             self.send_reliable(Input::Event(ViewerEvent::ReleaseInput));
         }
 
         #[cfg(target_os = "android")]
         async fn run(self: Arc<Self>, viewer: Viewer) {
+            let ready = viewer.ready();
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.terminal.is_some() {
+                    return;
+                }
+                let caps = ready.inputs;
+                let settings = state.settings.as_mut().unwrap();
+                settings.codec = ready.codec;
+                let audio = settings.audio_enabled;
+                state.capabilities = caps.absolute_pointer as i32
+                    | (caps.relative_pointer as i32) << 1
+                    | (caps.keyboard as i32) << 2
+                    | (caps.text_commit as i32) << 3
+                    | (caps.extended_mouse_buttons as i32) << 4
+                    | (caps.horizontal_scroll as i32) << 5
+                    | (caps.sas as i32) << 6
+                    | ((ready.video_capture == VideoCaptureKind::Dxgi) as i32) << 7
+                    | i32::from(caps.max_contacts) << 8
+                    | (audio as i32) << 12
+                    | (matches!(
+                        ready.video_capture,
+                        VideoCaptureKind::MediaProjection | VideoCaptureKind::ShizukuMirror
+                    ) as i32)
+                        << 13;
+                state.audio_active = ready.audio_state.active();
+                state.mailbox.reset_video(VideoFormat {
+                    epoch: ready.media_epoch,
+                    codec: ready.codec,
+                    width: ready.width,
+                    height: ready.height,
+                    rotation: degrees(ready.rotation),
+                });
+                self.decoder_ready.notify_one();
+            }
             let (mut video, mut input, mut audio) = viewer.into_parts_with_audio();
+            let mut held = Held::default();
             enum End {
                 Control(io::Result<()>),
                 Media(io::Result<()>),
             }
             let can_release = {
-                let mut control = std::pin::pin!(self.drive_input(&mut input));
+                let mut control = std::pin::pin!(self.drive_input(&mut input, &mut held));
                 let end = tokio::select! {
                     biased;
                     _ = self.stopping.notified() => End::Media(Ok(())),
@@ -562,9 +692,7 @@ mod transport {
             // Keep the receiver's transport guard alive through the release. A
             // failed control write instead closes the stream, releasing on the host.
             if can_release {
-                let _ =
-                    tokio::time::timeout(CONTROL_TIMEOUT, input.send(ViewerEvent::ReleaseInput))
-                        .await;
+                let _ = tokio::time::timeout(CONTROL_TIMEOUT, held.release(&mut input)).await;
             }
         }
 
@@ -579,6 +707,7 @@ mod transport {
                             codec: video.codec(),
                             width,
                             height,
+                            rotation: degrees(video.rotation()),
                         };
                         let event = Event::video(
                             format,
@@ -616,10 +745,50 @@ mod transport {
                             codec,
                             width,
                             height,
+                            rotation: degrees(video.rotation()),
                         });
+                        if let Some(settings) = &mut state.settings {
+                            settings.codec = codec;
+                        }
+                        state.touch = None;
                         state.presented = None;
+                        state.inputs.clear();
+                        state.motion = None;
                         state.highest_presented = None;
+                        state.input_granted = false;
                         state.keyframe = None;
+                        self.decoder_ready.notify_one();
+                    }
+                    ViewerMediaEvent::Cursor(update) => {
+                        use miocube_native::desktop_stream::cursor_sync::CursorShapeKind;
+
+                        let mut state = self.state.lock().unwrap();
+                        let cursor = state
+                            .mailbox
+                            .cursor
+                            .get_or_insert_with(|| Event::reset(CURSOR, [0; 8]));
+                        cursor.meta[0] = update.visible as i64;
+                        if update.clear_shape {
+                            cursor.meta[1] = -1;
+                            cursor.data.clear();
+                        } else if let Some(shape) = update.shape {
+                            if shape.validate().is_err() {
+                                cursor.meta[1] = -1;
+                                cursor.data.clear();
+                            } else {
+                                cursor.meta[1] = match shape.kind {
+                                    CursorShapeKind::Color => 1,
+                                    CursorShapeKind::MaskedColor => 2,
+                                    CursorShapeKind::Monochrome => 3,
+                                };
+                                cursor.meta[2] = shape.width.into();
+                                cursor.meta[3] = shape.logical_height().into();
+                                cursor.meta[4] = shape.pitch.into();
+                                cursor.meta[5] = shape.hotspot_x.into();
+                                cursor.meta[6] = shape.hotspot_y.into();
+                                cursor.data = shape.data;
+                            }
+                        }
                         self.decoder_ready.notify_one();
                     }
                     ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
@@ -653,32 +822,46 @@ mod transport {
                     ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
                         Event::reset(AUDIO_RESET, [audio_epoch as i64, 0, 0, 0, 0, 0, 0, 0])
                     }
-                    ViewerAudioEvent::StateChanged { .. } => continue,
+                    ViewerAudioEvent::StateChanged { state: host, .. } => {
+                        let mut state = self.state.lock().unwrap();
+                        state.audio_active = host.active();
+                        if !state.audio_active {
+                            state.audio.push_audio(Event::reset(AUDIO_RESET, [0; 8]));
+                            self.audio_ready.notify_one();
+                        }
+                        continue;
+                    }
                 };
                 {
                     let mut state = self.state.lock().unwrap();
                     if state.terminal.is_none() {
-                        state.mailbox.push_audio(event);
+                        state.audio.push_audio(event);
                     }
                 }
-                self.decoder_ready.notify_one();
+                self.audio_ready.notify_one();
                 tokio::task::yield_now().await;
             }
+            self.state.lock().unwrap().audio_active = false;
             // Video/control own the session terminal state; audio can end independently.
             pending::<()>().await;
         }
 
         #[cfg(target_os = "android")]
-        async fn drive_input(&self, input: &mut ViewerInput) -> io::Result<()> {
-            let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        async fn drive_input(&self, input: &mut ViewerInput, held: &mut Held) -> io::Result<()> {
+            let mut pulse_due = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
             loop {
                 let next = {
                     let mut state = self.state.lock().unwrap();
                     if state.terminal.is_some() {
                         return Ok(());
                     }
-                    if let Some((media_epoch, sequence)) = state.presented.take() {
+                    if tokio::time::Instant::now() >= pulse_due {
+                        Some(Input::Event(ViewerEvent::KeepAlive))
+                    } else if let Some(settings) = state.update.take() {
+                        Some(Input::Settings(settings))
+                    } else if let Some(enabled) = state.audio_toggle.take() {
+                        Some(Input::Audio(enabled))
+                    } else if let Some((media_epoch, sequence)) = state.presented.take() {
                         Some(Input::Event(ViewerEvent::Presented {
                             media_epoch,
                             sequence,
@@ -689,13 +872,15 @@ mod transport {
                             media_epoch,
                             reason,
                         }))
+                    } else if let Some(cmd) = state.inputs.pop_front() {
+                        Some(cmd)
+                    } else if let Some(frame) = state.touch.take() {
+                        Some(Input::Event(ViewerEvent::TouchFrame(frame)))
                     } else {
-                        state.inputs.pop_front().or_else(|| {
-                            state
-                                .motion
-                                .take()
-                                .map(|(x, y)| Input::Event(ViewerEvent::Pointer { x, y }))
-                        })
+                        state
+                            .motion
+                            .take()
+                            .map(|(x, y)| Input::Event(ViewerEvent::Pointer { x, y }))
                     }
                 };
                 let cmd = if let Some(cmd) = next {
@@ -703,16 +888,24 @@ mod transport {
                 } else {
                     tokio::select! {
                         _ = self.input_ready.notified() => continue,
-                        _ = keepalive.tick() => Input::Event(ViewerEvent::KeepAlive),
+                        _ = tokio::time::sleep_until(pulse_due) => continue,
                     }
                 };
+                let release = matches!(cmd, Input::Event(ViewerEvent::ReleaseInput));
+                let presented = matches!(cmd, Input::Event(ViewerEvent::Presented { .. }));
+                if matches!(cmd, Input::Event(ViewerEvent::KeepAlive)) {
+                    pulse_due = tokio::time::Instant::now() + KEEPALIVE_INTERVAL;
+                }
                 tokio::time::timeout(CONTROL_TIMEOUT, async {
                     match cmd {
-                        Input::Event(event) => input.send(event).await,
+                        Input::Settings(settings) => input.update_settings(settings).await,
+                        Input::Audio(enabled) => input.set_audio_enabled(enabled).await,
+                        Input::Event(ViewerEvent::ReleaseInput) => held.release(input).await,
+                        Input::Event(event) => held.send(input, event).await,
                         Input::ReliablePointer(x, y) => input.send_pointer_fallback(x, y).await,
                         Input::Click { x, y, button, down } => {
                             input.send_pointer_fallback(x, y).await?;
-                            input.send(ViewerEvent::Button { button, down }).await
+                            held.send(input, ViewerEvent::Button { button, down }).await
                         }
                     }
                 })
@@ -720,6 +913,37 @@ mod transport {
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "desktop input timed out")
                 })??;
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if !input
+                        .input_stamp()
+                        .is_some_and(|stamp| stamp.media_epoch == state.mailbox.video_epoch)
+                    {
+                        state.input_granted = false;
+                        state.touch = None;
+                        if release && !state.suspended {
+                            // A static desktop may not produce another frame after local UI ownership.
+                            state.presented = state
+                                .highest_presented
+                                .map(|seq| (state.mailbox.video_epoch, seq));
+                        }
+                        state.inputs.clear();
+                        state.motion = None;
+                    } else if presented
+                        && !state
+                            .inputs
+                            .iter()
+                            .any(|cmd| matches!(cmd, Input::Event(ViewerEvent::ReleaseInput)))
+                    {
+                        if state.suspended {
+                            state
+                                .inputs
+                                .push_back(Input::Event(ViewerEvent::ReleaseInput));
+                        } else {
+                            state.input_granted = true;
+                        }
+                    }
+                }
                 tokio::task::yield_now().await;
             }
         }
@@ -734,52 +958,541 @@ mod transport {
     }
 
     #[cfg(target_os = "android")]
-    async fn connect(client: &NativeClient, peer: EndpointId) -> Result<Viewer, String> {
-        let mut settings = StreamSettings::with_codec(Codec::H264);
-        settings.resolution_cap = EncodeResolutionCap::P1080;
-        settings.audio_enabled = false; // The Kotlin decoder is video-only.
-        match client
-            .open_desktop_stream_with_settings(peer, settings)
-            .await
-        {
-            Err(error) if stream_issue_from_error(&error) == StreamIssue::Hardware => {
-                settings.codec = Codec::Hevc;
-                client
-                    .open_desktop_stream_with_settings(peer, settings)
-                    .await
-            }
-            result => result,
+    fn degrees(rotation: Rotation) -> i64 {
+        match rotation {
+            Rotation::R0 => 0,
+            Rotation::R90 => 90,
+            Rotation::R180 => 180,
+            Rotation::R270 => 270,
         }
-        .map_err(|error| error.to_string())
     }
 
-    /// Runs on the host runtime, not the NSH UI executor.
+    // Only the writer knows which edges actually crossed the queue before close.
+    #[cfg(target_os = "android")]
+    #[derive(Default)]
+    struct Held {
+        stamp: Option<InputStamp>,
+        keys: std::collections::BTreeSet<u16>,
+        buttons: std::collections::BTreeSet<MouseButton>,
+        touch: Option<TouchFrame>,
+    }
+
+    #[cfg(target_os = "android")]
+    impl Held {
+        async fn send(
+            &mut self,
+            input: &mut ViewerInput,
+            mut event: ViewerEvent,
+        ) -> io::Result<()> {
+            let Some(stamp) = input.input_stamp() else {
+                return input.send(event).await;
+            };
+            if self.stamp != Some(stamp) {
+                *self = Self {
+                    stamp: Some(stamp),
+                    ..Default::default()
+                };
+            }
+            match &mut event {
+                ViewerEvent::Key { usage, down } => {
+                    if *down {
+                        self.keys.insert(*usage);
+                    } else {
+                        self.keys.remove(usage);
+                    }
+                }
+                ViewerEvent::Button { button, down } => {
+                    if *down {
+                        self.buttons.insert(*button);
+                    } else {
+                        self.buttons.remove(button);
+                    }
+                }
+                ViewerEvent::TouchFrame(frame) => {
+                    let Some(seq) = input.next_input_seq() else {
+                        return Ok(());
+                    };
+                    frame.geometry_generation = stamp.geometry_generation;
+                    frame.seq = seq;
+                    let mut live = frame.clone();
+                    live.contacts
+                        .retain(|c| matches!(c.phase, TouchPhase::Down | TouchPhase::Move));
+                    self.touch = (!live.contacts.is_empty()).then_some(live);
+                }
+                ViewerEvent::TextCommit(text) => {
+                    text.geometry_generation = stamp.geometry_generation;
+                    text.tx = input.next_input_seq().unwrap_or_default();
+                }
+                _ => {}
+            }
+            input.send(event).await
+        }
+
+        async fn release(&mut self, input: &mut ViewerInput) -> io::Result<()> {
+            if self.stamp == input.input_stamp() {
+                if let Some(mut frame) = self.touch.take() {
+                    for contact in &mut frame.contacts {
+                        contact.phase = TouchPhase::Cancel;
+                    }
+                    self.send(input, ViewerEvent::TouchFrame(frame)).await?;
+                }
+                for usage in std::mem::take(&mut self.keys) {
+                    input.send(ViewerEvent::Key { usage, down: false }).await?;
+                }
+                for button in std::mem::take(&mut self.buttons) {
+                    input
+                        .send(ViewerEvent::Button {
+                            button,
+                            down: false,
+                        })
+                        .await?;
+                }
+            }
+            input.send(ViewerEvent::ReleaseInput).await
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    async fn connect(
+        client: &NativeClient,
+        peer: EndpointId,
+        session: &AndroidStreamSession,
+        offer: tokio::sync::oneshot::Receiver<i32>,
+    ) -> Result<Viewer, String> {
+        let mask = tokio::time::timeout(Duration::from_secs(10), offer)
+            .await
+            .map_err(|_| "等待 Android 解码器超时。")?
+            .map_err(|_| "远程桌面窗口已关闭。")?;
+        let codecs: Vec<_> = [Codec::H264, Codec::Hevc, Codec::Av1]
+            .into_iter()
+            .filter(|codec| mask & (1 << (*codec as u8 - 1)) != 0)
+            .collect();
+        let preferred = *codecs.first().ok_or("此设备没有可用的视频硬解码器。")?;
+        let mut settings = StreamSettings::with_codec(preferred);
+        settings.resolution_cap = if mask & 16 != 0 {
+            EncodeResolutionCap::P720
+        } else {
+            EncodeResolutionCap::P1080
+        };
+        if mask & 32 != 0 {
+            settings.target_fps = TargetFps::Fps30;
+        }
+        settings.audio_enabled = mask & 8 != 0;
+        session.state.lock().unwrap().settings = Some(settings);
+        let caps = ViewerCapabilities {
+            codecs,
+            strict_codec: false,
+            opus_48k_stereo: settings.audio_enabled,
+            datagrams: true,
+            inputs: InputCapabilities::WINDOWS,
+        };
+        client
+            .open_desktop_stream_with_capabilities_at(peer.into(), settings, caps)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// The launch bridge has no codec probe. Reserve the active slot first; the decoder
+    /// worker supplies the offer before dialing, and only HostReady publishes a format.
     #[cfg(target_os = "android")]
     pub(crate) async fn open_remote_desktop_stream(
         peer: EndpointId,
         label: String,
     ) -> Result<(), String> {
         let client = android_bridge::running_client().ok_or("MioCube 节点未运行。")?;
-        let viewer = connect(&client, peer).await?;
-        let codec = viewer.codec();
-        let (width, height) = viewer.frame_size();
-        let handle = android_bridge::with_running_client(&client, || SESSIONS.start(viewer))?;
+        let (offer_tx, offer_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = android_bridge::with_running_client(&client, || {
+            let client = client.clone();
+            SESSIONS.start_session(None, |session| {
+                session.state.lock().unwrap().offer = Some(offer_tx);
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        _ = session.stopping.notified() => return,
+                        result = connect(&client, peer, &session, offer_rx) => result,
+                    };
+                    match result {
+                        Ok(viewer) => {
+                            let _ = ready_tx.send(Ok(()));
+                            session.run(viewer).await;
+                        }
+                        Err(error) => {
+                            session.finish(Some(error.clone()));
+                            let _ = ready_tx.send(Err(error));
+                        }
+                    }
+                })
+            })
+        })?;
         let opened = tokio::task::spawn_blocking(move || {
-            android_bridge::open_stream_viewer(
-                handle,
-                &label,
-                codec as i32,
-                width as i32,
-                height as i32,
-            )
+            // Legacy launch hints describe the preferred request, never the selected codec.
+            android_bridge::open_stream_viewer(handle, &label, Codec::H264 as i32, 1920, 1080)
         })
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
         if opened.is_err() {
             SESSIONS.close(handle);
+            return opened;
         }
-        opened
+        ready_rx.await.map_err(|_| "远程桌面窗口已关闭。")?
+    }
+
+    #[cfg(target_os = "android")]
+    mod jni {
+        use super::*;
+        use android_bridge::{jni_boundary, jni_string};
+        use nsh::jni::{
+            JNIEnv,
+            objects::{JByteBuffer, JIntArray, JLongArray, JObject, JString},
+        };
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeOffer(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            mask: i32,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                if let Some(session) = SESSIONS.get(handle)
+                    && let Some(tx) = session.state.lock().unwrap().offer.take()
+                {
+                    let _ = tx.send(mask);
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeCaps(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> i32 {
+            jni_boundary(&mut env, 0, |_| {
+                let Some(session) = SESSIONS.get(handle) else {
+                    return Ok(0);
+                };
+                let state = session.state.lock().unwrap();
+                Ok(state.capabilities
+                    | (state.audio_active as i32) << 14
+                    | (state.input_granted as i32) << 15)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativePresented(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            epoch: i64,
+            sequence: i64,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                if let Some(session) = SESSIONS.get(handle) {
+                    session.report_presented(epoch as u64, sequence as u64);
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeKeyframe(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            epoch: i64,
+            reason: i32,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                if let Some(session) = SESSIONS.get(handle) {
+                    let reason = match reason {
+                        1 => KeyframeReason::DecoderError,
+                        3 => KeyframeReason::Explicit,
+                        _ => return Ok(()),
+                    };
+                    session.request_keyframe(epoch as u64, reason);
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeClose(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                SESSIONS.close(handle);
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeError(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> nsh::jni::sys::jstring {
+            jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+                if let Some(error) = SESSIONS.last_error(handle) {
+                    return jni_string(env, error);
+                }
+                Ok(std::ptr::null_mut())
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeVideo(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            buffer: JByteBuffer,
+            meta: JLongArray,
+        ) -> i32 {
+            jni_boundary(&mut env, ERROR, |env| {
+                let size = env.get_direct_buffer_capacity(&buffer)?;
+                if size != 4 * 1024 * 1024 || env.get_array_length(&meta)? != 8 {
+                    return Ok(ERROR);
+                }
+                let ptr = env.get_direct_buffer_address(&buffer)?;
+                // SAFETY: only the decoder owns this fixed writable direct buffer.
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+                let mut values = [0; 8];
+                let code = SESSIONS.poll_event(handle, dst, &mut values, POLL_TIMEOUT);
+                env.set_long_array_region(&meta, 0, &values)?;
+                Ok(code)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeAudio(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            buffer: JByteBuffer,
+            meta: JLongArray,
+        ) -> i32 {
+            jni_boundary(&mut env, CLOSED, |env| {
+                let Some(session) = SESSIONS.get(handle) else {
+                    return Ok(CLOSED);
+                };
+                let event = {
+                    let state = session.state.lock().unwrap();
+                    let (mut state, _) = session
+                        .audio_ready
+                        .wait_timeout_while(state, POLL_TIMEOUT, |state| {
+                            state.terminal.is_none() && state.audio.events.is_empty()
+                        })
+                        .unwrap();
+                    if state.terminal.is_some() {
+                        return Ok(CLOSED);
+                    }
+                    state.audio.events.pop_front()
+                };
+                let Some(event) = event else {
+                    return Ok(TIMEOUT);
+                };
+                let size = env.get_direct_buffer_capacity(&buffer)?;
+                if size != 4096 || env.get_array_length(&meta)? != 8 {
+                    return Ok(ERROR);
+                }
+                let ptr = env.get_direct_buffer_address(&buffer)?;
+                // SAFETY: the audio worker exclusively owns this writable direct buffer.
+                let dst = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+                let mut values = [0; 8];
+                let code = event.copy_to(dst, &mut values).unwrap_or(ERROR);
+                env.set_long_array_region(&meta, 0, &values)?;
+                Ok(code)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeControl(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            kind: i32,
+            a: i32,
+            b: i32,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                let Some(session) = SESSIONS.get(handle) else {
+                    return Ok(());
+                };
+                match kind {
+                    1 if a != 0 || b != 0 => {
+                        session.send_reliable(Input::Event(ViewerEvent::RelativePointer {
+                            dx: a,
+                            dy: b,
+                        }));
+                    }
+                    2 if a != 0 || b != 0 => {
+                        session.send_reliable(Input::Event(ViewerEvent::Wheel {
+                            delta_x: a,
+                            delta_y: b,
+                        }));
+                    }
+                    3 => {
+                        let button = match a {
+                            0 => MouseButton::Left,
+                            1 => MouseButton::Right,
+                            2 => MouseButton::Middle,
+                            3 => MouseButton::X1,
+                            4 => MouseButton::X2,
+                            _ => return Ok(()),
+                        };
+                        session.send_reliable(Input::Event(ViewerEvent::Button {
+                            button,
+                            down: b != 0,
+                        }));
+                    }
+                    4 => session.send_reliable(Input::Event(ViewerEvent::SendCtrlAltDel)),
+                    7 | 8 => {
+                        if let (Ok(x), Ok(y)) = (u16::try_from(a), u16::try_from(b)) {
+                            session.send_pointer(x, y, kind == 8);
+                        }
+                    }
+                    9 if (1..=255).contains(&a) => session.send_key(a as u16, b != 0),
+                    10 => session.release_input(),
+                    11 => {
+                        let mut state = session.state.lock().unwrap();
+                        if state.suspended {
+                            state.suspended = false;
+                            state.presented = state
+                                .highest_presented
+                                .map(|seq| (state.mailbox.video_epoch, seq));
+                            session.input_ready.notify_one();
+                        }
+                    }
+                    5 | 6 => {
+                        let mut state = session.state.lock().unwrap();
+                        let Some(mut settings) = state.settings else {
+                            return Ok(());
+                        };
+                        if kind == 5 {
+                            settings.resolution_cap = match a {
+                                720 => EncodeResolutionCap::P720,
+                                1080 => EncodeResolutionCap::P1080,
+                                1440 => EncodeResolutionCap::P1440,
+                                2160 => EncodeResolutionCap::Original,
+                                _ => return Ok(()),
+                            };
+                            let Some(fps) =
+                                TargetFps::from_u16(u16::try_from(b).unwrap_or_default())
+                            else {
+                                return Ok(());
+                            };
+                            settings.target_fps = fps;
+                            state.update = Some(settings);
+                            state.audio_toggle = None;
+                        } else {
+                            settings.audio_enabled = a != 0 && state.capabilities & 4096 != 0;
+                            if state.update.is_some() {
+                                state.update = Some(settings);
+                            } else {
+                                state.audio_toggle = Some(settings.audio_enabled);
+                            }
+                        }
+                        state.settings = Some(settings);
+                        session.input_ready.notify_one();
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeText(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            value: JString,
+        ) {
+            jni_boundary(&mut env, (), |env| {
+                if let Some(session) = SESSIONS.get(handle) {
+                    let text: String = env.get_string(&value)?.into();
+                    if (1..=1024).contains(&text.len()) && !text.contains('\0') {
+                        session.send_reliable(Input::Event(ViewerEvent::TextCommit(TextCommit {
+                            geometry_generation: 0,
+                            tx: 0,
+                            text,
+                        })));
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeTouch(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            gesture: i64,
+            sample: i64,
+            packed: JIntArray,
+        ) {
+            jni_boundary(&mut env, (), |env| {
+                let Some(session) = SESSIONS.get(handle) else {
+                    return Ok(());
+                };
+                let len = env.get_array_length(&packed)? as usize;
+                if gesture <= 0 || sample < 0 || !(4..=40).contains(&len) || len % 4 != 0 {
+                    return Ok(());
+                }
+                let mut values = [0; 40];
+                env.get_int_array_region(&packed, 0, &mut values[..len])?;
+                let mut contacts = Vec::with_capacity(len / 4);
+                let mut ids = 0u32;
+                for c in values[..len].chunks_exact(4) {
+                    let (Ok(pointer_id @ 0..=31), Ok(x), Ok(y)) =
+                        (u8::try_from(c[0]), u16::try_from(c[2]), u16::try_from(c[3]))
+                    else {
+                        return Ok(());
+                    };
+                    if ids & (1 << pointer_id) != 0 {
+                        return Ok(());
+                    }
+                    ids |= 1 << pointer_id;
+                    let phase = match c[1] {
+                        0 => TouchPhase::Down,
+                        1 => TouchPhase::Move,
+                        2 => TouchPhase::Up,
+                        3 => TouchPhase::Cancel,
+                        _ => return Ok(()),
+                    };
+                    contacts.push(TouchContact {
+                        pointer_id,
+                        phase,
+                        x,
+                        y,
+                        pressure: None,
+                        tool: TouchTool::Finger,
+                    });
+                }
+                let frame = TouchFrame {
+                    geometry_generation: 0,
+                    seq: 0,
+                    gesture_id: gesture as u64,
+                    sample_us: sample as u64,
+                    contacts,
+                };
+                if frame.contacts.iter().all(|c| c.phase == TouchPhase::Move) {
+                    let mut state = session.state.lock().unwrap();
+                    if state.terminal.is_none() && state.input_granted {
+                        state.touch = Some(frame);
+                        session.input_ready.notify_one();
+                    }
+                } else {
+                    session.send_reliable(Input::Event(ViewerEvent::TouchFrame(frame)));
+                }
+                Ok(())
+            });
+        }
     }
 
     #[cfg(test)]
@@ -791,6 +1504,7 @@ mod transport {
             codec: Codec::H264,
             width: 1920,
             height: 1080,
+            rotation: 0,
         };
 
         fn runtime() -> tokio::runtime::Runtime {
@@ -800,7 +1514,7 @@ mod transport {
         }
 
         fn start(manager: &Arc<AndroidStreamSessionManager>, epoch: u64) -> Result<i64, String> {
-            manager.start_session(VideoFormat { epoch, ..FORMAT }, |session| {
+            manager.start_session(Some(VideoFormat { epoch, ..FORMAT }), |session| {
                 tokio::spawn(async move { session.stopping.notified().await })
             })
         }
@@ -809,6 +1523,17 @@ mod transport {
             let mut meta = [-1; 8];
             let code = manager.poll_event(handle, &mut [0; 1], &mut meta, Duration::ZERO);
             (code, meta)
+        }
+
+        #[test]
+        fn adjacent_q16_deltas_keep_reversals_and_overflow_separate() {
+            let wheel = |delta_x, delta_y| ViewerEvent::Wheel { delta_x, delta_y };
+            let mut last = wheel(1, -3);
+            assert!(merge_delta(&mut last, &wheel(5, -4)));
+            assert_eq!(last, wheel(6, -7));
+            assert!(!merge_delta(&mut last, &wheel(-1, -4)));
+            assert!(!merge_delta(&mut last, &wheel(i32::MAX, -4)));
+            assert_eq!(last, wheel(6, -7));
         }
 
         #[test]
@@ -894,10 +1619,17 @@ mod transport {
                 let current = manager.get(new).unwrap();
                 assert!(current.state.lock().unwrap().inputs.is_empty());
                 current.send_key(0x04, true);
+                current.send_pointer(1, 2, false);
+                {
+                    let mut state = current.state.lock().unwrap();
+                    assert!(state.inputs.is_empty() && state.motion.is_none());
+                    state.input_granted = true;
+                }
+                current.send_key(0x04, true);
                 assert_eq!(current.state.lock().unwrap().inputs.len(), 1);
                 current.send_pointer(20, 42, true);
                 current.send_mouse_button(MouseButton::Left, true, 21, 43);
-                current.send_wheel(120, 0); // Horizontal-only input is not sent by v2.
+                current.send_wheel(120, 0);
                 current.send_wheel(0, 120);
                 current.send_pointer(22, 44, false);
                 current.release_input();
@@ -918,7 +1650,14 @@ mod transport {
                                 button: MouseButton::Left,
                                 down: true,
                             },
-                            Input::Event(ViewerEvent::Wheel { delta: 120 }),
+                            Input::Event(ViewerEvent::Wheel {
+                                delta_x: 65536,
+                                delta_y: 0
+                            }),
+                            Input::Event(ViewerEvent::Wheel {
+                                delta_x: 0,
+                                delta_y: 65536
+                            }),
                             Input::Event(ViewerEvent::ReleaseInput),
                         ]
                     ));
@@ -933,6 +1672,7 @@ mod transport {
                 let manager = Arc::new(AndroidStreamSessionManager::default());
                 let old = start(&manager, 5).unwrap();
                 let session = manager.get(old).unwrap();
+                session.state.lock().unwrap().input_granted = true;
                 for _ in 0..INPUT_LIMIT {
                     session.send_key(0x04, true);
                 }
@@ -992,6 +1732,7 @@ mod tests {
         codec: Codec::Hevc,
         width: 1920,
         height: 1080,
+        rotation: 0,
     };
 
     #[test]

@@ -2022,13 +2022,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         ),
                         WindowSignal::SendCtrlAltDel => Outgoing::SendCtrlAltDel,
                         WindowSignal::Input { generation, event, created } => {
-                            let is_release = matches!(
-                                event,
-                                ViewerEvent::ReleaseInput
-                                    | ViewerEvent::Key { down: false, .. }
-                                    | ViewerEvent::Button { down: false, .. }
-                            );
-                            if generation != send_generation.load(Ordering::Acquire) && !is_release {
+                            if generation != send_generation.load(Ordering::Acquire) {
                                 continue;
                             }
                             Outgoing::Event(event, created.into())
@@ -2056,7 +2050,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     let releases = sent.releases();
                     writing = true;
                     for release in releases {
-                        tokio::time::timeout(CONTROL_BUDGET, controls.send(release)).await??;
+                        tokio::time::timeout(CONTROL_BUDGET, controls.send(release.clone()))
+                            .await??;
                         sent.record(release);
                     }
                     tokio::time::timeout(
@@ -2112,7 +2107,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         ));
                     }
                     writing = true;
-                    tokio::time::timeout_at(deadline, controls.send(event)).await??;
+                    tokio::time::timeout_at(deadline, controls.send(event.clone())).await??;
                     writing = false;
                     sent.record(event);
                 }
@@ -2266,7 +2261,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
 }
 
 fn should_drop_expired_input(event: &ViewerEvent) -> bool {
-    matches!(event, ViewerEvent::Pointer { .. })
+    event.is_snapshot()
 }
 
 #[cfg(test)]
@@ -2682,7 +2677,8 @@ mod tests {
             y: 200,
         }));
         assert!(!should_drop_expired_input(&ViewerEvent::Wheel {
-            delta: 120
+            delta_x: 0,
+            delta_y: 65536
         }));
         assert!(!should_drop_expired_input(&ViewerEvent::Button {
             button: super::super::MouseButton::Left,

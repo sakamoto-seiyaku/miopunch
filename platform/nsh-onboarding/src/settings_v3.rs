@@ -65,8 +65,46 @@ pub(super) fn android_boot_control(
 
 #[cfg(target_os = "android")]
 fn android_host_rows(ui: Ui, p: UiPalette) -> View {
+    #[cfg(feature = "host-runtime")]
+    let sharing = {
+        let status = signal(crate::android_stream_host::status());
+        element::set_interval(std::time::Duration::from_millis(300), move || {
+            let next = crate::android_stream_host::status();
+            if status.get_untracked() != next {
+                status.set(next);
+            }
+        });
+        ui_kit::row_item(p, true)
+            .flex_col()
+            .items_start()
+            .gap(px(6.0))
+            .child(text("本机投屏共享（串流宿主）").font_weight(FontWeight::SEMIBOLD))
+            .child(text(move || status.get().1).text_color(p.text_2))
+            .child(dynamic(move || {
+                let id = status.get().0;
+                ui_kit::action_button_sm(
+                    if id.is_some() {
+                        "停止共享"
+                    } else {
+                        "声音与控制权限"
+                    },
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        if let Some(id) = id {
+                            crate::android_stream_host::stop_session(id);
+                        } else if let Err(message) = crate::android_bridge::projection_options() {
+                            ui.message.set(message);
+                        }
+                    },
+                )
+            }))
+    };
+    #[cfg(not(feature = "host-runtime"))]
+    let sharing = view();
     view()
         .flex_col()
+        .child(sharing)
         .child(dynamic(move || {
             ui.state.with(|state| {
                 let (detail, start) =

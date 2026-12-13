@@ -1,7 +1,68 @@
-# Self-hosted browser entry
+# MioCube in the browser
 
-This static delivery loads the project's real Rust/WASM node in the browser.
-The small page is a technical host, not the [NSH Web product interface](../../docs/specs/client/hosts.md). It needs no
+## Deploy the NSH Web workbench
+
+Build both WASM modules from the repository root with the
+`wasm32-unknown-unknown` target, Clang, llvm-ar and the repository's
+`wasm-bindgen 0.2.129`. After changing the NSH manifest, refresh its
+independent lockfile online before the locked, offline build:
+
+```sh
+rtk proxy python3 scripts/cargo_cache.py run -- fetch --manifest-path platform/nsh-onboarding/Cargo.toml
+rtk proxy python3 scripts/build_browser_client.py --if-needed --with-web-app
+```
+
+For distribution add `--release`. The final JSON line gives the absolute
+`webApp` directory under the rotating receipt. Copy **that directory's
+contents** to a dedicated HTTPS origin. For a local check, run
+`python3 -m http.server 8080 --bind 127.0.0.1` inside it and visit
+`http://localhost:8080/`. Do not serve the receipt itself or open a file URL.
+
+| Files | HTTP Content-Type |
+| --- | --- |
+| `index.html` | `text/html` |
+| `manifest.webmanifest` | `application/manifest+json` |
+| `nsh.js`, `miocube_ui.js`, `miocube_web_host.js`, `pkg/miocube_browser.js` and JS snippets | `text/javascript` |
+| `miocube_ui_bg.wasm`, `pkg/miocube_browser_bg.wasm` | `application/wasm` |
+| `release.json` | `application/json` |
+| Both packages' `.d.ts` files | `text/plain` |
+
+Check the served paths and headers against `release.json` → `mime`. Its
+`version` covers the static file inventory (excluding the manifest itself).
+Publish the directory as one version and require cache revalidation for
+these stable names. Keep the previous directory for rollback. Set
+`Content-Security-Policy: frame-ancestors 'none'` on the server.
+
+The UI build selects `web-host` without default features and overrides
+the library type to `cdylib` for this invocation only. The player from the
+locked NSH checkout loads the adapted bindgen glue and starts the Rust root.
+The separate `pkg/` module owns the only BrowserNetwork. Both packages must
+match the pinned CLI and profile. Without `--with-web-app`, `--if-needed`
+still refreshes just the SDK.
+
+### Check the live entry
+
+1. In a fresh profile create a network, export the recovery card, verify the
+   downloaded file locally and explicitly confirm it is saved. In **网络**,
+   issue an invitation. Open the same site in a second browser profile,
+   join, then approve the matching device ID in the first profile.
+2. Verify both **设备** lists update. A second tab in the same profile should
+   report the identity in use. Close the owner and reopen: **设置** should
+   show the same ID. Identity and membership live in IndexedDB; closing
+   disconnects the node without removing membership.
+3. Grant file access under **网络**, enable receiving under **设备**, sync
+   permissions on the sender and send a file. Download the received OPFS
+   copy explicitly. Repeat with the roles reversed. Receiving is off again
+   after reopening. Clearing site data can lose both identity and files.
+
+Terminal sessions and bounded TCP/UDP requests use an authorized remote
+provider. The Web preview displays a single isolated response without active
+content. The hidden desktop viewer canvas is reserved for the stream client.
+
+## SDK-only technical host
+
+The separate technical page in this directory loads the same Rust/WASM SDK.
+The archive and `window.miocube` examples below apply only to this page. It needs no
 native node, server-side identity, API backend or JavaScript dependency install.
 
 Extract the generated archive into a dedicated HTTPS origin. Serve `.wasm` as

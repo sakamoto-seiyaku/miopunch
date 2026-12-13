@@ -1773,25 +1773,29 @@ pub(crate) mod virtual_network {
             })
         });
         let show_advertise = computed(move || {
-            !cfg!(target_os = "android")
-                && state.with(|snapshot| {
-                    snapshot
-                        .virtual_network
-                        .as_ref()
-                        .is_some_and(|status| status.can_manage_local)
+            state.with(|snapshot| {
+                snapshot.virtual_network.as_ref().is_some_and(|status| {
+                    status.can_manage_local
+                        && (!cfg!(target_os = "android")
+                            || (status.running
+                                && status.local_ipv4.is_some()
+                                && !status.local_physical_subnets.is_empty()))
                 })
+            })
         });
         let tun_guidance = computed(move || {
             state.with(|s| {
                 let status = s.virtual_network.as_ref()?;
-                if cfg!(target_os = "android") {
-                    Some("Android 可作为 L1 成员，并以 4via6 访问已批准的子网；不宣告本机网段。")
-                } else if !status.supported {
+                if !status.supported {
                     Some("当前宿主不支持 L3 子网路由宣告。")
                 } else if !status.enabled {
                     Some("请先启用本机虚拟网卡后再宣告局域网网段。")
                 } else if !status.running {
                     Some("虚拟网卡尚未运行（或驱动启动失败），暂不可宣告网段。")
+                } else if cfg!(target_os = "android") && status.local_ipv4.is_none() {
+                    Some("暂停提供：缺少本机 IPv4 虚拟地址。")
+                } else if cfg!(target_os = "android") && status.local_physical_subnets.is_empty() {
+                    Some("暂停提供：没有可用的直连 Wi-Fi 私网。仍可通过 4via6 访问远端子网。")
                 } else {
                     None
                 }
@@ -1813,13 +1817,26 @@ pub(crate) mod virtual_network {
             show_advertise.get()
                 && tun_guidance.get().is_none()
                 && !state.with(|s| s.virtual_network_stale)
-                && cidr.with(|v| !v.trim().is_empty())
+                && cidr.with(|v| {
+                    if cfg!(target_os = "android") {
+                        state.with(|s| {
+                            s.virtual_network.as_ref().is_some_and(|status| {
+                                wifi_covers(&status.local_physical_subnets, v.trim())
+                            })
+                        })
+                    } else {
+                        !v.trim().is_empty()
+                    }
+                })
         });
         let advertise = send.clone();
         view()
             .flex_col()
             .gap(px(8.0))
             .child(section_block_header("子网路由（L3 转发与 4via6）", p))
+            .child(cfg!(target_os = "android").then(|| {
+                inline_note("只宣告你信任的 Wi-Fi。断开或更换网络后，即使网段和地址相同，也需在本机重新确认。", Tone::Neutral, p)
+            }))
             .child(when(
                 move || !cfg!(target_os = "android") && !guarantees_physical_precedence.get(),
                 move || {
@@ -1852,6 +1869,9 @@ pub(crate) mod virtual_network {
                                         RouteControls {
                                             stale: snapshot.virtual_network_stale,
                                             can_manage_local: status.can_manage_local,
+                                            can_confirm: cfg!(target_os = "android") && show_advertise.get()
+                                                && route.with(|r| wifi_covers(&status.local_physical_subnets, &r.prefix)),
+                                            can_withdraw: !cfg!(target_os = "android") || show_advertise.get(),
                                             can_accept: (cfg!(target_os = "android")
                                                 || status.supported)
                                                 && status.can_manage_local,
@@ -1894,9 +1914,13 @@ pub(crate) mod virtual_network {
                         },
                     ))
                     .child(dynamic(move || {
-                        tun_guidance
-                            .get()
-                            .map(|message| inline_note(message, Tone::Amber, p))
+                        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                        if state.with(|s| s.virtual_network.as_ref().is_some_and(|v| v.running && v.local_ipv4.is_some()))
+                            && let Some(reason) = crate::android_bridge::running_client().and_then(|client| client.android_exit_failure())
+                        {
+                            return Some(inline_note(format!("局域网提供已暂停：{reason}"), Tone::Amber, p));
+                        }
+                        tun_guidance.get().map(|message| inline_note(message, Tone::Amber, p))
                     }))
                     .child(when(show_advertise, move || {
                         let advertise = advertise.clone();
@@ -1909,6 +1933,20 @@ pub(crate) mod virtual_network {
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::MEDIUM),
                             )
+                            .child(dynamic(move || {
+                                if !cfg!(target_os = "android") {
+                                    return None;
+                                }
+                                state.with(|s| {
+                                    let status = s.virtual_network.as_ref()?;
+                                    Some(view().flex_col().gap(px(6.0))
+                                        .child(text("选择直连网段，也可填写其中更小的网段。").text_color(p.text_2))
+                                        .child(button_row().children(status.local_physical_subnets.iter().map(|prefix| {
+                                            let selected = prefix.clone();
+                                            action_button_sm(prefix, ButtonVariant::Secondary, p, move || cidr.set(selected.clone()))
+                                        }))))
+                                })
+                            }))
                             .child(dynamic(move || {
                                 button_row()
                                     .child(tab_button(
@@ -1930,6 +1968,7 @@ pub(crate) mod virtual_network {
                                 button_row()
                                     .w_full()
                                     .items_end()
+                                    .when(cfg!(target_os = "android"), |row| row.flex_col().items_stretch())
                                     .child(
                                         text_field("CIDR", "192.168.10.0/24", cidr, p)
                                             .flex_1()
@@ -1956,7 +1995,7 @@ pub(crate) mod virtual_network {
                                     }))
                                     .child(
                                         action_button_sm(
-                                            "宣告网段",
+                                            if cfg!(target_os = "android") { "确认并宣告当前 Wi-Fi 网段" } else { "宣告网段" },
                                             ButtonVariant::Primary,
                                             p,
                                             move || {
@@ -1987,12 +2026,18 @@ pub(crate) mod virtual_network {
                             .child(dynamic(move || {
                                 cidr.with(|value| {
                                     let value = value.trim();
-                                    let valid = valid_advertised_ipv4_prefix(value);
-                                    (!value.is_empty() && !valid).then(|| {
-                                        text("请输入 IPv4 网段，例如 192.168.10.0/24。")
-                                            .text_size(px(12.0))
-                                            .text_color(p.red)
-                                    })
+                                    let message = if value.is_empty() {
+                                        return None;
+                                    } else if !valid_advertised_ipv4_prefix(value) {
+                                        "请输入 IPv4 网段，例如 192.168.10.0/24。"
+                                    } else if cfg!(target_os = "android") && !state.with(|s| {
+                                        s.virtual_network.as_ref().is_some_and(|v| wifi_covers(&v.local_physical_subnets, value))
+                                    }) {
+                                        "请选择当前 Wi-Fi 直连网段或其中的子网，地址须从网段起点开始。"
+                                    } else {
+                                        return None;
+                                    };
+                                    Some(text(message).text_size(px(12.0)).text_color(p.red))
                                 })
                             }))
                     })),
@@ -2041,6 +2086,26 @@ pub(crate) mod virtual_network {
                 _ => ("已批准 · 未接受", Tone::Blue),
             }
         }
+    }
+
+    fn wifi_covers(candidates: &[String], value: &str) -> bool {
+        fn parse(cidr: &str) -> Option<(u32, u8)> {
+            let (ip, bits) = cidr.split_once('/')?;
+            let ip = u32::from(ip.parse::<std::net::Ipv4Addr>().ok()?);
+            let bits = bits.parse::<u8>().ok()?;
+            (1..=32).contains(&bits).then_some((ip, bits))
+        }
+        let Some((ip, bits)) = parse(value) else {
+            return false;
+        };
+        candidates
+            .iter()
+            .filter_map(|s| parse(s))
+            .any(|(base, len)| {
+                len <= bits
+                    && ip & (u32::MAX << (32 - len)) == base
+                    && ip & (u32::MAX << (32 - bits)) == ip
+            })
     }
 
     fn valid_advertised_ipv4_prefix(value: &str) -> bool {
@@ -2140,6 +2205,8 @@ pub(crate) mod virtual_network {
 
     #[derive(Clone, Copy, PartialEq)]
     struct RouteControls {
+        can_confirm: bool,
+        can_withdraw: bool,
         stale: bool,
         can_manage_local: bool,
         can_accept: bool,
@@ -2191,7 +2258,12 @@ pub(crate) mod virtual_network {
                             .as_ref()
                             .map(|label| text(label.clone()).text_color(p.text_2)),
                     )
-                    .child(badge(label, tone, p)),
+                    .child(
+                        (!cfg!(target_os = "android")
+                            || has_remote_provider
+                            || route.local_accepted)
+                            .then(|| badge(label, tone, p)),
+                    ),
             )
             .child(
                 text(format!("路由 ID：{}", route.route_id))
@@ -2329,17 +2401,54 @@ pub(crate) mod virtual_network {
                     .text_size(px(12.5))
                     .text_color(p.text_2)
             }))
-            .child(if active && offer.approval == Approved {
-                Some(badge("当前提供者", Tone::Green, p))
-            } else if Some(offer.provider) != local && offer.approval != Withdrawn {
-                Some(if offer.provider_online {
-                    badge("在线", Tone::Green, p)
+            .child(
+                if cfg!(target_os = "android")
+                    && Some(offer.provider) == local
+                    && offer.approval == Approved
+                {
+                    Some(if offer.provider_online {
+                        badge("本机提供中", Tone::Green, p)
+                    } else {
+                        badge("本机已暂停", Tone::Amber, p)
+                    })
+                } else if active && offer.approval == Approved {
+                    Some(badge("当前提供者", Tone::Green, p))
+                } else if Some(offer.provider) != local && offer.approval != Withdrawn {
+                    Some(if offer.provider_online {
+                        badge("在线", Tone::Green, p)
+                    } else {
+                        badge("未连接", Tone::Neutral, p)
+                    })
                 } else {
-                    badge("未连接", Tone::Neutral, p)
-                })
-            } else {
-                None
-            })
+                    None
+                },
+            )
+            .child(
+                (cfg!(target_os = "android")
+                    && controls.can_confirm
+                    && Some(offer.provider) == local
+                    && offer.approval == Approved
+                    && !offer.provider_online)
+                    .then(|| {
+                        let confirm = send.clone();
+                        let cidr = offer.prefix.clone();
+                        let label = offer.label.clone();
+                        let backup_for = target.clone();
+                        action_button_xs(
+                            "重新确认当前 Wi-Fi",
+                            ButtonVariant::Primary,
+                            p,
+                            move || {
+                                confirm(Action::AdvertiseSubnetRoute {
+                                    cidr: cidr.clone(),
+                                    label: label.clone(),
+                                    backup_for: backup_for.clone(),
+                                })
+                            },
+                        )
+                        .disabled(controls.stale)
+                    }),
+            )
             .child(
                 (controls.can_manage_local
                     && Some(offer.provider) == local
@@ -2348,7 +2457,7 @@ pub(crate) mod virtual_network {
                         action_button_xs("撤回宣告", ButtonVariant::Ghost, p, move || {
                             withdraw(Action::WithdrawSubnetRoute { offer_id })
                         })
-                        .disabled(controls.stale)
+                        .disabled(controls.stale || !controls.can_withdraw)
                     }),
             )
             .child(
@@ -2925,6 +3034,17 @@ pub(crate) mod virtual_network {
                 bare_ipv4_preflight: SubnetRoutePreflightDto::Available,
                 via6_preflight: SubnetRoutePreflightDto::Available,
             }
+        }
+
+        #[test]
+        fn wifi_selection_requires_a_canonical_connected_subnet() {
+            let wifi = ["192.168.4.0/24".to_string()];
+            assert!(wifi_covers(&wifi, "192.168.4.0/24"));
+            assert!(wifi_covers(&wifi, "192.168.4.128/25"));
+            assert!(!wifi_covers(&wifi, "192.168.4.0/23"));
+            assert!(!wifi_covers(&wifi, "192.168.4.1/24"));
+            assert!(!wifi_covers(&wifi, "192.168.5.0/24"));
+            assert!(!wifi_covers(&[], "192.168.4.0/24"));
         }
 
         #[test]

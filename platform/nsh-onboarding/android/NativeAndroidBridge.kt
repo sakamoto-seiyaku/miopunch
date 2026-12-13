@@ -44,6 +44,11 @@ object NativeAndroidBridge {
             if (appContext == null) {
                 nativeInitAppContext(app, app.filesDir.absolutePath)
                 appContext = app
+                try {
+                    MioCubeVpnService.observeWifi(app)
+                } catch (failure: RuntimeException) {
+                    android.util.Log.w("MioCubeVpn", "Wi-Fi exits unavailable", failure)
+                }
             }
         }
     }
@@ -116,6 +121,10 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
 
+    @JvmStatic external fun nativeOnWifiChanged(handle: Long, epoch: Long)
+    @JvmStatic fun bindLanSocket(fd: Int, handle: Long, generation: Long, lease: Long): Int =
+        MioCubeVpnService.bindLanSocket(fd, handle, generation, lease)
+
     @JvmStatic external fun nativeIsVpnMember(): Boolean
     @JvmStatic external fun nativeOnVpnRevoked(leaseGeneration: Long)
     @JvmStatic external fun nativeOnVpnDestroyed(leaseGeneration: Long)
@@ -184,6 +193,57 @@ object NativeAndroidBridge {
         appContext?.let { HostService.start(it, generation) } ?: false
     @JvmStatic fun requestHostStop(generation: Long): Boolean =
         appContext?.let { HostService.stop(it, generation) } ?: false
+
+    @JvmStatic external fun nativeProjectionCurrent(id: Long): Boolean
+    @JvmStatic external fun nativeProjectionConsent(id: Long, granted: Boolean): Boolean
+    @JvmStatic external fun nativeProjectionStopped(id: Long, reason: String)
+    @JvmStatic external fun nativeProjectionInputLost(id: Long)
+    @JvmStatic external fun nativeProjectionSound(id: Long, active: Boolean)
+    @JvmStatic external fun nativeProjectionGeometry(
+        id: Long, codec: Int, width: Int, height: Int, fps: Int, rotation: Int, encoder: String,
+    ): Boolean
+    @JvmStatic external fun nativeProjectionVideo(
+        id: Long, ptsUs: Long, key: Boolean, buffer: ByteBuffer, length: Int,
+    ): Boolean
+    @JvmStatic external fun nativeProjectionAudio(
+        id: Long, sequence: Int, ptsUs: Long, buffer: ByteBuffer, length: Int,
+    ): Boolean
+
+    @JvmStatic fun hostCodecs(): Int = StreamHostService.codecs()
+    @JvmStatic fun hostOptions() {
+        main.post {
+            resumedActivity()?.let { it.startActivity(Intent(it, StreamHostActivity::class.java)) }
+        }
+    }
+
+    @JvmStatic fun startProjection(
+        id: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int, audio: Boolean, peer: String,
+    ) {
+        main.post {
+            if (!nativeProjectionCurrent(id)) return@post
+            val context = checkNotNull(appContext)
+            val plan = HostPlan(codec, width, height, fps, bitrate, audio)
+            runCatching {
+                StreamHostActivity.request(context, resumedActivity(), HostRequest(id, plan, peer))
+            }.onFailure { nativeProjectionStopped(id, it.message ?: "无法请求屏幕共享授权。") }
+        }
+    }
+
+    @JvmStatic fun updateProjection(
+        id: Long, codec: Int, width: Int, height: Int, fps: Int, bitrate: Int, audio: Boolean,
+    ) {
+        StreamHostService.session(id)?.update(HostPlan(codec, width, height, fps, bitrate, audio))
+    }
+
+    @JvmStatic fun hostKeyframe(id: Long) { StreamHostService.session(id)?.keyframe() }
+    @JvmStatic fun hostControl(id: Long): Boolean = StreamHostService.session(id)?.canControl() == true
+    @JvmStatic fun hostInput(id: Long, json: String): Boolean =
+        StreamHostService.session(id)?.input(json) == true
+
+    @JvmStatic fun stopProjection(id: Long) {
+        StreamHostService.session(id)?.stop("共享已结束。")
+        main.post { appContext?.let { StreamHostActivity.cancel(it, id) } }
+    }
     @JvmStatic fun autoStartOnBoot(): Boolean = BootReceiver.autoStart(checkNotNull(appContext))
     @JvmStatic fun setAutoStartOnBoot(enabled: Boolean): Boolean =
         BootReceiver.setAutoStart(checkNotNull(appContext), enabled)
@@ -210,6 +270,7 @@ object NativeAndroidBridge {
     @JvmStatic
     fun openStreamViewer(sessionHandle: Long, peerLabel: String, codec: Int, width: Int, height: Int): Boolean =
         onMain(false) {
+            if (StreamHostActivity.busy()) return@onMain false
             val activity = resumedActivity() as? MioCubeAppActivity ?: return@onMain false
             if (sessionHandle == 0L || codec !in 1..2 || width !in 2..3840 || height !in 2..2160) return@onMain false
             try {

@@ -68,6 +68,8 @@ pub fn format_host_audio_status(
     host_muted: bool,
 ) -> Option<&'static str> {
     match state? {
+        AudioHostState::AndroidPlaybackCapture => Some("音频：Android 播放捕获"),
+        AudioHostState::LinuxPipeWire => Some("音频：PipeWire"),
         AudioHostState::ProcessLoopback if host_muted => Some("音频：系统采音（已静音本机）"),
         AudioHostState::ProcessLoopback => Some("音频：系统采音（本机未静音）"),
         AudioHostState::EndpointLoopbackNoMute => Some("音频：兼容回环（不静音本机）"),

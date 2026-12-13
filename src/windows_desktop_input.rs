@@ -949,14 +949,7 @@ pub(crate) fn inject_event(marker: usize, event: Input) -> io::Result<()> {
             };
             send_mouse(marker, if down { press } else { release }, data, 0, 0)
         }
-        Input::Wheel { horizontal, delta } => {
-            let flags = if horizontal {
-                MOUSEEVENTF_HWHEEL
-            } else {
-                MOUSEEVENTF_WHEEL
-            };
-            send_mouse(marker, flags, i32::from(delta) as u32, 0, 0)
-        }
+        Input::Wheel { horizontal, delta } => inject_wheel(marker, horizontal, i32::from(delta)),
         Input::Motion(delta) => send_mouse(marker, MOUSEEVENTF_MOVE, 0, delta.x, delta.y),
     }
 }
@@ -1621,6 +1614,54 @@ fn send_mouse(marker: usize, flags: u32, data: u32, dx: i32, dy: i32) -> io::Res
             },
         },
     })
+}
+
+/// Send each UTF-16 code unit as an ordered Unicode press/release pair.
+/// Never route IME text through the active physical keyboard layout.
+pub(crate) fn inject_unicode(marker: usize, text: &str) -> io::Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_UNICODE};
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: marker,
+                    },
+                },
+            });
+        }
+    }
+    let written = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    } as usize;
+    if written != inputs.len() {
+        if written % 2 == 1 {
+            let _ = send_input(inputs[written]);
+        }
+        return Err(io::Error::other(
+            "Windows did not insert the complete Unicode commit",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn inject_wheel(marker: usize, horizontal: bool, delta: i32) -> io::Result<()> {
+    let flags = if horizontal {
+        MOUSEEVENTF_HWHEEL
+    } else {
+        MOUSEEVENTF_WHEEL
+    };
+    send_mouse(marker, flags, delta as u32, 0, 0)
 }
 
 fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {

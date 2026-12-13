@@ -1,0 +1,12 @@
+Package: miocube
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Maintainer: MioCube Maintainers <root@localhost>
+Installed-Size: @SIZE@
+Depends: adduser, init-system-helpers (>= 1.54), @DEPENDS@
+Suggests: desktop-file-utils, hicolor-icon-theme, libx11-6, libxfixes3, libx11-xcb1, libxcb1, wl-clipboard, xdg-desktop-portal
+Description: MioCube network node and local management client
+ Runs a network node as a background service and provides a command
+ line client for managing the node over a local Unix socket.@GUI@

@@ -52,6 +52,12 @@ impl HostControlSender {
         Self { tx }
     }
 
+    pub(super) fn try_input_reply(&self, message: HostControl) -> io::Result<()> {
+        self.tx
+            .try_send(message)
+            .map_err(|_| io::Error::other("desktop input reply queue blocked"))
+    }
+
     pub(super) async fn send(
         &self,
         cancel: &CancellationToken,
@@ -322,7 +328,10 @@ pub(super) fn apply_demux_audio_control(
                     let _ = slot.set_paused(true);
                 }
             }
-            AudioHostState::ProcessLoopback | AudioHostState::EndpointLoopbackNoMute => {
+            AudioHostState::ProcessLoopback
+            | AudioHostState::EndpointLoopbackNoMute
+            | AudioHostState::AndroidPlaybackCapture
+            | AudioHostState::LinuxPipeWire => {
                 if viewer_enabled {
                     let _ = slot.set_paused(false);
                 }
@@ -1740,7 +1749,7 @@ impl AudioStreamReceiver {
                                     self.retire_current_epoch(AUDIO_RESET_DEVICE_CHANGED);
                                 }
                                 AudioHostState::ProcessLoopback
-                                | AudioHostState::EndpointLoopbackNoMute => {
+                                | AudioHostState::EndpointLoopbackNoMute | AudioHostState::AndroidPlaybackCapture | AudioHostState::LinuxPipeWire => {
                                     if viewer_enabled {
                                         self.paused = false;
                                         let _ = self.audio_slot.set_paused(false);

@@ -161,10 +161,12 @@ def run_host_lifecycle_test(args, work):
     # Compile against the app's internal Kotlin declarations, never into its DEX inputs.
     app = work / "kt-classes"
     tests = work / "test-classes"
-    source = SOURCE.parent / "android-tests/HostLifecycleTest.kt"
-    compile_kotlin(args, tests, [app], [source], f"-Xfriend-paths={app}")
+    suites = ("HostLifecycleTest", "StreamControlsTest")
+    sources = [SOURCE.parent / "android-tests" / f"{suite}.kt" for suite in suites]
+    compile_kotlin(args, tests, [app], sources, f"-Xfriend-paths={app}")
     cp = os.pathsep.join(map(str, (tests, app, args.kotlin_stdlib)))
-    run(jdk_tool("java"), "-cp", cp, "org.miocube.onboarding.HostLifecycleTestKt")
+    for suite in suites:
+        run(jdk_tool("java"), "-cp", cp, f"org.miocube.onboarding.{suite}Kt")
 
 
 def compile_dex(args, work):
@@ -321,7 +323,7 @@ def main():
                         help="debug keystore path (androiddebugkey alias and Android debug passwords only)")
     parser.add_argument("--kotlin-only", action="store_true", help="emit DEX only; no APK or signing")
     parser.add_argument("--host-lifecycle-test", action="store_true",
-                        help="run the JVM host lifecycle test alongside the Kotlin build")
+                        help="run JVM host lifecycle and stream controls tests alongside the Kotlin build")
     parser.add_argument("--release", action="store_true", help="use D8 release mode; APK remains debug-signed")
     parser.add_argument("--debug-mode", action="store_true", help="mark the linked APK debuggable")
     args = parser.parse_args()

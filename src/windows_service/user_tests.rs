@@ -414,6 +414,10 @@ impl MockViewerOpener {
             }) as RouteSampler
         });
         let session = ProxiedViewerSession {
+            inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
+            rotation: Default::default(),
+            video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
+            audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
             info,
             video: Box::new(MockProxiedVideo { rx: video_rx }),
             audio: Box::new(MockProxiedAudio { rx: audio_rx }),
@@ -1751,6 +1755,49 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         ]
     );
 
+    use crate::desktop_stream::{TextCommit, TouchContact, TouchFrame, TouchPhase, TouchTool};
+    assert!(input.capabilities.native_touch && input.capabilities.text_commit);
+    for event in [
+        ViewerEvent::TouchFrame(TouchFrame {
+            geometry_generation: 1,
+            gesture_id: 1,
+            seq: 1,
+            sample_us: 25,
+            contacts: vec![TouchContact {
+                pointer_id: 7,
+                phase: TouchPhase::Down,
+                tool: TouchTool::Finger,
+                x: 123,
+                y: 456,
+                pressure: None,
+            }],
+        }),
+        ViewerEvent::TextCommit(TextCommit {
+            geometry_generation: 1,
+            tx: 1,
+            text: "输入法".into(),
+        }),
+        ViewerEvent::wheel_units(-120, 30),
+        ViewerEvent::RelativePointer { dx: -65536, dy: 1 },
+        ViewerEvent::Button {
+            button: MouseButton::X1,
+            down: true,
+        },
+        ViewerEvent::Button {
+            button: MouseButton::X1,
+            down: false,
+        },
+        ViewerEvent::ReleaseInput,
+    ] {
+        input.send(event.clone()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+                .await
+                .unwrap(),
+            Some(RecordedInputCall::Event(event))
+        );
+    }
+
     // Clean media shutdown releases remote input, not the window suspension.
     let held = HeldControls::default();
     input
@@ -2093,6 +2140,10 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
         Box::pin(async move { current })
     });
     let session = ProxiedViewerSession {
+        inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
+        rotation: Default::default(),
+        video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
+        audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
         info: UserViewerOpenInfo {
             session_id: 88,
             media_epoch: 1,
@@ -2381,6 +2432,14 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
                 displays: DisplayTopology::default(),
                 initial_route: None,
             }),
+        };
+        let opened = super::user_protocol::ViewerOpened {
+            version: crate::desktop_stream::PROTOCOL_VERSION,
+            inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
+            rotation: Default::default(),
+            video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
+            audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
+            response: opened,
         };
         write_json_frame_with_timeout(&mut server_io, &opened, WRITE_TIMEOUT)
             .await
@@ -3033,7 +3092,6 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     impl DesktopStreamHost for StreamHost {
         fn serve(
             &self,
-            _: Codec,
             session: HostSession,
         ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
             Box::pin(async move {

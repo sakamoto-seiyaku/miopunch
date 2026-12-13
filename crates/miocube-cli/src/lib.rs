@@ -3,6 +3,7 @@ mod file_stream;
 mod output;
 mod transport;
 mod tty;
+mod windows_installer;
 
 #[cfg(test)]
 mod tests;
@@ -95,6 +96,9 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
         endpoint, command, ..
     } = cli;
     let request = match command {
+        Command::InternalInstaller(action) => {
+            return Ok(windows_installer::run(action, endpoint.data_dir));
+        }
         #[cfg(unix)]
         Command::Daemon { operator_uid } => {
             return daemon(endpoint, operator_uid, out)

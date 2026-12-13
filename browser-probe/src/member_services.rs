@@ -15,6 +15,9 @@ use tokio_util::sync::CancellationToken;
 pub(super) use crate::member_service::FUSED_MEMBER_ALPN;
 use crate::member_service::MemberService;
 
+#[path = "desktop_stream.rs"]
+mod desktop_stream;
+
 #[derive(Clone, Debug)]
 pub(super) enum ServiceConnection {
     Legacy(Connection),
@@ -1003,6 +1006,14 @@ pub(super) fn receive_members(
                             else {
                                 return;
                             };
+                            if matches!(
+                                service,
+                                MemberService::DesktopStreamMedia
+                                    | MemberService::DesktopStreamAudio
+                            ) {
+                                desktop_stream::receive(&connection, service, stream).await;
+                                return;
+                            }
                             let allowed = gate
                                 .service_snapshot()
                                 .ok()

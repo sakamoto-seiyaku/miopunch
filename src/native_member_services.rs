@@ -37,7 +37,7 @@ use datagram_scheduler::DatagramScheduler;
 pub(crate) use datagram_scheduler::{DatagramLease, ServiceDatagramSender};
 
 pub(crate) const DESKTOP_INPUT_DATAGRAM: [u8; 2] = *b"DI";
-pub(crate) const DESKTOP_STREAM_DATAGRAM: [u8; 2] = *b"DS";
+use miocube_core::desktop_stream_wire::DESKTOP_STREAM_DATAGRAM;
 
 pub(crate) const VIRTUAL_NETWORK_DATAGRAM: [u8; 2] = *b"VN";
 

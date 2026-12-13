@@ -36,7 +36,9 @@ TUN MTU 固定 `1280`：QUIC 初始／最小 MTU 为 `1200`，且 `max_datagram_
 
 组网沿用 `miocube status`、`set`、`acl`，用 `route` 管理提供、审批和本机接受。approve／withdraw 可用 `--provider` 限定提供端或以 `offer:<摘要>` 精确选择，裸 ID 有歧义时拒绝写入。本机 accept 回显接受、安装与阻塞原因，Windows 裸 IPv4 受阻时提示 `--via6`。完整命令契约见[虚拟组网规范](../specs/services/virtual-network.md)。Windows 仅在 `LocalSystem` 服务模式加载随包官方签名 `wintun.dll` 0.14.1；从程序目录校验固定 SHA-256 后加载。关闭适配器会留下异步工作，故用进程级 `OnceLock` 持有模块，不调用 `FreeLibrary`。Linux 以 `miocube:miocube` 运行 systemd daemon，仅赋予所需 `CAP_NET_ADMIN`；提供端依赖内核允许非 root 首次对未绑定 socket 使用 `SO_BINDTOIFINDEX`。不支持时不降级为未绑定转发。平台差异在 `TunDriver` 下收口，Web 无 TUN。
 
-Android 仅作消费端，不提供 LAN 转发，也不保证物理前缀优先。仅安装获准的 L1 主机路由和已批准、本机已接受的 L3 4via6 站点路由。Rust 和 Kotlin 通过结构化意图区分两类路由，分别校验活跃池 ULA `/48`、`0x4601`、非零 `site_id` 与 `/96` 的组合；拒绝普通 IPv6 `/96`、裸 IPv4 子网、默认路由和意图与前缀不符的输入。单栈 VIP 时通过 `allowFamily(AF_INET)` 和 `allowFamily(AF_INET6)` 保留另一族的普通联网，不以默认路由实现旁路。
+Android 普通应用 UID 可在同一个 `VpnService` 租约下同时参与 L1、消费 4via6 和提供经本机确认的 Wi-Fi 直连私网。提供端复用成员入口和用户态 SNAT，不把发布的 IPv4 前缀装进本机 TUN。每个新 LAN socket 必须在连接前选定物理 `Network`、受活动 VPN 保护并绑定源地址。无法绑定、保护或使用非特权 Echo socket 时不宣告就绪；不使用 root、RAW socket 或默认网络回退。
+
+Android 不保证物理前缀优先。作为消费端仅安装获准的 L1 主机路由和已批准、本机已接受的 L3 4via6 站点路由。Rust 和 Kotlin 通过结构化意图区分两类路由，分别校验活跃池 ULA `/48`、`0x4601`、非零 `site_id` 与 `/96` 的组合；拒绝普通 IPv6 `/96`、裸 IPv4 子网、默认路由和意图与前缀不符的输入。单栈 VIP 时通过 `allowFamily(AF_INET)` 和 `allowFamily(AF_INET6)` 保留另一族的普通联网，不以默认路由实现旁路。
 
 Android TUN 的 fd 和接口标识归属于同一单调、不复用的 `lease_generation`；迟到的撤权、销毁和停止回调只可关闭匹配的租约，`detachFd()` 后即使元数据或配置失败也要释放 fd。接口标识待确认时使用池及目的前缀排除，不猜 `"tun0"`；与当前租约匹配的 `LinkProperties` 到达后就地回填。接入网络变化发布 Android `netwatch` 快照或失效，区分空网络和不可用，同时由活跃节点非阻塞刷新 iroh 端点与 TCP 载体。
 
@@ -47,6 +49,6 @@ Android 通过 `android.net.VpnService.SUPPORTS_ALWAYS_ON=false` 禁用系统 Al
 1. `1280 B` 内层包实穿直连 UDP、TCP carrier、获准 relay 及其动态切换。
 2. Windows／Linux 漫游进入同址 LAN 时，物理流量仍走物理网卡。
 3. 提供端撤权实时掐断现有流、回包及队列，其他共享连接服务不中断。
-4. Android 的 VPN 租约、双栈旁路、4via6 和外层漫游按[虚拟组网验收](../specs/services/virtual-network.md#验收)验证。
+4. Android 的 VPN 租约、双栈旁路、4via6、Wi-Fi 提供与同址漫游撤流、外层漫游按[虚拟组网验收](../specs/services/virtual-network.md#验收)验证。
 
 现行规范：[虚拟组网](../specs/services/virtual-network.md) · [服务访问](../specs/identity/access.md) · [共享成员会话](../specs/network/session.md)。决策依据：[专题 7](../notes/2026-12-10-architecture-and-security-decisions.md)。

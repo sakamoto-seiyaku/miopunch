@@ -616,7 +616,50 @@ fn protocol_binary_codecs_roundtrip() {
         AgentInputPacket::StreamViewer {
             stream_id: 7,
             input_generation: 3,
-            event: StreamInputWireEvent::Wheel { delta: -120 },
+            event: StreamInputWireEvent::Wheel {
+                delta_x: 65536,
+                delta_y: -65536,
+            },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::RelativePointer { dx: 3, dy: -4 },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::Button {
+                button: MouseButton::X2,
+                down: true,
+            },
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::TextCommit(crate::desktop_stream::TextCommit {
+                geometry_generation: 2,
+                tx: 1,
+                text: "输入".into(),
+            }),
+        },
+        AgentInputPacket::StreamViewer {
+            stream_id: 7,
+            input_generation: 3,
+            event: StreamInputWireEvent::TouchFrame(crate::desktop_stream::TouchFrame {
+                geometry_generation: 2,
+                gesture_id: 1,
+                seq: 4,
+                sample_us: 0,
+                contacts: vec![crate::desktop_stream::TouchContact {
+                    pointer_id: 7,
+                    x: 1,
+                    y: 2,
+                    tool: crate::desktop_stream::TouchTool::Finger,
+                    phase: crate::desktop_stream::TouchPhase::Down,
+                    pressure: None,
+                }],
+            }),
         },
         AgentInputPacket::StreamViewer {
             stream_id: 7,

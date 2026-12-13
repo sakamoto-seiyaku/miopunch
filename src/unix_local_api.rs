@@ -1660,3 +1660,317 @@ mod tests {
         }
     }
 }
+
+/// Linux desktop adapter over the same authenticated MCIP connection as the CLI.
+/// No shared profile reads, second controller or Windows UserControl passthrough.
+#[cfg(target_os = "linux")]
+pub mod companion {
+    use super::*;
+    use crate::local_api::connect_and_call;
+    use miocube_types::host_ipc::{
+        FileTaskStatusDto, LocalApiForwardEntryDto, LocalApiPeerDto, LocalApiRequest as Request,
+        LocalApiResponse as Response, LocalApiStage, LocalApiStatusDto,
+    };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    const SYSTEM: &str = "/run/miocube/localapi.sock";
+
+    #[derive(Debug)]
+    pub struct Snapshot {
+        pub status: LocalApiStatusDto,
+        pub peers: Vec<LocalApiPeerDto>,
+        pub virtual_network: Option<miocube_types::virtual_network::VirtualNetworkStatusDto>,
+        /// None is redacted or offline, not an empty task list.
+        pub files: Option<Vec<FileTaskStatusDto>>,
+        pub forwards: Option<Vec<LocalApiForwardEntryDto>>,
+    }
+
+    pub struct Connection {
+        path: PathBuf,
+        stream: Option<UnixStream>,
+    }
+
+    pub fn candidates() -> Vec<PathBuf> {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("miocube/localapi.sock"))
+            .into_iter()
+            .chain([PathBuf::from(SYSTEM)])
+            .chain(
+                std::env::home_dir()
+                    .map(|dir| default_socket_path(&dir.join(".local/share/miocube"))),
+            )
+            .collect()
+    }
+
+    fn service_uid() -> io::Result<u32> {
+        let mut buf = vec![0u8; 16384];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c"miocube".as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc != 0 || result.is_null() {
+            return Err(denied());
+        }
+        Ok(unsafe { pwd.assume_init() }.pw_uid)
+    }
+
+    fn denied() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted LocalAPI endpoint",
+        )
+    }
+
+    fn verify(path: &Path, uid: u32) -> io::Result<()> {
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(denied());
+        }
+        let socket = fs::symlink_metadata(path)?;
+        if !socket.file_type().is_socket() || socket.uid() != uid {
+            return Err(denied());
+        }
+        let system = path == Path::new(SYSTEM);
+        if system && uid != 0 {
+            if uid != service_uid()? {
+                return Err(denied());
+            }
+        } else if !system && uid != effective_uid() && uid != 0 {
+            return Err(denied());
+        }
+        for (i, parent) in path.ancestors().skip(1).enumerate() {
+            let m = fs::symlink_metadata(parent)?;
+            if !m.is_dir()
+                || (m.uid() != uid && m.uid() != 0)
+                || (m.mode() & 0o022 != 0 && (i == 0 || m.mode() & 0o1000 == 0))
+            {
+                return Err(denied());
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller must remember the selected path. Only an initial, implicit
+    /// search may return None. A stopped service is not permission to initialize.
+    pub async fn discover(explicit: Option<&Path>) -> io::Result<Option<(Connection, Snapshot)>> {
+        let paths = explicit
+            .map(|path| vec![path.to_owned()])
+            .unwrap_or_else(candidates);
+        let mut stale = false;
+        for path in paths {
+            let stream = match timeout(Duration::from_secs(2), connect_unix_socket(&path)).await? {
+                Ok(s) => s,
+                Err(e)
+                    if explicit.is_none()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                {
+                    stale |= e.kind() == io::ErrorKind::ConnectionRefused
+                        || fs::symlink_metadata(&path).is_ok();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let cred = stream.peer_cred()?;
+            if cred.pid().is_none() {
+                return Err(denied());
+            }
+            verify(&path, cred.uid())?;
+            let mut connection = Connection {
+                path,
+                stream: Some(stream),
+            };
+            let snapshot = connection.snapshot().await?;
+            return Ok(Some((connection, snapshot)));
+        }
+        let mut units: Vec<_> = [
+            "/etc/systemd/system",
+            "/run/systemd/system",
+            "/usr/lib/systemd/system",
+            "/lib/systemd/system",
+            "/usr/local/lib/systemd/system",
+        ]
+        .map(|dir| Path::new(dir).join("miocube.service"))
+        .into();
+        let mut user_units = vec![
+            PathBuf::from("/etc/systemd/user"),
+            PathBuf::from("/usr/lib/systemd/user"),
+            PathBuf::from("/usr/local/lib/systemd/user"),
+        ];
+        if let Some(home) = std::env::home_dir() {
+            user_units.push(home.join(".config/systemd/user"));
+            user_units.push(home.join(".local/lib/systemd/user"));
+            user_units.push(home.join(".local/share/systemd/user"));
+        }
+        for dir in user_units {
+            units.push(dir.join("miocube-user.service"));
+            units.push(dir.join("miocube.service"));
+        }
+        for path in units {
+            match fs::symlink_metadata(path) {
+                Ok(_) => stale = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if stale {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "managed daemon unavailable",
+            ));
+        }
+        Ok(None)
+    }
+
+    fn invalid() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inconsistent Unix daemon snapshot",
+        )
+    }
+
+    impl Connection {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub async fn call(&mut self, request: Request) -> io::Result<Response> {
+            if matches!(
+                &request,
+                Request::OpenStream { .. }
+                    | Request::StreamResize { .. }
+                    | Request::StreamClose { .. }
+                    | Request::OpenArchive { .. }
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dedicated stream required",
+                ));
+            }
+            // Cancellation or partial frames permanently poison this connection.
+            let mut stream = self.stream.take().ok_or(io::ErrorKind::NotConnected)?;
+            let response = timeout(
+                Duration::from_secs(15),
+                connect_and_call(&mut stream, request),
+            )
+            .await?
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            self.stream = Some(stream);
+            Ok(response)
+        }
+
+        async fn status(&mut self) -> io::Result<LocalApiStatusDto> {
+            match self.call(Request::Status).await? {
+                Response::Status { snapshot }
+                    if snapshot.host_mode == LocalApiHostMode::UnixDaemon =>
+                {
+                    Ok(snapshot)
+                }
+                _ => Err(invalid()),
+            }
+        }
+
+        pub async fn snapshot(&mut self) -> io::Result<Snapshot> {
+            let status = self.status().await?;
+            let mut view = Snapshot {
+                status,
+                peers: Vec::new(),
+                virtual_network: None,
+                files: None,
+                forwards: None,
+            };
+            if view.status.stage != LocalApiStage::Running {
+                return Ok(view);
+            }
+            let Response::Peers { peers } = self.call(Request::Peers).await? else {
+                return Err(invalid());
+            };
+            view.peers = peers;
+            let Response::VirtualNetworkStatus { status } =
+                self.call(Request::VirtualNetworkStatus).await?
+            else {
+                return Err(invalid());
+            };
+            view.virtual_network = Some(status);
+            if view.status.access_tier != LocalApiAccessTier::ReadOnly {
+                let Response::Files { tasks } = self.call(Request::FilesList).await? else {
+                    return Err(invalid());
+                };
+                let Response::Forwards { entries } = self.call(Request::ForwardList).await? else {
+                    return Err(invalid());
+                };
+                view.files = Some(tasks);
+                view.forwards = Some(entries);
+            }
+            let after = self.status().await?;
+            if after.node_id != view.status.node_id
+                || after.network_id != view.status.network_id
+                || after.stage != view.status.stage
+                || after.access_tier != view.status.access_tier
+            {
+                return Err(invalid());
+            }
+            view.status = after;
+            Ok(view)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn pinned_daemon_does_not_fall_back_on_disconnect() {
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("run/api.sock");
+            let config = UnixDaemonConfig {
+                data_dir: temp.path().join("data"),
+                socket_path: socket.clone(),
+                operator_uid: None,
+            };
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(run_unix_daemon(config, stop.clone()));
+            drop(wait_for_socket(&socket).await);
+            let (mut client, view) = discover(Some(&socket)).await.unwrap().unwrap();
+            assert_eq!(view.status.access_tier, LocalApiAccessTier::Admin);
+            assert_eq!(view.status.stage, LocalApiStage::Unconfigured);
+            assert!(view.files.is_none());
+            assert!(matches!(
+                client
+                    .call(Request::Init {
+                        alias: Some("desktop".into())
+                    })
+                    .await
+                    .unwrap(),
+                Response::Ok
+            ));
+            let active = client.snapshot().await.unwrap();
+            assert_eq!(active.status.stage, LocalApiStage::Running);
+            assert!(active.status.node_id.is_some());
+            assert!(active.virtual_network.is_some());
+            assert!(active.files.is_some() && active.forwards.is_some());
+            let mut other = connect_unix_socket(&socket).await.unwrap();
+            let Response::Status { snapshot } =
+                connect_and_call(&mut other, Request::Status).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(active.status.node_id, snapshot.node_id);
+            drop(other);
+            stop.cancel();
+            task.await.unwrap().unwrap();
+            assert!(client.snapshot().await.is_err());
+            assert!(discover(Some(client.path())).await.is_err());
+        }
+    }
+}

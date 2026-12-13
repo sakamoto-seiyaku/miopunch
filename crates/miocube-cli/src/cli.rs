@@ -37,6 +37,9 @@ pub(crate) struct Endpoint {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    #[command(hide = true)]
+    #[command(subcommand)]
+    InternalInstaller(crate::windows_installer::Action),
     /// Run the Unix node and LocalAPI listener in the foreground.
     #[cfg(unix)]
     Daemon {

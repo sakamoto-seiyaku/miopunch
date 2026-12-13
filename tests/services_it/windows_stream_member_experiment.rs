@@ -14,8 +14,9 @@ use std::{
 use miocube_native::{
     desktop_stream::{
         BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, Frame, HostSession,
-        HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings, TargetFps,
-        VerifiedCapture, ViewerEvent, ViewerMediaEvent, encode_dimensions_for_cap,
+        HostStreamItem, InputCapabilities, KeyframeReason, MaxBitrate, MediaResetReason,
+        StreamSettings, TargetFps, VerifiedCapture, ViewerEvent, ViewerMediaEvent,
+        encode_dimensions_for_cap,
     },
     manual_admission::AdmissionStage,
     native_client::NativeClient,
@@ -58,9 +59,10 @@ impl Drop for CloseNotice {
 impl DesktopStreamHost for BoundaryHost {
     fn serve(
         &self,
-        codec: Codec,
-        session: HostSession,
+        mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
+        let codec = session.initial_settings().codec;
         Box::pin(async move {
             let _close = CloseNotice(self.0.clone());
             self.0
@@ -200,7 +202,7 @@ async fn desktop_stream_uses_member_access_and_revokes_a_live_view_without_closi
         usage: 4,
         down: true,
     };
-    input.send(key).await.unwrap();
+    input.send(key.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
         Some(Observed::Opened(Codec::Av1))
@@ -216,6 +218,10 @@ async fn desktop_stream_uses_member_access_and_revokes_a_live_view_without_closi
     host.set_service_rule(provider, Service::DesktopStream, Some(granted), rule)
         .await
         .unwrap();
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
+        Some(Observed::Input(ViewerEvent::ReleaseInput))
+    );
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
         Some(Observed::Closed)
@@ -245,9 +251,10 @@ struct BacklogHost {
 impl DesktopStreamHost for BacklogHost {
     fn serve(
         &self,
-        codec: Codec,
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
+        let codec = session.initial_settings().codec;
         let frames = self.frames.lock().unwrap().take().unwrap();
         let keyframe_tx = self.keyframe_tx.lock().unwrap().take();
         Box::pin(async move {
@@ -379,7 +386,7 @@ async fn desktop_stream_three_channel_quic_recovers_from_media_reset_and_routes_
         usage: 4,
         down: true,
     };
-    input.send(ready_key).await.unwrap();
+    input.send(ready_key.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
         Some(Observed::Input(ready_key))
@@ -555,9 +562,10 @@ struct LiveSettingsHost {
 impl DesktopStreamHost for LiveSettingsHost {
     fn serve(
         &self,
-        codec: Codec,
-        session: HostSession,
+        mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        session.set_input_capabilities(InputCapabilities::WINDOWS);
+        let codec = session.initial_settings().codec;
         let handles_tx = self.handles_tx.lock().unwrap().take();
         Box::pin(async move {
             let _close = CloseNotice(self.events.clone());
@@ -746,7 +754,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         usage: 4,
         down: true,
     };
-    input.send(first_key).await.unwrap();
+    input.send(first_key.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
         Some(Observed::Input(first_key))
@@ -821,7 +829,7 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         usage: 5,
         down: true,
     };
-    input.send(second_key).await.unwrap();
+    input.send(second_key.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(BUDGET, events.recv()).await.unwrap(),
         Some(Observed::Input(second_key))
@@ -953,7 +961,6 @@ struct ReconfigCallbackHost {
 impl DesktopStreamHost for ReconfigCallbackHost {
     fn serve(
         &self,
-        _codec: Codec,
         session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {

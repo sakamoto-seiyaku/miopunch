@@ -65,8 +65,8 @@ use super::{
         USER_CONTROL_EVENT_CAPACITY, USER_VIEWER_AUDIO_CAPACITY, USER_VIEWER_CONTROL_CAPACITY,
         USER_VIEWER_VIDEO_CAPACITY, UserControlEnvelope, UserControlEvent, UserControlRequest,
         UserControlResponse, UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
-        UserViewerServerMessage, join_request_dto, member_role, membership_stage,
-        required_control_tier,
+        UserViewerServerMessage, ViewerCommandEnvelope, ViewerOpen, ViewerOpened, join_request_dto,
+        member_role, membership_stage, required_control_tier,
     },
 };
 #[cfg(windows)]
@@ -77,8 +77,9 @@ use crate::local_api::{
 use crate::{
     client_host::HostLease,
     desktop_stream::{
-        AudioStreamReceiver, Frame, HeldControls, Viewer, ViewerAudioEvent, ViewerEvent,
-        ViewerInput, ViewerMediaEvent, ViewerVideo, cursor_sync::CursorUpdate,
+        AudioStreamReceiver, Frame, HeldControls, InputCapabilities, PROTOCOL_VERSION, Viewer,
+        ViewerAudioEvent, ViewerCapabilities, ViewerEvent, ViewerInput, ViewerMediaEvent,
+        ViewerVideo, cursor_sync::CursorUpdate,
     },
     desktop_stream_wire::{
         AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings,
@@ -364,6 +365,10 @@ pub type RouteSampler = Arc<
 
 /// Live remote viewer session returned by [`UserViewerSessionOpener::open`].
 pub struct ProxiedViewerSession {
+    pub inputs: InputCapabilities,
+    pub rotation: crate::desktop_stream::Rotation,
+    pub video_capture: crate::desktop_stream::VideoCaptureKind,
+    pub audio_capture: crate::desktop_stream::AudioCaptureKind,
     pub info: UserViewerOpenInfo,
     pub video: Box<dyn ProxiedViewerVideo>,
     pub audio: Box<dyn ProxiedViewerAudio>,
@@ -373,6 +378,17 @@ pub struct ProxiedViewerSession {
 
 /// Opens a remote `DesktopStream` viewer session on behalf of Conn #2.
 pub trait UserViewerSessionOpener: Send + Sync {
+    fn open_with_capabilities<'a>(
+        &'a self,
+        peer: VerifyingKey,
+        settings: StreamSettings,
+        _caps: ViewerCapabilities,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
+    > {
+        self.open(peer, settings)
+    }
+
     fn open<'a>(
         &'a self,
         peer: VerifyingKey,
@@ -450,8 +466,13 @@ impl ProxiedViewerSession {
             displays: viewer.displays().clone(),
             initial_route: viewer.route(),
         };
+        let ready = viewer.ready().clone();
         let (video, input, audio) = viewer.into_parts_with_audio();
         Self {
+            inputs: ready.inputs,
+            rotation: ready.rotation,
+            video_capture: ready.video_capture,
+            audio_capture: ready.audio_capture,
             info,
             video: Box::new(video),
             audio: Box::new(audio),
@@ -3716,6 +3737,17 @@ impl UserViewerSessionOpener for ServiceViewerOpener {
     ) -> Pin<
         Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
     > {
+        self.open_with_capabilities(peer, settings, ViewerCapabilities::desktop(settings.codec))
+    }
+
+    fn open_with_capabilities<'a>(
+        &'a self,
+        peer: VerifyingKey,
+        settings: StreamSettings,
+        caps: ViewerCapabilities,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let Some(client) = self.host.active_client() else {
                 return Err(UserViewerOpenFailure {
@@ -3732,7 +3764,7 @@ impl UserViewerSessionOpener for ServiceViewerOpener {
                 }
             })?;
             let viewer = client
-                .open_desktop_stream_with_settings(endpoint_id, settings)
+                .open_desktop_stream_with_capabilities_at(endpoint_id.into(), settings, caps)
                 .await
                 .map_err(|err| UserViewerOpenFailure::from_client_error(&err))?;
 
@@ -4720,10 +4752,21 @@ impl UserBridgeHub {
                 }
             }
         };
-        let (peer_str, settings) = match open_raw {
+        let (peer_str, settings, capabilities) = match open_raw {
             (FrameKind::ControlJson, payload) => {
-                match serde_json::from_slice::<UserViewerClientMessage>(&payload)? {
-                    UserViewerClientMessage::Open { peer, settings } => (peer, settings),
+                if payload.len() > miocube_core::desktop_stream_wire::HELLO_BYTES {
+                    return Err(IpcError::ProtocolViolation("oversized viewer offer".into()));
+                }
+                let open: ViewerOpen = serde_json::from_slice(&payload)?;
+                if open.version != PROTOCOL_VERSION {
+                    return Err(IpcError::ProtocolViolation(
+                        "unsupported viewer version".into(),
+                    ));
+                }
+                match open.request {
+                    UserViewerClientMessage::Open { peer, settings } => {
+                        (peer, settings, open.capabilities)
+                    }
                     other => {
                         return Err(IpcError::ProtocolViolation(format!(
                             "expected UserViewerClientMessage::Open, got {other:?}"
@@ -4766,7 +4809,9 @@ impl UserBridgeHub {
         // Keep local pipe EOF/Close and companion revocation observable WHILE
         // awaiting the remote viewer opener.
         let session = {
-            let open_fut = self.viewer_opener.open(peer_vk, settings);
+            let open_fut =
+                self.viewer_opener
+                    .open_with_capabilities(peer_vk, settings, capabilities);
             tokio::pin!(open_fut);
             let open_res = loop {
                 tokio::select! {
@@ -4820,8 +4865,15 @@ impl UserBridgeHub {
             stream_id: session.info.session_id,
         };
         let initial_route = session.info.initial_route;
-        let opened = UserViewerServerMessage::Opened {
-            info: Box::new(session.info),
+        let opened = ViewerOpened {
+            version: PROTOCOL_VERSION,
+            inputs: session.inputs,
+            rotation: session.rotation,
+            video_capture: session.video_capture,
+            audio_capture: session.audio_capture,
+            response: UserViewerServerMessage::Opened {
+                info: Box::new(session.info),
+            },
         };
         write_json_frame_with_timeout(&mut write_half, &opened, WRITE_TIMEOUT).await?;
 
@@ -4987,7 +5039,7 @@ impl UserBridgeHub {
             UpdateSettings(StreamSettings),
             SetAudioEnabled(bool),
             RequestKeyframe(u64, KeyframeReason),
-            Input(ViewerEvent),
+            Input(u64, ViewerEvent),
         }
         let (up_tx, mut up_rx) = mpsc::channel::<UpstreamViewerCmd>(64);
         let (up_keyframe_tx, mut up_keyframe_rx) = watch::channel(None::<(u64, KeyframeReason)>);
@@ -5061,7 +5113,10 @@ impl UserBridgeHub {
                                     break Some(err.to_string());
                                 }
                             }
-                            UpstreamViewerCmd::Input(event) => {
+                            UpstreamViewerCmd::Input(generation, event) => {
+                                if generation != upstream_egress.current_media_epoch() {
+                                    continue;
+                                }
                                 match event {
                                     ViewerEvent::ReleaseInput => {
                                         let res = tokio::select! {
@@ -5082,7 +5137,7 @@ impl UserBridgeHub {
                                             let res = tokio::select! {
                                                 biased;
                                                 _ = upstream_cancel.cancelled() => break,
-                                                res = input.send(release) => res,
+                                                res = input.send(release.clone()) => res,
                                             };
                                             if res.is_ok() {
                                                 shadow_held.record(release);
@@ -5112,17 +5167,17 @@ impl UserBridgeHub {
                                                 | ViewerEvent::Button { down: false, .. }
                                         );
                                         if !is_release {
-                                            shadow_held.record(other);
+                                            shadow_held.record(other.clone());
                                         }
                                         let res = tokio::select! {
                                             biased;
                                             _ = upstream_cancel.cancelled() => break None,
-                                            res = input.send(other) => res,
+                                            res = input.send(other.clone()) => res,
                                         };
                                         match res {
                                             Ok(()) => {
                                                 if is_release {
-                                                    shadow_held.record(other);
+                                                    shadow_held.record(other.clone());
                                                 }
                                             }
                                             Err(err) => break Some(err.to_string()),
@@ -5188,7 +5243,7 @@ impl UserBridgeHub {
                 frame = reader.read_raw_frame(&mut read_half) => {
                     match frame {
                         Ok((FrameKind::ControlJson, payload)) => {
-                            let msg: UserViewerClientMessage = match serde_json::from_slice(&payload) {
+                            let ViewerCommandEnvelope { geometry_generation, request: msg } = match serde_json::from_slice(&payload) {
                                 Ok(msg) => msg,
                                 Err(err) => break Some(format!("invalid viewer control frame: {err}")),
                             };
@@ -5233,10 +5288,14 @@ impl UserBridgeHub {
                                     }
                                 }
                                 UserViewerClientMessage::Input { event } => {
-                                    if up_tx.try_send(UpstreamViewerCmd::Input(event)).is_err() {
+                                    if payload.len() > miocube_core::desktop_stream_wire::VIEWER_CONTROL_BYTES {
+                                        break Some("oversized viewer input".into());
+                                    }
+                                    let snapshot=event.is_snapshot();
+                                    if up_tx.try_send(UpstreamViewerCmd::Input(geometry_generation, event)).is_err() {
                                         // Drop only coalescible pointer moves under upstream pressure;
                                         // never silently lose key/button state transitions.
-                                        if !matches!(event, ViewerEvent::Pointer { .. }) {
+                                        if !snapshot {
                                             break Some("upstream viewer input queue full".to_owned());
                                         }
                                     }
@@ -6468,13 +6527,19 @@ impl ProxyAudioReceiver {
 /// Control & input sender on the User Companion side of Conn #2 (API-compatible
 /// with `ViewerInput` for `windows_player::play_attempt`).
 pub struct ProxyViewerInput {
-    tx: mpsc::Sender<UserViewerClientMessage>,
+    pub capabilities: InputCapabilities,
+    current_epoch: Arc<AtomicU64>,
+    tx: mpsc::Sender<ViewerCommandEnvelope>,
     close_receipt: Option<oneshot::Receiver<Option<String>>>,
     cancel: CancellationToken,
 }
 
 impl ProxyViewerInput {
     async fn send_msg(&mut self, msg: UserViewerClientMessage) -> io::Result<()> {
+        let msg = ViewerCommandEnvelope {
+            geometry_generation: self.current_epoch.load(Ordering::Acquire),
+            request: msg,
+        };
         self.tx.send(msg).await.map_err(|_| {
             io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -6638,7 +6703,11 @@ impl UserViewerClient {
 
         write_json_frame_with_timeout(
             &mut stream,
-            &UserViewerClientMessage::Open { peer, settings },
+            &ViewerOpen {
+                version: PROTOCOL_VERSION,
+                capabilities: ViewerCapabilities::desktop(settings.codec),
+                request: UserViewerClientMessage::Open { peer, settings },
+            },
             WRITE_TIMEOUT,
         )
         .await
@@ -6696,8 +6765,21 @@ impl UserViewerClient {
             }
         };
 
+        let opened: ViewerOpened =
+            serde_json::from_slice(&first.1).map_err(|err| UserViewerOpenFailure {
+                issue: Some(StreamIssue::InvalidMedia),
+                message: err.to_string(),
+                retryable: false,
+            })?;
+        if opened.version != PROTOCOL_VERSION || info.media_epoch == 0 || info.session_id == 0 {
+            return Err(UserViewerOpenFailure {
+                issue: Some(StreamIssue::InvalidMedia),
+                message: "invalid v3 viewer session".into(),
+                retryable: false,
+            });
+        }
         let (mut read_half, mut write_half) = tokio::io::split(stream);
-        let (in_tx, mut in_rx) = mpsc::channel::<UserViewerClientMessage>(128);
+        let (in_tx, mut in_rx) = mpsc::channel::<ViewerCommandEnvelope>(128);
         let (close_tx, close_rx) = oneshot::channel();
         let (keyframe_tx, mut keyframe_rx) = watch::channel(None::<u64>);
         // Opened binds this dedicated pipe to a logical stream. Binary
@@ -6725,9 +6807,12 @@ impl UserViewerClient {
                         if changed.is_err() { break; }
                         let epoch = *keyframe_rx.borrow_and_update();
                         if let Some(media_epoch) = epoch {
-                            let request = UserViewerClientMessage::RequestKeyframe {
-                                media_epoch,
-                                reason: KeyframeReason::SequenceGap,
+                            let request = ViewerCommandEnvelope {
+                                geometry_generation: media_epoch,
+                                request: UserViewerClientMessage::RequestKeyframe {
+                                    media_epoch,
+                                    reason: KeyframeReason::SequenceGap,
+                                },
                             };
                             if write_json_frame_with_timeout(&mut write_half, &request, WRITE_TIMEOUT).await.is_err() {
                                 break;
@@ -6742,7 +6827,7 @@ impl UserViewerClient {
                 {
                     break;
                 }
-                if matches!(out, UserViewerClientMessage::Close) {
+                if matches!(out.request, UserViewerClientMessage::Close) {
                     // This half is done; the reader still owns the wire receipt.
                     return;
                 }
@@ -6903,6 +6988,8 @@ impl UserViewerClient {
             host_muted: Arc::new(AtomicBool::new(info.host_muted)),
         };
         let input = ProxyViewerInput {
+            capabilities: opened.inputs,
+            current_epoch: video.current_epoch.clone(),
             tx: in_tx,
             close_receipt: Some(close_rx),
             cancel,
@@ -7274,6 +7361,8 @@ mod viewer_lifetime_and_audio_tests {
                 current_epoch: Arc::new(AtomicU64::new(1)),
             },
             input: ProxyViewerInput {
+                capabilities: InputCapabilities::WINDOWS,
+                current_epoch: Arc::new(AtomicU64::new(1)),
                 tx,
                 close_receipt: None,
                 cancel,

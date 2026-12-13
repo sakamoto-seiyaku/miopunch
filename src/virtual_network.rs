@@ -87,6 +87,16 @@ impl crate::native_client::NativeClient {
         }
     }
 
+    pub fn android_exit_failure(&self) -> Option<String> {
+        self.runtime()
+            .virtual_network
+            .state
+            .lock()
+            .unwrap()
+            .exits
+            .failure()
+    }
+
     pub fn android_vpn_member(&self) -> bool {
         let runtime = self.runtime();
         let vpn = &runtime.virtual_network;
@@ -127,6 +137,18 @@ pub(crate) struct LocalSettings {
     enabled: bool,
     accepted_routes: BTreeMap<String, LocalRouteAcceptance>,
     offer_interfaces: BTreeMap<String, LanInterfaceBinding>,
+}
+
+impl LocalSettings {
+    // Network handles and generations belong only to this process. Do not
+    // put even an unqualified Android pin in the durable policy image.
+    fn durable(&self) -> Self {
+        let mut settings = self.clone();
+        settings
+            .offer_interfaces
+            .retain(|_, pin| pin.android.is_none());
+        settings
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1544,6 +1566,44 @@ impl NativeVirtualNetwork {
             .await?
     }
 
+    // Called after dropping the registry/packet locks. Revoke handles and
+    // recall queued frames before waiting for a potentially blocking new probe.
+    #[cfg(target_os = "android")]
+    fn fence_android_exits(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.inventory.invalidate();
+        let delta = state
+            .exits
+            .retire_matching(|pin| !tun::android::current_binding(pin, None));
+        if delta.requires_revocation() {
+            let offers = state.policy.host_offers();
+            self.revoke_sessions(&mut state, |_| delta.session_changes(&offers));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_binding_failed(
+        &self,
+        pin: &LanInterfaceBinding,
+        meta: &SnatFlowMeta,
+        error: &io::Error,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let delta = state.exits.binding_failed(pin, meta);
+        if !delta.requires_revocation() {
+            return;
+        }
+        state
+            .settings
+            .offer_interfaces
+            .retain(|_, binding| binding != pin);
+        state.exits.failure = Some(format!("{:?}：{error}", meta.proto));
+        state.advance_config();
+        let offers = state.policy.host_offers();
+        self.revoke_sessions(&mut state, |_| delta.session_changes(&offers));
+        tracing::warn!(%error, offer = %meta.offer_id, "Android LAN exit suspended");
+    }
+
     async fn reconcile_exits(self: &Arc<Self>) {
         // Serialize only competing exit samples, never policy edits or packet I/O.
         let _sampling = self.exit_probe_lock.lock().await;
@@ -1624,8 +1684,9 @@ impl NativeVirtualNetwork {
     }
 
     async fn reconcile_state(self: &Arc<Self>) -> Result<TunUpdate, ClientError> {
-        // An in-flight consumer submission must not delay exit approval
-        // or revocation. Exit reconciliation is independent of TUN setup.
+        // Desktop exits are independent of TUN setup. Android needs a live
+        // packet lease to probe protect(), and synchronously fences loss.
+        #[cfg(not(target_os = "android"))]
         self.reconcile_exits().await;
         let _setup = self.reconcile_lock.lock().await;
         let revision = {
@@ -1639,6 +1700,11 @@ impl NativeVirtualNetwork {
             state.config_revision
         };
         let result = self.configure_tun().await;
+        #[cfg(target_os = "android")]
+        if matches!(&result, Ok(TunUpdate::Applied)) {
+            drop(_setup);
+            self.reconcile_exits().await;
+        }
         self.control_changed.send_replace(());
         let error = match result {
             Ok(update) => return Ok(update),
@@ -1744,6 +1810,8 @@ impl NativeVirtualNetwork {
                     state.policy.pool,
                     &[],
                 ));
+                #[cfg(target_os = "android")]
+                tun::android::watch_exits(Arc::downgrade(self));
                 self.watch_roaming(&driver, &cancel);
                 state.running = Some(RunningTun {
                     driver,
@@ -2755,7 +2823,7 @@ impl NativeVirtualNetwork {
                     return Ok(None);
                 }
                 Ok(Some(LocalPolicyEdit::virtual_network(
-                    settings.clone(),
+                    settings.durable(),
                     move || self.apply_settings(&mut state, settings),
                 )))
             })
@@ -2909,10 +2977,7 @@ impl NativeVirtualNetwork {
             routes: self.route_views(&state, &online, support.supported),
             local_physical_subnets: state
                 .exits
-                .interfaces()
-                .iter()
-                .map(|subnet| subnet.cidr.to_string())
-                .collect::<BTreeSet<_>>()
+                .advertisable_prefixes(pool)
                 .into_iter()
                 .collect(),
             active_conntrack_flows: l1_flows + bound_flows,
@@ -3377,7 +3442,8 @@ impl NativeVirtualNetwork {
                 .map(|offer| offer.offer_id)
         };
         // Do the live physical check before taking the policy writer/node.
-        // An existing offer must still use its original interface and source.
+        // Desktop pins survive restarts. On Android this explicit local
+        // operation is also the only way to confirm a replacement Network.
         let (probe, expected, binding) = loop {
             let (probe, provider, expected, pin) = {
                 let state = self.state.lock().unwrap();
@@ -3388,24 +3454,51 @@ impl NativeVirtualNetwork {
                     );
                 }
                 let expected = matching_offer(state.policy.access.local, &state.policy.offers);
+                #[cfg(target_os = "android")]
+                let pin = {
+                    if !self.data_plane_running(&state) || state.local_addresses().ipv4.is_none() {
+                        return Err("请先启用 VPN 并取得本机 IPv4 虚拟地址".into());
+                    }
+                    // Capture the selection before leaving the caller. A retry
+                    // must never turn this click into consent for a new Network.
+                    Some(state.exits.confirmation(prefix, state.policy.pool)?)
+                };
+                #[cfg(not(target_os = "android"))]
                 let pin = expected
-                    .and_then(|id| state.settings.offer_interfaces.get(&id.to_hex()).cloned());
+                    .and_then(|id| state.settings.offer_interfaces.get(&id.to_hex()))
+                    .filter(|pin| pin.android.is_none())
+                    .cloned();
                 (state.probe(), state.exits.provider(), expected, pin)
             };
+            #[cfg(target_os = "android")]
+            let selection = pin.clone();
             let result = probe
                 .run(move || provider.publication_pin(prefix, pin.as_ref()))
                 .await;
             let state = self.state.lock().unwrap();
-            if !probe.same_config(&state) {
+            if !probe.same_config(&state) || (cfg!(target_os = "android") && !probe.current(&state))
+            {
                 return Err(
                     VirtualNetworkError::Conflict("network changed during subnet probe").into(),
                 );
             }
-            // A roaming notification can overtake a read even on an
-            // unchanged configuration. Resample before entering the writer.
+            // Desktop roaming can overtake a read even on an unchanged
+            // configuration. Resample before entering the writer.
             if let Some(binding) = result
                 && probe.current(&state)
             {
+                #[cfg(target_os = "android")]
+                if let (Some(pin), Err(error)) = (selection, &binding) {
+                    let mut state = state;
+                    let delta = state.exits.retire_matching(|binding| binding == &pin);
+                    if delta.requires_revocation() {
+                        let offers = state.policy.host_offers();
+                        self.revoke_sessions(&mut state, |_| delta.session_changes(&offers));
+                    }
+                    state.exits.failure = Some(error.to_string());
+                    state.advance_config();
+                    self.schedule_exit_probe(&mut state);
+                }
                 break (probe, expected, binding?);
             }
         };
@@ -3465,20 +3558,30 @@ impl NativeVirtualNetwork {
             return Err("enable virtual networking before advertising a local subnet".into());
         }
         let key = offer_id.to_hex();
+        #[cfg(target_os = "android")]
+        if !tun::android::current_binding(&binding, None) {
+            return Err(VirtualNetworkError::Conflict("Wi-Fi 已变更，请重新确认网段").into());
+        }
         if let Some(existing) = state.settings.offer_interfaces.get(&key) {
-            if existing != &binding {
+            if existing == &binding {
+                return Ok(None);
+            }
+            if binding.android.is_none() {
                 return Err(
                     VirtualNetworkError::Conflict("subnet pin changed during probe").into(),
                 );
             }
-            return Ok(None);
         }
         let mut settings = state.settings.clone();
         settings.offer_interfaces.insert(key, binding);
         Ok(Some(LocalPolicyEdit::virtual_network(
-            settings.clone(),
+            settings.durable(),
             move || {
                 state.settings = settings;
+                #[cfg(target_os = "android")]
+                {
+                    state.exits.failure = None;
+                }
                 state.advance_config();
                 self.reconcile_wake.notify_one();
             },
@@ -4101,8 +4204,13 @@ impl NativeVirtualNetwork {
                             } else {
                                 SubnetOfferApproval::Pending
                             },
-                            provider_online: endpoint_id(offer.provider)
-                                .is_some_and(|id| self.peer_is_connected(id)),
+                            provider_online: if offer.provider == state.policy.access.local {
+                                state.local_addresses().ipv4.is_some()
+                                    && state.exits.ready(offer.offer_id)
+                            } else {
+                                endpoint_id(offer.provider)
+                                    .is_some_and(|id| self.peer_is_connected(id))
+                            },
                         })
                         .collect(),
                     local_accepted: accepted.is_some(),

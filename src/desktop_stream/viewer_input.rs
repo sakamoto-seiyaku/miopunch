@@ -41,6 +41,10 @@ pub(crate) struct HeldControls {
 }
 
 impl HeldControls {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.buttons.is_empty()
+    }
+
     pub fn contains(&self, event: ViewerEvent) -> bool {
         match event {
             ViewerEvent::Key { usage, .. } => self.keys.contains(&usage),
@@ -51,6 +55,7 @@ impl HeldControls {
 
     pub fn record(&mut self, event: ViewerEvent) {
         match event {
+            ViewerEvent::ReleaseInput => *self = Self::default(),
             ViewerEvent::Key { usage, down: true } => {
                 self.keys.insert(usage);
             }
@@ -192,12 +197,12 @@ impl ViewerInputState {
 
     pub fn key(&mut self, usage: u16, down: bool, repeat: bool) -> Option<ViewerEvent> {
         let event = ViewerEvent::Key { usage, down };
-        let held = self.held.contains(event);
+        let held = self.held.contains(event.clone());
         let forward = if down { held == repeat } else { held };
         if !forward {
             return None;
         }
-        self.held.record(event);
+        self.held.record(event.clone());
         Some(event)
     }
 
@@ -218,7 +223,7 @@ impl ViewerInputState {
             return None;
         }
         let event = ViewerEvent::Button { button, down };
-        self.held.record(event);
+        self.held.record(event.clone());
         Some(event)
     }
 
@@ -291,7 +296,10 @@ mod tests {
             input.local_key(LocalKey::Grave, false, false, false, false),
             Some(LocalAction::None)
         );
-        assert_eq!(input.local_key(LocalKey::Grave, true, false, false, false), None);
+        assert_eq!(
+            input.local_key(LocalKey::Grave, true, false, false, false),
+            None
+        );
         assert_eq!(input.key(0x35, true, false), Some(key(0x35, true)));
         assert_eq!(input.key(0x35, false, false), Some(key(0x35, false)));
     }
@@ -300,8 +308,14 @@ mod tests {
     fn desktop_stream_ctrl_shift_d_is_local_and_never_reaches_host() {
         let mut input = ViewerInputState::default();
         // Plain `D` (or Ctrl+D) is ordinary remote input.
-        assert_eq!(input.local_key(LocalKey::Display, true, false, false, false), None);
-        assert_eq!(input.local_key(LocalKey::Display, false, false, false, false), None);
+        assert_eq!(
+            input.local_key(LocalKey::Display, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            input.local_key(LocalKey::Display, false, false, false, false),
+            None
+        );
         let expected = hold(&mut input);
         assert_eq!(
             input.local_key(LocalKey::Display, true, false, false, true),
@@ -324,7 +338,10 @@ mod tests {
             input.local_key(LocalKey::Display, false, false, false, false),
             Some(LocalAction::None)
         );
-        assert_eq!(input.local_key(LocalKey::Display, false, false, false, false), None);
+        assert_eq!(
+            input.local_key(LocalKey::Display, false, false, false, false),
+            None
+        );
         // A repeat while Ctrl+Shift stay held does not cycle twice.
         assert_eq!(
             input.local_key(LocalKey::Display, true, false, false, true),

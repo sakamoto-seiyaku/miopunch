@@ -51,11 +51,12 @@ use windows_sys::Win32::{
             WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
             WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
             WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-            WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-            WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-            WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN,
+            WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+            WS_VISIBLE, WindowFromPoint,
         },
     },
 };
@@ -759,6 +760,8 @@ impl WindowState {
             input.button_held(MouseButton::Left)
                 || input.button_held(MouseButton::Middle)
                 || input.button_held(MouseButton::Right)
+                || input.button_held(MouseButton::X1)
+                || input.button_held(MouseButton::X2)
         };
         if !inside && !any_held {
             return false;
@@ -1774,12 +1777,22 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             return 0;
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
-        | WM_RBUTTONUP => {
-            let down = matches!(message, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
+        | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let down = matches!(
+                message,
+                WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN
+            );
             let point = client_point(lparam);
             let button = match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => MouseButton::Left,
                 WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    if wparam >> 16 == 1 {
+                        MouseButton::X1
+                    } else {
+                        MouseButton::X2
+                    }
+                }
                 _ => MouseButton::Right,
             };
             if down {
@@ -1794,13 +1807,20 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
                     state.emit_input(event);
                 }
             }
-            return 0;
+            return if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                1
+            } else {
+                0
+            };
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let mut point = client_point(lparam);
             if unsafe { ScreenToClient(window, &mut point) } != 0 && state.pointer(window, point) {
-                state.emit_input(ViewerEvent::Wheel {
-                    delta: (wparam >> 16) as u16 as i16,
+                let units = (wparam >> 16) as u16 as i16;
+                state.emit_input(if message == WM_MOUSEHWHEEL {
+                    ViewerEvent::wheel_units(units, 0)
+                } else {
+                    ViewerEvent::wheel_units(0, units)
                 });
             }
             return 0;
@@ -2664,7 +2684,10 @@ mod tests {
             ll_hook: Cell::new(null_mut()),
         };
         for _ in 0..5 {
-            state.emit_input(ViewerEvent::Wheel { delta: 120 });
+            state.emit_input(ViewerEvent::Wheel {
+                delta_x: 0,
+                delta_y: 65536,
+            });
         }
         assert!(state.shared.stop.is_cancelled());
         assert!(state.error.borrow().is_some());
@@ -2721,7 +2744,10 @@ mod tests {
         assert!(state.error.borrow().is_none());
         // Control signals and key/wheel input must still fit in the reserved headroom.
         state.emit_signal(WindowSignal::SelectDisplay(2));
-        state.emit_input(ViewerEvent::Wheel { delta: 120 });
+        state.emit_input(ViewerEvent::Wheel {
+            delta_x: 0,
+            delta_y: 65536,
+        });
         assert!(!state.shared.stop.is_cancelled());
         assert!(state.error.borrow().is_none());
         let mut saw_select = false;
@@ -2730,7 +2756,11 @@ mod tests {
             match sig {
                 WindowSignal::SelectDisplay(2) => saw_select = true,
                 WindowSignal::Input {
-                    event: ViewerEvent::Wheel { delta: 120 },
+                    event:
+                        ViewerEvent::Wheel {
+                            delta_x: 0,
+                            delta_y: 65536,
+                        },
                     ..
                 } => saw_wheel = true,
                 _ => {}

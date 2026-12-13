@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop miocube.service
+        fi ;;
+    upgrade|deconfigure|failed-upgrade|abort-*) : ;;
+    *) echo "Unexpected prerm action: $1" >&2; exit 1 ;;
+esac

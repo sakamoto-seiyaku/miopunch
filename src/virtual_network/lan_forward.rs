@@ -20,7 +20,13 @@ use miocube_core::virtual_network::{
 };
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "linux", windows, test, feature = "miocube-test-hooks"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    windows,
+    test,
+    feature = "miocube-test-hooks"
+))]
 use socket2::Domain;
 use socket2::{Protocol, Socket, Type};
 use tokio::{
@@ -58,6 +64,8 @@ pub struct LanInterfaceBinding {
     pub interface_name: String,
     pub interface_index: u32,
     pub subnet: Ipv4Cidr,
+    #[serde(skip)]
+    pub android: Option<super::tun::AndroidExitBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +341,11 @@ impl LanForwarder {
                 result = context.run(outbound, recv) => result,
             };
             if let Err(error) = result {
+                #[cfg(target_os = "android")]
+                if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some()
+                {
+                    context.report_binding_failure(&error);
+                }
                 tracing::debug!(route_id = %context.meta.route_id, %error, "LAN SNAT flow stopped");
             }
             drop(context);
@@ -535,6 +548,10 @@ impl FlowContext {
                     "LAN flow revoked",
                 )));
             }
+            #[cfg(target_os = "android")]
+            if !super::tun::android::current_binding(&self.binding, Some(self.key.dst)) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+            }
             operation.as_mut().poll(cx)
         })
         .await
@@ -573,8 +590,36 @@ impl FlowContext {
             socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())?;
             return Ok((socket, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
         }
-        let socket = scoped_socket(&self.binding, kind, proto)?;
+        let socket = self.open_socket(kind, proto)?;
         Ok((socket, SocketAddrV4::new(self.key.dst, port)))
+    }
+
+    #[cfg(target_os = "android")]
+    fn report_binding_failure(&self, error: &io::Error) {
+        // A surviving flow can have a newer session after an ACL edit.
+        // Never call the owner while holding the forwarder's lock.
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let meta = state
+            .lock()
+            .unwrap()
+            .flows
+            .get(&self.key)
+            .filter(|flow| flow.generation == self.generation)
+            .map(|flow| flow.meta.clone());
+        if let Some(meta) = meta {
+            super::tun::android::binding_failed(&self.binding, &meta, error);
+        }
+    }
+
+    fn open_socket(&self, kind: Type, proto: Protocol) -> io::Result<Socket> {
+        let result = scoped_socket(&self.binding, kind, proto);
+        #[cfg(target_os = "android")]
+        if let Err(error) = &result {
+            self.report_binding_failure(error);
+        }
+        result
     }
 
     fn reply_ip_header_len(&self) -> usize {
@@ -685,7 +730,7 @@ impl FlowContext {
         }
     }
 
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
     async fn run_echo(
         &self,
         mut request: Vec<u8>,
@@ -708,15 +753,14 @@ impl FlowContext {
                 request = next;
             }
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let kind = Type::DGRAM;
             #[cfg(windows)]
             let kind = Type::RAW;
-            let socket =
-                UdpSocket::from_std(scoped_socket(&self.binding, kind, Protocol::ICMPV4)?.into())?;
-            #[cfg(target_os = "linux")]
+            let socket = UdpSocket::from_std(self.open_socket(kind, Protocol::ICMPV4)?.into())?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let wire_id = socket.local_addr()?.port();
             #[cfg(windows)]
             let lease = EchoId::reserve()?;
@@ -744,14 +788,14 @@ impl FlowContext {
                 request = next;
             }
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "scoped ICMP is unavailable on this platform",
         ))
     }
 
-    #[cfg(not(any(target_os = "linux", windows, test)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows, test)))]
     async fn run_echo(&self, _: Vec<u8>, _: mpsc::Receiver<(u64, Outbound)>) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -760,7 +804,13 @@ impl FlowContext {
     }
 }
 
-#[cfg(any(target_os = "linux", windows, test, feature = "miocube-test-hooks"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    windows,
+    test,
+    feature = "miocube-test-hooks"
+))]
 fn nonblocking_ipv4_socket(kind: Type, proto: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV4, kind, Some(proto))?;
     socket.set_nonblocking(true)?;
@@ -769,19 +819,33 @@ fn nonblocking_ipv4_socket(kind: Type, proto: Protocol) -> io::Result<Socket> {
 
 /// Validate the same device and source binding used by per-flow sockets,
 /// without sending a packet or leaving a listening port behind.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(super) fn probe_binding(binding: &LanInterfaceBinding) -> io::Result<()> {
-    scoped_socket(binding, Type::DGRAM, Protocol::UDP).map(drop)
+    scoped_socket(binding, Type::DGRAM, Protocol::UDP)?;
+    #[cfg(target_os = "android")]
+    {
+        scoped_socket(binding, Type::STREAM, Protocol::TCP)?;
+        // Offers do not negotiate a protocol subset. Fail closed if ping
+        // sockets are restricted, even when TCP/UDP selection succeeded.
+        scoped_socket(binding, Type::DGRAM, Protocol::ICMPV4)
+            .map_err(|e| io::Error::new(e.kind(), format!("Android ICMP Echo 不可用：{e}")))?;
+    }
+    Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 fn scoped_socket(_: &LanInterfaceBinding, _: Type, _: Protocol) -> io::Result<Socket> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn scoped_socket(binding: &LanInterfaceBinding, kind: Type, proto: Protocol) -> io::Result<Socket> {
     let socket = nonblocking_ipv4_socket(kind, proto)?;
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsFd;
+        super::tun::android::bind_socket(socket.as_fd(), binding)?;
+    }
     #[cfg(target_os = "linux")]
     {
         let name = std::ffi::CString::new(binding.interface_name.as_str())?;
@@ -830,7 +894,7 @@ fn scoped_socket(binding: &LanInterfaceBinding, kind: Type, proto: Protocol) -> 
     Ok(socket)
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 async fn scoped_echo(
     flow: &FlowContext,
     socket: &UdpSocket,
@@ -915,7 +979,7 @@ fn raw_icmp_payload(packet: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Option<&[u8]
         .flatten()
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 fn matching_echo_reply(request: &[u8], reply: &[u8], wire_id: u16) -> io::Result<Vec<u8>> {
     if reply.len() != request.len()
         || reply[..2] != [0, 0]
@@ -1474,6 +1538,7 @@ mod tests {
             interface_name: "test-lan".into(),
             interface_index: 42,
             subnet: "198.18.0.0/24".parse().unwrap(),
+            android: None,
         }
     }
 
@@ -2099,6 +2164,22 @@ mod tests {
         assert_eq!(reset.seq, 0);
         assert_eq!(reset.ack, MEMBER_ISS.wrapping_add(1));
         assert_eq!(reset.window, 0);
+    }
+
+    #[test]
+    fn ping_socket_reply_requires_the_wire_id_and_restores_the_member_id() {
+        let request = [8, 0, 0, 0, 0x12, 0x34, 0, 1, 42];
+        let mut reply = [0, 0, 0, 0, 0xab, 0xcd, 0, 1, 42];
+        let checksum = ipv4_header_checksum(&reply);
+        put_u16(&mut reply, 2, checksum);
+        assert!(matching_echo_reply(&request, &reply, 0x1234).is_err());
+        let restored = matching_echo_reply(&request, &reply, 0xabcd).unwrap();
+        assert_eq!(restored[4..], request[4..]);
+        for index in [0, 2, 6, 8] {
+            let mut corrupted = reply;
+            corrupted[index] ^= 1;
+            assert!(matching_echo_reply(&request, &corrupted, 0xabcd).is_err());
+        }
     }
 
     #[tokio::test]

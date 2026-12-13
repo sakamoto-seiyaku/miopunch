@@ -157,6 +157,7 @@ enum AgentAudioControl {
 }
 
 struct StreamReadyInfo {
+    inputs: crate::desktop_stream::InputCapabilities,
     capture: VerifiedCapture,
     topology: DisplayTopology,
 }
@@ -250,6 +251,7 @@ async fn pump_reliable_controls(
 }
 
 struct ActiveStreamBridge {
+    inputs: crate::desktop_stream::InputCapabilities,
     session: SessionScope,
     agent_generation: u64,
     ready_tx: Option<oneshot::Sender<Result<StreamReadyInfo, io::Error>>>,
@@ -1146,8 +1148,11 @@ impl AgentBridgeHub {
                             height,
                             encoder_implementation,
                         );
-                        let _ =
-                            tx.send(capture.map(|capture| StreamReadyInfo { capture, topology }));
+                        let _ = tx.send(capture.map(|capture| StreamReadyInfo {
+                            inputs: stream.inputs,
+                            capture,
+                            topology,
+                        }));
                     }
                 }
                 ControlMessage::StreamFailed { stream_id, message } => {
@@ -1402,6 +1407,27 @@ impl AgentBridgeHub {
                 BinaryChannelKind::DesktopInputEvent => {
                     if let Some(feedback) = decode_input_feedback(&bin.payload) {
                         match feedback {
+                            Ok(AgentInputFeedback::UnsupportedCapture { stream_id, message }) => {
+                                if let Some(stream) = self.active_stream.lock().unwrap().as_mut()
+                                    && stream.session.stream_id == stream_id
+                                    && stream.agent_generation == generation
+                                    && let Some(tx) = stream.ready_tx.take()
+                                {
+                                    let _ = tx.send(Err(io::Error::new(
+                                        io::ErrorKind::Unsupported,
+                                        message,
+                                    )));
+                                }
+                            }
+                            Ok(AgentInputFeedback::StreamCapabilities { stream_id, inputs }) => {
+                                if let Some(stream) = self.active_stream.lock().unwrap().as_mut()
+                                    && stream.session.stream_id == stream_id
+                                    && stream.agent_generation == generation
+                                    && stream.ready_tx.is_some()
+                                {
+                                    stream.inputs = inputs;
+                                }
+                            }
                             Ok(AgentInputFeedback::Route { generation, result }) => {
                                 self.desktop_input
                                     .acknowledge(InputAck::Route(generation), result);
@@ -1551,6 +1577,7 @@ impl AgentBridgeHub {
                 previous.cancel.cancel();
             }
             *slot = Some(ActiveStreamBridge {
+                inputs: Default::default(),
                 session: session_scope,
                 agent_generation,
                 ready_tx: Some(ready_tx),
@@ -1692,10 +1719,33 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
 
     fn serve(
         &self,
-        codec: Codec,
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
+            let mut candidates = session
+                .offer()
+                .initial_codecs()
+                .to_vec()
+                .into_iter()
+                .peekable();
+            let stream = loop {
+                let codec = candidates.next().expect("validated nonempty codec offer");
+                session.select_codec(&[codec])?;
+                match self
+                    .hub
+                    .start_stream(codec, session.initial_settings(), session.cancellation())
+                    .await
+                {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::Unsupported
+                            && candidates.peek().is_some()
+                            && !session.cancellation().is_cancelled() =>
+                    {
+                        continue;
+                    }
+                    result => break result?,
+                }
+            };
             let Some(ReadyAgentStream {
                 stream_id,
                 ready,
@@ -1705,13 +1755,12 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                 controls_rx,
                 control_task,
                 audio,
-            }) = self
-                .hub
-                .start_stream(codec, session.initial_settings(), session.cancellation())
-                .await?
+            }) = stream
             else {
                 return Ok(());
             };
+            session.set_input_capabilities(ready.inputs);
+            session.set_audio_capture(crate::desktop_stream::AudioCaptureKind::WindowsLoopback);
             session.set_displays(ready.topology);
             session.set_initial_audio_state(AudioHostState::Unavailable, false);
 
@@ -2821,6 +2870,7 @@ mod generation_state_tests {
             .ok()
             .expect("fill the video backlog");
         let mut stream = ActiveStreamBridge {
+            inputs: Default::default(),
             session,
             agent_generation: 1,
             ready_tx: None,

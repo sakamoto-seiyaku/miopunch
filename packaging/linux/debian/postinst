@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    configure) ;;
+    abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;
+    *) echo "Unexpected postinst action: $1" >&2; exit 1 ;;
+esac
+umask 077
+getent group miocube >/dev/null || addgroup --system miocube
+if ! getent passwd miocube >/dev/null; then
+    adduser --system --ingroup miocube --home /var/lib/miocube --no-create-home \
+        --shell /usr/sbin/nologin miocube
+fi
+uid=$(id -u miocube)
+gid=$(id -g miocube)
+shell=$(getent passwd miocube | cut -d: -f7)
+case "$shell" in
+    /usr/sbin/nologin|/sbin/nologin|/bin/false) ;;
+    *) echo "Refusing login account miocube" >&2; exit 1 ;;
+esac
+if [ "$uid" -eq 0 ] || [ "$gid" -eq 0 ] || [ "$gid" != "$(getent group miocube | cut -d: -f3)" ]; then
+    echo "Expected dedicated miocube:miocube system account" >&2
+    exit 1
+fi
+
+lock=/var/lib/miocube.host-lock
+for path in /var/lib/miocube /run/miocube "$lock"; do
+    if [ -L "$path" ]; then echo "Refusing symlink: $path" >&2; exit 1; fi
+done
+# No install -m on the lock: even a running old daemon keeps the same inode.
+if [ ! -e "$lock" ]; then (set -C; : >"$lock"); fi
+[ -f "$lock" ] && [ "$(stat -c %h "$lock")" = 1 ] || exit 1
+chown miocube:miocube "$lock"
+chmod 0600 "$lock"
+install -d -o miocube -g miocube -m 0700 /var/lib/miocube
+install -d -o miocube -g miocube -m 0755 /run/miocube
+# Socket mode and operator delegation belong to the authenticated daemon.
+if [ -r /proc/sys/net/ipv4/ping_group_range ]; then
+    read -r low high </proc/sys/net/ipv4/ping_group_range
+    if [ "$gid" -lt "$low" ] || [ "$gid" -gt "$high" ]; then
+        echo "MioCube: GID $gid outside net.ipv4.ping_group_range; ICMP echo unavailable" >&2
+    fi
+else
+    echo "MioCube: cannot check net.ipv4.ping_group_range for GID $gid" >&2
+fi
+umask 022
+if command -v update-desktop-database >/dev/null; then update-desktop-database -q || :; fi
+if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t /usr/share/icons/hicolor || :; fi
+unit=miocube.service
+if deb-systemd-helper debian-installed "$unit"; then
+    deb-systemd-helper unmask "$unit" >/dev/null || :
+fi
+if deb-systemd-helper --quiet was-enabled "$unit"; then
+    deb-systemd-helper enable "$unit" >/dev/null || :
+else
+    deb-systemd-helper update-state "$unit" >/dev/null || :
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    if systemctl is-active --quiet "$unit"; then
+        deb-systemd-invoke restart "$unit"
+    elif [ -z "${2:-}" ] && systemctl is-enabled --quiet "$unit"; then
+        deb-systemd-invoke start "$unit"
+    fi
+    if systemctl is-active --quiet "$unit"; then
+        # A fresh daemon reports status=unconfigured with CLI exit 3. That
+        # alone does not distinguish it from an unreachable socket.
+        tries=10
+        while :; do
+            status=$(timeout 3 /usr/bin/miocube --socket /run/miocube/localapi.sock --json status 2>/dev/null) || :
+            case "$status" in *'"host_mode":"unix_daemon"'*) break ;; esac
+            tries=$((tries - 1))
+            if [ "$tries" -eq 0 ]; then
+                echo "MioCube: service active but LocalAPI did not report Unix daemon status" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+    fi
+fi

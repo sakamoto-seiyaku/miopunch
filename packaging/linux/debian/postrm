@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    purge)
+        # Purge package registration only. Identity, delegation, account and
+        # lease are retained until a separate administrator decommission.
+        if command -v deb-systemd-helper >/dev/null; then
+            deb-systemd-helper purge miocube.service >/dev/null || :
+            deb-systemd-helper unmask miocube.service >/dev/null || :
+        fi ;;
+    remove|disappear)
+        if [ -d /run/systemd/system ]; then systemctl daemon-reload || :; fi ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade) exit 0 ;;
+    *) echo "Unexpected postrm action: $1" >&2; exit 1 ;;
+esac
+if command -v update-desktop-database >/dev/null; then update-desktop-database -q || :; fi
+if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t /usr/share/icons/hicolor || :; fi

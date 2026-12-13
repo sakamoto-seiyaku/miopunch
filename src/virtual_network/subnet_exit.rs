@@ -1,5 +1,5 @@
-//! Provider-side LAN authority. A probe can select a persistent physical pin,
-//! but only an approved offer can acquire a lease. Neither needs a TUN handle.
+//! Only approved offers with a current physical pin can acquire a lease.
+//! Android additionally requires a live VPN lease for per-socket protection.
 
 use std::{
     cmp::Reverse,
@@ -12,7 +12,7 @@ use super::{
     BindingChange, ClientError, Hash, HostOffers, Ipv4Cidr, LanTarget, VerifyingKey,
     VirtualNetworkError, VirtualNetworkPool, VnBinding, VnPolicySnapshot,
     lan_forward::{FlowClock, LanForwarder, LanInterfaceBinding, LanReplyPacket, SnatFlowMeta},
-    tun::PhysicalSubnetInfo,
+    tun::ExitCandidate,
 };
 use tokio::sync::mpsc;
 
@@ -28,8 +28,10 @@ pub(super) struct ApprovedExit {
 
 #[derive(Debug, Default)]
 pub(super) struct ExitInventory {
-    interfaces: Vec<PhysicalSubnetInfo>,
+    interfaces: Vec<ExitCandidate>,
     local_ips: BTreeSet<IpAddr>,
+    #[cfg(target_os = "android")]
+    unavailable: Vec<(LanInterfaceBinding, String)>,
 }
 
 pub(super) struct CheckedExits {
@@ -44,12 +46,12 @@ pub(super) enum SubnetExitProvider {
     Linux,
     #[cfg(windows)]
     Windows,
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     Android,
     #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
     Unsupported,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
-    InMemory(std::sync::Arc<std::sync::Mutex<Vec<PhysicalSubnetInfo>>>),
+    InMemory(std::sync::Arc<std::sync::Mutex<Vec<ExitCandidate>>>),
 }
 
 impl SubnetExitProvider {
@@ -66,14 +68,15 @@ impl SubnetExitProvider {
 
     fn supported(&self) -> Result<(), ExitError> {
         match self {
-            #[cfg(any(target_os = "android", test))]
-            Self::Android => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Android clients cannot advertise subnet routes",
-            )),
             #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
             Self::Unsupported => Err(io::ErrorKind::Unsupported.into()),
-            #[cfg(any(target_os = "linux", windows, test, feature = "miocube-test-hooks"))]
+            #[cfg(any(
+                target_os = "linux",
+                windows,
+                target_os = "android",
+                test,
+                feature = "miocube-test-hooks"
+            ))]
             _ => Ok(()),
         }
     }
@@ -86,19 +89,33 @@ impl SubnetExitProvider {
         if let Self::InMemory(interfaces) = self {
             let interfaces = interfaces.lock().unwrap().clone();
             return Ok(ExitInventory {
-                local_ips: interfaces.iter().map(|p| IpAddr::V4(p.local_ip)).collect(),
+                local_ips: interfaces
+                    .iter()
+                    .map(|p| IpAddr::V4(p.physical.local_ip))
+                    .collect(),
                 interfaces,
+                #[cfg(target_os = "android")]
+                unavailable: Vec::new(),
             });
         }
         #[cfg(any(target_os = "linux", windows))]
         {
             let (interfaces, local_ips) = super::tun::exit_interfaces()?;
             Ok(ExitInventory {
-                interfaces,
+                interfaces: interfaces.into_iter().map(Into::into).collect(),
                 local_ips,
             })
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "android")]
+        {
+            let snapshot = super::tun::android::inventory()?;
+            Ok(ExitInventory {
+                interfaces: snapshot.physical_subnets,
+                local_ips: snapshot.local_ips.into_iter().collect(),
+                unavailable: Vec::new(),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -108,9 +125,9 @@ impl SubnetExitProvider {
         if let Self::InMemory(_) = self {
             return Ok(());
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "android"))]
         return super::lan_forward::probe_binding(pin);
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
         {
             let _ = pin;
             Err(io::ErrorKind::Unsupported.into())
@@ -123,6 +140,14 @@ impl SubnetExitProvider {
         existing: Option<&LanInterfaceBinding>,
     ) -> Result<LanInterfaceBinding, ClientError> {
         let inventory = self.probe_advertisable_exits()?;
+        #[cfg(target_os = "android")]
+        if inventory.interfaces.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "没有可用的直连 Wi-Fi 私网",
+            )
+            .into());
+        }
         let pin = match existing {
             Some(pin) if inventory.covers(prefix, pin) => pin.clone(),
             Some(_) => {
@@ -131,8 +156,11 @@ impl SubnetExitProvider {
                 )
                 .into());
             }
-            None => LanInterfaceBinding::for_advertised_subnet(prefix, inventory.interfaces)?,
+            None => LanInterfaceBinding::for_advertised_subnet(prefix, &inventory.interfaces)?,
         };
+        if !inventory.permits_prefix(prefix) {
+            return Err(VirtualNetworkError::NotPhysicalLan.into());
+        }
         self.check_binding(&pin)?;
         Ok(pin)
     }
@@ -147,6 +175,20 @@ impl SubnetExitProvider {
         let inventory = self.probe_advertisable_exits()?;
         let mut usable = BTreeMap::new();
         let mut retry = false;
+        // The UI needs capability even before the first offer. Probe once per
+        // physical binding, not once per approved route on that binding.
+        #[cfg(target_os = "android")]
+        let inventory = {
+            let mut inventory = inventory;
+            for entry in &inventory.interfaces {
+                let pin = LanInterfaceBinding::from(entry);
+                if let Err(error) = self.check_binding(&pin) {
+                    retry |= error.kind() != io::ErrorKind::NotConnected;
+                    inventory.unavailable.push((pin, error.to_string()));
+                }
+            }
+            inventory
+        };
         for (&id, approval) in offers {
             let Some(pin) = pins.get(&id.to_hex()) else {
                 continue;
@@ -154,15 +196,21 @@ impl SubnetExitProvider {
             if !inventory.covers(approval.prefix, pin) {
                 continue;
             }
-            match self.check_binding(pin) {
-                Ok(()) => {
-                    usable.insert(id, (approval.clone(), pin.clone()));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, offer = %id, "pinned LAN exit unavailable");
-                    retry = true;
-                }
+            #[cfg(target_os = "android")]
+            if inventory
+                .unavailable
+                .iter()
+                .any(|(failed, _)| failed == pin)
+            {
+                continue;
             }
+            #[cfg(not(target_os = "android"))]
+            if let Err(error) = self.check_binding(pin) {
+                tracing::warn!(%error, offer = %id, "pinned LAN exit unavailable");
+                retry = true;
+                continue;
+            }
+            usable.insert(id, (approval.clone(), pin.clone()));
         }
         Ok(CheckedExits {
             inventory,
@@ -222,6 +270,8 @@ impl ExitDelta {
 
 pub(super) struct SubnetExit {
     provider: SubnetExitProvider,
+    #[cfg(target_os = "android")]
+    pub(super) failure: Option<String>,
     inventory: ExitInventory,
     leases: BTreeMap<Hash, ExitLease>,
     next_generation: u64,
@@ -233,6 +283,8 @@ impl SubnetExit {
     pub(super) fn new(pool: VirtualNetworkPool, replies: mpsc::Sender<LanReplyPacket>) -> Self {
         Self {
             provider: SubnetExitProvider::platform(),
+            #[cfg(target_os = "android")]
+            failure: None,
             inventory: ExitInventory::default(),
             leases: BTreeMap::new(),
             next_generation: 0,
@@ -248,7 +300,7 @@ impl SubnetExit {
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(super) fn use_memory(
         &mut self,
-        interfaces: std::sync::Arc<std::sync::Mutex<Vec<PhysicalSubnetInfo>>>,
+        interfaces: std::sync::Arc<std::sync::Mutex<Vec<ExitCandidate>>>,
         loopback: bool,
     ) {
         if cfg!(target_os = "android") {
@@ -286,7 +338,7 @@ impl SubnetExit {
     ) -> ExitDelta {
         self.lan.update_pool(pool);
         let mut delta = ExitDelta::default();
-        let checked = match result {
+        let mut checked = match result {
             Ok(checked) => checked,
             Err(error) => {
                 delta.retired.extend(self.leases.keys().copied());
@@ -298,6 +350,9 @@ impl SubnetExit {
                 return delta;
             }
         };
+        checked
+            .usable
+            .retain(|_, (_, pin)| pin.android.is_none() || !pin.subnet.overlaps(&pool.ipv4));
         delta.retry = checked.retry;
         if !self.leases.is_empty() {
             delta.new_local_ips = checked
@@ -399,16 +454,58 @@ impl SubnetExit {
         !self.leases.is_empty()
     }
 
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn retire_matching(
+        &mut self,
+        matches: impl Fn(&LanInterfaceBinding) -> bool,
+    ) -> ExitDelta {
+        let mut delta = ExitDelta::default();
+        for (&id, lease) in &self.leases {
+            if matches(&lease.pin) {
+                delta.retired.insert(id);
+            }
+        }
+        for &id in &delta.retired {
+            self.retire_offer(id);
+        }
+        delta
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn binding_failed(
+        &mut self,
+        pin: &LanInterfaceBinding,
+        meta: &SnatFlowMeta,
+    ) -> ExitDelta {
+        if !self.leases.get(&meta.offer_id).is_some_and(|lease| {
+            &lease.pin == pin && lease.sessions.get(&meta.peer) == Some(&meta.session_generation)
+        }) {
+            return ExitDelta::default();
+        }
+        self.retire_matching(|binding| binding == pin)
+    }
+
     pub(super) fn ready(&self, id: Hash) -> bool {
+        #[cfg(target_os = "android")]
+        return self
+            .leases
+            .get(&id)
+            .is_some_and(|lease| super::tun::android::current_binding(&lease.pin, None));
+        #[cfg(not(target_os = "android"))]
         self.leases.contains_key(&id)
     }
 
     pub(super) fn permits_target(&self, id: Hash, target: LanTarget) -> bool {
-        self.leases.get(&id).is_some_and(|lease| {
-            lease.approval.prefix.contains_unicast_host(target.0)
-                && lease.pin.local_ip != target.0
-                && !self.inventory.local_ips.contains(&IpAddr::V4(target.0))
-        })
+        let Some(lease) = self.leases.get(&id) else {
+            return false;
+        };
+        #[cfg(target_os = "android")]
+        if !super::tun::android::current_binding(&lease.pin, Some(target.0)) {
+            return false;
+        }
+        lease.approval.prefix.contains_unicast_host(target.0)
+            && lease.pin.local_ip != target.0
+            && !self.inventory.local_ips.contains(&IpAddr::V4(target.0))
     }
 
     pub(super) fn forward(
@@ -453,8 +550,66 @@ impl SubnetExit {
             && self.permits_target(meta.offer_id, (meta.dst_ipv4, meta.proto, meta.dst_port))
     }
 
-    pub(super) fn interfaces(&self) -> &[PhysicalSubnetInfo] {
-        &self.inventory.interfaces
+    #[cfg(target_os = "android")]
+    pub(super) fn failure(&self) -> Option<String> {
+        self.inventory
+            .unavailable
+            .first()
+            .map(|(_, reason)| reason.clone())
+            .or_else(|| self.failure.clone())
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn confirmation(
+        &self,
+        prefix: Ipv4Cidr,
+        pool: VirtualNetworkPool,
+    ) -> Result<LanInterfaceBinding, ClientError> {
+        let pin = LanInterfaceBinding::for_advertised_subnet(prefix, &self.inventory.interfaces)?;
+        if pin.subnet.overlaps(&pool.ipv4) || !self.inventory.permits_prefix(prefix) {
+            return Err(VirtualNetworkError::NotPhysicalLan.into());
+        }
+        if !super::tun::android::current_binding(&pin, None) {
+            return Err(
+                VirtualNetworkError::Conflict("Wi-Fi 或 VPN 已变更，请刷新后重新确认").into(),
+            );
+        }
+        Ok(pin)
+    }
+
+    pub(super) fn advertisable_prefixes(&self, pool: VirtualNetworkPool) -> BTreeSet<String> {
+        self.inventory
+            .interfaces
+            .iter()
+            .filter_map(|entry| {
+                let prefix = entry.physical.cidr;
+                #[cfg(target_os = "android")]
+                if self
+                    .inventory
+                    .unavailable
+                    .iter()
+                    .any(|(pin, _)| pin.matches(entry))
+                    || !super::tun::android::current_binding(
+                        &LanInterfaceBinding::from(entry),
+                        None,
+                    )
+                {
+                    return None;
+                }
+                if entry.android.is_some()
+                    && (prefix.overlaps(&pool.ipv4)
+                        || !self.inventory.permits_prefix(prefix)
+                        || LanInterfaceBinding::for_advertised_subnet(
+                            prefix,
+                            &self.inventory.interfaces,
+                        )
+                        .is_err())
+                {
+                    return None;
+                }
+                Some(prefix.to_string())
+            })
+            .collect()
     }
 
     pub(super) fn clock(&self) -> &FlowClock {
@@ -467,21 +622,38 @@ impl SubnetExit {
 }
 
 impl ExitInventory {
+    // A LAN normally contains its source IP. A host-only offer for that
+    // address, however, can never have a valid target.
+    fn permits_prefix(&self, prefix: Ipv4Cidr) -> bool {
+        prefix.prefix_len() != 32 || !self.local_ips.contains(&IpAddr::V4(prefix.addr()))
+    }
+
     fn covers(&self, prefix: Ipv4Cidr, pin: &LanInterfaceBinding) -> bool {
         pin.interface_index != 0
             && prefix.is_subnet_of(&pin.subnet)
             && self.local_ips.contains(&IpAddr::V4(pin.local_ip))
+            && self.permits_prefix(prefix)
             && self.interfaces.iter().any(|entry| pin.matches(entry))
+            && (pin.android.is_none()
+                || LanInterfaceBinding::for_advertised_subnet(prefix, &self.interfaces)
+                    .is_ok_and(|selected| selected == *pin))
     }
 }
 
 impl LanInterfaceBinding {
     fn for_advertised_subnet(
         prefix: Ipv4Cidr,
-        mut physical: Vec<PhysicalSubnetInfo>,
+        physical: &[ExitCandidate],
     ) -> Result<Self, ClientError> {
-        physical.retain(|entry| entry.interface_index != 0 && prefix.is_subnet_of(&entry.cidr));
-        physical.sort_by_key(|entry| {
+        let mut physical: Vec<_> = physical
+            .iter()
+            .filter(|candidate| {
+                let entry = &candidate.physical;
+                entry.interface_index != 0 && prefix.is_subnet_of(&entry.cidr)
+            })
+            .collect();
+        physical.sort_by_key(|candidate| {
+            let entry = &candidate.physical;
             (
                 Reverse(entry.on_link),
                 Reverse(entry.cidr.prefix_len()),
@@ -490,39 +662,54 @@ impl LanInterfaceBinding {
             )
         });
         let mut physical = physical.into_iter();
-        let entry = physical.next().ok_or(VirtualNetworkError::NotPhysicalLan)?;
+        let best = physical.next().ok_or(VirtualNetworkError::NotPhysicalLan)?;
+        let entry = &best.physical;
 
         if physical
             .take_while(|other| {
-                other.cidr == entry.cidr
-                    && other.on_link == entry.on_link
-                    && other.metric == entry.metric
+                other.physical.cidr == entry.cidr
+                    && other.physical.on_link == entry.on_link
+                    && other.physical.metric == entry.metric
             })
-            .any(|other| other.interface_index != entry.interface_index)
+            .any(|other| {
+                other.physical.interface_index != entry.interface_index
+                    || other.android != best.android
+            })
         {
             return Err(VirtualNetworkError::Conflict(
                 "multiple physical interfaces cover the advertised subnet",
             )
             .into());
         }
-        Ok(Self {
-            local_ip: entry.local_ip,
-            interface_name: entry.interface_name,
-            interface_index: entry.interface_index,
-            subnet: entry.cidr,
-        })
+        Ok(Self::from(best))
     }
 
-    fn matches(&self, entry: &PhysicalSubnetInfo) -> bool {
-        self.local_ip == entry.local_ip
+    pub(super) fn matches(&self, candidate: &ExitCandidate) -> bool {
+        let entry = &candidate.physical;
+        self.android == candidate.android
+            && self.local_ip == entry.local_ip
             && self.interface_name == entry.interface_name
             && self.interface_index == entry.interface_index
             && self.subnet == entry.cidr
     }
 }
 
+impl From<&ExitCandidate> for LanInterfaceBinding {
+    fn from(candidate: &ExitCandidate) -> Self {
+        let entry = &candidate.physical;
+        Self {
+            local_ip: entry.local_ip,
+            android: candidate.android,
+            interface_name: entry.interface_name.clone(),
+            interface_index: entry.interface_index,
+            subnet: entry.cidr,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::tun::{AndroidExitBinding, PhysicalSubnetInfo};
     use super::*;
     use std::net::Ipv4Addr;
 
@@ -553,26 +740,18 @@ mod tests {
     }
 
     #[test]
-    fn android_rejects_both_provider_operations_even_with_a_persisted_pin() {
-        let (tx, _) = mpsc::channel(1);
-        let mut exit = SubnetExit::new(pool(), tx);
-        exit.provider = SubnetExitProvider::Android;
-        let pin = LanInterfaceBinding::for_advertised_subnet(lan().cidr, vec![lan()]).unwrap();
-        let error = exit
-            .provider
-            .publication_pin(lan().cidr, Some(&pin))
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::Unsupported
+    fn ambiguous_wifi_handles_on_the_same_interface_are_not_a_site() {
+        let candidate = |network_handle| ExitCandidate {
+            physical: lan(),
+            android: Some(AndroidExitBinding {
+                network_handle,
+                network_generation: 1,
+            }),
+        };
+        assert!(
+            LanInterfaceBinding::for_advertised_subnet(lan().cidr, &[candidate(1), candidate(2)])
+                .is_err()
         );
-        assert!(matches!(
-            exit.provider.probe(
-                &HostOffers::from([(Hash::digest(b"office"), approved())]),
-                &BTreeMap::from([(Hash::digest(b"office").to_hex(), pin)]),
-            ),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported
-        ));
     }
 
     #[cfg(not(target_os = "android"))]
@@ -587,7 +766,7 @@ mod tests {
 
         let (tx, mut replies) = mpsc::channel(4);
         let mut exit = SubnetExit::new(pool(), tx);
-        let interfaces = Arc::new(std::sync::Mutex::new(vec![lan()]));
+        let interfaces = Arc::new(std::sync::Mutex::new(vec![lan().into()]));
         exit.use_memory(interfaces.clone(), true);
         let id = Hash::digest(b"office");
         let pin = exit.provider.publication_pin(lan().cidr, None).unwrap();
@@ -632,12 +811,12 @@ mod tests {
         };
         let old = round_trip(&mut exit, &mut replies).await;
         assert!(exit.accepts_reply(&old));
-        interfaces.lock().unwrap()[0].interface_name = "renamed".into();
+        interfaces.lock().unwrap()[0].physical.interface_name = "renamed".into();
         reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
         assert!(!exit.accepts_reply(&old));
 
-        *interfaces.lock().unwrap() = vec![lan()];
+        *interfaces.lock().unwrap() = vec![lan().into()];
         reconcile(&mut exit, &offers);
         let live = round_trip(&mut exit, &mut replies).await;
         exit.revoke(RevocationScope::Offer(id, old_generation));
@@ -645,6 +824,17 @@ mod tests {
         assert!(!exit.accepts_reply(&old));
         let current = round_trip(&mut exit, &mut replies).await;
         assert!(exit.accepts_reply(&current));
+        let pin = &pins[&id.to_hex()];
+        assert!(!exit.binding_failed(pin, &old).requires_revocation());
+        assert!(exit.ready(id));
+        assert!(exit.binding_failed(pin, &current).requires_revocation());
+        assert!(!exit.ready(id));
+        assert_eq!(exit.active_flow_count(), 0);
+        assert!(!exit.accepts_reply(&current));
+        reconcile(&mut exit, &offers);
+        let restored = round_trip(&mut exit, &mut replies).await;
+        assert!(exit.accepts_reply(&restored));
+        assert!(!exit.accepts_reply(&current));
         interfaces.lock().unwrap().clear();
         // Publication must not reuse the previous reconciliation snapshot.
         let error = exit.provider.publication_pin(lan().cidr, None).unwrap_err();
@@ -662,6 +852,7 @@ mod tests {
         reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
         assert!(!exit.accepts_reply(&live));
+        assert!(!exit.accepts_reply(&restored));
     }
 
     #[test]
@@ -684,9 +875,12 @@ mod tests {
             local_ip: Ipv4Addr::new(192, 168, 63, 23),
         };
 
-        let binding =
-            LanInterfaceBinding::for_advertised_subnet(cidr, vec![gateway, wifi.clone()]).unwrap();
-        assert!(binding.matches(&wifi));
+        let binding = LanInterfaceBinding::for_advertised_subnet(
+            cidr,
+            &[gateway.into(), wifi.clone().into()],
+        )
+        .unwrap();
+        assert!(binding.matches(&wifi.into()));
     }
 
     #[test]
@@ -710,7 +904,8 @@ mod tests {
         };
 
         let error =
-            LanInterfaceBinding::for_advertised_subnet(cidr, vec![ethernet, wifi]).unwrap_err();
+            LanInterfaceBinding::for_advertised_subnet(cidr, &[ethernet.into(), wifi.into()])
+                .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<VirtualNetworkError>(),
             Some(VirtualNetworkError::Conflict(

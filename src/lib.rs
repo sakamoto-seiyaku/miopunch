@@ -52,6 +52,28 @@ pub mod client_commands;
 pub mod client_host;
 #[cfg(target_os = "windows")]
 mod clipboard_file_reader;
+#[cfg(target_os = "linux")]
+pub mod linux_clipboard;
+#[cfg(target_os = "linux")]
+pub mod linux_desktop_input;
+#[cfg(target_os = "linux")]
+pub mod linux_desktop_session;
+#[cfg(target_os = "linux")]
+pub mod linux_desktop_stream;
+
+/// The desktop worker opens profile/node. Do not initialize a second identity
+/// there when the daemon would open a legacy flat profile instead.
+#[cfg(target_os = "linux")]
+pub fn check_linux_desktop_profile(profile: &std::path::Path) -> std::io::Result<()> {
+    let identity = local_api::resolve_node_directory(profile)?;
+    if identity.path() == profile {
+        return Err(std::io::Error::other(
+            "此目录直接存有节点身份，请使用 miocube daemon 启动后再连接",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_api;
 #[cfg(not(target_arch = "wasm32"))]

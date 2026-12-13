@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod android_bridge;
+#[cfg(target_os = "android")]
+pub mod android_stream_host;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod android_stream_viewer;
 mod clipboard;
@@ -32,6 +34,8 @@ mod ui_kit;
 mod ui_preferences;
 #[cfg(test)]
 mod ui_refresh_tests;
+#[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+mod web_host;
 #[cfg(all(windows, feature = "host-runtime"))]
 pub mod windows_share;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
@@ -43,9 +47,11 @@ use node::{Action, Snapshot, Stage, Worker, worker};
 use nsh_base::button;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 use nsh_base::theme;
+#[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+use nsh_core::element::next_url_scheme_open;
 use nsh_core::{
     Color,
-    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, when},
+    element::{self, AnyElement, ImageSrc, dynamic, when},
     prelude::*,
 };
 use onboarding_v3::QrCallbacks;
@@ -162,6 +168,14 @@ enum Route {
     Links,
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+const NAVIGATION: [(&str, UiIcon, Route); 3] = [
+    ("设备", UiIcon::Devices, Route::Devices),
+    ("网络", UiIcon::Network, Route::Network),
+    ("设置", UiIcon::Settings, Route::Settings),
+];
+
+#[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
 const NAVIGATION: [(&str, UiIcon, Route); 4] = [
     ("设备", UiIcon::Devices, Route::Devices),
     ("跨屏", UiIcon::CrossScreen, Route::Cross),
@@ -497,6 +511,7 @@ impl Ui {
         self.confirm_entry.get() || self.state.with(onboarding_v3::needs_onboarding)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn screen_region(self) -> AnyElement {
         let gallery = computed(move || self.shows_onboarding());
         when(gallery, move || {
@@ -596,6 +611,10 @@ impl Ui {
         );
         let status = computed(move || {
             self.state.with(|s| {
+                #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+                if s.web["offline"] == true {
+                    return ("离线", p.red);
+                }
                 if s.network_paused {
                     ("暂停", p.amber)
                 } else if devices_v3::host_ready(s) {
@@ -644,7 +663,11 @@ impl Ui {
             )
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(
+        target_os = "android",
+        test,
+        all(target_arch = "wasm32", feature = "web-host")
+    ))]
     fn compact_navigation(self, p: UiPalette) -> View {
         NAVIGATION.into_iter().fold(
             view()
@@ -681,9 +704,17 @@ impl Ui {
         #[cfg(target_os = "android")]
         let compact =
             computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        let compact = computed(move || self.devices_home.width.get() < 600.0);
+        #[cfg(any(
+            target_os = "android",
+            all(target_arch = "wasm32", feature = "web-host")
+        ))]
         let rail = when(move || !compact.get(), move || self.render_rail(p));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(
+            target_os = "android",
+            all(target_arch = "wasm32", feature = "web-host")
+        )))]
         let rail = self.render_rail(p);
         let body = view().flex_row().flex_1().min_h(px(0.0)).child(rail).child(
             view()
@@ -708,11 +739,17 @@ impl Ui {
             .min_h(px(0.0))
             .child(body)
             .child({
-                #[cfg(target_os = "android")]
+                #[cfg(any(
+                    target_os = "android",
+                    all(target_arch = "wasm32", feature = "web-host")
+                ))]
                 {
                     Some(when(compact, move || self.compact_navigation(p)).into_element())
                 }
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(
+                    target_os = "android",
+                    all(target_arch = "wasm32", feature = "web-host")
+                )))]
                 {
                     None::<AnyElement>
                 }
@@ -725,6 +762,7 @@ impl Ui {
             .into_element()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
         match route {
             Route::Devices => {
@@ -954,13 +992,13 @@ impl Ui {
                 set_close_to_tray: Some(Rc::new(move |enabled| self.set_close_to_tray(enabled))),
                 #[cfg(not(windows))]
                 set_close_to_tray: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
                 close_interface: Some(Rc::new(move || self.close_interface())),
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
                 close_interface: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
                 quit: Some(Rc::new(move || self.quit())),
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
                 quit: None,
                 open_logs: Rc::new(move || diagnostics::open_log(self)),
                 open_diagnostics: Rc::new(move || self.navigate(Route::Diagnostics)),
@@ -1012,6 +1050,16 @@ impl Ui {
         if self.save_preference(|prefs| prefs.close_to_tray = enabled) {
             self.close_to_tray.set(enabled);
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+    fn close_interface(self) {
+        element::desktop::main_window().minimize();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+    fn quit(self) {
+        node::linux::request_exit();
     }
 
     #[cfg(windows)]
@@ -1159,13 +1207,15 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
         ui.message.set(error);
     }
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     ui.load_preferences(
         ui_preferences::UiPreferencesStore::for_current_user(),
         std::env::var("MIOCUBE_DEBUG_UI").as_deref() == Ok("1"),
     );
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    keep_window_background(ui);
     #[cfg(windows)]
     {
-        keep_window_background(ui);
         let tray_state = computed(move || {
             ui.state.with(|state| {
                 (
@@ -1181,6 +1231,11 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         });
     }
     element::set_interval(Duration::from_millis(300), move || {
+        #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+        if node::linux::exit_ready() {
+            element::desktop::quit();
+            return;
+        }
         let next = ui
             .worker
             .state
@@ -1193,6 +1248,7 @@ pub fn App(_props: AppProps) -> impl IntoElement {
             ui.load_link(&scanned);
         }
     });
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     spawn(async move {
         loop {
             let url = next_url_scheme_open().await;
@@ -1285,7 +1341,7 @@ pub fn tray_menu_labels(background_controls: bool, paused: bool) -> Vec<&'static
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
 fn keep_window_background(ui: Ui) {
     use element::desktop::main_window;
     use nsh_core::desktop::WindowAttributes;
@@ -1295,6 +1351,8 @@ fn keep_window_background(ui: Ui) {
     attributes.close_on_press = Some(false);
     window.set(attributes);
     window.on_close_press(move |_| ui.close_interface());
+    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+    element::desktop::on_quit_request(node::linux::request_exit);
 }
 
 #[cfg(windows)]
@@ -1387,6 +1445,53 @@ fn default_data_dir() -> Option<PathBuf> {
     #[cfg(not(target_os = "android"))]
     element::data_dir()
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join(APP_ID)))
+}
+
+// The Linux distribution compiles this root as a bin as well as an rlib.
+#[cfg(target_os = "linux")]
+pub fn main() -> std::process::ExitCode {
+    linux_main()
+}
+
+#[cfg(all(target_os = "linux", not(feature = "linux-gui")))]
+pub fn linux_main() -> std::process::ExitCode {
+    eprintln!(
+        "MioCube 桌面客户端需要 GTK >= 4.14，请安装开发包并使用 --features linux-gui 重新构建。"
+    );
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-gui"))]
+pub fn linux_main() -> std::process::ExitCode {
+    use nsh_platform_linux::{AppOptions, AppSource, gtk4, run_app, set_ui_sets};
+    use std::process::ExitCode;
+
+    let launch = match node::linux::LaunchOptions::parse(std::env::args_os().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if gtk4::init().is_err() {
+        eprintln!("MioCube 无法连接图形会话；无显示服务时请使用 miocube daemon 或 CLI。");
+        return ExitCode::FAILURE;
+    }
+    let options = AppOptions {
+        app_id: APP_ID.into(),
+        title: "MioCube".into(),
+        size: (1240, 780),
+        single_instance: true,
+        data_dir: Some(launch.base.clone()),
+        schemes: vec!["miocube-onboarding".into(), "miocube".into()],
+        ..Default::default()
+    };
+    if node::linux::OPTIONS.set(launch).is_err() {
+        eprintln!("MioCube 桌面客户端已经启动。");
+        return ExitCode::FAILURE;
+    }
+    set_ui_sets(vec![nsh_base::registry()]);
+    run_app(AppSource::Rust(root()), options).into()
 }
 
 pub fn root() -> element::Root {
