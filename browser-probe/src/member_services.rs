@@ -563,11 +563,19 @@ impl ServiceDialer {
         subscription: Subscription,
         budget: Arc<ChannelContext>,
     ) -> Result<(), JsValue> {
-        let Subscription { link, outgoing } = subscription;
-        self.gate.track_service(ServiceScope::Notifications {
-            scope: link.scope,
-            cancel: link.cancel.clone(),
-        })?;
+        let Subscription {
+            link,
+            outgoing,
+            watch,
+        } = subscription;
+        // Register once per opt-in. Unlike the child route token this also
+        // observes revocation between a terminal stream and its next dial.
+        if let Some(cancel) = watch {
+            self.gate.track_service(ServiceScope::Notifications {
+                scope: link.scope,
+                cancel,
+            })?;
+        }
         let dialer = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let channel = Arc::new(BusinessChannel::new(budget, ChannelClass::Notifications));

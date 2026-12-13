@@ -32,13 +32,54 @@ private fun privacy() {
     check(maskedPreview(null, "hidden", false, "hidden"))
     check(maskedPreview("验", "证码", false, null))
     check(maskedPreview("O", "Ｔ\u200fＰ", false, null))
-    check(maskedPreview(null, "x".repeat(513) + " １.２.３.４", false, null))
+    check(maskedPreview(null, "x".repeat(513) + " １２３４", false, null))
     check(maskedPreview(null, "x".repeat(8193), false, null))
     check(sensitiveText("支付"))
     check(sensitiveText("Security alert"))
     check(cleanNotificationText("a\u202Eb\n\u200Ec", 3) == "abc")
     check(cleanNotificationText("通知😀x", 9) == "通知")
     check(cleanNotificationText("通知😀x", 10) == "通知😀")
+}
+
+private fun notificationPreviews() {
+    val handles = NotificationHandles<String>(3, 5)
+    for ((title, body) in listOf(
+        "MioCube E2E标题" to "来自Pixel6a的真实正文Alpha123",
+        "MioCube E2E标题" to "来自Pixel6a的真实正文Alpha12",
+        "Pixel 6a 系统更新" to "下午3点15分开会，2楼会议室",
+        "日程" to "2026-12-13 12:30",
+        "会议" to "2026年12月13日",
+        "型号" to "A1234 5678B 123456789",
+        "编号" to "A123-456 / 123 456B",
+        "版本" to "12-34 / １.２.３.４",
+    )) {
+        check(!maskedPreview(title, body, false, null))
+        val cleanTitle = cleanNotificationText(title, 192)
+        val cleanBody = cleanNotificationText(body, 512)
+        check(cleanTitle == title && cleanBody == body)
+        check(!sensitiveText(cleanTitle + cleanBody))
+    }
+    check(!maskedPreview("12", "34", false, null))
+
+    fun hidden(title: String, body: String, redacted: Boolean = false, systemText: String? = null) {
+        val masked = maskedPreview(title, body, redacted, systemText)
+        val entry = checkNotNull(handles.post("key", 100, 10, true, "reply", masked))
+        check(entry.masked && entry.consumeReply() == null)
+    }
+    for (body in listOf(
+        "您的登录验证码是739104，请勿泄露",
+        "Your login code is 482 910",
+        "Security code: 123-456",
+        "Your 6-digit verification code is 884219",
+        "Use passcode 9912",
+        "739104", "号码：4829。", "12345678", "123-456", "482 910", "1234-5678",
+        "2026-12-13，4829", "one-time", "动态码",
+    )) hidden("Alice", body)
+    hidden("验证码", "482910")
+    hidden("OTP", "请尽快输入")
+    hidden("4829", "Hello")
+    hidden("Alice", "Hello", redacted = true)
+    hidden("Alice", "hidden", systemText = "hidden")
 }
 
 private fun singleUse() {
@@ -92,6 +133,7 @@ private fun lifecycle() {
 fun main() {
     filters()
     privacy()
+    notificationPreviews()
     singleUse()
     lifecycle()
 }

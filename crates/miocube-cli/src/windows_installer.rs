@@ -3,6 +3,14 @@ use std::{
     io::{Error, Result},
     path::PathBuf,
 };
+#[cfg(any(windows, test))]
+use std::{
+    io::{ErrorKind, Read},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::mpsc,
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
 
 use clap::Subcommand;
 use miocube_native::windows_service::config::install_plan::release::*;
@@ -131,6 +139,114 @@ fn apply_steps(
 }
 
 #[cfg(any(windows, test))]
+fn wait_for_child(child: &mut Child, name: &str, deadline: Instant) -> Result<ExitStatus> {
+    fn poll(child: &mut Child, until: Instant) -> Result<Option<ExitStatus>> {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+
+    let error = match poll(child, deadline) {
+        Ok(Some(status)) => return Ok(status),
+        Ok(None) => Error::new(ErrorKind::TimedOut, format!("{name} timed out")),
+        Err(error) => error,
+    };
+    // Termination is asynchronous on Windows. Bound the reap too, even if
+    // termination fails or the process exits between try_wait and kill.
+    let kill = child.kill();
+    let outcome = match poll(child, Instant::now() + Duration::from_secs(2)) {
+        Ok(Some(_)) => return Err(error),
+        Ok(None) => match kill {
+            Ok(()) => "child termination not confirmed".to_owned(),
+            Err(error) => format!("could not terminate child: {error}"),
+        },
+        Err(error) => format!("could not confirm child termination: {error}"),
+    };
+    Err(Error::new(error.kind(), format!("{error}; {outcome}")))
+}
+
+#[cfg(any(windows, test))]
+fn timed_output(command: &mut Command, name: &str, timeout: Duration) -> Result<Output> {
+    // Drain both streams while polling. Never wait indefinitely for EOF:
+    // a descendant can inherit the pipe even after the host has exited.
+    fn drain(mut pipe: impl Read + Send + 'static) -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(result);
+        })?;
+        Ok(rx)
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Ok(out), Ok(err)) => (out, err),
+        (Err(error), _) | (_, Err(error)) => {
+            let _ = wait_for_child(&mut child, name, Instant::now());
+            return Err(error);
+        }
+    };
+    let status = wait_for_child(&mut child, name, deadline)?;
+    let collect = |rx: mpsc::Receiver<Result<Vec<u8>>>| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Error::new(
+                    ErrorKind::TimedOut,
+                    format!("{name} timed out reading child output"),
+                ),
+                mpsc::RecvTimeoutError::Disconnected => Error::other("child output reader failed"),
+            })?
+    };
+    Ok(Output {
+        status,
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
+    })
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ServiceRollback<'a> {
+    RepairManaged,
+    ReuseRegistration { start: &'a str },
+    RecreateRegistration,
+}
+
+#[cfg(any(windows, test))]
+fn service_rollback<'a>(
+    previous: Option<&InstalledRelease>,
+    current: Option<&'a Service>,
+) -> Result<ServiceRollback<'a>> {
+    match (previous, current) {
+        (Some(InstalledRelease::Managed(_)), _) => Ok(ServiceRollback::RepairManaged),
+        (Some(InstalledRelease::PreNsis), Some(service)) => {
+            Ok(ServiceRollback::ReuseRegistration {
+                start: &service.start,
+            })
+        }
+        (Some(InstalledRelease::PreNsis), None) => Ok(ServiceRollback::RecreateRegistration),
+        (None, _) => Err(Error::other(
+            "missing original release for service rollback",
+        )),
+    }
+}
+
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Service {
     command: String,
@@ -216,13 +332,10 @@ mod machine {
     use std::{
         ffi::OsString,
         fs::{self, File},
-        io::{ErrorKind, Write},
+        io::Write,
         os::windows::{ffi::OsStringExt, io::FromRawHandle, process::CommandExt},
         path::Path,
-        process::Command,
         ptr::{null, null_mut},
-        thread::sleep,
-        time::{Duration, Instant},
     };
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND},
@@ -252,6 +365,7 @@ mod machine {
     const OLD: &str = "previous";
     const NEW: &str = "staged";
     const TASK: &str = "MioCube Installer Recovery";
+    const SERVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn ensure(condition: bool, reason: &str) -> Result<()> {
         if condition {
@@ -775,13 +889,17 @@ if ($null -eq $v.arp) {
 
         fn sc(&self, verb: &str, extra: &[&str]) -> Result<()> {
             let system = folder(CSIDL_SYSTEM)?;
-            let output = Command::new(system.join("sc.exe"))
-                .current_dir(system)
-                .args([verb, DEFAULT_SERVICE_NAME])
-                .args(extra)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()?;
-            command_result(&format!("sc {verb}"), output)
+            let name = format!("sc {verb}");
+            let output = timed_output(
+                Command::new(system.join("sc.exe"))
+                    .current_dir(system)
+                    .args([verb, DEFAULT_SERVICE_NAME])
+                    .args(extra)
+                    .creation_flags(CREATE_NO_WINDOW),
+                &name,
+                SERVICE_COMMAND_TIMEOUT,
+            )?;
+            command_result(&name, output)
         }
 
         fn stop(&self) -> Result<()> {
@@ -819,11 +937,15 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         }
 
         fn host(&self, flag: &str) -> Result<()> {
-            let result = Command::new(self.target.join(HOST))
-                .current_dir(&self.target)
-                .args([flag, "--data-dir"])
-                .arg(&self.data)
-                .output()?;
+            let result = timed_output(
+                Command::new(self.target.join(HOST))
+                    .current_dir(&self.target)
+                    .args([flag, "--data-dir"])
+                    .arg(&self.data)
+                    .creation_flags(CREATE_NO_WINDOW),
+                flag,
+                SERVICE_COMMAND_TIMEOUT,
+            )?;
             command_result(flag, result)?;
             if flag == "--uninstall-service" {
                 wait_for_service(true)?;
@@ -831,12 +953,56 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             Ok(())
         }
 
-        fn restore_start(&self, service: &Service) -> Result<()> {
-            if service.running {
-                self.sc("start", &[])?;
+        fn restore_service(
+            &self,
+            previous: Option<&InstalledRelease>,
+            service: &Service,
+        ) -> Result<()> {
+            // Recheck ownership after the directory switch. state() rejects a
+            // foreign command, account or service type before any SCM mutation.
+            let current = self.state()?.service;
+            let current_start = match service_rollback(previous, current.as_ref())? {
+                ServiceRollback::RepairManaged => {
+                    self.host("--repair-service")?;
+                    "auto"
+                }
+                ServiceRollback::ReuseRegistration { start } => start,
+                ServiceRollback::RecreateRegistration => {
+                    // Never execute an arbitrary command from a recovery journal.
+                    let config =
+                        ServiceConfig::new(None, Some(self.data.clone())).map_err(Error::other)?;
+                    let command = config.service_command_line(&self.target.join(HOST));
+                    ensure(
+                        service.command.eq_ignore_ascii_case(&command)
+                            && service.account.eq_ignore_ascii_case("LocalSystem"),
+                        "unexpected pre-NSIS service snapshot",
+                    )?;
+                    self.sc(
+                        "create",
+                        &["binPath=", &service.command, "start=", "demand"],
+                    )?;
+                    "demand"
+                }
+            };
+            self.restore_start(service, current_start)
+        }
+
+        fn restore_start(&self, service: &Service, current_start: &str) -> Result<()> {
+            // A service may have been disabled while it was still running.
+            let start = if service.running && service.start == "disabled" {
+                "demand"
+            } else {
+                &service.start
+            };
+            if start != current_start {
+                self.sc("config", &["start=", start])?;
             }
-            if service.start != "auto" {
-                self.sc("config", &["start=", &service.start])?;
+            if service.running {
+                let result = self.sc("start", &[]);
+                if service.start == "disabled" {
+                    self.sc("config", &["start=", "disabled"])?;
+                }
+                result?;
             }
             Ok(())
         }
@@ -900,12 +1066,17 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
     }
 
     fn online(cli: &Path, expected: Option<Option<&str>>) -> Result<Option<String>> {
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(25);
         loop {
-            let result = Command::new(cli)
-                .args(["status", "--service-name", DEFAULT_SERVICE_NAME, "--json"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure(!remaining.is_zero(), "service status timed out")?;
+            let result = timed_output(
+                Command::new(cli)
+                    .args(["status", "--service-name", DEFAULT_SERVICE_NAME, "--json"])
+                    .creation_flags(CREATE_NO_WINDOW),
+                "service status",
+                remaining,
+            )?;
             if let Ok(value) = serde_json::from_slice::<Value>(&result.stdout)
                 && value["snapshot"]["stage"] != "starting"
             {
@@ -917,11 +1088,9 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                 )?;
                 return Ok(observed.map(str::to_owned));
             }
-            ensure(
-                start.elapsed() < Duration::from_secs(25),
-                "service status timed out",
-            )?;
-            sleep(Duration::from_millis(250));
+            sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -1104,6 +1273,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                             })?;
                             paths.restore_start(
                                 self.after.as_ref().unwrap().service.as_ref().unwrap(),
+                                "auto",
                             )?;
                         }
                     }
@@ -1184,8 +1354,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             }
             self.verify_backup(paths)?;
             if let Some(service) = &self.before.service {
-                paths.host("--repair-service")?;
-                paths.restore_start(service)?;
+                paths.restore_service(self.previous.as_ref(), service)?;
             }
             paths.integrate(self.after.as_ref().unwrap(), &self.before)?;
             paths.verify(&self.before, self.node.as_deref())
@@ -1974,6 +2143,80 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn host_timeout_kills_and_reaps_child() -> Result<()> {
+        const SLEEPER: &str = "MIOCUBE_TEST_INSTALLER_SLEEPER";
+        if std::env::var_os(SLEEPER).is_some() {
+            sleep(Duration::from_secs(60));
+            return Ok(());
+        }
+
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("host_timeout_kills_and_reaps_child")
+            .env(SLEEPER, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        let error = wait_for_child(
+            &mut child,
+            "--repair-service",
+            start + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(error.to_string().contains("--repair-service timed out"));
+        assert!(child.try_wait()?.is_some_and(|status| !status.success()));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    #[test]
+    fn timed_output_keeps_child_diagnostics() -> Result<()> {
+        let output = timed_output(
+            Command::new(std::env::current_exe()?).arg("--list"),
+            "list tests",
+            Duration::from_secs(5),
+        )?;
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("timed_output_keeps_child_diagnostics")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_nsis_rollback_uses_scm_even_if_registration_was_lost() -> Result<()> {
+        let legacy = InstalledRelease::PreNsis;
+        let stopped = Service {
+            command: "MioCube-Onboarding.exe --service".into(),
+            account: "LocalSystem".into(),
+            start: "demand".into(),
+            running: false,
+        };
+        assert_eq!(
+            service_rollback(Some(&legacy), Some(&stopped))?,
+            ServiceRollback::ReuseRegistration { start: "demand" }
+        );
+        assert_eq!(
+            service_rollback(Some(&legacy), None)?,
+            ServiceRollback::RecreateRegistration
+        );
+        let managed = InstalledRelease::Managed(ReleaseManifest {
+            version: "1.0.0".into(),
+            arch: "x64".into(),
+            files: vec![],
+        });
+        assert_eq!(
+            service_rollback(Some(&managed), Some(&stopped))?,
+            ServiceRollback::RepairManaged
+        );
+        assert!(service_rollback(None, Some(&stopped)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn optional_registration_strings_accept_null_missing_or_text_only() {

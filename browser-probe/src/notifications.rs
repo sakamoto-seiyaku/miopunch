@@ -55,23 +55,27 @@ fn popup_tag(origin: NodeId, epoch: NotificationId, item: NotificationId) -> Str
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm::BrowserNotifications;
+pub use runtime::BrowserNotifications;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use wasm::{Link, NodeCounters, Runtime, Subscription};
+pub(crate) use runtime::{Link, NodeCounters, Runtime, Subscription};
 
-#[cfg(target_arch = "wasm32")]
-mod wasm {
+mod runtime {
     use super::*;
+    #[cfg(target_arch = "wasm32")]
     use crate::error;
+    #[cfg(target_arch = "wasm32")]
+    use miocube_core::business_channel::{BusinessChannel, ChannelReader};
     use miocube_core::{
-        business_channel::{BusinessChannel, ChannelFailure, ChannelReader},
+        business_channel::ChannelFailure,
         notifications::{
             MAX_SUBSCRIPTIONS, NotificationEffect as Effect, NotificationInput as Input,
             NotificationSync, Suspension, WireFrame,
         },
         service_policy::{Service, ServiceAccess, now},
     };
+    #[cfg(target_arch = "wasm32")]
     use miocube_types::NetworkId;
+    #[cfg(target_arch = "wasm32")]
     use n0_future::time::{Instant, sleep};
     use p2panda_core::VerifyingKey;
     use std::{
@@ -79,12 +83,17 @@ mod wasm {
         collections::BTreeMap,
         rc::Rc,
         sync::Arc,
-        time::Duration,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
     use wasm_bindgen::prelude::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn error(_: impl std::fmt::Display) -> JsValue {
+        JsValue::NULL
+    }
+
+    #[cfg(target_arch = "wasm32")]
     fn page_secret() -> Result<[u8; 32], JsValue> {
         let crypto = js_sys::Reflect::get(&js_sys::global(), &"crypto".into())?;
         let random = js_sys::Reflect::get(&crypto, &"getRandomValues".into())?
@@ -98,6 +107,25 @@ mod wasm {
 
     fn denied() -> JsValue {
         error("notification subscription unavailable")
+    }
+
+    const FIRST_RETRY_MS: u64 = 1_000;
+    const MAX_RETRY_MS: u64 = 30_000;
+
+    // Policy covers the gaps between routes too. Each route owns only a
+    // child token, so a failed stream cannot revoke the user's opt-in.
+    struct Preference {
+        value: NotificationPreferencesDto,
+        scope: NotificationScope,
+        policy: CancellationToken,
+        retry_at: Option<u64>,
+        delay_ms: u64,
+    }
+
+    impl Drop for Preference {
+        fn drop(&mut self) {
+            self.policy.cancel();
+        }
     }
 
     struct Route {
@@ -119,20 +147,28 @@ mod wasm {
 
     pub(crate) struct Runtime {
         sync: RefCell<NotificationSync>,
+        #[cfg(target_arch = "wasm32")]
         callback: js_sys::Function,
+        #[cfg(not(target_arch = "wasm32"))]
+        commands: RefCell<Vec<NotificationHostCommand>>,
         access: Box<dyn Fn() -> Option<Arc<ServiceAccess>>>,
         start: Box<dyn Fn(Subscription) -> Result<(), JsValue>>,
         counters: Rc<NodeCounters>,
         active: Cell<bool>,
         ticking: Cell<bool>,
         detached: Cell<bool>,
-        preferences: RefCell<BTreeMap<NodeId, NotificationPreferencesDto>>,
+        preferences: RefCell<BTreeMap<NodeId, Preference>>,
         routes: RefCell<BTreeMap<NodeId, Route>>,
+        #[cfg(target_arch = "wasm32")]
         started: Instant,
+        #[cfg(target_arch = "wasm32")]
         wall_start: u64,
+        #[cfg(not(target_arch = "wasm32"))]
+        clock: Cell<u64>,
     }
 
     impl Runtime {
+        #[cfg(target_arch = "wasm32")]
         pub(crate) fn new(
             network: NetworkId,
             local: NodeId,
@@ -157,13 +193,26 @@ mod wasm {
             }))
         }
 
+        // A wall-clock correction must not extend or bypass retry backoff.
+        fn monotonic_ms(&self) -> u64 {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.started.elapsed().as_millis() as u64
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.clock.get()
+            }
+        }
+
         // All callers run on the page executor. No await or external UI
         // listener inside a step. A blocked data sink never blocks revocation.
         fn step(&self, input: Input) {
+            let elapsed = self.monotonic_ms();
             // Some browser monotonic clocks stop during OS sleep. The core
             // clamps regressions and checks expiry before applying any input.
-            let elapsed = (self.started.elapsed().as_millis() as u64)
-                .max((js_sys::Date::now() as u64).saturating_sub(self.wall_start));
+            #[cfg(target_arch = "wasm32")]
+            let elapsed = elapsed.max((js_sys::Date::now() as u64).saturating_sub(self.wall_start));
             let effects = self.sync.borrow_mut().step(elapsed, input);
             let mut failed = Vec::new();
             for effect in effects {
@@ -210,6 +259,16 @@ mod wasm {
                         let mut routes = self.routes.borrow_mut();
                         if routes.get(&scope.peer).is_some_and(|r| r.scope == scope) {
                             routes.remove(&scope.peer).unwrap().cancel.cancel();
+                            if self.active.get()
+                                && let Some(pref) =
+                                    self.preferences.borrow_mut().get_mut(&scope.peer)
+                                && pref.scope == scope
+                                && !pref.policy.is_cancelled()
+                            {
+                                pref.retry_at =
+                                    Some(self.monotonic_ms().saturating_add(pref.delay_ms));
+                                pref.delay_ms = (pref.delay_ms * 2).min(MAX_RETRY_MS);
+                            }
                         }
                     }
                     Effect::ClearScope { scope, epoch } => {
@@ -225,6 +284,13 @@ mod wasm {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        fn emit(&self, command: &NotificationHostCommand) -> bool {
+            self.commands.borrow_mut().push(command.clone());
+            true
+        }
+
+        #[cfg(target_arch = "wasm32")]
         fn emit(&self, command: &NotificationHostCommand) -> bool {
             serde_json::to_string(command).is_ok_and(|json| {
                 let tag = match command {
@@ -245,6 +311,7 @@ mod wasm {
 
         // A null command invalidates capability/count views only.
         fn changed(&self) {
+            #[cfg(target_arch = "wasm32")]
             let _ = self.callback.call1(&JsValue::UNDEFINED, &JsValue::NULL);
         }
 
@@ -268,17 +335,25 @@ mod wasm {
                 return;
             };
             let revoked: Vec<_> = self
-                .routes
+                .preferences
                 .borrow()
                 .values()
-                .filter(|r| {
-                    r.cancel.is_cancelled() || access.notification_access(r.scope, true).is_none()
+                .filter(|p| {
+                    p.policy.is_cancelled()
+                        || access
+                            .notification_access(p.scope, p.value.enabled)
+                            .is_none()
                 })
-                .map(|r| r.scope)
+                .map(|p| p.scope)
                 .collect();
             for scope in revoked {
                 self.preferences.borrow_mut().remove(&scope.peer);
-                self.revoke(scope);
+                if self.routes.borrow().contains_key(&scope.peer) {
+                    self.revoke(scope);
+                } else {
+                    // No ClearScope effect when revocation lands during backoff.
+                    self.changed();
+                }
             }
         }
 
@@ -287,7 +362,10 @@ mod wasm {
             peer: NodeId,
             preferences: NotificationPreferencesDto,
         ) -> Result<(), JsValue> {
-            if !self.active.get() || self.routes.borrow().len() >= MAX_SUBSCRIPTIONS {
+            if !self.active.get()
+                || self.routes.borrow().contains_key(&peer)
+                || self.routes.borrow().len() >= MAX_SUBSCRIPTIONS
+            {
                 return Err(denied());
             }
             let generation = self
@@ -301,7 +379,14 @@ mod wasm {
                 .and_then(|a| a.notification_access(scope, preferences.enabled))
                 .ok_or_else(denied)?;
             self.counters.generation.set(generation);
-            let cancel = CancellationToken::new();
+            let existing = self
+                .preferences
+                .borrow()
+                .get(&peer)
+                .map(|p| p.policy.clone());
+            let watch = existing.is_none();
+            let policy = existing.unwrap_or_default();
+            let cancel = policy.child_token();
             let (sender, outgoing) = mpsc::channel(2);
             self.routes.borrow_mut().insert(
                 peer,
@@ -318,7 +403,7 @@ mod wasm {
             self.step(Input::Open {
                 scope,
                 access,
-                preferences,
+                preferences: preferences.clone(),
             });
             let link = Link {
                 runtime: self.clone(),
@@ -327,40 +412,76 @@ mod wasm {
                 opened: Cell::new(false),
                 writing: Cell::new(false),
             };
-            if !link.permitted() || (self.start)(Subscription { link, outgoing }).is_err() {
+            if !link.permitted()
+                || (self.start)(Subscription {
+                    link,
+                    outgoing,
+                    watch: watch.then(|| policy.clone()),
+                })
+                .is_err()
+            {
                 self.revoke(scope);
                 return Err(denied());
             }
+            self.preferences
+                .borrow_mut()
+                .entry(peer)
+                .and_modify(|p| {
+                    p.scope = scope;
+                    p.retry_at = None;
+                })
+                .or_insert_with(|| Preference {
+                    value: preferences,
+                    scope,
+                    policy,
+                    retry_at: None,
+                    delay_ms: FIRST_RETRY_MS,
+                });
             self.start_clock();
             Ok(())
         }
 
-        // One timer for the entire node, only while subscriptions exist.
+        // Keep the node clock alive through a gap with no remaining route.
         fn start_clock(self: &Rc<Self>) {
             if self.ticking.replace(true) {
                 return;
             }
-            let weak = Rc::downgrade(self);
-            let session = self.counters.session.get();
-            wasm_bindgen_futures::spawn_local(async move {
-                loop {
-                    sleep(Duration::from_millis(50)).await;
-                    let Some(runtime) = weak.upgrade() else { break };
-                    if !runtime.active.get() || runtime.counters.session.get() != session {
-                        break;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let weak = Rc::downgrade(self);
+                let session = self.counters.session.get();
+                wasm_bindgen_futures::spawn_local(async move {
+                    loop {
+                        sleep(std::time::Duration::from_millis(50)).await;
+                        let Some(runtime) = weak.upgrade() else { break };
+                        if !runtime.clock_tick(session) {
+                            break;
+                        }
                     }
-                    if runtime.routes.borrow().is_empty() {
-                        runtime.ticking.set(false);
-                        break;
-                    }
-                    runtime.tick();
-                }
-            });
+                });
+            }
+        }
+
+        fn clock_tick(self: &Rc<Self>, session: u64) -> bool {
+            if !self.active.get() || self.counters.session.get() != session {
+                return false;
+            }
+            self.tick();
+            if !self.active.get() || self.preferences.borrow().is_empty() {
+                self.ticking.set(false);
+                return false;
+            }
+            self.reconcile();
+            true
         }
 
         fn suspend(&self, reason: Suspension) {
             if self.active.replace(false) {
                 self.ticking.set(false);
+                for pref in self.preferences.borrow_mut().values_mut() {
+                    pref.retry_at = None;
+                    pref.delay_ms = FIRST_RETRY_MS;
+                }
                 self.step(Input::Suspend {
                     user_session: NotificationCounter(self.counters.session.get()),
                     reason,
@@ -382,9 +503,31 @@ mod wasm {
                 self.step(Input::Tick);
             }
         }
+
+        fn reconcile(self: &Rc<Self>) {
+            let now = self.monotonic_ms();
+            let due: Vec<_> = self
+                .preferences
+                .borrow()
+                .values()
+                .filter(|p| {
+                    p.scope.user_session.0 == self.counters.session.get()
+                        && p.retry_at.is_some_and(|at| at <= now)
+                })
+                .map(|p| (p.scope.peer, p.value.clone()))
+                .collect();
+            for (peer, prefs) in due {
+                // Transport failures arrive asynchronously via Link::ended.
+                // A synchronous refusal means this scope cannot be opened.
+                if self.open(peer, prefs).is_err() {
+                    self.preferences.borrow_mut().remove(&peer);
+                    self.changed();
+                }
+            }
+        }
     }
 
-    #[wasm_bindgen]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
     pub struct BrowserNotifications(pub(crate) Rc<Runtime>);
 
     impl Drop for BrowserNotifications {
@@ -393,7 +536,7 @@ mod wasm {
         }
     }
 
-    #[wasm_bindgen]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
     impl BrowserNotifications {
         pub fn activate(&self) -> Result<String, JsValue> {
             let runtime = &self.0;
@@ -415,7 +558,13 @@ mod wasm {
             runtime.step(Input::Activate {
                 user_session: NotificationCounter(session),
             });
-            let preferences = runtime.preferences.borrow().clone();
+            // Resume the user's choices, never a previous session's deadline.
+            let preferences: Vec<_> = runtime
+                .preferences
+                .borrow()
+                .values()
+                .map(|p| (p.scope.peer, p.value.clone()))
+                .collect();
             for (peer, prefs) in preferences {
                 if runtime.open(peer, prefs).is_err() {
                     runtime.preferences.borrow_mut().remove(&peer);
@@ -458,20 +607,23 @@ mod wasm {
             let prefs = receive_preferences(json).ok_or_else(denied)?;
             let runtime = &self.0;
             runtime.enforce_access();
-            let old = runtime.routes.borrow().get(&peer).map(|r| r.scope);
-            if let Some(scope) = old {
-                if runtime.preferences.borrow().get(&peer) == Some(&prefs) {
-                    return Ok(());
-                }
-                runtime.revoke(scope);
+            if runtime
+                .preferences
+                .borrow()
+                .get(&peer)
+                .is_some_and(|p| p.value == prefs)
+            {
+                return Ok(());
             }
-            runtime.preferences.borrow_mut().remove(&peer);
+            let old = runtime.preferences.borrow_mut().remove(&peer);
+            if let Some(old) = old {
+                runtime.revoke(old.scope);
+            }
             if prefs.enabled {
                 if runtime.preferences.borrow().len() >= MAX_SUBSCRIPTIONS {
                     return Err(denied());
                 }
-                runtime.open(peer, prefs.clone())?;
-                runtime.preferences.borrow_mut().insert(peer, prefs);
+                runtime.open(peer, prefs)?;
             }
             runtime.changed();
             Ok(())
@@ -516,6 +668,7 @@ mod wasm {
 
     pub(crate) struct Subscription {
         pub(crate) link: Link,
+        pub(crate) watch: Option<CancellationToken>,
         pub(crate) outgoing: mpsc::Receiver<(u64, Vec<u8>)>,
     }
 
@@ -581,6 +734,64 @@ mod wasm {
             Ok(())
         }
 
+        fn receive_frame(&self, frame: WireFrame) -> bool {
+            if !self.permitted() {
+                return false;
+            }
+            // Track only acknowledged carriers for status. A stale tail
+            // ignored by the reducer must not increment the count.
+            let accepted = {
+                let mut routes = self.runtime.routes.borrow_mut();
+                let Some(route) = routes
+                    .get_mut(&self.scope.peer)
+                    .filter(|r| r.scope == self.scope)
+                else {
+                    return false;
+                };
+                match &frame {
+                    WireFrame::Accepted { epoch, .. } if route.epoch.is_none() => {
+                        route.epoch = Some(*epoch);
+                        true
+                    }
+                    WireFrame::LiveSet {
+                        epoch,
+                        nonce,
+                        generation,
+                        ..
+                    } if route.epoch == Some(*epoch)
+                        && route.challenge == Some((*nonce, *generation)) =>
+                    {
+                        route.challenge = None;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            self.runtime.step(Input::PeerFrame {
+                scope: self.scope,
+                frame,
+            });
+            if self.cancel.is_cancelled() {
+                return false;
+            }
+            if accepted {
+                if let Some(route) = self.runtime.routes.borrow_mut().get_mut(&self.scope.peer) {
+                    route.accepted = true;
+                }
+                if let Some(pref) = self
+                    .runtime
+                    .preferences
+                    .borrow_mut()
+                    .get_mut(&self.scope.peer)
+                {
+                    pref.delay_ms = FIRST_RETRY_MS;
+                }
+                self.runtime.changed();
+            }
+            true
+        }
+
+        #[cfg(target_arch = "wasm32")]
         pub(crate) async fn io(
             &self,
             channel: Arc<BusinessChannel>,
@@ -614,49 +825,8 @@ mod wasm {
                     let mut bytes = frame_buffer(prefix)?;
                     read_exact(&mut reader, &mut bytes[4..]).await?;
                     let frame = WireFrame::decode(&bytes)?;
-                    if !self.permitted() {
+                    if !self.receive_frame(frame) {
                         return Ok::<(), ChannelFailure>(());
-                    }
-                    // Track only acknowledged carriers for status. A stale tail
-                    // ignored by the reducer must not increment the count.
-                    let accepted = {
-                        let mut routes = self.runtime.routes.borrow_mut();
-                        let Some(route) = routes.get_mut(&self.scope.peer) else {
-                            return Ok(());
-                        };
-                        match &frame {
-                            WireFrame::Accepted { epoch, .. } if route.epoch.is_none() => {
-                                route.epoch = Some(*epoch);
-                                true
-                            }
-                            WireFrame::LiveSet {
-                                epoch,
-                                nonce,
-                                generation,
-                                ..
-                            } if route.epoch == Some(*epoch)
-                                && route.challenge == Some((*nonce, *generation)) =>
-                            {
-                                route.challenge = None;
-                                true
-                            }
-                            _ => false,
-                        }
-                    };
-                    self.runtime.step(Input::PeerFrame {
-                        scope: self.scope,
-                        frame,
-                    });
-                    if self.cancel.is_cancelled() {
-                        return Ok(());
-                    }
-                    if accepted {
-                        if let Some(route) =
-                            self.runtime.routes.borrow_mut().get_mut(&self.scope.peer)
-                        {
-                            route.accepted = true;
-                        }
-                        self.runtime.changed();
                     }
                 }
             };
@@ -667,6 +837,7 @@ mod wasm {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     async fn read_exact(
         reader: &mut ChannelReader,
         mut dst: &mut [u8],
@@ -679,6 +850,299 @@ mod wasm {
             dst = &mut dst[count..];
         }
         Ok(())
+    }
+
+    // Drive the same clock, subscription owner and frame handler as the page.
+    // Only the browser timer, JS callback and paired stream are replaced.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    mod recovery {
+        use super::*;
+        use miocube_core::{
+            management_action::ManagementAction,
+            management_auth::{ManagementAuth, ManagementRecord},
+            service_policy::{ServiceAction, ServiceLedger, ServiceRule},
+        };
+        use p2panda_core::SigningKey;
+
+        const ENABLED: &str = r#"{"enabled":true,"preview":"always"}"#;
+
+        struct Page {
+            feed: BrowserNotifications,
+            peer: NodeId,
+            starts: mpsc::UnboundedReceiver<Subscription>,
+            access: Rc<RefCell<Arc<ServiceAccess>>>,
+            denied: Arc<ServiceAccess>,
+            stopped: Arc<ServiceAccess>,
+        }
+
+        impl Page {
+            fn new() -> Self {
+                let signer = SigningKey::generate();
+                let provider = signer.verifying_key();
+                let local = SigningKey::generate().verifying_key();
+                let (anchor, create) =
+                    ManagementRecord::create(&SigningKey::generate(), provider).unwrap();
+                let mut auth = ManagementAuth::new(anchor);
+                auth.accept(create.header()).unwrap();
+                let add = ManagementRecord::author(
+                    &auth,
+                    &signer,
+                    ManagementAction::AddMember(local),
+                    None,
+                )
+                .unwrap();
+                auth.accept(add.header()).unwrap();
+
+                let service = Service::Notifications;
+                let mut ledger = ServiceLedger::default();
+                let declare = ServiceAction::Declare {
+                    provider,
+                    service,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                };
+                let record = ledger.author(anchor, &auth, &signer, declare).unwrap();
+                ledger = ledger.merge(anchor, &auth, &[record]).unwrap();
+                let mut rule = ServiceRule::default();
+                rule.set_peer_allowed(local, true);
+                let grant = ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: None,
+                    rule,
+                };
+                let record = ledger.author(anchor, &auth, &signer, grant).unwrap();
+                ledger = ledger.merge(anchor, &auth, &[record]).unwrap();
+                let updated = |change| {
+                    let record = ledger.author(anchor, &auth, &signer, change).unwrap();
+                    Arc::new(ServiceAccess {
+                        local,
+                        auth: auth.clone(),
+                        ledger: ledger.merge(anchor, &auth, &[record]).unwrap(),
+                    })
+                };
+                let denied = updated(ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: ledger.rule(provider, service).revision,
+                    rule: ServiceRule::default(),
+                });
+                let stopped = updated(ServiceAction::Declare {
+                    provider,
+                    service,
+                    previous: Some(ledger.declaration(provider, service).unwrap().revision),
+                    capable: true,
+                    enabled: false,
+                });
+                let access = Rc::new(RefCell::new(Arc::new(ServiceAccess {
+                    local,
+                    auth,
+                    ledger,
+                })));
+                let current = access.clone();
+                let (tx, starts) = mpsc::unbounded_channel();
+                let peer = NodeId::from_bytes(*provider.as_bytes());
+                let local = NodeId::from_bytes(*local.as_bytes());
+                let feed = BrowserNotifications(Rc::new(Runtime {
+                    sync: RefCell::new(NotificationSync::new(anchor.into(), local, [1; 32])),
+                    access: Box::new(move || Some(current.borrow().clone())),
+                    start: Box::new(move |sub| {
+                        assert!(tx.send(sub).is_ok());
+                        Ok(())
+                    }),
+                    commands: RefCell::default(),
+                    clock: Cell::new(0),
+                    counters: Default::default(),
+                    active: Cell::new(false),
+                    ticking: Cell::new(false),
+                    detached: Cell::new(false),
+                    preferences: RefCell::default(),
+                    routes: RefCell::default(),
+                }));
+                assert_eq!(feed.activate().unwrap(), "1");
+                feed.set_preferences(&peer.to_string(), ENABLED).unwrap();
+                Self {
+                    feed,
+                    peer,
+                    starts,
+                    access,
+                    denied,
+                    stopped,
+                }
+            }
+
+            fn tick(&self, ms: u64) -> bool {
+                let runtime = &self.feed.0;
+                runtime.clock.set(ms);
+                runtime.clock_tick(runtime.counters.session.get())
+            }
+
+            fn status(&self) -> NotificationHostStatus {
+                serde_json::from_str(&self.feed.status().unwrap()).unwrap()
+            }
+
+            fn accept(&mut self, epoch: NotificationId) -> Subscription {
+                let mut sub = self.starts.try_recv().unwrap();
+                sub.link.ready(0).unwrap();
+                let (_, bytes) = sub.outgoing.try_recv().unwrap();
+                let WireFrame::Subscribe {
+                    nonce,
+                    preview: NotificationPreviewPolicy::Always,
+                    ..
+                } = WireFrame::decode(&bytes).unwrap()
+                else {
+                    panic!("expected a fresh subscription")
+                };
+                assert!(sub.link.receive_frame(WireFrame::Accepted {
+                    nonce,
+                    epoch,
+                    origin_device_id: self.peer,
+                }));
+                assert_eq!(self.status().active_subscriptions, 1);
+                sub
+            }
+        }
+
+        fn post(epoch: NotificationId, preview: Option<&str>) -> WireFrame {
+            WireFrame::Upsert {
+                epoch,
+                seq: NotificationCounter(1),
+                birth: NotificationCounter(1),
+                remaining_ms: 60_000,
+                action_remaining_ms: 0,
+                card: NotificationCardDto {
+                    item_id: NotificationId([7; 16]),
+                    revision: NotificationCounter(1),
+                    app_name: "Garden".into(),
+                    title: None,
+                    preview: preview.map(String::from),
+                    actions: vec![],
+                },
+            }
+        }
+
+        #[test]
+        fn source_preview_change_recovers_without_a_preference_write_or_status_poll() {
+            let mut page = Page::new();
+            let first = NotificationId([2; 16]);
+            let old = page.accept(first);
+            assert!(old.link.receive_frame(post(first, Some("GardenBodyXYZ"))));
+            old.link.ended();
+            assert!(old.link.cancel.is_cancelled());
+            assert!(page.status().enabled);
+            assert_eq!(page.status().active_subscriptions, 0);
+            assert!(matches!(page.feed.0.commands.take().as_slice(), [
+                NotificationHostCommand::Show { .. }, NotificationHostCommand::ClearScope { epoch, .. }
+            ] if *epoch == first));
+
+            assert!(page.feed.0.ticking.get());
+            assert!(page.tick(999));
+            assert!(page.starts.try_recv().is_err());
+            assert!(page.tick(1_000));
+            let second = NotificationId([3; 16]);
+            let new = page.accept(second);
+            assert!(new.link.scope.generation > old.link.scope.generation);
+            assert!(new.watch.is_none());
+            old.link.ended();
+            assert!(!old.link.receive_frame(post(first, Some("Late"))));
+            assert!(page.feed.0.commands.borrow().is_empty());
+            assert!(new.link.receive_frame(post(second, None)));
+            let stale = serde_json::json!({
+                "origin_device_id": page.peer, "epoch": first, "item_id": NotificationId([7; 16]),
+                "revision": "1", "intent": "hide_local",
+            });
+            assert!(page.feed.send_intent(&stale.to_string(), false).is_err());
+            assert!(matches!(page.feed.0.commands.take().as_slice(), [
+                NotificationHostCommand::Show { item, .. }
+            ] if item.epoch == second && item.card.app_name == "Garden" && item.card.preview.is_none()));
+            assert!(page.starts.try_recv().is_err());
+        }
+
+        #[test]
+        fn failed_openings_back_off_until_ack_and_never_race_carrier_recovery() {
+            let mut page = Page::new();
+            let mut at = 0;
+            for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+                let attempt = page.starts.try_recv().unwrap();
+                attempt.link.ended();
+                at += delay;
+                assert!(page.tick(at - 1));
+                page.feed
+                    .set_preferences(&page.peer.to_string(), ENABLED)
+                    .unwrap();
+                assert!(page.starts.try_recv().is_err());
+                assert!(page.tick(at));
+            }
+            let active = page.accept(NotificationId([4; 16]));
+            active.link.interrupted().unwrap();
+            assert!(page.tick(at + 2_000));
+            assert!(page.starts.try_recv().is_err());
+            active.link.ended();
+            assert!(page.tick(at + 3_000));
+            assert!(page.starts.try_recv().is_ok());
+        }
+
+        #[test]
+        fn lease_expiry_schedules_once_even_before_the_link_task_exits() {
+            use miocube_core::notifications::DISPLAY_LEASE_MS;
+            let mut page = Page::new();
+            let expired = page.accept(NotificationId([8; 16]));
+            assert!(page.tick(DISPLAY_LEASE_MS));
+            assert!(expired.link.cancel.is_cancelled());
+            assert!(page.starts.try_recv().is_err());
+            assert!(page.tick(DISPLAY_LEASE_MS + FIRST_RETRY_MS));
+            let fresh = page.accept(NotificationId([9; 16]));
+            expired.link.ended();
+            assert!(page.tick(DISPLAY_LEASE_MS + 2 * FIRST_RETRY_MS));
+            assert!(fresh.link.permitted());
+            assert!(page.starts.try_recv().is_err());
+        }
+
+        #[test]
+        fn withdrawing_consent_or_access_during_backoff_cancels_the_retry() {
+            for reason in ["disabled", "revoked", "stopped", "gate", "closed"] {
+                let mut page = Page::new();
+                let old = page.accept(NotificationId([5; 16]));
+                let watch = old.watch.unwrap();
+                old.link.ended();
+                assert!(!watch.is_cancelled());
+                match reason {
+                    "disabled" => page
+                        .feed
+                        .set_preferences(&page.peer.to_string(), "{}")
+                        .unwrap(),
+                    "revoked" => *page.access.borrow_mut() = page.denied.clone(),
+                    "stopped" => *page.access.borrow_mut() = page.stopped.clone(),
+                    "gate" => watch.cancel(),
+                    "closed" => page.feed.0.detach(),
+                    _ => unreachable!(),
+                }
+                page.feed.0.enforce_access();
+                assert!(watch.is_cancelled());
+                assert!(!page.tick(60_000));
+                assert!(!page.status().enabled);
+                assert!(page.starts.try_recv().is_err());
+            }
+        }
+
+        #[test]
+        fn hiding_cancels_backoff_and_the_old_clock_cannot_drive_a_new_session() {
+            let mut page = Page::new();
+            let old = page.accept(NotificationId([6; 16]));
+            old.link.ended();
+            page.feed.suspend();
+            assert!(!page.tick(60_000));
+            assert!(page.starts.try_recv().is_err());
+            assert_eq!(page.feed.activate().unwrap(), "2");
+            let fresh = page.accept(NotificationId([7; 16]));
+            assert_eq!(fresh.link.scope.user_session, NotificationCounter(2));
+            old.link.ended();
+            assert!(!page.feed.0.clock_tick(1));
+            assert!(page.tick(61_000));
+            assert_eq!(page.status().active_subscriptions, 1);
+            assert!(page.starts.try_recv().is_err());
+        }
     }
 }
 

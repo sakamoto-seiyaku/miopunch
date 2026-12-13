@@ -331,6 +331,8 @@ pub enum NodeError {
     AlreadyExists,
     #[error("node data is incomplete or invalid")]
     InvalidData,
+    #[error("node data is incomplete or invalid [stage={0}]")]
+    InvalidOpenData(&'static str),
     #[error("genesis credential does not match the pinned network anchor")]
     InvalidCredential,
     #[error("signed management record has not been applied")]
@@ -343,6 +345,19 @@ pub enum NodeError {
     Store(#[from] StoreError),
     #[error("endpoint failed: {0}")]
     Endpoint(#[from] iroh::endpoint::BindError),
+}
+
+// Session 0 persists the displayed error. Only attach fixed labels, never
+// the rejected record, its path or the decoder's error text.
+fn open_stage<E: Into<NodeError>>(stage: &'static str) -> impl FnOnce(E) -> NodeError {
+    move |error: E| match error.into() {
+        NodeError::InvalidData => NodeError::InvalidOpenData(stage),
+        other => {
+            // Preserve typed I/O (including machine DPAPI) and store errors.
+            tracing::warn!("node open failed [stage={stage}]");
+            other
+        }
+    }
 }
 
 /// Public, secret-free view obtained only after replaying the signed history.
@@ -728,7 +743,7 @@ impl NativeNetwork {
             Ok(ready) => node.replacement_ready = ready,
             Err(_) => {
                 node.close().await;
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("replacement_prepare"));
             }
         }
         Ok(node)
@@ -762,48 +777,67 @@ impl NativeNetwork {
     }
 
     pub(crate) async fn open_migration_context(path: &Path) -> Result<Self, NodeError> {
-        let node_key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(path)?);
-        let anchor = Self::saved_anchor(path)?;
+        let node_key = SigningKey::from_bytes(
+            &*CredentialFile::NodeKey
+                .read(path)
+                .map_err(open_stage("node_key_read"))?,
+        );
+        let anchor = Self::saved_anchor(path).map_err(open_stage("network_anchor"))?;
         let join = if path.join(JOIN_BINDING).exists() {
-            let binding = JoinBinding::decode(&read_array::<112>(&path.join(JOIN_BINDING))?)
-                .map_err(|_| NodeError::InvalidData)?;
+            let bytes = read_array::<112>(&path.join(JOIN_BINDING))
+                .map_err(open_stage("join_binding_read"))?;
+            let binding = JoinBinding::decode(&bytes)
+                .map_err(|_| NodeError::InvalidOpenData("join_binding_decode"))?;
             if binding.invitation.anchor != anchor {
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("join_anchor_mismatch"));
             }
             Some(binding)
         } else {
             None
         };
         let recovery = if path.join(RECOVERY_BINDING).exists() {
-            Some(RecoveryBinding::decode(&read_array::<48>(
-                &path.join(RECOVERY_BINDING),
-            )?)?)
+            let bytes = read_array::<48>(&path.join(RECOVERY_BINDING))
+                .map_err(open_stage("recovery_binding_read"))?;
+            Some(RecoveryBinding::decode(&bytes).map_err(open_stage("recovery_binding_decode"))?)
         } else {
             None
         };
         if path.join(GENESIS_CREDENTIAL).exists() {
-            let credential =
-                SavedGenesisCredential(*CredentialFile::GenesisCredential.read(path)?).decode();
+            let credential = SavedGenesisCredential(
+                *CredentialFile::GenesisCredential
+                    .read(path)
+                    .map_err(open_stage("genesis_credential_read"))?,
+            )
+            .decode();
             if credential.anchor() != anchor {
                 return Err(NodeError::InvalidCredential);
             }
         }
         if !path.join(MANAGEMENT_DB).is_file() {
-            return Err(NodeError::InvalidData);
+            return Err(NodeError::InvalidOpenData("management_db_missing"));
         }
-        let mut opened_store = Some(ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?);
+        let mut opened_store = Some(
+            ManagementStore::open(path.join(MANAGEMENT_DB), anchor)
+                .await
+                .map_err(open_stage("management_db_open"))?,
+        );
         let opened = async {
             let store = opened_store.as_mut().expect("opened management store");
             // Approval's Add/result can have committed before process exit without
             // its materialized view. Recover ready records before exposing the
             // reopened node's authority or making admission decisions.
-            store.apply_ready().await?;
-            crate::admission_rotation::recover_rotation_material(store, path).await?;
+            store
+                .apply_ready()
+                .await
+                .map_err(open_stage("management_replay"))?;
+            crate::admission_rotation::recover_rotation_material(store, path)
+                .await
+                .map_err(open_stage("rotation_material"))?;
             if join.is_none()
                 && recovery.is_none()
                 && store.get_record(anchor.genesis).await?.is_none()
             {
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("genesis_record_missing"));
             }
             let (scope, mut secret) = if path.join(ADMISSION_MATERIAL).exists() {
                 // Migrate the original epoch-zero file even if superseded. Do not
@@ -814,9 +848,12 @@ impl NativeNetwork {
                         &path.join(ADMISSION_SECRET),
                     )?
                 {
-                    CredentialFile::AdmissionSecret.read::<32>(path)?;
+                    CredentialFile::AdmissionSecret
+                        .read::<32>(path)
+                        .map_err(open_stage("legacy_admission_secret_read"))?;
                 }
-                let bytes = read_array::<40>(&path.join(ADMISSION_MATERIAL))?;
+                let bytes = read_array::<40>(&path.join(ADMISSION_MATERIAL))
+                    .map_err(open_stage("admission_material_read"))?;
                 (
                     AdmissionScope::new(
                         *anchor.root.as_bytes(),
@@ -828,21 +865,24 @@ impl NativeNetwork {
                 (
                     AdmissionScope::new(*anchor.root.as_bytes(), 0),
                     Some(AdmissionSecret::from_saved(
-                        *CredentialFile::AdmissionSecret.read(path)?,
+                        *CredentialFile::AdmissionSecret
+                            .read(path)
+                            .map_err(open_stage("admission_secret_read"))?,
                     )),
                 )
             } else if join.is_some() || recovery.is_some() {
                 (AdmissionScope::new(*anchor.root.as_bytes(), 0), None)
             } else {
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("admission_secret_missing"));
             };
             if let Some(material) = &secret {
                 if !store
                     .current_admission_matches(&scope, &material.fingerprint(&scope))
-                    .await?
+                    .await
+                    .map_err(open_stage("admission_record_read"))?
                 {
                     if join.is_none() && recovery.is_none() {
-                        return Err(NodeError::InvalidData);
+                        return Err(NodeError::InvalidOpenData("admission_record_mismatch"));
                     }
                     // A crash between private-file fsync and database commit is
                     // still pending. A retry must pin the credential before use.
@@ -879,14 +919,14 @@ impl NativeNetwork {
             }
             let device_naming = match fs::read(path.join(DEVICE_NAMES)) {
                 Ok(raw) => DeviceNaming::from_native_storage(&raw, node_key.verifying_key())
-                    .map_err(|_| NodeError::InvalidData)?,
+                    .map_err(|_| NodeError::InvalidOpenData("device_names_decode"))?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     DeviceNaming::default()
                 }
                 Err(error) => return Err(error.into()),
             };
             if !device_naming.names.is_valid() {
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("device_names_verify"));
             }
             Ok(Self {
                 node_key,
@@ -929,7 +969,9 @@ impl NativeNetwork {
     }
 
     async fn finish_open(&mut self, path: &Path) -> Result<(), NodeError> {
-        self.restore_rotation_gate().await?;
+        self.restore_rotation_gate()
+            .await
+            .map_err(open_stage("rotation_gate"))?;
         // Completed recovery and the signed canonical creation history remain
         // usable after local custody deletion. Only incomplete recovery still
         // needs the retained credential to resume its root proof.
@@ -937,13 +979,13 @@ impl NativeNetwork {
             if !path.join(GENESIS_CREDENTIAL).exists()
                 && !self.has_completed_root_recovery(binding).await?
             {
-                return Err(NodeError::InvalidData);
+                return Err(NodeError::InvalidOpenData("recovery_credential_missing"));
             }
         }
         if self.join.is_some() {
             if let Some(binding) = self.recovery {
                 if !self.has_completed_root_recovery(binding).await? {
-                    return Err(NodeError::InvalidData);
+                    return Err(NodeError::InvalidOpenData("join_recovery_conflict"));
                 }
                 // A single fsynced join-binding publication selects the new
                 // active lifecycle. Keep the old signed recovery history and
@@ -1333,7 +1375,7 @@ impl NativeNetwork {
                         .build(),
                 )
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
-                .map_err(|_| NodeError::InvalidData)?,
+                .map_err(|_| NodeError::InvalidOpenData("application_bind_address"))?,
             config,
             #[cfg(feature = "rtc-probe")]
             None,

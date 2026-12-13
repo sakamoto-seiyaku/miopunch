@@ -13,14 +13,14 @@ internal fun captureAllowed(
 ): Boolean = source.isNotBlank() && source != own && op != own && !marked && !mirrorId &&
     sameProfile && !ongoing && clearable && !excluded
 
-// Check the complete, adjacent fields before applying byte limits.
+// Check both complete fields before applying byte limits.
 internal fun maskedPreview(
     title: CharSequence?, body: CharSequence?, redacted: Boolean, systemText: String?,
 ): Boolean {
     if (redacted || body == null || body.length > 8192 || (title?.length ?: 0) > 8192 ||
         body.isBlank() || (systemText != null && systemText.contentEquals(body))
     ) return true
-    return sensitiveText(title?.toString().orEmpty() + body)
+    return sensitivePair(title?.toString().orEmpty(), body.toString())
 }
 
 private val sensitiveTerms = listOf(
@@ -34,14 +34,62 @@ private val sensitiveTerms = listOf(
     "風險", "风险", "sensitivecontenthidden", "敏感内容", "敏感內容",
 )
 
-internal fun sensitiveText(text: String): Boolean {
-    if (text.length > 8192 || text.toByteArray().size > 8192) return true
-    val normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
-    if (normalized.codePoints().filter {
-            Character.getType(it) in Character.DECIMAL_DIGIT_NUMBER.toInt()..Character.OTHER_NUMBER.toInt()
-        }.limit(4).count() >= 4
+internal fun sensitiveText(text: String): Boolean = sensitivePair("", text)
+
+private val digitRuns = Regex("[0-9]+")
+private val monthDay = Regex("""([-/.年])([0-9]{1,2})([-/.月])([0-9]{1,2})(?![0-9])""")
+
+private fun followedByMonthDay(text: String, end: Int): Boolean {
+    val date = monthDay.matchAt(text, end) ?: return false
+    val (first, month, second, day) = date.destructured
+    val middle = if (first == "年") "月" else first
+    return second == middle && month.toInt() in 1..12 && day.toInt() in 1..31
+}
+
+private fun Char.isAsciiAlphanumeric() = this in '0'..'9' || this in 'a'..'z' || this in 'A'..'Z'
+
+private fun hasOtpNumber(text: String): Boolean {
+    var groupEnd: Int? = null
+    for (run in digitRuns.findAll(text)) {
+        val start = run.range.first
+        val end = run.range.last + 1
+        if (text.getOrNull(start - 1)?.isAsciiAlphanumeric() == true ||
+            text.getOrNull(end)?.isAsciiAlphanumeric() == true
+        ) continue
+        val length = end - start
+        if (length == 4 && followedByMonthDay(text, end)) continue
+        if (length in 4..8) return true
+        // A 4-digit group already qualifies alone; only 3+3 needs a pair.
+        if (length == 3) {
+            if (groupEnd != null && start == groupEnd + 1 && text[groupEnd] in "- ") return true
+            groupEnd = end
+        }
+    }
+    return false
+}
+
+private fun normalizeField(text: String) = buildString {
+    for (ch in text) {
+        when {
+            ch in '！'..'～' -> append(ch - 0xfee0)
+            ch.isISOControl() && ch !in '\t'..'\r' && ch != '\u0085' -> continue
+            ch.isWhitespace() || ch == '\u0085' -> append(' ')
+            ch == '\u00ad' || ch == '\u061c' || ch in '\u200b'..'\u200f' ||
+                ch in '\u202a'..'\u202e' || ch in '\u2060'..'\u206f' || ch == '\ufeff' -> continue
+            else -> append(ch)
+        }
+    }
+}
+
+private fun sensitivePair(title: String, body: String): Boolean {
+    if (title.length > 8192 || body.length > 8192 ||
+        title.toByteArray().size + body.toByteArray().size > 8192
     ) return true
-    val folded = normalized.filter(Char::isLetterOrDigit).lowercase()
+    // Keywords can span fields; numeric runs and groups must not.
+    val normalizedTitle = normalizeField(title)
+    val normalizedBody = normalizeField(body)
+    if (hasOtpNumber(normalizedTitle) || hasOtpNumber(normalizedBody)) return true
+    val folded = (normalizedTitle + normalizedBody).filter(Char::isLetterOrDigit).lowercase()
     return sensitiveTerms.any(folded::contains)
 }
 

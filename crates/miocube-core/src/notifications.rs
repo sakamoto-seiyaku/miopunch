@@ -275,28 +275,90 @@ pub fn sanitize_text(value: &str, max_bytes: usize) -> String {
     out.trim().to_owned()
 }
 
-/// Scan before truncation, including codes split by spaces, punctuation or BiDi.
+/// Scan the complete field before truncation.
 pub fn is_sensitive(text: &str) -> bool {
-    // Unexpectedly large OS input is masked rather than scanning unbounded text.
-    if text.len() > MAX_WIRE_FRAME_BYTES {
-        return true;
+    sensitive_pair(None, Some(text))
+}
+
+fn leading_digits(text: &str) -> usize {
+    text.bytes().take_while(u8::is_ascii_digit).count()
+}
+
+// A four-digit year would otherwise match a standalone code.
+fn followed_by_month_day(tail: &str) -> bool {
+    let Some(separator @ ('-' | '/' | '.' | '年')) = tail.chars().next() else {
+        return false;
+    };
+    let month = &tail[separator.len_utf8()..];
+    let n = leading_digits(month);
+    if !(1..=2).contains(&n) || !matches!(month[..n].parse::<u8>(), Ok(1..=12)) {
+        return false;
     }
-    let mut digits = 0;
-    let mut folded = String::new();
-    for ch in text.chars().filter(|ch| ch.is_alphanumeric()) {
-        if ch.is_numeric() {
-            digits += 1;
-            if digits >= 4 {
+    let middle = if separator == '年' { '月' } else { separator };
+    let Some(day) = month[n..].strip_prefix(middle) else {
+        return false;
+    };
+    let n = leading_digits(day);
+    (1..=2).contains(&n) && matches!(day[..n].parse::<u8>(), Ok(1..=31))
+}
+
+fn has_otp_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    let mut group_end = None;
+    while end < bytes.len() {
+        if !bytes[end].is_ascii_digit() {
+            end += 1;
+            continue;
+        }
+        let start = end;
+        let len = leading_digits(&text[start..]);
+        end += len;
+        if (start > 0 && bytes[start - 1].is_ascii_alphanumeric())
+            || bytes.get(end).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            continue;
+        }
+        if len == 4 && followed_by_month_day(&text[end..]) {
+            continue;
+        }
+        if (4..=8).contains(&len) {
+            return true;
+        }
+        // A 4-digit group already qualifies alone; only 3+3 needs a pair.
+        if len == 3 {
+            if group_end.is_some_and(|prev| matches!(&text[prev..start], "-" | " ")) {
                 return true;
             }
+            group_end = Some(end);
         }
-        let ch = if ('！'..='～').contains(&ch) {
-            char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch)
-        } else {
-            ch
-        };
-        folded.push(ch.to_ascii_lowercase());
     }
+    false
+}
+
+fn sensitive_pair(title: Option<&str>, preview: Option<&str>) -> bool {
+    let (title, preview) = (title.unwrap_or_default(), preview.unwrap_or_default());
+    if title.len().saturating_add(preview.len()) > MAX_WIRE_FRAME_BYTES {
+        return true;
+    }
+    // Keywords can span fields; numeric runs and groups must not.
+    let mut folded = String::new();
+    for field in [title, preview] {
+        let normalized: String = field
+            .chars()
+            .filter(|ch| !unsafe_char(*ch) || ch.is_whitespace())
+            .map(|ch| match ch {
+                '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+                _ if ch.is_whitespace() => ' ',
+                _ => ch,
+            })
+            .collect();
+        if has_otp_number(&normalized) {
+            return true;
+        }
+        folded.extend(normalized.chars().filter(|ch| ch.is_alphanumeric()));
+    }
+    folded.make_ascii_lowercase();
     [
         "otp",
         "passphrase",
@@ -370,14 +432,12 @@ pub fn is_sensitive(text: &str) -> bool {
         "消費",
         "風險",
         "风险",
+        "sensitivecontenthidden",
+        "敏感内容",
+        "敏感內容",
     ]
     .iter()
     .any(|word| folded.contains(*word))
-}
-
-fn sensitive_pair(title: Option<&str>, preview: Option<&str>) -> bool {
-    let (a, b) = (title.unwrap_or_default(), preview.unwrap_or_default());
-    a.len().saturating_add(b.len()) > MAX_WIRE_FRAME_BYTES || is_sensitive(&format!("{a}{b}"))
 }
 
 pub fn preview_allowed(
@@ -2048,7 +2108,7 @@ mod tests {
             "Payment",
             "security",
             "１２３４",
-            "12-34",
+            "123-456",
             "信用卡",
             "one time password",
         ] {
@@ -2081,7 +2141,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(hidden.title.is_none() && hidden.preview.is_none());
+        assert!(hidden.sensitive && hidden.title.is_none() && hidden.preview.is_none());
+        assert!(!hidden.single_remote_input);
         assert!(!format!("{:?}", local(post(1))).contains("Alice"));
         assert!(!valid_action(&NotificationAction::Reply {
             text: "验证码 123".into()
@@ -2089,6 +2150,65 @@ mod tests {
         assert!(!valid_action(&NotificationAction::Reply {
             text: "x".repeat(1025)
         }));
+    }
+
+    #[test]
+    fn ordinary_numbers_preserve_previews_and_replies() {
+        for (title, body) in [
+            ("MioCube E2E标题", "来自Pixel6a的真实正文Alpha123"),
+            ("MioCube E2E标题", "来自Pixel6a的真实正文Alpha12"),
+            ("Pixel 6a 系统更新", "下午3点15分开会，2楼会议室"),
+            ("日程", "2026-12-13 12:30"),
+            ("会议", "2026年12月13日"),
+            ("型号", "A1234 5678B 123456789"),
+            ("编号", "A123-456 / 123 456B"),
+            ("版本", "12-34 / １.２.３.４"),
+            ("12", "34"),
+        ] {
+            let item = NotificationPostDto {
+                title: Some(title.into()),
+                preview: Some(body.into()),
+                ..post(1)
+            };
+            let shown = prepare_post(item, &prefs(), true, true).unwrap();
+            assert!(!shown.sensitive && shown.single_remote_input);
+            assert_eq!(shown.title.as_deref(), Some(title));
+            assert_eq!(shown.preview.as_deref(), Some(body));
+        }
+    }
+
+    #[test]
+    fn otp_numbers_and_keywords_hide_both_fields_and_disable_reply() {
+        for (title, body) in [
+            ("Alice", "您的登录验证码是739104，请勿泄露"),
+            ("Alice", "Your login code is 482 910"),
+            ("Alice", "Security code: 123-456"),
+            ("Alice", "Your 6-digit verification code is 884219"),
+            ("Alice", "Use passcode 9912"),
+            ("Alice", "739104"),
+            ("Alice", "号码：4829。"),
+            ("Alice", "12345678"),
+            ("Alice", "123-456"),
+            ("Alice", "482 910"),
+            ("Alice", "1234-5678"),
+            ("Alice", "2026-12-13，4829"),
+            ("Alice", "one-time"),
+            ("Alice", "动态码"),
+            ("验证码", "482910"),
+            ("OTP", "请尽快输入"),
+            ("4829", "Hello"),
+            ("验", "证码"),
+            ("O", "Ｔ\u{200f}Ｐ"),
+        ] {
+            let item = NotificationPostDto {
+                title: Some(title.into()),
+                preview: Some(body.into()),
+                ..post(1)
+            };
+            let hidden = prepare_post(item, &prefs(), true, true).unwrap();
+            assert!(hidden.sensitive && !hidden.single_remote_input);
+            assert!(hidden.title.is_none() && hidden.preview.is_none());
+        }
     }
 
     #[test]
