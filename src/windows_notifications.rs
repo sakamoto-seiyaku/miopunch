@@ -11,6 +11,25 @@ mod model {
     use miocube_types::notifications::*;
     use std::collections::BTreeMap;
 
+    const SETTING_NOT_FOUND: i32 = 0x80070490_u32 as i32;
+
+    pub(super) fn toast_permission(
+        setting: Result<i32, i32>,
+        switches: impl FnOnce() -> (Option<u32>, Option<u32>),
+    ) -> Result<(), NotificationCapabilityState> {
+        use NotificationCapabilityState::{PermissionRequired, Unsupported};
+        match setting {
+            Ok(0) => Ok(()),
+            Ok(1..=4) => Err(PermissionRequired),
+            // On a fresh unpackaged AUMID, Setting can be absent until the first Show.
+            Err(SETTING_NOT_FOUND) => match switches() {
+                (Some(0), _) | (_, Some(0)) => Err(PermissionRequired),
+                _ => Ok(()),
+            },
+            Ok(_) | Err(_) => Err(Unsupported),
+        }
+    }
+
     pub(super) fn allowed_app(app: &str) -> bool {
         let lower = app.to_ascii_lowercase();
         !lower.is_empty()
@@ -237,7 +256,8 @@ mod desktop {
     use tokio_util::sync::CancellationToken;
     use windows::Win32::{
         Foundation::{
-            CLASS_E_NOAGGREGATION, E_POINTER, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM,
+            CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, E_UNEXPECTED, ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM,
         },
         System::{
             Com::{
@@ -248,6 +268,7 @@ mod desktop {
                 },
             },
             LibraryLoader::GetModuleHandleW,
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             RemoteDesktop::*,
         },
         UI::{
@@ -286,6 +307,7 @@ mod desktop {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentPackageFullName(size: *mut u32, name: *mut u16) -> i32;
+        fn OutputDebugStringW(message: PCWSTR);
     }
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -320,21 +342,26 @@ mod desktop {
         skip: [usize; 2],
         value: unsafe extern "system" fn(Raw, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
     }
+    // windows 0.62.2: IInspectable occupies slots 0..=5. NotificationSetting is i32.
     winrt!(Manager, ManagerVtbl, 0x50ac103f_d235_4598_bbef_98fe4d1a3ad4,
-        skip:usize, for_app: Create<Notifier>);
+        create_default:usize, for_app:Create<Notifier>, template:usize);
     winrt!(Manager2, Manager2Vtbl, 0x7ab93c52_0e48_4750_ba9d_1a4113981847,
         history: Get<History>);
     winrt!(History, HistoryVtbl, 0x5caddc63_01d3_4c97_986f_0533483fee14,
-        skip:[usize;2], remove:unsafe extern "system" fn(Raw,Raw,Raw,Raw)->HRESULT);
+        remove_group:usize, remove_group_with_id:usize,
+        remove_grouped_tag_with_id:unsafe extern "system" fn(Raw,Raw,Raw,Raw)->HRESULT,
+        remove_grouped_tag:usize, remove:usize, clear:usize, clear_with_id:usize);
     winrt!(Notifier, NotifierVtbl, 0x75927b93_03f3_41ec_91d3_6e5bac1b38e7,
-        show:Set, hide:Set, setting:Number);
+        show:Set, hide:Set, setting:unsafe extern "system" fn(Raw,*mut i32)->HRESULT,
+        add_to_schedule:usize, remove_from_schedule:usize, scheduled:usize);
     winrt!(ToastFactory, ToastFactoryVtbl, 0x04124b20_82c6_4229_b109_fd9ed4662b53,
         create:Create<IUnknown>);
     winrt!(Toast2, Toast2Vtbl, 0x9dfb9fd1_143a_490e_90bf_b9fba7132de7,
         tag:Set, get_tag:usize, group:Set, get_group:usize,
-        suppress:unsafe extern "system" fn(Raw,bool)->HRESULT);
-    winrt!(XmlIo, XmlIoVtbl, 0x6cd0e74e_ee65_4489_9ebf_ca43e87ba637, load:Set);
-    winrt!(XmlDoc, XmlDocVtbl, 0xf7f3a506_1e87_42d6_bcfb_b8c809fa5494, unused:usize);
+        suppress:unsafe extern "system" fn(Raw,bool)->HRESULT, get_suppress:usize);
+    winrt!(XmlIo, XmlIoVtbl, 0x6cd0e74e_ee65_4489_9ebf_ca43e87ba637,
+        load:Set, load_with_settings:usize, save_to_file_async:usize);
+    winrt!(XmlDoc, XmlDocVtbl, 0xf7f3a506_1e87_42d6_bcfb_b8c809fa5494, unused:[usize;17]);
 
     winrt!(ListenerStatics, ListenerStaticsVtbl, 0xff6123cf_4386_4aa3_b73d_b804e5b63b23,
         current:Get<Listener>);
@@ -397,16 +424,14 @@ mod desktop {
         // HSTRING is a transparent handle; the caller retains ownership.
         unsafe { std::mem::transmute_copy(value) }
     }
-    fn factory<T: Interface>(name: &str) -> Option<T> {
+    fn factory<T: Interface>(name: &str) -> windows_core::Result<T> {
         let mut object = ptr::null_mut();
         unsafe {
-            RoGetActivationFactory(raw(&HSTRING::from(name)), &T::IID, &mut object)
-                .ok()
-                .ok()?;
+            RoGetActivationFactory(raw(&HSTRING::from(name)), &T::IID, &mut object).ok()?;
             if object.is_null() {
-                return None;
+                return Err(E_POINTER.into());
             }
-            Some(T::from_raw(object))
+            Ok(T::from_raw(object))
         }
     }
     fn number(this: &impl Interface, getter: Number) -> Option<u32> {
@@ -432,11 +457,12 @@ mod desktop {
         item
     }
 
-    fn shortcut() -> Option<()> {
+    fn shortcut() -> windows_core::Result<()> {
         let mut path = [0u16; 260];
         unsafe {
-            SHGetFolderPathW(None, CSIDL_COMMON_PROGRAMS as i32, None, 0, &mut path).ok()?;
-            let mut path = path[..path.iter().position(|v| *v == 0)?].to_vec();
+            SHGetFolderPathW(None, CSIDL_COMMON_PROGRAMS as i32, None, 0, &mut path)?;
+            let end = path.iter().position(|v| *v == 0).ok_or(E_UNEXPECTED)?;
+            let mut path = path[..end].to_vec();
             path.extend("\\MioCube.lnk\0".encode_utf16());
             let mut store = None;
             SHGetPropertyStoreFromParsingName(
@@ -446,34 +472,31 @@ mod desktop {
                 &PropertyStore::IID,
                 &mut store,
             )
-            .ok()
             .ok()?;
-            let store = store?;
+            let store = store.ok_or(E_POINTER)?;
             for pid in [5, 26] {
                 let key = PROPERTYKEY {
                     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
                     pid,
                 };
                 let mut value = PROPVARIANT::default();
-                (store.vtable().value)(store.as_raw(), &key, &mut value)
-                    .ok()
-                    .ok()?;
+                (store.vtable().value)(store.as_raw(), &key, &mut value).ok()?;
                 let valid = if pid == 5 {
-                    PropVariantToStringAlloc(&value).is_ok_and(|s| {
+                    PropVariantToStringAlloc(&value).map(|s| {
                         let same = !s.is_null() && s.to_string().is_ok_and(|s| s == APP);
                         CoTaskMemFree(Some(s.0.cast()));
                         same
                     })
                 } else {
-                    PropVariantToGUID(&value).is_ok_and(|g| g == ACTIVATOR)
+                    PropVariantToGUID(&value).map(|g| g == ACTIVATOR)
                 };
-                PropVariantClear(&mut value).ok()?;
-                if !valid {
-                    return None;
+                PropVariantClear(&mut value)?;
+                if !valid? {
+                    return Err(E_INVALIDARG.into());
                 }
             }
         }
-        Some(())
+        Ok(())
     }
 
     struct Activation {
@@ -572,30 +595,112 @@ mod desktop {
         cookie: u32,
     }
 
+    fn toast_diagnostic(stage: &'static str, hr: HRESULT) {
+        // The GUI companion has no console. Never format COM error messages or payloads.
+        let line = format!("{stage} 0x{:08x}", hr.0);
+        tracing::warn!("{line}");
+        let message = HSTRING::from(line.as_str());
+        unsafe { OutputDebugStringW(PCWSTR(message.as_ptr())) };
+    }
+
+    fn toast_step<T>(
+        stage: &'static str,
+        result: windows_core::Result<T>,
+    ) -> Result<T, Capability> {
+        result.map_err(|error| {
+            toast_diagnostic(stage, error.code());
+            Capability::Unsupported
+        })
+    }
+
+    fn toast_object<T>(
+        stage: &'static str,
+        call: impl FnOnce(&mut Option<T>) -> HRESULT,
+    ) -> Result<T, Capability> {
+        let mut object = None;
+        let hr = call(&mut object);
+        toast_step(
+            stage,
+            hr.and_then(|| object.ok_or_else(|| E_POINTER.into())),
+        )
+    }
+
+    fn toast_switch(stage: &'static str, path: &str, value: PCWSTR) -> Option<u32> {
+        let mut data = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(path),
+                value,
+                RRF_RT_REG_DWORD,
+                None,
+                Some(ptr::addr_of_mut!(data).cast()),
+                Some(&mut size),
+            )
+        };
+        match status {
+            ERROR_SUCCESS => (size == size_of::<u32>() as u32).then_some(data),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => None,
+            _ => {
+                toast_diagnostic(stage, status.to_hresult());
+                None
+            }
+        }
+    }
+
+    fn check_toast_setting(notifier: &Notifier) -> Result<(), Capability> {
+        let mut value = 0;
+        let hr = unsafe { (notifier.vtable().setting)(notifier.as_raw(), &mut value) };
+        let setting = if hr.is_err() { Err(hr.0) } else { Ok(value) };
+        let permission = toast_permission(setting, || {
+            let global = toast_switch(
+                "open.global",
+                r"Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+                w!("ToastEnabled"),
+            );
+            let app = toast_switch(
+                "open.app",
+                &format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{APP}"),
+                w!("Enabled"),
+            );
+            (global, app)
+        });
+        match permission {
+            Err(Capability::PermissionRequired) => toast_diagnostic("open.setting.disabled", hr),
+            Err(_) => toast_diagnostic("open.setting", hr),
+            Ok(()) if hr.is_err() => toast_diagnostic("open.setting.fallback", hr),
+            Ok(()) => (),
+        }
+        permission
+    }
+
     impl Toasts {
         fn open(tx: SyncSender<Activation>) -> Result<Self, Capability> {
-            let unsupported = Capability::Unsupported;
-            shortcut().ok_or(unsupported)?;
-            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP)) }
-                .map_err(|_| unsupported)?;
-            let manager: Manager =
-                factory("Windows.UI.Notifications.ToastNotificationManager").ok_or(unsupported)?;
-            let notifier = create(&manager, manager.vtable().for_app, raw(&HSTRING::from(APP)))
-                .ok_or(unsupported)?;
-            match number(&notifier, notifier.vtable().setting) {
-                Some(0) => (),
-                Some(_) => return Err(Capability::PermissionRequired),
-                None => return Err(unsupported),
-            }
-            let manager2: Manager2 = manager.cast().map_err(|_| unsupported)?;
-            let history = get(&manager2, manager2.vtable().history).ok_or(unsupported)?;
-            let factory =
-                factory("Windows.UI.Notifications.ToastNotification").ok_or(unsupported)?;
+            toast_step("open.shortcut", shortcut())?;
+            toast_step("open.aumid", unsafe {
+                SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP))
+            })?;
+            let manager: Manager = toast_step(
+                "open.manager",
+                factory("Windows.UI.Notifications.ToastNotificationManager"),
+            )?;
+            let notifier: Notifier = toast_object("open.notifier", |out| unsafe {
+                (manager.vtable().for_app)(manager.as_raw(), raw(&HSTRING::from(APP)), out)
+            })?;
+            check_toast_setting(&notifier)?;
+            let manager2: Manager2 = toast_step("open.manager2", manager.cast())?;
+            let history = toast_object("open.history", |out| unsafe {
+                (manager2.vtable().history)(manager2.as_raw(), out)
+            })?;
+            let factory = toast_step(
+                "open.factory",
+                factory("Windows.UI.Notifications.ToastNotification"),
+            )?;
             let class: IClassFactory = ClassFactory(tx).into();
-            let cookie = unsafe {
+            let cookie = toast_step("open.register", unsafe {
                 CoRegisterClassObject(&ACTIVATOR, &class, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
-            }
-            .map_err(|_| unsupported)?;
+            })?;
             Ok(Self {
                 notifier,
                 history,
@@ -604,47 +709,52 @@ mod desktop {
             })
         }
 
-        fn show(&self, key: &(String, String), body: &str, popup: bool) -> Option<()> {
-            let mut object = None;
+        fn show(&self, key: &(String, String), body: &str, popup: bool) -> Result<(), Capability> {
             unsafe {
-                RoActivateInstance(
-                    raw(&HSTRING::from("Windows.Data.Xml.Dom.XmlDocument")),
-                    &mut object,
+                let object: IUnknown = toast_object("show.activate", |out| {
+                    RoActivateInstance(raw(&HSTRING::from("Windows.Data.Xml.Dom.XmlDocument")), out)
+                })?;
+                let doc: XmlDoc = toast_step("show.document", object.cast())?;
+                let io: XmlIo = toast_step("show.xml_io", doc.cast())?;
+                toast_step(
+                    "show.load",
+                    (io.vtable().load)(io.as_raw(), raw(&HSTRING::from(body))).ok(),
+                )?;
+                let toast: IUnknown = toast_object("show.create", |out| {
+                    (self.factory.vtable().create)(self.factory.as_raw(), doc.as_raw(), out)
+                })?;
+                let options: Toast2 = toast_step("show.options", toast.cast())?;
+                toast_step(
+                    "show.tag",
+                    (options.vtable().tag)(options.as_raw(), raw(&HSTRING::from(key.0.as_str())))
+                        .ok(),
+                )?;
+                toast_step(
+                    "show.group",
+                    (options.vtable().group)(options.as_raw(), raw(&HSTRING::from(key.1.as_str())))
+                        .ok(),
+                )?;
+                toast_step(
+                    "show.suppress",
+                    (options.vtable().suppress)(options.as_raw(), !popup).ok(),
+                )?;
+                toast_step(
+                    "show.notify",
+                    (self.notifier.vtable().show)(self.notifier.as_raw(), toast.as_raw()).ok(),
                 )
-                .ok()
-                .ok()?;
-                let doc: XmlDoc = object?.cast().ok()?;
-                let io: XmlIo = doc.cast().ok()?;
-                (io.vtable().load)(io.as_raw(), raw(&HSTRING::from(body)))
-                    .ok()
-                    .ok()?;
-                let toast = create(&self.factory, self.factory.vtable().create, doc.as_raw())?;
-                let options: Toast2 = toast.cast().ok()?;
-                (options.vtable().tag)(options.as_raw(), raw(&HSTRING::from(key.0.as_str())))
-                    .ok()
-                    .ok()?;
-                (options.vtable().group)(options.as_raw(), raw(&HSTRING::from(key.1.as_str())))
-                    .ok()
-                    .ok()?;
-                (options.vtable().suppress)(options.as_raw(), !popup)
-                    .ok()
-                    .ok()?;
-                (self.notifier.vtable().show)(self.notifier.as_raw(), toast.as_raw())
-                    .ok()
-                    .ok()
             }
         }
 
         fn remove(&self, key: &(String, String)) -> bool {
-            unsafe {
-                (self.history.vtable().remove)(
+            let hr = unsafe {
+                (self.history.vtable().remove_grouped_tag_with_id)(
                     self.history.as_raw(),
                     raw(&HSTRING::from(key.0.as_str())),
                     raw(&HSTRING::from(key.1.as_str())),
                     raw(&HSTRING::from(APP)),
                 )
-                .is_ok()
-            }
+            };
+            toast_step("remove.history", hr.ok()).is_ok()
         }
     }
 
@@ -790,7 +900,7 @@ mod desktop {
             }
             let statics: ListenerStatics =
                 factory("Windows.UI.Notifications.Management.UserNotificationListener")
-                    .ok_or(Capability::Unsupported)?;
+                    .map_err(|_| Capability::Unsupported)?;
             let listener =
                 get(&statics, statics.vtable().current).ok_or(Capability::PermissionRequired)?;
             listener.allowed()?;
@@ -1116,7 +1226,7 @@ mod desktop {
                     {
                         ok = toasts
                             .show(&key, &xml(&nonce, &item.card.actions), *popup)
-                            .is_some();
+                            .is_ok();
                         if ok {
                             card.nonce = Some(nonce);
                             card.presented = true;
@@ -1521,6 +1631,45 @@ mod desktop {
 mod tests {
     use super::model::*;
     use miocube_types::{NodeId, notifications::*};
+
+    #[test]
+    fn toast_setting_is_authoritative_unless_not_found() {
+        use NotificationCapabilityState::{PermissionRequired, Unsupported};
+        fn no_registry() -> (Option<u32>, Option<u32>) {
+            panic!("only ERROR_NOT_FOUND may consult HKCU")
+        }
+        assert_eq!(toast_permission(Ok(0), no_registry), Ok(()));
+        for disabled in 1..=4 {
+            assert_eq!(
+                toast_permission(Ok(disabled), no_registry),
+                Err(PermissionRequired)
+            );
+        }
+        assert_eq!(toast_permission(Ok(5), no_registry), Err(Unsupported));
+        assert_eq!(
+            toast_permission(Err(0x80004005_u32 as i32), no_registry),
+            Err(Unsupported)
+        );
+    }
+
+    #[test]
+    fn toast_missing_setting_respects_either_explicit_opt_out() {
+        let missing = Err(0x80070490_u32 as i32);
+        for global in [None, Some(0), Some(1)] {
+            for app in [None, Some(0), Some(1)] {
+                let expected = if global == Some(0) || app == Some(0) {
+                    Err(NotificationCapabilityState::PermissionRequired)
+                } else {
+                    Ok(())
+                };
+                assert_eq!(
+                    toast_permission(missing, || (global, app)),
+                    expected,
+                    "global={global:?} app={app:?}"
+                );
+            }
+        }
+    }
 
     fn row(app: &str, title: &str) -> NotificationPostDto {
         NotificationPostDto {
