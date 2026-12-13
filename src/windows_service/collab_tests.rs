@@ -1,5 +1,10 @@
 //! Cross-platform Conn #3 (`PipeRole::UserCollab`) integration tests over `tokio::io::duplex`.
 
+// Run the Windows snapshot and callback model without WinRT on Linux.
+#[cfg(not(windows))]
+#[path = "../windows_notifications.rs"]
+mod windows_notifications;
+
 // Exercise the OLE reader without COM on non-Windows test hosts.
 #[cfg(not(windows))]
 #[path = "../clipboard_file_reader.rs"]
@@ -725,6 +730,23 @@ async fn connect_collab_pair(
     mpsc::Receiver<CollabControl>,
     tokio::task::JoinHandle<()>,
 ) {
+    connect_collab_with_caps(
+        hub,
+        cancel,
+        vec![CAP_CLIPBOARD_V1.into(), CAP_FILE_DRAG_V1.into()],
+    )
+    .await
+}
+
+async fn connect_collab_with_caps(
+    hub: Arc<CollabHub>,
+    cancel: CancellationToken,
+    caps: Vec<String>,
+) -> (
+    CollabClient,
+    mpsc::Receiver<CollabControl>,
+    tokio::task::JoinHandle<()>,
+) {
     let (mut server_io, client_io) = tokio::io::duplex(256 * 1024);
     let hub_clone = hub.clone();
     let server_cancel = cancel.clone();
@@ -766,15 +788,9 @@ async fn connect_collab_pair(
             .await;
     });
 
-    let (client, inbox) = CollabClient::connect_stream(
-        client_io,
-        1001,
-        1,
-        vec![CAP_CLIPBOARD_V1.into(), CAP_FILE_DRAG_V1.into()],
-        cancel,
-    )
-    .await
-    .expect("CollabClient connect_stream");
+    let (client, inbox) = CollabClient::connect_stream(client_io, 1001, 1, caps, cancel)
+        .await
+        .expect("CollabClient connect_stream");
 
     let active = hub
         .active()
@@ -2228,7 +2244,7 @@ impl CountingSubsystem {
 
 impl CollabSubsystemHandler for CountingSubsystem {
     fn capabilities(&self) -> &'static [&'static str] {
-        &[CAP_CLIPBOARD_V1]
+        &[CAP_CLIPBOARD_V1, super::collab_proto::CAP_NOTIFICATIONS_V1]
     }
 
     fn on_attach(&self, attachment: &CollabAttachment) {
@@ -2418,6 +2434,7 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
     )
     .await
     .expect("matching Conn #3 must attach");
+    assert!(c3_client.conn().notification_lane().is_none());
 
     let reply = c3_client
         .conn()
@@ -2971,4 +2988,49 @@ async fn remote_virtual_file_waits_for_the_business_channel_result() {
         client.close("test_complete").await;
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn notification_backpressure_retires_only_the_negotiated_lane() {
+    use super::collab_proto::{CAP_NOTIFICATIONS_V1, NOTIFICATION_QUEUE_CAP, NotificationFrame};
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(CountingSubsystem::new());
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server) = connect_collab_with_caps(
+        hub.clone(),
+        cancel.clone(),
+        vec![CAP_NOTIFICATIONS_V1.into(), CAP_CLIPBOARD_V1.into()],
+    )
+    .await;
+    let lane = hub.active().unwrap().conn.notification_lane().unwrap();
+    let remote = client.conn().notification_lane().unwrap();
+    // Current-thread runtime: writer cannot drain between these sends.
+    for _ in 0..NOTIFICATION_QUEUE_CAP {
+        assert!(lane.send(NotificationFrame::Configure { enabled: false }));
+    }
+    assert!(!lane.send(NotificationFrame::Configure { enabled: true }));
+    assert!(lane.stopped.is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), remote.stopped.cancelled())
+        .await
+        .unwrap();
+    remote.confirm_cleared();
+    lane.wait_cleared().await.unwrap();
+    publish_clipboard_baseline(&hub, &client, 1).await;
+    let response = client
+        .conn()
+        .call(
+            |req_id| CollabControl::ClipboardCheckSelectionRequest {
+                req_id,
+                entry_id: 1,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        CollabControl::ClipboardCheckSelectionResponse { result: Ok(()), .. }
+    ));
+    cancel.cancel();
+    server.await.unwrap();
 }

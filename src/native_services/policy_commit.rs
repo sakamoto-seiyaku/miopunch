@@ -36,6 +36,8 @@ struct LocalPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_receiver: Option<Vec<u8>>,
     desktop_input: Option<bool>,
+    #[serde(default)]
+    notifications: bool,
     virtual_network: Option<LocalSettings>,
 }
 
@@ -66,6 +68,10 @@ impl PolicyImage {
 }
 
 impl NativeServices {
+    pub(crate) fn loaded_notification_switch(&self) -> bool {
+        self.image.local.notifications
+    }
+
     pub(crate) fn loaded_virtual_network_settings(&self) -> LocalSettings {
         self.image.local.virtual_network.clone().unwrap_or_default()
     }
@@ -617,6 +623,47 @@ impl<'a> PolicyWrite<'a> {
 }
 
 impl PolicyCommits {
+    pub(super) async fn commit_notifications(
+        &self,
+        notifications: &super::NotificationRuntime,
+        enabled: bool,
+    ) -> Result<(), ClientError> {
+        // A disable fences even a concurrent enable still flushing its image.
+        let intent = notifications.begin_switch(enabled);
+        let _writer = self.writer.lock().await;
+        let mut tx = PolicyWrite::lock(self).await;
+        let base = tx.access()?;
+        if tx.services.guest.is_some() || !base.member(base.local) {
+            return Err("notification sharing requires membership".into());
+        }
+        let (capable, _) = notifications.declaration();
+        // The saved share switch is not proof of an attached capture host.
+        let next = Self::prepare_declaration(
+            &tx.services,
+            &tx.node,
+            Service::Notifications,
+            capable,
+            capable && enabled,
+        )?;
+        let mut commit = PolicyCommit::prepare(&mut tx.services, next)?;
+        commit.image.local.notifications = enabled;
+        drop(tx);
+        let staged = commit.stage_async().await?;
+        let mut tx = PolicyWrite::lock(self).await;
+        tx.require_current(&base)?;
+        let install = notifications.prepare_switch(intent, enabled, capable)?;
+        let ((), sync) = staged.publish(
+            &mut tx.services,
+            &tx.node,
+            &self.files,
+            Some(Box::new(install)),
+            || (),
+        )?;
+        tx.sync = Some(sync);
+        tx.services.notify_service_sync();
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) async fn move_linux_receiver(&self, path: PathBuf) -> Result<(), ClientError> {
         use std::os::unix::ffi::OsStrExt;

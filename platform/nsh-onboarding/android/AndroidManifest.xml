@@ -56,6 +56,14 @@
         </activity>
         <service android:name=".HostService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <service android:name=".MioCubeNotificationListener"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <receiver android:name=".MirrorDismissReceiver" android:exported="false" />
         <service android:name=".MioCubeVpnService" android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false" android:foregroundServiceType="specialUse">
             <intent-filter>

@@ -32,6 +32,7 @@ scripts and test gates do not apply by default.
 所有编译与产物统一收口在仓库 `target/`（上限 200 GiB，仅经明确批准后可用 `MIOCUBE_MAX_CACHE_GIB` 调整）与 `.artifacts/`（上限 6 GiB，含 `tools/` 常驻工具与 `receipts/`、`runs/` 自动轮转）；默认已启用增量编译、Linux `mold` 链接与宿主机 Windows `mingw-w64 + lld` 交叉链接（无需 Docker），且可执行产物、运行目录与默认回执均自动最多保留最新 **3 份**。
 
 - **严禁裸调 `cargo` / `rtk test`**，严禁在 `/tmp` 手搓构建或真机部署脚本、堆放日常编译回执目录（省略 `--output` 时回执自动轮转写入 `.artifacts/receipts/`）。
+- **增量与依赖缓存**：工作区和各分道统一保持 `CARGO_INCREMENTAL=1`，不得自行设置编译器 wrapper。脚本探测本地 `sccache` 成功后共享非增量编译结果；不可用时自动回退，`MIOCUBE_NO_SCCACHE=1` 可关闭。 `target/.sccache/` 默认 `30G`，计入 200 GiB 总额；`inspect` 单列用量，`prune` 仅在超额且服务已停止时裁剪旧缓存。
 - **改码内循环（秒级窄检查）**：每轮修改只跑目标包检查，严禁每改一处跑全量 `--workspace --tests`：
   - 核心库：`rtk proxy python3 scripts/cargo_cache.py quick`（可附 `-p <pkg>` / `--features <feat>`）
   - NSH 桌面宿主：`rtk proxy python3 scripts/cargo_cache.py quick --nsh`（Windows 目标检查用 `--win`）
@@ -39,7 +40,7 @@ scripts and test gates do not apply by default.
 - **离线并行测试**：`rtk proxy python3 scripts/cargo_cache.py fast-test` 默认跑主工作区全部支持 Linux 的 `miocube-*` 包，`--include-vendor` 跑完整工作区（含 `vendor/*`），显式 `-p` 优先。持锁编译，解锁后用 nextest 依次跑所选包和 NSH，同时跑 Python、Node；失败不中断、不重试。
   - 窄跑示例：`fast-test --rust-only --no-nsh -p miocube-native --test services_it -j 6`；仅库单测用 `--no-it`。汇总和失败清单见 `.artifacts/receipts/*-fast-test/`。
 - **合并测试与 Windows 构建**：
-  - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`（三方依赖已在 `[profile.dev.package."*"]` 启用 `opt-level = 2`）
+  - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`。dev/test 的外部依赖与 10 个 vendored 上游包使用 `opt-level = 2`、`debug = 0`；MioCube 自家代码保留回溯行号。
   - Windows `MioCube-Onboarding.exe` 构建统一走：`rtk proxy python3 scripts/build_nsh_windows.py [--check | --debug | --release]`；**日常功能调试与回归默认用 `--debug` 增量构建，仅吞吐／帧率性能测试或终验发布时打 `--release`**
 - **终验门禁与缓存维护**：提交前跑一次全门禁 `rtk proxy python3 scripts/cargo_cache.py gate --with-windows`（`rtc-probe` 自动仅校验含该特性的库与集成测试，避免重编其余 90 个无关测试）；查看或主动瘦身用 `cargo_cache.py inspect` / `cargo_cache.py prune`。
 - **防指纹乒乓**：共享单一 `target/` 禁止源码树或路径依赖不一致的多个 worktree 交替跑 `cargo`；并行仅用于只读预研、无编译编码与只读双审，编译测试在同一工作树合并执行。

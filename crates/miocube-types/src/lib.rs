@@ -14,6 +14,7 @@ pub mod desktop_stream;
 pub mod device;
 pub mod files;
 pub mod host_ipc;
+pub use host_ipc::notifications;
 pub mod links;
 pub mod profile_key;
 pub mod virtual_network;

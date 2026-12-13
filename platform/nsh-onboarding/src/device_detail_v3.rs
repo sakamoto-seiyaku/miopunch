@@ -38,6 +38,7 @@ pub struct DeviceDetailCallbacks {
     pub actions: DeviceActions,
     pub developer_debug: Signal<bool>,
     pub service_tools: Rc<dyn Fn() -> View>,
+    pub notifications: Rc<dyn Fn(&str) -> AnyElement>,
     pub back: Rc<dyn Fn()>,
     /// Handle guest mode explicitly; this slot must not mount the member workbench for guests.
     pub files: Rc<dyn Fn(&str, &DeviceDetailMode) -> AnyElement>,
@@ -144,10 +145,13 @@ pub fn device_detail_view(
                                 // Only selection or route type changes remount the pane;
                                 // live snapshots update the controls inside the pane.
                                 dynamic(move || match active_tab.get() {
-                                    DeviceDetailTab::Overview => overview(
-                                        state, device, peer_id.clone(), &mode, selected_tab,
-                                        expanded, callbacks.developer_debug, p,
-                                    ).into_element(),
+                                    DeviceDetailTab::Overview => view().flex_col().gap(px(14.0))
+                                        .child(overview(
+                                            state, device, peer_id.clone(), &mode, selected_tab,
+                                            expanded, callbacks.developer_debug, p,
+                                        ))
+                                        .child((!guest).then(|| (callbacks.notifications)(&peer_id)))
+                                        .into_element(),
                                     DeviceDetailTab::LocalServices => {
                                         view()
                                             .flex_col()
@@ -506,6 +510,9 @@ fn overview(
         expires_at,
     } = mode
     {
+        if *service == AclService::Notifications {
+            return view().child(invalid_peer(p));
+        }
         let files = *service == AclService::Files;
         return view()
             .flex_col()

@@ -1069,7 +1069,7 @@ pub(super) fn remote_action_available(
     device: &Device,
     service: AclService,
 ) -> bool {
-    if device.own || !network_available(snapshot) {
+    if snapshot.guest_mode || device.own || !network_available(snapshot) {
         return false;
     }
     let Ok(peer) = device.id.parse::<NodeId>() else {

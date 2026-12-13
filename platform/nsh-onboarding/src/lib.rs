@@ -23,6 +23,7 @@ pub mod launch;
 mod links;
 mod network_v3;
 mod node;
+mod notifications_v3;
 mod onboarding_v3;
 mod recovery_v3;
 mod settings_v3;
@@ -130,6 +131,7 @@ pub(crate) struct Ui {
     pairing_draft: Signal<String>,
     confirm_entry: Signal<bool>,
     overlay: Signal<Option<Overlay>>,
+    notifications: notifications_v3::Panel,
     close_to_tray: Signal<bool>,
     netcheck_expanded: Signal<bool>,
     developer_debug: Signal<bool>,
@@ -202,6 +204,7 @@ impl Route {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
+    Notifications,
     AddOrShare,
     Invite,
     AlreadyJoined,
@@ -298,6 +301,7 @@ impl Ui {
             pending_deep_link: signal(None),
             pairing_draft: signal(String::new()),
             overlay: signal(None),
+            notifications: notifications_v3::Panel::new(),
             close_to_tray: signal(DEFAULT_CLOSE_TO_TRAY),
             netcheck_expanded: signal(false),
             developer_debug: signal(false),
@@ -316,8 +320,22 @@ impl Ui {
     }
 
     fn send(&self, action: Action) {
+        if !self
+            .state
+            .with_untracked(|s| notifications_v3::permitted(s, &action))
+        {
+            self.message.set("通知同步仅限当前网络的成员设备。".into());
+            return;
+        }
+        let pause = matches!(action, Action::PauseNetwork);
+        if pause {
+            self.suspend_notifications();
+        }
         self.message.set(String::new());
         if self.worker.submit(self.scope, action).is_err() {
+            if pause {
+                self.notifications.suspended.set(false);
+            }
             self.message.set("后台节点未响应。".into());
         }
     }
@@ -341,9 +359,34 @@ impl Ui {
         #[cfg(windows)]
         let next_selection = next.files.selection_id();
         element::batch(|| {
+            if replaced
+                || !notifications_v3::active(&next)
+                || matches!(
+                    next.notifications.receive,
+                    miocube_types::notifications::NotificationCapabilityState::Suspended
+                        | miocube_types::notifications::NotificationCapabilityState::Detached
+                )
+            {
+                self.clear_notifications(
+                    replaced || next.guest_mode || next.stage == Stage::Removed,
+                );
+            }
             if replaced {
                 self.message.set(String::new());
                 self.close_overlay();
+            }
+            let resumed = self
+                .state
+                .with_untracked(|old| !notifications_v3::active(old));
+            if (resumed || replaced || next.last_error.is_some()) && notifications_v3::active(&next)
+            {
+                #[cfg(windows)]
+                let exiting = self.quitting.get_untracked();
+                #[cfg(not(windows))]
+                let exiting = false;
+                if !exiting {
+                    self.notifications.suspended.set(false);
+                }
             }
             if stage_changed && confirms_entry(&next.stage) {
                 self.confirm_entry.set(true);
@@ -748,6 +791,10 @@ impl Ui {
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .bg(p.bg_canvas)
+                .child(when(
+                    move || self.state.with(notifications_v3::active),
+                    move || self.notification_bar(p),
+                ))
                 .child(
                     view()
                         .flex_col()
@@ -839,6 +886,7 @@ impl Ui {
                     actions: self.device_actions(),
                     developer_debug: self.developer_debug,
                     service_tools: Rc::new(move || self.service_tools(p)),
+                    notifications: Rc::new(move |id| self.notification_device(id, p)),
                     back: Rc::new(move || self.navigate(Route::Devices)),
                     files: Rc::new(move |_id, mode| {
                         #[cfg(any(
@@ -963,6 +1011,7 @@ impl Ui {
     fn overlay_view(self, overlay: Overlay, p: UiPalette) -> AnyElement {
         let close = move || self.close_overlay();
         match overlay {
+            Overlay::Notifications => self.notification_drawer(p),
             Overlay::AddOrShare => modal_backdrop_card("添加设备或分享", close, p)
                 .child(when(
                     move || self.state.with(|state| state.administrator),
@@ -1037,6 +1086,7 @@ impl Ui {
     fn load_preferences(self, store: Option<ui_preferences::UiPreferencesStore>, debug_env: bool) {
         if let Some(store) = store {
             let prefs = store.load();
+            self.notifications.preview.set(prefs.notification_preview);
             self.close_to_tray.set(prefs.close_to_tray);
             self.developer_debug.set(prefs.developer_debug || debug_env);
             self.preferences.set(Some(store));
@@ -1084,6 +1134,7 @@ impl Ui {
 
     #[cfg(all(target_os = "linux", feature = "linux-gui"))]
     fn quit(self) {
+        self.suspend_notifications();
         node::linux::request_exit();
     }
 
@@ -1114,6 +1165,7 @@ impl Ui {
             return;
         }
         let (done, closed) = tokio::sync::oneshot::channel();
+        self.suspend_notifications();
         self.quitting.set(true);
         self.send(Action::Quit(done));
         self.owner.run(|| {
@@ -1122,6 +1174,7 @@ impl Ui {
                     Ok(Ok(())) => element::desktop::quit(),
                     result => {
                         self.quitting.set(false);
+                        self.notifications.suspended.set(false);
                         self.message.set(match result {
                             Ok(Err(error)) => error,
                             _ => "界面未能正常退出。".into(),
@@ -1278,6 +1331,7 @@ pub fn App(_props: AppProps) -> impl IntoElement {
             apply_tray_menu(Ui { scope, ..ui }, background_controls, paused, can_quit);
         });
     }
+    ui.mount_notifications();
     let mut updates = node::view_updates().subscribe();
     spawn(async move {
         loop {

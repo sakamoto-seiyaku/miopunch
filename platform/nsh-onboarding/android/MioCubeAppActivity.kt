@@ -55,7 +55,9 @@ class MioCubeAppActivity : Activity() {
         }
         val linkFlags = state?.getBooleanArray(QUEUED_LINKS)
         queued?.forEachIndexed { index, intent -> pendingIntents.add(intent to (linkFlags?.getOrNull(index) ?: false)) }
-        if (queued.isNullOrEmpty()) pendingIntents.add(intent to (state == null))
+        val mirror = AndroidNotificationBridge.isMirror(intent)
+        if (mirror && state == null) AndroidNotificationBridge.mirrorIntent(intent, hide = false)
+        if (!mirror && queued.isNullOrEmpty()) pendingIntents.add(intent to (state == null))
 
         try {
             NshShell.edgeToEdge(this)
@@ -79,7 +81,7 @@ class MioCubeAppActivity : Activity() {
             openWorkbench(
                 mount = ::mount,
                 hasIdentity = { HostService.hasIdentity(this) },
-                blocksAutoStart = { NativeAndroidBridge.nativeIsHostStopRequested() },
+                blocksAutoStart = { mirror || NativeAndroidBridge.nativeIsHostStopRequested() },
                 isRunning = { NativeAndroidBridge.nativeIsHostRunning() },
                 requestStart = { HostService.start(this) },
             )
@@ -135,6 +137,7 @@ class MioCubeAppActivity : Activity() {
     override fun onResume() {
         super.onResume()
         NativeAndroidBridge.attachResumed(this)
+        AndroidNotificationBridge.refresh()
         if (hasWindowFocus()) NativeAndroidBridge.attach(this)
         workbenchResumed = true
         backHost?.sync()
@@ -179,6 +182,10 @@ class MioCubeAppActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (AndroidNotificationBridge.isMirror(intent)) {
+            AndroidNotificationBridge.mirrorIntent(intent, hide = false)
+            return
+        }
         setIntent(intent)
         val view = nshView
         if (view == null) {
@@ -322,6 +329,7 @@ class MioCubeAppActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         // The framework dispatches NSH's Fragment-scoped permission requests.
         super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == NOTIFICATION_REQUEST) AndroidNotificationBridge.refresh()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

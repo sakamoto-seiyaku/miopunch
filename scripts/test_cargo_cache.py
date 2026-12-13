@@ -20,14 +20,22 @@ import cargo_cache as cache
 
 
 class CargoCacheTests(unittest.TestCase):
+    def setUp(self):
+        # These tests must never start the developer's installed daemon.
+        self.enterContext(patch.object(cache, 'resolve_sccache', return_value=None))
+
     def test_dev_profile_optimizes_vendor_members_and_hot_libraries(self):
         manifest = tomllib.loads((cache.ROOT / 'Cargo.toml').read_text())
         vendor = {Path(path).name for path in manifest['workspace']['members'] if path.startswith('vendor/')}
         config = tomllib.loads((cache.ROOT / '.cargo/config.toml').read_text())
         packages = config['profile']['dev']['package']
         self.assertEqual(set(packages), vendor | {'*', 'miocube-core', 'miocube-types'})
-        for package in packages.values():
+        for profile in ('dev', 'test'):
+            self.assertEqual(config['profile'][profile]['debug'], 'line-tables-only')
+            self.assertIs(config['profile'][profile]['incremental'], True)
+        for name, package in packages.items():
             self.assertEqual(package['opt-level'], 2)
+            self.assertEqual(package['debug'], 0 if name in vendor | {'*'} else 'line-tables-only', name)
 
     def test_nextest_schedules_long_cases_without_retry_or_fail_fast(self):
         profile = tomllib.loads((cache.ROOT / '.config/nextest.toml').read_text())['profile']['default']
@@ -453,6 +461,165 @@ class CargoCacheTests(unittest.TestCase):
             self.assertEqual(third['cacheBytes'], first['cacheBytes'])
 
 
+class SccacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.target = self.root / 'target'
+        self.directory = self.target / '.sccache'
+        self.address = self.directory / 'server.sock'
+        self.binary = self.root / 'bin/sccache'
+        self.binary.parent.mkdir()
+        self.binary.touch(mode=0o755)
+        self.env = {'PATH': str(self.binary.parent)}
+        self.enterContext(patch.object(Path, 'home', return_value=self.root))
+        self.enterContext(patch.object(cache, 'active_compilers', return_value=[]))
+        self.enterContext(patch.dict(os.environ, {'SCCACHE_CACHE_SIZE': '30G', 'MIOCUBE_MAX_CACHE_GIB': '200'}))
+
+    def test_discovery_prefers_path_then_executable_local_install(self):
+        local = self.root / '.local/bin/sccache'
+        local.parent.mkdir(parents=True)
+        local.touch(mode=0o755)
+        self.assertEqual(cache.resolve_sccache(self.env), self.binary)
+        self.binary.unlink()
+        self.assertEqual(cache.resolve_sccache(self.env), local)
+        local.chmod(0o644)
+        with patch.object(cache.subprocess, 'run') as probe:
+            self.assertNotIn('RUSTC_WRAPPER', cache.build_environment(self.target, self.env))
+            probe.assert_not_called()
+
+    def test_opt_out_and_external_wrapper_guard_precede_discovery(self):
+        with patch.object(cache.shutil, 'which') as which:
+            disabled = self.env | {'MIOCUBE_NO_SCCACHE': '1'}
+            result = cache.build_environment(self.target, disabled)
+            self.assertNotIn('RUSTC_WRAPPER', result)
+            self.assertNotIn('SCCACHE_DIR', result)
+            for name in ('RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER'):
+                with self.assertRaisesRegex(cache.CacheError, name):
+                    cache.build_environment(self.target, self.env | {name: str(self.binary)})
+            which.assert_not_called()
+        self.assertFalse(self.directory.exists())
+
+    def probe(self, command, *, env, check, timeout, **kwargs):
+        self.assertEqual(command[0], str(self.binary))
+        self.assertTrue(check)
+        self.assertLessEqual(timeout, 2)
+        self.assertEqual(env['SCCACHE_DIR'], str(self.directory))
+        self.assertEqual(env['SCCACHE_SERVER_UDS'], str(self.address))
+        self.assertNotIn('SCCACHE_SERVER_PORT', env)
+        self.assertNotIn('SCCACHE_BUCKET', env)
+        if command[1] == '--version':
+            stdout = 'sccache 0.21.0\n'
+        elif command[1] == '--start-server':
+            stdout = ''
+        else:
+            self.assertEqual(command[1:], ['--show-stats', '--stats-format=json'])
+            stdout = json.dumps({'effective_cache_mode': 'ReadWrite',
+                                 'cache_location': f'Local disk: "{self.directory}"'})
+        return subprocess.CompletedProcess(command, 0, stdout)
+
+    def test_shared_local_server_and_incremental_policy_across_lanes(self):
+        env = self.env | {'SCCACHE_SERVER_PORT': '4226', 'SCCACHE_BUCKET': 'remote', 'SCCACHE_DIR': '/elsewhere'}
+        with patch.object(cache.subprocess, 'run', side_effect=self.probe) as run, \
+                patch.object(cache, 'sccache_listening', side_effect=[False] + [True] * len(cache.LANES)):
+            for lane in ('workspace', *cache.LANES):
+                target = cache.lane_target_directory(self.target, lane)
+                options = env if lane == 'workspace' else env | {'SCCACHE_CACHE_SIZE': '12G'}
+                result = cache.build_environment(target, options)
+                self.assertEqual(result['RUSTC_WRAPPER'], str(self.binary))
+                self.assertEqual(result['CARGO_TARGET_DIR'], str(target))
+                self.assertEqual(result['CARGO_INCREMENTAL'], '1')
+                self.assertEqual(result['SCCACHE_ALLOW_INCREMENTAL'], '1')
+                self.assertEqual(result['SCCACHE_IGNORE_SERVER_IO_ERROR'], '1')
+                self.assertEqual(result['SCCACHE_CLIENT_SIDE'], '1')
+                self.assertEqual(result['SCCACHE_DIR'], str(self.directory))
+                self.assertEqual(result['SCCACHE_SERVER_UDS'], str(self.address))
+                self.assertEqual(result['SCCACHE_CACHE_SIZE'], options.get('SCCACHE_CACHE_SIZE', '30G'))
+        self.assertEqual(sum(call.args[0][1] == '--start-server' for call in run.call_args_list), 1)
+        self.assertNotIn('RUSTC_WRAPPER', env)
+
+    def test_failed_or_incompatible_probe_leaves_cargo_unwrapped(self):
+        version = subprocess.CompletedProcess([], 0, 'sccache 0.21.0')
+        started = subprocess.CompletedProcess([], 0, '')
+        for responses in ([PermissionError()], [subprocess.CompletedProcess([], 0, 'sccache 0.20.0')],
+                          [version, subprocess.CalledProcessError(1, 'sccache')],
+                          [version, subprocess.TimeoutExpired('sccache', 2)],
+                          [version, started, subprocess.CompletedProcess([], 0, 'bad json')],
+                          [version, started, subprocess.CompletedProcess([], 0, '{"effective_cache_mode":null}')],
+                          [version, started, subprocess.CompletedProcess([], 0, '{"effective_cache_mode":"ReadWrite",'
+                                                                                '"cache_location":"other"}')]):
+            with self.subTest(responses=responses), patch.object(cache.subprocess, 'run', side_effect=responses):
+                result = cache.build_environment(self.target, self.env)
+                self.assertNotIn('RUSTC_WRAPPER', result)
+                self.assertNotIn('SCCACHE_SERVER_UDS', result)
+                self.assertEqual(result['CARGO_INCREMENTAL'], '1')
+
+    def test_socket_length_counts_bytes_and_symlinks_are_not_followed(self):
+        long_target = self.root / ('長' * 30)
+        with patch.object(cache.subprocess, 'run') as run:
+            self.assertNotIn('RUSTC_WRAPPER', cache.build_environment(long_target, self.env))
+            run.assert_not_called()
+        self.target.mkdir()
+        other = self.root / 'other'
+        other.mkdir()
+        self.directory.symlink_to(other, target_is_directory=True)
+        with patch.object(cache.subprocess, 'run', side_effect=self.probe) as run:
+            self.assertNotIn('RUSTC_WRAPPER', cache.build_environment(self.target, self.env))
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertEqual(cache.prune_stale_outputs(self.target)['diskAfter']['sccacheBytes'], 0)
+
+    def entries(self):
+        bucket = self.directory / 'a/b'
+        bucket.mkdir(parents=True)
+        paths = []
+        for i in (1, 2):
+            entry = bucket / ('ab' + str(i) * 62)
+            entry.write_bytes(b'x' * 131072)
+            os.utime(entry, (i, i))
+            paths.append(entry)
+        return paths
+
+    def test_inspect_counts_once_and_normal_maintenance_preserves_sccache(self):
+        entries = self.entries()
+        nested = self.directory / 'debug/incremental'
+        nested.mkdir(parents=True)
+        with patch.object(cache, 'target_directory', return_value=self.target), \
+                patch.object(cache, 'ARTIFACTS', self.root / '.artifacts'), \
+                patch.object(sys, 'argv', ['cargo_cache.py', 'inspect']), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cache.main(), 0)
+        info = json.loads(out.getvalue())
+        self.assertGreaterEqual(info['sccacheBytes'], 262144)
+        self.assertEqual(info['sccacheBytes'], cache.directory_bytes(self.directory))
+        self.assertEqual(info['cacheBytes'], cache.directory_bytes(self.target))
+        self.assertEqual(info['totalManagedBytes'], info['cacheBytes'])
+        self.assertEqual(cache.cache_inventory(self.target / 'lanes/win')['sccacheBytes'], info['sccacheBytes'])
+        report = cache.prune_stale_outputs(self.target, keep_versions=1)
+        self.assertEqual(report['removedFiles'], 0)
+        self.assertEqual(report['diskAfter']['sccacheBytes'], info['sccacheBytes'])
+        cache.cleanup_incremental(self.target)
+        self.assertTrue(nested.is_dir())
+        self.assertTrue(all(entry.exists() for entry in entries))
+
+    def test_over_budget_prune_defers_live_server_then_trims_only_old_disk_keys(self):
+        old, fresh = self.entries()
+        tag = self.directory / 'CACHEDIR.TAG'
+        tag.write_text('metadata')
+        (self.directory / 'f').symlink_to(self.root, target_is_directory=True)
+        (old.parent / ('ab' + '0' * 62)).symlink_to(tag)
+        with patch.dict(os.environ, {'SCCACHE_CACHE_SIZE': '200K'}), \
+                patch.object(cache, 'sccache_listening', return_value=True):
+            self.assertIn('sccacheDeferred', cache.prune_stale_outputs(self.target))
+            self.assertTrue(old.exists())
+        with patch.object(cache, 'MAX_CACHE', cache.GIB), \
+                patch.dict(os.environ, {'MIOCUBE_MAX_CACHE_GIB': str(200 * 1024 / cache.GIB)}):
+            report = cache.prune_stale_outputs(self.target)
+        self.assertEqual(report['removedSccacheEntries'], [str(old)])
+        self.assertLess(report['diskAfter']['sccacheBytes'], report['diskBefore']['sccacheBytes'])
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertEqual(tag.read_text(), 'metadata')
+
+
 def workspace_host_packages():
     root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())
     packages = {root["package"]["name"]}
@@ -582,6 +749,7 @@ class FastTestTests(unittest.TestCase):
                 patch.object(cache, "android_skip_reason", return_value=android_skip), \
                 patch.object(cache, "fast_disk_state", return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}), \
                 patch.object(cache.shutil, "which", return_value="cargo-nextest" if nextest else None), \
+                patch.object(cache, "resolve_sccache", return_value=None), \
                 patch.object(cache.subprocess, "run", side_effect=run), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(stderr):
             code = cache.main()
@@ -647,8 +815,8 @@ class FastTestTests(unittest.TestCase):
     def test_node_inventory_selects_only_local_harness_tests(self):
         tests, command = cache.node_test_command(cache.ROOT / "browser-probe/harness")
         self.assertEqual([path.name for path in tests], [
-            "file-storage.test.mjs", "storage-journal.test.mjs", "test-android-pair-page.mjs",
-            "test-relay-cdp-observer.mjs", "test-rtc-capability.mjs",
+            "file-storage.test.mjs", "notifications-sync.test.mjs", "storage-journal.test.mjs",
+            "test-android-pair-page.mjs", "test-relay-cdp-observer.mjs", "test-rtc-capability.mjs",
         ])
         self.assertEqual([arg for arg in command if arg.endswith(".mjs")], list(map(str, tests)))
 

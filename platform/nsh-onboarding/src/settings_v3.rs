@@ -369,6 +369,13 @@ pub fn settings_page(
                 })),
         )
         .child(runtime)
+        .child(when(
+            move || {
+                ui.state
+                    .with(|s| !s.guest_mode && s.stage == node::Stage::Ready)
+            },
+            move || ui.notification_settings(p),
+        ))
         .child(netcheck_panel(ui, netcheck_expanded))
         .child(
             view()

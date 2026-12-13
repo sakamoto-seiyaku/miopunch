@@ -43,6 +43,7 @@ object NativeAndroidBridge {
         synchronized(initLock) {
             if (appContext == null) {
                 nativeInitAppContext(app, app.filesDir.absolutePath)
+                nativeNotificationInit()
                 appContext = app
                 try {
                     MioCubeVpnService.observeWifi(app)
@@ -120,6 +121,23 @@ object NativeAndroidBridge {
     @JvmStatic external fun nativeIsHostRunning(): Boolean
     @JvmStatic external fun nativeIsHostStopRequested(): Boolean
     @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
+
+    @JvmStatic private external fun nativeNotificationInit()
+    @JvmStatic external fun nativeNotificationSession(lease: Long, flags: Int): Long
+    @JvmStatic external fun nativeNotificationCurrent(lease: Long, session: Long, capture: Boolean): Boolean
+    @JvmStatic external fun nativeNotificationCanInvoke(lease: Long, session: Long, recipient: String): Boolean
+    @JvmStatic external fun nativeNotificationEvent(lease: Long, event: String): Boolean
+    @JvmStatic external fun nativeNotificationDetach(lease: Long)
+
+    @JvmStatic fun notificationCommand(lease: Long, session: Long, json: String?) =
+        AndroidNotificationBridge.command(lease, session, json)
+
+    @JvmStatic fun notificationPermissionFlags(): Int =
+        AndroidNotificationBridge.permissionFlags(checkNotNull(appContext))
+
+    @JvmStatic fun openNotificationListenerSettings(): Boolean = onMain(false) {
+        resumedActivity()?.let(AndroidNotificationBridge::openSettings) ?: false
+    }
 
     @JvmStatic fun hostWork(token: Long, id: Long, active: Boolean) =
         HostService.workProgress(token, "send:$id", active)

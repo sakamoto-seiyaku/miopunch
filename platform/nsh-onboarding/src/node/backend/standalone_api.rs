@@ -42,6 +42,17 @@ pub(super) async fn virtual_network_status(
     Ok(client.virtual_network_status().await)
 }
 
+pub(super) async fn set_notifications(
+    client: &NativeClient,
+    enabled: bool,
+) -> Result<(), ClientError> {
+    if enabled {
+        client.enable_notifications().await
+    } else {
+        client.disable_notifications().await
+    }
+}
+
 pub(super) async fn virtual_network_acl(
     client: &NativeClient,
     provider: Option<VerifyingKeyId>,
@@ -455,6 +466,12 @@ impl Controller {
     async fn standalone_set_service(&mut self, service: Service, enabled: bool) -> ApiResult {
         self.local_api_client()?;
         let action = match service {
+            Service::Notifications => {
+                set_notifications(self.local_api_client()?, enabled)
+                    .await
+                    .map_err(failed("could not change notification sync"))?;
+                return Ok(Response::Ok);
+            }
             Service::Clipboard => Action::ClipboardEnabled(enabled),
             Service::Files => Action::Files(crate::shares::Action::Receive(enabled)),
             _ => {

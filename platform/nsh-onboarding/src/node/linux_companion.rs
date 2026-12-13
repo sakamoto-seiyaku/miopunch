@@ -1,10 +1,17 @@
 //! Linux worker boundary. Mount from node.rs under Linux + host-runtime.
 //! The daemon owns every node command; the desktop owns only its local I/O.
 use super::NodeEpoch;
+pub use miocube_native::linux_notifications::{
+    Desktop as NotificationDesktop, NotificationSession,
+};
 use miocube_native::{
     client_host::HostLease,
     linux_desktop_session::{self, DesktopSession},
-    unix_local_api::companion::{Connection, Snapshot, discover},
+    native_client::NativeClient,
+    unix_local_api::{
+        CancellationToken,
+        companion::{Connection, Snapshot, discover},
+    },
 };
 use miocube_types::host_ipc::{
     LocalApiAccessTier as Tier, LocalApiRequest as Request, LocalApiResponse as Response,
@@ -29,6 +36,7 @@ pub struct Companion {
     snapshot: Option<Snapshot>,
     pub(super) generation: NodeEpoch,
     connection: Arc<()>,
+    notifications: Option<CancellationToken>,
     pub hidden: bool,
     suspended: bool,
 }
@@ -67,6 +75,7 @@ impl Launch {
                     scope
                 },
                 connection: Arc::new(()),
+                notifications: None,
                 hidden: false,
                 suspended: false,
             }));
@@ -85,7 +94,57 @@ impl Launch {
     }
 }
 
+/// Probe with NotificationDesktop::probe(false) unless monitoring has been
+/// explicitly authorized. Keep the session across minimize; shutdown on exit.
+pub async fn standalone_notifications(
+    client: &NativeClient,
+    desktop: NotificationDesktop,
+) -> io::Result<NotificationSession> {
+    desktop
+        .standalone(client.notifications(), CancellationToken::new())
+        .await
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        self.stop_notifications();
+    }
+}
+
 impl Companion {
+    /// Attach to the daemon already pinned by discovery, never to a fallback
+    /// standalone node. The session owns the private commands and event sink.
+    pub async fn notifications(
+        &mut self,
+        desktop: NotificationDesktop,
+    ) -> io::Result<NotificationSession> {
+        if self.suspended
+            || self
+                .view()
+                .is_none_or(|s| s.status.access_tier == Tier::ReadOnly)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self
+            .notifications
+            .as_ref()
+            .is_some_and(|stop| !stop.is_cancelled())
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let link = self.link.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let stop = CancellationToken::new();
+        let session = desktop.daemon(link, stop.clone()).await?;
+        self.notifications = Some(stop);
+        Ok(session)
+    }
+
+    fn stop_notifications(&mut self) {
+        if let Some(stop) = self.notifications.take() {
+            stop.cancel();
+        }
+    }
+
     pub fn desktop_capabilities() -> DesktopSession {
         linux_desktop_session::probe()
     }
@@ -113,6 +172,7 @@ impl Companion {
         if self.suspended {
             return Err(io::ErrorKind::NotConnected.into());
         }
+        let guard = self.notifications.take().map(CancellationToken::drop_guard);
         let before = self.snapshot.take();
         let (link, view) = if let Some(mut link) = self.link.take() {
             let view = link.snapshot().await?;
@@ -131,6 +191,8 @@ impl Companion {
                 || old.status.stage != view.status.stage
         }) {
             self.generation.advance();
+        } else if let Some(guard) = guard {
+            self.notifications = Some(guard.disarm());
         }
         self.snapshot = Some(view);
         self.link = Some(link);
@@ -145,6 +207,7 @@ impl Companion {
         if generation != self.generation || self.suspended || self.link.is_none() {
             return Err(io::ErrorKind::NotConnected.into());
         }
+        let guard = self.notifications.take().map(CancellationToken::drop_guard);
         let snapshot = self.snapshot.take().ok_or(io::ErrorKind::NotConnected)?;
         let mut link = self.link.take().ok_or(io::ErrorKind::NotConnected)?;
         // Check the pinned daemon and command scope without projecting all
@@ -172,6 +235,9 @@ impl Companion {
         };
         self.snapshot = Some(snapshot);
         self.link = Some(link);
+        if let Some(guard) = guard {
+            self.notifications = Some(guard.disarm());
+        }
         Ok(result)
     }
 
@@ -338,6 +404,7 @@ impl Companion {
             return Ok(());
         }
         self.close_window(suspend_local)?;
+        self.stop_notifications();
         self.link = None;
         self.snapshot = None;
         self.suspended = true;

@@ -60,6 +60,8 @@ pub mod linux_desktop_input;
 pub mod linux_desktop_session;
 #[cfg(target_os = "linux")]
 pub mod linux_desktop_stream;
+#[cfg(target_os = "linux")]
+pub mod linux_notifications;
 
 /// The desktop worker opens profile/node. Do not initialize a second identity
 /// there when the daemon would open a legacy flat profile instead.
@@ -95,6 +97,7 @@ mod native_desktop_input;
 mod native_link_throughput;
 mod native_member_links;
 mod native_member_services;
+pub mod native_notifications;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod netcheck;
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +113,8 @@ mod windows_clipboard_com;
 mod windows_desktop_input;
 #[cfg(windows)]
 mod windows_file_drag;
+#[cfg(windows)]
+pub mod windows_notifications;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod windows_service;
 use miocube_core::state_observation;

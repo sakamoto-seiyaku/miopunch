@@ -221,6 +221,7 @@ pub(crate) struct InviteArgs {
     #[arg(long, requires = "invite_kind", value_name = "SECS", value_parser = value_parser!(u64).range(1..))]
     pub ttl: Option<u64>,
     /// Issue a separate invitation per service. Repeated names are reported as errors.
+    /// Notifications are for network members only.
     #[arg(long, requires = "guest", value_name = "SVC")]
     pub service: Vec<String>,
     /// Save a note for each guest on this node only. The link does not include it.
@@ -319,11 +320,11 @@ pub(crate) enum FileCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum Acl {
+    /// List local service switches and explicit peer rules.
     Show,
-    Service {
-        name: String,
-        state: Switch,
-    },
+    /// Turn a service on or off, e.g. 'acl service notifications on'.
+    Service { name: String, state: Switch },
+    /// Allow or deny a member, e.g. 'acl peer phone notifications allow'.
     Peer {
         peer: String,
         service: String,

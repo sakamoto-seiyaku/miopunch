@@ -210,7 +210,9 @@ class HostService : Service() {
         override fun hasIdentity() = HostService.hasIdentity(this@HostService)
         override fun prepare(token: Long) =
             NativeAndroidBridge.nativePrepareHost(token, profileDirectory(this@HostService).absolutePath)
-        override fun commit(token: Long) = NativeAndroidBridge.nativeCommitHost(token)
+        override fun commit(token: Long) = NativeAndroidBridge.nativeCommitHost(token).also {
+            if (it) AndroidNotificationBridge.refresh()
+        }
         override fun abort(token: Long, detail: String) = NativeAndroidBridge.nativeAbortHost(token, detail)
         override fun stop(token: Long, byUser: Boolean) = NativeAndroidBridge.nativeStopHost(token, byUser)
         override fun completeStop(token: Long) = NativeAndroidBridge.nativeHostStoppedByUser(token)
@@ -219,7 +221,9 @@ class HostService : Service() {
         override fun trackWork(token: Long): () -> Unit {
             val owner = WorkLease(token, this@HostService)
             work = owner
+            AndroidNotificationBridge.start(applicationContext, token)
             return {
+                AndroidNotificationBridge.stop(token)
                 if (work === owner) work = null
                 owner.close()
             }

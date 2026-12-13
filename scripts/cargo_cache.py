@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,8 @@ NODE_HARNESS = ROOT / "browser-probe/harness"
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
 MAX_CACHE = 200 * GIB
+SCCACHE_SIZE = "30G"
+SCCACHE_TIMEOUT = 2
 LANES = ("nsh", "win", "wasm", "rtc")
 BUILD_TARGET = ContextVar("build_target", default=None)
 DEFAULT_KEEP_VERSIONS = 3
@@ -147,6 +151,86 @@ def build_command(command, jobs):
     return command
 
 
+def resolve_sccache(environment):
+    if environment.get("MIOCUBE_NO_SCCACHE") == "1":
+        return None
+    found = shutil.which("sccache", path=environment.get("PATH"))
+    if found:
+        return Path(found).absolute()
+    local = Path.home() / ".local/bin/sccache"
+    return local if local.is_file() and os.access(local, os.X_OK) else None
+
+
+@contextmanager
+def sccache_lock(directory):
+    # One startup at a time across processes and lanes; never lock compilation.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def sccache_listening(address):
+    try:
+        mode = address.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISSOCK(mode):
+        raise OSError(f"unsafe sccache socket: {address}")
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(0.25)
+        try:
+            client.connect(str(address))
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
+
+
+def with_sccache(target, environment):
+    """Only hand Cargo a wrapper after a bounded probe of this cache's server."""
+    try:
+        binary = resolve_sccache(environment)
+        if binary is None:
+            return environment
+        directory = cache_root(Path(target).resolve()) / ".sccache"
+        address = directory / "server.sock"
+        if len(str(address).encode("utf-8")) > 107:
+            return environment
+
+        # Use local disk only, even when the caller normally uses a remote backend.
+        # Compile in the calling sandbox, not in a daemon started by another lane.
+        managed = {k: v for k, v in environment.items() if not k.startswith("SCCACHE_")}
+        managed.update(SCCACHE_CONF=os.devnull, SCCACHE_DIR=str(directory),
+                       SCCACHE_CACHE_SIZE=environment.get("SCCACHE_CACHE_SIZE", SCCACHE_SIZE),
+                       SCCACHE_SERVER_UDS=str(address), SCCACHE_CLIENT_SIDE="1",
+                       SCCACHE_ALLOW_INCREMENTAL="1", SCCACHE_IGNORE_SERVER_IO_ERROR="1")
+
+        def probe(*args):
+            return subprocess.run([str(binary), *args], env=managed, check=True, timeout=SCCACHE_TIMEOUT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+
+        # Require the incremental opt-in and local fallback on late startup failure.
+        version = re.match(r"sccache (\d+)\.(\d+)\.", probe("--version"))
+        if not version or tuple(map(int, version.groups())) < (0, 21):
+            return environment
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with sccache_lock(directory):
+            if not sccache_listening(address):
+                probe("--start-server")
+            # --show-stats alone exits successfully with empty stats when offline.
+            info = json.loads(probe("--show-stats", "--stats-format=json"))
+            location = "Local disk: " + json.dumps(str(directory), ensure_ascii=False)
+            if (not isinstance(info, dict) or info.get("effective_cache_mode") is None
+                    or info.get("cache_location") != location):
+                return environment
+        managed["RUSTC_WRAPPER"] = str(binary)
+        return managed
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return environment
+
+
 def build_environment(target, environment=None, *, jobs=None):
     result = dict(os.environ if environment is None else environment)
     overrides = [key for key in result if key.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_"))]
@@ -159,6 +243,9 @@ def build_environment(target, environment=None, *, jobs=None):
               or key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))]
     if flags:
         raise CacheError("compiler flag/wrapper overrides split the cache: " + ", ".join(sorted(flags)))
+    # quick, gate and cross checks reuse the same lanes. Switching incremental
+    # per command would invalidate their fingerprints. SCCACHE_ALLOW_INCREMENTAL=1
+    # leaves incremental crates to Cargo and shares only cacheable non-incremental work.
     result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1")
     if jobs is not None:
         result.setdefault("CARGO_BUILD_JOBS", str(jobs))
@@ -167,7 +254,7 @@ def build_environment(target, environment=None, *, jobs=None):
     result.setdefault("RC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-windres")
     result.setdefault("RUST_TEST_STACK", "16777216")
     result.setdefault("RUST_MIN_STACK", result["RUST_TEST_STACK"])
-    return result
+    return with_sccache(target, result)
 
 
 def directory_bytes(path):
@@ -227,6 +314,15 @@ def disk_state(target, artifacts=None):
         art_bytes = artifact_bytes(art)
         tools_bytes = artifact_bytes(art / "tools")
         state.update(artifactsBytes=art_bytes, toolsBytes=tools_bytes, totalManagedBytes=size + art_bytes)
+    return state
+
+
+def cache_inventory(target, artifacts=None):
+    # du on the root already counts this space. Pay for a separate breakdown
+    # only in inspect/prune, not on the hot build-lease path.
+    state = disk_state(target, artifacts)
+    directory = cache_root(target.resolve()) / ".sccache"
+    state["sccacheBytes"] = directory_bytes(directory) if not directory.is_symlink() else 0
     return state
 
 
@@ -299,15 +395,20 @@ def run_with_deadline(command, *, timeout, **kwargs):
             raise
 
 
+def cache_limit():
+    try:
+        limit = int(float(os.environ.get("MIOCUBE_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
+    except (ValueError, OverflowError):
+        limit = 0
+    if limit <= 0:
+        raise CacheError("MIOCUBE_MAX_CACHE_GIB must be a positive number of GiB")
+    return limit
+
+
 @contextmanager
 def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True):
     if max_cache is None:
-        try:
-            max_cache = int(float(os.environ.get("MIOCUBE_MAX_CACHE_GIB", MAX_CACHE / GIB)) * GIB)
-        except (ValueError, OverflowError):
-            max_cache = 0
-        if max_cache <= 0:
-            raise CacheError("MIOCUBE_MAX_CACHE_GIB must be a positive number of GiB")
+        max_cache = cache_limit()
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -361,7 +462,7 @@ def maintenance_targets(target):
 def incremental_directories(target):
     candidates = [target / profile / "incremental" for profile in ("debug", "release")]
     for triple in target.iterdir() if target.exists() else ():
-        if triple.name != "lanes" and triple.is_dir() and not triple.is_symlink():
+        if triple.name not in ("lanes", ".sccache") and triple.is_dir() and not triple.is_symlink():
             candidates += [triple / profile / "incremental" for profile in ("debug", "release")]
     owned = []
     for path in candidates:
@@ -470,15 +571,62 @@ def cleanup_incremental(target, root=ROOT):
         return {"removedIncrementalCaches": removed, "diskAfter": disk_state(target)}
 
 
+def sccache_entries(directory):
+    # sccache disk keys are stored as a/b/ab<62 more hex digits>. Ignore
+    # metadata, temporary files, sockets, links and unknown future formats.
+    for first in directory.iterdir():
+        if not re.fullmatch("[0-9a-f]", first.name) or first.is_symlink() or not first.is_dir():
+            continue
+        for second in first.iterdir():
+            if not re.fullmatch("[0-9a-f]", second.name) or second.is_symlink() or not second.is_dir():
+                continue
+            key = re.compile(first.name + second.name + "[0-9a-f]{62}")
+            for entry in second.iterdir():
+                if key.fullmatch(entry.name):
+                    st = entry.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_blocks:
+                        yield st.st_mtime_ns, entry, st.st_blocks * 512
+
+
+def prune_sccache(target, state, limit):
+    # The daemon normally enforces its own LRU. Trim only a remaining quota
+    # excess, never while a server may still have the disk index in memory.
+    size = os.environ.get("SCCACHE_CACHE_SIZE", SCCACHE_SIZE).upper()
+    match = re.fullmatch(r"([0-9]{1,20})([KMGT]?)", size)
+    excess = state["cacheBytes"] - limit
+    if match:
+        units = {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB, "T": 1024 * GIB}
+        quota = int(match[1]) * units[match[2]]
+        excess = max(excess, state["sccacheBytes"] - quota)
+    directory = target / ".sccache"
+    if excess <= 0 or not state["sccacheBytes"] or directory.is_symlink() or target != cache_root(target):
+        return []
+    removed = []
+    with sccache_lock(directory):
+        try:
+            if sccache_listening(directory / "server.sock"):
+                return None
+        except OSError:
+            return None
+        for _, path, blocks in sorted(sccache_entries(directory)):
+            path.unlink()
+            removed.append(str(path))
+            excess -= blocks
+            if excess <= 0:
+                break
+    return removed
+
+
 def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, artifacts=None):
     """Bound compiled binaries, old hashed crate versions, receipts, and artifact runs."""
     if keep_versions < 1:
         raise CacheError("keep_versions must be at least 1")
+    limit = cache_limit()
     with maintenance_targets(target) as targets:
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
         now = time.time()
-        before = disk_state(target, artifacts=artifacts)
+        before = cache_inventory(target, artifacts)
         profiles = [prof for lane in targets for prof in profile_directories(lane)]
         removed_files = _bound_executables(profiles, keep_versions)
         for prof in profiles:
@@ -525,8 +673,16 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, 
             removed_receipts = prune_receipts(artifacts, keep=keep_versions)
             artifact_gc = prune_runs(store=artifacts, keep_runs=keep_versions)
             artifact_gc["removedReceipts"] = removed_receipts
-        after = disk_state(target, artifacts=artifacts)
+        after = cache_inventory(target, artifacts)
+        removed = prune_sccache(target, after, limit)
+        if removed:
+            removed_files += len(removed)
+            after = cache_inventory(target, artifacts)
         report = {"removedFiles": removed_files, "diskBefore": before, "diskAfter": after}
+        if removed is None:
+            report["sccacheDeferred"] = "server active or socket unavailable; prune after it is idle"
+        elif removed:
+            report["removedSccacheEntries"] = removed
         if artifact_gc is not None:
             report["artifactsPruned"] = artifact_gc
         return report
@@ -1288,9 +1444,9 @@ def main():
     gate = sub.add_parser("gate", help="run the full pre-commit verification check matrix")
     gate.add_argument("--with-windows", action="store_true", help="also check Windows x64 NSH target")
 
-    sub.add_parser("inspect", help="report free disk, Cargo target/ size, and .artifacts/ size")
+    sub.add_parser("inspect", help="report free disk, target/ including sccache, and .artifacts/ size")
     sub.add_parser("cleanup-incremental", help="remove incremental IR directories when idle")
-    prune = sub.add_parser("prune", help="bound executables, stale crate hashes, receipts, and artifact runs")
+    prune = sub.add_parser("prune", help="bound executables, stale crates, idle sccache, receipts, and runs")
     prune.add_argument("--keep-versions", type=int, default=DEFAULT_KEEP_VERSIONS)
 
     args = parser.parse_args()
@@ -1317,7 +1473,7 @@ def main():
         if args.action == "prune":
             report = prune_stale_outputs(target, keep_versions=args.keep_versions, artifacts=ARTIFACTS)
         elif args.action == "inspect":
-            report = disk_state(target, artifacts=ARTIFACTS)
+            report = cache_inventory(target, artifacts=ARTIFACTS)
         else:
             report = cleanup_incremental(target)
         print(json.dumps(report, indent=2))

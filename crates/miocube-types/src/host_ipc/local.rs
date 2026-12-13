@@ -872,6 +872,8 @@ pub struct LocalApiStatusDto {
     /// Live local data planes. `virtual_network` follows route status `running`,
     /// not the saved `enabled` preference. This list grants no access.
     pub active_services: Vec<String>,
+    #[serde(default)]
+    pub notifications: super::NotificationHostStatus,
     pub pending_actions: Vec<LocalApiPendingAction>,
 }
 

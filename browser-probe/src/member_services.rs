@@ -1,12 +1,15 @@
 //! Business streams owned separately from the browser's selected member session.
 use super::*;
 use crate::{
+    business_channel::{BusinessChannel, ChannelClass, ChannelContext, ChannelFailure},
     channel_stream::{BoundChannel, ChannelHandle, Pairings, open_scoped_terminal},
     connection_coordinator::{AttemptContext, ConnectError, ContactDialFailure as Failure},
     data_stream::DataStream,
     forwarding::ChannelRequest,
+    notifications::{Link, Subscription},
 };
 use iroh::endpoint::{MemberConnection, MemberStream, MemberStreamLease, StreamControl};
+use miocube_core::notifications::{NotificationScope, NotificationsOpen};
 use miocube_core::transport_flow::{self, FlowEnd, classify_connection_error};
 use n0_future::time::Instant;
 use std::{cell::RefCell, collections::BTreeMap, io, rc::Rc};
@@ -73,21 +76,48 @@ impl From<Connection> for ServiceConnection {
     }
 }
 
-pub(super) struct ServiceScope {
-    flow: std::sync::Weak<MemberFlow>,
-    alpn: Vec<u8>,
+pub(super) enum ServiceScope {
+    Stream {
+        flow: std::sync::Weak<MemberFlow>,
+        alpn: Vec<u8>,
+    },
+    // Track the entire subscription, including dials and gaps between pairs.
+    Notifications {
+        scope: NotificationScope,
+        cancel: CancellationToken,
+    },
 }
 impl ServiceScope {
     pub(super) fn is_live(&self) -> bool {
-        self.flow.strong_count() != 0
+        match self {
+            Self::Stream { flow, .. } => flow.strong_count() != 0,
+            Self::Notifications { cancel, .. } => !cancel.is_cancelled(),
+        }
     }
     pub(super) fn refresh(&self, saved: &SavedNode, network_changed: bool) -> bool {
-        let Some(flow) = self.flow.upgrade() else {
+        let (flow, alpn) = match self {
+            Self::Notifications { scope, cancel } => {
+                if network_changed
+                    || saved.guest.is_some()
+                    || saved.stage() != "Complete"
+                    || saved
+                        .service_access()
+                        .ok()
+                        .and_then(|access| access.notification_access(*scope, true))
+                        .is_none()
+                {
+                    cancel.cancel();
+                }
+                return !cancel.is_cancelled();
+            }
+            Self::Stream { flow, alpn } => (flow, alpn.as_slice()),
+        };
+        let Some(flow) = flow.upgrade() else {
             return false;
         };
-        if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), &self.alpn) {
+        if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), alpn) {
             flow.abort(
-                if self.alpn == crate::file_transfer::FILE_ALPN {
+                if alpn == crate::file_transfer::FILE_ALPN {
                     let code = crate::file_transfer::stop_code(
                         crate::file_transfer::FileError::AccessRevoked,
                     );
@@ -140,7 +170,7 @@ impl ServiceConnection {
         let Self::Member(flow) = self else {
             return Ok(());
         };
-        gate.track_service(ServiceScope {
+        gate.track_service(ServiceScope::Stream {
             flow: Arc::downgrade(flow),
             alpn: alpn.to_vec(),
         })
@@ -526,6 +556,133 @@ impl ServiceDialer {
             .track(&self.gate, service.legacy_alpn())
             .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
         Ok((transport, stream, request))
+    }
+
+    pub(super) fn start_notifications(
+        &self,
+        subscription: Subscription,
+        budget: Arc<ChannelContext>,
+    ) -> Result<(), JsValue> {
+        let Subscription { link, outgoing } = subscription;
+        self.gate.track_service(ServiceScope::Notifications {
+            scope: link.scope,
+            cancel: link.cancel.clone(),
+        })?;
+        let dialer = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let channel = Arc::new(BusinessChannel::new(budget, ChannelClass::Notifications));
+            let network = dialer.carry_notifications(&channel, &link);
+            tokio::select! {
+                biased;
+                _ = link.cancel.cancelled() => (),
+                _ = channel.run_direct(network) => (),
+                _ = link.io(channel.clone(), outgoing) => (),
+            }
+            link.ended();
+        });
+        Ok(())
+    }
+
+    // Tag 17 has no ALPN dial path. Resolve the current route at each
+    // attempt and only ever borrow the admitted, fused member connection.
+    async fn notifications_channel(
+        &self,
+        link: &Link,
+        attempt: AttemptContext,
+        previous: Option<&ChannelRequest>,
+    ) -> Result<(ServiceConnection, BoundChannel, ChannelRequest), Failure> {
+        let denied = Failure::Terminal(ConnectError::IdentityOrAdmissionRejected);
+        let peer = iroh::EndpointId::from_bytes(link.scope.peer.as_bytes()).map_err(|_| denied)?;
+        self.dials
+            .setup(None, &attempt, async |_| {
+                let denied = || Failure::Terminal(ConnectError::IdentityOrAdmissionRejected);
+                let saved = self.gate.installed().await.map_err(|_| denied())?;
+                if !link.permitted() || !BrowserGate::permits(&saved, peer, FUSED_MEMBER_ALPN) {
+                    return Err(denied());
+                }
+                let address = if self.relay.enabled() {
+                    saved.service_address_for(peer)
+                } else {
+                    saved.address_for(peer)
+                }
+                .map_err(|_| denied())?;
+                drop(saved);
+                let member = self.acquire_member(address, FUSED_MEMBER_ALPN).await?;
+                if !link.permitted() {
+                    return Err(denied());
+                }
+                let (handle, stream, request) = BoundChannel::open_member(
+                    &member,
+                    MemberService::NotificationsChannel,
+                    previous,
+                )
+                .await
+                .map_err(member_failure)?;
+                Ok((ServiceConnection::paired(member, handle), stream, request))
+            })
+            .await
+    }
+
+    async fn carry_notifications(
+        &self,
+        channel: &BusinessChannel,
+        link: &Link,
+    ) -> Result<(), ChannelFailure> {
+        let attempt = self.submit(&link.cancel);
+        let initial_deadline = attempt.deadline;
+        let first = self
+            .notifications_channel(link, attempt, None)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Terminal(cause) | Failure::Unavailable(cause) => cause,
+            })?;
+        channel
+            .carry_with_recovery(
+                first,
+                |stream, request, deadline| async move {
+                    if !link.permitted() {
+                        return Err("notification access revoked".into());
+                    }
+                    let generation = request.generation;
+                    let open = NotificationsOpen::new(request);
+                    let stream = stream
+                        .open_notifications(&open, deadline.or(Some(initial_deadline)))
+                        .await?;
+                    link.ready(generation)?;
+                    Ok(stream)
+                },
+                |at, mut previous| async move {
+                    link.interrupted()?;
+                    loop {
+                        let attempt = AttemptContext::new(at, link.cancel.clone());
+                        match self
+                            .notifications_channel(link, attempt, Some(&previous))
+                            .await
+                        {
+                            Ok(pair) => return Ok(pair),
+                            Err(Failure::Terminal(cause)) => return Err(cause.into()),
+                            Err(Failure::Unavailable(ConnectError::DeadlineExceeded)) => {
+                                return Err(crate::business_channel::RecoveryExpired.into());
+                            }
+                            Err(Failure::Unavailable(_)) => {
+                                previous = previous.next_attempt()?;
+                                let retry = self
+                                    .gate
+                                    .service_snapshot()
+                                    .map_err(|_| "notification policy unavailable")?
+                                    .resources
+                                    .as_ref()
+                                    .map(|r| r.maintenance.path_retry_base_ms)
+                                    .unwrap_or_else(|| {
+                                        BrowserMaintenancePolicy::default().path_retry_base_ms
+                                    });
+                                n0_future::time::sleep(Duration::from_millis(retry)).await;
+                            }
+                        }
+                    }
+                },
+            )
+            .await
     }
 
     pub(super) async fn file_channel(
@@ -1066,7 +1223,7 @@ pub(super) fn receive_members(
                                 let transport = ServiceConnection::paired(connection, handle);
                                 let origin = stream.carrier_origin();
                                 files.receive_member(transport, stream, origin);
-                            } else {
+                            } else if service == MemberService::Clipboard {
                                 let transport = ServiceConnection::member(connection, stream);
                                 if transport.track(&gate, service.legacy_alpn()).is_ok() {
                                     let _ = clipboard.run(transport).await;

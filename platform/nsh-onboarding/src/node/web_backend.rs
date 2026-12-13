@@ -227,3 +227,117 @@ mod tests {
         assert!(snapshot.web["request_id"].is_null());
     }
 }
+
+// Private page-local feed. In particular, never put intents or replies in
+// Action::Web: the normal command queue outlives a visible page.
+use miocube_types::notifications::{
+    NotificationActionOutcomeDto, NotificationFeedItemDto, NotificationHostCommand,
+    NotificationHostEvent, NotificationHostStatus,
+};
+
+#[wasm_bindgen(raw_module = "./miocube_web_host.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = getNotificationStatus)]
+    fn notification_status() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = getNotificationCards)]
+    fn notification_cards() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = setNotificationPreferences)]
+    fn set_preferences(peer: &str, prefs: &JsValue) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = sendNotificationIntent)]
+    fn send_intent(
+        peer: &str,
+        epoch: &str,
+        item: &str,
+        revision: &str,
+        intent: &JsValue,
+    ) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = requestBrowserNotificationPermission)]
+    pub(crate) fn request_permission() -> js_sys::Promise;
+    #[wasm_bindgen(js_name = onNotificationFeedChange)]
+    fn listen(callback: &Closure<dyn FnMut(JsValue)>) -> js_sys::Function;
+}
+
+fn json_text(value: JsValue) -> Option<String> {
+    js_sys::JSON::stringify(&value).ok()?.as_string()
+}
+
+pub(crate) fn read_notifications() -> Option<(NotificationHostStatus, Vec<NotificationFeedItemDto>)>
+{
+    let status = json_text(notification_status().ok()?)?;
+    let cards = json_text(notification_cards().ok()?)?;
+    Some((
+        serde_json::from_str(&status).ok()?,
+        serde_json::from_str(&cards).ok()?,
+    ))
+}
+
+pub(crate) fn watch_notifications(ui: crate::Ui) {
+    // JS microtasks run outside the NSH reactive graph. Wake an owner-bound
+    // task instead of dereferencing Signal handles in a browser callback.
+    let (wake, mut changes) = tokio::sync::mpsc::channel(256);
+    let callback = Closure::<dyn FnMut(JsValue)>::new(move |value| {
+        let command = json_text(value)
+            .and_then(|raw| serde_json::from_str::<NotificationHostCommand>(&raw).ok());
+        let _ = wake.try_send(command);
+    });
+    nsh_core::prelude::spawn(async move {
+        while let Some(command) = changes.recv().await {
+            if ui.state.with_untracked(|s| s.scope == ui.scope) {
+                ui.refresh_notifications(command);
+            }
+        }
+    });
+    let unsubscribe = listen(&callback);
+    nsh_core::element::cleanup(move || {
+        let _ = unsubscribe.call0(&JsValue::UNDEFINED);
+        drop(callback);
+    });
+}
+
+pub(crate) fn submit_notification(ui: crate::Ui, event: NotificationHostEvent) -> bool {
+    match event {
+        NotificationHostEvent::Preferences {
+            peer, preferences, ..
+        } => {
+            let Ok(value) = js_sys::JSON::parse(&json!(preferences).to_string()) else {
+                return false;
+            };
+            set_preferences(&peer.to_string(), &value).is_ok()
+        }
+        NotificationHostEvent::Intent {
+            origin_device_id,
+            epoch,
+            item_id,
+            revision,
+            intent,
+            ..
+        } => {
+            let Ok(value) = js_sys::JSON::parse(&json!(intent).to_string()) else {
+                return false;
+            };
+            let promise = send_intent(
+                &origin_device_id.to_string(),
+                json!(epoch).as_str().unwrap(),
+                json!(item_id).as_str().unwrap(),
+                &revision.0.to_string(),
+                &value,
+            );
+            let key = (origin_device_id, epoch, item_id, revision);
+            nsh_core::prelude::spawn(async move {
+                // Pending / Result normally arrive via the listener. Immediate
+                // rejection has no Pending, but still consumes this UI attempt.
+                let outcome = match resolve(promise).await {
+                    Ok(value) if value.is_null() => return,
+                    Ok(value) => json_text(value).and_then(|raw| serde_json::from_str(&raw).ok()),
+                    Err(_) => None,
+                };
+                ui.browser_outcome(
+                    key,
+                    outcome.unwrap_or(NotificationActionOutcomeDto::Unknown),
+                );
+            });
+            true
+        }
+        _ => false,
+    }
+}

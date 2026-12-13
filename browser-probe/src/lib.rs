@@ -4,6 +4,10 @@
 #[cfg(any(target_arch = "wasm32", test))]
 mod config_contract;
 #[cfg(any(target_arch = "wasm32", test))]
+mod notifications;
+#[cfg(target_arch = "wasm32")]
+pub use notifications::BrowserNotifications;
+#[cfg(any(target_arch = "wasm32", test))]
 mod rotation_contract;
 #[cfg(any(target_arch = "wasm32", test))]
 mod standby_schedule;

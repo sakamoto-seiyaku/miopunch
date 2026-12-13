@@ -9,6 +9,20 @@ pub(crate) struct AndroidHostSnapshot<C> {
     pub(crate) client: Option<C>,
 }
 
+impl<C> AndroidHostSnapshot<C> {
+    /// Notification callbacks never reserve a start or observe a prepared host.
+    pub(super) fn client_for(self, generation: u64) -> Option<C> {
+        if self.generation > 0
+            && self.generation as u64 == generation
+            && self.phase == AndroidHostState::Running
+        {
+            self.client
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) trait Host {
     type Client;
     fn client(&self) -> Self::Client;
@@ -585,6 +599,8 @@ mod tests {
         assert!(lease.commit(start).is_none());
         assert!(lease.begin_abort(start, "late abort".into()).is_none());
         assert!(lease.commit(restart).is_some());
+        assert!(lease.snapshot().client_for(start as u64).is_none());
+        assert!(lease.snapshot().client_for(restart as u64).is_some());
         lease.opened(start, Ok(Some(TestHost::default())));
         assert_eq!(lease.service_command(start, true), restart);
         assert!(lease.begin_retirement(stop).is_none());

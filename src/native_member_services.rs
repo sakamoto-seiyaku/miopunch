@@ -279,6 +279,12 @@ where
     M: Future<Output = Result<T, ClientError>>,
     G: Future<Output = Result<T, ClientError>>,
 {
+    if service == MemberService::NotificationsChannel {
+        if !gate.member_contact_allowed(target.id) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        return member(target).await;
+    }
     let alpn = if service == MemberService::Clipboard {
         crate::clipboard::CLIPBOARD_ALPNS[0]
     } else {
@@ -727,6 +733,7 @@ pub(crate) struct MemberServices {
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) clipboard: Arc<crate::native_clipboard::NativeClipboard>,
+    pub(crate) notifications: Arc<crate::native_notifications::NotificationRuntime>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
     pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
     pub(crate) virtual_network: Arc<crate::virtual_network::NativeVirtualNetwork>,
@@ -996,6 +1003,9 @@ impl MemberServices {
                 }
                 MemberService::ClipboardFileChannel => {
                     self.clipboard.receive_file_channel(stream);
+                }
+                MemberService::NotificationsChannel => {
+                    self.notifications.receive(stream).await;
                 }
                 MemberService::DesktopInput => {
                     let _ = self.desktop_input.receive(stream, desktop_datagrams).await;

@@ -185,19 +185,20 @@ pub enum Service {
     Terminal,
     DesktopInput,
     DesktopStream,
+    Notifications,
 }
 impl Service {
     /// One supported invitation boundary shared by encoders and platform APIs.
     pub fn guest_supported(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Files
-                | Self::Clipboard
-                | Self::TcpForward
-                | Self::UdpForward
-                | Self::Web
-                | Self::Terminal
-        )
+            | Self::Clipboard
+            | Self::TcpForward
+            | Self::UdpForward
+            | Self::Web
+            | Self::Terminal => true,
+            Self::DesktopInput | Self::DesktopStream | Self::Notifications => false,
+        }
     }
 }
 
@@ -748,6 +749,21 @@ enum VirtualAuthority {
 }
 
 impl ServiceAction {
+    fn validate_guest_scope(&self) -> Result<(), PolicyError> {
+        match self {
+            Self::InviteGuest { service, .. } if !service.guest_supported() => {
+                Err(PolicyError::Rejected)
+            }
+            // Preserve legacy signed desktop rules, including their inert guest bit.
+            Self::SetRule {
+                service: Service::Notifications,
+                rule,
+                ..
+            } if rule.guests => Err(PolicyError::Rejected),
+            _ => Ok(()),
+        }
+    }
+
     fn virtual_authority(&self) -> Option<(VirtualAuthority, Option<VerifyingKey>)> {
         use VirtualAuthority::*;
         let authority = match self {
@@ -1395,6 +1411,42 @@ pub enum ServiceDeniedReason {
 }
 
 impl ServiceAccess {
+    /// Resolve both directions against the same signed provider rule. A missing
+    /// legacy declaration or rule cannot grant notification access.
+    pub fn notification_access(
+        &self,
+        scope: crate::notifications::NotificationScope,
+        user_consented: bool,
+    ) -> Option<crate::notifications::NotificationAccess> {
+        use crate::notifications::{Direction, NotificationAccess};
+        let service = Service::Notifications;
+        let peer = VerifyingKey::from_bytes(scope.peer.as_bytes()).ok()?;
+        let (provider, recipient) = match scope.direction {
+            Direction::Provide => (self.local, peer),
+            Direction::Receive => (peer, self.local),
+        };
+        if !user_consented
+            || peer == self.local
+            || !self.member(provider)
+            || !self.member(recipient)
+            || !self
+                .current_declaration(provider, service)
+                .is_some_and(|d| d.capable && d.enabled)
+            || !self
+                .ledger
+                .rule(provider, service)
+                .rule
+                .allows_member(recipient)
+        {
+            return None;
+        }
+        Some(NotificationAccess {
+            network: self.ledger.anchor?.into(),
+            local: miocube_types::NodeId::from_bytes(*self.local.as_bytes()),
+            scope,
+        })
+    }
+
     /// A member pair or a current guest grant can contact the service in either
     /// direction. Opening a local target still requires the provider's ACL.
     pub fn can_contact_service(&self, service: Service, peer: VerifyingKey) -> bool {
@@ -2136,6 +2188,7 @@ impl ServiceLedger {
         key: &SigningKey,
         command: ServiceAction,
     ) -> Result<Vec<u8>, PolicyError> {
+        command.validate_guest_scope()?;
         if let ServiceAction::SetSubnetRule {
             site_id,
             approved_prefix,
@@ -4006,6 +4059,7 @@ impl ServiceLedger {
         header: &Header<Extension>,
     ) -> Result<(), PolicyError> {
         let e = &header.extensions;
+        e.command.validate_guest_scope()?;
         e.check_frontier()?;
         if header.size() as usize > MAX_RECORD_BYTES + 40 * e.parents().count() {
             return Err(PolicyError::History);
@@ -4255,6 +4309,9 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         now: u64,
     ) -> bool {
+        if !service.guest_supported() {
+            return false;
+        }
         self.guests.values().any(|entry| {
             entry.status.provider == provider
                 && entry.status.service == service
@@ -4342,6 +4399,163 @@ mod tests {
     }
 
     #[test]
+    fn notification_invitation_and_guest_rule_rejected_on_author_and_merge() {
+        let signer = SigningKey::generate();
+        let other = SigningKey::generate();
+        let (anchor, auth) = test_auth(&other, &signer);
+        let ledger = ServiceLedger::default();
+        let provider = signer.verifying_key();
+        let service = Service::Notifications;
+        assert_eq!(serde_json::to_value(service).unwrap(), "notifications");
+        assert!(!service.guest_supported());
+        for command in [
+            ServiceAction::InviteGuest {
+                provider,
+                service,
+                token_hash: Hash::digest([7u8; 32]),
+                created: 1,
+                expires: 2,
+            },
+            ServiceAction::SetRule {
+                provider,
+                service,
+                previous: None,
+                rule: ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            },
+        ] {
+            assert!(matches!(
+                ledger.author(anchor, &auth, &signer, command.clone()),
+                Err(PolicyError::Rejected)
+            ));
+            let bytes = Header::<Extension>::builder()
+                .build(
+                    &signer,
+                    Extension {
+                        version: 1,
+                        anchor,
+                        nonce: [1; 16],
+                        management: auth.tips(),
+                        command,
+                        dependencies: vec![],
+                        dependency_chunks: None,
+                    },
+                )
+                .encode();
+            assert!(ledger.merge(anchor, &auth, &[bytes]).is_err());
+        }
+    }
+
+    #[test]
+    fn old_signed_services_do_not_grant_notifications() {
+        use crate::notifications::{Direction, NotificationScope};
+        let signer = SigningKey::generate();
+        let other = SigningKey::generate();
+        let (anchor, mut auth) = test_auth(&SigningKey::generate(), &signer);
+        let grant = crate::management_auth::ManagementRecord::author(
+            &auth,
+            &signer,
+            crate::management_action::ManagementAction::AddMember(other.verifying_key()),
+            None,
+        )
+        .unwrap();
+        auth.accept(grant.header()).unwrap();
+        let provider = signer.verifying_key();
+        let mut ledger = ServiceLedger::default();
+        let mut history = vec![];
+        for service in [
+            Service::Files,
+            Service::Clipboard,
+            Service::TcpForward,
+            Service::UdpForward,
+            Service::Web,
+            Service::Terminal,
+            Service::DesktopInput,
+            Service::DesktopStream,
+        ] {
+            let bytes = ledger
+                .author(
+                    anchor,
+                    &auth,
+                    &signer,
+                    ServiceAction::Declare {
+                        provider,
+                        service,
+                        previous: None,
+                        capable: true,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            ledger = ledger
+                .merge(anchor, &auth, std::slice::from_ref(&bytes))
+                .unwrap();
+            history.push(bytes);
+        }
+        let ledger = ServiceLedger::replay(anchor, &auth, &history).unwrap();
+        assert_eq!(ledger.declarations().len(), 8);
+        let mut access = ServiceAccess {
+            local: provider,
+            auth,
+            ledger,
+        };
+        let service = Service::Notifications;
+        assert!(access.current_declaration(provider, service).is_none());
+        assert_eq!(
+            access.ledger.rule(provider, service).rule,
+            ServiceRule::default()
+        );
+        let scope = NotificationScope {
+            peer: miocube_types::NodeId::from_bytes(*other.verifying_key().as_bytes()),
+            direction: Direction::Provide,
+            user_session: miocube_types::notifications::NotificationCounter(1),
+            generation: miocube_types::notifications::NotificationCounter(1),
+        };
+        assert!(access.notification_access(scope, true).is_none());
+        let mut rule = ServiceRule::default();
+        rule.set_peer_allowed(other.verifying_key(), true);
+        for cmd in [
+            ServiceAction::Declare {
+                provider,
+                service,
+                previous: None,
+                capable: true,
+                enabled: true,
+            },
+            ServiceAction::SetRule {
+                provider,
+                service,
+                previous: None,
+                rule,
+            },
+        ] {
+            let record = access
+                .ledger
+                .author(anchor, &access.auth, &signer, cmd)
+                .unwrap();
+            access.ledger = access
+                .ledger
+                .merge(anchor, &access.auth, &[record])
+                .unwrap();
+        }
+        assert!(access.notification_access(scope, false).is_none());
+        assert!(access.notification_access(scope, true).is_some());
+        assert!(
+            access
+                .notification_access(
+                    NotificationScope {
+                        direction: Direction::Receive,
+                        ..scope
+                    },
+                    true
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
     fn guest_contact_keys_must_match_their_distinct_signed_roles() {
         use crate::{management_action::ManagementAction, management_auth::ManagementRecord};
 
@@ -4387,6 +4601,19 @@ mod tests {
         let guest = decode(&wire).unwrap();
         assert_eq!(serde_json::to_value(&guest).unwrap(), wire);
         assert_eq!(guest.ordinary_contact().unwrap().address(), &guest.issuer);
+        let mut forged = Header::<Extension>::decode(&guest.record)
+            .unwrap()
+            .extensions;
+        if let ServiceAction::InviteGuest { service, .. } = &mut forged.command {
+            *service = Service::Notifications;
+        }
+        let mut invalid = wire.clone();
+        invalid["record"] = serde_json::json!(
+            Header::<Extension>::builder()
+                .build(&issuer, forged)
+                .encode()
+        );
+        assert!(decode(&invalid).is_err());
         wire["provider"] = contact(&issuer);
         assert!(decode(&wire).is_err());
         wire["provider"] = contact(&provider);

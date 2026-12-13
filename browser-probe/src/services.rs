@@ -1,6 +1,7 @@
 //! IndexedDB and background control adapter for the shared signed service
 //! ledger. A successful control reply follows the real snapshot transaction.
 use super::*;
+use crate::notifications::{BrowserNotifications, NodeCounters, Runtime as NotificationRuntime};
 use crate::service_policy::{
     GuestInvitation, LocalGuestStatus, Service, ServiceAccess, ServiceAction, ServiceLedger,
     ServiceRule,
@@ -30,10 +31,18 @@ impl SavedNode {
         if enabled && !capable {
             return Err(error("system clipboard API unavailable"));
         }
-        match access.declaration_change(Service::Clipboard, capable, enabled) {
-            Some(change) => self.with_service_action(change).map(|(next, _)| next),
-            None => Ok(self.clone()),
+        let mut next = self.clone();
+        // Startup and network migration both reset local host declarations.
+        // Receiving from another member never enables a browser provider.
+        for (service, capable, enabled) in [
+            (Service::Clipboard, capable, enabled),
+            (Service::Notifications, false, false),
+        ] {
+            if let Some(change) = access.declaration_change(service, capable, enabled) {
+                next = next.with_service_action(change)?.0;
+            }
         }
+        Ok(next)
     }
     pub(super) fn service_bundle(&self) -> ServiceBundle {
         ServiceBundle {
@@ -371,6 +380,8 @@ async fn member_sync_wire<T>(
 }
 
 pub(super) struct BrowserServices {
+    notification_counters: Rc<NodeCounters>,
+    notifications: RefCell<std::rc::Weak<NotificationRuntime>>,
     cancel: tokio_util::sync::CancellationToken,
     connections: RefCell<Vec<iroh::endpoint::WeakControlConnection>>,
     running: Cell<usize>,
@@ -404,6 +415,8 @@ impl BrowserServices {
         budget: Duration,
     ) -> Rc<Self> {
         let service = Rc::new(Self {
+            notification_counters: Default::default(),
+            notifications: Default::default(),
             cancel: incoming.service_stop_token(),
             connections: Default::default(),
             running: Cell::new(0),
@@ -558,6 +571,9 @@ impl BrowserServices {
                 }
                 gate.refresh();
                 files.enforce_access();
+                if let Some(feed) = service.notifications.borrow().upgrade() {
+                    feed.enforce_access();
+                }
             }
         });
         service
@@ -805,6 +821,7 @@ impl BrowserServices {
                     files_capable && files.enabled(),
                 ),
                 (Service::Clipboard, false, false),
+                (Service::Notifications, false, false),
             ];
             let mut refreshed = false;
             if saved.stage() == "Complete" {
@@ -1134,6 +1151,9 @@ impl BrowserServices {
         .map_err(|_| error("guest response timed out"))?
     }
     fn stop(&self) {
+        if let Some(feed) = self.notifications.borrow().upgrade() {
+            feed.detach();
+        }
         self.cancel.cancel();
         for connection in self.connections.borrow().iter() {
             connection.close(0u32.into(), b"service host stopped");
@@ -1153,6 +1173,53 @@ impl BrowserServices {
 
 #[wasm_bindgen]
 impl BrowserNetwork {
+    /// Independent of the node borrow: pagehide can suspend even during an
+    /// exclusive SDK operation. Callback: (private command JSON or null, opaque popup tag).
+    pub fn notification_feed(
+        &self,
+        callback: js_sys::Function,
+    ) -> Result<BrowserNotifications, JsValue> {
+        self.require_device_ready()?;
+        let saved = self.gate.service_snapshot()?;
+        if self.services.cancel.is_cancelled()
+            || saved.guest.is_some()
+            || saved.stage() != "Complete"
+        {
+            return Err(rejected());
+        }
+        let anchor = saved.invitation()?.anchor;
+        let local = saved.identity();
+        let gate = self.gate.clone();
+        let dialer = self.service_dialer();
+        let budget = self.channel_budget.clone();
+        let feed = NotificationRuntime::new(
+            anchor.into(),
+            miocube_types::NodeId::from_bytes(*local.as_bytes()),
+            self.services.notification_counters.clone(),
+            callback,
+            move || {
+                let saved = gate.service_snapshot().ok()?;
+                let access = saved.service_access().ok()?;
+                (saved.guest.is_none()
+                    && saved.stage() == "Complete"
+                    && saved.invitation().ok()?.anchor == anchor
+                    && access.local == local
+                    && access.member(local))
+                .then_some(access)
+            },
+            move |subscription| dialer.start_notifications(subscription, budget.clone()),
+        )?;
+        if let Some(previous) = self
+            .services
+            .notifications
+            .replace(Rc::downgrade(&feed))
+            .upgrade()
+        {
+            previous.detach();
+        }
+        Ok(BrowserNotifications(feed))
+    }
+
     pub async fn service_status(&self) -> Result<String, JsValue> {
         let saved = self.gate.service_snapshot()?;
         let access = saved.service_access()?;
@@ -1200,6 +1267,7 @@ impl BrowserNetwork {
                 Service::Web,
                 Service::Terminal,
                 Service::DesktopInput,
+                Service::Notifications,
             ] {
                 status["services"]
                     .as_array_mut()
@@ -1225,11 +1293,17 @@ impl BrowserNetwork {
     ) -> Result<String, JsValue> {
         let files = self.files.current();
         self.require_device_ready()?;
+        let service: Service =
+            serde_json::from_value(serde_json::Value::String(service)).map_err(error)?;
+        let rule: ServiceRule = serde_json::from_str(&rule).map_err(error)?;
+        if service == Service::Notifications && rule.guests {
+            return Err(rejected());
+        }
         let action = ServiceAction::SetRule {
             provider: provider.parse().map_err(error)?,
-            service: serde_json::from_value(serde_json::Value::String(service)).map_err(error)?,
+            service,
             previous: previous.map(|id| id.parse()).transpose().map_err(error)?,
-            rule: serde_json::from_str::<ServiceRule>(&rule).map_err(error)?,
+            rule,
         };
         let record = self
             .gate

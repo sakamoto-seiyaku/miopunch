@@ -124,6 +124,7 @@ impl UserControlBackend for MockControlBackend {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     let snapshot = ServiceUiSnapshot {
+                        notifications: Default::default(),
                         runtime,
                         stage: ServiceNodeStage::Ready,
                         node_id: Some(self.anchor.root.to_string()),
@@ -3219,6 +3220,14 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     let (control, conn) = hub
         .connect_control_duplex(4051, 1, shutdown.clone())
         .await?;
+    use super::collab_proto::NotificationFrame;
+    use miocube_types::notifications::{
+        NotificationCapabilityState as Capability, NotificationHostEvent,
+    };
+    let (collab, session) =
+        attach_notification_companion(hub.clone(), 4051, shutdown.clone()).await;
+    let lane = collab.conn().notification_lane().unwrap();
+    assert_eq!(client.notification_status().receive, Capability::Ready);
     let sink = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let target = sink.local_addr()?;
     let consumer = client.status().await.node.node_id;
@@ -3276,12 +3285,25 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     .await
     .expect("forward did not deliver the first byte before tray exit")?;
     assert_eq!(client.desktop_stream_status().viewer, Some(peer));
-    assert!(matches!(
-        control
-            .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
-            .await?,
-        UserControlResponse::Ok
-    ));
+    let exit = control.call(UserControlRequest::SuspendDesktopAppsForTrayExit);
+    tokio::pin!(exit);
+    tokio::select! {
+        result = &mut exit => panic!("exit returned before companion cleared: {result:?}"),
+        _ = lane.stopped.cancelled() => (),
+    }
+    assert!(
+        !lane.send(NotificationFrame::Event(NotificationHostEvent::Ready {
+            user_session: session
+        }))
+    );
+    lane.confirm_cleared();
+    assert!(matches!(exit.await?, UserControlResponse::Ok));
+    assert_eq!(client.notification_status().visible_cards, 0);
+    assert_eq!(client.notification_status().active_subscriptions, 0);
+    assert_eq!(client.notification_status().receive, Capability::Suspended);
+    let rejected = client.notifications().attach_bridge();
+    assert!(rejected.events.is_closed());
+    collab.close("tray exit").await;
     expect_capture(&mut agent_io, false).await;
     // Stay below the viewer's idle timeout: inactivity must not count as revocation.
     assert!(
@@ -3343,6 +3365,11 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
             .await?,
         UserControlResponse::Pong { seq: 1 }
     ));
+    let (restored, next_session) =
+        attach_notification_companion(hub.clone(), 4052, shutdown.clone()).await;
+    assert_ne!(session, next_session);
+    assert_eq!(client.notification_status().receive, Capability::Ready);
+    restored.close("test complete").await;
     expect_capture(&mut agent_io, true).await;
     assert!(client.desktop_input_status().available);
     let mut reopened = viewer
@@ -4471,7 +4498,13 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         panic!("expected the host inventory");
     };
     let features = snapshot.runtime.features.as_ref().unwrap();
-    assert_eq!(features.local_acl.as_ref().unwrap().services.len(), 8);
+    let services = &features.local_acl.as_ref().unwrap().services;
+    assert_eq!(services.len(), 9);
+    assert!(
+        services
+            .iter()
+            .any(|row| row.service == AclService::Notifications)
+    );
     let precodes = features.precodes.as_ref().unwrap();
     assert_eq!(precodes[0].id, id);
     assert_eq!(precodes[0].note.as_deref(), Some("Temporary setup"));
@@ -4622,4 +4655,91 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         restored.close().await;
     }
     Ok(())
+}
+
+async fn attach_notification_companion(
+    hub: Arc<UserBridgeHub>,
+    pid: u32,
+    shutdown: CancellationToken,
+) -> (
+    super::collab_bridge::CollabClient,
+    miocube_types::notifications::NotificationCounter,
+) {
+    use super::{
+        collab_bridge::CollabClient,
+        collab_proto::{CAP_NOTIFICATIONS_V1, NotificationFrame},
+    };
+    use miocube_types::notifications::{
+        NotificationCapabilityState as Capability, NotificationHostEvent,
+    };
+    let (server, pipe) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        hub.serve_connection(
+            server,
+            ValidatedPipeClient { pid, session_id: 1 },
+            shutdown,
+            CancellationToken::new(),
+            || Some(1),
+        )
+        .await
+    });
+    let (client, _inbox) = CollabClient::connect_stream(
+        pipe,
+        pid,
+        1,
+        vec![CAP_NOTIFICATIONS_V1.into()],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let lane = client.conn().notification_lane().unwrap();
+    let mut rx = lane.take_receiver().unwrap();
+    let user_session = tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(matches!(
+            rx.recv().await,
+            Some((_, _, NotificationFrame::Configure { enabled: false }))
+        ));
+        assert!(lane.send(NotificationFrame::Capabilities {
+            capture: Capability::Unsupported,
+            popup: Capability::Unsupported
+        }));
+        let Some((_, _, NotificationFrame::Start { user_session })) = rx.recv().await else {
+            panic!("missing notification session")
+        };
+        let capabilities = || NotificationFrame::Capabilities {
+            capture: Capability::Unsupported,
+            popup: Capability::Unsupported,
+        };
+        assert!(
+            lane.send(NotificationFrame::Event(NotificationHostEvent::Lost {
+                user_session
+            }))
+        );
+        assert!(lane.send(capabilities()));
+        let Some((
+            _,
+            _,
+            NotificationFrame::Start {
+                user_session: fresh,
+            },
+        )) = rx.recv().await
+        else {
+            panic!("unlock did not grant a new session")
+        };
+        assert_ne!(fresh, user_session);
+        assert!(
+            lane.send(NotificationFrame::Event(NotificationHostEvent::Lost {
+                user_session
+            }))
+        );
+        assert!(
+            lane.send(NotificationFrame::Event(NotificationHostEvent::Ready {
+                user_session: fresh
+            }))
+        );
+        fresh
+    })
+    .await
+    .unwrap();
+    (client, user_session)
 }

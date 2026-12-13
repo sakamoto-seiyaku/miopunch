@@ -70,6 +70,10 @@
 - **Service capability declaration** advertises what a node can provide.
 - **Service-access policy** grants or limits actual access.
 - **Clipboard relay** advertises the source’s current entry for retrieval by authorized participants.
+- **Notification sync** mirrors newly posted notifications from an authorized member device to a subscribed device in real time.
+- **Notification lifetime** starts when the source observes a new notification and ends on retirement. Reuse of the same OS key starts a different lifetime.
+- **Notification display lease** bounds how long a viewer may keep a mirrored notification visible without fresh confirmation from its source.
+- **Notification action** is a one-use permission to dismiss or reply to a particular revision of a source notification. Hiding a local copy is a separate viewer choice.
 - **Paste lease** preserves a receiver’s committed clipboard file selection across transient path switches or reconnects until completion, cancellation or access revocation.
 - **File task** tracks a transfer to a particular recipient.
 - **Desktop stream session** is a live view, system-audio and input-control attachment to one of a peer’s desktop displays, distinct from a recoverable business channel and from edge-crossing desktop input.

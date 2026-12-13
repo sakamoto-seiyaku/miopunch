@@ -1015,7 +1015,9 @@ impl LocalApiServer {
         }
     }
 
-    async fn active(&self) -> ApiResult<Active> {
+    /// Resolve the client and its generation signal together. Long-lived
+    /// transports must stop on `cancel` and resolve again on reconnect.
+    pub(crate) async fn active(&self) -> ApiResult<LocalApiLiveClient> {
         if let Some(hooks) = &self.host_hooks {
             return match hooks.node() {
                 LocalApiHostNode::Running(active) => Ok(active),
@@ -1076,6 +1078,7 @@ impl LocalApiServer {
             },
             alias: None,
             active_services: Vec::new(),
+            notifications: NotificationHostStatus::default(),
             pending_actions: Vec::new(),
         };
         let active = if let Some(hooks) = &self.host_hooks {
@@ -1149,6 +1152,9 @@ impl LocalApiServer {
                 }
                 MembershipStage::Guest(_) | MembershipStage::Ready => Stage::Running,
             };
+            if snapshot.stage != Stage::Down {
+                snapshot.notifications = active.client.notification_status();
+            }
             if snapshot.stage == Stage::Running && membership.view.stage.is_ready() {
                 snapshot.active_services = commands::active_services(&active.client).await;
             }

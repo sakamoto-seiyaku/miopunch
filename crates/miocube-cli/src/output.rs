@@ -1058,6 +1058,15 @@ fn render_response(
             writeln!(out, "Access:    {}", label(snapshot.access_tier))?;
             writeln!(out, "Operator:  {}", opt(snapshot.operator.as_deref()))?;
             writeln!(out, "Services:  {}", snapshot.active_services.join(", "))?;
+            let notifications = &snapshot.notifications;
+            writeln!(
+                out,
+                "Notifications: {}  capture: {}  receive: {}  active subscriptions: {}",
+                if notifications.enabled { "on" } else { "off" },
+                label(notifications.capture),
+                label(notifications.receive),
+                notifications.active_subscriptions
+            )?;
             if !snapshot.pending_actions.is_empty() {
                 let pending = snapshot
                     .pending_actions

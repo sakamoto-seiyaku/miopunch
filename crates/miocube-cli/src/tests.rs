@@ -1512,6 +1512,10 @@ async fn status_dispatch_uses_the_real_local_api_server() {
     assert_eq!(json.as_object().unwrap().len(), 2);
     assert_eq!(json["snapshot"]["stage"], "unconfigured");
     assert_eq!(json["snapshot"]["access_tier"], "read_only");
+    assert_eq!(
+        json["snapshot"]["notifications"],
+        serde_json::json!(miocube_types::host_ipc::NotificationHostStatus::default())
+    );
     assert!(stderr.is_empty());
 }
 
@@ -3397,13 +3401,13 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
 
     let (exit, json) = run_local_cli(
         &server,
-        "invite --guest --service files --service clipboard --ttl 120 --json",
+        "invite --guest --service files --service clipboard --service notifications --ttl 120 --json",
     )
     .await;
     assert_eq!(exit, Exit::Failed as i32);
     let mixed: serde_json::Value = serde_json::from_str(&json).unwrap();
     let items = mixed["outcomes"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert_eq!(items[0]["status"], "issued");
     let link = items[0]["invitation_text"].as_str().unwrap();
     let issued = GuestInvitation::decode(link.as_bytes()).unwrap();
@@ -3416,6 +3420,19 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
             "message": "guest sharing disabled by effective rule"
         })
     );
+    assert_eq!(
+        items[2],
+        serde_json::json!({
+            "service": "notifications", "status": "rejected", "code": "invalid_argument",
+            "message": "this service does not support guest invitations"
+        })
+    );
+    let (exit, text) =
+        run_local_cli(&server, "invite --guest --service notifications --ttl 120").await;
+    assert_eq!(exit, Exit::Failed as i32);
+    assert!(text.contains(
+        "notifications: rejected (invalid_argument): this service does not support guest invitations"
+    ));
     let (exit, text) = run_local_cli(
         &server,
         "invite --guest --service clipboard --service web --ttl 120",
@@ -3546,6 +3563,66 @@ async fn file_pair(dir: &Scratch) -> FilePair {
         upload_server,
         peer,
     }
+}
+
+#[tokio::test]
+async fn notification_acl_and_status_round_trip_through_the_cli() {
+    let dir = Scratch::new();
+    let pair = file_pair(&dir).await;
+    let server = &pair.upload_server;
+    let peer = &pair.peer;
+    for (state, rule) in [("on", "deny"), ("off", "allow")] {
+        let (exit, text) =
+            run_local_cli(server, &format!("acl service notifications {state}")).await;
+        assert_eq!(exit, 0);
+        assert_eq!(text.trim(), "OK");
+        let (exit, json) = run_local_cli(
+            server,
+            &format!("acl peer {peer} notifications {rule} --json"),
+        )
+        .await;
+        assert_eq!(exit, 0);
+        let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(result["status"], "ok");
+
+        let (exit, text) = run_local_cli(server, "acl show").await;
+        assert_eq!(exit, 0);
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("notifications"))
+            .unwrap();
+        let expected_rule = format!("{peer}:{rule}");
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            ["notifications", state, expected_rule.as_str()]
+        );
+        let (exit, json) = run_local_cli(server, "acl show --json").await;
+        assert_eq!(exit, 0);
+        let acl: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = acl["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["service"] == "notifications")
+            .unwrap();
+        assert_eq!(row["enabled"], state == "on");
+        assert_eq!(row["peer_rules"][peer.as_str()], rule == "allow");
+
+        let (exit, json) = run_local_cli(server, "status --json").await;
+        assert_eq!(exit, 0);
+        let status: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let notifications = &status["snapshot"]["notifications"];
+        assert_eq!(notifications["enabled"], state == "on");
+        let (exit, text) = run_local_cli(server, "status").await;
+        assert_eq!(exit, 0);
+        assert!(text.contains(&format!(
+            "Notifications: {state}  capture: {}  receive: {}  active subscriptions: 0",
+            notifications["capture"].as_str().unwrap(),
+            notifications["receive"].as_str().unwrap()
+        )));
+    }
+    server.shutdown().await;
+    pair.download_server.shutdown().await;
 }
 
 async fn approve_upload(provider: &miocube_native::native_client::NativeClient, name: &str) {
@@ -4248,6 +4325,7 @@ mod upload_batch {
                                     operator: None,
                                     alias: None,
                                     active_services: vec![],
+                                    notifications: Default::default(),
                                     pending_actions: vec![],
                                 },
                             },

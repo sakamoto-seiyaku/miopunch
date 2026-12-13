@@ -265,6 +265,7 @@ pub struct ClientStateSnapshot {
 /// A bounded native host. Incoming admission and member exchanges run while the
 /// caller controls the client; there is no UI, alternate transport or SSH path.
 pub struct NativeClient {
+    pub(crate) notifications: Arc<crate::native_notifications::NativeNotifications>,
     pub(crate) host: Arc<RwLock<NativeHostCapabilities>>,
     pub(crate) migration: Arc<MigrationDriver>,
     file_receive_preference: PathBuf,
@@ -282,6 +283,7 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) files: Arc<crate::native_file_transfer::NativeFiles>,
     pub(crate) services: Arc<Mutex<crate::native_services::NativeServices>>,
     pub(crate) clipboard: Arc<crate::native_clipboard::NativeClipboard>,
+    pub(crate) notifications: Arc<crate::native_notifications::NotificationRuntime>,
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
@@ -502,6 +504,7 @@ impl NativeClient {
         let migration = Arc::new(MigrationDriver::new(changes, bind, runtime));
         let migration_cancel = migration.cancel.clone().drop_guard();
         Ok(Self {
+            notifications: crate::native_notifications::NativeNotifications::new(&migration),
             host: Arc::new(RwLock::new(host)),
             migration,
             file_receive_preference,
@@ -749,6 +752,14 @@ impl NativeClientRuntime {
             )
             .await?;
         let access = services.access_shared(&node)?;
+        let service_sync_notify = Arc::new(Notify::new());
+        let notifications = crate::native_notifications::NotificationRuntime::new(
+            node.anchor.into(),
+            access.clone(),
+            services.loaded_notification_switch(),
+            forwarding.channel_budget.clone(),
+            service_sync_notify.clone(),
+        );
         let web = crate::native_web::NativeWeb::new(
             node.admission_gate().clone(),
             service_handles.clone(),
@@ -773,6 +784,7 @@ impl NativeClientRuntime {
             &node,
             &files,
             &clipboard,
+            &notifications,
             &forwarding,
             &web,
             &terminal,
@@ -780,7 +792,6 @@ impl NativeClientRuntime {
             &desktop_stream,
             access,
         );
-        let service_sync_notify = Arc::new(Notify::new());
         services.set_service_sync_notify(Arc::clone(&service_sync_notify));
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
@@ -793,6 +804,7 @@ impl NativeClientRuntime {
             .clone();
         resources.install_member_repair();
         let policy = Arc::new(PolicyCommits::new(&shared_node, &services, &files));
+        notifications.start(&resources);
         virtual_network.attach_control(&policy, &resources);
         // Android publishes the matching host through android_vpn_host_ready.
         #[cfg(not(target_os = "android"))]
@@ -857,6 +869,7 @@ impl NativeClientRuntime {
                 forwarding: forwarding.clone(),
                 web: web.clone(),
                 clipboard: clipboard.clone(),
+                notifications: notifications.clone(),
                 node: node.clone(),
                 policies: services.clone(),
                 desktop_input: desktop_input.clone(),
@@ -1197,6 +1210,7 @@ impl NativeClientRuntime {
             services,
             _clipboard_owner: crate::native_clipboard::ClipboardOwner(clipboard.clone()),
             clipboard,
+            notifications,
             _forwarding_owner: crate::native_forwarding::ForwardingOwner(forwarding.clone()),
             forwarding,
             _web_owner: crate::native_web::WebOwner(web.clone()),
@@ -2838,6 +2852,26 @@ impl NativeClient {
         Ok(())
     }
 
+    /// Exercise the provider's Ready check without local notification opt-in.
+    #[cfg(feature = "miocube-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_notification_open(
+        &self,
+        target: iroh::EndpointAddr,
+    ) -> Result<(), ClientError> {
+        use crate::member_service::MemberService::NotificationsChannel;
+        use miocube_core::notifications::NotificationsOpen;
+        let runtime = self.runtime();
+        let contact = runtime
+            .resources
+            .dial_service(target, NotificationsChannel)
+            .await?;
+        let (_transport, pair, request) = contact.channel(NotificationsChannel, None).await?;
+        pair.open_notifications(&NotificationsOpen::new(request), None)
+            .await?;
+        Ok(())
+    }
+
     /// Inspect the real selected connection in an owned transport fixture.
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
@@ -2891,6 +2925,7 @@ impl NativeClientRuntime {
     /// close the durable store. Identity and authorization remain on disk.
     pub(crate) async fn stop_transport(&self) -> Result<(), ClientError> {
         self.cancel.cancel();
+        self.notifications.close().await;
         self.virtual_network.close().await;
         self.desktop_input.close().await;
         if let Some(listener) = self.listener.lock().await.take() {
@@ -2902,6 +2937,7 @@ impl NativeClientRuntime {
     }
 
     pub(crate) async fn retire_for_migration(&self) -> Result<(), ClientError> {
+        self.notifications.close().await;
         let terminal = self.terminal.close().await;
         let web = self.web.close().await;
         let forwarding = self.forwarding.close().await;
@@ -2917,6 +2953,7 @@ impl NativeClientRuntime {
     }
 
     async fn close(self) -> Result<(), ClientError> {
+        self.notifications.close().await;
         let terminal_stop = self.terminal.close().await;
         let web_stop = self.web.close().await;
         let forwarding_stop = self.forwarding.close().await;

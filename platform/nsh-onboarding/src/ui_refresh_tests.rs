@@ -116,14 +116,18 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         .child(text(move || ui.state.with(|state| state.message.clone())))
 }
 
-fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
-    let parents: BTreeMap<_, _> = items
+fn mount_parents(items: &[MountItem]) -> BTreeMap<u32, u32> {
+    items
         .iter()
         .filter_map(|item| match item {
             MountItem::Insert { parent, child, .. } => Some((*child, *parent)),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
+    let parents = mount_parents(items);
     let mut nodes = Vec::new();
     for item in items {
         let MountItem::Text { id, text, .. } = item else {
@@ -151,6 +155,32 @@ pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("original press node for {label}"))
+}
+
+fn device_detail_button(items: &[MountItem], name: &str) -> u32 {
+    // Text updates need not arrive in device order when the grid remounts.
+    let details = find_all_press_nodes(items, "详情 ›");
+    assert_eq!(details.len(), 2, "both devices have details");
+    let label = items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == name => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("device name {name}"));
+    let parents = mount_parents(items);
+    let ancestors = |id| std::iter::successors(Some(id), |node| parents.get(node).copied());
+    for container in ancestors(label) {
+        let mut buttons = details
+            .iter()
+            .copied()
+            .filter(|&id| ancestors(id).any(|parent| parent == container));
+        if let Some(button) = buttons.next() {
+            assert!(buttons.next().is_none(), "ambiguous details for {name}");
+            return button;
+        }
+    }
+    panic!("no detail button for {name}");
 }
 
 fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
@@ -938,7 +968,10 @@ fn recovery_export_requires_a_masked_passphrase() {
 }
 
 fn assert_primary_navigation(items: &[MountItem]) {
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     let labels = ["设备", "跨屏", "网络", "设置"];
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    let labels = ["设备", "网络", "设置"];
     assert_eq!(NAVIGATION.map(|(label, _, _)| label), labels);
     for label in labels {
         assert_eq!(find_all_press_nodes(items, label).len(), 1, "{label}");
@@ -1178,13 +1211,15 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     find_press_node(&tasks, "开启文件接收");
     find_press_node(&tasks, "选择文件…");
     let home = press(&mut core, find_press_node(&tasks, "← 返回全部设备"));
-    let details = find_all_press_nodes(&home, "详情 ›");
-    assert_eq!(details.len(), 2);
-    let local = press(&mut core, details[0]);
+    let local = press(&mut core, device_detail_button(&home, "Local"));
     assert_no_developer_ui(&local);
     find_press_node(&local, "开放服务");
     let home = press(&mut core, find_press_node(&local, "← 返回全部设备"));
-    let peer = press(&mut core, find_all_press_nodes(&home, "详情 ›")[1]);
+    let peer = press(&mut core, device_detail_button(&home, "Remote"));
+    assert_no_developer_ui(&peer);
+    assert!(peer.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "Remote"
+    )));
     let watch = find_press_node(&peer, "看桌面");
     let files = press(&mut core, find_press_node(&peer, "文件"));
     assert_no_developer_ui(&files);
@@ -1266,7 +1301,7 @@ fn settings_switch_mounts_and_removes_debug_and_survives_reload() {
     let (mut core, home) = mount();
     let copy = find_press_node(&home, "复制诊断摘要");
     find_press_node(&home, "实时诊断");
-    let local = press(&mut core, find_all_press_nodes(&home, "详情 ›")[0]);
+    let local = press(&mut core, device_detail_button(&home, "Local"));
     assert!(local.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.contains("公1/收0/装0/供0/呈0/败0")
     )));
@@ -5501,6 +5536,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                 match request {
                     UserControlRequest::GetUiSnapshot => UserControlResponse::UiSnapshot {
                         snapshot: Box::new(ServiceUiSnapshot {
+                            notifications: Default::default(),
                             runtime,
                             stage: ServiceNodeStage::Ready,
                             node_id: Some(if self.replaced.load(Ordering::Acquire) {
@@ -6088,6 +6124,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
                         self.poll_count.fetch_add(1, Ordering::AcqRel);
                         UserControlResponse::UiSnapshot {
                             snapshot: Box::new(ServiceUiSnapshot {
+                                notifications: Default::default(),
                                 runtime,
                                 stage: ServiceNodeStage::Ready,
                                 node_id: Some("local-service-node".into()),
@@ -6979,5 +7016,395 @@ fn compact_android_controls_keep_touch_size() {
     for desktop in [0.0, 24.0, 25.0, 27.0, 29.0, 34.0, 48.0, 54.0] {
         assert_eq!(ui_kit::touch_height(false, desktop), desktop);
         assert!(ui_kit::touch_height(true, desktop) >= 48.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod notification_ui {
+    use super::*;
+    use crate::notifications_v3::{Drawer, Key, destination, outcome_text, permitted};
+    use miocube_types::{
+        NodeId,
+        notifications::{
+            NotificationAction as CardAction, NotificationActionDto, NotificationActionKind,
+            NotificationActionOutcomeDto as Outcome, NotificationCardDto,
+            NotificationClickTarget as Target, NotificationCounter as Counter,
+            NotificationFeedItemDto, NotificationHostCommand as Command,
+            NotificationHostEvent as Event, NotificationId as Id, NotificationIntent as Intent,
+            NotificationPreviewPolicy as Preview,
+        },
+    };
+
+    const USER: Counter = Counter(3);
+    const KEY: Key = (
+        NodeId::from_bytes([1; 32]),
+        Id([2; 16]),
+        Id([3; 16]),
+        Counter(1),
+    );
+    const REPLY: Id = Id([4; 16]);
+    const DISMISS: Id = Id([5; 16]);
+
+    fn show() -> Command {
+        Command::Show {
+            user_session: USER,
+            popup: false,
+            item: NotificationFeedItemDto {
+                origin_device_id: KEY.0,
+                epoch: KEY.1,
+                remaining_ms: 300_000,
+                action_remaining_ms: 60_000,
+                card: NotificationCardDto {
+                    item_id: KEY.2,
+                    revision: KEY.3,
+                    app_name: "测试信箱".into(),
+                    title: Some("午餐".into()),
+                    preview: Some("周五见".into()),
+                    actions: vec![
+                        NotificationActionDto {
+                            action_id: REPLY,
+                            kind: NotificationActionKind::Reply,
+                        },
+                        NotificationActionDto {
+                            action_id: DISMISS,
+                            kind: NotificationActionKind::Dismiss,
+                        },
+                    ],
+                },
+            },
+        }
+    }
+
+    fn drawer() -> Drawer {
+        let mut d = Drawer::default();
+        d.reset(Some(USER));
+        d.apply(show(), 0);
+        d.apply(show(), 1);
+        assert_eq!(d.len(), 1);
+        d
+    }
+
+    #[test]
+    fn hide_is_local_but_dismiss_waits_for_withdrawal_and_correlated_result() {
+        let mut d = drawer();
+        assert!(matches!(
+            d.intent(KEY, Intent::HideLocal, 2),
+            Some(Event::Intent {
+                intent: Intent::HideLocal,
+                user_session: USER,
+                ..
+            })
+        ));
+        d.apply(show(), 3);
+        assert_eq!(d.len(), 0);
+        let mut d = drawer();
+        let intent = Intent::Act {
+            action_id: DISMISS,
+            action: CardAction::Dismiss,
+        };
+        assert!(matches!(
+            d.intent(KEY, intent.clone(), 2),
+            Some(Event::Intent {
+                intent: Intent::Act {
+                    action: CardAction::Dismiss,
+                    action_id: DISMISS
+                },
+                ..
+            })
+        ));
+        assert!(d.intent(KEY, intent, 3).is_none());
+        assert_eq!(d.len(), 1);
+        let request_id = Id([6; 16]);
+        d.apply(
+            Command::Pending {
+                user_session: USER,
+                origin_device_id: KEY.0,
+                epoch: KEY.1,
+                item_id: KEY.2,
+                revision: KEY.3,
+                request_id,
+            },
+            4,
+        );
+        d.apply(
+            Command::Hide {
+                user_session: USER,
+                origin_device_id: KEY.0,
+                epoch: KEY.1,
+                item_id: KEY.2,
+            },
+            5,
+        );
+        assert_eq!(d.len(), 0);
+        for outcome in [Outcome::ConfirmedRemoved, Outcome::Unknown] {
+            d.apply(
+                Command::Result {
+                    user_session: USER,
+                    origin_device_id: KEY.0,
+                    epoch: KEY.1,
+                    request_id,
+                    outcome,
+                },
+                6,
+            );
+            assert_eq!(d.feedback, Some(outcome_text(Outcome::ConfirmedRemoved)));
+        }
+    }
+
+    #[test]
+    fn reply_is_bound_to_one_live_action_and_not_rearmed_by_a_snapshot() {
+        let reply = |text| Intent::Act {
+            action_id: REPLY,
+            action: CardAction::Reply { text },
+        };
+        let mut d = drawer();
+        assert!(d.intent(KEY, reply(" ".into()), 1).is_none());
+        assert!(d.intent(KEY, reply("好".repeat(342)), 1).is_none());
+        assert!(
+            matches!(d.intent(KEY, reply("好".into()), 2), Some(Event::Intent {
+            intent: Intent::Act { action_id: REPLY, action: CardAction::Reply { text } }, ..
+        }) if text == "好")
+        );
+        d.apply(show(), 3);
+        assert!(d.intent(KEY, reply("再发".into()), 4).is_none());
+        assert!(drawer().intent(KEY, reply("迟到".into()), 60_000).is_none());
+        d.reset(Some(Counter(4)));
+        d.apply(show(), 1);
+        assert_eq!(d.len(), 0);
+        assert!(d.intent(KEY, Intent::Click, 2).is_none());
+        assert!(outcome_text(Outcome::Dispatched).contains("已发送"));
+        assert!(outcome_text(Outcome::Unknown).contains("结果未知"));
+        assert!(outcome_text(Outcome::Stale).contains("过期"));
+    }
+
+    fn member_snapshot() -> Snapshot {
+        let peer = KEY.0;
+        Snapshot {
+            stage: Stage::Ready,
+            devices: vec![node::Device {
+                id: peer.to_string(),
+                display_name: Some("手机".into()),
+                own: false,
+                administrator: false,
+            }],
+            host_features: Some(node::HostFeaturesSnapshot {
+                remote_acl: Some(node::RemoteAclSnapshot {
+                    subject: NodeId::from_bytes([0; 32]),
+                    services: vec![node::RemoteAclServiceSummary {
+                        provider: peer,
+                        service: node::AclService::DesktopStream,
+                        enabled: Some(true),
+                        supported: Some(true),
+                        allowed: true,
+                        saved_revision: None,
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn click_obeys_the_host_target_and_rechecks_live_membership_and_stream_acl() {
+        let mut d = drawer();
+        let mut s = member_snapshot();
+        assert!(matches!(
+            d.intent(KEY, Intent::Click, 1),
+            Some(Event::Intent {
+                intent: Intent::Click,
+                ..
+            })
+        ));
+        for allowed in [true, false] {
+            let target = d
+                .apply(
+                    Command::Navigate {
+                        user_session: USER,
+                        target: Target::resolve(KEY.0, allowed),
+                    },
+                    2,
+                )
+                .unwrap();
+            assert_eq!(destination(&s, target), Some((KEY.0.to_string(), allowed)));
+        }
+        let target = Target::resolve(KEY.0, true);
+        s.host_features = None;
+        assert_eq!(
+            destination(&s, target.clone()),
+            Some((KEY.0.to_string(), false))
+        );
+        s.devices.clear();
+        assert_eq!(destination(&s, target), None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn desktop_click_dispatches_open_once_and_keeps_detail_as_fallback() {
+        static WORKER: OnceLock<Worker> = OnceLock::new();
+        #[component]
+        fn ClickInbox() -> impl IntoElement {
+            let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let worker = WORKER.get_or_init(|| Worker {
+                sender,
+                state: Default::default(),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            });
+            let ui = Ui::new(worker, member_snapshot());
+            ui.overlay.set(Some(Overlay::Notifications));
+            ui.follow_notification(Target::resolve(KEY.0, true));
+            assert!(matches!(rx.try_recv().unwrap().action,
+                Action::DesktopStream(desktop_stream::Action::Open(peer)) if peer == KEY.0.to_string()));
+            assert!(ui.overlay.get_untracked().is_none());
+            ui.navigate(Route::Devices);
+            ui.follow_notification(Target::resolve(KEY.0, false));
+            assert_eq!(ui.route.get_untracked(), Route::Device(KEY.0.to_string()));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            view().child(text("设备详情"))
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+        core.mount_root(&element::Root::of::<ClickInbox>());
+        core.commit().unwrap();
+    }
+
+    #[test]
+    fn notification_grants_never_target_guests_self_or_a_departed_member() {
+        let mut s = member_snapshot();
+        let service = node::AclService::Notifications;
+        let grant = Action::SetLocalServicePeerRule {
+            service,
+            peer: KEY.0,
+            allowed: true,
+        };
+        assert!(permitted(&s, &grant));
+        assert!(!permitted(
+            &s,
+            &Action::CreateGuest {
+                alias: None,
+                service,
+                ttl_secs: 60
+            }
+        ));
+        s.guest_mode = true;
+        s.administrator = true;
+        assert!(!permitted(&s, &grant));
+        assert!(!permitted(
+            &s,
+            &Action::SetRemoteProviderPolicy {
+                service,
+                provider: KEY.0,
+                allowed: true,
+            }
+        ));
+        s.guest_mode = false;
+        s.devices[0].own = true;
+        assert!(!permitted(&s, &grant));
+        s.devices.clear();
+        assert!(!permitted(&s, &grant));
+    }
+
+    #[test]
+    fn preview_is_the_only_notification_preference_written_to_the_profile() {
+        use crate::ui_preferences::UiPreferences;
+        let profile = ui_preferences::tests::TestProfile::new();
+        let store = profile.store();
+        assert_eq!(store.load().notification_preview, Preview::WhenUnlocked);
+        let mut prefs = UiPreferences::from_json(&serde_json::json!({
+            "notification_preview": "invalid", "title": "午餐", "preview": "周五见",
+            "app_blocklist": ["测试信箱"], "draft": "好",
+        }));
+        assert_eq!(prefs.notification_preview, Preview::WhenUnlocked);
+        for policy in [Preview::Always, Preview::WhenUnlocked, Preview::Never] {
+            prefs.notification_preview = policy;
+            store.save(&prefs).unwrap();
+            assert_eq!(store.load(), prefs);
+            assert_eq!(
+                prefs.to_json(),
+                serde_json::json!({
+                    "close_to_tray": prefs.close_to_tray,
+                    "developer_debug": false, "notification_preview": policy,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn notification_button_opens_a_drawer_without_a_fifth_destination() {
+        #[component]
+        fn Inbox() -> impl IntoElement {
+            let ui = product_ui();
+            ui.state.update(|s| s.devices[1].id = KEY.0.to_string());
+            ui.notifications.drawer.set(drawer());
+            ui.screen_region()
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<Inbox>());
+        let home = core.commit().unwrap().items;
+        assert_primary_navigation(&home);
+        let opened = press(&mut core, find_press_node(&home, "通知"));
+        for label in ["仅在这里隐藏", "静音此 App", "在来源设备清除"] {
+            find_press_node(&opened, label);
+        }
+        for expected in ["Remote", "测试信箱", "午餐", "周五见", "发送"] {
+            assert!(
+                opened
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { text, .. }
+                if text.text == expected))
+            );
+        }
+        assert_no_developer_ui(&opened);
+    }
+
+    #[test]
+    fn pause_tray_exit_and_network_loss_drop_the_drawer_before_host_ack() {
+        static WORKER: OnceLock<Worker> = OnceLock::new();
+        #[component]
+        fn SuspendInbox() -> impl IntoElement {
+            let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let worker = Worker {
+                sender,
+                state: Default::default(),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            };
+            let ui = Ui::new(WORKER.get_or_init(|| worker), member_snapshot());
+            for reason in ["pause", "tray", "lock", "network"] {
+                ui.notifications.suspended.set(false);
+                ui.notifications.drawer.set(drawer());
+                ui.overlay.set(Some(Overlay::Notifications));
+                match reason {
+                    "pause" => {
+                        ui.send(Action::PauseNetwork);
+                        assert!(matches!(
+                            rx.try_recv().unwrap().action,
+                            Action::PauseNetwork
+                        ));
+                    }
+                    "tray" => ui.suspend_notifications(),
+                    "lock" => {
+                        let mut locked = member_snapshot();
+                        locked.notifications.receive =
+                            miocube_types::notifications::NotificationCapabilityState::Suspended;
+                        ui.apply_snapshot(locked);
+                    }
+                    _ => ui.apply_snapshot(Snapshot {
+                        stage: Stage::Down,
+                        ..Default::default()
+                    }),
+                }
+                assert_eq!(ui.notifications.drawer.get_untracked().len(), 0);
+                assert!(ui.overlay.get_untracked().is_none());
+            }
+            view().child(text("已暂停"))
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+        core.mount_root(&element::Root::of::<SuspendInbox>());
+        core.commit().unwrap();
     }
 }

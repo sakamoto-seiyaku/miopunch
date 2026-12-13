@@ -42,12 +42,14 @@ pub mod frame;
 mod links;
 mod local;
 mod names;
+pub mod notifications;
 mod viewer;
 
 pub use files::*;
 pub use links::*;
 pub use local::*;
 pub use names::*;
+pub use notifications::*;
 pub use viewer::*;
 
 // Keep the wire value a CIDR string, even on targets without a network backend.
@@ -635,6 +637,7 @@ pub enum AclService {
     Terminal,
     DesktopInput,
     DesktopStream,
+    Notifications,
 }
 
 impl AclService {
@@ -648,6 +651,7 @@ impl AclService {
             Self::Terminal => "terminal",
             Self::DesktopInput => "desktop_input",
             Self::DesktopStream => "desktop_stream",
+            Self::Notifications => "notifications",
         }
     }
 }
@@ -837,6 +841,8 @@ pub struct ServiceUiSnapshot {
     pub desktop_input: Option<DesktopInputStatusDto>,
     pub desktop_stream: Option<DesktopStreamHostStatusDto>,
     pub clipboard: Option<ServiceClipboardSnapshot>,
+    #[serde(default)]
+    pub notifications: NotificationHostStatus,
     pub last_error: Option<String>,
 }
 

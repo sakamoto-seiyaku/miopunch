@@ -105,7 +105,7 @@ pub fn local_services_view(
             row_list(p).child(empty_local_services(local, p))
         }))
         .child(local_service_group(
-            "日常协作共享", &[DesktopStream, DesktopInput, Clipboard, Files],
+            "日常协作共享", &[DesktopStream, DesktopInput, Clipboard, Files, Notifications],
             services, peers, live, dispatch.clone(), p,
         ))
         .child(local_service_group(
@@ -411,10 +411,16 @@ fn features(snapshot: &Snapshot) -> Option<&HostFeaturesSnapshot> {
 }
 
 fn local_acl(snapshot: &Snapshot) -> Option<&LocalAclSnapshot> {
+    if snapshot.guest_mode {
+        return None;
+    }
     features(snapshot)?.local_acl.as_ref()
 }
 
 fn remote_acl(snapshot: &Snapshot) -> Option<&RemoteAclSnapshot> {
+    if snapshot.guest_mode {
+        return None;
+    }
     features(snapshot)?.remote_acl.as_ref()
 }
 
@@ -430,6 +436,7 @@ pub(super) fn service_name(service: AclService) -> &'static str {
         AclService::DesktopStream => "桌面串流",
         AclService::DesktopInput => "跨屏键鼠",
         AclService::Files => "文件接收",
+        AclService::Notifications => "通知同步",
         AclService::Clipboard => "通用剪贴板",
         AclService::Terminal => "远程命令行",
         AclService::TcpForward => "TCP 端口转发",
@@ -442,6 +449,7 @@ fn local_service_name(service: AclService) -> &'static str {
     match service {
         AclService::DesktopStream => "被看桌面（桌面串流）",
         AclService::DesktopInput => "跨屏键鼠接力",
+        AclService::Notifications => "共享本机通知",
         AclService::Clipboard => "剪贴板同步",
         _ => service_name(service),
     }
@@ -528,7 +536,9 @@ fn local_service_row(
     let service = row.with_untracked(|row| row.service);
     let name = local_service_name(service);
     let expanded = signal(false);
-    let can_edit = computed(move || live.get() && row.with(|row| row.supported));
+    let can_edit = computed(move || {
+        live.get() && row.with(|row| row.supported || service == AclService::Notifications)
+    });
     // The host can report Web capability without a configured provider. Its
     // generic service RPC can stop Web, but starting it requires host setup.
     let web_needs_setup =
@@ -537,6 +547,7 @@ fn local_service_row(
         AclService::DesktopStream => (UiIcon::Monitor, "观看本机桌面"),
         AclService::DesktopInput => (UiIcon::CrossScreen, "从其他屏幕接入键鼠"),
         AclService::Files => (UiIcon::File, "接收设备发送的文件"),
+        AclService::Notifications => (UiIcon::Mobile, "仅向已授权的成员设备同步新通知"),
         AclService::Clipboard => (UiIcon::Clipboard, "与设备同步剪贴板"),
         AclService::Terminal => (UiIcon::Terminal, "访问本机命令行"),
         AclService::TcpForward => (UiIcon::Link, "转发白名单中的 TCP 端口"),

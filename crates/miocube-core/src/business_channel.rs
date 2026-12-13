@@ -50,6 +50,7 @@ pub enum ChannelClass {
     File,
     Terminal,
     Throughput,
+    Notifications,
 }
 impl ChannelClass {
     fn terminal_bytes(self, count: usize) -> usize {
@@ -64,10 +65,19 @@ impl ChannelClass {
         if self == Self::Throughput { count } else { 0 }
     }
 
+    fn notifications_bytes(self, count: usize) -> usize {
+        if self == Self::Notifications {
+            count
+        } else {
+            0
+        }
+    }
+
     fn upload_batch_bytes(self) -> usize {
         match self {
             Self::File | Self::Throughput => 4 * CHUNK_BYTES,
             Self::Forwarding | Self::Terminal => CHUNK_BYTES,
+            Self::Notifications => crate::notifications::MAX_WIRE_FRAME_BYTES + 4,
         }
     }
 
@@ -76,6 +86,7 @@ impl ChannelClass {
             Self::File => 4 * CHUNK_BYTES,
             Self::Throughput => 8 * CHUNK_BYTES,
             Self::Forwarding | Self::Terminal => CHUNK_BYTES,
+            Self::Notifications => crate::notifications::MAX_WIRE_FRAME_BYTES + 4,
         }
     }
 }
@@ -88,9 +99,11 @@ struct Usage {
     terminal_send: usize,
     file_send: usize,
     throughput_send: usize,
+    notifications_send: usize,
     terminal_receive: usize,
     file_receive: usize,
     throughput_receive: usize,
+    notifications_receive: usize,
     peak_send: usize,
     peak_receive: usize,
 }
@@ -123,12 +136,14 @@ impl ChannelContext {
             "receive_bytes": usage.receive,
             "terminal_send_bytes": usage.terminal_send,
             "terminal_receive_bytes": usage.terminal_receive,
-            "forwarding_send_bytes": usage.send - usage.terminal_send - usage.file_send - usage.throughput_send,
-            "forwarding_receive_bytes": usage.receive - usage.terminal_receive - usage.file_receive - usage.throughput_receive,
+            "forwarding_send_bytes": usage.send - usage.terminal_send - usage.file_send - usage.throughput_send - usage.notifications_send,
+            "forwarding_receive_bytes": usage.receive - usage.terminal_receive - usage.file_receive - usage.throughput_receive - usage.notifications_receive,
             "file_send_bytes": usage.file_send,
             "file_receive_bytes": usage.file_receive,
             "throughput_send_bytes": usage.throughput_send,
+            "notifications_send_bytes": usage.notifications_send,
             "throughput_receive_bytes": usage.throughput_receive,
+            "notifications_receive_bytes": usage.notifications_receive,
             "peak_send_bytes": usage.peak_send,
             "peak_receive_bytes": usage.peak_receive,
             "policy": self.policy
@@ -623,16 +638,32 @@ impl Drop for BusinessChannel {
         usage.terminal_send -= self.class.terminal_bytes(state.pending.len());
         usage.file_send -= self.class.file_bytes(state.pending.len());
         usage.throughput_send -= self.class.throughput_bytes(state.pending.len());
+        usage.notifications_send -= self.class.notifications_bytes(state.pending.len());
         usage.receive -= state.received.len();
         usage.terminal_receive -= self.class.terminal_bytes(state.received.len());
         usage.file_receive -= self.class.file_bytes(state.received.len());
         usage.throughput_receive -= self.class.throughput_bytes(state.received.len());
+        usage.notifications_receive -= self.class.notifications_bytes(state.received.len());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_do_not_borrow_forwarding_counters() {
+        let context = ChannelContext::new(Default::default()).unwrap();
+        let class = ChannelClass::Notifications;
+        assert_eq!(class.upload_batch_bytes(), 8196);
+        assert_eq!(class.receive_handoff_bytes(), 8196);
+        let channel = BusinessChannel::new(context.clone(), class);
+        channel.test_push_received(Bytes::from_static(b"test"), false);
+        assert_eq!(context.status()["notifications_receive_bytes"], 4);
+        assert_eq!(context.status()["forwarding_receive_bytes"], 0);
+        drop(channel);
+        assert_eq!(context.status()["notifications_receive_bytes"], 0);
+    }
 
     #[test]
     fn upload_grows_on_full_reads_and_releases_burst_capacity() {
@@ -1635,6 +1666,7 @@ impl BusinessChannel {
             usage.terminal_receive += self.class.terminal_bytes(count);
             usage.file_receive += self.class.file_bytes(count);
             usage.throughput_receive += self.class.throughput_bytes(count);
+            usage.notifications_receive += self.class.notifications_bytes(count);
             usage.peak_receive = usage.peak_receive.max(usage.receive);
         }
         let mut state = self.state.lock().unwrap();
@@ -1742,6 +1774,7 @@ impl BusinessChannel {
                 usage.terminal_send += self.class.terminal_bytes(count);
                 usage.file_send += self.class.file_bytes(count);
                 usage.throughput_send += self.class.throughput_bytes(count);
+                usage.notifications_send += self.class.notifications_bytes(count);
                 usage.peak_send = usage.peak_send.max(usage.send);
                 Some(chunk)
             } else {
@@ -2152,6 +2185,7 @@ impl BusinessChannel {
             usage.terminal_send -= self.class.terminal_bytes(count);
             usage.file_send -= self.class.file_bytes(count);
             usage.throughput_send -= self.class.throughput_bytes(count);
+            usage.notifications_send -= self.class.notifications_bytes(count);
             drop(usage);
             self.signals.read.notify_waiters();
         }
@@ -2180,6 +2214,11 @@ impl BusinessChannel {
                 .send_window()
                 .try_into()
                 .unwrap_or(usize::MAX);
+            if self.class == ChannelClass::Notifications {
+                state.replay_capacity = state
+                    .replay_capacity
+                    .min(self.class.upload_batch_bytes() * 2);
+            }
             state.uploading = true;
         }
         let _active = ActiveUpload(self);
@@ -2253,6 +2292,7 @@ impl BusinessChannel {
             usage.terminal_receive += self.class.terminal_bytes(count);
             usage.file_receive += self.class.file_bytes(count);
             usage.throughput_receive += self.class.throughput_bytes(count);
+            usage.notifications_receive += self.class.notifications_bytes(count);
             usage.peak_receive = usage.peak_receive.max(usage.receive);
         }
         let (discarded, wake_progress, aborted) = {
@@ -2283,6 +2323,7 @@ impl BusinessChannel {
             usage.terminal_receive -= self.class.terminal_bytes(discarded);
             usage.file_receive -= self.class.file_bytes(discarded);
             usage.throughput_receive -= self.class.throughput_bytes(discarded);
+            usage.notifications_receive -= self.class.notifications_bytes(discarded);
         }
         self.signals.deliver.notify_waiters();
         if wake_progress {
@@ -2599,6 +2640,7 @@ impl BusinessChannel {
                     usage.terminal_receive -= self.class.terminal_bytes(count);
                     usage.file_receive -= self.class.file_bytes(count);
                     usage.throughput_receive -= self.class.throughput_bytes(count);
+                    usage.notifications_receive -= self.class.notifications_bytes(count);
                 }
                 self.signals.download.notify_waiters();
             } else if fin {
@@ -2654,6 +2696,8 @@ impl ChannelWriter {
                             usage.terminal_send += self.channel.class.terminal_bytes(take);
                             usage.file_send += self.channel.class.file_bytes(take);
                             usage.throughput_send += self.channel.class.throughput_bytes(take);
+                            usage.notifications_send +=
+                                self.channel.class.notifications_bytes(take);
                             usage.peak_send = usage.peak_send.max(usage.send);
                         }
                         state.pending.push(piece);
@@ -2722,6 +2766,7 @@ impl ChannelReader {
         usage.terminal_receive -= self.channel.class.terminal_bytes(count);
         usage.file_receive -= self.channel.class.file_bytes(count);
         usage.throughput_receive -= self.channel.class.throughput_bytes(count);
+        usage.notifications_receive -= self.channel.class.notifications_bytes(count);
     }
 
     fn allowed_delivery(&self, state: &State) -> usize {

@@ -142,6 +142,7 @@ pub(crate) struct ActiveHandle {
     client: std::sync::Weak<NativeClient>,
     control: Option<Arc<UserControlClient>>,
     input_revision: u64,
+    notifications: Option<miocube_native::native_notifications::NotificationBridgeHandle>,
     pub(super) runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -413,8 +414,7 @@ impl NodeBackend<'_> {
     async fn files_access(&self, peer: String, allowed: bool) -> Result<(), ClientError> {
         match self {
             Self::Standalone(client) => {
-                client
-                    .set_local_service_peer_rule(Service::Files, peer.parse()?, allowed)
+                Box::pin(client.set_local_service_peer_rule(Service::Files, peer.parse()?, allowed))
                     .await
             }
             Self::Service(control) => {
@@ -434,8 +434,8 @@ impl NodeBackend<'_> {
     ) -> Result<(), ClientError> {
         let release = matches!(action, crate::desktop_input::Action::ForceRelease);
         match self {
-            Self::Standalone(client) => action.run(client).await,
-            Self::Service(control) => action.run_via_service(*control).await,
+            Self::Standalone(client) => Box::pin(action.run(client)).await,
+            Self::Service(control) => Box::pin(action.run_via_service(*control)).await,
         }
         .map_err(|error| {
             if release {
@@ -1330,6 +1330,23 @@ impl JobHost {
                 let host = NodeBackend::Standalone(&client);
                 match request {
                     UserControlRequest::SetLocalServiceEnabled {
+                        service: AclService::Notifications,
+                        enabled,
+                    } => standalone_api::set_notifications(&client, enabled).await?,
+                    UserControlRequest::SetLocalServicePeerRule {
+                        service: AclService::Notifications,
+                        peer,
+                        allowed,
+                    } => {
+                        client
+                            .set_local_service_peer_rule(
+                                Service::Notifications,
+                                peer.to_string().parse()?,
+                                allowed,
+                            )
+                            .await?;
+                    }
+                    UserControlRequest::SetLocalServiceEnabled {
                         service: AclService::Clipboard,
                         enabled,
                     } => {
@@ -1559,7 +1576,9 @@ impl Controller {
         #[cfg(windows)]
         {
             self.desktop_input_error = false;
-            self.active_client.lock().unwrap().client = Arc::downgrade(&client);
+            let mut active = self.active_client.lock().unwrap();
+            active.notifications = None;
+            active.client = Arc::downgrade(&client);
         }
         #[cfg(any(windows, test))]
         if let Some(host) = &self.standalone_host {
@@ -1587,6 +1606,7 @@ impl Controller {
         {
             let mut active = self.active_client.lock().unwrap();
             active.client = std::sync::Weak::new();
+            active.notifications = None;
             active.control = Some(Arc::clone(&control));
         }
         #[cfg(windows)]
@@ -3245,13 +3265,17 @@ impl Controller {
     }
 
     fn take_standalone_client(&mut self) -> Option<Arc<NativeClient>> {
+        #[cfg(target_os = "linux")]
+        super::linux_feed::retire(&self.state);
         #[cfg(any(windows, test))]
         if let Some(host) = &self.standalone_host {
             host.unpublish();
         }
         #[cfg(windows)]
         {
-            self.active_client.lock().unwrap().client = std::sync::Weak::new();
+            let mut active = self.active_client.lock().unwrap();
+            active.notifications = None;
+            active.client = std::sync::Weak::new();
         }
         self.client.take()
     }
@@ -3684,6 +3708,15 @@ impl Controller {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if stage != Stage::Ready || guest_mode {
+            super::linux_feed::retire(&self.state);
+        } else if let Some((desktop, monitor)) = super::linux_feed::probe(&self.state).await
+            && let Ok(session) =
+                super::linux_companion::standalone_notifications(&client, desktop).await
+        {
+            super::linux_feed::attach(&self.state, session, monitor);
+        }
         let host_features = if stage == Stage::Ready {
             Some(
                 host_features::read_host_features(
@@ -3760,6 +3793,7 @@ impl Controller {
         state.network_paused = false;
         state.guest_mode = guest_mode;
         state.host_features = host_features;
+        state.notifications = client.notification_status();
         #[cfg(target_os = "android")]
         {
             state.recovery_exported = snapshot.recovery_exported == Some(true);
@@ -4029,6 +4063,7 @@ impl Controller {
         state.network_paused = snapshot.stage == ServiceNodeStage::Paused;
         state.guest_mode = guest_mode;
         state.host_features = snapshot.runtime.features;
+        state.notifications = snapshot.notifications;
         if stage != Stage::Ready {
             clear_one_shot(&mut state);
         }
@@ -5526,5 +5561,107 @@ mod tests {
             crate::clipboard::Panel::from_snapshot(native)
                 == crate::clipboard::Panel::from_snapshot(service)
         );
+    }
+}
+
+// Service mode has a separately authenticated Conn #3. A standalone window
+// has no companion: attach an in-app receiver only on the unlocked console.
+#[cfg(windows)]
+fn unlocked_console() -> bool {
+    use windows::{Win32::System::RemoteDesktop::*, core::PWSTR};
+
+    // SAFETY: WTS owns the returned buffer. Check the level and size before
+    // reading the union and free it exactly once, including on mismatch.
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(std::process::id(), &mut session).is_err()
+            || session != WTSGetActiveConsoleSessionId()
+        {
+            return false;
+        }
+        let mut data = PWSTR::null();
+        let mut len = 0;
+        if WTSQuerySessionInformationW(None, session, WTSSessionInfoEx, &mut data, &mut len)
+            .is_err()
+            || data.is_null()
+        {
+            return false;
+        }
+        let unlocked = len as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*data.0.cast::<WTSINFOEXW>();
+            let state = &info.Data.WTSInfoExLevel1;
+            info.Level == 1
+                && state.SessionId == session
+                && state.SessionState == WTSActive
+                && state.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
+        };
+        WTSFreeMemory(data.0.cast());
+        unlocked
+    }
+}
+
+#[cfg(windows)]
+impl Worker {
+    pub(crate) fn notification_feed(&self, service: bool) -> Option<crate::notifications_v3::Feed> {
+        use crate::notifications_v3::Feed;
+        use miocube_native::{native_notifications::Suspension, windows_notifications};
+        use miocube_types::notifications::NotificationCapabilityState::*;
+
+        let mut active = self.active_client.lock().unwrap();
+        if service {
+            if active.control.as_ref()?.is_closed() {
+                return None;
+            }
+            let session = windows_notifications::drawer_session()?;
+            return Some(Feed {
+                session,
+                commands: windows_notifications::drain_drawer(session)?,
+                items: None,
+            });
+        }
+        let client = active.client.upgrade()?;
+        let native = client.notifications();
+        if !unlocked_console() {
+            if let Some(old) = active.notifications.take() {
+                native.detach_bridge(old.user_session, Suspension::Locked);
+            }
+            return None;
+        }
+        if active
+            .notifications
+            .as_ref()
+            .is_none_or(|h| h.events.is_closed())
+        {
+            native.set_capabilities(Unsupported, Ready, Unsupported);
+            active.notifications = Some(native.attach_bridge());
+        }
+        let handle = active.notifications.as_mut()?;
+        let mut commands = Vec::new();
+        while let Ok(command) = handle.commands.try_recv() {
+            commands.push(command);
+        }
+        (!handle.commands.is_closed()).then_some(Feed {
+            session: handle.user_session,
+            commands,
+            items: None,
+        })
+    }
+
+    pub(crate) fn submit_notification(
+        &self,
+        service: bool,
+        event: miocube_types::notifications::NotificationHostEvent,
+    ) -> bool {
+        let active = self.active_client.lock().unwrap();
+        if service {
+            return active.control.as_ref().is_some_and(|control| {
+                !control.is_closed() && miocube_native::windows_notifications::submit(event)
+            });
+        }
+        unlocked_console()
+            && active.notifications.as_ref().is_some_and(|h| {
+                h.user_session == crate::notifications_v3::event_session(&event)
+                    && h.events.try_send(event).is_ok()
+            })
     }
 }

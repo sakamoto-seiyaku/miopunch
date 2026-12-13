@@ -33,6 +33,8 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | SubnetConflicts { .. }
         | VirtualNetworkAcl { .. } => ReadOnly,
 
+        // Notifications use the same operator gate for ACLs and toggles.
+        // Card data and actions never enter this control plane.
         SuspendDesktopAppsForTrayExit
         | PauseNetwork
         | ResumeNetwork

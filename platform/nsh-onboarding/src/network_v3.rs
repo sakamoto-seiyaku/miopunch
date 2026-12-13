@@ -993,7 +993,9 @@ fn guest_services(features: &HostFeaturesSnapshot) -> Vec<AclService> {
                     | AclService::UdpForward
                     | AclService::Web
                     | AclService::Terminal => true,
-                    AclService::DesktopInput | AclService::DesktopStream => false,
+                    AclService::DesktopInput
+                    | AclService::DesktopStream
+                    | AclService::Notifications => false,
                 }
         })
         .map(|entry| entry.service)
@@ -1010,6 +1012,7 @@ fn service_label(service: AclService) -> &'static str {
         AclService::Terminal => "终端",
         AclService::DesktopInput => "键鼠共享",
         AclService::DesktopStream => "桌面串流",
+        AclService::Notifications => "通知同步",
     }
 }
 

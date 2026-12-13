@@ -995,3 +995,129 @@ mod tests {
         stop.await;
     }
 }
+
+// The UI borrows only a bounded private mailbox, never a clone of the
+// daemon's session or its connection. A new owner retires the old mailbox.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_feed {
+    use super::*;
+    use crate::node::linux_companion::{NotificationDesktop, NotificationSession};
+    use crate::notifications_v3::{Feed, event_session};
+    use miocube_types::notifications::{
+        NotificationCounter, NotificationHostCommand, NotificationHostEvent,
+    };
+    use std::sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::mpsc;
+
+    struct Mailbox {
+        owner: Weak<Mutex<Snapshot>>,
+        monitor: bool,
+        session: NotificationCounter,
+        events: mpsc::Sender<NotificationHostEvent>,
+        commands: mpsc::Receiver<NotificationHostCommand>,
+    }
+
+    static CURRENT: Mutex<Option<Mailbox>> = Mutex::new(None);
+    static MONITOR: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn monitoring() -> bool {
+        MONITOR.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_monitoring(enabled: bool) {
+        MONITOR.store(enabled, Ordering::Release);
+        CURRENT.lock().unwrap().take();
+    }
+
+    pub(crate) fn retire(owner: &Arc<Mutex<Snapshot>>) {
+        CURRENT
+            .lock()
+            .unwrap()
+            .take_if(|m| m.owner.ptr_eq(&Arc::downgrade(owner)));
+    }
+
+    pub(crate) async fn probe(owner: &Arc<Mutex<Snapshot>>) -> Option<(NotificationDesktop, bool)> {
+        let monitor = monitoring();
+        if CURRENT.lock().unwrap().as_ref().is_some_and(|m| {
+            m.owner.ptr_eq(&Arc::downgrade(owner)) && m.monitor == monitor && !m.events.is_closed()
+        }) {
+            return None;
+        }
+        let desktop = NotificationDesktop::probe(monitor).await;
+        (monitor == monitoring()).then_some((desktop, monitor))
+    }
+
+    pub(crate) fn attach(
+        owner: &Arc<Mutex<Snapshot>>,
+        mut feed: NotificationSession,
+        monitor: bool,
+    ) {
+        let (events, mut input) = mpsc::channel(64);
+        let (output, commands) = mpsc::channel(128);
+        let mut current = CURRENT.lock().unwrap();
+        if monitoring() != monitor {
+            return;
+        }
+        *current = Some(Mailbox {
+            owner: Arc::downgrade(owner),
+            monitor,
+            session: feed.user_session,
+            events,
+            commands,
+        });
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = output.closed() => break,
+                    command = feed.recv() => {
+                        let Some(command) = command else { break };
+                        if output.try_send(command).is_err() {
+                            break;
+                        }
+                    }
+                    event = input.recv() => {
+                        let Some(event) = event else { break };
+                        if feed.submit(event).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // The UI can be asleep during a lock. Discard undrained private
+            // commands here, even if it never polls the retired receiver.
+            drop(output);
+            drop(input);
+            CURRENT.lock().unwrap().take_if(|m| m.events.is_closed());
+            feed.shutdown().await;
+        });
+    }
+
+    pub(crate) fn read(worker: &Worker) -> Option<Feed> {
+        let mut current = CURRENT.lock().unwrap();
+        let m = current.as_mut()?;
+        if !m.owner.ptr_eq(&Arc::downgrade(&worker.state)) || m.events.is_closed() {
+            return None;
+        }
+        let mut commands = Vec::new();
+        while let Ok(command) = m.commands.try_recv() {
+            commands.push(command);
+        }
+        (!m.commands.is_closed()).then_some(Feed {
+            session: m.session,
+            commands,
+            items: None,
+        })
+    }
+
+    pub(crate) fn submit(worker: &Worker, event: NotificationHostEvent) -> bool {
+        CURRENT.lock().unwrap().as_ref().is_some_and(|m| {
+            m.owner.ptr_eq(&Arc::downgrade(&worker.state))
+                && m.session == event_session(&event)
+                && m.events.try_send(event).is_ok()
+        })
+    }
+}

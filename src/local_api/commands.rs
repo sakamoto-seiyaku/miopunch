@@ -32,7 +32,7 @@ use crate::{
 
 use super::*;
 
-const ACL_SERVICES: [(AclService, Service); 8] = [
+const ACL_SERVICES: [(AclService, Service); 9] = [
     (AclService::Files, Service::Files),
     (AclService::Clipboard, Service::Clipboard),
     (AclService::TcpForward, Service::TcpForward),
@@ -41,6 +41,7 @@ const ACL_SERVICES: [(AclService, Service); 8] = [
     (AclService::Terminal, Service::Terminal),
     (AclService::DesktopInput, Service::DesktopInput),
     (AclService::DesktopStream, Service::DesktopStream),
+    (AclService::Notifications, Service::Notifications),
 ];
 
 /// Netcheck reports evidence from the running endpoint rather than treating a
@@ -1244,15 +1245,18 @@ async fn set_service(
         return Ok(Response::Ok);
     }
 
-    let snapshot = client
-        .local_service_snapshot(true, false)
-        .await
-        .map_err(failed("could not read service status"))?;
-    if snapshot
-        .state(service)
-        .is_some_and(|state| state.configured == enabled)
-    {
-        return Ok(Response::Ok);
+    // The notification runtime owns revocation even when the desktop bridge is detached.
+    if service != Service::Notifications {
+        let snapshot = client
+            .local_service_snapshot(true, false)
+            .await
+            .map_err(failed("could not read service status"))?;
+        if snapshot
+            .state(service)
+            .is_some_and(|state| state.configured == enabled)
+        {
+            return Ok(Response::Ok);
+        }
     }
     match (service, enabled) {
         (Service::Files, true) => {
@@ -1282,6 +1286,14 @@ async fn set_service(
             .disable_clipboard()
             .await
             .map_err(failed("could not disable clipboard access"))?,
+        (Service::Notifications, true) => client
+            .enable_notifications()
+            .await
+            .map_err(failed("could not enable notification sync"))?,
+        (Service::Notifications, false) => client
+            .disable_notifications()
+            .await
+            .map_err(failed("could not disable notification sync"))?,
         (Service::Terminal, false) => {
             client
                 .disable_terminal()
@@ -1387,7 +1399,7 @@ async fn local_acl(
     let services = ACL_SERVICES
         .into_iter()
         .map(|(service, native)| {
-            // A guest has only its invited row; the ACL matrix still has eight slots.
+            // A guest has only its invited row; keep the full ACL matrix.
             let state = snapshot.state(native).unwrap_or_default();
             AclServiceSummary {
                 service,
@@ -1902,7 +1914,11 @@ async fn invite_guests(
     }
     // Reserve room before committing any grants: even rejected entries echo the
     // service name (up to six bytes per escaped byte) and carry an error.
-    let max_links = services.len().min(ACL_SERVICES.len());
+    let guest_services = ACL_SERVICES
+        .iter()
+        .filter(|(_, service)| service.guest_supported())
+        .count();
+    let max_links = services.len().min(guest_services);
     let link_bytes = max_links * crate::client_invitation::MAX_INVITATION_BYTES * 2;
     let result_bytes = services
         .iter()

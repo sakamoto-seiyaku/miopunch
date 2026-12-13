@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -144,7 +145,8 @@ def exercise_frozen():
         if failure == "lease":
             raise RuntimeError("lease exit failed")
 
-    with patch.object(subprocess, "check_output", version), patch.object(subprocess, "run", compile_or_bind), \
+    with patch.dict(os.environ, MIOCUBE_NO_SCCACHE="1"), \
+            patch.object(subprocess, "check_output", version), patch.object(subprocess, "run", compile_or_bind), \
             patch.object(cache, "fast_disk_state", return_value=state), \
             patch.object(frozen_build, "disk_state", return_value=state), \
             patch.object(frozen_build, "cache_lease", lease), patch.object(pin_artifact, "pin_artifact", pin):

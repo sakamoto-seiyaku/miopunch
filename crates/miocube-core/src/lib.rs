@@ -42,6 +42,7 @@ pub mod membership_view;
 pub mod migration_progress;
 pub mod node_backup;
 pub mod node_control_backup;
+pub mod notifications;
 pub mod path_selection;
 pub mod precode_policy;
 pub mod recovery_card;

@@ -6,47 +6,60 @@ target-dir = "target"
 debug = "line-tables-only"
 incremental = true
 
-# The wildcard covers only dependencies outside the workspace.
+# Skip dependency DWARF; the wildcard covers only non-workspace crates.
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 # Vendored workspace members need explicit overrides.
 [profile.dev.package.iroh]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.iroh-relay]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.netwatch]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.noq]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.noq-proto]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.portmapper]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.swarm-discovery]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.p2panda-auth]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.p2panda-net]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.p2panda-sync]
 opt-level = 2
+debug = 0
 
-# Optimize DAG replay without optimizing the host or its integration tests.
+# Optimize DAG replay, retaining MioCube source locations in backtraces.
 [profile.dev.package.miocube-core]
 opt-level = 2
+debug = "line-tables-only"
 
 [profile.dev.package.miocube-types]
 opt-level = 2
+debug = "line-tables-only"
 
 # Keep cargo build/test on the same debug and incremental settings.
 [profile.test]

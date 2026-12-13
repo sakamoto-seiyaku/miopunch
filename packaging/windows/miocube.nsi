@@ -144,7 +144,12 @@ Section "MioCube ${VERSION}"
   SetOutPath "$PLUGINSDIR"
   StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
   nsExec::ExecToStack $HelperCommand
+  ; The transaction owns MioCube.lnk (MioCube.Desktop.Companion), its
+  ; ToastActivatorCLSID and LocalServer32, including rollback and removal.
   !insertmacro FinishTransaction apply
+  ; SHCNE_UPDATEDIR / SHCNF_PATHW: refresh the shell's shortcut metadata
+  ; only after the transactional property and COM registration readback.
+  System::Call 'shell32::SHChangeNotify(i 0x1000, i 0x5, w "$SMPROGRAMS", p 0)'
 SectionEnd
 
 Function LaunchCompanion
@@ -161,4 +166,5 @@ Section "Uninstall"
   StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer uninstall --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Purge'
   nsExec::ExecToStack $HelperCommand
   !insertmacro FinishTransaction uninstall
+  System::Call 'shell32::SHChangeNotify(i 0x1000, i 0x5, w "$SMPROGRAMS", p 0)'
 SectionEnd

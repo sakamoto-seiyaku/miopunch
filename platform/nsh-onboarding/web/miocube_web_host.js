@@ -55,6 +55,7 @@ class PageLease {
   }
 
   dismiss() {
+    detachNotifications();
     pending = undefined;
     desktop?.close();
     terminal?.wait?.interrupt();
@@ -144,6 +145,240 @@ let sdk;
 let capabilities;
 let desktop;
 
+// Private, page-only bridge for the NSH drawer. Only status and cards are
+// readable; neither is part of nextProjection. IDs and revisions stay strings.
+// The WASM handle is independent of PageLease's mutable BrowserNetwork borrow.
+const cards = new Map();
+const popups = new Map();
+const results = new Map();
+const listeners = new Set();
+let feed;
+let userSession;
+let submitting;
+let popupUnavailable = false;
+
+const cardKey = (origin, epoch, item) => origin + ':' + epoch + ':' + item;
+const requestKey = event => cardKey(event.origin_device_id, event.epoch, event.request_id);
+
+// Invalidate the drawer instead of queuing private card copies. Pending,
+// Result and Navigate carry the shared command DTO for the interactive UI.
+// Never re-enter the reducer or deliver an old session's navigation.
+function feedChanged(command = null) {
+  const owner = feed;
+  const session = userSession;
+  queueMicrotask(() => {
+    if (owner !== feed || session !== userSession) return;
+    for (const listener of listeners) {
+      try { listener(command && structuredClone(command)); } catch { /* isolate UI listeners */ }
+    }
+  });
+}
+
+function popupState() {
+  if (!window.isSecureContext || typeof Notification !== 'function' || popupUnavailable) return 'unsupported';
+  if (Notification.permission === 'granted') return 'ready';
+  if (Notification.permission === 'denied') return 'denied';
+  return 'permission_required';
+}
+
+function closePopup(key) {
+  const handle = popups.get(key);
+  if (!handle) return;
+  popups.delete(key);
+  handle.onclick = handle.onclose = handle.onerror = null;
+  try { handle.close(); } catch { /* already closed by the platform */ }
+}
+
+function showPopup(key, tag) {
+  closePopup(key);
+  if (!tag || popupState() !== 'ready') return;
+  // Browser/OS history is outside the page's custody. Never give it text,
+  // device identity, action tokens or an address to launch.
+  try {
+    const handle = new Notification('MioCube', {
+      body: '收到一条通知', tag: 'miocube:' + tag,
+      renotify: false,
+    });
+    popups.set(key, handle);
+    handle.onclose = () => { if (popups.get(key) === handle) popups.delete(key); };
+    handle.onerror = () => {
+      if (popups.get(key) !== handle) return;
+      closePopup(key);
+      popupUnavailable = true;
+      feedChanged();
+    };
+    handle.onclick = event => {
+      event.preventDefault?.();
+      if (popups.get(key) !== handle) return;
+      const current = cards.get(key);
+      closePopup(key);
+      if (!current || document.hidden) return;
+      window.focus();
+      void sendNotificationIntent(current.origin_device_id, current.epoch,
+        current.card.item_id, current.card.revision, 'click');
+    };
+  } catch {
+    // Some secure mobile contexts expose Notification but forbid construction.
+    popupUnavailable = true;
+  }
+}
+
+function clearCards(scope) {
+  const matches = item => !scope || (scope.origin_device_id === item.origin_device_id && scope.epoch === item.epoch);
+  for (const [key, item] of cards) {
+    if (!matches(item)) continue;
+    closePopup(key);
+    cards.delete(key);
+  }
+  for (const [key, pending] of results) {
+    if (!matches(pending)) continue;
+    results.delete(key);
+    pending.resolve('unknown');
+  }
+}
+
+function notificationCommand(raw, tag) {
+  if (raw === null) return feedChanged();
+  const command = JSON.parse(raw);
+  const [name, event] = Object.entries(command)[0];
+  if (!userSession || userSession !== event.user_session) return;
+  switch (name) {
+    case 'show': {
+      if (document.hidden) return;
+      const { item, popup } = event;
+      const key = cardKey(item.origin_device_id, item.epoch, item.card.item_id);
+      cards.set(key, item);
+      if (popup === true) showPopup(key, tag);
+      break;
+    }
+    case 'hide': {
+      const key = cardKey(event.origin_device_id, event.epoch, event.item_id);
+      closePopup(key);
+      cards.delete(key);
+      break;
+    }
+    case 'clear_scope': clearCards(event); break;
+    case 'pending':
+      if (submitting) {
+        results.set(requestKey(event), { ...event, resolve: submitting });
+        submitting = undefined;
+      }
+      return feedChanged(command);
+    case 'result': {
+      const key = requestKey(event);
+      results.get(key)?.resolve(event.outcome);
+      results.delete(key);
+      return feedChanged(command);
+    }
+    case 'navigate': return feedChanged(command);
+    default: return;
+  }
+  feedChanged();
+}
+
+function suspendNotifications() {
+  const active = userSession;
+  userSession = undefined;
+  try {
+    if (active) feed.suspend();
+  } finally {
+    clearCards();
+    for (const key of popups.keys()) closePopup(key);
+    feedChanged();
+  }
+}
+
+function detachNotifications() {
+  if (!feed) return;
+  suspendNotifications();
+  const previous = feed;
+  feed = undefined;
+  previous.free();
+  feedChanged();
+}
+
+function attachNotifications(node) {
+  if (document.hidden || lease.closing || userSession) return;
+  try {
+    if (!feed) {
+      const handle = node.notification_feed((raw, tag) => {
+        if (handle === feed) notificationCommand(raw, tag);
+      });
+      feed = handle;
+    }
+    userSession = feed.activate();
+    feedChanged();
+  } catch {
+    detachNotifications();
+  }
+}
+
+// Wave 3: synchronous NotificationHostStatus / NotificationFeedItemDto[].
+// Reading the reducer status first expires leases after a throttled tab.
+export function getNotificationStatus() {
+  const status = feed ? JSON.parse(feed.status()) : {
+    enabled: false, capture: 'unsupported', receive: 'detached', active_subscriptions: 0,
+  };
+  return { ...status, popup: popupState(), visible_cards: cards.size };
+}
+
+export function getNotificationCards() {
+  if (!userSession || document.hidden || getNotificationStatus().receive !== 'ready') return [];
+  return structuredClone([...cards.values()]);
+}
+
+// NotificationPreferencesDto: {enabled, preview, allow_dismiss, allow_reply}.
+// Synchronous rejection means no subscription was opened.
+export function setNotificationPreferences(peer, prefs) {
+  if (!feed || (!userSession && prefs.enabled)) throw new Error('notification feed unavailable');
+  feed.set_preferences(peer, JSON.stringify(prefs));
+}
+
+// NotificationIntent (snake_case). The drawer can also pass 'dismiss' or
+// { reply: { text } } to use the current action of that kind. Acts resolve to
+// NotificationActionOutcomeDto, never replayed; click/hide resolve to null.
+export async function sendNotificationIntent(originId, epoch, itemId, revision, intent) {
+  if (!userSession || document.hidden || getNotificationStatus().receive !== 'ready') return 'stale';
+  const item = cards.get(cardKey(originId, epoch, itemId));
+  if (!item || item.card.revision !== revision) return 'stale';
+  if (intent === 'dismiss' || intent?.reply) {
+    const kind = intent === 'dismiss' ? 'dismiss' : 'reply';
+    const action = item.card.actions.find(action => action.kind === kind);
+    if (!action) return 'stale';
+    intent = { act: { action_id: action.action_id, action: intent } };
+  }
+  const viewer = intent === 'click' && !desktopUnavailable() && (!desktop || desktop.peer === originId);
+  const input = JSON.stringify({ origin_device_id: originId, epoch, item_id: itemId, revision, intent });
+  // Pending and even an immediate local Result are synchronous effects.
+  // Bind the promise before crossing WASM; keep neither intent nor text.
+  const outcome = intent?.act ? new Promise(resolve => { submitting = resolve; }) : null;
+  try {
+    feed.send_intent(input, viewer);
+    return submitting ? 'stale' : outcome;
+  } catch {
+    return 'denied';
+  } finally {
+    submitting = undefined;
+  }
+}
+
+// Call directly from the permission button, never from startup or refresh.
+export async function requestBrowserNotificationPermission() {
+  if (popupState() === 'permission_required' && !document.hidden &&
+      navigator.userActivation?.isActive === true && typeof Notification.requestPermission === 'function') {
+    try { await Notification.requestPermission(); } catch { popupUnavailable = true; }
+    feedChanged();
+  }
+  return popupState();
+}
+
+// cb(null) invalidates the private view. cb(command) delivers the interactive
+// Pending/Result/Navigate event; the caller owns opening the selected view.
+export function onNotificationFeedChange(cb) {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
 export function nextProjection() {
   if (pending) {
     const next = pending;
@@ -224,6 +459,8 @@ async function refresh(node) {
   try {
     const { cursor, status, pending_admissions, device_operations } = JSON.parse(node.state_snapshot());
     lease.observe(cursor);
+    if (status.stage === 'Complete') attachNotifications(node);
+    else detachNotifications();
     const ready = ['Complete', 'GuestActive'].includes(status.stage);
     const services = ready ? JSON.parse(await node.service_status()) : null;
     if (!current()) return;
@@ -245,6 +482,7 @@ async function refresh(node) {
     publish({ status, pending_admissions, device_operations, services, scope });
   } catch (error) {
     if (!current()) return;
+    detachNotifications();
     message = failure(error);
     previousFiles = lease.fileWatch = undefined;
     lease.ready = false;
@@ -367,6 +605,7 @@ async function inspect(node, passphrase, file) {
 }
 
 async function setRule(node, { provider, service, revision, peer, allow }) {
+  if (service === 'notifications' && !peer && allow) return '通知同步仅限成员设备。';
   const { policies } = JSON.parse(await node.service_status());
   const current = policies.find(row => row.provider === provider && row.service === service);
   if ((current?.revision ?? null) !== revision) return '规则已更新，请检查后重新操作。';
@@ -569,6 +808,7 @@ async function perform(node, [name, arg, second, third], file) {
     case 'sync': await node.sync_services(arg); break;
     case 'rule': return setRule(node, arg);
     case 'guest': {
+      if (arg.service === 'notifications') return '通知同步仅限成员设备。';
       const address = JSON.stringify({ id: arg.provider, addrs: [] });
       return share(await node.issue_service_guest(address, arg.service, expires(3600)));
     }
@@ -1547,6 +1787,8 @@ async function start() {
   window.__miocubeWebHost = Object.freeze({
     ready: true, get capabilities() { return capabilities; },
     get nodeReady() { return Boolean(lease.node && !lease.closing); },
+    getNotificationStatus, getNotificationCards, setNotificationPreferences,
+    sendNotificationIntent, requestBrowserNotificationPermission, onNotificationFeedChange,
     desktopStream: Object.freeze({
       open: peer => dispatch(JSON.stringify(['openDesktopStream', peer])),
       close: () => dispatch(JSON.stringify(['closeDesktopStream', desktop?.peer])),
@@ -1558,13 +1800,18 @@ async function start() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) lease.run(node => {
+  if (document.hidden) return suspendNotifications();
+  lease.run(node => {
+    if (node && lease.ready && JSON.parse(node.state_snapshot()).status.stage === 'Complete') {
+      attachNotifications(node);
+    }
     observeFiles(node);
     repaint();
   }, { observe: true });
 });
 window.addEventListener('offline', () => lease.run(refresh, { observe: true }));
 window.addEventListener('online', () => lease.run(refresh, { observe: true }));
+window.addEventListener('beforeunload', suspendNotifications);
 window.addEventListener('pagehide', closeNode, { once: true });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 start().catch(() => {

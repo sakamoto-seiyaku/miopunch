@@ -13,6 +13,7 @@ use crate::{
     native_file_transfer::NativeFiles,
     native_forwarding::ServeConfig,
     native_network::NativeNetwork,
+    native_notifications::NotificationRuntime,
     service_policy::{
         GuestInvitation, GuestStatus, LocalGuestStatus, Service, ServiceAccess, ServiceAction,
         ServiceRule,
@@ -113,6 +114,13 @@ impl PolicyCommits {
         files: &Arc<NativeFiles>,
         access: Arc<ServiceAccess>,
     ) {
+        if let Some(notifications) = services
+            .notifications
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            notifications.enforce_access(&access);
+        }
         if let Some(vn) = services
             .virtual_network
             .as_ref()
@@ -823,6 +831,7 @@ pub(crate) struct NativeServices {
     // Scope validated at load, for the live activity inventory (no ACL read).
     guest_service: Option<Service>,
     clipboard: Option<std::sync::Weak<crate::native_clipboard::NativeClipboard>>,
+    notifications: Option<std::sync::Weak<NotificationRuntime>>,
     initial_serve: Option<ServeConfig>,
     forwarding: Option<std::sync::Weak<crate::native_forwarding::NativeForwarding>>,
     web: Option<std::sync::Weak<crate::native_web::NativeWeb>>,
@@ -863,6 +872,7 @@ impl NativeServices {
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
         clipboard: &Arc<crate::native_clipboard::NativeClipboard>,
+        notifications: &Arc<NotificationRuntime>,
         forwarding: &Arc<crate::native_forwarding::NativeForwarding>,
         web: &Arc<crate::native_web::NativeWeb>,
         terminal: &Arc<crate::native_terminal::NativeTerminal>,
@@ -875,6 +885,7 @@ impl NativeServices {
             forwarding.restore_serve_config(config);
         }
         self.clipboard = Some(Arc::downgrade(clipboard));
+        self.notifications = Some(Arc::downgrade(notifications));
         self.forwarding = Some(Arc::downgrade(forwarding));
         self.web = Some(Arc::downgrade(web));
         self.terminal = Some(Arc::downgrade(terminal));
@@ -947,6 +958,7 @@ impl NativeServices {
             (Service::UdpForward, true, enabled(Protocol::Udp)),
             (Service::Web, true, false),
             (Service::Terminal, false, false),
+            (Service::Notifications, false, false),
         ] {
             if let Some(change) = self
                 .access_shared(node)?
@@ -1071,6 +1083,7 @@ impl NativeServices {
                 guest_service: guest_details.map(|g| g.service),
                 guest,
                 clipboard: None,
+                notifications: None,
                 initial_serve: Some(ServeConfig::load(&directory)?),
                 forwarding: None,
                 web: None,
@@ -1302,6 +1315,19 @@ impl PolicyWrite<'_> {
         // Also repairs the declaration if a shutdown interrupted publication
         // after the private configuration was committed.
         self = self.declare_forwarding().await?;
+        if let Some(notifications) = self.services.notifications.as_ref().and_then(Weak::upgrade)
+            && self.services.guest.is_none()
+        {
+            let (capable, enabled) = notifications.declaration();
+            let access = self.access()?;
+            let service = Service::Notifications;
+            if let Some(change) = access
+                .declaration_change(service, capable, enabled)
+                .or_else(|| access.refresh_declaration(service, capable, enabled))
+            {
+                self = self.apply(change).await?.0;
+            }
+        }
         let clipboard = self.services.clipboard.as_ref().and_then(Weak::upgrade);
         let clipboard_enabled = clipboard
             .as_ref()
@@ -1904,7 +1930,10 @@ impl LocalServiceSnapshot {
                 let mut row = self
                     .access
                     .local_service_status(service, state.supported, enabled);
-                if matches!(service, Service::TcpForward | Service::UdpForward) {
+                if matches!(
+                    service,
+                    Service::TcpForward | Service::UdpForward | Service::Notifications
+                ) {
                     row["master_enabled"] = json!(state.configured);
                 }
                 rows.push(row);
@@ -1952,6 +1981,9 @@ impl crate::native_client::NativeClientRuntime {
         let (udp_switch, udp_active) = self.forwarding.provider_status(Protocol::Udp);
         let web = self.web.provider_enabled();
         let (terminal, terminal_on) = self.terminal.provider_capability();
+        let notifications = self.notifications.status();
+        let capture = notifications.capture
+            == miocube_types::notifications::NotificationCapabilityState::Ready;
         let (input_supported, input_configured, input_active) =
             self.desktop_input.provider_status();
         let stream = self
@@ -1974,6 +2006,12 @@ impl crate::native_client::NativeClientRuntime {
             (Service::UdpForward, true, udp_switch, udp_active),
             (Service::Web, web, web, web),
             (Service::Terminal, terminal, terminal_on, terminal_on),
+            (
+                Service::Notifications,
+                capture,
+                notifications.enabled,
+                capture && notifications.enabled,
+            ),
             (
                 Service::DesktopInput,
                 input_supported,
@@ -2004,6 +2042,31 @@ impl crate::native_client::NativeClientRuntime {
 }
 
 impl crate::native_client::NativeClient {
+    pub fn notifications(&self) -> &Arc<crate::native_notifications::NativeNotifications> {
+        &self.notifications
+    }
+
+    pub fn notification_status(&self) -> miocube_types::notifications::NotificationHostStatus {
+        self.notifications.status()
+    }
+
+    pub async fn enable_notifications(&self) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        runtime
+            .policy
+            .commit_notifications(&runtime.notifications, true)
+            .await
+    }
+
+    pub async fn disable_notifications(&self) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime
+            .policy
+            .commit_notifications(&runtime.notifications, false)
+            .await
+    }
+
     /// Stop this host's runtime and release its store without changing saved
     /// service settings. The owning host must unpublish the client first and
     /// open a new client to resume the node.
@@ -2326,9 +2389,9 @@ impl crate::native_client::NativeClient {
                 let access = tx.access()?;
                 let current = access.ledger.rule(access.local, service);
                 let mut rule = current.rule;
-                if service == Service::DesktopInput {
+                if matches!(service, Service::DesktopInput | Service::Notifications) {
                     if !crate::native_desktop_input::member_pair(&access, peer) {
-                        return Err("desktop input permission requires a current member".into());
+                        return Err("service permission requires a current member".into());
                     }
                     rule.guests = false;
                 }

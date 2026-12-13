@@ -1,0 +1,1642 @@
+//! Active-console companion only. OS identifiers, activation nonces and
+//! notification content are never published through the service snapshot.
+
+#[cfg(windows)]
+pub(crate) use desktop::start_companion;
+#[cfg(windows)]
+pub use desktop::{drain_drawer, drawer_session, submit};
+
+mod model {
+    use miocube_core::notifications::prepare_post;
+    use miocube_types::notifications::*;
+    use std::collections::BTreeMap;
+
+    pub(super) fn allowed_app(app: &str) -> bool {
+        let lower = app.to_ascii_lowercase();
+        !lower.is_empty()
+            && !lower.starts_with("windows.")
+            && !lower.starts_with("microsoft.windows.")
+            && ![
+                "miocube",
+                "mirror",
+                "yourphone",
+                "phonelink",
+                "mobiledevices",
+                "kdeconnect",
+                "pushbullet",
+                "intelunison",
+                "windowsalarms",
+                "windows.camera",
+                "xboxgame",
+                "zunemusic",
+                "windowsmaps",
+                "shellexperiencehost",
+            ]
+            .iter()
+            .any(|name| lower.contains(*name))
+    }
+
+    pub(super) type Snapshot = BTreeMap<u32, (i64, Option<NotificationPostDto>)>;
+
+    struct Record {
+        created: i64,
+        lifetime: NotificationCounter,
+        revision: NotificationCounter,
+        value: Option<NotificationPostDto>,
+        baseline: bool,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Diff {
+        baseline_seen: bool,
+        next: u64,
+        records: BTreeMap<u32, Record>,
+    }
+
+    impl Diff {
+        // Never export the initial snapshot, even when a baseline key updates.
+        pub(super) fn update(
+            &mut self,
+            user_session: NotificationCounter,
+            snapshot: Snapshot,
+        ) -> Vec<NotificationHostEvent> {
+            let mut events = Vec::new();
+            self.records.retain(|id, old| {
+                let present = snapshot
+                    .get(id)
+                    .is_some_and(|(created, _)| old.created == *created);
+                if !present && !old.baseline && old.revision.0 != 0 {
+                    events.push(NotificationHostEvent::Remove {
+                        user_session,
+                        lifetime: old.lifetime,
+                    });
+                }
+                present
+            });
+            for (id, (created, value)) in snapshot {
+                let record = self.records.entry(id).or_insert_with(|| {
+                    self.next += 1;
+                    Record {
+                        created,
+                        lifetime: NotificationCounter(self.next),
+                        revision: NotificationCounter(0),
+                        value: None,
+                        baseline: !self.baseline_seen,
+                    }
+                });
+                if record.baseline {
+                    continue;
+                }
+                let value = value.filter(|v| allowed_app(&v.app_id)).and_then(|mut v| {
+                    v.lifetime = record.lifetime;
+                    v.revision = NotificationCounter(1);
+                    prepare_post(
+                        v,
+                        &NotificationPreferencesDto {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                        true,
+                        true,
+                    )
+                });
+                if record.value == value {
+                    continue;
+                }
+                record.value = value.clone();
+                record.revision.0 += 1;
+                // An ineligible update retracts content; it is not an OS removal.
+                let mut post = value.unwrap_or_else(|| NotificationPostDto {
+                    lifetime: record.lifetime,
+                    revision: record.revision,
+                    app_id: String::new(),
+                    app_name: String::new(),
+                    title: None,
+                    preview: None,
+                    source: NotificationSourceKind::Unknown,
+                    ongoing: false,
+                    foreground_service: false,
+                    clearable: false,
+                    private_or_hidden: true,
+                    sensitive: true,
+                    single_remote_input: false,
+                });
+                post.revision = record.revision;
+                events.push(NotificationHostEvent::Post { user_session, post });
+            }
+            self.baseline_seen = true;
+            events
+        }
+
+        pub(super) fn find(
+            &self,
+            lifetime: NotificationCounter,
+            revision: NotificationCounter,
+        ) -> Option<(u32, i64, &NotificationPostDto)> {
+            self.records.iter().find_map(|(&id, row)| {
+                if row.lifetime != lifetime || row.revision != revision {
+                    return None;
+                }
+                Some((id, row.created, row.value.as_ref()?))
+            })
+        }
+    }
+
+    pub(super) fn tag_group(item: &NotificationFeedItemDto) -> (String, String) {
+        let mut h = blake3::Hasher::new();
+        h.update(item.origin_device_id.as_bytes());
+        h.update(&item.epoch.0);
+        h.update(&item.card.item_id.0);
+        let id = h.finalize().to_hex();
+        (id[..16].into(), id[16..32].into())
+    }
+
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace(char::from(39), "&apos;")
+    }
+
+    // Windows may retain history. Only static labels and an ephemeral,
+    // revision-specific opaque callback key are safe to put into this XML.
+    pub(super) fn xml(key: &str, actions: &[NotificationActionDto]) -> String {
+        let key = escape(key);
+        let mut body = format!(
+            r#"<toast launch="click:{key}"><visual><binding template="ToastGeneric"><text>MioCube</text><text>收到一条跨设备通知</text></binding></visual><actions>"#
+        );
+        if actions
+            .iter()
+            .any(|a| a.kind == NotificationActionKind::Reply)
+        {
+            body.push_str(&format!(r#"<input id="reply" type="text" placeHolderContent="回复"/><action content="回复" arguments="reply:{key}" hint-inputId="reply"/>"#));
+        }
+        body.push_str(&format!(
+            r#"<action content="仅在这里隐藏" arguments="hide:{key}"/>"#
+        ));
+        if actions
+            .iter()
+            .any(|a| a.kind == NotificationActionKind::Dismiss)
+        {
+            body.push_str(&format!(
+                r#"<action content="在来源设备清除" arguments="dismiss:{key}"/>"#
+            ));
+        }
+        body.push_str("</actions></toast>");
+        body
+    }
+
+    pub(super) fn intent(
+        verb: &str,
+        text: Option<String>,
+        actions: &[NotificationActionDto],
+    ) -> Option<NotificationIntent> {
+        let action = match verb {
+            "click" => return Some(NotificationIntent::Click),
+            "hide" => return Some(NotificationIntent::HideLocal),
+            "dismiss" => NotificationAction::Dismiss,
+            "reply" => {
+                let text = text?;
+                if text.trim().is_empty()
+                    || text.len() > miocube_core::notifications::MAX_REPLY_BYTES
+                    || miocube_core::notifications::is_sensitive(&text)
+                {
+                    return None;
+                }
+                NotificationAction::Reply { text }
+            }
+            _ => return None,
+        };
+        let action_id = actions.iter().find(|a| a.kind == action.kind())?.action_id;
+        Some(NotificationIntent::Act { action_id, action })
+    }
+}
+
+#[cfg(windows)]
+mod desktop {
+    use super::model::*;
+    use crate::windows_service::{
+        collab_bridge::NotificationLane, collab_proto::NotificationFrame as Frame,
+        user_bridge::current_windows_session_id,
+    };
+    use miocube_types::notifications::{
+        NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
+        NotificationHostCommand as Command, NotificationHostEvent as Event, *,
+    };
+    use std::{
+        collections::HashMap,
+        ffi::c_void,
+        ptr,
+        sync::{
+            Arc, Mutex,
+            mpsc::{SyncSender, sync_channel},
+        },
+        time::{Duration, Instant},
+    };
+    use tokio_util::sync::CancellationToken;
+    use windows::Win32::{
+        Foundation::{
+            CLASS_E_NOAGGREGATION, E_POINTER, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM,
+        },
+        System::{
+            Com::{
+                CLSCTX_LOCAL_SERVER, CoRegisterClassObject, CoRevokeClassObject, CoTaskMemFree,
+                IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
+                StructuredStorage::{
+                    PROPVARIANT, PropVariantClear, PropVariantToGUID, PropVariantToStringAlloc,
+                },
+            },
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::*,
+        },
+        UI::{
+            Shell::{
+                CSIDL_COMMON_PROGRAMS, SHGetFolderPathW, SetCurrentProcessExplicitAppUserModelID,
+            },
+            WindowsAndMessaging::*,
+        },
+    };
+    use windows_core::{
+        BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement,
+        interface, w,
+    };
+
+    const APP: &str = "MioCube.Desktop.Companion";
+    const ACTIVATOR: GUID = GUID::from_u128(0x742484b1_611b_4db4_b0cf_0ecb8e3fba79);
+
+    // Only the Win32 projection is enabled in the workspace. These are the
+    // WinRT ABI prefixes used below, in Windows.winmd order. Unused slots
+    // occupy one pointer each. All returned references are owned on this MTA.
+    type Raw = *mut c_void;
+    type Get<T> = unsafe extern "system" fn(Raw, *mut Option<T>) -> HRESULT;
+    type Create<T> = unsafe extern "system" fn(Raw, Raw, *mut Option<T>) -> HRESULT;
+    type StringGetter = unsafe extern "system" fn(Raw, *mut HSTRING) -> HRESULT;
+    type Set = unsafe extern "system" fn(Raw, Raw) -> HRESULT;
+    type Number = unsafe extern "system" fn(Raw, *mut u32) -> HRESULT;
+    type Indexed<T> = unsafe extern "system" fn(Raw, u32, *mut Option<T>) -> HRESULT;
+
+    #[link(name = "runtimeobject")]
+    unsafe extern "system" {
+        fn RoInitialize(kind: u32) -> HRESULT;
+        fn RoUninitialize();
+        fn RoActivateInstance(name: Raw, object: *mut Option<IUnknown>) -> HRESULT;
+        fn RoGetActivationFactory(name: Raw, id: *const GUID, factory: *mut Raw) -> HRESULT;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(size: *mut u32, name: *mut u16) -> i32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetPropertyStoreFromParsingName(
+            path: PCWSTR,
+            context: Raw,
+            flags: u32,
+            iid: *const GUID,
+            store: *mut Option<PropertyStore>,
+        ) -> HRESULT;
+    }
+
+    macro_rules! winrt {
+        ($name:ident, $table:ident, $iid:literal, $($field:ident: $ty:ty),+ $(,)?) => {
+            windows_core::imp::define_interface!($name, $table, $iid);
+            #[repr(C)]
+            pub struct $table {
+                base: windows_core::IInspectable_Vtbl,
+                $($field: $ty,)+
+            }
+        };
+    }
+
+    windows_core::imp::define_interface!(
+        PropertyStore,
+        PropertyVtbl,
+        0x886d8eeb_8cf2_4446_8d02_cdba1dbdcf99
+    );
+    #[repr(C)]
+    pub struct PropertyVtbl {
+        base: windows_core::IUnknown_Vtbl,
+        skip: [usize; 2],
+        value: unsafe extern "system" fn(Raw, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
+    }
+    winrt!(Manager, ManagerVtbl, 0x50ac103f_d235_4598_bbef_98fe4d1a3ad4,
+        skip:usize, for_app: Create<Notifier>);
+    winrt!(Manager2, Manager2Vtbl, 0x7ab93c52_0e48_4750_ba9d_1a4113981847,
+        history: Get<History>);
+    winrt!(History, HistoryVtbl, 0x5caddc63_01d3_4c97_986f_0533483fee14,
+        skip:[usize;2], remove:unsafe extern "system" fn(Raw,Raw,Raw,Raw)->HRESULT);
+    winrt!(Notifier, NotifierVtbl, 0x75927b93_03f3_41ec_91d3_6e5bac1b38e7,
+        show:Set, hide:Set, setting:Number);
+    winrt!(ToastFactory, ToastFactoryVtbl, 0x04124b20_82c6_4229_b109_fd9ed4662b53,
+        create:Create<IUnknown>);
+    winrt!(Toast2, Toast2Vtbl, 0x9dfb9fd1_143a_490e_90bf_b9fba7132de7,
+        tag:Set, get_tag:usize, group:Set, get_group:usize,
+        suppress:unsafe extern "system" fn(Raw,bool)->HRESULT);
+    winrt!(XmlIo, XmlIoVtbl, 0x6cd0e74e_ee65_4489_9ebf_ca43e87ba637, load:Set);
+    winrt!(XmlDoc, XmlDocVtbl, 0xf7f3a506_1e87_42d6_bcfb_b8c809fa5494, unused:usize);
+
+    winrt!(ListenerStatics, ListenerStaticsVtbl, 0xff6123cf_4386_4aa3_b73d_b804e5b63b23,
+        current:Get<Listener>);
+    winrt!(Listener, ListenerVtbl, 0x62553e41_8a06_4cef_8215_6033a5be4b03,
+        request:usize, access:Number, changes:[usize;2], list:Indexed<Operation>,
+        single:Indexed<UserNotification>, clear:usize,
+        remove:unsafe extern "system" fn(Raw,u32)->HRESULT);
+    winrt!(AsyncInfo, AsyncInfoVtbl, 0x00000036_0000_0000_c000_000000000046,
+        id:usize, status:Number, error:usize, cancel:unsafe extern "system" fn(Raw)->HRESULT);
+    winrt!(UserNotification, UserNotificationVtbl, 0xadf7e52f_4e53_42d5_9c33_eb5ea515b23e,
+        notification:Get<Notification>, app:Get<AppInfo>, id:Number,
+        created:unsafe extern "system" fn(Raw,*mut i64)->HRESULT);
+    winrt!(AppInfo, AppInfoVtbl, 0xcf7f59b3_6a09_4de8_a6c0_5792d56880d1,
+        id:usize, app_id:StringGetter, display:Get<AppDisplay>);
+    winrt!(AppDisplay, AppDisplayVtbl, 0x1aeb1103_e4d4_41aa_a4f6_c4a276e79eac, name:StringGetter);
+    winrt!(Notification, NotificationVtbl, 0x108037fe_eb76_4f82_97bc_da07530a2e20,
+        expiry:[usize;2], visual:Get<Visual>);
+    winrt!(Visual, VisualVtbl, 0x68835b8e_aa56_4e11_86d3_5f9a6957bc5b,
+        skip:[usize;3], binding:Create<Binding>);
+    winrt!(Binding, BindingVtbl, 0xf29e4b85_0370_4ad3_b4ea_da9e35e7eabf,
+        skip:[usize;5], texts:Get<View<Text>>);
+    winrt!(Text, TextVtbl, 0x46d4a3be_609a_4326_a40b_bfde872034a3, value:StringGetter);
+
+    // Parameterized ABI types are returned directly, never queried by IID.
+    #[repr(transparent)]
+    struct Operation(IUnknown);
+    #[repr(C)]
+    struct OperationVtbl {
+        base: windows_core::IInspectable_Vtbl,
+        completed: [usize; 2],
+        results: Get<View<UserNotification>>,
+    }
+    #[repr(transparent)]
+    struct View<T>(IUnknown, std::marker::PhantomData<T>);
+    #[repr(C)]
+    struct ViewVtbl<T> {
+        base: windows_core::IInspectable_Vtbl,
+        at: Indexed<T>,
+        size: Number,
+    }
+
+    impl<T> View<T> {
+        fn table(&self) -> &ViewVtbl<T> {
+            // SAFETY: only IVectorView<T> outputs construct View<T>.
+            unsafe { &**self.0.as_raw().cast::<*const ViewVtbl<T>>() }
+        }
+        fn len(&self) -> Option<u32> {
+            number(&self.0, self.table().size)
+        }
+        fn at(&self, index: u32) -> Option<T> {
+            let mut item = None;
+            unsafe { (self.table().at)(self.0.as_raw(), index, &mut item) }
+                .ok()
+                .ok()?;
+            item
+        }
+    }
+
+    fn raw(value: &HSTRING) -> Raw {
+        // HSTRING is a transparent handle; the caller retains ownership.
+        unsafe { std::mem::transmute_copy(value) }
+    }
+    fn factory<T: Interface>(name: &str) -> Option<T> {
+        let mut object = ptr::null_mut();
+        unsafe {
+            RoGetActivationFactory(raw(&HSTRING::from(name)), &T::IID, &mut object)
+                .ok()
+                .ok()?;
+            if object.is_null() {
+                return None;
+            }
+            Some(T::from_raw(object))
+        }
+    }
+    fn number(this: &impl Interface, getter: Number) -> Option<u32> {
+        let mut n = 0;
+        unsafe { getter(this.as_raw(), &mut n) }.ok().ok()?;
+        Some(n)
+    }
+    fn string(this: &impl Interface, getter: StringGetter) -> Option<String> {
+        let mut text = HSTRING::new();
+        unsafe { getter(this.as_raw(), &mut text) }.ok().ok()?;
+        String::from_utf16(&text).ok()
+    }
+    fn get<T>(this: &impl Interface, getter: Get<T>) -> Option<T> {
+        let mut item = None;
+        unsafe { getter(this.as_raw(), &mut item) }.ok().ok()?;
+        item
+    }
+    fn create<T>(this: &impl Interface, method: Create<T>, input: Raw) -> Option<T> {
+        let mut item = None;
+        unsafe { method(this.as_raw(), input, &mut item) }
+            .ok()
+            .ok()?;
+        item
+    }
+
+    fn shortcut() -> Option<()> {
+        let mut path = [0u16; 260];
+        unsafe {
+            SHGetFolderPathW(None, CSIDL_COMMON_PROGRAMS as i32, None, 0, &mut path).ok()?;
+            let mut path = path[..path.iter().position(|v| *v == 0)?].to_vec();
+            path.extend("\\MioCube.lnk\0".encode_utf16());
+            let mut store = None;
+            SHGetPropertyStoreFromParsingName(
+                PCWSTR(path.as_ptr()),
+                ptr::null_mut(),
+                0,
+                &PropertyStore::IID,
+                &mut store,
+            )
+            .ok()
+            .ok()?;
+            let store = store?;
+            for pid in [5, 26] {
+                let key = PROPERTYKEY {
+                    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+                    pid,
+                };
+                let mut value = PROPVARIANT::default();
+                (store.vtable().value)(store.as_raw(), &key, &mut value)
+                    .ok()
+                    .ok()?;
+                let valid = if pid == 5 {
+                    PropVariantToStringAlloc(&value).is_ok_and(|s| {
+                        let same = !s.is_null() && s.to_string().is_ok_and(|s| s == APP);
+                        CoTaskMemFree(Some(s.0.cast()));
+                        same
+                    })
+                } else {
+                    PropVariantToGUID(&value).is_ok_and(|g| g == ACTIVATOR)
+                };
+                PropVariantClear(&mut value).ok()?;
+                if !valid {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    struct Activation {
+        args: String,
+        reply: Option<String>,
+    }
+    #[repr(C)]
+    struct UserInput {
+        key: PCWSTR,
+        value: PCWSTR,
+    }
+
+    #[interface("53e31837-6600-4a81-9395-75cffe746f94")]
+    unsafe trait INotificationActivationCallback: windows_core::IUnknown {
+        fn Activate(
+            &self,
+            app: PCWSTR,
+            args: PCWSTR,
+            input: *const UserInput,
+            count: u32,
+        ) -> HRESULT;
+    }
+
+    #[implement(INotificationActivationCallback)]
+    struct Activator(SyncSender<Activation>);
+
+    impl INotificationActivationCallback_Impl for Activator_Impl {
+        unsafe fn Activate(
+            &self,
+            app: PCWSTR,
+            args: PCWSTR,
+            input: *const UserInput,
+            count: u32,
+        ) -> HRESULT {
+            if app.is_null() || args.is_null() || count > 1 || (count != 0 && input.is_null()) {
+                return E_POINTER;
+            }
+            // The COM caller owns the marshalled strings until Activate returns.
+            unsafe {
+                if app.to_string().ok().as_deref() != Some(APP) {
+                    return HRESULT(1);
+                }
+                let Ok(args) = args.to_string() else {
+                    return HRESULT(1);
+                };
+                if args.len() > 48 {
+                    return HRESULT(1);
+                }
+                let reply = if count == 1
+                    && !(*input).key.is_null()
+                    && !(*input).value.is_null()
+                    && (*input).key.to_string().ok().as_deref() == Some("reply")
+                {
+                    (*input)
+                        .value
+                        .to_string()
+                        .ok()
+                        .filter(|s| s.len() <= miocube_core::notifications::MAX_REPLY_BYTES)
+                } else {
+                    None
+                };
+                let _ = self.0.try_send(Activation { args, reply });
+            }
+            HRESULT(0)
+        }
+    }
+
+    #[implement(IClassFactory)]
+    struct ClassFactory(SyncSender<Activation>);
+    impl IClassFactory_Impl for ClassFactory_Impl {
+        fn CreateInstance(
+            &self,
+            outer: Ref<IUnknown>,
+            iid: *const GUID,
+            out: *mut Raw,
+        ) -> windows_core::Result<()> {
+            if out.is_null() || iid.is_null() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { *out = ptr::null_mut() };
+            if !outer.is_null() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            let callback: INotificationActivationCallback = Activator(self.0.clone()).into();
+            unsafe { callback.query(iid, out).ok() }
+        }
+        fn LockServer(&self, _: BOOL) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Toasts {
+        notifier: Notifier,
+        history: History,
+        factory: ToastFactory,
+        cookie: u32,
+    }
+
+    impl Toasts {
+        fn open(tx: SyncSender<Activation>) -> Result<Self, Capability> {
+            let unsupported = Capability::Unsupported;
+            shortcut().ok_or(unsupported)?;
+            unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP)) }
+                .map_err(|_| unsupported)?;
+            let manager: Manager =
+                factory("Windows.UI.Notifications.ToastNotificationManager").ok_or(unsupported)?;
+            let notifier = create(&manager, manager.vtable().for_app, raw(&HSTRING::from(APP)))
+                .ok_or(unsupported)?;
+            match number(&notifier, notifier.vtable().setting) {
+                Some(0) => (),
+                Some(_) => return Err(Capability::PermissionRequired),
+                None => return Err(unsupported),
+            }
+            let manager2: Manager2 = manager.cast().map_err(|_| unsupported)?;
+            let history = get(&manager2, manager2.vtable().history).ok_or(unsupported)?;
+            let factory =
+                factory("Windows.UI.Notifications.ToastNotification").ok_or(unsupported)?;
+            let class: IClassFactory = ClassFactory(tx).into();
+            let cookie = unsafe {
+                CoRegisterClassObject(&ACTIVATOR, &class, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
+            }
+            .map_err(|_| unsupported)?;
+            Ok(Self {
+                notifier,
+                history,
+                factory,
+                cookie,
+            })
+        }
+
+        fn show(&self, key: &(String, String), body: &str, popup: bool) -> Option<()> {
+            let mut object = None;
+            unsafe {
+                RoActivateInstance(
+                    raw(&HSTRING::from("Windows.Data.Xml.Dom.XmlDocument")),
+                    &mut object,
+                )
+                .ok()
+                .ok()?;
+                let doc: XmlDoc = object?.cast().ok()?;
+                let io: XmlIo = doc.cast().ok()?;
+                (io.vtable().load)(io.as_raw(), raw(&HSTRING::from(body)))
+                    .ok()
+                    .ok()?;
+                let toast = create(&self.factory, self.factory.vtable().create, doc.as_raw())?;
+                let options: Toast2 = toast.cast().ok()?;
+                (options.vtable().tag)(options.as_raw(), raw(&HSTRING::from(key.0.as_str())))
+                    .ok()
+                    .ok()?;
+                (options.vtable().group)(options.as_raw(), raw(&HSTRING::from(key.1.as_str())))
+                    .ok()
+                    .ok()?;
+                (options.vtable().suppress)(options.as_raw(), !popup)
+                    .ok()
+                    .ok()?;
+                (self.notifier.vtable().show)(self.notifier.as_raw(), toast.as_raw())
+                    .ok()
+                    .ok()
+            }
+        }
+
+        fn remove(&self, key: &(String, String)) -> bool {
+            unsafe {
+                (self.history.vtable().remove)(
+                    self.history.as_raw(),
+                    raw(&HSTRING::from(key.0.as_str())),
+                    raw(&HSTRING::from(key.1.as_str())),
+                    raw(&HSTRING::from(APP)),
+                )
+                .is_ok()
+            }
+        }
+    }
+
+    impl Drop for Toasts {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CoRevokeClassObject(self.cookie);
+            }
+        }
+    }
+
+    fn packaged() -> bool {
+        let mut size = 0;
+        unsafe {
+            if GetCurrentPackageFullName(&mut size, ptr::null_mut()) != 122
+                || !(2..=1024).contains(&size)
+            {
+                return false;
+            }
+            let mut name = vec![0; size as usize];
+            GetCurrentPackageFullName(&mut size, name.as_mut_ptr()) == 0 && name[0] != 0
+        }
+    }
+
+    fn extract(row: &UserNotification) -> Option<NotificationPostDto> {
+        let app = get(row, row.vtable().app)?;
+        let app_id = string(&app, app.vtable().app_id)?;
+        if !allowed_app(&app_id) {
+            return None;
+        }
+        let display = get(&app, app.vtable().display)?;
+        let app_name = string(&display, display.vtable().name)?;
+        if !allowed_app(&app_name) {
+            return None;
+        }
+        let notification = get(row, row.vtable().notification)?;
+        let visual = get(&notification, notification.vtable().visual)?;
+        let binding = create(
+            &visual,
+            visual.vtable().binding,
+            raw(&HSTRING::from("ToastGeneric")),
+        )?;
+        let texts = get(&binding, binding.vtable().texts)?;
+        let count = texts.len()?;
+        if !(1..=8).contains(&count) {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for index in 0..count {
+            let text = texts.at(index)?;
+            let line = string(&text, text.vtable().value)?;
+            if line.len() > 8192 {
+                return None;
+            }
+            lines.push(line);
+        }
+        let title = lines.remove(0);
+        if title.trim().is_empty() {
+            return None;
+        }
+        miocube_core::notifications::prepare_post(
+            NotificationPostDto {
+                lifetime: NotificationCounter(1),
+                revision: NotificationCounter(1),
+                app_id,
+                app_name,
+                title: Some(title),
+                preview: (!lines.is_empty()).then(|| lines.join(" ")),
+                source: NotificationSourceKind::Ordinary,
+                ongoing: false,
+                foreground_service: false,
+                clearable: true,
+                private_or_hidden: false,
+                sensitive: false,
+                single_remote_input: false,
+            },
+            &NotificationPreferencesDto {
+                enabled: true,
+                ..Default::default()
+            },
+            true,
+            true,
+        )
+    }
+
+    fn created(row: &UserNotification) -> Option<i64> {
+        let mut time = 0;
+        unsafe { (row.vtable().created)(row.as_raw(), &mut time) }
+            .ok()
+            .ok()?;
+        Some(time)
+    }
+
+    struct Enumeration {
+        op: Operation,
+        info: AsyncInfo,
+        started: Instant,
+    }
+
+    impl Enumeration {
+        fn poll(&self) -> Result<Option<Snapshot>, Capability> {
+            let bad = Capability::Unsupported;
+            match number(&self.info, self.info.vtable().status) {
+                Some(0) if self.started.elapsed() < Duration::from_secs(2) => return Ok(None),
+                Some(1) => (),
+                _ => return Err(bad),
+            }
+            // SAFETY: GetNotificationsAsync returns IAsyncOperation<IVectorView<UserNotification>>.
+            let table = unsafe { &**self.op.0.as_raw().cast::<*const OperationVtbl>() };
+            let rows = get(&self.op.0, table.results).ok_or(bad)?;
+            let count = rows.len().ok_or(bad)?;
+            if count > 256 {
+                return Err(bad);
+            }
+            let mut snapshot = Snapshot::new();
+            for index in 0..count {
+                let row = rows.at(index).ok_or(bad)?;
+                let id = number(&row, row.vtable().id).ok_or(bad)?;
+                if snapshot
+                    .insert(id, (created(&row).ok_or(bad)?, extract(&row)))
+                    .is_some()
+                {
+                    return Err(bad);
+                }
+            }
+            Ok(Some(snapshot))
+        }
+    }
+    impl Drop for Enumeration {
+        fn drop(&mut self) {
+            if number(&self.info, self.info.vtable().status) == Some(0) {
+                unsafe {
+                    (self.info.vtable().cancel)(self.info.as_raw());
+                }
+            }
+        }
+    }
+
+    impl Listener {
+        fn open() -> Result<Self, Capability> {
+            if !packaged() {
+                return Err(Capability::Unsupported);
+            }
+            let statics: ListenerStatics =
+                factory("Windows.UI.Notifications.Management.UserNotificationListener")
+                    .ok_or(Capability::Unsupported)?;
+            let listener =
+                get(&statics, statics.vtable().current).ok_or(Capability::PermissionRequired)?;
+            listener.allowed()?;
+            Ok(listener)
+        }
+
+        fn allowed(&self) -> Result<(), Capability> {
+            // UserNotificationListenerAccessStatus::Allowed. Do not trigger a
+            // permission dialog from a background worker.
+            match number(self, self.vtable().access) {
+                Some(1) => Ok(()),
+                Some(2) => Err(Capability::Denied),
+                _ => Err(Capability::PermissionRequired),
+            }
+        }
+
+        fn enumerate(&self) -> Result<Enumeration, Capability> {
+            self.allowed()?;
+            let mut op = None;
+            // NotificationKinds::Toast
+            unsafe { (self.vtable().list)(self.as_raw(), 1, &mut op) }
+                .ok()
+                .map_err(|_| Capability::Unsupported)?;
+            let op = op.ok_or(Capability::Unsupported)?;
+            let info = op.0.cast().map_err(|_| Capability::Unsupported)?;
+            Ok(Enumeration {
+                op,
+                info,
+                started: Instant::now(),
+            })
+        }
+
+        fn dismiss(
+            &self,
+            diff: &Diff,
+            lifetime: NotificationCounter,
+            revision: NotificationCounter,
+            permitted: impl FnOnce() -> bool,
+        ) -> Outcome {
+            let Some((id, time, value)) = diff.find(lifetime, revision) else {
+                return Outcome::Stale;
+            };
+            let mut row = None;
+            if self.allowed().is_err() {
+                return Outcome::Denied;
+            }
+            if unsafe { (self.vtable().single)(self.as_raw(), id, &mut row) }.is_err() {
+                return Outcome::Stale;
+            }
+            let Some(row) = row else {
+                return Outcome::Stale;
+            };
+            let Some(mut live) = extract(&row) else {
+                return Outcome::Stale;
+            };
+            live.lifetime = lifetime;
+            if created(&row) != Some(time) || &live != value {
+                return Outcome::Stale;
+            }
+            if !permitted() || self.allowed().is_err() {
+                return Outcome::Denied;
+            }
+            if unsafe { (self.vtable().remove)(self.as_raw(), id) }.is_ok() {
+                Outcome::Dispatched // Only a subsequent diff confirms removal.
+            } else {
+                Outcome::Failed
+            }
+        }
+    }
+
+    fn medium_integrity() -> bool {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            Security::{
+                GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+                TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        // A mandatory label and SID fit in this aligned buffer. Fail closed
+        // rather than falling back to an elevated desktop or service token.
+        unsafe {
+            let mut handle = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) == 0 {
+                return false;
+            }
+            let mut bytes = [0usize; 64];
+            let mut len = 0;
+            let ok = GetTokenInformation(
+                handle,
+                TokenIntegrityLevel,
+                bytes.as_mut_ptr().cast(),
+                std::mem::size_of_val(&bytes) as u32,
+                &mut len,
+            );
+            CloseHandle(handle);
+            if ok == 0 {
+                return false;
+            }
+            let sid = (*bytes.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            count > 0 && (0x2000..0x3000).contains(&*GetSidSubAuthority(sid, u32::from(count - 1)))
+        }
+    }
+
+    fn unlocked(session: u32) -> bool {
+        unsafe {
+            if WTSGetActiveConsoleSessionId() != session {
+                return false;
+            }
+            let mut data = PWSTR::null();
+            let mut len = 0;
+            if WTSQuerySessionInformationW(None, session, WTSSessionInfoEx, &mut data, &mut len)
+                .is_err()
+                || data.is_null()
+            {
+                return false;
+            }
+            let valid = len as usize >= size_of::<WTSINFOEXW>() && {
+                let info = &*data.0.cast::<WTSINFOEXW>();
+                let state = &info.Data.WTSInfoExLevel1;
+                info.Level == 1
+                    && state.SessionId == session
+                    && state.SessionState == WTSActive
+                    && state.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
+            };
+            WTSFreeMemory(data.0.cast());
+            valid
+        }
+    }
+
+    thread_local! { static RETIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_WTSSESSION_CHANGE
+            && matches!(
+                w.0 as u32,
+                WTS_SESSION_LOCK
+                    | WTS_SESSION_LOGOFF
+                    | WTS_CONSOLE_DISCONNECT
+                    | WTS_REMOTE_DISCONNECT
+            )
+        {
+            RETIRE.set(true);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    struct Watch(HWND);
+    impl Watch {
+        fn register() -> Option<Self> {
+            unsafe {
+                let instance = GetModuleHandleW(None).ok()?.into();
+                let class = w!("MioCube.NotificationSession");
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(session_proc),
+                    hInstance: instance,
+                    lpszClassName: class,
+                    ..Default::default()
+                });
+                let watch = Self(
+                    CreateWindowExW(
+                        Default::default(),
+                        class,
+                        PCWSTR::null(),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(instance),
+                        None,
+                    )
+                    .ok()?,
+                );
+                WTSRegisterSessionNotification(watch.0, NOTIFY_FOR_THIS_SESSION).ok()?;
+                Some(watch)
+            }
+        }
+
+        fn active(&self, session: u32) -> bool {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            !RETIRE.replace(false) && unlocked(session)
+        }
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(self.0);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    // NSH reads this process-local queue only. Neither commands nor user
+    // preferences enter the service UI snapshot or a persistent event log.
+    struct Drawer {
+        session: NotificationCounter,
+        lane: Arc<NotificationLane>,
+        generation: u64,
+        console: u32,
+        commands: Vec<Command>,
+    }
+    static DRAWER: Mutex<Option<Drawer>> = Mutex::new(None);
+
+    impl Drawer {
+        fn active(&self) -> bool {
+            self.generation == self.lane.generation()
+                && !self.lane.stopped.is_cancelled()
+                && unlocked(self.console)
+        }
+
+        // Revocation and replacement must also remove undrained private data.
+        fn push(&mut self, command: Command) {
+            self.commands.retain(|pending| {
+                let Command::Show { item, .. } = pending else {
+                    return true;
+                };
+                match &command {
+                    Command::ClearScope {
+                        origin_device_id,
+                        epoch,
+                        ..
+                    } => item.origin_device_id != *origin_device_id || item.epoch != *epoch,
+                    Command::Hide {
+                        origin_device_id,
+                        epoch,
+                        item_id,
+                        ..
+                    } => {
+                        item.origin_device_id != *origin_device_id
+                            || item.epoch != *epoch
+                            || item.card.item_id != *item_id
+                    }
+                    Command::Show { item: new, .. } => tag_group(item) != tag_group(new),
+                    _ => true,
+                }
+            });
+            if self.commands.len() == 64 {
+                self.lane.stop();
+            } else {
+                self.commands.push(command);
+            }
+        }
+    }
+
+    /// Discard the previous drawer and its actions whenever this lease changes.
+    pub fn drawer_session() -> Option<NotificationCounter> {
+        let drawer = DRAWER.lock().unwrap();
+        let d = drawer.as_ref()?;
+        d.active().then_some(d.session)
+    }
+
+    pub fn drain_drawer(session: NotificationCounter) -> Option<Vec<Command>> {
+        let mut drawer = DRAWER.lock().unwrap();
+        let d = drawer.as_mut()?;
+        (session == d.session && d.active()).then(|| std::mem::take(&mut d.commands))
+    }
+
+    pub fn submit(event: Event) -> bool {
+        if !matches!(event, Event::Preferences { .. } | Event::Intent { .. }) {
+            return false;
+        }
+        let frame = Frame::Event(event);
+        let drawer = DRAWER.lock().unwrap();
+        drawer.as_ref().is_some_and(|d| {
+            frame.session() == Some(d.session) && d.active() && d.lane.send_at(d.generation, frame)
+        })
+    }
+
+    struct Card {
+        item: NotificationFeedItemDto,
+        nonce: Option<String>,
+        presented: bool,
+        expires: Instant,
+        actions_until: Instant,
+    }
+
+    #[derive(Default)]
+    struct Presenter {
+        toasts: Option<Toasts>,
+        cards: HashMap<(String, String), Card>,
+        cleanup_failed: bool,
+    }
+
+    impl Presenter {
+        fn remove(&mut self, matches: impl Fn(&NotificationFeedItemDto) -> bool) {
+            self.cards.retain(|key, card| {
+                if !matches(&card.item) {
+                    return true;
+                }
+                if card.presented
+                    && let Some(toasts) = &self.toasts
+                {
+                    self.cleanup_failed |= !toasts.remove(key);
+                }
+                false
+            });
+        }
+
+        fn apply(&mut self, command: &Command) -> bool {
+            match command {
+                Command::Show { item, popup, .. } => {
+                    let key = tag_group(item);
+                    let replace = self.cards.get(&key).is_some_and(|c| c.presented);
+                    let nonce = format!("{:032x}", rand::random::<u128>());
+                    let now = Instant::now();
+                    let mut card = Card {
+                        item: item.clone(),
+                        nonce: None,
+                        presented: false,
+                        expires: now + Duration::from_millis(item.remaining_ms.into()),
+                        actions_until: now + Duration::from_millis(item.action_remaining_ms.into()),
+                    };
+                    let mut ok = true;
+                    if let Some(toasts) = &self.toasts
+                        && (*popup || replace)
+                    {
+                        ok = toasts
+                            .show(&key, &xml(&nonce, &item.card.actions), *popup)
+                            .is_some();
+                        if ok {
+                            card.nonce = Some(nonce);
+                            card.presented = true;
+                        } else if replace {
+                            self.cleanup_failed |= !toasts.remove(&key);
+                        }
+                    }
+                    self.cards.insert(key, card);
+                    return ok;
+                }
+                Command::Hide {
+                    origin_device_id,
+                    epoch,
+                    item_id,
+                    ..
+                } => self.remove(|item| {
+                    item.origin_device_id == *origin_device_id
+                        && item.epoch == *epoch
+                        && item.card.item_id == *item_id
+                }),
+                Command::ClearScope {
+                    origin_device_id,
+                    epoch,
+                    ..
+                } => self.remove(|item| {
+                    item.origin_device_id == *origin_device_id && item.epoch == *epoch
+                }),
+                Command::Pending {
+                    origin_device_id,
+                    epoch,
+                    item_id,
+                    revision,
+                    ..
+                } => {
+                    for card in self.cards.values_mut() {
+                        if card.item.origin_device_id == *origin_device_id
+                            && card.item.epoch == *epoch
+                            && card.item.card.item_id == *item_id
+                            && card.item.card.revision == *revision
+                        {
+                            card.nonce = None;
+                        }
+                    }
+                }
+                _ => (),
+            }
+            true
+        }
+
+        fn activate(
+            &mut self,
+            user_session: NotificationCounter,
+            activation: Activation,
+        ) -> Option<Event> {
+            let (verb, nonce) = activation.args.split_once(':')?;
+            let card = self
+                .cards
+                .values_mut()
+                .find(|c| c.nonce.as_deref() == Some(nonce))?;
+            if Instant::now() >= card.expires {
+                return None;
+            }
+            let item = &card.item;
+            let intent = intent(verb, activation.reply, &item.card.actions)?;
+            if matches!(intent, NotificationIntent::Act { .. })
+                && Instant::now() >= card.actions_until
+            {
+                return None;
+            }
+            card.nonce = None;
+            Some(Event::Intent {
+                user_session,
+                origin_device_id: item.origin_device_id,
+                epoch: item.epoch,
+                item_id: item.card.item_id,
+                revision: item.card.revision,
+                intent,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Capture {
+        listener: Option<Listener>,
+        pending: Option<Enumeration>,
+        diff: Diff,
+        next: Option<Instant>,
+    }
+
+    impl Capture {
+        fn advance(&mut self) -> Result<Option<Snapshot>, Capability> {
+            if let Some(op) = &self.pending {
+                let listener = self.listener.as_ref().ok_or(Capability::Unsupported)?;
+                listener.allowed()?;
+                let snapshot = op.poll()?;
+                if snapshot.is_some() {
+                    listener.allowed()?;
+                    self.pending = None;
+                    self.next = Some(Instant::now() + Duration::from_secs(1));
+                }
+                return Ok(snapshot);
+            }
+            if self.next.is_some_and(|next| Instant::now() < next) {
+                return Ok(None);
+            }
+            if self.listener.is_none() {
+                self.listener = Some(Listener::open()?);
+            }
+            self.pending = Some(self.listener.as_ref().unwrap().enumerate()?);
+            Ok(None)
+        }
+    }
+
+    struct Companion {
+        lane: Arc<NotificationLane>,
+        console: u32,
+        session: Option<NotificationCounter>,
+        presenter: Presenter,
+        capture: Capture,
+        enabled: bool,
+        status: Capability,
+        popup: Capability,
+        online: bool,
+        generation: u64,
+    }
+
+    impl Companion {
+        fn send(&self, frame: Frame) -> bool {
+            self.lane.send_at(self.generation, frame)
+        }
+
+        fn retire(&mut self) {
+            *DRAWER.lock().unwrap() = None;
+            self.online = false;
+            if let Some(user_session) = self.session.take() {
+                self.send(Frame::Event(Event::Lost { user_session }));
+            }
+            self.capture = Capture::default();
+            self.presenter.remove(|_| true);
+            self.presenter.toasts = None;
+        }
+
+        fn advertise(&self) {
+            self.send(Frame::Capabilities {
+                capture: self.status,
+                popup: self.popup,
+            });
+        }
+
+        fn sample(&mut self) {
+            if !self.enabled {
+                return;
+            }
+            let result = self.capture.advance();
+            let status = match result {
+                Ok(Some(snapshot)) => {
+                    if !unlocked(self.console) {
+                        return self.retire();
+                    }
+                    if let Some(session) = self.session
+                        && self.enabled
+                    {
+                        for event in self.capture.diff.update(session, snapshot) {
+                            if !self.send(Frame::Event(event)) {
+                                break;
+                            }
+                        }
+                    }
+                    Capability::Ready
+                }
+                Err(state) => {
+                    self.capture = Capture {
+                        next: Some(Instant::now() + Duration::from_secs(5)),
+                        ..Default::default()
+                    };
+                    state
+                }
+                Ok(None) => return,
+            };
+            if status != self.status {
+                if self.status == Capability::Ready {
+                    self.retire();
+                    return;
+                }
+                self.status = status;
+                self.advertise();
+            }
+        }
+
+        fn command(&mut self, mut command: Command, received: Instant) {
+            if let Command::Show { item, .. } = &mut command {
+                let elapsed = u32::try_from(received.elapsed().as_millis()).unwrap_or(u32::MAX);
+                item.remaining_ms = item.remaining_ms.saturating_sub(elapsed);
+                item.action_remaining_ms = item.action_remaining_ms.saturating_sub(elapsed);
+                if item.remaining_ms == 0 {
+                    return;
+                }
+                if item.action_remaining_ms == 0 {
+                    item.card.actions.clear();
+                }
+            }
+            if let Command::Invoke {
+                user_session,
+                epoch,
+                request_id,
+                lifetime,
+                revision,
+                action,
+                remaining_ms,
+                ..
+            } = command
+            {
+                let outcome = match (&self.capture.listener, action) {
+                    (Some(listener), NotificationAction::Dismiss)
+                        if self.enabled && self.status == Capability::Ready =>
+                    {
+                        listener.dismiss(&self.capture.diff, lifetime, revision, || {
+                            !self.lane.stopped.is_cancelled()
+                                && self.lane.generation() == self.generation
+                                && unlocked(self.console)
+                                && received.elapsed() < Duration::from_millis(remaining_ms.into())
+                        })
+                    }
+                    _ => Outcome::Unsupported,
+                };
+                self.send(Frame::Event(Event::Outcome {
+                    user_session,
+                    epoch,
+                    request_id,
+                    outcome,
+                }));
+                return;
+            }
+            if !self.presenter.apply(&command) && self.popup == Capability::Ready {
+                self.popup = Capability::Unsupported;
+                self.advertise();
+            }
+            if let Some(drawer) = DRAWER.lock().unwrap().as_mut() {
+                drawer.push(command);
+            }
+        }
+    }
+
+    impl Companion {
+        fn run(&mut self, cancel: CancellationToken, watch: Watch) {
+            let Some(mut incoming) = self.lane.take_receiver() else {
+                return;
+            };
+            let (tx, rx) = sync_channel(16);
+            while !cancel.is_cancelled() && !self.lane.stopped.is_cancelled() {
+                let active = watch.active(self.console);
+                if !active && self.online {
+                    self.retire();
+                }
+                while let Ok((generation, received, frame)) = incoming.try_recv() {
+                    if self.lane.stopped.is_cancelled() || cancel.is_cancelled() {
+                        return;
+                    }
+                    if generation != self.lane.generation() {
+                        continue;
+                    }
+                    match frame {
+                        Frame::Configure { enabled } => {
+                            self.retire();
+                            self.enabled = enabled;
+                            self.generation = generation;
+                        }
+                        Frame::Start { user_session } if self.online && self.session.is_none() => {
+                            self.session = Some(user_session);
+                            *DRAWER.lock().unwrap() = Some(Drawer {
+                                session: user_session,
+                                lane: self.lane.clone(),
+                                generation,
+                                console: self.console,
+                                commands: Vec::new(),
+                            });
+                            self.send(Frame::Event(Event::Ready { user_session }));
+                        }
+                        Frame::Start { user_session } => {
+                            self.send(Frame::Event(Event::Lost { user_session }));
+                        }
+                        Frame::Command(_) if frame.session() != self.session => (),
+                        Frame::Command(command) if self.online && unlocked(self.console) => {
+                            self.command(command, received);
+                        }
+                        Frame::Command(_) => self.retire(),
+                        _ => return,
+                    }
+                }
+                if active && self.generation != 0 && self.generation == self.lane.generation() {
+                    if !self.online {
+                        self.online = true;
+                        self.popup = match Toasts::open(tx.clone()) {
+                            Ok(toasts) => {
+                                self.presenter.toasts = Some(toasts);
+                                Capability::Ready
+                            }
+                            Err(state) => state,
+                        };
+                        self.status = if self.enabled && packaged() {
+                            Capability::PermissionRequired
+                        } else {
+                            Capability::Unsupported
+                        };
+                        self.advertise();
+                    }
+                    if let Some(session) = self.session {
+                        self.sample();
+                        let now = Instant::now();
+                        let expired: Vec<_> = self
+                            .presenter
+                            .cards
+                            .values()
+                            .filter(|card| card.expires <= now)
+                            .map(|card| Command::Hide {
+                                user_session: session,
+                                origin_device_id: card.item.origin_device_id,
+                                epoch: card.item.epoch,
+                                item_id: card.item.card.item_id,
+                            })
+                            .collect();
+                        for hide in expired {
+                            self.command(hide, now);
+                        }
+                        while let Ok(activation) = rx.try_recv() {
+                            if cancel.is_cancelled() || self.lane.stopped.is_cancelled() {
+                                return;
+                            }
+                            if !unlocked(self.console) {
+                                self.retire();
+                                break;
+                            }
+                            if let Some(event) = self.presenter.activate(session, activation) {
+                                self.send(Frame::Event(event));
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    pub(crate) fn start_companion(
+        lane: Arc<NotificationLane>,
+        console: u32,
+        cancel: CancellationToken,
+    ) {
+        static OWNER: Mutex<()> = Mutex::new(());
+        let worker = lane.clone();
+        let started = std::thread::Builder::new()
+            .name("miocube-notifications".into())
+            .spawn(move || {
+                // Never register two class factories or let an old generation
+                // erase a new generation's drawer on a fast reconnect.
+                let _owner = OWNER.lock().unwrap();
+                let lane = worker;
+                if console == 0
+                    || current_windows_session_id() != Some(console)
+                    || !medium_integrity()
+                    || cancel.is_cancelled()
+                    || lane.stopped.is_cancelled()
+                    || unsafe { RoInitialize(1) }.is_err()
+                {
+                    lane.stop();
+                    lane.confirm_cleared();
+                    return;
+                }
+                let mut companion = Companion {
+                    lane: lane.clone(),
+                    console,
+                    session: None,
+                    presenter: Presenter::default(),
+                    capture: Capture::default(),
+                    enabled: false,
+                    status: Capability::Unsupported,
+                    popup: Capability::Unsupported,
+                    online: false,
+                    generation: 0,
+                };
+                if let Some(watch) = Watch::register() {
+                    companion.run(cancel, watch);
+                }
+                companion.retire();
+                lane.stop();
+                if !companion.presenter.cleanup_failed {
+                    lane.confirm_cleared();
+                }
+                drop(companion);
+                unsafe {
+                    RoUninitialize();
+                }
+            });
+        if started.is_err() {
+            lane.stop();
+            lane.confirm_cleared();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model::*;
+    use miocube_types::{NodeId, notifications::*};
+
+    fn row(app: &str, title: &str) -> NotificationPostDto {
+        NotificationPostDto {
+            lifetime: NotificationCounter(0),
+            revision: NotificationCounter(0),
+            app_id: app.into(),
+            app_name: "Chat".into(),
+            title: Some(title.into()),
+            preview: None,
+            source: NotificationSourceKind::Ordinary,
+            ongoing: false,
+            foreground_service: false,
+            clearable: true,
+            private_or_hidden: false,
+            sensitive: false,
+            single_remote_input: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_baselines_filters_and_retires_reused_ids() {
+        use NotificationHostEvent::{Post, Remove};
+        let session = NotificationCounter(9);
+        let mut diff = Diff::default();
+        let initial = [(1, (10, Some(row("chat", "old"))))].into();
+        assert!(diff.update(session, initial).is_empty());
+        let mut snapshot = Snapshot::from([
+            (1, (10, Some(row("chat", "old update")))),
+            (2, (11, Some(row("MioCube.Desktop.Companion", "mirror")))),
+            (3, (12, Some(row("Microsoft.YourPhone_123!App", "mirror")))),
+            (4, (13, Some(row("chat", "new")))),
+        ]);
+        let first = diff.update(session, snapshot.clone());
+        let [Post { post, .. }] = first.as_slice() else {
+            panic!("only the new ordinary app qualifies")
+        };
+        let lifetime = post.lifetime;
+        assert_eq!(post.revision, NotificationCounter(1));
+        assert!(diff.update(session, snapshot.clone()).is_empty());
+        snapshot.insert(4, (13, Some(row("chat", "updated"))));
+        let update = diff.update(session, snapshot.clone());
+        assert!(
+            matches!(update.as_slice(),[Post {post,..}] if post.lifetime == lifetime && post.revision.0 == 2)
+        );
+        assert!(diff.find(lifetime, NotificationCounter(1)).is_none());
+        assert!(diff.find(lifetime, NotificationCounter(2)).is_some());
+        snapshot.insert(4, (13, None));
+        let retract = diff.update(session, snapshot.clone());
+        assert!(
+            matches!(retract.as_slice(),[Post {post,..}] if post.private_or_hidden && post.title.is_none())
+        );
+        snapshot.insert(4, (14, Some(row("chat", "reposted"))));
+        let replaced = diff.update(session, snapshot);
+        assert!(
+            matches!(replaced.as_slice(),[Remove {lifetime:old,..},Post {post,..}] if *old == lifetime && post.lifetime != lifetime)
+        );
+        assert!(matches!(
+            diff.update(session, Snapshot::new()).as_slice(),
+            [Remove { .. }]
+        ));
+    }
+
+    #[test]
+    fn toast_keys_are_scoped_and_actions_require_current_offers() {
+        let actions = vec![
+            NotificationActionDto {
+                action_id: NotificationId([1; 16]),
+                kind: NotificationActionKind::Dismiss,
+            },
+            NotificationActionDto {
+                action_id: NotificationId([2; 16]),
+                kind: NotificationActionKind::Reply,
+            },
+        ];
+        let mut item = NotificationFeedItemDto {
+            origin_device_id: NodeId::from_bytes([1; 32]),
+            epoch: NotificationId([3; 16]),
+            card: NotificationCardDto {
+                item_id: NotificationId([4; 16]),
+                revision: NotificationCounter(1),
+                app_name: "private".into(),
+                title: None,
+                preview: None,
+                actions: actions.clone(),
+            },
+            remaining_ms: 1000,
+            action_remaining_ms: 1000,
+        };
+        let key = tag_group(&item);
+        assert_eq!((key.0.len(), key.1.len()), (16, 16));
+        item.card.revision.0 += 1;
+        assert_eq!(key, tag_group(&item));
+        item.epoch = NotificationId([5; 16]);
+        assert_ne!(key, tag_group(&item));
+        let body = xml("<&\"", &actions);
+        assert!(body.contains("&lt;&amp;&quot;") && !body.contains("private"));
+        assert_eq!(intent("click", None, &[]), Some(NotificationIntent::Click));
+        assert_eq!(
+            intent("hide", None, &[]),
+            Some(NotificationIntent::HideLocal)
+        );
+        assert_eq!(intent("dismiss", None, &[]), None);
+        assert!(matches!(
+            intent("dismiss", None, &actions),
+            Some(NotificationIntent::Act {
+                action: NotificationAction::Dismiss,
+                ..
+            })
+        ));
+        assert!(matches!(
+            intent("reply", Some("ok".into()), &actions),
+            Some(NotificationIntent::Act {
+                action: NotificationAction::Reply { .. },
+                ..
+            })
+        ));
+        assert_eq!(intent("reply", Some(" ".into()), &actions), None);
+    }
+}

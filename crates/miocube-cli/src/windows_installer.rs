@@ -291,6 +291,107 @@ $exe = Join-Path $target 'MioCube-Onboarding.exe'
 $link = $env:MIO_LINK
 $task = $env:MIO_TASK
 $helper = Join-Path $env:MIO_WORK 'recover.exe'
+$toastClass = 'SOFTWARE\Classes\CLSID\{742484b1-611b-4db4-b0cf-0ecb8e3fba79}'
+$toastServer = "$toastClass\LocalServer32"
+function Read-ToastServer {
+    $key = $lm.OpenSubKey($toastClass)
+    if (!$key) { return }
+    try {
+        if ($key.ValueCount -or ($key.GetSubKeyNames() | Where-Object { $_ -ne 'LocalServer32' })) {
+            throw 'Foreign Toast class registration'
+        }
+        $server = $key.OpenSubKey('LocalServer32')
+        if (!$server) { return }
+        try {
+            if ($server.SubKeyCount -or ($server.GetValueNames() | Where-Object { $_ -ne '' })) {
+                throw 'Foreign Toast server registration'
+            }
+            if ($server.ValueCount) {
+                $command = $server.GetValue('')
+                if ($server.GetValueKind('') -ne 'String' -or $command -ne ('"' + $exe + '" --tray')) {
+                    throw 'Foreign Toast server command'
+                }
+                return $command
+            }
+        } finally { $server.Dispose() }
+    } finally { $key.Dispose() }
+}
+function Load-LinkProperties {
+    # System.AppUserModel.ID (5), System.AppUserModel.ToastActivatorCLSID (26).
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LinkProperties {
+    [StructLayout(LayoutKind.Sequential, Pack=4)]
+    struct Key { public Guid fmt; public uint id; }
+    [StructLayout(LayoutKind.Explicit, Size=24)]
+    struct Variant {
+        [FieldOffset(0)] public ushort type;
+        [FieldOffset(8)] public IntPtr data;
+    }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Store {
+        void GetCount(out uint count);
+        void GetAt(uint index, out Key key);
+        void GetValue(ref Key key, out Variant value);
+        void SetValue(ref Key key, ref Variant value);
+        void Commit();
+    }
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, PreserveSig=false)]
+    static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr context,
+        uint flags, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Store store);
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref Variant value);
+    static Key Property(uint id) {
+        return new Key { fmt = new Guid("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3"), id = id };
+    }
+    static Store Open(string path, uint flags) {
+        Guid iid = typeof(Store).GUID;
+        Store store;
+        SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, flags, ref iid, out store);
+        return store;
+    }
+    public static string Read(string path, uint id) {
+        Store store = Open(path, 0);
+        Key key = Property(id);
+        Variant value = new Variant();
+        try {
+            store.GetValue(ref key, out value);
+            if (value.type == 0) return null;
+            if (id == 5 && value.type == 31) return Marshal.PtrToStringUni(value.data);
+            if (id == 26 && value.type == 72)
+                return ((Guid)Marshal.PtrToStructure(value.data, typeof(Guid))).ToString("B");
+            throw new InvalidOperationException("Unexpected shortcut property type");
+        } finally { PropVariantClear(ref value); Marshal.ReleaseComObject(store); }
+    }
+    static void Set(Store store, uint id, string text) {
+        Key key = Property(id);
+        Variant value = new Variant();
+        try {
+            if (!String.IsNullOrEmpty(text)) {
+                if (id == 5) {
+                    value.type = 31;
+                    value.data = Marshal.StringToCoTaskMemUni(text);
+                } else {
+                    Guid clsid = new Guid(text);
+                    value.type = 72;
+                    value.data = Marshal.AllocCoTaskMem(16);
+                    Marshal.StructureToPtr(clsid, value.data, false);
+                }
+            }
+            store.SetValue(ref key, ref value);
+        } finally { PropVariantClear(ref value); }
+    }
+    public static void Write(string path, string app, string clsid) {
+        Store store = Open(path, 2);
+        try {
+            Set(store, 5, app);
+            Set(store, 26, clsid);
+            store.Commit();
+        } finally { Marshal.ReleaseComObject(store); }
+    }
+}
+'@
+}
 function Get-Companions {
     Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | Where-Object {
         $_.ExecutablePath -eq $exe -and $_.SessionId -ne 0 -and
@@ -448,6 +549,12 @@ if ($t) {
         tray: Option<String>,
         sas: Option<u32>,
         shortcut: bool,
+        #[serde(default)]
+        aumid: Option<String>,
+        #[serde(default)]
+        activator: Option<String>,
+        #[serde(default)]
+        toast_server: Option<String>,
     }
 
     impl Paths {
@@ -483,7 +590,14 @@ $shortcut = Test-Path -LiteralPath $link
 if ($shortcut -and (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $exe) {
     throw 'Foreign Start menu shortcut'
 }
-@{service=$svc; path=(Read-Raw $environment 'Path'); kind=$kind; arp=$values;
+$app = $null
+$clsid = $null
+if ($shortcut) {
+    Load-LinkProperties
+    $app = [LinkProperties]::Read($link,5)
+    $clsid = [LinkProperties]::Read($link,26)
+}
+@{aumid=$app; activator=$clsid; toast_server=(Read-ToastServer); service=$svc; path=(Read-Raw $environment 'Path'); kind=$kind; arp=$values;
   tray=(Read-Raw $run 'MioCube'); sas=(Read-Raw $policy 'SoftwareSASGeneration');
   shortcut=$shortcut} | ConvertTo-Json -Compress -Depth 5
 "#)?;
@@ -526,16 +640,28 @@ if ($sas -ne $v.sas) {
     if ($sas -ne $j.before.sas) { throw 'SAS policy changed concurrently' }
     Put $policy 'SoftwareSASGeneration' $v.sas 'DWord'
 }
+$oldServer = Read-ToastServer
+if ($oldServer -ne $v.toast_server -and $oldServer -ne $j.before.toast_server) {
+    throw 'Toast server changed concurrently'
+}
+if ($v.toast_server) {
+    Put $toastServer '' $v.toast_server 'String'
+} else {
+    $lm.DeleteSubKey($toastServer, $false)
+    $lm.DeleteSubKey($toastClass, $false)
+}
+if ((Test-Path -LiteralPath $link) -and (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $exe) {
+    throw 'Shortcut ownership changed'
+}
 if ($v.shortcut) {
     $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
     $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = $target
     $lnk.Save()
+    Load-LinkProperties
+    [LinkProperties]::Write($link, $v.aumid, $v.activator)
     Set-ProgramAcl $link
 } elseif (Test-Path -LiteralPath $link) {
-    if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $exe) {
-        throw 'Shortcut ownership changed'
-    }
     [IO.File]::Delete($link)
 }
 $key = $lm.OpenSubKey($arp)
@@ -589,6 +715,10 @@ if ($null -eq $v.arp) {
             );
             state.path = path;
             state.shortcut = release.is_some();
+            state.aumid = release.map(|_| "MioCube.Desktop.Companion".into());
+            state.activator = release.map(|_| "{742484b1-611b-4db4-b0cf-0ecb8e3fba79}".into());
+            state.toast_server =
+                release.map(|_| format!(r#""{}" --tray"#, self.target.join(HOST).display()));
             let Some(release) = release else {
                 state.service = None;
                 state.tray = None;
@@ -1358,7 +1488,8 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     && before.service.is_none()
                     && before.arp.is_null()
                     && before.tray.is_none()
-                    && !before.shortcut,
+                    && !before.shortcut
+                    && before.toast_server.is_none(),
                 "BlockedUntrustedPath: missing ownership manifest",
             )?;
             None
@@ -1551,6 +1682,9 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     tray: None,
                     sas: None,
                     shortcut: false,
+                    aumid: None,
+                    activator: None,
+                    toast_server: None,
                 },
                 previous: None,
                 inventory: vec![],

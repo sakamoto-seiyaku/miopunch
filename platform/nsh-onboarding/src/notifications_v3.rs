@@ -1,0 +1,1381 @@
+//! Private interactive feed. Only capability and count data cross Snapshot.
+//! A card key includes its revision so a replacement never inherits a draft.
+use crate::{
+    Action, DeviceDetailTab, Overlay, Route, Snapshot, Ui,
+    device_services_v3::service_switch,
+    devices_v3, node,
+    recovery_v3::{button_row, text_field},
+    ui_kit::{self, ButtonVariant, UiPalette, action_button_sm, action_button_xs},
+};
+use miocube_types::{
+    NodeId,
+    host_ipc::AclService,
+    notifications::{
+        NotificationAction as CardAction, NotificationActionKind as Kind,
+        NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
+        NotificationClickTarget as Target, NotificationCounter as Counter,
+        NotificationDirection as Direction, NotificationFeedItemDto as Item,
+        NotificationHostCommand as Command, NotificationHostEvent as Event,
+        NotificationHostStatus as Status, NotificationId as Id, NotificationIntent as Intent,
+        NotificationPreferencesDto as Preferences, NotificationPreviewPolicy as Preview,
+    },
+};
+use nsh_core::{
+    element::{self, AnyElement, dynamic, when},
+    prelude::*,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn active(s: &Snapshot) -> bool {
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    if s.web["offline"] == true {
+        return false;
+    }
+    devices_v3::network_available(s) && !s.guest_mode
+}
+
+fn member(s: &Snapshot, peer: NodeId) -> Option<&node::Device> {
+    if !active(s) {
+        return None;
+    }
+    s.devices
+        .iter()
+        .find(|d| !d.own && d.id.parse::<NodeId>().ok() == Some(peer))
+}
+
+pub(super) fn permitted(s: &Snapshot, action: &Action) -> bool {
+    use AclService::Notifications;
+    match action {
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        Action::Web(kind, args) if args["service"] == "notifications" => {
+            *kind == "rule"
+                && active(s)
+                && s.administrator
+                && args["provider"].as_str().is_some_and(|provider| {
+                    args["peer"].as_str().is_some_and(|peer| {
+                        peer != provider
+                            && s.devices.iter().any(|d| d.id == provider && !d.own)
+                            && s.devices.iter().any(|d| d.id == peer)
+                    })
+                })
+        }
+        Action::CreateGuest {
+            service: Notifications,
+            ..
+        } => false,
+        Action::SetLocalServiceEnabled {
+            service: Notifications,
+            ..
+        } => active(s),
+        Action::SetLocalServicePeerRule {
+            service: Notifications,
+            peer,
+            ..
+        } => member(s, *peer).is_some(),
+        Action::SetRemoteProviderPolicy {
+            service: Notifications,
+            provider,
+            ..
+        } => s.administrator && member(s, *provider).is_some(),
+        _ => true,
+    }
+}
+
+fn now_ms() -> u64 {
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    return js_sys::Date::now() as u64;
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+}
+
+pub(crate) struct Feed {
+    pub session: Counter,
+    pub commands: Vec<Command>,
+    // Android and Web expose the live set; desktop delivers deltas.
+    pub items: Option<Vec<Item>>,
+}
+
+#[cfg(all(feature = "host-runtime", any(windows, target_os = "linux")))]
+pub(crate) fn event_session(event: &Event) -> Counter {
+    match event {
+        Event::Intent { user_session, .. } | Event::Preferences { user_session, .. } => {
+            *user_session
+        }
+        _ => Counter(0),
+    }
+}
+
+pub(super) type Key = (NodeId, Id, Id, Counter);
+
+fn key(item: &Item) -> Key {
+    (
+        item.origin_device_id,
+        item.epoch,
+        item.card.item_id,
+        item.card.revision,
+    )
+}
+
+#[derive(Clone, PartialEq)]
+struct Card {
+    item: Item,
+    received: u64,
+    expires: u64,
+    actions_until: u64,
+    consumed: Vec<Id>,
+}
+
+impl Card {
+    fn token(&self, kind: Kind) -> Option<Id> {
+        self.item
+            .card
+            .actions
+            .iter()
+            .find(|a| a.kind == kind && !self.consumed.contains(&a.action_id))
+            .map(|a| a.action_id)
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Drawer {
+    session: Option<Counter>,
+    cards: Vec<Card>,
+    // Hide immediately, even when a live-set read races the host's withdrawal.
+    hidden: BTreeMap<(NodeId, Id, Id), u64>,
+    pending: BTreeMap<(NodeId, Id, Id), (Key, u64)>,
+    pub feedback: Option<&'static str>,
+}
+
+const SUBMITTED: &str = "已提交，等待确认…";
+
+impl Drawer {
+    pub(super) fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub(super) fn reset(&mut self, session: Option<Counter>) {
+        *self = Self {
+            session,
+            ..Self::default()
+        };
+    }
+
+    fn show(&mut self, mut item: Item, now: u64) {
+        let (peer, epoch, id, revision) = key(&item);
+        if self.hidden.contains_key(&(peer, epoch, id)) {
+            return;
+        }
+        let mut expires = now.saturating_add(item.remaining_ms.into());
+        let mut actions_until = now.saturating_add(item.action_remaining_ms.into());
+        let mut received = now;
+        let mut consumed = Vec::new();
+        if let Some(old) = self.cards.iter_mut().find(|c| {
+            let k = key(&c.item);
+            (k.0, k.1, k.2) == (peer, epoch, id)
+        }) {
+            if old.item.card.revision > revision {
+                return;
+            }
+            expires = expires.min(old.expires);
+            received = old.received;
+            if old.item.card.revision == revision {
+                actions_until = actions_until.min(old.actions_until);
+                consumed = std::mem::take(&mut old.consumed);
+            }
+            // Normalize ticking remainders so they do not remount editors.
+            item.remaining_ms = old.item.remaining_ms;
+            item.action_remaining_ms = old.item.action_remaining_ms;
+            *old = Card {
+                item,
+                received,
+                expires,
+                actions_until,
+                consumed,
+            };
+        } else {
+            self.cards.insert(
+                0,
+                Card {
+                    item,
+                    received,
+                    expires,
+                    actions_until,
+                    consumed,
+                },
+            );
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        self.cards.retain_mut(|c| {
+            if c.actions_until <= now {
+                c.item.card.actions.clear();
+            }
+            c.expires > now
+        });
+        self.hidden.retain(|_, until| *until > now);
+        let previous = self.pending.len();
+        self.pending.retain(|_, (_, until)| *until > now);
+        if self.pending.len() < previous {
+            self.feedback = Some(outcome_text(Outcome::Unknown));
+        }
+    }
+
+    pub(super) fn apply(&mut self, command: Command, now: u64) -> Option<Target> {
+        let session = match &command {
+            Command::Show { user_session, .. }
+            | Command::Hide { user_session, .. }
+            | Command::ClearScope { user_session, .. }
+            | Command::Pending { user_session, .. }
+            | Command::Result { user_session, .. }
+            | Command::Navigate { user_session, .. } => *user_session,
+            Command::Invoke { .. } => return None,
+        };
+        // Web checks owner and user session in the page callback before delivery.
+        if !cfg!(all(target_arch = "wasm32", feature = "web-host")) && self.session != Some(session)
+        {
+            return None;
+        }
+        match command {
+            Command::Show { item, .. } => self.show(item, now),
+            Command::Hide {
+                origin_device_id,
+                epoch,
+                item_id,
+                ..
+            } => {
+                self.cards.retain(|c| {
+                    let k = key(&c.item);
+                    (k.0, k.1, k.2) != (origin_device_id, epoch, item_id)
+                });
+            }
+            Command::ClearScope {
+                origin_device_id,
+                epoch,
+                ..
+            } => {
+                self.cards.retain(|c| {
+                    c.item.origin_device_id != origin_device_id || c.item.epoch != epoch
+                });
+                self.hidden
+                    .retain(|(peer, scope, _), _| *peer != origin_device_id || *scope != epoch);
+                let before = self.pending.len();
+                self.pending
+                    .retain(|(peer, scope, _), _| *peer != origin_device_id || *scope != epoch);
+                if self.pending.len() < before {
+                    self.feedback = Some(outcome_text(Outcome::Unknown));
+                }
+            }
+            Command::Pending {
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+                ..
+            } => {
+                self.pending.insert(
+                    (origin_device_id, epoch, request_id),
+                    ((origin_device_id, epoch, item_id, revision), now + 60_000),
+                );
+                self.feedback = Some("正在等待来源设备确认…");
+            }
+            Command::Result {
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+                ..
+            } => {
+                if self
+                    .pending
+                    .remove(&(origin_device_id, epoch, request_id))
+                    .is_some()
+                {
+                    self.feedback = Some(outcome_text(outcome));
+                }
+            }
+            Command::Navigate { target, .. } => return Some(target),
+            Command::Invoke { .. } => {}
+        }
+        None
+    }
+
+    pub(super) fn intent(&mut self, id: Key, intent: Intent, now: u64) -> Option<Event> {
+        let user_session = self.session?;
+        let i = self
+            .cards
+            .iter()
+            .position(|c| key(&c.item) == id && now < c.expires)?;
+        let card = &mut self.cards[i];
+        match &intent {
+            Intent::HideLocal => {
+                self.hidden.insert((id.0, id.1, id.2), card.expires);
+                self.cards.remove(i);
+            }
+            Intent::Click => {}
+            Intent::Act { action_id, action } => {
+                if now >= card.actions_until || card.token(action.kind()) != Some(*action_id) {
+                    return None;
+                }
+                if let CardAction::Reply { text } = action
+                    && (text.trim().is_empty() || text.len() > 1024)
+                {
+                    return None;
+                }
+                card.consumed.push(*action_id);
+                self.feedback = Some(SUBMITTED);
+            }
+        }
+        Some(Event::Intent {
+            user_session,
+            origin_device_id: id.0,
+            epoch: id.1,
+            item_id: id.2,
+            revision: id.3,
+            intent,
+        })
+    }
+}
+
+pub(super) fn outcome_text(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Dispatched => "已发送至来源 App。",
+        Outcome::ConfirmedRemoved => "已在来源设备清除。",
+        Outcome::Stale => "操作已过期，请查看最新通知。",
+        Outcome::Denied => "未获允许，请检查权限或回复内容。",
+        Outcome::Unsupported => "来源 App 不支持此操作。",
+        Outcome::Failed => "操作失败，请重新操作。",
+        Outcome::Unknown => "结果未知，请先在来源设备确认。",
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Choices {
+    receive: bool,
+    peers: BTreeSet<NodeId>,
+    dismiss: bool,
+    reply: bool,
+    // Source identifiers never travel to a receiving device.
+    blocked: BTreeSet<String>,
+    muted: BTreeSet<(NodeId, String)>,
+}
+
+type Subscriptions = BTreeMap<(NodeId, bool), Preferences>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Panel {
+    pub preview: Signal<Preview>,
+    pub suspended: Signal<bool>,
+    prefs: Signal<Choices>,
+    pub(super) drawer: Signal<Drawer>,
+    sent: Signal<Subscriptions>,
+    status: Signal<Status>,
+    notice: Signal<Option<&'static str>>,
+}
+
+impl Panel {
+    pub(super) fn new() -> Self {
+        Self {
+            preview: signal(Preview::default()),
+            suspended: signal(false),
+            prefs: signal(Choices::default()),
+            drawer: signal(Drawer::default()),
+            sent: signal(Subscriptions::new()),
+            status: signal(Status::default()),
+            notice: signal(None),
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn mount_notifications(self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        {
+            let scope = computed(move || self.state.with(|s| s.scope));
+            effect(move || {
+                node::web_backend::watch_notifications(Self {
+                    scope: scope.get(),
+                    ..self
+                })
+            });
+        }
+        self.refresh_notifications(None);
+        element::set_interval(std::time::Duration::from_millis(150), move || {
+            self.refresh_notifications(None);
+        });
+    }
+
+    pub(super) fn suspend_notifications(self) {
+        self.notifications.suspended.set(true);
+        self.clear_notifications(false);
+    }
+
+    pub(super) fn clear_notifications(self, forget: bool) {
+        let n = self.notifications;
+        if n.drawer
+            .with_untracked(|d| d.session.is_some() || d.feedback.is_some())
+        {
+            n.drawer.update(|d| d.reset(None));
+            n.sent.set(Subscriptions::new());
+        }
+        if self.overlay.get_untracked() == Some(Overlay::Notifications) {
+            self.close_overlay();
+        }
+        if forget {
+            n.prefs.set(Choices::default());
+            n.notice.set(None);
+        }
+    }
+
+    fn private_feed(self) -> Option<Feed> {
+        #[cfg(all(feature = "host-runtime", windows))]
+        return self.worker.notification_feed(
+            self.state
+                .with_untracked(|s| s.runtime_mode.is_service_attached()),
+        );
+        #[cfg(all(feature = "host-runtime", target_os = "linux"))]
+        return node::linux_feed::read(self.worker);
+        #[cfg(all(feature = "host-runtime", target_os = "android"))]
+        {
+            use crate::android_bridge::notifications;
+            if notifications::notification_permission_state()
+                .is_none_or(|s| s.locked || s.unsupported)
+            {
+                return None;
+            }
+            let generation = self
+                .state
+                .with_untracked(|s| s.android_host_generation as u64);
+            let view = notifications::notification_view(generation)?;
+            return Some(Feed {
+                session: view.user_session,
+                commands: view.effects,
+                items: Some(view.items),
+            });
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        {
+            let (status, items) = node::web_backend::read_notifications()?;
+            let ready = status.receive == Capability::Ready;
+            if self.notifications.status.get_untracked() != status {
+                self.notifications.status.set(status);
+            }
+            return ready.then_some(Feed {
+                session: Counter(0),
+                commands: Vec::new(),
+                items: Some(items),
+            });
+        }
+        #[cfg(not(any(
+            all(
+                feature = "host-runtime",
+                any(windows, target_os = "linux", target_os = "android")
+            ),
+            all(target_arch = "wasm32", feature = "web-host")
+        )))]
+        None
+    }
+
+    fn submit_private(self, event: Event) -> bool {
+        if self.notifications.suspended.get_untracked()
+            || !self
+                .state
+                .with_untracked(|s| s.scope == self.scope && active(s))
+        {
+            return false;
+        }
+        #[cfg(all(feature = "host-runtime", windows))]
+        return self.worker.submit_notification(
+            self.state
+                .with_untracked(|s| s.runtime_mode.is_service_attached()),
+            event,
+        );
+        #[cfg(all(feature = "host-runtime", target_os = "linux"))]
+        return node::linux_feed::submit(self.worker, event);
+        #[cfg(all(feature = "host-runtime", target_os = "android"))]
+        return crate::android_bridge::notifications::send_notification_event(
+            self.state
+                .with_untracked(|s| s.android_host_generation as u64),
+            event,
+        );
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        return node::web_backend::submit_notification(self, event);
+        #[cfg(not(any(
+            all(
+                feature = "host-runtime",
+                any(windows, target_os = "linux", target_os = "android")
+            ),
+            all(target_arch = "wasm32", feature = "web-host")
+        )))]
+        {
+            let _ = event;
+            false
+        }
+    }
+
+    pub(crate) fn refresh_notifications(self, command: Option<Command>) {
+        let scope = self.state.with_untracked(|s| s.scope);
+        let ui = Self { scope, ..self };
+        let n = ui.notifications;
+        if n.suspended.get_untracked() || !ui.state.with_untracked(active) {
+            ui.clear_notifications(false);
+            return;
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+        {
+            let status = ui.state.with_untracked(|s| s.notifications.clone());
+            if n.status
+                .with_untracked(|old| old.enabled && !status.enabled)
+            {
+                // A native master-off fence also retires receive preferences.
+                n.sent
+                    .update(|sent| sent.retain(|(_, provide), _| *provide));
+            }
+            let suspended = status.receive == Capability::Suspended;
+            if n.status.get_untracked() != status {
+                n.status.set(status);
+            }
+            // Windows standalone must poll the console to attach again.
+            #[cfg(windows)]
+            let suspended = suspended
+                && ui
+                    .state
+                    .with_untracked(|s| s.runtime_mode.is_service_attached());
+            if suspended {
+                ui.clear_notifications(false);
+                return;
+            }
+        }
+        let Some(feed) = ui.private_feed() else {
+            if n.drawer.with_untracked(|d| d.session.is_some()) {
+                ui.clear_notifications(false);
+            }
+            return;
+        };
+        let now = now_ms();
+        let mut drawer = n.drawer.get_untracked();
+        if drawer.session != Some(feed.session) {
+            drawer.reset(Some(feed.session));
+            n.sent.set(Subscriptions::new());
+            n.notice.set(None);
+        }
+        ui.sync_preferences(feed.session);
+        let mut target = None;
+        for cmd in feed.commands.into_iter().chain(command) {
+            if let Some(next) = drawer.apply(cmd, now) {
+                target = Some(next);
+            }
+        }
+        if let Some(items) = feed.items {
+            drawer
+                .cards
+                .retain(|c| items.iter().any(|i| key(i) == key(&c.item)));
+            for item in items {
+                drawer.show(item, now);
+            }
+        }
+        drawer.expire(now);
+        let prefs = n.prefs.get_untracked();
+        let mut muted = Vec::new();
+        drawer.cards.retain_mut(|c| {
+            let peer = c.item.origin_device_id;
+            if !prefs.receive
+                || !prefs.peers.contains(&peer)
+                || !ui.state.with_untracked(|s| member(s, peer).is_some())
+            {
+                return false;
+            }
+            if prefs.muted.contains(&(peer, c.item.card.app_name.clone())) {
+                muted.push(key(&c.item));
+                return true;
+            }
+            if n.preview.get_untracked() == Preview::Never {
+                c.item.card.title = None;
+                c.item.card.preview = None;
+            }
+            c.item.card.actions.retain(|a| match a.kind {
+                Kind::Dismiss => prefs.dismiss,
+                Kind::Reply => prefs.reply,
+            });
+            true
+        });
+        for id in muted {
+            if let Some(event) = drawer.intent(id, Intent::HideLocal, now) {
+                ui.submit_private(event);
+            }
+        }
+        if n.drawer.with_untracked(|old| *old != drawer) {
+            n.drawer.set(drawer);
+        }
+        if let Some(target) = target {
+            ui.follow_notification(target);
+        }
+    }
+
+    fn sync_preferences(self, user_session: Counter) {
+        let n = self.notifications;
+        let prefs = n.prefs.get_untracked();
+        let mut desired = Subscriptions::new();
+        let base = Preferences {
+            enabled: true,
+            preview: n.preview.get_untracked(),
+            allow_reply: prefs.reply,
+            allow_dismiss: prefs.dismiss,
+            ..Default::default()
+        };
+        self.state.with_untracked(|s| {
+            if prefs.receive {
+                for &peer in &prefs.peers {
+                    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+                    if crate::web_host::unavailable(s, &peer.to_string(), "notifications").is_some()
+                    {
+                        continue;
+                    }
+                    if member(s, peer).is_some() {
+                        desired.insert((peer, false), base.clone());
+                    }
+                }
+            }
+            if s.notifications.enabled
+                && s.notifications.capture == Capability::Ready
+                && let Some(local) = s.host_features.as_ref().and_then(|f| f.local_acl.as_ref())
+                && let Some(row) = local
+                    .services
+                    .iter()
+                    .find(|r| r.service == AclService::Notifications)
+            {
+                for (&peer, &allowed) in &row.peer_rules {
+                    if allowed && member(s, peer).is_some() {
+                        desired.insert(
+                            (peer, true),
+                            Preferences {
+                                app_blocklist: prefs.blocked.iter().cloned().collect(),
+                                ..base.clone()
+                            },
+                        );
+                    }
+                }
+            }
+        });
+        let previous = n.sent.get_untracked();
+        if previous == desired {
+            return;
+        }
+        let mut applied = previous.clone();
+        let mut failed = false;
+        // Retire old choices first. Never resend an intent on a new lease.
+        for &(peer, provide) in previous
+            .keys()
+            .filter(|k| !desired.contains_key(*k))
+            .chain(desired.keys())
+        {
+            let key = (peer, provide);
+            if previous.get(&key) == desired.get(&key) {
+                continue;
+            }
+            let preferences = desired.get(&key).cloned().unwrap_or_default();
+            if !self.submit_private(Event::Preferences {
+                user_session,
+                peer,
+                direction: if provide {
+                    Direction::Provide
+                } else {
+                    Direction::Receive
+                },
+                preferences: preferences.clone(),
+            }) {
+                failed = true;
+            } else if preferences.enabled {
+                applied.insert(key, preferences);
+            } else {
+                applied.remove(&key);
+            }
+        }
+        if applied != previous {
+            n.sent.set(applied);
+        }
+        let notice = failed.then_some("未能应用通知设置，请检查设备授权和连接。");
+        if n.notice.get_untracked() != notice {
+            n.notice.set(notice);
+        }
+    }
+
+    fn notification_intent(self, id: Key, intent: Intent) {
+        let n = self.notifications;
+        if !self
+            .state
+            .with_untracked(|s| s.scope == self.scope && member(s, id.0).is_some())
+        {
+            return;
+        }
+        let mut drawer = n.drawer.get_untracked();
+        let hiding = matches!(intent, Intent::HideLocal);
+        let Some(event) = drawer.intent(id, intent, now_ms()) else {
+            n.drawer
+                .update(|d| d.feedback = Some(outcome_text(Outcome::Stale)));
+            return;
+        };
+        if !self.submit_private(event) {
+            if hiding {
+                drawer = n.drawer.get_untracked();
+            }
+            drawer.feedback = Some("操作未提交，请检查连接后重新操作。");
+        }
+        n.drawer.set(drawer);
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    pub(crate) fn browser_outcome(self, id: Key, outcome: Outcome) {
+        if self
+            .state
+            .with_untracked(|s| s.scope == self.scope && active(s))
+        {
+            self.notifications.drawer.update(|d| {
+                if d.cards.iter().any(|c| key(&c.item) == id)
+                    && d.feedback == Some(SUBMITTED)
+                    && !d.pending.values().any(|(pending, _)| *pending == id)
+                {
+                    d.feedback = Some(outcome_text(outcome));
+                }
+            });
+        }
+    }
+
+    pub(super) fn follow_notification(self, target: Target) {
+        let Some((id, stream)) = self.state.with_untracked(|s| destination(s, target)) else {
+            return;
+        };
+        // Keep the detail behind the viewer, including when opening fails.
+        self.open_detail(id.clone(), DeviceDetailTab::Overview);
+        if !stream {
+            return;
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        self.send(Action::Web("desktopOpen", serde_json::json!(id)));
+        #[cfg(all(feature = "host-runtime", target_os = "android"))]
+        {
+            let name = self
+                .state
+                .with_untracked(|s| crate::peer_label(&s.devices, &id));
+            crate::device_services_v3::android_watch_desktop(id, name, self.message);
+        }
+        #[cfg(any(
+            windows,
+            all(test, not(any(target_os = "android", target_arch = "wasm32")))
+        ))]
+        {
+            self.desktop_stream.select_peer(id.clone());
+            self.send(Action::DesktopStream(crate::desktop_stream::Action::Open(
+                id,
+            )));
+        }
+    }
+}
+
+pub(super) fn destination(s: &Snapshot, target: Target) -> Option<(String, bool)> {
+    let (peer, requested) = match target {
+        Target::OpenDesktopStream { origin_device_id } => (origin_device_id, true),
+        Target::OpenDeviceDetail { origin_device_id } => (origin_device_id, false),
+    };
+    let device = member(s, peer)?;
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    let allowed = crate::web_host::unavailable(s, &device.id, "desktop_stream").is_none()
+        && !s.web["desktop"]["unavailable"].is_string()
+        && s.web["desktop"]["peer"]
+            .as_str()
+            .is_none_or(|id| id == device.id);
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+    let allowed = cfg!(any(windows, target_os = "android", test))
+        && devices_v3::remote_action_available(s, device, AclService::DesktopStream);
+    Some((device.id.clone(), requested && allowed))
+}
+
+fn caption(label: impl Into<String>, p: UiPalette) -> Text {
+    text(label.into()).text_size(px(12.0)).text_color(p.text_2)
+}
+
+fn setting(
+    label: &'static str,
+    checked: impl Fn() -> bool + 'static,
+    change: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> View {
+    ui_kit::row_item(p, false)
+        .child(text(label))
+        .child(service_switch(
+            Some(SharedString::from(label)),
+            checked,
+            false,
+            change,
+            p,
+        ))
+}
+
+fn capability(state: Capability) -> &'static str {
+    match state {
+        Capability::Unsupported => "不支持",
+        Capability::PermissionRequired => "待授权",
+        Capability::Denied => "已拒绝",
+        Capability::Detached => "未连接",
+        Capability::Suspended => "已暂停",
+        Capability::Ready => "可用",
+    }
+}
+
+impl Ui {
+    pub(super) fn notification_bar(self, p: UiPalette) -> View {
+        let count = computed(move || self.notifications.drawer.with(Drawer::len));
+        view()
+            .flex_row()
+            .justify_end()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(4.0))
+            .child(
+                nsh_base::button()
+                    .accessibility_label(Some(SharedString::from("通知中心")))
+                    .on_press(move || self.overlay.set(Some(Overlay::Notifications)))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .min_h(px(ui_kit::control_height(30.0)))
+                    .rounded_full()
+                    .bg(p.bg_card)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .child(text("通知").text_size(px(13.0)).text_color(p.text_1))
+                    .child(when(
+                        move || count.get() > 0,
+                        move || {
+                            view()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(5.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(p.red)
+                                .child(
+                                    text(move || count.get().to_string())
+                                        .text_size(px(11.0))
+                                        .text_color(p.on_red),
+                                )
+                        },
+                    )),
+            )
+    }
+
+    pub(super) fn notification_drawer(self, p: UiPalette) -> AnyElement {
+        let n = self.notifications;
+        let cards = computed(move || n.drawer.with(|d| d.cards.clone()));
+        ui_kit::modal_backdrop_card("通知中心", move || self.close_overlay(), p)
+            .child(dynamic(move || {
+                n.drawer.with(|d| d.feedback.map(|msg| caption(msg, p)))
+            }))
+            .child(when(
+                move || cards.with(Vec::is_empty),
+                move || {
+                    dynamic(move || {
+                        if n.drawer.with(|d| d.session.is_none()) {
+                            ui_kit::empty_state(
+                                "通知未连接",
+                                "请在设置中检查系统权限和接收状态。",
+                                p,
+                            )
+                        } else {
+                            ui_kit::empty_state(
+                                "暂无通知",
+                                "在设备详情中选择要接收通知的设备。只显示新通知。",
+                                p,
+                            )
+                        }
+                    })
+                },
+            ))
+            .child(each(
+                cards,
+                |card| {
+                    let (peer, epoch, item, revision) = key(&card.item);
+                    (peer, epoch, item, revision.0)
+                },
+                move |row, _| self.notification_card(row, p),
+            ))
+            .child(action_button_sm(
+                "通知设置",
+                ButtonVariant::Ghost,
+                p,
+                move || self.navigate(Route::Settings),
+            ))
+            .into_element()
+    }
+
+    fn notification_card(self, row: ReadSignal<Card>, p: UiPalette) -> View {
+        let id = row.with_untracked(|c| key(&c.item));
+        let age = signal(now_ms());
+        element::set_interval(std::time::Duration::from_secs(30), move || {
+            age.set(now_ms())
+        });
+        let dismiss = computed(move || row.with(|c| c.token(Kind::Dismiss)));
+        let reply = computed(move || row.with(|c| c.token(Kind::Reply)));
+        ui_kit::card(p)
+            .child(
+                nsh_base::button()
+                    .w_full()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(5.0))
+                    .on_press(move || self.notification_intent(id, Intent::Click))
+                    .child(
+                        button_row()
+                            .justify_between()
+                            .w_full()
+                            .child(
+                                text(move || {
+                                    self.state.with(|s| {
+                                        member(s, id.0)
+                                            .map(devices_v3::device_name)
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent),
+                            )
+                            .child(
+                                text(move || {
+                                    let minutes =
+                                        age.get().saturating_sub(row.with(|c| c.received)) / 60_000;
+                                    if minutes == 0 {
+                                        "刚刚".to_owned()
+                                    } else {
+                                        format!("{minutes} 分钟前")
+                                    }
+                                })
+                                .text_color(p.text_3)
+                                .text_size(px(12.0)),
+                            ),
+                    )
+                    .child(
+                        text(move || row.with(|c| c.item.card.app_name.clone()))
+                            .text_color(p.text_2),
+                    )
+                    .child(dynamic(move || {
+                        row.with(|c| {
+                            c.item.card.title.clone().map(|title| {
+                                text(title)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1)
+                            })
+                        })
+                    }))
+                    .child(
+                        text(move || {
+                            row.with(|c| {
+                                c.item.card.preview.clone().unwrap_or_else(|| {
+                                    if c.item.card.title.is_some() {
+                                        String::new()
+                                    } else {
+                                        "收到一条通知".into()
+                                    }
+                                })
+                            })
+                        })
+                        .text_color(p.text_1),
+                    ),
+            )
+            .child(
+                button_row()
+                    .child(action_button_xs(
+                        "仅在这里隐藏",
+                        ButtonVariant::Secondary,
+                        p,
+                        move || {
+                            self.notification_intent(id, Intent::HideLocal);
+                        },
+                    ))
+                    .child(action_button_xs(
+                        "静音此 App",
+                        ButtonVariant::Ghost,
+                        p,
+                        move || {
+                            let app = row.with_untracked(|c| c.item.card.app_name.clone());
+                            self.change_notifications(|prefs| {
+                                prefs.muted.insert((id.0, app));
+                            });
+                        },
+                    ))
+                    .child(when(
+                        move || dismiss.get().is_some(),
+                        move || {
+                            action_button_xs(
+                                "在来源设备清除",
+                                ButtonVariant::Danger,
+                                p,
+                                move || {
+                                    if let Some(action_id) = dismiss.get_untracked() {
+                                        self.notification_intent(
+                                            id,
+                                            Intent::Act {
+                                                action_id,
+                                                action: CardAction::Dismiss,
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                        },
+                    )),
+            )
+            .child(when(
+                move || reply.get().is_some(),
+                move || {
+                    let draft = signal(String::new());
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(text_field("快捷回复", "输入回复内容", draft, p))
+                        .child(
+                            action_button_sm("发送", ButtonVariant::Primary, p, move || {
+                                if let Some(action_id) = reply.get_untracked() {
+                                    let text = draft.get_untracked();
+                                    draft.set(String::new());
+                                    self.notification_intent(
+                                        id,
+                                        Intent::Act {
+                                            action_id,
+                                            action: CardAction::Reply { text },
+                                        },
+                                    );
+                                }
+                            })
+                            .self_end()
+                            .disabled(move || {
+                                draft.with(|s| s.trim().is_empty() || s.len() > 1024)
+                            }),
+                        )
+                },
+            ))
+    }
+
+    fn change_notifications(self, change: impl FnOnce(&mut Choices)) {
+        let mut prefs = self.notifications.prefs.get_untracked();
+        change(&mut prefs);
+        self.notifications.prefs.set(prefs);
+        self.refresh_notifications(None);
+    }
+
+    pub(super) fn notification_device(self, id: &str, p: UiPalette) -> AnyElement {
+        let Ok(peer) = id.parse::<NodeId>() else {
+            return view().into_element();
+        };
+        let n = self.notifications;
+        when(
+            move || self.state.with(|s| member(s, peer).is_some()),
+            move || {
+                ui_kit::card(p)
+                    .child(
+                        button_row()
+                            .justify_between()
+                            .child(text("通知同步").font_weight(FontWeight::SEMIBOLD))
+                            .child(action_button_sm(
+                                "查看通知",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    self.overlay.set(Some(Overlay::Notifications));
+                                },
+                            )),
+                    )
+                    .child(setting(
+                        "接收此设备的通知",
+                        move || n.prefs.with(|v| v.peers.contains(&peer)),
+                        move |enabled| {
+                            self.change_notifications(|v| {
+                                if enabled {
+                                    v.peers.insert(peer);
+                                    v.receive = true;
+                                } else {
+                                    v.peers.remove(&peer);
+                                }
+                            })
+                        },
+                        p,
+                    ))
+                    .child(dynamic(move || {
+                        let detail = self.state.with(|s| {
+                            #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+                            return crate::web_host::unavailable(
+                                s,
+                                &peer.to_string(),
+                                "notifications",
+                            );
+                            #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+                            {
+                                let row = s
+                                    .host_features
+                                    .as_ref()?
+                                    .remote_acl
+                                    .as_ref()?
+                                    .services
+                                    .iter()
+                                    .find(|r| {
+                                        r.provider == peer && r.service == AclService::Notifications
+                                    })?;
+                                if !row.allowed {
+                                    Some("请在来源设备上授权本机。")
+                                } else if row.enabled != Some(true) || row.supported != Some(true) {
+                                    Some("来源设备尚未开启共享或采集不可用。")
+                                } else {
+                                    None
+                                }
+                            }
+                        });
+                        detail.map(|msg| caption(msg, p))
+                    }))
+                    .child(dynamic(move || n.notice.get().map(|msg| caption(msg, p))))
+                    .child(dynamic(move || {
+                        let mut list = view().flex_col().gap(px(4.0));
+                        for (_, app) in n
+                            .prefs
+                            .get()
+                            .muted
+                            .into_iter()
+                            .filter(|(id, _)| *id == peer)
+                        {
+                            list = list.child(action_button_sm(
+                                format!("取消静音 · {app}"),
+                                ButtonVariant::Ghost,
+                                p,
+                                move || {
+                                    self.change_notifications(|v| {
+                                        v.muted.remove(&(peer, app.clone()));
+                                    });
+                                },
+                            ));
+                        }
+                        list
+                    }))
+            },
+        )
+        .into_element()
+    }
+
+    pub(super) fn notification_settings(self, p: UiPalette) -> View {
+        let n = self.notifications;
+        let mut preview = ui_kit::segmented_bar(p);
+        for (policy, label) in [
+            (Preview::Always, "始终"),
+            (Preview::WhenUnlocked, "解锁时"),
+            (Preview::Never, "从不"),
+        ] {
+            preview = preview.child(dynamic(move || {
+                ui_kit::tab_button(
+                    label,
+                    n.preview.get() == policy,
+                    None,
+                    move || {
+                        n.preview.set(policy);
+                        self.refresh_notifications(None);
+                        if self.preferences.with_untracked(Option::is_some) {
+                            self.save_preference(|prefs| prefs.notification_preview = policy);
+                        }
+                    },
+                    p,
+                )
+            }));
+        }
+        let rows = ui_kit::row_list(p)
+            .child(setting(
+                "接收通知",
+                move || n.prefs.with(|v| v.receive),
+                move |enabled| self.change_notifications(|v| v.receive = enabled),
+                p,
+            ))
+            .child(
+                ui_kit::row_item(p, true)
+                    .child(text("显示预览"))
+                    .child(preview),
+            )
+            .child(setting(
+                "双向清除",
+                move || n.prefs.with(|v| v.dismiss),
+                move |enabled| self.change_notifications(|v| v.dismiss = enabled),
+                p,
+            ))
+            .child(setting(
+                "快捷回复",
+                move || n.prefs.with(|v| v.reply),
+                move |enabled| self.change_notifications(|v| v.reply = enabled),
+                p,
+            ));
+        #[cfg(all(feature = "host-runtime", target_os = "linux"))]
+        let rows = {
+            let enabled = signal(node::linux_feed::monitoring());
+            rows.child(setting(
+                "允许本次运行监听本机应用通知",
+                move || enabled.get(),
+                move |value| {
+                    node::linux_feed::set_monitoring(value);
+                    enabled.set(value);
+                    self.clear_notifications(false);
+                },
+                p,
+            ))
+        };
+        let rows = rows.child(
+            ui_kit::row_item(p, false)
+                .flex_col()
+                .items_start()
+                .child(
+                    text(move || {
+                        n.status.with(|s| {
+                            format!(
+                                "接收：{} · 系统提示：{}",
+                                capability(s.receive),
+                                capability(s.popup)
+                            )
+                        })
+                    })
+                    .text_color(p.text_2)
+                    .text_size(px(12.5)),
+                )
+                .child(dynamic(move || {
+                    self.notification_capabilities(n.status.get(), p)
+                }))
+                .child(caption(
+                    "在设备详情中选择接收来源。清除和回复需双方允许。接收、操作与静音选择仅在本次会话生效。",
+                    p,
+                ))
+                .child(dynamic(move || n.notice.get().map(|msg| caption(msg, p)))),
+        );
+        #[cfg(feature = "host-runtime")]
+        let rows = rows.child(when(
+            move || n.status.with(|s| s.capture == Capability::Ready),
+            move || self.notification_app_filter(p),
+        ));
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(ui_kit::section_block_header("通知同步", p))
+            .child(rows)
+    }
+
+    fn notification_capabilities(self, status: Status, p: UiPalette) -> View {
+        let column = view().flex_col().gap(px(6.0));
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        return column.child(caption("浏览器仅支持接收", p)).child(
+            (status.popup == Capability::PermissionRequired).then(|| {
+                action_button_sm(
+                    "允许浏览器通知",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        let _ = node::web_backend::request_permission();
+                    },
+                )
+            }),
+        );
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+        {
+            let column = column.child(caption(
+                format!(
+                    "共享本机通知：{} · 系统采集：{}",
+                    if status.enabled {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    capability(status.capture)
+                ),
+                p,
+            ));
+            #[cfg(target_os = "android")]
+            if matches!(
+                status.capture,
+                Capability::PermissionRequired | Capability::Denied
+            ) {
+                return column
+                    .child(caption(
+                        "在系统的「通知访问权限」中允许 MioCube 读取通知。",
+                        p,
+                    ))
+                    .child(action_button_sm(
+                        "打开通知访问设置",
+                        ButtonVariant::Secondary,
+                        p,
+                        move || {
+                            if !crate::android_bridge::notifications::open_listener_settings() {
+                                self.notifications
+                                    .notice
+                                    .set(Some("请在系统设置中手动打开通知访问权限。"));
+                            }
+                        },
+                    ));
+            }
+            if status.capture == Capability::Unsupported && status.receive == Capability::Ready {
+                return column.child(caption("当前系统支持接收与互动，本机系统采集受平台限制", p));
+            }
+            column
+        }
+    }
+
+    #[cfg(feature = "host-runtime")]
+    fn notification_app_filter(self, p: UiPalette) -> View {
+        let n = self.notifications;
+        let entry = signal(String::new());
+        ui_kit::row_item(p, false)
+            .flex_col()
+            .items_start()
+            .child(text_field(
+                "不共享这些 App 的通知",
+                "本机 App 标识（如包名）",
+                entry,
+                p,
+            ))
+            .child(action_button_sm(
+                "关闭此 App 同步",
+                ButtonVariant::Secondary,
+                p,
+                move || {
+                    let app = entry.get_untracked().trim().to_owned();
+                    if app.is_empty()
+                        || app.len() > 256
+                        || n.prefs.with_untracked(|v| {
+                            v.blocked.len() >= 128
+                                || v.blocked.iter().map(String::len).sum::<usize>() + app.len()
+                                    > 8192
+                        })
+                    {
+                        n.notice.set(Some("请检查 App 标识和列表长度。"));
+                        return;
+                    }
+                    self.change_notifications(|v| {
+                        v.blocked.insert(app);
+                    });
+                    entry.set(String::new());
+                },
+            ))
+            .child(dynamic(move || {
+                let mut row = button_row();
+                for app in n.prefs.get().blocked {
+                    row = row.child(action_button_xs(
+                        format!("恢复 · {app}"),
+                        ButtonVariant::Ghost,
+                        p,
+                        move || {
+                            self.change_notifications(|v| {
+                                v.blocked.remove(&app);
+                            });
+                        },
+                    ));
+                }
+                row
+            }))
+    }
+}

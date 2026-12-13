@@ -589,6 +589,8 @@ pub async fn run_unix_daemon(
         server.start_saved_generation().await;
     }
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    #[cfg(target_os = "linux")]
+    let desktop = Arc::new(Semaphore::new(1));
     let connection_shutdown = CancellationToken::new();
     let mut tasks = JoinSet::new();
     let result = loop {
@@ -606,8 +608,31 @@ pub async fn run_unix_daemon(
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                 let server = server.clone();
                 let cancel = connection_shutdown.child_token();
+                #[cfg(target_os = "linux")]
+                let desktop = desktop.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let private = tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = epoch.cancelled(), if tier == LocalApiAccessTier::Operator => return,
+                            result = private_notifications::is_private(&stream) => match result {
+                                Ok(private) => private,
+                                Err(_) => return,
+                            },
+                        };
+                        if private {
+                            // Never feed private bytes or errors to the LocalAPI decoder/log.
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {}
+                                _ = epoch.cancelled() => {}
+                                _ = private_notifications::serve(&server, stream, &desktop) => {}
+                            }
+                            return;
+                        }
+                    }
                     let operator_epoch = (tier == LocalApiAccessTier::Operator).then_some(epoch);
                     let authenticate = |stream: &UnixStream, operator: Option<&str>| {
                         authenticate_peer(stream, owner, operator, server.unix_socket_publicly_traversable())
@@ -1235,7 +1260,7 @@ mod tests {
         assert!(!socket_path.exists());
     }
 
-    async fn ready_node(path: &Path) -> NativeClient {
+    pub(super) async fn ready_node(path: &Path) -> NativeClient {
         let client = NativeClient::create_with_resources(
             path,
             Ipv4Addr::LOCALHOST,
@@ -1840,6 +1865,26 @@ pub mod companion {
     }
 
     impl Connection {
+        pub(crate) async fn notifications(
+            &self,
+            caps: crate::linux_notifications::Capabilities,
+        ) -> io::Result<(
+            crate::native_notifications::NotificationBridgeHandle,
+            tokio::sync::mpsc::Sender<()>,
+        )> {
+            let peer = self.stream.as_ref().ok_or_else(denied)?.peer_cred()?;
+            timeout(Duration::from_secs(5), async {
+                let stream = connect_unix_socket(&self.path).await?;
+                let cred = stream.peer_cred()?;
+                if cred.uid() != peer.uid() || cred.pid().is_none() || cred.pid() != peer.pid() {
+                    return Err(denied());
+                }
+                verify(&self.path, cred.uid())?;
+                private_notifications::connect(stream, caps).await
+            })
+            .await?
+        }
+
         pub fn path(&self) -> &Path {
             &self.path
         }
@@ -1992,6 +2037,380 @@ pub mod companion {
             task.await.unwrap().unwrap();
             assert!(client.snapshot().await.is_err());
             assert!(discover(Some(client.path())).await.is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod private_notifications {
+    use super::*;
+    use crate::{
+        linux_notifications::{Attachment, Capabilities, Login, validate_event},
+        local_frame::{FrameKind, FrameReader, encode_json, write_raw_frame_with_timeout},
+        native_notifications::NotificationBridgeHandle,
+    };
+    use miocube_types::notifications::{
+        NotificationCounter, NotificationHostCommand as Command, NotificationHostEvent as Event,
+    };
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+    use std::os::fd::AsRawFd;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, Interest},
+        sync::mpsc,
+    };
+
+    const MAGIC: &[u8; 8] = b"NOTIFY\0\x01";
+    // Includes both app selectors with JSON escaping, never the LocalAPI 8 MiB limit.
+    const LIMIT: usize = 64 * 1024;
+    const STALL: Duration = Duration::from_secs(1);
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "snake_case")]
+    enum Input {
+        Event(Event),
+        PopupLost,
+    }
+
+    fn denied() -> io::Error {
+        io::ErrorKind::PermissionDenied.into()
+    }
+
+    /// MCIP starts with 'M'. Peek without consuming any public frame bytes,
+    /// including when only the first byte has reached the stream.
+    pub(super) async fn is_private(stream: &UnixStream) -> io::Result<bool> {
+        stream
+            .async_io(Interest::READABLE, || {
+                let mut first = 0u8;
+                // SAFETY: the live stream owns the fd, first is one writable byte.
+                match unsafe {
+                    libc::recv(
+                        stream.as_raw_fd(),
+                        (&mut first as *mut u8).cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                } {
+                    1 => Ok(first == MAGIC[0]),
+                    0 => Err(io::ErrorKind::UnexpectedEof.into()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+            .await
+    }
+
+    async fn read<T: DeserializeOwned>(
+        reader: &mut FrameReader,
+        stream: &mut UnixStream,
+    ) -> io::Result<T> {
+        let (kind, bytes) = reader
+            .read_zeroizing_frame_with_limit(stream, LIMIT)
+            .await
+            .map_err(|_| denied())?;
+        if kind != FrameKind::BinaryPayload {
+            return Err(denied());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| denied())
+    }
+
+    async fn write<T: Serialize>(stream: &mut UnixStream, msg: &T) -> io::Result<()> {
+        let bytes = encode_json(msg).map_err(|_| denied())?;
+        if bytes.len() > LIMIT {
+            return Err(denied());
+        }
+        write_raw_frame_with_timeout(stream, FrameKind::BinaryPayload, &bytes, STALL)
+            .await
+            .map_err(|_| denied())
+    }
+
+    fn check_user(uid: u32, pid: Option<i32>, tier: LocalApiAccessTier) -> io::Result<u32> {
+        if uid == 0
+            || !matches!(
+                tier,
+                LocalApiAccessTier::Admin | LocalApiAccessTier::Operator
+            )
+        {
+            return Err(denied());
+        }
+        pid.filter(|p| *p > 0).map(|p| p as u32).ok_or_else(denied)
+    }
+
+    pub(super) async fn serve(
+        server: &LocalApiServer,
+        mut stream: UnixStream,
+        desktop: &Semaphore,
+    ) -> io::Result<()> {
+        let peer = stream.peer_cred()?;
+        let (tier, epoch) = authenticate_uid(server, peer.uid(), effective_uid())
+            .await
+            .ok_or_else(denied)?;
+        let pid = check_user(peer.uid(), peer.pid(), tier)?;
+        let mut reader = FrameReader::new();
+        let caps: Capabilities = timeout(STALL, async {
+            let mut magic = [0; 8];
+            stream.read_exact(&mut magic).await?;
+            if &magic != MAGIC {
+                return Err(denied());
+            }
+            read(&mut reader, &mut stream).await
+        })
+        .await??;
+        let mut login = Login::verify(peer.uid(), pid).await?;
+        tokio::select! {
+            biased;
+            _ = epoch.cancelled() => Err(denied()),
+            _ = login.revoked() => Err(denied()),
+            result = serve_generation(server, desktop, caps, stream, reader) => result,
+        }
+    }
+
+    async fn serve_generation(
+        server: &LocalApiServer,
+        desktop: &Semaphore,
+        caps: Capabilities,
+        mut stream: UnixStream,
+        mut reader: FrameReader,
+    ) -> io::Result<()> {
+        let active = server.active().await.map_err(|_| denied())?;
+        // Cancel even a blocked write. Dropping exchange detaches its lease
+        // before closing the socket; a new generation needs a fresh login.
+        tokio::select! {
+            biased;
+            _ = active.cancel.cancelled() => Ok(()),
+            result = exchange(desktop, active.client.notifications(), caps, &mut stream, &mut reader) => result,
+        }
+    }
+
+    async fn exchange(
+        desktop: &Semaphore,
+        host: &Arc<crate::native_notifications::NativeNotifications>,
+        mut caps: Capabilities,
+        stream: &mut UnixStream,
+        reader: &mut FrameReader,
+    ) -> io::Result<()> {
+        // Never queue a second login behind a current one: reattachment must
+        // be an explicit, fresh request, including for a different seat.
+        let _permit = desktop.try_acquire().map_err(|_| denied())?;
+        let (_lease, mut bridge) = Attachment::new(host, caps);
+        if bridge.events.is_closed() {
+            return Err(denied());
+        }
+        write(stream, &bridge.user_session).await?;
+        loop {
+            tokio::select! {
+                _ = bridge.events.closed() => return Ok(()),
+                incoming = read::<Input>(reader,stream) => match incoming? {
+                    Input::Event(mut event) => {
+                        validate_event(&mut event,bridge.user_session,caps.capture)?;
+                        bridge.events.try_send(event).map_err(|_|denied())?;
+                    }
+                    Input::PopupLost => {
+                        caps.popup = false;
+                        caps.apply(host);
+                    }
+                },
+                command = bridge.commands.recv() => {
+                    let Some(command) = command else {return Ok(());};
+                    write(stream,&command).await?;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn connect(
+        mut stream: UnixStream,
+        caps: Capabilities,
+    ) -> io::Result<(NotificationBridgeHandle, mpsc::Sender<()>)> {
+        stream.write_all(MAGIC).await?;
+        write(&mut stream, &caps).await?;
+        let mut reader = FrameReader::new();
+        let user_session: NotificationCounter = read(&mut reader, &mut stream).await?;
+        if user_session.0 == 0 {
+            return Err(denied());
+        }
+        let (events, mut input) = mpsc::channel(32);
+        let (output, commands) = mpsc::channel(32);
+        let (lost, mut popup) = mpsc::channel(1);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = output.closed() => break,
+                    state = popup.recv() => {
+                        if state.is_none() || write(&mut stream,&Input::PopupLost).await.is_err() {break;}
+                    }
+                    command = read::<Command>(&mut reader,&mut stream) => {
+                        let Ok(command) = command else {break;};
+                        if output.try_send(command).is_err() {break;}
+                    }
+                    event = input.recv() => {
+                        let Some(event) = event else {break;};
+                        if write(&mut stream,&Input::Event(event)).await.is_err() {break;}
+                    }
+                }
+            }
+        });
+        Ok((
+            NotificationBridgeHandle {
+                user_session,
+                events,
+                commands,
+            },
+            lost,
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn private_admission_requires_a_real_delegated_peer() {
+            let other = access_tier(1002, 500, Some(1001), true).unwrap();
+            assert!(check_user(1002, Some(12), other).is_err());
+            assert!(check_user(1001, Some(12), LocalApiAccessTier::ReadOnly).is_err());
+            assert!(check_user(1001, None, LocalApiAccessTier::Operator).is_err());
+            assert!(check_user(0, Some(12), LocalApiAccessTier::Admin).is_err());
+            assert_eq!(
+                check_user(1001, Some(12), LocalApiAccessTier::Operator).unwrap(),
+                12
+            );
+        }
+
+        #[tokio::test]
+        async fn private_disconnect_or_revocation_detaches_and_releases() {
+            use miocube_types::notifications::NotificationCapabilityState as Capability;
+            let temp = tempfile::tempdir().unwrap();
+            let node = crate::unix_local_api::tests::ready_node(&temp.path().join("node")).await;
+            let desktop = Semaphore::new(1);
+            for revoke in [false, true] {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let stop = CancellationToken::new();
+                let host = node.notifications();
+                let caps = Capabilities {
+                    capture: false,
+                    popup: true,
+                };
+                let serve = async {
+                    let mut reader = FrameReader::new();
+                    tokio::select! {
+                        _ = stop.cancelled() => {}
+                        result = exchange(&desktop, host, caps, &mut server, &mut reader) => {
+                            assert!(!revoke && result.is_err());
+                        }
+                    }
+                };
+                let companion = async {
+                    let mut reader = FrameReader::new();
+                    let session: NotificationCounter =
+                        read(&mut reader, &mut client).await.unwrap();
+                    assert_ne!(session.0, 0);
+                    let (mut second, _other) = UnixStream::pair().unwrap();
+                    let mut fresh = FrameReader::new();
+                    assert_eq!(
+                        exchange(&desktop, host, caps, &mut second, &mut fresh)
+                            .await
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::PermissionDenied
+                    );
+                    assert_eq!(host.status().receive, Capability::Ready);
+                    if revoke {
+                        stop.cancel();
+                    } else {
+                        client.shutdown().await.unwrap();
+                    }
+                };
+                timeout(Duration::from_secs(3), async {
+                    tokio::join!(serve, companion);
+                })
+                .await
+                .unwrap();
+                assert_eq!(desktop.available_permits(), 1);
+                assert_eq!(host.status().receive, Capability::Detached);
+            }
+            node.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn private_notifications_follow_init_down_and_up() {
+            use miocube_types::{
+                host_ipc::{LocalApiRequest as Request, LocalApiResponse as Response},
+                notifications::NotificationCapabilityState as Capability,
+            };
+
+            let temp = tempfile::tempdir().unwrap();
+            let server = LocalApiServer::unconfigured(
+                temp.path().to_owned(),
+                LocalApiHostMode::UnixDaemon,
+                None,
+                LeaseRegistry::new(),
+            );
+            let admin = LocalApiConnectionContext {
+                tier: LocalApiAccessTier::Admin,
+                caller_id: "owner".into(),
+                transport_label: "in-process".into(),
+            };
+            let desktop = Semaphore::new(1);
+            let caps = Capabilities {
+                capture: false,
+                popup: true,
+            };
+            let mut previous = None;
+            for start in [Request::Init { alias: None }, Request::Up] {
+                assert!(matches!(
+                    server.handle_request(&admin, start).await,
+                    Response::Ok
+                ));
+                let active = server.active().await.unwrap();
+                let host = active.client.notifications();
+                let (mut client, stream) = UnixStream::pair().unwrap();
+                let serve = serve_generation(&server, &desktop, caps, stream, FrameReader::new());
+                let companion = async {
+                    let mut reader = FrameReader::new();
+                    let session: NotificationCounter =
+                        read(&mut reader, &mut client).await.unwrap();
+                    assert_ne!(session.0, 0);
+                    assert_eq!(host.status().receive, Capability::Ready);
+                    if let Some(old) = previous {
+                        assert_ne!(session, old);
+                        // Cancel without closing the runtime: bridge EOF alone
+                        // must not be what wakes the daemon.
+                        server.stop_accepting_lifecycle_work();
+                    } else {
+                        assert!(matches!(
+                            server.handle_request(&admin, Request::Down).await,
+                            Response::Ok
+                        ));
+                        assert!(server.active().await.is_err());
+                    }
+                    assert!(active.cancel.is_cancelled());
+                    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                    session
+                };
+                let (result, session) = timeout(Duration::from_secs(10), async {
+                    tokio::join!(serve, companion)
+                })
+                .await
+                .expect("private session did not close on generation retirement");
+                result.unwrap();
+                assert_eq!(host.status().receive, Capability::Detached);
+                assert_eq!(desktop.available_permits(), 1);
+                previous = Some(session);
+            }
+            server.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn private_preface_does_not_consume_public_requests() {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            client.write_all(b"M").await.unwrap();
+            assert!(!is_private(&server).await.unwrap());
+            assert_eq!(server.read_u8().await.unwrap(), b'M');
+            client.write_all(MAGIC).await.unwrap();
+            assert!(is_private(&server).await.unwrap());
+            let mut bytes = [0; 8];
+            server.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, MAGIC);
         }
     }
 }

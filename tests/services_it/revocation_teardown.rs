@@ -435,7 +435,7 @@ async fn assert_terminal_output(
     .map_err(|_| format!("timed out waiting for terminal to emit {marker}"))?
 }
 
-async fn admitted_peer(
+pub(super) async fn admitted_peer(
     owner: &NativeClient,
     root: &std::path::Path,
     name: &str,
@@ -456,7 +456,7 @@ async fn admitted_peer(
     peer
 }
 
-async fn wait_for(budget: Duration, description: &str, mut check: impl FnMut() -> bool) {
+pub(super) async fn wait_for(budget: Duration, description: &str, mut check: impl FnMut() -> bool) {
     tokio::time::timeout(budget, async {
         while !check() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -466,7 +466,7 @@ async fn wait_for(budget: Duration, description: &str, mut check: impl FnMut() -
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
 }
 
-async fn new_owner(
+pub(super) async fn new_owner(
     root: &std::path::Path,
     resources: miocube_native::resources::ResourceConfig,
 ) -> NativeClient {
@@ -947,6 +947,48 @@ impl ClipboardCompanion {
     }
 }
 
+async fn install_plain_text(from: &ClipboardCompanion, to: &mut ClipboardCompanion) -> u64 {
+    from.collab
+        .conn()
+        .send_control(CollabControl::ClipboardSnapshot {
+            revision: 1,
+            formats: vec![Format::PlainUtf8],
+            owned: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(START, async {
+        loop {
+            if let CollabControl::ClipboardInstallDelayedRequest {
+                req_id,
+                entry_id,
+                expected_revision,
+                formats,
+                ..
+            } = to
+                .messages
+                .recv()
+                .await
+                .expect("receiver companion disconnected")
+            {
+                assert_eq!(expected_revision, 0);
+                assert_eq!(formats, [Format::PlainUtf8]);
+                to.collab
+                    .conn()
+                    .send_control(CollabControl::ClipboardInstallDelayedResponse {
+                        req_id,
+                        result: Ok(()),
+                    })
+                    .await
+                    .unwrap();
+                break entry_id;
+            }
+        }
+    })
+    .await
+    .expect("live clipboard snapshot was not installed")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clipboard_revocation_and_disable_physically_tear_down_active_session() {
     for disable in [false, true] {
@@ -977,46 +1019,7 @@ async fn clipboard_revocation_and_disable_physically_tear_down_active_session() 
         source.sync_services(receiver.address()).await.unwrap();
         receiver.sync_services(source.address()).await.unwrap();
 
-        from.collab
-            .conn()
-            .send_control(CollabControl::ClipboardSnapshot {
-                revision: 1,
-                formats: vec![Format::PlainUtf8],
-                owned: false,
-            })
-            .await
-            .unwrap();
-        let entry = tokio::time::timeout(START, async {
-            loop {
-                if let CollabControl::ClipboardInstallDelayedRequest {
-                    req_id,
-                    entry_id,
-                    expected_revision,
-                    formats,
-                    ..
-                } = to
-                    .messages
-                    .recv()
-                    .await
-                    .expect("receiver companion disconnected")
-                {
-                    assert_eq!(expected_revision, 0);
-                    assert_eq!(formats, [Format::PlainUtf8]);
-                    to.collab
-                        .conn()
-                        .send_control(CollabControl::ClipboardInstallDelayedResponse {
-                            req_id,
-                            result: Ok(()),
-                        })
-                        .await
-                        .unwrap();
-                    break entry_id;
-                }
-            }
-        })
-        .await
-        .expect("live clipboard snapshot was not installed");
-
+        let entry = install_plain_text(&from, &mut to).await;
         let clipboard = CompanionRemoteClipboardBridge::new(to.collab.conn().clone());
         let mut render = Box::pin(clipboard.render_format(entry, Format::PlainUtf8));
         let stream_id = tokio::time::timeout(TEARDOWN, async {
@@ -1168,6 +1171,124 @@ async fn clipboard_revocation_and_disable_physically_tear_down_active_session() 
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notification_teardown_preserves_a_live_clipboard_read_and_member_ping() {
+    use super::notifications::{attach, cleared, post, show, subscribe};
+    use miocube_native::windows_service::ClipboardPayloadRef;
+    use miocube_types::notifications::NotificationCapabilityState;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        Revoke,
+        Disable,
+        TrayExit,
+    }
+
+    for stop in [Stop::Revoke, Stop::Disable, Stop::TrayExit] {
+        let root = tempfile::tempdir().unwrap();
+        let (relay, _, resources) = spawn_local_relay_config(true).await;
+        let a = Arc::new(new_owner(root.path(), resources.clone()).await);
+        let b = Arc::new(admitted_peer(&a, root.path(), "b", resources).await);
+        let peer = b.status().await.node.node_id;
+        grant_member_service(&a, Service::Clipboard, [peer])
+            .await
+            .unwrap();
+        grant_member_service(&b, Service::Clipboard, [a.status().await.node.node_id])
+            .await
+            .unwrap();
+        let mut from = ClipboardCompanion::attach(a.clone(), root.path().join("source-ipc")).await;
+        let mut to = ClipboardCompanion::attach(b.clone(), root.path().join("receiver-ipc")).await;
+        let source = attach(&a);
+        let mut sink = attach(&b);
+        a.enable_notifications().await.unwrap();
+        let revision = grant_member_service(&a, Service::Notifications, [peer])
+            .await
+            .unwrap();
+        a.sync_services(b.address()).await.unwrap();
+        subscribe(&a, &b, &source, &sink).await;
+        post(&source, 1, 1, "Before").await;
+        let (item, _) = show(&mut sink).await;
+        let entry = install_plain_text(&from, &mut to).await;
+        let clipboard = CompanionRemoteClipboardBridge::new(to.collab.conn().clone());
+        let keep_reading = async {
+            let req_id = loop {
+                if let CollabControl::ClipboardReadRequest {
+                    req_id,
+                    revision: 1,
+                    format: Format::PlainUtf8,
+                    ..
+                } = from.messages.recv().await.unwrap()
+                {
+                    break req_id;
+                }
+            };
+            match stop {
+                Stop::Revoke => a
+                    .set_local_service_peer_rule(Service::Notifications, peer, false)
+                    .await
+                    .unwrap(),
+                Stop::Disable => a.disable_notifications().await.unwrap(),
+                Stop::TrayExit => a.notifications().suspend_for_tray_exit().await,
+            }
+            assert_eq!(a.notification_status().active_subscriptions, 0);
+            assert_eq!(
+                a.notification_status().enabled,
+                !matches!(stop, Stop::Disable)
+            );
+            cleared(&mut sink, &item).await;
+            assert_eq!(b.notification_status().visible_cards, 0);
+            assert_eq!(b.notification_status().active_subscriptions, 0);
+            from.collab
+                .conn()
+                .send_control(CollabControl::ClipboardReadResponse {
+                    req_id,
+                    result: Ok(ClipboardPayloadRef::Inline {
+                        data: b"continued".to_vec(),
+                    }),
+                })
+                .await
+                .unwrap();
+        };
+        let (data, ()) = tokio::time::timeout(TEARDOWN, async {
+            tokio::join!(
+                clipboard.render_format(entry, Format::PlainUtf8),
+                keep_reading
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("notification teardown stalled: {stop:?}"));
+        assert_eq!(data.unwrap(), b"continued");
+        assert_eq!(b.ping(a.address()).await.unwrap()["reply"], "PONG");
+        if matches!(stop, Stop::TrayExit) {
+            assert!(source.events.is_closed());
+            assert_eq!(
+                a.notification_status().capture,
+                NotificationCapabilityState::Suspended
+            );
+            assert!(a.notifications().attach_bridge().events.is_closed());
+            assert_eq!(
+                a.service_rule_status(Service::Notifications)
+                    .await
+                    .unwrap()
+                    .revision,
+                Some(revision)
+            );
+            a.notifications().restore_after_tray_exit();
+            let fresh = attach(&a);
+            subscribe(&a, &b, &fresh, &sink).await;
+            post(&fresh, 1, 1, "After").await;
+            let (after, _) = show(&mut sink).await;
+            assert_ne!(after.epoch, item.epoch);
+            assert_eq!(after.card.preview.as_deref(), Some("After"));
+        }
+        from.close().await;
+        to.close().await;
+        Arc::into_inner(b).unwrap().close().await.unwrap();
+        Arc::into_inner(a).unwrap().close().await.unwrap();
+        relay.shutdown().await.unwrap();
+    }
+}
+
 type FrameFeed = mpsc::Sender<io::Result<HostStreamItem>>;
 
 struct VideoFeed {
@@ -1179,6 +1300,22 @@ impl VideoFeed {
         let (sessions, started) = mpsc::unbounded_channel();
         (Arc::new(Self { sessions }), started)
     }
+}
+
+pub(super) async fn enable_notification_click_target(source: &NativeClient, peer: &NativeClient) {
+    grant_member_service(
+        source,
+        Service::DesktopStream,
+        [peer.status().await.node.node_id],
+    )
+    .await
+    .unwrap();
+    let (host, _sessions) = VideoFeed::new();
+    source
+        .set_desktop_stream_host_enabled(true, Some(host))
+        .await
+        .unwrap();
+    peer.sync_services(source.address()).await.unwrap();
 }
 
 fn frame(sequence: u64) -> io::Result<HostStreamItem> {

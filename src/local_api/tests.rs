@@ -2004,6 +2004,7 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
         (AclService::Terminal, false, false, false),
         (AclService::DesktopInput, false, false, false),
         (AclService::DesktopStream, true, false, false),
+        (AclService::Notifications, false, false, false),
     ];
     assert_eq!(cli.len(), expected.len());
     assert_eq!(acl.services.len(), expected.len());
@@ -2173,6 +2174,108 @@ async fn clipboard_peer_revoke_at_capacity_preserves_other_grants() {
         }
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn notification_switch_and_peer_rules_require_operator_and_only_publish_aggregates() {
+    use crate::service_policy::Service;
+
+    let profile = tempfile::tempdir().unwrap();
+    let (client, peer) = native_fixture(profile.path()).await;
+    let server = LocalApiServer::new_with_client(
+        client.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let reader = context(ReadOnly);
+    let switch = |enabled| Request::AclSetService {
+        service: "notifications".into(),
+        enabled,
+    };
+    let rule = |allowed| Request::AclSetPeerRule {
+        peer: peer.to_string(),
+        service: "notifications".into(),
+        allowed,
+    };
+    for request in [switch(true), switch(false), rule(true), rule(false)] {
+        assert!(matches!(
+            server.handle_request(&reader, request).await,
+            Response::Error {
+                code: Code::PermissionDenied,
+                ..
+            }
+        ));
+    }
+
+    let acl = async || {
+        let Response::Acl { services } = server.handle_request(&reader, Request::AclGet).await
+        else {
+            panic!("expected local ACL");
+        };
+        services
+            .into_iter()
+            .find(|row| row.service == "notifications")
+            .unwrap()
+    };
+    let initial = acl().await;
+    assert!(!initial.enabled && initial.peer_rules.is_empty());
+    for (tier, allowed) in [(Operator, true), (Admin, false)] {
+        assert!(matches!(
+            server.handle_request(&context(tier), rule(allowed)).await,
+            Response::Ok
+        ));
+        let row = acl().await;
+        assert_eq!(row.peer_rules.get(&peer), Some(&allowed));
+        assert!(!row.enabled, "a peer rule must not enable sharing");
+        let saved = client
+            .service_rule_status(Service::Notifications)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.rule.allows_member(commands::key(peer).unwrap()),
+            allowed
+        );
+        assert!(!saved.rule.guests);
+    }
+
+    // No interactive bridge is attached. The switch is not a capture grant.
+    for (tier, enabled) in [(Operator, true), (Admin, false), (Operator, false)] {
+        let result = server.handle_request(&context(tier), switch(enabled)).await;
+        assert!(matches!(result, Response::Ok), "{result:?}");
+        assert_eq!(acl().await.enabled, enabled);
+        let Response::Status { snapshot } = server.handle_request(&reader, Request::Status).await
+        else {
+            panic!("expected read-only status");
+        };
+        assert_eq!(snapshot.access_tier, ReadOnly);
+        assert!(
+            !snapshot
+                .active_services
+                .iter()
+                .any(|s| s == "notifications")
+        );
+        let status = client.notification_status();
+        assert_eq!(snapshot.notifications, status);
+        assert_eq!(
+            serde_json::to_value(&snapshot).unwrap()["notifications"],
+            serde_json::json!({
+                "enabled": enabled,
+                "capture": status.capture,
+                "receive": status.receive,
+                "popup": status.popup,
+                "active_subscriptions": 0,
+                "visible_cards": 0,
+            })
+        );
+    }
+    server.shutdown().await;
+    let Response::Status { snapshot } = server.handle_request(&reader, Request::Status).await
+    else {
+        panic!("expected offline status");
+    };
+    assert_eq!(snapshot.notifications, NotificationHostStatus::default());
 }
 
 #[tokio::test]
@@ -3489,13 +3592,20 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     let Response::GuestInvitations { outcomes } = server
         .handle_request(
             &context(Operator),
-            request(&["terminal", "files", "files", "clipboard"]),
+            request(&["terminal", "files", "files", "notifications", "clipboard"]),
         )
         .await
     else {
         panic!("expected individual results")
     };
-    let [denied, Issued(files), duplicate, Issued(clipboard)] = outcomes.as_slice() else {
+    let [
+        denied,
+        Issued(files),
+        duplicate,
+        unsupported,
+        Issued(clipboard),
+    ] = outcomes.as_slice()
+    else {
         panic!("unexpected results: {outcomes:?}")
     };
     assert!(
@@ -3505,6 +3615,10 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     assert!(
         matches!(duplicate, Rejected { service, code: Code::InvalidArgument, message }
         if service == "files" && message.contains("duplicate"))
+    );
+    assert!(
+        matches!(unsupported, Rejected { service, code: Code::InvalidArgument, message }
+        if service == "notifications" && message.contains("does not support guest invitations"))
     );
     let issued_at_latest = now();
     assert_ne!(files.guest_id, clipboard.guest_id);
@@ -3928,7 +4042,7 @@ async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResu
         .await
         .local_acl
         .unwrap();
-    assert_eq!(acl.services.len(), 8);
+    assert_eq!(acl.services.len(), 9);
     assert_eq!(acl.provider.as_bytes(), native.address().id.as_bytes());
 
     let target = "127.0.0.1:8080".to_owned();

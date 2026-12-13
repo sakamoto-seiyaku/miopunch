@@ -4,7 +4,8 @@ Use one **200 GiB** budget for the repository's entire `target/`. Ordinary
 `run`, `quick` and workspace tests reuse the root cache. Parallel checks use
 stable lanes at `target/lanes/{nsh,win,wasm,rtc}` for NSH, Windows, browser
 WASM and host `rtc-probe` respectively. Each has its own `.miocube-build.lock`.
-The first build in each lane warms its own dependencies. Never copy `target/`,
+Each lane keeps its own Cargo artifacts and incremental IR. Eligible compiler
+outputs can be reused across lanes through `target/.sccache/`. Never copy `target/`,
 `deps` or incremental files into a lane or receipt directory.
 
 These requirements also cover throwaway drivers, worktrees and delegated work.
@@ -139,8 +140,32 @@ include `failures.txt` and `summary.json`. Use `totalSeconds` for wall time:
 `.cargo/config.toml` uses `[profile.dev.package."*"]` for non-workspace
 dependencies and explicit `[profile.dev.package.<name>]` overrides for all
 ten vendored workspace crates, `miocube-core` and `miocube-types`. These use
-`opt-level = 2` in dev/test to speed up transport and DAG replay. Hosts,
-CLI, browser and native integration tests retain level 0 and incremental builds.
+`opt-level = 2` in dev/test to speed up transport and DAG replay. External
+dependencies and the ten vendored overrides use `debug = 0` to reduce DWARF
+generation and linker I/O. MioCube code, including the two optimized libraries,
+keeps `debug = "line-tables-only"` for backtrace locations. Hosts, CLI, browser
+and native integration tests retain level 0 and incremental builds.
+
+### Optional local compiler cache
+
+`build_environment` looks for an executable `sccache` on `PATH`, then in
+`~/.local/bin`. With a compatible version (0.21.0 or newer), the runner
+serializes startup on `target/.sccache/server.sock` and probes the local disk
+backend before setting `RUSTC_WRAPPER`. Each probe command has a two-second
+timeout. A missing tool, a socket path over 107 bytes or a failed probe leaves
+Cargo unwrapped. Set `MIOCUBE_NO_SCCACHE=1` to skip discovery and startup.
+
+The runner uses client-side compilation and a local disk cache only. It
+ignores external sccache configuration except for `SCCACHE_CACHE_SIZE`
+(default `30G`, part of the 200 GiB budget). The running server uses the
+size set at startup. Late server startup failures allow local compilation.
+Keep `CARGO_INCREMENTAL=1` across all commands and lanes:
+`SCCACHE_ALLOW_INCREMENTAL=1` leaves incremental compilations uncached while
+allowing matching non-incremental dependencies to hit the shared cache.
+Different targets, features or compiler inputs can still require compilation.
+Cargo's Fresh count and sccache hits measure different things.
+
+### Build leases and cache limits
 
 The entry point serializes compilation within each lane, checks free space and cache size,
 automatically bounds linked executables per profile to the 3 newest outputs
@@ -165,12 +190,11 @@ the existing target tree. Preserve the reason and remove the regenerable isolate
 cache when its required artifact has been pinned and its owner has no live jobs.
 
 Keep `.cargo/config.toml` dev/test/release profiles unchanged between routine commands.
-They enable Rust incremental IR across the shared dependency cache (with line tables
-for dev/test) so unchanged dependencies and unchanged codegen units remain reusable. Do not vary
+They keep incremental IR reusable for local edits. Do not vary
 `CARGO_PROFILE_*`, `CARGO_INCREMENTAL`, or Rust flags to speed up one isolated
 check. Distinct platforms, intentional features and source changes can require
 compilation; repeated identical inputs should report zero rebuilt artifacts.
-The entry point rejects environment Rust flags and compiler wrappers as well as
+The entry point rejects caller-supplied Rust flags and compiler wrappers as well as
 dev/test profile overrides. A required alternative compiler setup needs its own
 documented workflow, rather than changing routine cache inputs.
 Prefer declared Cargo package/target selections over temporary manifests.
@@ -293,6 +317,14 @@ rtk proxy python3 scripts/cargo_cache.py cleanup-incremental
 
 Both cleanup commands cover the root and lane caches, including target triples,
 and refuse cleanup while a build or Rust test lease is active.
+`inspect` and the before/after snapshots from `prune` report `sccacheBytes`
+as a **subset** of `cacheBytes`. After ordinary cleanup, root `prune` trims
+the oldest recognized sccache entries only if the total cache or the sccache
+allocation is still over budget. It lists removed keys in
+`removedSccacheEntries`. If the server is listening or its status cannot be
+checked, `sccacheDeferred` means to wait for server shutdown and rerun
+`prune`. Neither command removes the socket or the cache directory.
+
 `prune --keep-versions 3` keeps at most the 3 newest linked executables per
 profile and prunes superseded crate library/incremental versions outside the
 active 48-hour fingerprint window while preserving active dependency `.rlib`/`.rmeta`

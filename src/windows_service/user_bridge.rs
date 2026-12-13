@@ -9,7 +9,7 @@
 //!   hardware cursor updates, display topology, route telemetry, and
 //!   `ViewerEvent` / `SendCtrlAltDel`, with shadow `HeldControls` cleanup on
 //!   abrupt companion disconnect.
-//! - **Conn #3 (`PipeRole::UserCollab`)**: Clipboard and desktop drag.
+//! - **Conn #3 (`PipeRole::UserCollab`)**: Clipboard, desktop drag and private notifications.
 //! - **Conn #4 (`PipeRole::UserFileData`)**: Interactive-user file storage.
 
 use std::{
@@ -40,7 +40,9 @@ use tracing::{debug, info, warn};
 use super::{
     agent_bridge::AgentBridgeHub,
     agent_protocol::{AgentCursorUpdate, decode_cursor_update, encode_cursor_update},
-    collab_bridge::{CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler},
+    collab_bridge::{
+        CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler, NotificationService,
+    },
     collab_clipboard::{ServiceClipboardHost, companion_capability},
     collab_files::{ERR_NO_INTERACTIVE_COMPANION, FileDataReader, ServiceFileDataHub},
     collab_proto::{CAP_CLIPBOARD_V1, CollabControl},
@@ -1063,6 +1065,8 @@ impl ServiceNodeHost {
             recovery_export_permits: Arc::new(Semaphore::new(1)),
         });
         host.collab_hub.register_handler(host.clipboard.clone());
+        host.collab_hub
+            .register_handler(Arc::new(NotificationService::new(Arc::downgrade(&host))));
         host
     }
 
@@ -1515,8 +1519,15 @@ impl ServiceNodeHost {
             return Err("伴随进程已断开连接".into());
         }
         hosts.desktop_apps_suspended_by_tray_exit = suspended;
+        let cleanup = self.collab_hub.set_notifications_suspended(suspended);
+        if !suspended && let Some(client) = self.active_client() {
+            client.notifications().restore_after_tray_exit();
+        }
         if let Some(client) = self.active_client() {
             self.reconcile_desktop_hosts(&client, &mut hosts).await?;
+        }
+        if let Some(lane) = cleanup {
+            lane.wait_cleared().await?;
         }
         Ok(())
     }
@@ -1534,6 +1545,7 @@ impl ServiceNodeHost {
         }
         let runtime = client.runtime();
         if hosts.desktop_apps_suspended_by_tray_exit {
+            client.notifications().suspend_for_tray_exit().await;
             runtime.desktop_input.set_suspended(true);
             runtime.desktop_stream.set_suspended(true).await?;
             return Ok(());
@@ -1944,8 +1956,18 @@ impl ServiceNodeHost {
             desktop_input,
             desktop_stream,
             clipboard,
+            notifications: client.notification_status(),
             last_error,
         })
+    }
+
+    async fn set_notifications_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let client = self.require_client()?;
+        if enabled {
+            client.enable_notifications().await
+        } else {
+            client.disable_notifications().await
+        }
     }
 
     async fn set_clipboard_enabled(&self, enabled: bool) -> Result<(), ClientError> {
@@ -2684,6 +2706,7 @@ impl LocalApiHostHooks for ServiceNodeHost {
                     result
                 }
                 Service::Files => self.set_files_enabled(enabled).await,
+                Service::Notifications => self.set_notifications_enabled(enabled).await,
                 _ => unreachable!("only host-owned services reach this hook"),
             };
             local_api_file_result(result, "could not change the service")
@@ -3725,6 +3748,22 @@ impl UserControlBackend for ServiceNodeHost {
                         .unwrap_or_else(Into::into)
                 }
                 UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::Notifications,
+                    enabled,
+                } => rpc_result(self.set_notifications_enabled(enabled).await),
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::Notifications,
+                    peer,
+                    allowed,
+                } => rpc_result(
+                    self.set_local_service_access(
+                        Service::Notifications,
+                        &peer.to_string(),
+                        allowed,
+                    )
+                    .await,
+                ),
+                UserControlRequest::SetLocalServiceEnabled {
                     service: AclService::Files,
                     enabled,
                 } => file_rpc_result(self.set_files_enabled(enabled).await),
@@ -3935,7 +3974,15 @@ struct CompanionRegistration {
 
 impl Drop for CompanionRegistration {
     fn drop(&mut self) {
+        let active = self.hub.collab_hub.active();
         self.cancel.cancel();
+        if let Some(active) = active
+            && active.companion_generation == self.generation
+        {
+            self.hub
+                .collab_hub
+                .detach(active.bridge_id, "companion_disconnected");
+        }
         let mut slot = self
             .hub
             .active_companion
@@ -4139,7 +4186,8 @@ impl UserBridgeHub {
             .filter(|active| {
                 active.pid == client.pid
                     && active.session_id == client.session_id
-                    && (role != PipeRole::UserFileData || sid == Some(active.sid.as_str()))
+                    && (!matches!(role, PipeRole::UserFileData | PipeRole::UserCollab)
+                        || sid == Some(active.sid.as_str()))
                     && !active.cancel.is_cancelled()
             })
             .map(|active| (active.generation, active.cancel.child_token()))
@@ -4251,7 +4299,7 @@ impl UserBridgeHub {
                     control_identity = Some(identity);
                     Ok(Some(sid))
                 }
-                PipeRole::UserFileData => {
+                PipeRole::UserFileData | PipeRole::UserCollab => {
                     authenticate(stream, client).map(|identity| Some(identity.sid))
                 }
                 _ => Ok(None),
@@ -4308,7 +4356,7 @@ impl UserBridgeHub {
                 }
                 PipeRole::UserCollab => {
                     let (companion_gen, companion_cancel) =
-                        self.bind_sibling(role, client, None)?;
+                        self.bind_sibling(role, client, sid.as_deref())?;
                     let permit = Arc::clone(&self.collab_permits)
                         .try_acquire_owned()
                         .map_err(|_| {

@@ -153,6 +153,7 @@ impl OpenControl {
 /// One carrier attempt. The physical origin is authenticated anew even on
 /// resume; the retained slot, not the new carrier, owns the logical origin.
 pub struct BoundChannel {
+    service: MemberService,
     // Drop the fence before the streams, including during Open/Ready.
     pub(crate) fence: CarrierFence,
     pub(crate) data: (SendStream, RecvStream),
@@ -232,6 +233,24 @@ impl BoundChannel {
             deadline,
             "original business channel ended",
             "forward opening rejected",
+        )
+        .await
+    }
+
+    pub async fn open_notifications(
+        self,
+        request: &crate::notifications::NotificationsOpen,
+        deadline: Option<n0_future::time::Instant>,
+    ) -> Result<Self, crate::business_channel::ChannelFailure> {
+        if self.service != MemberService::NotificationsChannel || !request.is_supported() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        self.attempt.matches(&request.channel)?;
+        self.open(
+            request,
+            deadline,
+            "original notifications subscription ended",
+            "notifications subscription rejected",
         )
         .await
     }
@@ -506,6 +525,7 @@ pub async fn open_scoped_terminal(
     attempt.write(&mut send).await?;
     Ok((
         ChannelStream {
+            service: MemberService::TerminalChannel,
             fence,
             data: (send, recv),
             control: OpenControl(control),
@@ -531,6 +551,7 @@ pub async fn accept_scoped_terminal(
     attempt.matches(request)?;
     let actual = carrier_origin(connection, MemberService::TerminalChannel, send.id())?;
     Ok(ChannelStream {
+        service: MemberService::TerminalChannel,
         fence,
         data: (send, recv),
         control: OpenControl(control),
@@ -551,6 +572,7 @@ fn carrier_origin(
         MemberService::FileChannel => b"miocube-file-open",
         MemberService::LinkThroughputChannel => b"miocube-link-throughput-open",
         MemberService::ClipboardFileChannel => b"miocube-clipboard-file-open",
+        MemberService::NotificationsChannel => b"miocube-notifications-open",
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let mut origin = [0; 32];
@@ -564,6 +586,7 @@ fn carrier_origin(
 }
 
 pub(crate) struct MemberPair {
+    service: MemberService,
     pub(crate) data: MemberStream,
     pub(crate) control: MemberStream,
     attempt: Attempt,
@@ -585,6 +608,7 @@ impl MemberPair {
             control_id: writer.id().into(),
         };
         let channel = BoundChannel {
+            service: self.service,
             fence,
             data: (send, recv),
             control: OpenControl(DataStream::from_parts(writer, reader)),
@@ -630,6 +654,7 @@ impl MemberPair {
         )?;
         Ok((
             Self {
+                service,
                 data,
                 control,
                 attempt,
@@ -739,6 +764,7 @@ impl Pairings {
         data.claim_paired_business(service as u8, attempt.id)?;
         Ok(Some(
             MemberPair {
+                service,
                 data,
                 control,
                 attempt,
@@ -833,6 +859,7 @@ mod bound_tests {
             for service in [
                 MemberService::FileChannel,
                 MemberService::ClipboardFileChannel,
+                MemberService::NotificationsChannel,
                 MemberService::TcpChannel,
                 MemberService::TerminalChannel,
             ] {

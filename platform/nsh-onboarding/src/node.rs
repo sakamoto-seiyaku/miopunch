@@ -37,8 +37,10 @@ pub(crate) use command_loop::NodeEpoch;
 use command_loop::{Class, Command, CommandLoop, Dispatch, Ticket};
 #[cfg(feature = "host-runtime")]
 mod runtime;
+#[cfg(all(feature = "host-runtime", target_os = "linux"))]
+pub(crate) use runtime::linux_feed;
 #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-mod web_backend;
+pub(super) mod web_backend;
 #[cfg(all(test, feature = "host-runtime"))]
 pub(crate) use backend::stage_from_status;
 #[cfg(all(target_os = "linux", feature = "host-runtime"))]
@@ -325,6 +327,7 @@ pub struct Snapshot {
     pub virtual_network_stale: bool,
     pub netcheck: NetcheckState,
     pub host_features: Option<HostFeaturesSnapshot>,
+    pub notifications: miocube_types::notifications::NotificationHostStatus,
     #[cfg(target_os = "android")]
     pub recovery_exported: bool,
     pub recovery_verification_running: bool,
@@ -1482,7 +1485,7 @@ pub(super) mod linux {
         let period = Duration::from_secs(2);
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut snapshot = project(&attached);
+        let mut snapshot = project_attached(&mut attached, &view).await;
         publish(&view, snapshot.clone());
         loop {
             let action = tokio::select! {
@@ -1544,7 +1547,8 @@ pub(super) mod linux {
                         _ => None,
                     };
                 }
-                snapshot = merge_reply(snapshot, project(&attached), starts_pairing, result);
+                let next = project_attached(&mut attached, &view).await;
+                snapshot = merge_reply(snapshot, next, starts_pairing, result);
             }
             if *view.lock().unwrap_or_else(|e| e.into_inner()) != snapshot {
                 publish(&view, snapshot.clone());
@@ -1554,6 +1558,7 @@ pub(super) mod linux {
         while let Ok(unread) = rx.try_recv() {
             unread.action.reject();
         }
+        super::linux_feed::retire(&view);
         let _ = attached.exit(|| Ok(()));
         DONE.store(true, Ordering::Release);
     }
@@ -1632,6 +1637,46 @@ pub(super) mod linux {
         DONE.store(true, Ordering::Release);
     }
 
+    async fn project_attached(companion: &mut Companion, view: &View) -> Snapshot {
+        use super::{AclService, AclServiceSummary, LocalAclSnapshot, linux_feed};
+        let mut next = project(companion);
+        if !crate::notifications_v3::active(&next)
+            || next.service_access_tier == Some(Tier::ReadOnly)
+        {
+            linux_feed::retire(view);
+            return next;
+        }
+        if let Some((desktop, monitor)) = linux_feed::probe(view).await
+            && let Ok(session) = companion.notifications(desktop).await
+        {
+            linux_feed::attach(view, session, monitor);
+        }
+        // The ordinary daemon projection omits ACLs. Use the same pinned
+        // connection and generation as the member-only edit commands.
+        if let Some(provider) = companion.view().and_then(|v| v.status.node_id)
+            && let Ok(Response::Acl { services }) =
+                companion.dispatch(next.scope, Request::AclGet).await
+            && let Some(row) = services.into_iter().find(|r| r.service == "notifications")
+        {
+            let capture = next.notifications.capture
+                == miocube_types::notifications::NotificationCapabilityState::Ready;
+            next.host_features.get_or_insert_default().local_acl = Some(LocalAclSnapshot {
+                provider,
+                services: vec![AclServiceSummary {
+                    service: AclService::Notifications,
+                    supported: capture,
+                    enabled: row.enabled,
+                    active: Some(capture && row.enabled),
+                    peer_rules: row.peer_rules,
+                }],
+            });
+        }
+        if companion.view().is_none() {
+            return disconnected(io::ErrorKind::NotConnected.into());
+        }
+        next
+    }
+
     fn project(companion: &Companion) -> Snapshot {
         let Some(view) = companion.view() else {
             return disconnected(io::ErrorKind::NotConnected.into());
@@ -1681,6 +1726,7 @@ pub(super) mod linux {
         }));
         Snapshot {
             scope: companion.generation,
+            notifications: status.notifications.clone(),
             runtime_mode: mode(true),
             service_access_tier: Some(status.access_tier),
             network_paused: stage == Stage::Down,

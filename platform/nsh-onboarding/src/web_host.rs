@@ -277,7 +277,9 @@ impl Ui {
                 )),
         );
         if !s.guest_mode {
-            body = body.child(self.recovery(s.holds_genesis, p));
+            body = body
+                .child(self.notification_settings(p))
+                .child(self.recovery(s.holds_genesis, p));
         }
         body
     }
@@ -444,6 +446,7 @@ impl Ui {
         }
         body = body.child(heading);
         if !s.guest_mode {
+            body = body.child(self.notification_device(id, p));
             let desktop = &s.web["desktop"];
             let panel = section("桌面串流", p);
             body = body.child(if desktop["peer"] == id {
@@ -702,7 +705,8 @@ impl Ui {
             body = body.child(member);
         }
         for guest in rows(&s.web["services"]["guests"]) {
-            if guest["ended"] == false
+            if guest["service"] != "notifications"
+                && guest["ended"] == false
                 && (s.administrator
                     || guest["provider"] == s.web["id"]
                     || guest["issuer"] == s.web["id"])
@@ -769,8 +773,8 @@ impl Ui {
 
     fn acl(self, s: &Snapshot, d: &Device, p: UiPalette) -> View {
         let mut editor = stack();
-        for (service, label) in SERVICES {
-            if d.own && service != "files" {
+        for (service, label) in SERVICES.into_iter().chain([("notifications", "通知同步")]) {
+            if (d.own && service != "files") || (s.guest_mode && service == "notifications") {
                 continue;
             }
             let policy = service_row(s, "policies", &d.id, service);
@@ -798,6 +802,10 @@ impl Ui {
                             !granted,
                         )),
                 );
+            }
+            if service == "notifications" {
+                editor = editor.child(group);
+                continue;
             }
             let guests = rule["guests"] == true;
             let mut buttons = button_row().child(change(
@@ -835,7 +843,7 @@ fn allowed(rule: &Value, peer: &str) -> bool {
         && !rows(&rule["denied"]).iter().any(|id| id == peer)
 }
 
-fn unavailable(s: &Snapshot, id: &str, service: &str) -> Option<&'static str> {
+pub(super) fn unavailable(s: &Snapshot, id: &str, service: &str) -> Option<&'static str> {
     let declaration = service_row(s, "declarations", id, service);
     let rule = &service_row(s, "policies", id, service)["rule"];
     if declaration["capable"] == false {

@@ -109,7 +109,420 @@ impl Drop for PendingReply {
     }
 }
 
+use super::collab_proto::{
+    CAP_NOTIFICATIONS_V1, NOTIFICATION_FRAME_LIMIT, NOTIFICATION_QUEUE_CAP, NotificationFrame,
+    NotificationPayload,
+};
+use crate::native_notifications::{NativeNotifications, NotificationBridgeHandle};
+use miocube_core::notifications::Suspension;
+use miocube_types::notifications::{
+    NotificationCapabilityState as Capability, NotificationHostEvent as Event,
+};
+use std::sync::Weak;
+
+type TimedNotification = (u64, std::time::Instant, NotificationFrame);
+
+/// Independent inbox and outbox. The terminal edge replaces the entire
+/// outbox, so a saturated queue cannot prevent retirement or its receipt.
+pub(crate) struct NotificationLane {
+    id: u64,
+    server: bool,
+    generation: AtomicU64,
+    incoming: mpsc::Sender<TimedNotification>,
+    receiver: Mutex<Option<mpsc::Receiver<TimedNotification>>>,
+    pending: Mutex<std::collections::VecDeque<CollabControl>>,
+    writable: Notify,
+    pub(crate) stopped: CancellationToken,
+    cleared: CancellationToken,
+}
+
+impl NotificationLane {
+    fn new(id: u64, server: bool) -> Self {
+        let (incoming, rx) = mpsc::channel(NOTIFICATION_QUEUE_CAP);
+        Self {
+            id,
+            server,
+            generation: AtomicU64::new(0),
+            incoming,
+            receiver: Mutex::new(Some(rx)),
+            pending: Mutex::default(),
+            writable: Notify::new(),
+            stopped: CancellationToken::new(),
+            cleared: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<TimedNotification>> {
+        self.receiver.lock().unwrap().take()
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn envelope(&self, frame: NotificationFrame) -> Option<CollabControl> {
+        let raw = serde_json::to_string(&frame).ok()?;
+        (raw.len() <= NOTIFICATION_FRAME_LIMIT).then(|| CollabControl::Notification {
+            bridge_id: self.id,
+            bridge_generation: self.generation(),
+            payload: NotificationPayload(raw),
+        })
+    }
+
+    pub(crate) fn send(&self, frame: NotificationFrame) -> bool {
+        self.send_at(self.generation(), frame)
+    }
+
+    pub(crate) fn send_at(&self, generation: u64, frame: NotificationFrame) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if self.stopped.is_cancelled() || self.generation() != generation {
+            return false;
+        }
+        // A lock edge supersedes every unsent user action, even when the
+        // companion was about to overflow its independent outbox.
+        if matches!(frame, NotificationFrame::Event(Event::Lost { .. })) {
+            pending.clear();
+        }
+        if pending.len() < NOTIFICATION_QUEUE_CAP
+            && let Some(message) = self.envelope(frame)
+        {
+            pending.push_back(message);
+            self.writable.notify_one();
+            return true;
+        }
+        drop(pending);
+        self.stop();
+        false
+    }
+
+    fn terminal(&self, frame: NotificationFrame) {
+        let mut pending = self.pending.lock().unwrap();
+        if self.stopped.is_cancelled() && matches!(frame, NotificationFrame::Stop) {
+            return;
+        }
+        self.stopped.cancel();
+        pending.clear();
+        if let Some(message) = self.envelope(frame) {
+            pending.push_back(message);
+            self.writable.notify_one();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.terminal(NotificationFrame::Stop);
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn confirm_cleared(&self) {
+        self.terminal(NotificationFrame::Cleared);
+    }
+
+    fn accept(&self, id: u64, generation: u64, payload: NotificationPayload) {
+        if id != self.id || payload.0.len() > NOTIFICATION_FRAME_LIMIT {
+            return self.stop();
+        }
+        let Ok(frame) = serde_json::from_str::<NotificationFrame>(&payload.0) else {
+            return self.stop();
+        };
+        let current = self.generation();
+        if !self.server
+            && matches!(
+                frame,
+                NotificationFrame::Configure { .. } | NotificationFrame::Stop
+            )
+            && generation > current
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if !self.stopped.is_cancelled() {
+                pending.clear();
+            }
+            self.generation.store(generation, Ordering::Release);
+        } else if generation != current {
+            if generation > current {
+                self.stop();
+            }
+            return;
+        }
+        match frame {
+            NotificationFrame::Cleared if self.server => {
+                self.stopped.cancel();
+                self.cleared.cancel();
+            }
+            NotificationFrame::Stop => self.stop(),
+            _ if self.stopped.is_cancelled() => (),
+            _ if generation == 0 => self.stop(),
+            NotificationFrame::Command(_) | NotificationFrame::Start { .. } if self.server => {
+                self.stop()
+            }
+            NotificationFrame::Event(_) | NotificationFrame::Capabilities { .. }
+                if !self.server =>
+            {
+                self.stop()
+            }
+            NotificationFrame::Configure { .. } if self.server || generation <= current => {
+                self.stop()
+            }
+            _ => {
+                if self
+                    .incoming
+                    .try_send((generation, std::time::Instant::now(), frame))
+                    .is_err()
+                {
+                    self.stop();
+                }
+            }
+        }
+    }
+
+    async fn next(&self) -> Option<CollabControl> {
+        self.writable.notified().await;
+        let mut pending = self.pending.lock().unwrap();
+        let next = pending.pop_front();
+        if !pending.is_empty() {
+            self.writable.notify_one();
+        }
+        next
+    }
+}
+
+impl CollabConn {
+    pub(crate) fn notification_lane(&self) -> Option<Arc<NotificationLane>> {
+        self.shared.notifications.clone()
+    }
+}
+
+impl CollabHub {
+    pub(super) fn set_notifications_suspended(
+        &self,
+        suspended: bool,
+    ) -> Option<Arc<NotificationLane>> {
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        self.notifications_suspended
+            .store(suspended, Ordering::Release);
+        if suspended && let Some(lane) = self.active().and_then(|a| a.conn.notification_lane()) {
+            lane.stop();
+            return Some(lane);
+        }
+        None
+    }
+}
+
+impl NotificationLane {
+    pub(super) async fn wait_cleared(&self) -> Result<(), IpcError> {
+        tokio::time::timeout(COLLAB_TEARDOWN_BUDGET, self.cleared.cancelled())
+            .await
+            .map_err(|_| IpcError::Timeout("companion notification cleanup"))
+    }
+}
+
+struct AttachedNotifications {
+    runtime: Arc<NativeNotifications>,
+    session: miocube_types::notifications::NotificationCounter,
+}
+
+impl Drop for AttachedNotifications {
+    fn drop(&mut self) {
+        self.runtime
+            .detach_bridge(self.session, Suspension::Detached);
+    }
+}
+
+type CurrentNotifications = Arc<Mutex<Option<AttachedNotifications>>>;
+
+pub(super) struct NotificationService {
+    host: Weak<super::user_bridge::ServiceNodeHost>,
+    active: Mutex<Option<(u64, CurrentNotifications)>>,
+}
+
+impl NotificationService {
+    pub(super) fn new(host: Weak<super::user_bridge::ServiceNodeHost>) -> Self {
+        Self {
+            host,
+            active: Mutex::default(),
+        }
+    }
+
+    async fn forward(
+        host: Weak<super::user_bridge::ServiceNodeHost>,
+        attachment: CollabAttachment,
+        lane: Arc<NotificationLane>,
+        current: CurrentNotifications,
+    ) {
+        let Some(mut rx) = lane.take_receiver() else {
+            return;
+        };
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        let mut runtime: Option<Arc<NativeNotifications>> = None;
+        let mut node = Weak::new();
+        let mut enabled = false;
+        let mut handle: Option<NotificationBridgeHandle> = None;
+        let mut generation = attachment.companion_generation;
+        let mut rebind = false;
+        loop {
+            // Fair selection prevents a burst of capture events from starving
+            // ClearScope. The connection and stop fences are rechecked below.
+            let frame = tokio::select! {
+                _ = attachment.conn.cancel_token().cancelled() => break,
+                _ = lane.stopped.cancelled() => break,
+                _ = tick.tick() => None,
+                message = rx.recv() => {
+                    let Some((id, _, message)) = message else { break };
+                    if id != generation { continue; }
+                    Some(message)
+                }
+                command = async { handle.as_mut().unwrap().commands.recv().await }, if handle.is_some() => {
+                    match command {
+                        Some(command) => Some(NotificationFrame::Command(command)),
+                        None => {
+                            // Migration closes the old handle before rebinding.
+                            handle = None;
+                            rebind = true;
+                            None
+                        },
+                    }
+                }
+            };
+            let Some(host) = host.upgrade() else { break };
+            // The public NativeNotifications handle is stable across a
+            // migration. Retire the OS baseline when the actual node changes.
+            let client = host.active_client();
+            let live = client
+                .as_ref()
+                .map(|c| Arc::downgrade(&c.runtime()))
+                .unwrap_or_default();
+            let sharing = client
+                .as_ref()
+                .is_some_and(|c| c.notification_status().enabled);
+            let changed = !Weak::ptr_eq(&node, &live);
+            let mut attached = current.lock().unwrap();
+            if !attachment.conn.is_open() || lane.stopped.is_cancelled() {
+                break;
+            }
+            if rebind || changed || sharing != enabled {
+                rebind = false;
+                attached.take();
+                handle = None;
+                node = live;
+                runtime = client.map(|c| c.notifications().clone());
+                enabled = sharing;
+                let Some(next) = generation.checked_add(1) else {
+                    break;
+                };
+                generation = next;
+                {
+                    let mut pending = lane.pending.lock().unwrap();
+                    if lane.stopped.is_cancelled() {
+                        break;
+                    }
+                    pending.clear();
+                    lane.generation.store(generation, Ordering::Release);
+                }
+                lane.send(NotificationFrame::Configure { enabled });
+                continue;
+            }
+            let (Some(runtime), Some(frame)) = (&runtime, frame) else {
+                continue;
+            };
+            if let Some(session) = frame.session()
+                && !handle.as_ref().is_some_and(|h| h.user_session == session)
+            {
+                continue;
+            }
+            match frame {
+                NotificationFrame::Capabilities { capture, popup } => {
+                    if !enabled && capture == Capability::Ready {
+                        break;
+                    }
+                    runtime.set_capabilities(capture, Capability::Ready, popup);
+                    if handle.is_none() {
+                        let bridge = runtime.attach_bridge();
+                        let session = bridge.user_session;
+                        *attached = Some(AttachedNotifications {
+                            runtime: runtime.clone(),
+                            session,
+                        });
+                        lane.send(NotificationFrame::Start {
+                            user_session: session,
+                        });
+                        handle = Some(bridge);
+                    }
+                }
+                NotificationFrame::Event(Event::Lost { .. }) => {
+                    attached.take();
+                    handle = None;
+                    let mut pending = lane.pending.lock().unwrap();
+                    if lane.stopped.is_cancelled() {
+                        break;
+                    }
+                    pending.clear();
+                    drop(pending);
+                    runtime.set_capabilities(
+                        Capability::Suspended,
+                        Capability::Suspended,
+                        Capability::Suspended,
+                    );
+                }
+                NotificationFrame::Event(event) => {
+                    if matches!(event, Event::Post { .. } | Event::Remove { .. })
+                        && (!enabled || runtime.status().capture != Capability::Ready)
+                    {
+                        continue;
+                    }
+                    if let Some(bridge) = &handle
+                        && bridge.events.try_send(event).is_err()
+                    {
+                        break;
+                    }
+                }
+                NotificationFrame::Command(_) => {
+                    lane.send(frame);
+                }
+                _ => break,
+            }
+        }
+        current.lock().unwrap().take();
+        lane.stop();
+    }
+}
+
+impl CollabSubsystemHandler for NotificationService {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_NOTIFICATIONS_V1]
+    }
+
+    fn on_attach(&self, a: &CollabAttachment) {
+        let Some(lane) = a.conn.notification_lane() else {
+            return;
+        };
+        if a.pid == 0
+            || a.session_id == 0
+            || a.session_id != a.conn.session_id()
+            || a.bridge_id != lane.id
+            || a.companion_generation == 0
+        {
+            return lane.stop();
+        }
+        let current: CurrentNotifications = Arc::default();
+        *self.active.lock().unwrap() = Some((a.bridge_id, Arc::clone(&current)));
+        tokio::spawn(Self::forward(self.host.clone(), a.clone(), lane, current));
+    }
+
+    fn on_detach(&self, id: u64, _: &str) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref().is_some_and(|(bridge, _)| *bridge == id)
+            && let Some((_, current)) = active.take()
+        {
+            current.lock().unwrap().take();
+        }
+    }
+
+    fn handle_message(self: Arc<Self>, _: u64, _: &Arc<CollabConn>, _: &CollabControl) -> bool {
+        false // The mux routes private messages before ordinary RPC dispatch.
+    }
+}
+
 struct ConnSharedState {
+    notifications: Option<Arc<NotificationLane>>,
     closed: AtomicBool,
     terminal_reason: Mutex<Option<&'static str>>,
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<PendingReply, IpcError>>>>,
@@ -122,8 +535,9 @@ struct ConnSharedState {
 }
 
 impl ConnSharedState {
-    fn new() -> Self {
+    fn new(notifications: Option<Arc<NotificationLane>>) -> Self {
         Self {
+            notifications,
             closed: AtomicBool::new(false),
             terminal_reason: Mutex::new(None),
             pending_rpcs: Mutex::new(HashMap::new()),
@@ -192,6 +606,9 @@ impl ConnSharedState {
     /// stream receiver, and outgoing stream sender immediately.
     fn fail_all_pending(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);
+        if let Some(lane) = self.notifications.as_ref() {
+            lane.stop();
+        }
 
         let rpcs: Vec<_> = {
             let mut map = self.pending_rpcs.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,7 +681,11 @@ impl CollabConn {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (outbound_tx, outbound_rx) = mpsc::channel(COLLAB_OUTBOUND_QUEUE_CAP);
         let (inbox_tx, inbox_rx) = mpsc::channel(COLLAB_INBOX_QUEUE_CAP);
-        let shared = Arc::new(ConnSharedState::new());
+        let notifications = capabilities
+            .iter()
+            .any(|c| c == CAP_NOTIFICATIONS_V1)
+            .then(|| Arc::new(NotificationLane::new(bridge_id, is_server)));
+        let shared = Arc::new(ConnSharedState::new(notifications));
 
         // Odd IDs for Service, even IDs for Companion so stream IDs never collide in logs or maps.
         let initial_stream_id = if is_server { 1 } else { 2 };
@@ -870,6 +1291,10 @@ where
                 Some(f) => f,
                 None => return Ok(()),
             },
+            notification = async { shared.notifications.as_ref().unwrap().next().await }, if shared.notifications.is_some() => {
+                let Some(message) = notification else { continue };
+                IpcFrame::Control(ControlMessage::CollabMessage { message })
+            },
             _ = shared.credit_notify.notified() => match shared.take_credit() {
                 Some(message) => IpcFrame::Control(ControlMessage::CollabMessage { message }),
                 None => continue,
@@ -948,6 +1373,15 @@ where
                 }
 
                 match message {
+                    CollabControl::Notification {
+                        bridge_id,
+                        bridge_generation,
+                        payload,
+                    } => {
+                        if let Some(lane) = shared.notifications.as_ref() {
+                            lane.accept(bridge_id, bridge_generation, payload);
+                        }
+                    }
                     CollabControl::StreamCredit { stream_id, chunks } => {
                         let grant = chunks.min(COLLAB_WINDOW_CHUNKS);
                         if grant > 0 {
@@ -1146,6 +1580,7 @@ struct CollabHubState {
 /// Service-side (Session 0) manager for the active Conn #3 (`PipeRole::UserCollab`)
 /// bridge with generation-fenced attach/detach and `<= 2s` teardown.
 pub struct CollabHub {
+    notifications_suspended: AtomicBool,
     next_bridge_id: AtomicU64,
     state: Mutex<CollabHubState>,
     lifecycle: Mutex<()>,
@@ -1162,6 +1597,7 @@ impl CollabHub {
     pub fn new() -> Self {
         let (attachment_tx, _) = watch::channel(None);
         Self {
+            notifications_suspended: AtomicBool::new(false),
             next_bridge_id: AtomicU64::new(1),
             state: Mutex::new(CollabHubState::default()),
             lifecycle: Mutex::new(()),
@@ -1302,7 +1738,7 @@ impl CollabHub {
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let (superseded, handlers) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if attachment.bridge_id <= state.highest_bridge_id {
+            if cancel.is_cancelled() || attachment.bridge_id <= state.highest_bridge_id {
                 cancel.cancel();
                 attachment.conn.close("obsolete_collab_generation");
                 return;
@@ -1326,6 +1762,11 @@ impl CollabHub {
             }
         }
 
+        if self.notifications_suspended.load(Ordering::Acquire)
+            && let Some(lane) = attachment.conn.notification_lane()
+        {
+            lane.stop();
+        }
         for h in &handlers {
             h.on_attach(&attachment);
         }
@@ -1382,16 +1823,14 @@ impl CollabHub {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let conn_cancel = CancellationToken::new();
+        let conn_cancel = companion_cancel.child_token();
         let cancel_bridge = conn_cancel.clone();
         let watcher_shutdown = shutdown.clone();
         let watcher_session = session_cancel.clone();
-        let watcher_companion = companion_cancel.clone();
         let watcher_task = tokio::spawn(async move {
             tokio::select! {
                 _ = watcher_shutdown.cancelled() => cancel_bridge.cancel(),
                 _ = watcher_session.cancelled() => cancel_bridge.cancel(),
-                _ = watcher_companion.cancelled() => cancel_bridge.cancel(),
                 _ = cancel_bridge.cancelled() => {}
             }
         });
@@ -1655,12 +2094,13 @@ impl CollabClient {
             }
         }
 
+        let capabilities = if capabilities.is_empty() {
+            vec![CAP_CLIPBOARD_V1.to_owned(), CAP_FILE_DRAG_V1.to_owned()]
+        } else {
+            capabilities
+        };
         let attach = ControlMessage::CollabAttach {
-            capabilities: if capabilities.is_empty() {
-                vec![CAP_CLIPBOARD_V1.to_owned(), CAP_FILE_DRAG_V1.to_owned()]
-            } else {
-                capabilities
-            },
+            capabilities: capabilities.clone(),
         };
         write_control_with_timeout(&mut stream, &attach, WRITE_TIMEOUT).await?;
 
@@ -1685,6 +2125,16 @@ impl CollabClient {
             }
         };
 
+        if bridge_id == 0
+            || server_session_id != session_id
+            || negotiated_caps
+                .iter()
+                .any(|cap| !capabilities.contains(cap))
+        {
+            return Err(IpcError::UnauthorizedClient(
+                "invalid CollabAttached binding".into(),
+            ));
+        }
         let (conn, inbox_rx, reader_task, writer_task) = CollabConn::spawn_from_stream(
             stream,
             reader,
@@ -1820,10 +2270,18 @@ pub async fn run_windows_companion_collab_session(
         result = CollabClient::connect_named_pipe(
             pipe_name,
             service_name,
-            vec![CAP_CLIPBOARD_V1.to_owned(), CAP_FILE_DRAG_V1.to_owned()],
+            vec![CAP_CLIPBOARD_V1.to_owned(), CAP_FILE_DRAG_V1.to_owned(), CAP_NOTIFICATIONS_V1.to_owned()],
             session.clone(),
         ) => result?,
     };
+    let notifications = client.conn().notification_lane();
+    if let Some(lane) = notifications.clone() {
+        crate::windows_notifications::start_companion(
+            lane,
+            client.conn().session_id(),
+            client.conn().cancel_token().clone(),
+        );
+    }
     // Never queue a second STA install behind an abandoned startup.
     static INSTALL: Semaphore = Semaphore::const_new(1);
     let (client, pending) = start_companion_drag(client, || {
@@ -1850,7 +2308,11 @@ pub async fn run_windows_companion_collab_session(
     let mut retry_clipboard = tokio::time::interval(Duration::from_secs(2));
     retry_clipboard.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_error = None;
-    let result = if !clipboard_negotiated && drag_start.is_empty() && !session.is_cancelled() {
+    let result = if notifications.is_none()
+        && !clipboard_negotiated
+        && drag_start.is_empty()
+        && !session.is_cancelled()
+    {
         Err(std::io::Error::other("no Conn #3 companion backend available").into())
     } else {
         loop {
@@ -2018,7 +2480,7 @@ mod tests {
             next_req_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
             next_clipboard_id: AtomicU64::new(1),
-            shared: Arc::new(ConnSharedState::new()),
+            shared: Arc::new(ConnSharedState::new(None)),
         });
         (conn, outbound_rx)
     }

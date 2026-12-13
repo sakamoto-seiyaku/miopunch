@@ -14,6 +14,7 @@ static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 pub struct UiPreferences {
     pub close_to_tray: bool,
     pub developer_debug: bool,
+    pub notification_preview: miocube_types::notifications::NotificationPreviewPolicy,
 }
 
 impl Default for UiPreferences {
@@ -21,6 +22,7 @@ impl Default for UiPreferences {
         Self {
             close_to_tray: crate::DEFAULT_CLOSE_TO_TRAY,
             developer_debug: false,
+            notification_preview: Default::default(),
         }
     }
 }
@@ -30,6 +32,7 @@ impl UiPreferences {
         serde_json::json!({
             "close_to_tray": self.close_to_tray,
             "developer_debug": self.developer_debug,
+            "notification_preview": self.notification_preview,
         })
     }
 
@@ -37,6 +40,8 @@ impl UiPreferences {
     pub fn from_json(value: &serde_json::Value) -> Self {
         let defaults = Self::default();
         Self {
+            notification_preview: serde_json::from_value(value["notification_preview"].clone())
+                .unwrap_or_default(),
             close_to_tray: value["close_to_tray"]
                 .as_bool()
                 .unwrap_or(defaults.close_to_tray),
@@ -176,6 +181,7 @@ pub(crate) mod tests {
             let prefs = UiPreferences {
                 close_to_tray,
                 developer_debug: !close_to_tray,
+                ..Default::default()
             };
             store.save(&prefs).unwrap();
             let saved = fs::read_to_string(&store.path).unwrap();
@@ -185,6 +191,7 @@ pub(crate) mod tests {
                 serde_json::json!({
                     "close_to_tray": close_to_tray,
                     "developer_debug": !close_to_tray,
+                    "notification_preview": "when_unlocked",
                 }),
             );
             assert_eq!(UiPreferencesStore::new(store.path.clone()).load(), prefs);

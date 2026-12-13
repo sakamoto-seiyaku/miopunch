@@ -42,6 +42,75 @@ pub const CAP_FILE_DRAG_V1: &str = "file_drag_v1";
 /// Capability tag reserved for T5-B file transfer storage bridging.
 pub const CAP_FILE_TRANSFER_V1: &str = "file_transfer_v1";
 
+pub const CAP_NOTIFICATIONS_V1: &str = "notifications_v1";
+pub(crate) const NOTIFICATION_QUEUE_CAP: usize = 64;
+pub(crate) const NOTIFICATION_FRAME_LIMIT: usize = 16 * 1024;
+
+use miocube_types::notifications::{
+    NotificationCapabilityState, NotificationCounter, NotificationHostCommand,
+    NotificationHostEvent,
+};
+
+/// Private Conn #3 payload. The outer string lets the mux reject oversized or
+/// malformed notification data without decoding it as clipboard control.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NotificationPayload(pub(crate) String);
+
+impl std::fmt::Debug for NotificationPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotificationPayload(redacted)")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub(crate) enum NotificationFrame {
+    Configure {
+        enabled: bool,
+    },
+    Capabilities {
+        capture: NotificationCapabilityState,
+        popup: NotificationCapabilityState,
+    },
+    Start {
+        user_session: NotificationCounter,
+    },
+    Event(NotificationHostEvent),
+    Command(NotificationHostCommand),
+    Stop,
+    Cleared,
+}
+
+impl NotificationFrame {
+    pub(crate) fn session(&self) -> Option<NotificationCounter> {
+        use NotificationHostCommand as C;
+        use NotificationHostEvent as E;
+        match self {
+            Self::Event(
+                E::Ready { user_session }
+                | E::Lost { user_session }
+                | E::Preferences { user_session, .. }
+                | E::Post { user_session, .. }
+                | E::Remove { user_session, .. }
+                | E::Intent { user_session, .. }
+                | E::Outcome { user_session, .. },
+            )
+            | Self::Command(
+                C::Show { user_session, .. }
+                | C::Hide { user_session, .. }
+                | C::ClearScope { user_session, .. }
+                | C::Pending { user_session, .. }
+                | C::Invoke { user_session, .. }
+                | C::Result { user_session, .. }
+                | C::Navigate { user_session, .. },
+            )
+            | Self::Start { user_session } => Some(*user_session),
+            _ => None,
+        }
+    }
+}
+
 /// Subkinds carried in `BinaryChannelKind::ClipboardChunk` (channel 6).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -248,6 +317,11 @@ impl From<CollabDragSelection> for DragSelection {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CollabControl {
+    Notification {
+        bridge_id: u64,
+        bridge_generation: u64,
+        payload: NotificationPayload,
+    },
     // ── Bulk stream credit & lifecycle ──────────────────────────────────────
     StreamCredit {
         stream_id: u64,
