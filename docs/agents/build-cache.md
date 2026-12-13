@@ -172,16 +172,20 @@ automatically bounds linked executables per profile to the 3 newest outputs
 (while preserving all executables emitted in the current invocation and active
 `.rlib`/`.rmeta` dependencies), and records Cargo's actual `fresh`/rebuilt
 artifact counts and raw logs. Its defaults require 10 GiB free and bound the
-shared cache to 200 GiB before starting another build. Host Linux ELF linking
-routes through `scripts/linux-mold-linker.sh` (`mold` when installed, falling
-back to `cc`), and Windows PE/COFF cross-linking routes through
-`scripts/windows-lld-linker.sh` (`x86_64-w64-mingw32-gcc -fuse-ld=lld` on the
-host, without Docker) without modifying `RUSTFLAGS` or splitting crate
-fingerprints. If either threshold is hit, inspect usage first. Only with explicit
+shared cache to 200 GiB before starting another build.
+If either threshold is hit, inspect usage first. Only with explicit
 approval, set `MIOCUBE_MAX_CACHE_GIB` in the command or
 shell environment to override the cache limit for all shared-lease builders.
 For `cargo_cache.py run`, an explicit `--max-cache-gib` takes precedence. The
 cache path, lease and free-space requirement still apply.
+
+Host Linux ELF linking uses `scripts/linux-mold-linker.sh` (`mold` when installed,
+otherwise `cc`). For Windows PE/COFF, `scripts/windows-lld-linker.sh` uses host
+Clang with MinGW libraries, preferring the active Rust toolchain's `rust-lld`
+then system `ld.lld`. This avoids Debian MinGW GCC's hard-coded `--with-ld`,
+which can silently select GNU `ld` despite `-fuse-ld=lld`. If Clang, the MinGW
+library path or both LLD options are unavailable, the script falls back to
+MinGW GCC. Neither wrapper changes `RUSTFLAGS` or splits crate fingerprints.
 
 The entry point refuses a per-case target unless `--isolation-reason` explicitly names
 the reason for isolation. For this project, use a separate target only for a
