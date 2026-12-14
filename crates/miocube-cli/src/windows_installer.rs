@@ -85,6 +85,66 @@ fn execute(action: Action, data: Option<PathBuf>, failure: &mut i32) -> Result<i
 }
 
 #[cfg(any(windows, test))]
+enum ProcessPathKind {
+    Application,
+    CurrentDirectory,
+}
+
+#[cfg(any(windows, test))]
+fn encode_process_path(mut path: Vec<u16>, kind: ProcessPathKind) -> Result<Vec<u16>> {
+    use std::io::ErrorKind;
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const COLON: u16 = b':' as u16;
+    const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+    const MAX_PATH: usize = 260;
+
+    if path.contains(&0) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "process path contains NUL",
+        ));
+    }
+
+    // The executable path can reach the child via GetModuleFileNameW.
+    // Keep it in DOS form for runtimes such as Windows PowerShell's .NET CLR.
+    if path.starts_with(&VERBATIM) {
+        drop(path.drain(..VERBATIM.len()));
+    }
+    if !matches!(
+        path.as_slice(),
+        [drive, COLON, BACKSLASH | SLASH, ..]
+            if u8::try_from(*drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+    ) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected an absolute drive-letter process path",
+        ));
+    }
+    for unit in &mut path {
+        if *unit == SLASH {
+            *unit = BACKSLASH;
+        }
+    }
+
+    // Stay within the non-verbatim MAX_PATH budget, including the NUL and
+    // the trailing separator Windows adds to a current directory if needed.
+    let extra = match kind {
+        ProcessPathKind::CurrentDirectory if !path.ends_with(&[BACKSLASH]) => 2,
+        _ => 1,
+    };
+    if path.len() > MAX_PATH - extra {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "process path exceeds the MAX_PATH limit",
+        ));
+    }
+    path.push(0);
+    Ok(path)
+}
+
+#[cfg(any(windows, test))]
 fn machine_path(raw: &str, target: &str, owned: bool, remove: bool) -> (String, bool) {
     let mut parts: Vec<_> = raw.split(';').collect();
     let matches = |s: &&str| {
@@ -390,6 +450,11 @@ mod machine {
     const TASK: &str = "MioCube Installer Recovery";
     const SERVICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+    fn process_wide_path(path: &Path, kind: ProcessPathKind) -> Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        encode_process_path(path.as_os_str().encode_wide().collect(), kind)
+    }
+
     fn ensure(condition: bool, reason: &str) -> Result<()> {
         if condition {
             Ok(())
@@ -615,7 +680,6 @@ function Set-ProgramAcl($p) {
         use super::*;
         use std::{
             collections::BTreeMap,
-            ffi::OsStr,
             os::windows::{
                 ffi::OsStrExt,
                 io::{AsRawHandle, OwnedHandle},
@@ -945,14 +1009,19 @@ function Set-ProgramAcl($p) {
             stdio: [&File; 3],
             deadline: Instant,
         ) -> Result<OwnedHandle> {
-            let exe = win32_wide_path(Path::new(command.get_program()))?;
-            let dir = command.get_current_dir().map(win32_wide_path).transpose()?;
+            let exe = process_wide_path(
+                Path::new(command.get_program()),
+                ProcessPathKind::Application,
+            )?;
+            let dir = command
+                .get_current_dir()
+                .map(|dir| process_wide_path(dir, ProcessPathKind::CurrentDirectory))
+                .transpose()?;
             let mut args = Vec::new();
-            for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
-                if !args.is_empty() {
-                    args.push(b' ' as u16);
-                }
-                quote_arg(&mut args, arg)?;
+            quote_arg(&mut args, exe[..exe.len() - 1].iter().copied())?;
+            for arg in command.get_args() {
+                args.push(b' ' as u16);
+                quote_arg(&mut args, arg.encode_wide())?;
             }
             args.push(0);
             let mut env: BTreeMap<_, _> = std::env::vars_os()
@@ -1058,12 +1127,12 @@ function Set-ProgramAcl($p) {
         }
 
         // Quote wide arguments without converting a Windows path through UTF-8.
-        fn quote_arg(line: &mut Vec<u16>, arg: &OsStr) -> Result<()> {
+        pub(super) fn quote_arg(line: &mut Vec<u16>, arg: impl Iterator<Item = u16>) -> Result<()> {
             const QUOTE: u16 = b'"' as u16;
             const SLASH: u16 = b'\\' as u16;
             line.push(QUOTE);
             let mut slashes = 0;
-            for unit in arg.encode_wide() {
+            for unit in arg {
                 match unit {
                     0 => {
                         return Err(Error::new(
@@ -2730,11 +2799,11 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
 
     pub(super) fn launch(target: &Path) -> Result<i32> {
         check_target(target)?;
-        let app = win32_wide_path(&target.join(HOST))?;
-        let mut command: Vec<u16> = format!("\"{}\"\0", target.join(HOST).display())
-            .encode_utf16()
-            .collect();
-        let cwd = win32_wide_path(target)?;
+        let app = process_wide_path(&target.join(HOST), ProcessPathKind::Application)?;
+        let cwd = process_wide_path(target, ProcessPathKind::CurrentDirectory)?;
+        let mut command = Vec::new();
+        commands::quote_arg(&mut command, app[..app.len() - 1].iter().copied())?;
+        command.push(0);
         // SAFETY: only use the shell's non-elevated primary token. Every owned
         // handle is closed, including both handles returned by process creation.
         unsafe {
@@ -2804,6 +2873,67 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn process_paths_use_plain_drive_letter_form() {
+        let expected: Vec<_> = "C:\\Program Files\\MioCube\\MioCube-Onboarding.exe\0"
+            .encode_utf16()
+            .collect();
+        for path in [
+            r"C:\Program Files\MioCube\MioCube-Onboarding.exe",
+            r"\\?\C:\Program Files\MioCube\MioCube-Onboarding.exe",
+            "C:/Program Files/MioCube/MioCube-Onboarding.exe",
+        ] {
+            assert_eq!(
+                encode_process_path(path.encode_utf16().collect(), ProcessPathKind::Application)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn process_paths_reject_nul_relative_unc_and_device_paths() {
+        use std::io::ErrorKind;
+
+        for path in [
+            "C:\\Mio\0Cube",
+            r"MioCube\app.exe",
+            r"\MioCube\app.exe",
+            r"C:MioCube\app.exe",
+            r"1:\MioCube\app.exe",
+            r"\\?\C:MioCube\app.exe",
+            r"\\server\share\app.exe",
+            r"\\?\UNC\server\share\app.exe",
+            r"\\.\C:\MioCube\app.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\app.exe",
+        ] {
+            for kind in [
+                ProcessPathKind::Application,
+                ProcessPathKind::CurrentDirectory,
+            ] {
+                let error = encode_process_path(path.encode_utf16().collect(), kind).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn process_path_limits_include_nul_and_directory_separator() {
+        use ProcessPathKind::{Application, CurrentDirectory};
+
+        let encode = |path: &str, kind| encode_process_path(path.encode_utf16().collect(), kind);
+        // The non-BMP character takes two UTF-16 units.
+        let dir = format!(r"C:\{}\🧊", "a".repeat(252));
+        assert!(encode(&dir, CurrentDirectory).is_ok());
+        assert!(encode(&format!(r"\\?\{dir}\"), CurrentDirectory).is_ok());
+        assert!(encode(&format!("{dir}a"), CurrentDirectory).is_err());
+        assert_eq!(
+            encode(&format!(r"\\?\{dir}a"), Application).unwrap().len(),
+            260
+        );
+        assert!(encode(&format!("{dir}aa"), Application).is_err());
+    }
 
     #[test]
     fn cli_status_binds_a_paused_identity_only_while_stopped() {
